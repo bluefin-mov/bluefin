@@ -163,10 +163,18 @@ impl Pairing {
     pub fn close(&mut self) {
         #[cfg(target_family = "wasm")]
         {
-            // Back may interrupt an outstanding Show or a Stop queued behind
-            // status. Only the retirement is allowed to run after navigation.
-            self.after_status =
-                (self.retiring() || (self.preparing && self.view.busy)).then_some(Action::Hide);
+            // A user-approved action queued behind a status read belongs to
+            // the profile, not to this screen. A QR still being created must
+            // never become a live invitation after its owner navigated away.
+            if !matches!(
+                self.after_status,
+                Some(
+                    Action::Claim(_) | Action::StopSharing(_) | Action::Forget(_) | Action::Resume
+                )
+            ) {
+                self.after_status =
+                    (self.retiring() || (self.preparing && self.view.busy)).then_some(Action::Hide);
+            }
             if let Some(screen) = self.screen.take() {
                 screen.close();
             }

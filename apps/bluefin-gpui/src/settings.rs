@@ -211,6 +211,8 @@ pub struct Settings {
     restore_saved: bool,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     restoring: Option<Job<Change>>,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    restore_attempts: u8,
     local: bool,
     local_login: bool,
     discovery_login: bool,
@@ -1175,6 +1177,39 @@ impl Bluefin {
         }
         let loading = std::mem::take(&mut self.settings.server.loading);
         let opening_local = std::mem::take(&mut self.settings.local_pending);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if restoring
+            && answer.is_err()
+            && host::restore_connect()
+            && self.settings.restore_attempts < 5
+        {
+            // Retry only the authenticated read of an existing library. Never
+            // replay consent, issue a second code, or navigate on a timer.
+            self.settings.restore_attempts += 1;
+            let attempt = self.settings.restore_attempts;
+            let delay = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(1 << attempt));
+            cx.spawn(async move |this, cx| {
+                delay.await;
+                let _ = this.update(cx, |this, cx| {
+                    let s = &mut this.settings;
+                    if s.restore_attempts == attempt
+                        && this.library.session.is_none()
+                        && s.job.is_none()
+                        && s.restoring.is_none()
+                        && host::restore_connect()
+                    {
+                        s.restore_saved = true;
+                        s.auto_connect = true;
+                        s.pairing.action(DeviceAction::Status);
+                        this.changed(cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         match answer {
             Err(e) if restoring || self.shelf != Shelf::Settings => self.error = e,
             Err(e) => self.settings.note = e,
@@ -1217,6 +1252,10 @@ impl Bluefin {
                 }
             }
             Ok(Change::SignedIn(s, name, admin)) => {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                {
+                    self.settings.restore_attempts = 0;
+                }
                 #[cfg(not(target_family = "wasm"))]
                 if mesh::is_mesh(&s.token) {
                     mesh::adopt(&s.token);
@@ -1385,6 +1424,9 @@ impl Bluefin {
                 {
                     model.restore_saved = false;
                     model.auto_connect = true;
+                    if let Err(error) = host::remember_connect(true) {
+                        self.error = error;
+                    }
                 }
                 self.scroll.set_offset(Default::default());
                 let duration = model
@@ -1493,6 +1535,9 @@ impl Bluefin {
                         #[cfg(all(target_family = "wasm", feature = "static-site"))]
                         {
                             model.auto_connect = true;
+                            if let Err(error) = host::remember_connect(true) {
+                                self.error = error;
+                            }
                         }
                         model.pairing.action(DeviceAction::Claim(code))
                     }

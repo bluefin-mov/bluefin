@@ -98,6 +98,28 @@ impl Bluefin {
         }
         let ready = !pairing.view.issuing && !pairing.view.pending;
         match kind {
+            "forget" | "unshare" if ready => {
+                let Some(label) = data.as_string() else {
+                    return;
+                };
+                let mut devices = pairing.view.devices.iter().filter(|d| d.label == label);
+                let Some(device) = devices.next() else { return };
+                if devices.next().is_some() {
+                    self.settings.note =
+                        "Two devices have the same short name. No changes were made.".into();
+                    return;
+                }
+                let action = if kind == "forget" {
+                    connect::Action::Forget(device.id.clone())
+                } else if device.can_stop {
+                    connect::Action::StopSharing(device.id.clone())
+                } else {
+                    return;
+                };
+                self.settings.note.clear();
+                self.settings.auto_connect = true;
+                pairing.action(action);
+            }
             "show" if ready => {
                 let Some(seconds) = data
                     .as_f64()
@@ -244,6 +266,7 @@ impl Bluefin {
             "lookup":panel.lookup.is_some(), "inactive":panel.failed,
             "error": !p.error.is_empty() || !self.settings.note.is_empty(),
             "message":message, "peers":v.peers.len(),
+            "devices":v.devices, "phase":v.phase,
             "libraries":v.libraries.iter().map(|(_,label)|label).collect::<Vec<_>>(),
             "received":!p.code.is_empty() && (preview.is_some() || mesh::check_invitation(&p.code).is_ok()),
         }).to_string();

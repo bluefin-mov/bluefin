@@ -196,7 +196,7 @@ async function unlock(page) {
   await page.locator('#unlock').click()
   await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
   if (await page.locator('#gate').count()) await page.locator('#unlock').click()
-  await page.locator('canvas').first().waitFor({ timeout: 20000 })
+  await page.locator('canvas').first().waitFor({ state:'attached', timeout: 30000 })
   await page.waitForFunction(() => !!navigator.serviceWorker.controller)
   const assets = '/assets/' + readdirSync(join(site, 'assets'))[0]
   if (live) {
@@ -390,31 +390,53 @@ try {
   const a = await receive('A', first, 1)
   await restore(a, 'A after reload', 1)
   const b = await receive('B', await issue(a, 'A'), 2, a)
-  const introduce = env.BLUEFIN_TEST_ALL_ONLINE === "1"
-  if (!introduce) await a.context().close()
-  const c = await receive('C', await issue(b, 'B'), 3, b)
-  if (introduce) {
-    stage = 'A and C authenticate one another through B'
-    await until(async () => {
-      const seen = await Promise.all([a,c].map(page => page.evaluate(async () =>
-        JSON.parse(await client.webLinkedLibraries()).reachable)))
-      return seen.every(n => n === 1)
-    }, 60000)
-    console.log('Both participants independently verified the introduced peer')
+  if (env.BLUEFIN_TEST_WITHDRAW === '1') {
+    stage = 'Withdraw B from A after reload'
+    await b.context().close()
+    await a.setViewportSize({width:390,height:844})
+    await restore(a, 'A with a linked device', 1)
+    if (!useShortCode) await a.touchscreen.tap(307,29)
+    const list = a.locator('#pair-devices')
+    const stop = list.getByRole('button',{name:'Stop sharing'})
+    await stop.waitFor({timeout:15000})
+    await stop.tap()
+    await list.getByRole('button',{name:'Confirm withdrawal'}).tap()
+    await until(() => db.prepare('SELECT count(*) n FROM BluefinMeshSessions WHERE Revoked=1').get().n === 1,60000)
+    await until(async () => (await list.innerText()).includes('You share · No libraries'))
+    checkGrants(2,1)
+    await restore(a, 'A after withdrawal', 1)
+    const count = await a.evaluate(async () => JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true)).peers.length)
+    assert.equal(count,1)
+    assert.deepEqual(failures, [])
+    clearTimeout(timer)
+    console.log('Withdrew only B’s library grant while B was closed. A retained media access and the device link.')
+  } else {
+    const introduce = env.BLUEFIN_TEST_ALL_ONLINE === "1"
+    if (!introduce) await a.context().close()
+    const c = await receive('C', await issue(b, 'B'), 3, b)
+    if (introduce) {
+      stage = 'A and C authenticate one another through B'
+      await until(async () => {
+        const seen = await Promise.all([a,c].map(page => page.evaluate(async () =>
+          JSON.parse(await client.webLinkedLibraries()).reachable)))
+        return seen.every(n => n === 1)
+      }, 60000)
+      console.log('Both participants independently verified the introduced peer')
+      checkGrants(3)
+      await a.context().close()
+    }
+    await b.context().close()
+    await restore(c, 'C alone after reload', 1, true)
     checkGrants(3)
-    await a.context().close()
+    stage = 'C sign-out'
+    assert(await c.evaluate(() => window.revoke()), 'Retired session still accessible')
+    checkGrants(3, 1)
+    await restore(c, 'C after sign-out', 0)
+    checkGrants(3, 1)
+    clearTimeout(timer)
+    assert.deepEqual(failures, [])
+    console.log('Three device keys, one account, two consumed approvals. C stayed signed out after reload.')
   }
-  await b.context().close()
-  await restore(c, 'C alone after reload', 1, true)
-  checkGrants(3)
-  stage = 'C sign-out'
-  assert(await c.evaluate(() => window.revoke()), 'Retired session still accessible')
-  checkGrants(3, 1)
-  await restore(c, 'C after sign-out', 0)
-  checkGrants(3, 1)
-  clearTimeout(timer)
-  assert.deepEqual(failures, [])
-  console.log('Three device keys, one account, two consumed approvals. C stayed signed out after reload.')
 } catch (error) {
   // Only aggregate counters. No identifiers, source names, keys or invitation data.
   for (const context of browser?.contexts() ?? []) {

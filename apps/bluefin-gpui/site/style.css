@@ -279,6 +279,14 @@ body #connect-dialog::backdrop {background:transparent;backdrop-filter:none}
 }
 #connect-dialog header {flex:none;justify-content:space-between;padding:12px var(--pad) 6px}
 #connect-dialog header button {flex:none}
+#pair-devices article {
+  text-align:start; padding:14px; border:1px solid var(--ring); border-radius:20px;
+  margin:0 0 16px; background:var(--tile)
+}
+#pair-devices article > div {display:flex; flex-wrap:wrap; gap:0 8px}
+#connect-dialog #pair-devices p {font-size:.88rem; margin:5px 0; flex-basis:100%}
+#connect-dialog #pair-devices button {flex:1 1 8rem; font-size:.88rem; padding:8px}
+
 #pair-title {outline:none;margin:0; font-size:clamp(21px,6vw,25px); letter-spacing:-.04em}
 #connect-dialog p {margin:8px auto 16px; line-height:1.42; text-wrap:balance; overflow-wrap:anywhere}
 #connect-dialog p:empty {display:none}

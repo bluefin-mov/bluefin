@@ -479,16 +479,18 @@ impl Store {
         }
         Ok(())
     }
-    async fn save(&mut self) -> Result<()> {
-        self.validate()?;
-        let value = if self.journal.receivers.is_empty()
+    fn empty(&self) -> bool {
+        self.journal.receivers.is_empty()
             && self.journal.approvals.is_empty()
             && self.journal.offer.is_none()
             && self.journal.lookup.is_none()
             && self.journal.handoffs.intents.is_empty()
             && self.journal.provisional.is_none()
             && self.journal.available.is_empty()
-        {
+    }
+    async fn save(&mut self) -> Result<()> {
+        self.validate()?;
+        let value = if self.empty() {
             None
         } else {
             Some(serde_json::to_string(&self.journal).map_err(|_| failure())?)
@@ -586,13 +588,20 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
         wasm_bindgen_futures::spawn_local(async {
             while ensure_page().is_ok() && PROFILE.with(|value| value.borrow().is_some()) {
                 let result = tick().await;
-                let message = if result.is_err() {
-                    "Connection recovery will retry automatically."
-                } else {
+                let message = {
                     match Store::load().await {
                         Err(_) => "Waiting for protected connection storage. Recovery will retry.",
                         Ok(store) => {
                             if store
+                                .journal
+                                .approvals
+                                .iter()
+                                .any(|a| a.superseded && !a.withdrawn)
+                            {
+                                "Access removal saved. Waiting for confirmation from the library."
+                            } else if result.is_err() && !store.empty() {
+                                "Waiting for a library or relay to reconnect. Saved access will retry automatically."
+                            } else if store
                                 .journal
                                 .receivers
                                 .iter()
@@ -881,6 +890,13 @@ async fn tick() -> Result<()> {
     // Remembered pairing already represents the user's storage choice. Avoid
     // switching storage underneath an existing temporary account ceremony.
     ensure_storage(owner.remember).await?;
+    if owner.profile.peers.is_empty()
+        && owner.profile.pending.is_none()
+        && owner.profile.issue.is_none()
+        && Store::load().await?.empty()
+    {
+        return Ok(());
+    }
     let seed = installation_identity().await?;
     let enrollment = DeviceIdentity::from_seed(seed).map_err(|_| failure())?;
     let recipient_fingerprint = hex(&Sha256::digest(enrollment.public_key()));
@@ -1740,8 +1756,124 @@ async fn restore_source(route_id: &str, verify: bool) -> Result<Option<(Session,
     }
     Ok(Some((session, receiver.route.clone())))
 }
-pub(crate) async fn sources() -> Result<Value> {
+// Persist withdrawal before touching the network. The normal handoff worker
+// retries signed removals at the original library, including after a restart.
+// Independently issued inbound sessions are managed by their own library.
+pub(crate) async fn stop_sharing(peer: Peer) -> Result<()> {
+    let stamp = generation();
+    let mut store = Store::load().await?;
+    current(stamp)?;
+    store.journal.handoffs.remove_peer(peer);
+    for approval in &mut store.journal.approvals {
+        if approval.notice.peer == peer && !approval.withdrawn {
+            approval.superseded = true;
+        }
+    }
+    store.save().await?;
+    account_changed();
+    Ok(())
+}
+
+pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::Device>)> {
     let store = Store::load().await?;
+    let mut devices = vec![];
+    for peer in state["peers"].as_array().into_iter().flatten() {
+        let Some(id) = peer["id"].as_str() else {
+            continue;
+        };
+        let Some(label) = peer["label"].as_str() else {
+            continue;
+        };
+        let matches = |p: Peer| hex(&p.endpoint_id) == id;
+        let mut device = crate::connect::Device {
+            id: id.into(),
+            label: label.into(),
+            files: state["resources"]["shared"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|s| s["recipient"] == id)
+                .count()
+                + state["protocols"]["shares"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| s["peer"] == id)
+                    .count(),
+            groups: state["protocols"]["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|g| {
+                    g["peers"]
+                        .as_array()
+                        .is_some_and(|peers| peers.iter().any(|p| p == id))
+                })
+                .count(),
+            ..Default::default()
+        };
+        let mut routes = std::collections::BTreeSet::new();
+        for a in &store.journal.approvals {
+            if !matches(a.notice.peer) || a.withdrawn {
+                continue;
+            }
+            let mode = if a.superseded {
+                "removal pending"
+            } else if a.approved {
+                "approved"
+            } else {
+                "awaiting approval"
+            };
+            routes.insert(a.notice.route.route_id.clone());
+            device
+                .outgoing
+                .push(format!("{} ({mode})", a.notice.route.label));
+            device.can_stop |= !a.superseded;
+        }
+        for intent in &store.journal.handoffs.intents {
+            if !intent.cancelled
+                && intent.peer.is_some_and(matches)
+                && let Some(c) = &intent.consent
+                && routes.insert(c.route.route_id.clone())
+            {
+                if c.available {
+                    device
+                        .outgoing
+                        .push(format!("{} (already authorized separately)", c.route.label));
+                } else {
+                    device.outgoing.push(format!("{} (offered)", c.route.label));
+                    device.can_stop = true;
+                }
+            }
+        }
+        for r in &store.journal.receivers {
+            if !matches(r.peer) {
+                continue;
+            }
+            let mode = if r.removing {
+                "removal pending"
+            } else if r.state == DeviceAccessStatus::Approved && r.adopted {
+                "ready"
+            } else if matches!(
+                r.state,
+                DeviceAccessStatus::Denied | DeviceAccessStatus::Expired
+            ) {
+                continue;
+            } else {
+                "pending"
+            };
+            device.incoming.push(format!("{} ({mode})", r.route.label));
+        }
+        devices.push(device);
+    }
+    Ok((source_list(&store).await?, devices))
+}
+
+pub(crate) async fn sources() -> Result<Value> {
+    source_list(&Store::load().await?).await
+}
+
+async fn source_list(store: &Store) -> Result<Value> {
     let mut entries = vec![];
     let mut ids = std::collections::BTreeSet::new();
     if let Some(Saved {

@@ -78,7 +78,8 @@ async function unlock(page) {
   await page.locator('#unlock').click()
   await page.waitForFunction(()=>!document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
   if (await page.locator('#gate').count()) await page.locator('#unlock').click()
-  await page.locator('canvas').first().waitFor({timeout:30000})
+  // The native Connect dialog intentionally hides the canvas on link launch.
+  await page.locator('canvas').first().waitFor({state:'attached',timeout:30000})
   await wait(1200)
   await page.evaluate(async()=>{
     const src = [...document.scripts].find(s=>s.src.endsWith('/boot.js')).src
@@ -306,6 +307,27 @@ async function run() {
         await page.locator('#connect-dialog').waitFor({state:'hidden'})
       }
       console.log('Link confirmation and Done verified')
+      if (process.argv.includes('--manage')) {
+        await b.reload()
+        await unlock(b)
+        await b.touchscreen.tap(307,29)
+        const list=b.locator('#pair-devices')
+        await list.locator('article').waitFor({timeout:10000})
+        assert.equal(await list.locator('article').count(),1)
+        assert(!(await list.innerText()).match(/[0-9a-f]{32}/i),'Private endpoint exposed')
+        assert((await list.innerText()).includes('No libraries'))
+        const remove=list.getByRole('button',{name:'Remove device'})
+        await remove.tap()
+        await list.getByRole('button',{name:'Cancel'}).tap()
+        assert.equal((await state(b)).paired,1)
+        await remove.tap()
+        await list.getByRole('button',{name:'Confirm removal'}).tap()
+        await list.locator('article').waitFor({state:'detached',timeout:10000})
+        await b.reload()
+        await unlock(b)
+        assert.equal((await state(b)).paired,0)
+        console.log('Device restored, cancellation preserved it, confirmed removal survived reload')
+      }
       console.log(short?'Short code':manual?'Manual code':paste?'Pasted link':upload?'Imported QR':'QR', 'linked two standalone devices, no library before or after')
       return
     }

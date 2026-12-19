@@ -1,7 +1,7 @@
 //! Show-page actions share one ordering for pointer and remote navigation.
 use super::*;
 use crate::{NAVY, PERIWINKLE, nav_icon};
-use gpui::{FontWeight, ObjectFit, StyledImage, div, img, prelude::*, px, rgb};
+use gpui::{FontWeight, div, prelude::*, px, rgb};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
@@ -186,10 +186,11 @@ impl Bluefin {
         };
         if self.podcasts.show.is_some() {
             let cover = if let Some(art) = self.artwork(show) {
-                img(art)
+                div()
+                    .relative()
                     .size(px(72.))
-                    .rounded_lg()
-                    .object_fit(ObjectFit::Contain)
+                    .flex_none()
+                    .child(crate::cinema::fitted(art, 72., 72., 8.))
                     .into_any_element()
             } else {
                 div()

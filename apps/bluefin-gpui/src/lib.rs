@@ -1852,14 +1852,19 @@ impl Bluefin {
                     if let Some(art) = artwork {
                         cover = cover.bg(rgba((PERIWINKLE << 8) | 28));
                         if artist {
-                            cover = cover.rounded_full().child(
-                                img(art)
-                                    .size_full()
-                                    .rounded_full()
-                                    .object_fit(ObjectFit::Cover),
-                            );
+                            cover = cover
+                                .rounded_full()
+                                .when_some(cinema::marks::cutout_background(&art), |d, color| {
+                                    d.bg(rgb(color))
+                                })
+                                .child(
+                                    img(art)
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                );
                         } else {
-                            cover = cover.child(cinema::marks::card(art, width, height, 17.));
+                            cover = cover.child(cinema::fitted(art, width, height, 17.));
                         }
                     } else {
                         cover = cover
@@ -3070,7 +3075,7 @@ impl Bluefin {
                         .flex_none()
                         .w(px(width))
                         .h(px(height))
-                        .child(cinema::marks::card(art, width, height, 6.)),
+                        .child(cinema::fitted(art, width, height, 6.)),
                 );
             } else {
                 row = row.child(
