@@ -80,12 +80,28 @@ fn palette() -> &'static [Pigment; 159] {
     })
 }
 
+fn family(i: usize) -> usize {
+    // Keep nearly identical shades together when alternating fields on reload.
+    static FAMILIES: std::sync::OnceLock<[u8; 159]> = std::sync::OnceLock::new();
+    let groups = FAMILIES.get_or_init(|| {
+        let mut groups = [0; 159];
+        for (i, &p) in palette().iter().enumerate() {
+            groups[i] = (0..i)
+                .find(|&j| p.distance(palette()[j]) < 0.05 * 0.05)
+                .map_or((i % 2) as u8, |j| groups[j]);
+        }
+        groups
+    });
+    groups[i] as usize
+}
+
 // Preserve the dictionary's harmonies. Match ink to one member, and choose
 // a different member of that same combination as the backing. An unreadable
 // pairing costs more than moving to the next nearest match for the ink.
 struct Rotation {
     turn: u32,
     serial: u32,
+    last: Option<Pigment>,
     used: [u32; 159],
     order: std::collections::VecDeque<(u64, usize)>,
     assigned: std::collections::HashMap<(u64, usize), u32>,
@@ -110,6 +126,7 @@ impl Rotation {
         Self {
             turn,
             serial: 0,
+            last: None,
             used: [0; 159],
             order: Default::default(),
             assigned: Default::default(),
@@ -176,9 +193,9 @@ impl Rotation {
                 }
             }
             readability[i] = quality;
-            highest[i % 2] = highest[i % 2].max(quality);
+            highest[family(i)] = highest[family(i)].max(quality);
             let mut score = 3. * cost[i]
-                + (4.5 - quality) * 0.11
+                + (4.5 - quality) * 0.32
                 + (p.lab[0] - if dark { 0.36 } else { 0.836 }).powi(2) * 0.32
                 + (chroma - 0.087).abs() * 0.20;
             if neutral {
@@ -200,17 +217,31 @@ impl Rotation {
         }
         // Exhaust suitable unused colors first. Prefer the other half of the
         // palette on the next unlock. When exhausted, recycle the oldest field.
+        // Keep flat lettering near maximum contrast. Multicolor logos can
+        // have competing outlines and fills. Allow several readable options
+        // per family so one such logo cannot consume its neighbor's only hue.
+        let floor = highest.map(|q| if q >= 4.49 { q - 0.1 } else { q * 0.83 });
         let mut best = (u32::MAX, u32::MAX, f32::INFINITY, 0usize);
         for (i, &score) in scores.iter().enumerate() {
-            if !score.is_finite() || readability[i] + 0.12 < highest[i % 2] {
+            if !score.is_finite() || readability[i] < floor[family(i)] {
                 continue;
             }
-            let rank = (self.used[i], (i as u32 ^ self.turn) & 1, score, i);
+            // Avoid consecutive near-duplicates even when their RGB differs.
+            let near = self
+                .last
+                .is_some_and(|p| p.distance(colors[i]) < 0.085 * 0.085);
+            let rank = (
+                self.used[i],
+                (family(i) as u32 ^ self.turn) & 1,
+                score + if near { 0.38 } else { 0. },
+                i,
+            );
             if rank < best {
                 best = rank;
             }
         }
         self.serial = self.serial.saturating_add(1);
+        self.last = Some(colors[best.3]);
         self.used[best.3] = self.serial;
         SWATCHES[best.3]
     }
@@ -526,6 +557,30 @@ mod tests {
             COMBINATIONS.iter().any(|g| g.contains(&158)
                 && g.iter().any(|&v| v != END && SWATCHES[v as usize] == field))
         );
+    }
+
+    #[test]
+    fn neighboring_multicolored_marks_rotate_together() {
+        let mark = |counts: [usize; 3]| {
+            let mut pixels = vec![0; 4];
+            for (tone, count) in [[0, 207, 255, 255], [183, 92, 32, 255], [31, 34, 212, 255]]
+                .into_iter()
+                .zip(counts)
+            {
+                pixels.extend(tone.repeat(count));
+            }
+            sample(&pixels)
+        };
+        let pair = [mark([41, 28, 31]), mark([30, 69, 1])];
+        let mut previous = [0; 2];
+        for turn in 0..16 {
+            let mut session = Rotation::new(turn);
+            let fields = pair.map(|m| session.select(&m, None));
+            assert_ne!(fields[0], fields[1]);
+            assert_ne!(fields[0], previous[0]);
+            assert_ne!(fields[1], previous[1]);
+            previous = fields;
+        }
     }
 
     #[test]
