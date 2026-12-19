@@ -109,6 +109,17 @@ fn position(point: Point<Pixels>, side: bool) -> f32 {
     if side { point.y.into() } else { point.x.into() }
 }
 
+// A slightly underdamped lens leads the selection, then settles. Time is
+// sampled directly, so a missed frame doesn't delay the next input.
+const FLIGHT_MS: f32 = 255.;
+fn flight(t: f32) -> f32 {
+    if t >= 1. {
+        return 1.;
+    }
+    let u = t.max(0.) * 6.25;
+    1. - (-u).exp() * (u.cos() + u.sin())
+}
+
 impl Strip {
     pub(super) fn reset(&mut self) {
         *self = Self::default()
@@ -308,7 +319,14 @@ impl Bluefin {
             {
                 p.cancelled = true;
             }
-            if phase != TouchPhase::Cancelled && !strip.press.is_some_and(|p| p.cancelled) {
+            // A busy frame can deliver a queued up-event after the hold
+            // deadline. Only lift on a timer or movement, never on release
+            // of an otherwise stationary tap.
+            let tap = phase == TouchPhase::Ended
+                && strip
+                    .press
+                    .is_some_and(|p| !p.sliding && !p.lifted && (local - p.start).abs() <= 7.);
+            if !tap && phase != TouchPhase::Cancelled && !strip.press.is_some_and(|p| p.cancelled) {
                 strip.update(local, stride, self.order.len());
             }
             if phase != TouchPhase::Moved {
@@ -451,7 +469,7 @@ impl Bluefin {
                 .map(|i| {
                     let from = i as f32;
                     let visible = strip.focus.map_or(from, |(start, previous)| {
-                        previous + (from - previous) * motion::ease(((now - start) / 155.) as f32)
+                        previous + (from - previous) * flight((now - start) as f32 / FLIGHT_MS)
                     });
                     (now, visible)
                 });
@@ -471,34 +489,61 @@ impl Bluefin {
             && lifted.is_none_or(|p| p.destination != active)
         {
             let mut at = strip.shift.at(active, now);
+            let mut spread = 0.;
             if let Some((start, from)) = strip.focus {
-                let t = (now - start) as f32 / 155.;
+                let t = (now - start) as f32 / FLIGHT_MS;
                 if !reduce && t < 1. && (at - from).abs() < slots as f32 && lifted.is_none() {
-                    at = from + (at - from) * motion::ease(t);
+                    let progress = flight(t);
+                    if self.preferences.glass {
+                        // Stretch along the direction of travel. Only the
+                        // lens deforms. Labels and hit areas stay stationary.
+                        spread = (at - from).abs().min(1.5) * (progress * (1. - progress)) * 0.68;
+                    }
+                    at = from + (at - from) * progress;
                     w.request_animation_frame();
                 } else {
                     strip.focus = None;
                 }
             }
+            let pressed = !reduce
+                && self.preferences.glass
+                && strip
+                    .press
+                    .is_some_and(|p| p.index == active && !p.sliding && !p.lifted && !p.cancelled);
+            if pressed {
+                spread += 0.055;
+            }
+            let lens = place(div().absolute().px(px(1.5)), at - origin - spread * 0.5);
+            let lens = if side {
+                lens.h(px(stride * (1. + spread) - 3.))
+            } else {
+                lens.w(gpui::relative((1. + spread) / slots as f32))
+            };
             viewport = viewport.child(
-                place(div().absolute().px(px(1.5)), at - origin).child(
+                lens.child(
                     div()
                         .size_full()
                         .relative()
                         .rounded_full()
                         .overflow_hidden()
-                        .bg(rgb(PERIWINKLE))
-                        .child(texture::layer(&self.selection, 1000.))
                         .when(self.preferences.glass, |d| {
-                            d.child(material::glass(1000., ink, true))
+                            if spread.abs() > 0.001 {
+                                d.child(material::glass(1000., ink, true))
+                            } else {
+                                d.child(material::rim(1000., ink, true))
+                            }
                         })
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded_full()
-                                .bg(rgba(0xd4deff80)),
-                        ),
+                        .when(!self.preferences.glass, |d| {
+                            d.bg(rgb(PERIWINKLE))
+                                .child(texture::layer(&self.selection, 1000.))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .inset_0()
+                                        .rounded_full()
+                                        .bg(rgba(0xd4deff80)),
+                                )
+                        }),
                 ),
             );
         }
@@ -516,7 +561,15 @@ impl Bluefin {
                 continue;
             }
             let selected = Entry::Page(tab) == current;
-            let color = if selected || dragging { NAVY } else { ink };
+            let touching = self.preferences.glass
+                && strip
+                    .press
+                    .is_some_and(|p| p.index == i && !p.sliding && !p.lifted && !p.cancelled);
+            let color = if (selected || dragging) && !self.preferences.glass {
+                NAVY
+            } else {
+                ink
+            };
             let item = div()
                 .id(("destination", i))
                 .cursor_pointer()
@@ -531,7 +584,14 @@ impl Bluefin {
                         .gap(px(if nav.compact { 10. } else { 14. }))
                 })
                 .when(!side, |d| d.flex_col().justify_center().gap_1())
-                .when(dragging, |d| {
+                .when(touching, |d| {
+                    d.bg(rgba(0xffffff29))
+                        .when(!selected, |d| d.child(material::rim(1000., ink, true)))
+                })
+                .when(dragging && self.preferences.glass, |d| {
+                    d.child(material::glass(1000., ink, true))
+                })
+                .when(dragging && !self.preferences.glass, |d| {
                     d.bg(linear_gradient(
                         152.,
                         linear_color_stop(rgb(material::PAPER), 0.),
@@ -540,8 +600,8 @@ impl Bluefin {
                     .border_1()
                     .border_color(rgb(material::PAPER))
                 })
-                .when(!selected && !dragging, |d| {
-                    d.hover(|d| d.bg(rgba((ink << 8) | 24)))
+                .when(!selected && !dragging && !touching, |d| {
+                    d.hover(|d| d.bg(rgba(0xffffff16)))
                 })
                 .text_color(rgb(color))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -645,6 +705,15 @@ impl Bluefin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selection_lifts_then_settles_without_a_frame_counter() {
+        assert_eq!(flight(0.), 0.);
+        assert!(flight(0.25) > 0.75);
+        assert!((1.0..1.05).contains(&flight(0.5)));
+        assert_eq!(flight(1.), 1.);
+        assert_eq!(flight(2.), 1.);
+    }
+
     fn started() -> Strip {
         let now = motion::now();
         Strip {

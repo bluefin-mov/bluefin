@@ -248,7 +248,9 @@ impl Bluefin {
             .flex()
             .flex_none()
             .rounded_full()
-            .bg(rgba((ink << 8) | 15))
+            .relative()
+            .when(self.preferences.glass, |d| d.child(material::rim(1000., ink, false)))
+            .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 15)))
             .p(px(2.));
         for (m, s) in [(1, "1"), (2, "2"), (3, "All")] {
             let items = deck.lines.clone();
@@ -271,7 +273,13 @@ impl Bluefin {
                     .h(px(40.))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(mode == m, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
+                    .relative()
+                    .when(mode == m && self.preferences.glass, |d| {
+                        d.child(material::rim(1000., ink, true))
+                    })
+                    .when(mode == m && !self.preferences.glass, |d| {
+                        d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
+                    })
                     .child(s)
                     .on_click(cx.listener(move |ui, _, _, cx| {
                         if m == 3 && page == Shelf::Live {

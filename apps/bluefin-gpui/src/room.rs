@@ -1356,7 +1356,11 @@ impl Bluefin {
                     .h(px(36.))
                     .rounded_full()
                     .text_sm()
-                    .bg(rgba(0x151e2bee))
+                    .relative()
+                    .when(self.preferences.glass, |d| {
+                        d.child(material::navigation(1000., SILVER))
+                    })
+                    .when(!self.preferences.glass, |d| d.bg(rgba(0x151e2bee)))
                     .text_color(rgb(if lines { self.room.color() } else { SILVER }))
                     .child(if lines {
                         "Scanlines on"
@@ -1381,7 +1385,11 @@ impl Bluefin {
                     .h(px(36.))
                     .rounded_full()
                     .text_sm()
-                    .bg(rgba(0x151e2bee))
+                    .relative()
+                    .when(self.preferences.glass, |d| {
+                        d.child(material::navigation(1000., SILVER))
+                    })
+                    .when(!self.preferences.glass, |d| d.bg(rgba(0x151e2bee)))
                     .text_color(rgb(if curved { self.room.color() } else { SILVER }))
                     .child(if curved { "Curve on" } else { "Curve off" })
                     .on_click(cx.listener(|ui, _, _, cx| {
@@ -1401,7 +1409,11 @@ impl Bluefin {
                     .h(px(36.))
                     .rounded_full()
                     .text_sm()
-                    .bg(rgba(0x151e2bee))
+                    .relative()
+                    .when(self.preferences.glass, |d| {
+                        d.child(material::navigation(1000., SILVER))
+                    })
+                    .when(!self.preferences.glass, |d| d.bg(rgba(0x151e2bee)))
                     .child("Auto")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.room.manual = false;
@@ -1434,7 +1446,11 @@ impl Bluefin {
                     .flex()
                     .items_center()
                     .rounded_full()
-                    .bg(rgb(NAVY))
+                    .relative()
+                    .when(self.preferences.glass, |d| {
+                        d.child(material::navigation(1000., SILVER))
+                    })
+                    .when(!self.preferences.glass, |d| d.bg(rgb(NAVY)))
                     .child("Back to TV")
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let _ = video.remove_attribute("data-native-player");

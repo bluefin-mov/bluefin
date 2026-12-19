@@ -107,16 +107,26 @@ impl Music {
             .when(label.is_some(), |d| d.px_2())
             .border_1()
             .border_color(rgba(0))
-            .when(matches!(kind, Collapse | Info), |d| {
+            .when(self.glass && matches!(kind, Collapse | Info), |d| {
+                d.child(crate::material::navigation(1000., PAPER))
+            })
+            .when(!self.glass && matches!(kind, Collapse | Info), |d| {
                 d.bg(rgba(0x081523cc)).border_color(rgba(0xc1d4fe24))
             })
-            .when(selected, |d| d.bg(rgba(0xb1baf029)))
+            .when(selected && !self.glass, |d| d.bg(rgba(0xb1baf029)))
+            .when(selected && self.glass, |d| {
+                d.child(crate::material::rim(1000., PAPER, true))
+            })
             .when(self.focus == Some(kind), |d| {
-                d.border_color(rgb(PAPER)).bg(rgba(0xb1baf048))
+                d.border_color(rgb(PAPER))
+                    .when(!self.glass, |d| d.bg(rgba(0xb1baf048)))
             })
             .text_color(rgb(ink))
             .cursor_pointer()
-            .hover(|d| d.bg(rgba(0xb1baf033)))
+            .hover(|d| d.bg(rgba(0xffffff19)))
+            .when(self.glass, |d| {
+                d.active(|d| d.bg(rgba(0xffffff2e)).border_color(rgba(0xffffff9a)))
+            })
             .child(glyph(path, if jump { dim * 0.68 } else { size }, solid).text_color(rgb(ink)))
             .when(jump, |d| {
                 d.child(
@@ -400,9 +410,15 @@ impl Music {
             .w_full()
             .p_1()
             .rounded_full()
-            .border_1()
-            .border_color(rgba(0xa3b3d433))
-            .bg(rgba(0x051222cb))
+            .relative()
+            .when(self.glass, |d| {
+                d.child(crate::material::navigation(1000., PAPER))
+            })
+            .when(!self.glass, |d| {
+                d.border_1()
+                    .border_color(rgba(0xa3b3d433))
+                    .bg(rgba(0x051222cb))
+            })
             .child(self.button(Favorite, small, false, cx))
             .child(self.button(Sing, small, false, cx));
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -531,10 +547,14 @@ impl Music {
                 .flex_none()
                 .rounded(px(18.))
                 .p_3()
-                .bg(rgba(0x05122290))
+                .relative()
+                .when(self.glass, |d| {
+                    d.child(crate::material::navigation(18., PAPER))
+                })
+                .when(!self.glass, |d| d.bg(rgba(0x05122290)))
                 .child(queue)
         } else if self.info {
-            div().size(px(side)).p_3().flex_none().rounded(px(18.)).bg(rgba(0x05122290))
+            div().size(px(side)).p_3().flex_none().rounded(px(18.)).relative().when(self.glass, |d| d.child(crate::material::navigation(18., PAPER))).when(!self.glass, |d| d.bg(rgba(0x05122290)))
                 .child(div().id("track-details").size_full().overflow_y_scroll().flex().flex_col()
                     .text_center().gap_2().text_sm()
                     .child(div().font_weight(FontWeight::BOLD).child(tile.source_title.clone()))
@@ -651,9 +671,14 @@ impl Music {
             .h(px(62.))
             .px_2()
             .rounded(px(20.))
-            .bg(wash(130., 0x26364c, 0x0a192c))
-            .border_1()
-            .border_color(rgba(0xa3b3d438))
+            .when(self.glass, |d| {
+                d.child(crate::material::navigation(20., PAPER))
+            })
+            .when(!self.glass, |d| {
+                d.bg(wash(130., 0x26364c, 0x0a192c))
+                    .border_1()
+                    .border_color(rgba(0xa3b3d438))
+            })
             .text_color(rgb(PAPER))
             .child(label)
             .when(width >= 560., |d| {

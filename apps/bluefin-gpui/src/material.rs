@@ -1,5 +1,5 @@
-//! The wgpu renderer composites tinted lenses before their text and icons.
-//! Other backends retain a legible, translucent material.
+//! Clear controls share a neutral rim. The renderer samples the scene before
+//! the label is painted, so the refraction cannot distort text or hit targets.
 use super::*;
 use gpui::relative;
 
@@ -20,81 +20,95 @@ pub(super) fn gradient(
 }
 
 pub(super) fn glass(radius: f32, ink: u32, selected: bool) -> gpui::Div {
-    let (tint, alpha) = if selected {
-        (PERIWINKLE, 151)
-    } else if ink == NAVY {
-        (SILVER, 59)
-    } else {
-        (SILVER, 20)
-    };
-    let color = rgba((tint << 8) | alpha);
     let pane = div().absolute().inset_0().rounded(px(radius));
-    // On a tile-based GPU each backdrop copy can end a render pass. A
-    // translucent gradient keeps web controls in the current quad batch.
-    #[cfg(target_family = "wasm")]
-    return pane
-        .border_1()
-        .border_color(rgba(((if ink == NAVY { NAVY } else { PAPER }) << 8) | 46))
-        .bg(linear_gradient(
-            154.,
-            linear_color_stop(rgba((tint << 8) | (alpha + 36)), 0.),
-            linear_color_stop(color, 0.78),
-        ));
-    #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
-    return lens(pane, radius, color);
-    #[cfg(target_os = "tvos")]
-    pane.border_1()
-        .border_color(rgba((SILVER << 8) | 75))
-        .bg(gradient(158., tint, alpha, alpha / 3, 0., 1.))
-}
-
-// One backdrop per bar. Labels, icons and the moving selection are painted
-// afterwards, so they stay sharp and never trigger a copy for each tab.
-// On surfaces without copy support the same quad is a translucent tint.
-pub(super) fn navigation(radius: f32, ink: u32) -> gpui::Div {
-    #[cfg(target_os = "tvos")]
-    return glass(radius, ink, false);
     #[cfg(not(target_os = "tvos"))]
-    {
-        let light = ink == NAVY;
-        let tint = if light {
-            (PAPER << 8) | 174
-        } else {
-            (NAVY << 8) | 148
-        };
-        let pane = div().absolute().inset_0().rounded(px(radius));
-        lens(pane, radius, rgba(tint)).child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(radius))
-                .border_1()
-                .border_color(rgba((SILVER << 8) | 32))
-                .bg(linear_gradient(
-                    149.,
-                    linear_color_stop(rgba((PAPER << 8) | 23), 0.),
-                    linear_color_stop(rgba((SILVER << 8) | 5), 1.),
-                )),
-        )
-    }
-}
-
-#[cfg(not(target_os = "tvos"))]
-fn lens(pane: gpui::Div, radius: f32, color: gpui::Rgba) -> gpui::Div {
-    pane.child(
+    let pane = pane.child(
         gpui::canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
                 let r = px(radius)
                     .min(bounds.size.width * 0.5)
                     .min(bounds.size.height * 0.5);
-                let bg = gpui::Background::glass(color, window.scale_factor());
+                // Keep the marker nonzero for GPUI culling. The color only
+                // identifies the foreground polarity for contrast adaptation.
+                let marker = rgba(if ink == NAVY { 0xffffff01 } else { 0x00000001 });
+                let bg = gpui::Background::glass(marker, window.scale_factor());
                 window.paint_quad(gpui::fill(bounds, bg).corner_radii(gpui::Corners::all(r)));
             },
         )
         .absolute()
         .inset_0(),
-    )
+    );
+    pane.child(rim(radius, ink, selected))
+}
+
+// Nested controls share their group's refracted image. Only the raised
+// perimeter is drawn again, with no extra render pass per icon.
+pub(super) fn rim(radius: f32, ink: u32, selected: bool) -> gpui::Div {
+    let edge = if ink == NAVY { 0 } else { 0xffffff00 };
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .border_1()
+        .border_color(rgba(edge | if selected { 108 } else { 31 }))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba(0xffffff00 | if selected { 38 } else { 14 }), 0.),
+            linear_color_stop(rgba(0xffffff00), if selected { 0.30 } else { 0.13 }),
+        ))
+}
+
+pub(super) fn navigation(radius: f32, ink: u32) -> gpui::Div {
+    glass(radius, ink, false)
+}
+
+// A media dock sits above a native video or a separate room canvas.
+// Encode its rounded edge as displacement vectors, never as a color layer.
+// Only geometry enters this function. The browser samples its own backdrop.
+#[cfg(any(target_family = "wasm", test))]
+pub(super) fn displacement(width: u32, height: u32, radius: f32) -> Vec<u8> {
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    let half = (width as f32 * 0.5, height as f32 * 0.5);
+    let bevel = (radius * 0.68).min(6.);
+    for y in 0..height {
+        for x in 0..width {
+            let (x, y) = (x as f32 + 0.5 - half.0, y as f32 + 0.5 - half.1);
+            let dx = (x.abs() - half.0 + radius).max(0.);
+            let dy = (y.abs() - half.1 + radius).max(0.);
+            let len = (dx * dx + dy * dy).sqrt();
+            let slope = (1. - (radius - len) / (bevel * 0.88)).clamp(0., 1.);
+            let sine = 0.995 * slope * slope * (3. - 2. * slope);
+            let transmitted = sine / 1.48;
+            let bend = sine * (1. - transmitted * transmitted).sqrt()
+                - (1. - sine * sine).sqrt() * transmitted;
+            let channel = |v: f32| (127.5 - 150. * bend * v / len.max(0.001)).round() as u8;
+            pixels.extend([channel(x.signum() * dx), channel(y.signum() * dy), 0, 255]);
+        }
+    }
+    pixels
+}
+
+#[test]
+fn dock_lens_has_a_stationary_center_and_symmetric_inward_edges() {
+    for (w, h, r) in [(192, 76, 14.), (52, 24, 12.)] {
+        let map = displacement(w, h, r);
+        let pixel = |x, y, channel: usize| map[((y * w + x) * 4) as usize + channel];
+        assert_eq!(pixel(w / 2, h / 2, 0), 128);
+        assert_eq!(pixel(w / 2, h / 2, 1), 128);
+        assert!(pixel(0, h / 2, 0) > 188 && pixel(w - 1, h / 2, 0) < 67);
+        // The optical center falls between two texels on an even grid.
+        // At a semicircular cap their vertical components must cancel.
+        for (x, y) in [(0, h / 2), (2, h / 2), (w / 2, 0)] {
+            let mirror = |channel| {
+                u16::from(pixel(x, y, channel)) + u16::from(pixel(w - x - 1, h - y - 1, channel))
+            };
+            assert!((255..=256).contains(&mirror(0)));
+            assert!((255..=256).contains(&mirror(1)));
+        }
+        assert!(pixel(w / 2, 0, 1) > 188 && pixel(w / 2, h - 1, 1) < 67);
+        assert!(pixel(0, h / 2, 0) > pixel(2, h / 2, 0));
+    }
 }
 
 pub(super) fn progress(t: &Tile) -> Option<f32> {
@@ -174,26 +188,20 @@ pub(super) fn moving_glass(radius: f32, ink: u32, offset: f32, cx: &App) -> gpui
     } else {
         (offset / 96.).sin()
     };
-    let edge = rgba((PAPER << 8) | (28. + 16. * phase) as u32);
-    // At rest the header sits over an empty margin. Only copy its
-    // backdrop once content actually passes under the floating group.
-    let pane = if offset.abs() > 0.5 {
+    // The resting header sits on the page margin. Sample the frame only
+    // after scrolling has carried artwork underneath the bar.
+    let group = if offset.abs() > 0.5 {
         navigation(radius, ink)
     } else {
-        glass(radius, ink, false)
+        rim(radius, ink, false)
     };
-    pane.child(
+    group.child(
         div()
             .absolute()
             .inset_0()
             .rounded(px(radius))
             .border_1()
-            .border_color(edge)
-            .bg(linear_gradient(
-                146. + 44. * phase,
-                linear_color_stop(rgba((SILVER << 8) | 28), 0.),
-                linear_color_stop(rgba(SILVER << 8), 0.74),
-            )),
+            .border_color(rgba(0xffffff00 | (32. + 20. * phase) as u32)),
     )
 }
 

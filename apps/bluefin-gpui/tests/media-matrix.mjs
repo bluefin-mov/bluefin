@@ -141,6 +141,18 @@ async function exercise(page, name, shot) {
         }
       }
       await ready.waitFor({ timeout: 18000 })
+      if (await room.evaluate(r => r.hasAttribute('data-glass'))) {
+        const optics = await room.evaluate(r => {
+          const controls = r.querySelectorAll('.head .group, .deck, .bar button')
+          return {
+            maps: r.querySelectorAll('feDisplacementMap').length,
+            fills: [...new Set([...controls].filter(el => el.offsetWidth)
+              .map(el => getComputedStyle(el).backgroundColor))],
+          }
+        })
+        assert.deepEqual(optics.fills, ['rgba(0, 0, 0, 0)'], 'Player glass has a color fill')
+        assert.equal(optics.maps, 2, 'Expected separate pill and deck refraction maps')
+      }
       if (await page.evaluate(() => document.fullscreenEnabled && matchMedia('(any-pointer: coarse)').matches)) {
         assert(await decoder.evaluate(v => document.fullscreenElement === document.documentElement &&
           v.hasAttribute('data-tv-fullscreen')), 'Channel or movie tap lost its fullscreen activation')

@@ -55,12 +55,14 @@ pub fn preferences() -> Result<Availability, String> {
         .flatten()
         .as_deref()
         == Some("true");
-    prefs.glass = store
-        .get_item("bluefin.gpui.glass")
-        .ok()
-        .flatten()
-        .as_deref()
-        != Some("false");
+    prefs.glass = sync_glass(
+        store
+            .get_item("bluefin.gpui.glass")
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some("false"),
+    );
     prefs.top_bar = match store
         .get_item("bluefin.gpui.topBar")
         .ok()
@@ -952,12 +954,34 @@ pub fn save_skip_holidays(enabled: bool) -> Result<(), String> {
     )
 }
 
+fn sync_glass(enabled: bool) -> bool {
+    let Some(window) = web_sys::window() else {
+        return enabled;
+    };
+    let glass = enabled
+        && !window
+            .match_media("(prefers-reduced-transparency: reduce), (prefers-contrast: more)")
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.matches());
+    if let Some(body) = window.document().and_then(|d| d.body()) {
+        if glass {
+            let _ = body.remove_attribute("data-opaque");
+        } else {
+            let _ = body.set_attribute("data-opaque", "");
+        }
+    }
+    glass
+}
+
 pub fn save_glass(enabled: bool) -> Result<(), String> {
     remember(
         "bluefin.gpui.glass",
         if enabled { "true" } else { "false" },
         "Couldn’t save the glass preference.",
-    )
+    )?;
+    sync_glass(enabled);
+    Ok(())
 }
 
 pub fn save_top_bar(top: bool) -> Result<(), String> {

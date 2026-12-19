@@ -6,6 +6,7 @@ pub(crate) mod art;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Stage {
     pub full_screen: bool,
+    pub(super) ink: u32,
     pub(super) bleed: f32,
     pub(super) guide_insets: Option<(f32, f32)>,
     stacked: bool,
@@ -46,6 +47,7 @@ impl Stage {
         let width = (w - 2. * inset - 16. - sidebar).max(1.);
         Self {
             full_screen: false,
+            ink: material::PAPER,
             bleed: 0.,
             guide_insets: None,
             stacked: w <= h || width < 486.,
@@ -738,6 +740,9 @@ impl Bluefin {
             && !summary.is_empty()
             && summary != meta
             && t.category != "Episode";
+        // Flat buttons share the page surface. Only controls with actual
+        // artwork behind them need to interrupt a render pass for a copy.
+        let page_ink = (separate || !video).then_some(stage.ink);
         let primary = self
             .action_pill(
                 "feature-start",
@@ -745,6 +750,7 @@ impl Bluefin {
                 Some(action),
                 focus == Some(0),
                 tight,
+                page_ink,
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if detail {
@@ -770,12 +776,19 @@ impl Bluefin {
         }
         if !detail && !listing {
             actions = actions.child(
-                self.action_pill("feature-info", "Details", None, focus == Some(1), tight)
-                    .when(separate, |d| d.flex_1())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_target(&info, true, cx);
-                        this.changed(cx);
-                    })),
+                self.action_pill(
+                    "feature-info",
+                    "Details",
+                    None,
+                    focus == Some(1),
+                    tight,
+                    page_ink,
+                )
+                .when(separate, |d| d.flex_1())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_target(&info, true, cx);
+                    this.changed(cx);
+                })),
             );
             if self.television && self.shelf != Shelf::Home {
                 actions = actions.child(
@@ -789,6 +802,7 @@ impl Bluefin {
                         None,
                         focus == Some(2),
                         tight,
+                        page_ink,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.all_titles = true;
@@ -806,6 +820,7 @@ impl Bluefin {
                     Some(Action::Browse),
                     focus == Some(1),
                     tight,
+                    page_ink,
                 )
                 .when(separate, |d| d.flex_1())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -828,6 +843,7 @@ impl Bluefin {
                     None,
                     focus == Some(1),
                     tight,
+                    page_ink,
                 )
                 .on_click(move |_, _, cx| cx.open_url(&url)),
             );
@@ -932,6 +948,7 @@ impl Bluefin {
                             "From My Library"
                         },
                         material::progress(t),
+                        self.preferences.glass,
                     ))
                 },
             )
@@ -1037,20 +1054,23 @@ impl Bluefin {
             .when_some(logo_load, |d, layer| d.child(layer))
             .child(copy)
             .when_some(context.filter(|_| video), |d, title| d.child(
-                div().absolute().top(px(12.)).left(px(16.)).child(home::badge(t, title, progress))
+                div().absolute().top(px(12.)).left(px(16.)).child(home::badge(t, title, progress, self.preferences.glass))
             ))
             .when(carousel, |d| {
                 let mut controls = div().absolute()
                     .when(separate || !video && stage.stacked, |d| d.top(px(((frame.art_height - 44.) * 0.5).max(0.))).left(px(5.)).right(px(5.)).justify_between())
                     .when(!separate && (video || !stage.stacked), |d| d.bottom(px(arrow_bottom)).right(px(inset))
-                        .rounded_full().bg(rgba((NAVY<<8)|161)).px_1()
+                        .rounded_full().when(!self.preferences.glass,|d| d.bg(rgba((NAVY<<8)|161))).px_1()
                         .when(self.preferences.glass, |d| d.child(material::glass(1000., SILVER, false))))
                     .flex().items_center();
                 for (id, forward, path) in [("previous-feature", false, "M15 5 8 12l7 7"), ("next-feature", true, "M9 5l7 7-7 7")] {
                     controls = controls.child(div().id(id).size(px(44.)).flex().items_center()
                         .justify_center().rounded_full().cursor_pointer()
-                        .when(separate || !video && stage.stacked, |d| d.child(div().absolute().inset(px(5.)).rounded_full().bg(rgba((NAVY<<8)|123))))
-                        .hover(|d| d.bg(rgba((NAVY << 8) | 175)))
+                        .relative()
+                        .when(separate || !video && stage.stacked, |d| d.child(div().absolute().inset(px(5.)).rounded_full()
+                            .when(self.preferences.glass,|d| d.child(material::rim(1000., SILVER, false)))
+                            .when(!self.preferences.glass,|d| d.bg(rgba((NAVY<<8)|123)))))
+                        .hover(|d| d.bg(rgba(0xffffff18)))
                         .child(gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(19.)).text_color(rgb(material::PAPER)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.rotate_feature(forward);
@@ -1069,12 +1089,19 @@ impl Bluefin {
         action: Option<Action>,
         focused: bool,
         tight: bool,
+        page_ink: Option<u32>,
     ) -> gpui::Stateful<gpui::Div> {
         let bright = focused
             || !self.television
                 && action.is_some()
                 && (self.in_menu || self.rail_focus.is_some() && self.detail.is_none());
-        let ink = if bright { NAVY } else { material::PAPER };
+        let ink = if self.preferences.glass {
+            page_ink.unwrap_or(material::PAPER)
+        } else if bright {
+            NAVY
+        } else {
+            material::PAPER
+        };
         div()
             .id(id)
             .relative()
@@ -1089,26 +1116,29 @@ impl Bluefin {
             .px(px(if tight { 15. } else { 24. }))
             .text_size(px(if tight { 15. } else { 18. }))
             .font_weight(FontWeight::BOLD)
-            .bg(if bright {
-                rgb(PERIWINKLE)
-            } else {
-                rgba((NAVY << 8) | 208)
+            .when(!self.preferences.glass, |d| {
+                d.bg(if bright {
+                    rgb(PERIWINKLE)
+                } else {
+                    rgba((NAVY << 8) | 208)
+                })
             })
             .text_color(rgb(ink))
-            .when(bright, |d| {
+            .when(bright && !self.preferences.glass, |d| {
                 d.child(texture::layer(
                     &self.selection,
                     if tight { 20. } else { 24. },
                 ))
             })
             .when(self.preferences.glass, |d| {
-                d.child(material::glass(
-                    if tight { 20. } else { 24. },
-                    SILVER,
-                    bright,
-                ))
+                let radius = if tight { 20. } else { 24. };
+                d.child(if page_ink.is_some() {
+                    material::rim(radius, ink, bright)
+                } else {
+                    material::glass(radius, ink, bright)
+                })
             })
-            .when(bright, |d| {
+            .when(bright && !self.preferences.glass, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -1117,7 +1147,10 @@ impl Bluefin {
                         .bg(rgba(0xe3e8ffaf)),
                 )
             })
-            .when(focused, |d| d.border_2().border_color(rgb(material::PAPER)))
+            .when(
+                focused && (!self.preferences.glass || self.television),
+                |d| d.border_2().border_color(rgb(ink)),
+            )
             .hover(|s| s.opacity(0.91))
             .active(|s| s.opacity(0.72))
             .when_some(action, |d, kind| {

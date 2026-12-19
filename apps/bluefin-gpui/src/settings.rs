@@ -1963,7 +1963,11 @@ impl Bluefin {
                 || self.settings.page == Page::Sources && !matches!(&row.op, Some(Op::Back));
             let switch = matches!(&row.op, Some(Op::ToggleGlass | Op::ToggleNav));
             let badge = hub.then(|| setting_icon(row.op.as_ref()));
-            let front = if active { NAVY } else { ink };
+            let front = if active && !self.preferences.glass {
+                NAVY
+            } else {
+                ink
+            };
             let back = matches!(row.op, Some(Op::Back));
             let mut cell = div()
                 .id(("setting", i))
@@ -1988,14 +1992,18 @@ impl Bluefin {
                         .pr(px(if switch { 76. } else { 42. }))
                         .py(px(10.))
                 })
-                .bg(rgba((ink << 8) | if back { 0 } else { 17 }))
-                .when(primary || active, |d| {
-                    d.bg(rgb(PERIWINKLE))
-                        .text_color(rgb(NAVY))
-                        .child(texture::layer(&self.selection, 17.))
-                        .when(self.preferences.glass, |d| {
-                            d.child(material::glass(17., ink, true))
-                        })
+                .when(!self.preferences.glass, |d| {
+                    d.bg(rgba((ink << 8) | if back { 0 } else { 17 })).when(
+                        primary || active,
+                        |d| {
+                            d.bg(rgb(PERIWINKLE))
+                                .text_color(rgb(NAVY))
+                                .child(texture::layer(&self.selection, 17.))
+                        },
+                    )
+                })
+                .when(self.preferences.glass && !back, |d| {
+                    d.child(material::rim(17., ink, primary || active))
                 })
                 .child(
                     div()
@@ -2079,9 +2087,7 @@ impl Bluefin {
             if let Some(op) = row.op {
                 cell = cell
                     .cursor_pointer()
-                    .when(!primary && !active, |d| {
-                        d.hover(|s| s.bg(rgba((ink << 8) | 30)))
-                    })
+                    .when(!primary && !active, |d| d.hover(|s| s.bg(rgba(0xffffff16))))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         w.focus(&this.focus, cx);
                         this.selected = i;

@@ -311,7 +311,12 @@ impl Bluefin {
     }
 }
 
-pub(super) fn badge(t: &Tile, title: &'static str, progress: Option<f32>) -> gpui::Div {
+pub(super) fn badge(
+    t: &Tile,
+    title: &'static str,
+    progress: Option<f32>,
+    glass: bool,
+) -> gpui::Div {
     div()
         .flex_none()
         .flex()
@@ -320,9 +325,13 @@ pub(super) fn badge(t: &Tile, title: &'static str, progress: Option<f32>) -> gpu
         .rounded_full()
         .px_3()
         .py_2()
-        .bg(rgba((NAVY << 8) | 217))
-        .border_1()
-        .border_color(rgba((SILVER << 8) | 60))
+        .relative()
+        .when(glass, |d| d.child(material::navigation(1000., SILVER)))
+        .when(!glass, |d| {
+            d.bg(rgba((NAVY << 8) | 217))
+                .border_1()
+                .border_color(rgba((SILVER << 8) | 60))
+        })
         .text_color(rgb(material::PAPER))
         .font_weight(FontWeight::SEMIBOLD)
         .text_size(px(13.))
@@ -392,12 +401,18 @@ impl Bluefin {
                 .h(px(42.))
                 .rounded_full()
                 .cursor_pointer()
-                .border_1()
-                .border_color(rgba((ink << 8) | 33))
-                .bg(rgba((ink << 8) | 15))
+                .relative()
+                .when(self.preferences.glass, |d| {
+                    d.child(material::rim(1000., ink, false))
+                })
+                .when(!self.preferences.glass, |d| {
+                    d.border_1()
+                        .border_color(rgba((ink << 8) | 33))
+                        .bg(rgba((ink << 8) | 15))
+                })
                 .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .hover(|d| d.bg(rgba((ink << 8) | 35)))
+                .hover(|d| d.bg(rgba(0xffffff1a)))
                 .child(nav_icon(icon).size(px(18.)).text_color(rgb(ink)))
                 .child(title)
         };

@@ -289,12 +289,72 @@ pub(crate) fn highlight(event: &web_sys::Event) {
     }
 }
 
+// Small optical maps are generated once, on the first playback that needs
+// glass. They contain no frame data, network URLs, or per-frame work.
+fn lens_map(width: u32, height: u32, radius: f32) -> Option<String> {
+    let canvas = web_sys::window()?
+        .document()?
+        .create_element("canvas")
+        .ok()?
+        .dyn_into::<web_sys::HtmlCanvasElement>()
+        .ok()?;
+    canvas.set_width(width);
+    canvas.set_height(height);
+    let context = canvas
+        .get_context("2d")
+        .ok()??
+        .dyn_into::<web_sys::CanvasRenderingContext2d>()
+        .ok()?;
+    let pixels = crate::material::displacement(width, height, radius);
+    let data = web_sys::ImageData::new_with_u8_clamped_array_and_sh(
+        wasm_bindgen::Clamped(&pixels),
+        width,
+        height,
+    )
+    .ok()?;
+    context.put_image_data(&data, 0., 0.).ok()?;
+    canvas
+        .to_data_url()
+        .ok()
+        .filter(|s| s.starts_with("data:image/png;base64,"))
+}
+
+fn dock_lenses(root: &HtmlElement, room: bool) -> String {
+    thread_local! {
+        static MAPS: std::cell::OnceCell<[Option<String>;2]> = const {std::cell::OnceCell::new()};
+    }
+    let prefix = if room { "room" } else { "tv" };
+    let mut defs = String::from(
+        r#"<svg aria-hidden="true" width="0" height="0" style="position:absolute;pointer-events:none"><defs>"#,
+    );
+    MAPS.with(|maps| {
+        let maps = maps.get_or_init(|| [lens_map(192,76,14.), lens_map(52,24,12.)]);
+        for (map, name, scale) in [(&maps[0], "deck", 44), (&maps[1], "pill", 38)] {
+            if let Some(map) = map {
+                let id = format!("bf-{prefix}-lens-{name}");
+                defs.push_str(&format!(r#"<filter id="{id}" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+                    <feImage href="{map}" preserveAspectRatio="none" x="0" y="0" width="100%" height="100%" result="normal"/>
+                    <feDisplacementMap in="SourceGraphic" in2="normal" scale="{scale}" xChannelSelector="R" yChannelSelector="G"/>
+                </filter>"#));
+                let _ = root.style().set_property(&format!("--bf-lens-{name}"), &format!("url(#{id})"));
+            }
+        }
+    });
+    defs.push_str("</defs></svg>");
+    defs
+}
+
 pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
     let glass = super::store()
         .ok()
         .and_then(|s| s.get_item("bluefin.gpui.glass").ok().flatten())
         .as_deref()
         != Some("false");
+    let glass = glass
+        && !root
+            .owner_document()
+            .and_then(|d| d.body())
+            .is_some_and(|b| b.has_attribute("data-opaque"));
     flag(root, "data-glass", glass);
     let mut transport = include_str!("../assets/transport.html").to_owned();
     if room {
@@ -302,9 +362,14 @@ pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
             .replace("data-action", "data-key")
             .replace("bf-playback", "room-playback");
     }
+    let lenses = if glass {
+        dock_lenses(root, room)
+    } else {
+        String::new()
+    };
     let content = markup.replace("<!--transport-->", &transport);
     root.set_inner_html(&format!(
-        "<style>{}</style>{content}",
+        "<style>{}</style>{content}{lenses}",
         include_str!("../assets/media-dock.css")
     ));
 }

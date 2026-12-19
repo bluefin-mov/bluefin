@@ -163,7 +163,11 @@ impl Bluefin {
         .enumerate()
         {
             let focus = !self.in_menu && self.selected == i;
-            let color = if focus { NAVY } else { ink };
+            let color = if focus && !self.preferences.glass {
+                NAVY
+            } else {
+                ink
+            };
             actions = actions.child(
                 div()
                     .id(("library-start", i))
@@ -178,10 +182,12 @@ impl Bluefin {
                     .rounded(px(19.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(color))
-                    .bg(if focus {
-                        rgba((PERIWINKLE << 8) | 255)
-                    } else {
-                        rgba((ink << 8) | 21)
+                    .when(!self.preferences.glass, |d| {
+                        d.bg(if focus {
+                            rgba((PERIWINKLE << 8) | 255)
+                        } else {
+                            rgba((ink << 8) | 21)
+                        })
                     })
                     .when(self.preferences.glass, |d| {
                         d.child(material::glass(19., ink, focus))
