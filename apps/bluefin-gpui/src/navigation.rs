@@ -39,15 +39,19 @@ impl Layout {
         } else {
             4
         };
+        // A remote cannot tap the header. Keep both destinations reachable
+        // in the same wide rail without increasing its measured height.
+        let pin_tools = top || (cfg!(target_os = "tvos") && side && count >= 4);
+        let count = if pin_tools && side { count - 2 } else { count };
         let mut entries: Vec<_> = order
             .iter()
             .copied()
-            .filter(|s| *s != Shelf::Settings && !(top && *s == Shelf::Search))
+            .filter(|s| *s != Shelf::Settings && !(pin_tools && *s == Shelf::Search))
             .take(count)
             .map(Entry::Page)
             .collect();
         entries.push(Entry::Page(Shelf::More));
-        if top {
+        if pin_tools {
             entries.extend([Entry::Page(Shelf::Search), Entry::Connect]);
         }
         Self {

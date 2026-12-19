@@ -142,6 +142,7 @@ pub struct Library {
     view: Option<(Shelf, String, Option<String>)>,
     loading: Option<instance::Job<Value>>,
     playing: Option<instance::Job<Value>>,
+    play_keys: Vec<String>,
     next: Option<usize>,
     start: usize,
 }
@@ -253,6 +254,7 @@ impl Library {
                 .any(|t| t.id == item.id && t.action == Action::Play)
         {
             self.error.clear();
+            self.play_keys = vec![item.id.clone()];
             let input = json!({"op":"play","key":item.id});
             self.playing = Some(instance::run(request(input)));
         }
@@ -269,6 +271,7 @@ impl Library {
         {
             self.error.clear();
             let input = json!({"op":"play", "key":keys[0], "shuffle":keys});
+            self.play_keys = keys;
             self.playing = Some(instance::run(request(input)));
         }
     }
@@ -277,7 +280,27 @@ impl Library {
             self.load(start);
         }
     }
+    // A manual Retry is a new user gesture. Never replay a selection on
+    // background refresh, after changing views, or after access is revoked.
+    pub fn retry_action(&mut self) {
+        if self.playing.is_some() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.play_keys);
+        if self.connected && !keys.is_empty() {
+            if keys.len() > 1 {
+                self.shuffle(keys);
+            } else if let Some(item) = self.rows.iter().find(|t| t.id == keys[0]).cloned() {
+                self.play(&item);
+            }
+            if self.playing.is_some() {
+                return;
+            }
+        }
+        self.retry();
+    }
     pub fn retry(&mut self) {
+        self.play_keys.clear();
         self.loading = None;
         self.view = None;
         self.rows.clear();
@@ -337,6 +360,7 @@ impl Library {
         let view =
             supported.then(|| (shelf, query.trim().to_owned(), parent.map(|p| p.id.clone())));
         if view != self.view {
+            self.play_keys.clear();
             self.loading = None;
             self.rows.clear();
             self.schedule.clear_rows();
@@ -348,8 +372,14 @@ impl Library {
         }
         if let Some(value) = self.playing.as_ref().and_then(instance::Job::poll) {
             self.playing = None;
-            if !value.is_ok_and(|v| v["playing"] == true) {
-                self.error = "Couldn’t start playback. Select the title to try again.".into();
+            match value {
+                Ok(reply) if reply["playing"] == true => self.play_keys.clear(),
+                _ if self.play_keys.is_empty() => {}
+                Ok(reply) if reply["reason"] == "input" => self.error = "Tap to play.".into(),
+                Ok(reply) if reply["reason"] == "network" => self.error = "Offline.".into(),
+                Ok(reply) if reply["reason"] == "source" => self.error = "No stream.".into(),
+                Ok(_) => self.error = "Playback failed.".into(),
+                Err(_) => self.error = "Link expired.".into(),
             }
         }
         if let Some(value) = self.loading.as_ref().and_then(instance::Job::poll) {
@@ -359,6 +389,7 @@ impl Library {
             {
                 self.connected = page["connected"] == true;
                 if !self.connected {
+                    self.play_keys.clear();
                     self.rows.clear();
                 } else {
                     if self.settling {
@@ -391,8 +422,8 @@ impl Library {
                         self.load_page(0, true);
                     }
                 }
-            } else {
-                self.error = "Couldn’t refresh your connected library.".into();
+            } else if self.play_keys.is_empty() {
+                self.error = "Refresh failed.".into();
             }
         }
         for job in [&mut self.loading, &mut self.playing].into_iter().flatten() {
@@ -404,6 +435,17 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_drops_revoked_playback_and_background_refresh_never_replays() {
+        let mut page = Library::default();
+        page.play_keys.push("unissued".into());
+        page.connected = true;
+        page.retry_action();
+        assert!(page.play_keys.is_empty() && !page.starting());
+        page.play_keys.push("unissued".into());
+        page.retry();
+        assert!(page.play_keys.is_empty() && !page.starting());
+    }
     #[test]
     fn hero_thumbnail_and_resume_art_reach_the_native_bridge_for_the_same_movie() {
         let id = uuid::Uuid::new_v4().to_string();

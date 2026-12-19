@@ -55,6 +55,8 @@ struct PublicPlaybackProgress {
     @Published var playbackNotice: String?
     @Published var playback: PlaybackController?
     @Published var startingPlayback = false
+    enum StartFailure: String { case network, source, busy }
+    private(set) var startFailure: StartFailure?
     @Published var musicExpanded = false
     @Published var musicQueue: [MediaItem] = []
     @Published var musicIndex = 0
@@ -811,6 +813,7 @@ struct PublicPlaybackProgress {
               freeLibrary: FreeLibraryItem? = nil, freeAudioQueue: [FreeLibraryItem]? = nil,
               freeAudioBook: FreeLibraryItem? = nil, fromGPUI: Bool = false) async {
         guard !startingPlayback, !signingOut else { return }
+        startFailure = nil
         playbackNotice = nil
         let freeLibrary = freeLibrary ?? freeAudioItems[item.Id]
         if item.Id.hasPrefix("free-library:"), freeLibrary == nil {
@@ -961,7 +964,18 @@ struct PublicPlaybackProgress {
                 }
                 func prepare(_ snapshot: [String: Any]) -> PendingPlayback {
                     PendingPlayback(request: {
-                        try await RustBridge.call("playback", session: session, fields: snapshot)
+                        // Only a local admission refusal is safe to repeat. No
+                        // media plan has been created yet. Keep account and item
+                        // ownership across the wait, even if Home is refreshing.
+                        for delay in [80, 180, 360] {
+                            do { return try await RustBridge.call("playback", session: session, fields: snapshot) }
+                            catch RustBridgeAdmissionError.busy {
+                                try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+                                guard self.accountGeneration == generation, self.playbackRevision == revision,
+                                      !self.signingOut else { throw CancellationError() }
+                            }
+                        }
+                        return try await RustBridge.call("playback", session: session, fields: snapshot)
                     }, cleanup: { try await RustBridge.cleanupPlaybackPlan($0, session: session) })
                 }
                 var pending = prepare(fields)
@@ -1027,6 +1041,13 @@ struct PublicPlaybackProgress {
                 }
             }
             if accountGeneration == generation, playbackRevision == revision {
+                if playbackError is RustBridgeAdmissionError {
+                    startFailure = .busy
+                } else if playbackError is URLError || meshConnectionState == .waitingForNetwork {
+                    startFailure = .network
+                } else if !(playbackError is CancellationError) {
+                    startFailure = .source
+                }
                 if playbackError is CancellationError {
                     if let cleanupWarning { self.error = cleanupWarning }
                 } else {

@@ -2583,7 +2583,7 @@ impl Bluefin {
                     ink,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.attached.retry();
+                    this.attached.retry_action();
                     this.changed(cx);
                 })),
             );

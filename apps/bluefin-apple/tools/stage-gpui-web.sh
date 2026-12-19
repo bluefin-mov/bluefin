@@ -22,6 +22,21 @@ copy_asset() {
 for file in index.html bluefin_gpui.js bluefin_gpui_bg.wasm LICENSE font-notices.txt; do
     copy_asset "$file"
 done
+# Include the same lazy room resources as the shared player. Never copy
+# catalog policy, private media, or arbitrary files from the build directory.
+if [ -f "$source_dir/heritage.bin" ]; then
+    for file in heritage.bin furnishings.bin lunar.bin room-mic.js \
+        amplifier.webp auditorium-360.webp cinema-360.webp cinema.webp coast.webp \
+        den-360.webp den.webp heritage.webp loft-360.webp loft.webp moon-print.webp \
+        nocturne.webp oled-360.webp parlor-360.webp parlor.webp still-life.webp \
+        textiles.webp walnut.webp waterfront.webp; do
+        copy_asset "$file"
+    done
+    for n in 0 1 2 3 4 5 6 7 8 9 10; do
+        copy_asset "seat-$n.webp"
+        copy_asset "upright-$n.webp"
+    done
+fi
 # The release archive includes credits. Raw wasm-bindgen output can use the
 # accompanying GPUI source tree's copy instead.
 if [ -f "$source_dir/README.md" ]; then
