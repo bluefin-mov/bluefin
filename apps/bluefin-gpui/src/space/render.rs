@@ -11,6 +11,7 @@ struct GlPass {
     vertices: web_sys::WebGlBuffer,
     elements: web_sys::WebGlBuffer,
     indices: i32,
+    mirror_start: i32,
 }
 enum Driver {
     Gl(GlPass),
@@ -305,6 +306,7 @@ impl GlPass {
         )?;
         let uniforms = [
             "cabinet",
+            "lookingGlass",
             "visitor",
             "fabric",
             "projection",
@@ -467,6 +469,7 @@ impl GlPass {
             vertices,
             elements,
             indices: 0,
+            mirror_start: 0,
         })
     }
 }
@@ -687,7 +690,9 @@ impl Renderer {
                         p.uniforms.get("phosphor[0]"),
                         mesh.phosphor.as_flattened(),
                     );
-                    p.indices = (mesh.indices.len() / 2) as i32;
+                    p.mirror_start = mesh.mirror_start as i32;
+                    p.indices =
+                        (mesh.indices.len() / if p.mirror_start > 0 { 4 } else { 2 }) as i32;
                     if p.indices > 0 {
                         p.gl.buffer_data_with_u8_array(
                             Gl::ELEMENT_ARRAY_BUFFER,
@@ -826,19 +831,22 @@ impl Renderer {
         gl.uniform1i(u.get("cabinet"), 1);
         gl.draw_arrays(Gl::TRIANGLES, self.split, self.actor - self.split);
         gl.uniform1i(u.get("cabinet"), 0);
-        let panes = if !ar && self.wall == Some(0) && driver.indices > 0 {
-            geometry::SHADE_INDICES as i32
-        } else {
-            0
-        };
+        let reflect = !ar && driver.mirror_start > 0 && camera::sees_mirror(projection, view, eye);
         if !ar {
-            if driver.indices > 0 {
-                gl.draw_elements_with_i32(
-                    Gl::TRIANGLES,
-                    driver.indices - panes,
-                    Gl::UNSIGNED_SHORT,
-                    0,
-                );
+            if driver.mirror_start > 0 {
+                gl.draw_elements_with_i32(Gl::TRIANGLES, driver.mirror_start, Gl::UNSIGNED_INT, 0);
+                if reflect {
+                    gl.uniform1i(u.get("lookingGlass"), 1);
+                    gl.draw_elements_with_i32(
+                        Gl::TRIANGLES,
+                        driver.indices - driver.mirror_start,
+                        Gl::UNSIGNED_INT,
+                        driver.mirror_start * 4,
+                    );
+                    gl.uniform1i(u.get("lookingGlass"), 0);
+                }
+            } else if driver.indices > 0 {
+                gl.draw_elements_with_i32(Gl::TRIANGLES, driver.indices, Gl::UNSIGNED_SHORT, 0);
             } else {
                 gl.draw_arrays(Gl::TRIANGLES, 0, self.split);
             }
@@ -858,26 +866,13 @@ impl Renderer {
             gl.uniform3fv_with_f32_array(u.get("fabric"), &c);
             gl.uniform4f(u.get("visitor"), x, z, yaw, 1.);
             gl.draw_arrays(Gl::TRIANGLES, self.actor, self.count - self.actor);
+            if reflect {
+                gl.uniform1i(u.get("lookingGlass"), 1);
+                gl.draw_arrays(Gl::TRIANGLES, self.actor, self.count - self.actor);
+                gl.uniform1i(u.get("lookingGlass"), 0);
+            }
         }
         gl.uniform4f(u.get("visitor"), 0., 0., 0., 0.);
-        if panes > 0 {
-            gl.enable(Gl::BLEND);
-            gl.depth_mask(false);
-            gl.blend_func_separate(
-                Gl::SRC_ALPHA,
-                Gl::ONE_MINUS_SRC_ALPHA,
-                Gl::ONE,
-                Gl::ONE_MINUS_SRC_ALPHA,
-            );
-            gl.draw_elements_with_i32(
-                Gl::TRIANGLES,
-                panes,
-                Gl::UNSIGNED_SHORT,
-                (driver.indices - panes) * 2,
-            );
-            gl.depth_mask(true);
-            gl.disable(Gl::BLEND);
-        }
     }
     fn clear(&self, ar: bool) {
         let Driver::Gl(p) = &self.driver else {

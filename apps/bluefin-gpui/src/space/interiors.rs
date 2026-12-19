@@ -35,6 +35,9 @@ impl Mesh {
         finish: u32,
         sample: impl Fn(f32, f32) -> (V, V, [f32; 2]),
     ) {
+        if self.refine_grid(cols, rows, finish, &sample) {
+            return;
+        }
         let first = self.count() as usize;
         assert!(first + (cols + 1) * (rows + 1) <= 65536);
         for j in 0..=rows {
@@ -271,13 +274,15 @@ impl Mesh {
                 }
             } else if id == 0 && k < 0. {
                 self.passage();
+            } else if id == 0 {
+                self.dining_bay();
             } else {
                 self.panel(
                     [x * k, mid, front + deep],
                     [0., 0., (back - front) * k],
                     facing,
                     [0.; 4],
-                    if id == 0 { 240 } else { 196 },
+                    196,
                 );
             }
             self.panel(
@@ -404,28 +409,21 @@ impl Mesh {
         };
         let [a, b, c, d] = frame;
         let pos = centre((a + c) * 0.5, (b + d) * 0.5);
-        self.joinery(
-            pos,
-            [
-                2. * x * (c - a) / (right - left),
-                h * (d - b) / (bottom - top),
-                0.052,
-            ],
-            frame,
-            edge,
-            edge,
-            MATTE,
-        );
         if id == 0 {
-            // A separate, flat art print in a stepped walnut and brass frame.
-            self.stock([0., pos[1], front + 0.062], [1.61, 1.095, 0.031], 197);
-            self.stock([0., pos[1], front + 0.082], [1.534, 1.023, 0.017], 198);
-            self.panel(
-                [0., pos[1], front + 0.093],
-                [1.483, 0., 0.],
-                [0., 0.989, 0.],
-                [0., 0., 630., 315.],
-                242,
+            // A single rebated frame. No second backing from the old wall chart.
+            self.moon_frame(front);
+        } else {
+            self.joinery(
+                pos,
+                [
+                    2. * x * (c - a) / (right - left),
+                    h * (d - b) / (bottom - top),
+                    0.052,
+                ],
+                frame,
+                edge,
+                edge,
+                MATTE,
             );
         }
         self.millwork(id, forms);
@@ -477,7 +475,7 @@ impl Mesh {
             _ => {}
         }
         if id == 0 {
-            self.den(forms);
+            self.den();
             self.den_objects();
         }
         let cloth = [
@@ -570,18 +568,21 @@ impl Mesh {
         self.grid(cols, 10, 0x00007e, |u, v| {
             let dzdu = (cloth(u + 0.0001, v)[2] - cloth(u - 0.0001, v)[2]) / 0.0002;
             let dzdv = (cloth(u, v + 0.001)[2] - cloth(u, v - 0.001)[2]) / 0.002;
-            (
-                cloth(u, v),
-                unit([-dzdu / w, dzdv / h, 1.]),
-                [length[(u * cols as f32).round() as usize], v * h],
-            )
+            (cloth(u, v), unit([-dzdu / w, dzdv / h, 1.]), {
+                let at = u * cols as f32;
+                let i = (at as usize).min(cols - 1);
+                [
+                    length[i] + (at - i as f32) * (length[i + 1] - length[i]),
+                    v * h,
+                ]
+            })
         });
     }
     fn millwork(&mut self, id: usize, forms: &Forms) {
         // Shelf cheeks, lips and inset records have distinct silhouettes.
         let cases: &[(f32, f32, f32, f32, Chart, Chart, usize)] = match id {
             0 => &[(
-                -2.245,
+                -1.83,
                 1.211,
                 1.025,
                 2.348,
@@ -681,7 +682,7 @@ impl Mesh {
                 self.drape([2.09, 1.605, -2.601], 1.91, 3.19, 18);
                 let wood = [401., 185., 421., 191.];
                 self.drum(
-                    [1.955, 0.907, -2.048],
+                    [1.463, 0.907, -2.224],
                     [0.642, 0.071, 0.642],
                     wood,
                     wood,
@@ -691,7 +692,7 @@ impl Mesh {
                 forms.place(
                     self,
                     1,
-                    [1.955, 1.226, -2.048],
+                    [1.463, 1.226, -2.224],
                     [0.266, 0.558, 0.266],
                     [0.; 2],
                     [409., 151., 418., 175.],
@@ -700,7 +701,7 @@ impl Mesh {
                 forms.place(
                     self,
                     0,
-                    [1.955, 1.687, -2.048],
+                    [1.463, 1.687, -2.224],
                     [0.54, 0.446, 0.54],
                     [0.; 2],
                     [403., 123., 425., 147.],

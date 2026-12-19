@@ -10,8 +10,6 @@ pub struct Pass {
     surface: g::Surface<'static>,
     config: g::SurfaceConfiguration,
     pipeline: g::RenderPipeline,
-    panes: g::RenderPipeline,
-    pane_uniform: g::BindGroup,
     uniform: g::Buffer,
     sampler: g::Sampler,
     maps: Vec<g::TextureView>,
@@ -23,6 +21,7 @@ pub struct Pass {
     mesh: Option<g::Buffer>,
     indices: Option<g::Buffer>,
     bounds: [u32; 3],
+    mirror_start: u32,
     feet: [f32; 4],
     plane: [f32; 5],
     strip: [f32; 4],
@@ -155,51 +154,6 @@ impl Pass {
             usage: g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Blend only the cut glass, after the opaque room has established
-        // depth. The decoder aperture must retain its independent alpha.
-        let panes = d.create_render_pipeline(&g::RenderPipelineDescriptor {
-            label: Some("Leaded glass"),
-            layout: None,
-            vertex: g::VertexState {
-                module: &shader,
-                entry_point: Some("leaded"),
-                compilation_options: Default::default(),
-                buffers: &[g::VertexBufferLayout {
-                    array_stride: geometry::STRIDE as u64,
-                    step_mode: g::VertexStepMode::Vertex,
-                    attributes: &g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2],
-                }],
-            },
-            fragment: Some(g::FragmentState {
-                module: &shader,
-                entry_point: Some("stainedGlass"),
-                compilation_options: Default::default(),
-                targets: &[Some(g::ColorTargetState {
-                    format,
-                    blend: Some(g::BlendState::ALPHA_BLENDING),
-                    write_mask: g::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-            depth_stencil: Some(g::DepthStencilState {
-                format: g::TextureFormat::Depth24Plus,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(g::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-        });
-        let pane_uniform = d.create_bind_group(&g::BindGroupDescriptor {
-            label: None,
-            layout: &panes.get_bind_group_layout(0),
-            entries: &[g::BindGroupEntry {
-                binding: 0,
-                resource: uniform.as_entire_binding(),
-            }],
-        });
         let sampler = d.create_sampler(&g::SamplerDescriptor {
             min_filter: g::FilterMode::Linear,
             mag_filter: g::FilterMode::Linear,
@@ -225,8 +179,6 @@ impl Pass {
             surface,
             config,
             pipeline,
-            panes,
-            pane_uniform,
             uniform,
             sampler,
             maps,
@@ -238,6 +190,7 @@ impl Pass {
             mesh: None,
             indices: None,
             bounds: [0; 3],
+            mirror_start: 0,
             feet: [0.; 4],
             plane: [0.; 5],
             strip: [0.; 4],
@@ -263,6 +216,7 @@ impl Pass {
                     usage: g::BufferUsages::INDEX,
                 })
         });
+        self.mirror_start = m.mirror_start;
         self.bounds = [m.split as u32, m.actor as u32, m.count() as u32];
         self.feet = m.feet;
         self.strip = m.strip;
@@ -476,17 +430,19 @@ impl Pass {
             pass.set_vertex_buffer(0, mesh.slice(..));
             let [split, actor, count] = self.bounds;
             pass.draw(split..actor, 1..2);
-            let mut glass = 0..0;
+            let reflect = self.mirror_start != 0
+                && camera::sees_mirror(&camera.projection, &camera.view, camera.eye);
             if let Some(indices) = &self.indices {
-                pass.set_index_buffer(indices.slice(..), g::IndexFormat::Uint16);
-                let end = (indices.size() / 2) as u32;
-                let split = if s.room_id() == 0 {
-                    end - geometry::SHADE_INDICES
+                if self.mirror_start != 0 {
+                    pass.set_index_buffer(indices.slice(..), g::IndexFormat::Uint32);
+                    pass.draw_indexed(0..self.mirror_start, 0, 0..1);
+                    if reflect {
+                        pass.draw_indexed(self.mirror_start..(indices.size() / 4) as u32, 0, 8..9);
+                    }
                 } else {
-                    end
-                };
-                pass.draw_indexed(0..split, 0, 0..1);
-                glass = split..end;
+                    pass.set_index_buffer(indices.slice(..), g::IndexFormat::Uint16);
+                    pass.draw_indexed(0..(indices.size() / 2) as u32, 0, 0..1);
+                }
             } else {
                 pass.draw(0..split, 0..1);
             }
@@ -494,12 +450,10 @@ impl Pass {
                 let instance = i as u32 + 2;
                 if values[55 + 4 * i] > 0. {
                     pass.draw(actor..count, instance..instance + 1);
+                    if reflect {
+                        pass.draw(actor..count, instance + 8..instance + 9);
+                    }
                 }
-            }
-            if !glass.is_empty() {
-                pass.set_pipeline(&self.panes);
-                pass.set_bind_group(0, &self.pane_uniform, &[]);
-                pass.draw_indexed(glass, 0, 0..1);
             }
         }
         q.submit([encoder.finish()]);

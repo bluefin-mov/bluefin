@@ -2,10 +2,60 @@
 use super::*;
 
 impl Mesh {
+    // Four mitred lengths of moulding, with a shadow gap, a brass slip
+    // and a bevel-cut linen mat. Profile coordinates are inset and relief
+    // from the wall in metres. The last edge touches the paper.
+    pub(super) fn moon_frame(&mut self, wall: f32) {
+        let (w, h, y) = (0.738, 0.455, 2.41);
+        let profile = [
+            (0., 0.002, 243),
+            (0., 0.045, 243),
+            (0.004, 0.052, 243),
+            (0.011, 0.054, 243),
+            (0.015, 0.051, 243),
+            (0.034, 0.045, 243),
+            (0.038, 0.047, 243),
+            (0.043, 0.048, 244),
+            (0.046, 0.045, 244),
+            (0.046, 0.030, 243),
+            (0.111, 0.030, 245),
+            (0.115, 0.026, 246),
+        ];
+        for side in 0..4 {
+            let sign = if side < 2 { 1. } else { -1. };
+            let horizontal = side % 2 == 0;
+            let axes = |t, r, z| {
+                if horizontal {
+                    [t, sign * r, z]
+                } else {
+                    [sign * r, t, z]
+                }
+            };
+            let (along, across) = if horizontal { (w, h) } else { (h, w) };
+            for pair in profile.windows(2) {
+                let [(in0, z0, _), (in1, z1, code)] = [pair[0], pair[1]];
+                let n = unit(axes(0., z1 - z0, in1 - in0));
+                self.grid(12, 1, code, |u, v| {
+                    let inset = in0 + v * (in1 - in0);
+                    let t = (u * 2. - 1.) * (along - inset);
+                    let p = axes(t, across - inset, z0 + v * (z1 - z0));
+                    (at([0., y, wall], p), n, [t, inset])
+                });
+            }
+        }
+        self.panel(
+            [0., y, wall + 0.026],
+            [1.246, 0., 0.],
+            [0., 0.68, 0.],
+            [0., 0., 630., 315.],
+            242,
+        );
+    }
+
     // Move the entire assembly together, including the feet and the
     // crochet mesh. Its front axis aims between the sofa and the rug.
     pub(super) fn reading_chair(&mut self) {
-        self.chair = Some(([2.315, 0., -1.352], -0.955, [1.955, 0., -0.94]));
+        self.chair = Some(([2.315, 0., -1.352], -0.955, [1.74, 0., -1.36]));
     }
     // The same local poses apply to the real-time mesh and the light bake.
     pub(crate) fn seated_furniture(&self, p: V, n: V) -> (V, V) {
@@ -16,8 +66,125 @@ impl Mesh {
         let turn = |[x, y, z]: V| [c * x + s * z, y, c * z - s * x];
         (at(centre, turn(at(p, scale(pivot, -1.)))), turn(n))
     }
+    // Mount the two smaller prints upright. Texture coordinates
+    // address the individual openings in the Den gallery sheet, with a
+    // separate bevel, mat and outside return on each side.
+    pub(super) fn landscape(&mut self, centre: V, yaw: f32, w: f32, h: f32, id: usize) {
+        self.chair = Some(([0.; 3], yaw, centre));
+        let size = w.min(h);
+        let rail = 0.041 * size;
+        let border = 0.082 * size;
+        for k in [-1., 1.] {
+            let outer = rail + border;
+            self.stock(
+                [k * (0.5 * w + border + 0.5 * rail), 0., 0.026],
+                [rail, h + 2. * outer, 0.052],
+                243,
+            );
+            self.stock(
+                [0., k * (0.5 * h + border + 0.5 * rail), 0.026],
+                [w + 2. * border, rail, 0.052],
+                243,
+            );
+            self.stock(
+                [k * (w * 0.5 + border), 0., 0.042],
+                [0.007, h + 2. * border, 0.006],
+                244,
+            );
+            self.stock(
+                [0., k * (h * 0.5 + border), 0.042],
+                [w + 2. * border, 0.007, 0.006],
+                244,
+            );
+        }
+        self.panel(
+            [0., 0., 0.023],
+            [w + 2. * border, 0., 0.],
+            [0., h + 2. * border, 0.],
+            [0.; 4],
+            246,
+        );
+        let (x, y, w0, h0) = [(258., 2., 50., 96.), (320., 2., 10., 18.)][id];
+        self.grid(4, 4, 248, |a, b| {
+            (
+                [(a - 0.5) * w, (0.5 - b) * h, 0.024],
+                [0., 0., 1.],
+                [(x + w0 * a) / 512., (y + h0 * b) / 384.],
+            )
+        });
+        self.chair = None;
+    }
     pub(super) fn passage(&mut self) {
-        // Opening into the actual corridor, beyond the left armchair.
+        // The entry has an open sightline down the runner to a narrow
+        // console. Doors sit on either side of the runner, not across it.
+        // Silvered face at x = -6.871. The brass fillet and the two
+        // stepped walnut returns sit in front of its optical plane.
+        self.stock([-6.915, 1.546, 0.66], [0.057, 0.894, 0.620], 243);
+        self.stock([-6.88, 1.546, 0.66], [0.018, 0.768, 0.494], 251);
+        for sign in [-1., 1.] {
+            for (depth, width, offset, paint) in [
+                (-6.865, 0.009, 0.0045, 244),
+                (-6.864, 0.031, 0.0245, 243),
+                (-6.875, 0.017, 0.05, 255),
+                (-6.872, 0.006, 0.061, 244),
+            ] {
+                self.stock(
+                    [depth, 1.546, 0.66 + sign * (0.247 + offset)],
+                    [0.023, 0.768 + 2. * offset, width],
+                    paint,
+                );
+                self.stock(
+                    [depth, 1.546 + sign * (0.384 + offset), 0.66],
+                    [0.023, width, 0.494 + 2. * offset + width],
+                    paint,
+                );
+            }
+        }
+        self.landscape([-3.433, 1.55, 0.146], 0., 0.205, 0.326, 1);
+        self.stock([-6.816, 0.802, 0.66], [0.248, 0.063, 0.852], 255);
+        self.stock([-6.826, 0.727, 0.66], [0.225, 0.102, 0.819], 243);
+        for sign in [-1., 1.] {
+            for x in [-6.895, -6.745] {
+                self.stock([x, 0.346, 0.66 + 0.368 * sign], [0.038, 0.692, 0.038], 255);
+            }
+        }
+        for z in [0.472, 0.848] {
+            self.stock([-6.709, 0.722, z], [0.015, 0.087, 0.362], 255);
+            self.soft([-6.684, 0.722, z], [0.045, 0.029, 0.029], 1., [0.; 4], 216);
+        }
+        self.plant([-6.815, 0.834, 0.868], 0.321, [0.; 4], [0.; 4], 9);
+        self.vessel(
+            [-6.815, 0.834, 0.432],
+            [0.096, 0.302, 0.096],
+            [0.; 4],
+            216,
+            &[
+                (0., 0.74),
+                (0.07, 0.71),
+                (0.12, 0.13),
+                (0.57, 0.14),
+                (0.59, 0.68),
+                (1., 0.42),
+            ],
+        );
+        self.vessel(
+            [-6.815, 1.003, 0.432],
+            [0.122, 0.145, 0.122],
+            [0.; 4],
+            188,
+            &[(0., 1.), (1., 0.67)],
+        );
+        // Flared brass ferrules on the small console lamp.
+        for y in [0.848, 0.999] {
+            self.vessel(
+                [-6.815, y, 0.432],
+                [0.054, 0.016, 0.054],
+                [0.; 4],
+                216,
+                &[(0., 0.91), (0.31, 1.), (0.72, 0.98), (1., 0.53)],
+            );
+        }
+        // Doorway and wall returns.
         for (a, b, y, h) in [
             (-2.68, 0.145, 1.6, 3.2),
             (1.175, 2.63, 1.6, 3.2),
@@ -43,7 +210,15 @@ impl Mesh {
             self.stock([-3.019, 1.16, z], [0.094, 2.32, 0.079], 197);
             self.stock([-5., 0.069, z - sign * 0.022], [3.91, 0.138, 0.044], 197);
             for x in [-4.27, -5.99] {
-                self.stock([x, 1.02, z - sign * 0.025], [0.85, 2.04, 0.046], 197);
+                self.stock([x, 1.02, z - sign * 0.025], [0.85, 2.04, 0.046], 255);
+                for y in [0.547, 1.519] {
+                    for dx in [-0.313, 0.313] {
+                        self.stock([x + dx, y, z - sign * 0.055], [0.024, 0.772, 0.017], 243);
+                    }
+                    for dy in [-0.375, 0.375] {
+                        self.stock([x, y + dy, z - sign * 0.055], [0.602, 0.021, 0.017], 243);
+                    }
+                }
                 for offset in [-0.424, 0.424] {
                     self.stock(
                         [x + offset, 1.074, z - sign * 0.06],
@@ -54,8 +229,15 @@ impl Mesh {
                 self.stock([x, 2.105, z - sign * 0.06], [0.899, 0.089, 0.084], 197);
                 self.stock(
                     [x + 0.29, 1.035, z - sign * 0.105],
-                    [0.061, 0.067, 0.109],
-                    198,
+                    [0.035, 0.109, 0.049],
+                    216,
+                );
+                self.soft(
+                    [x + 0.29, 1.035, z - sign * 0.141],
+                    [0.062, 0.061, 0.074],
+                    1.,
+                    [0.; 4],
+                    216,
                 );
             }
         }
@@ -84,7 +266,46 @@ impl Mesh {
                 &[(0., 0.23), (0.29, 0.85), (0.7, 1.), (1., 0.72)],
             );
         }
-        self.stock([-5.015, 0.007, 0.66], [3.43, 0.014, 0.681], 241);
+        self.stock([-5.015, 0.007, 0.66], [3.30, 0.014, 0.681], 241);
+    }
+    // Continue the room out to the right of the credenza. The floor
+    // and ceiling share a common edge with the lounge, without a sill.
+    pub(super) fn dining_bay(&mut self) {
+        let chart = [0.; 4];
+        self.panel(
+            [3.05, 1.6, -1.065],
+            [0., 0., 3.23],
+            [0., 3.2, 0.],
+            chart,
+            240,
+        );
+        for (y, k, m) in [(0., -1., 57), (3.2, 1., 195)] {
+            self.panel(
+                [4.43, y, 1.59],
+                [2.76, 0., 0.],
+                [0., 0., k * 2.08],
+                chart,
+                m,
+            );
+        }
+        for sign in [-1., 1.] {
+            self.panel(
+                [4.43, 1.6, 1.59 + 1.04 * sign],
+                [-2.76 * sign, 0., 0.],
+                [0., 3.2, 0.],
+                chart,
+                240,
+            );
+            self.stock([4.43, 0.068, 1.59 + 1.02 * sign], [2.76, 0.136, 0.04], 243);
+        }
+        self.panel([5.81, 1.6, 1.59], [0., 0., 2.08], [0., 3.2, 0.], chart, 240);
+        // The flush door between the console and the china cabinet.
+        self.stock([3.77, 1.072, 0.567], [0.887, 2.144, 0.03], 255);
+        for k in [-1., 1.] {
+            self.stock([3.77 + k * 0.461, 1.096, 0.602], [0.069, 2.192, 0.078], 243);
+        }
+        self.stock([3.77, 2.158, 0.602], [0.969, 0.071, 0.078], 243);
+        self.soft([4.089, 1.027, 0.633], [0.065, 0.065, 0.081], 1., chart, 216);
     }
     pub(super) fn sideboard(&mut self) {
         // Sliding veneer doors recessed just behind the lip of the top.
@@ -113,8 +334,27 @@ impl Mesh {
             216,
             &[(0., 1.), (0.045, 0.94), (0.096, 0.107), (1., 0.107)],
         );
-        self.stock([2.833, 1.246, 0.487], [0.117, 0.051, 0.426], 216);
-        self.stock([2.832, 1.211, 0.487], [0.086, 0.027, 0.394], 188);
+        self.vessel(
+            [2.847, 1.201, 0.487],
+            [0.18, 0.149, 0.18],
+            blank,
+            216,
+            &[
+                (0., 1.),
+                (0.07, 1.),
+                (0.39, 0.914),
+                (0.7, 0.68),
+                (0.94, 0.35),
+                (1., 0.),
+            ],
+        );
+        self.vessel(
+            [2.847, 1.175, 0.487],
+            [0.081, 0.032, 0.081],
+            blank,
+            188,
+            &[(0., 0.), (0.42, 1.), (1., 1.)],
+        );
         for (z, h, r) in [
             (0.334, 0.142, 0.046),
             (0.548, 0.178, 0.052),
@@ -137,18 +377,24 @@ impl Mesh {
             );
         }
         self.plant([2.723, 0.764, 0.086], 0.509, blank, blank, 16);
-        self.fronds([2.723, 0.871, 0.086], 0.30, 0.78);
+        self.fronds([2.723, 0.871, 0.086], 0.37, 0.78);
+        for j in 0..3 {
+            let y = 0.764 + j as f32 * 0.036;
+            self.stock([2.756, y + 0.017, 1.129], [0.202, 0.031, 0.277], 246);
+            self.stock([2.756, y + 0.034, 1.129], [0.213, 0.006, 0.293], 243);
+            self.stock([2.652, y + 0.016, 1.129], [0.009, 0.034, 0.29], 217);
+        }
     }
 
     // A crown of arching compound fronds. Alternating pinnae grow from
     // the midrib, taper toward the tips and droop past the shelf edge.
     fn fronds(&mut self, root: V, span: f32, facing: f32) {
-        for j in 0..14 {
+        for j in 0..21 {
             let a = j as f32 * 2.399963 + facing;
             let (x, z) = a.sin_cos();
             let reach = span * (0.75 + 0.249 * (a * 4.1).sin());
-            let rise = span * (0.32 + 0.173 * (a * 1.32).cos());
-            let drop = span * (0.36 + 0.30 * (a * 3.7).sin());
+            let rise = span * (0.405 + 0.164 * (a * 1.32).cos());
+            let drop = span * (0.63 + 0.31 * (a * 3.7).sin());
             let path = |t: f32| {
                 let at_leaf = at(
                     root,
@@ -160,59 +406,116 @@ impl Mesh {
                 );
                 [at_leaf[0].min(2.97), at_leaf[1], at_leaf[2].max(-2.61)]
             };
-            self.grid(1, 12, 218, |u, t| {
+            // The curved rachis carries two rows of pinnae. Fold the
+            // blade either side of the midrib and resolve the notches
+            // in leaf coordinates, down to the pixel footprint.
+            self.grid(2, 16, 252, |u, t| {
+                let side = 2. * u - 1.;
+                let w = side * span * (0.008 + 0.125 * (PI * t.sqrt()).sin());
+                let slope = 4. * rise * (1. - 2. * t) - 2. * drop * t;
+                let q = at(path(t), [z * w, -0.352 * w.abs(), -x * w]);
+                let k = slope / reach;
                 (
-                    at(path(t), [z * (u - 0.5) * 0.006, 0., -x * (u - 0.5) * 0.006]),
-                    [0., 1., 0.],
+                    q,
+                    unit([-x * k + z * side * 0.39, 1., -z * k - x * side * 0.39]),
                     [u, t],
                 )
             });
-            for k in 0..21 {
-                let t = 0.079 + 0.043 * k as f32;
-                let sign = if k % 2 == 0 { 1. } else { -1. };
-                let width = span * (0.046 + 0.134 * (PI * t).sin());
-                self.grid(1, 2, 218, |u, v| {
-                    let w = sign * width * v;
-                    let f = 0.024 * (2. * u - 1.) * (1. - v * v);
-                    (
-                        at(
-                            path(t + 0.067 * v + f),
-                            [z * w, -0.58 * w.abs() * v, -x * w],
-                        ),
-                        unit([z * sign * 0.43, 0.73 + 0.24 * u, -x * sign * 0.43]),
-                        [u, v],
-                    )
-                });
-            }
+        }
+    }
+    fn pothos(&mut self, root: V, height: f32) {
+        for i in 0..12 {
+            let angle = 2.399963 * i as f32;
+            let (x, z) = angle.sin_cos();
+            let long = height * (0.44 + 0.25 * (angle * 0.72).cos());
+            let up = height * (0.21 + 0.038 * i as f32);
+            // One arched petiole and a folded heart-shaped blade.
+            let stem = |t: f32| {
+                at(
+                    root,
+                    [x * long * t, up * (1.29 * t - 0.29 * t * t), z * long * t],
+                )
+            };
+            self.grid(1, 2, 218, |u, t| {
+                let d = 0.002 * (u - 0.5);
+                (
+                    at(stem(t), [d * z, 0., -d * x]),
+                    unit([-x, 0.34, -z]),
+                    [u, t],
+                )
+            });
+            self.grid(4, 6, 218, |u, t| {
+                let a = 2. * u - 1.;
+                let w = height * 0.146 * (PI * t).sin().max(0.).sqrt() * (1.27 - 0.79 * t);
+                let r = height * (0.383 * t - 0.129 * (PI * t).sin() * a.abs());
+                let y = height * (0.089 * (PI * t).sin() - 0.268 * t * t) + w * a.abs() * 0.27;
+                let p = at(stem(1.), [x * r + z * a * w, y, z * r - x * a * w]);
+                let slope = 1.27 * t - 0.24;
+                (
+                    p,
+                    unit([x * slope - z * a * 0.47, 1., z * slope + x * a * 0.47]),
+                    [u, t],
+                )
+            });
         }
     }
     pub(super) fn reading_corner(&mut self) {
         let blank = [0.; 4];
-        self.fronds([-2.116, 2.552, -2.463], 0.476, 0.);
+        self.fronds([-1.586, 2.561, -2.41], 0.532, 0.);
+        self.fronds([-2.499, 0.803, -0.799], 0.267, 1.37);
+        // A low ash-glaze bowl and two coasters under the dome.
+        for (x, z) in [(-2.366, -0.478), (-2.346, -0.68)] {
+            self.vessel(
+                [x, 0.699, z],
+                [0.071, 0.009, 0.071],
+                blank,
+                243,
+                &[(0., 1.), (1., 1.), (1., 0.)],
+            );
+        }
+        self.vessel(
+            [-2.366, 0.708, -0.478],
+            [0.066, 0.046, 0.066],
+            blank,
+            217,
+            &[
+                (0., 0.68),
+                (0.16, 0.71),
+                (0.8, 1.),
+                (1., 1.),
+                (1., 0.89),
+                (0.27, 0.56),
+                (0.27, 0.),
+            ],
+        );
+        // Leaves fan out from the central rosette on the dining table.
+        self.pothos([4.39, 0.928, 1.59], 0.315);
+        self.pothos([2.723, 0.875, -0.859], 0.244);
+        self.pothos([-2.499, 0.795, -0.799], 0.175);
         // Suspended shelf light, with the emitter below its brass bell.
         self.vessel(
-            [-2.19, 2.744, -2.174],
+            [-1.957, 2.744, -2.174],
             [0.024, 0.456, 0.024],
             blank,
             216,
             &[(0., 1.), (0.13, 0.173), (0.96, 0.173), (1., 1.)],
         );
         self.vessel(
-            [-2.19, 2.667, -2.174],
+            [-1.957, 2.667, -2.174],
             [0.117, 0.089, 0.117],
             blank,
             216,
             &[(0., 1.), (0.14, 1.), (0.72, 0.42), (1., 0.144)],
         );
         self.vessel(
-            [-2.19, 2.644, -2.174],
+            [-1.957, 2.644, -2.174],
             [0.065, 0.032, 0.065],
             blank,
             188,
             &[(0., 0.), (0.66, 0.97), (1., 1.)],
         );
         self.vessel(
-            [1.955, 0., -2.048],
+            [1.463, 0., -2.224],
             [0.276, 0.885, 0.276],
             blank,
             255,
@@ -229,10 +532,10 @@ impl Mesh {
                 (1., 0.817),
             ],
         );
-        self.plant([1.746, 0.9425, -2.015], 0.348, blank, blank, 19);
+        self.plant([1.218, 0.9425, -2.159], 0.348, blank, blank, 19);
         for (y, r) in [(1.467, 0.27), (1.905, 0.184)] {
             self.vessel(
-                [1.955, y, -2.048],
+                [1.463, y, -2.224],
                 [r, 0.01, r],
                 blank,
                 216,
@@ -241,7 +544,7 @@ impl Mesh {
         }
     }
 
-    pub(super) fn den(&mut self, forms: &Forms) {
+    pub(super) fn den(&mut self) {
         let wood = [249., 188., 283., 190.];
         let edge = [245., 191., 248., 224.];
         for x in [-0.676, 0., 0.676] {
@@ -288,7 +591,7 @@ impl Mesh {
         // The tapered pedestal leaves space for the chair legs.
         let blank = [0.; 4];
         self.vessel(
-            [2.12, 0., 1.79],
+            [4.39, 0., 1.59],
             [0.351, 0.79, 0.351],
             blank,
             255,
@@ -301,35 +604,33 @@ impl Mesh {
                 (1., 0.73),
             ],
         );
-        for angle in [-0.32_f32, 1.18, 3.01] {
-            let table = [2.12, 0., 1.79];
-            self.chair = Some((table, angle, table));
-            self.cushion([2.12, 0.471, 1.242], [0.443, 0.109, 0.418], blank);
-            for sign in [-1., 1.] {
-                self.stock(
-                    [2.12 + sign * 0.188, 0.525, 1.055],
-                    [0.034, 1.05, 0.037],
-                    255,
-                );
-                self.stock(
-                    [2.12 + sign * 0.188, 0.226, 1.399],
-                    [0.036, 0.452, 0.036],
-                    255,
-                );
-                self.stock(
-                    [2.12 + sign * 0.188, 0.41, 1.232],
-                    [0.033, 0.052, 0.362],
-                    255,
-                );
+        for angle in [-0.732_f32, 0.837, 2.303, 3.991] {
+            let table = [4.39, 0., 1.59];
+            self.chair = Some(([0.; 3], angle, table));
+            for k in [-1., 1.] {
+                for edge in [-1., 1.] {
+                    self.stock(
+                        [k * 0.197, 0.22, -0.621 + edge * 0.179],
+                        [0.034, 0.44, 0.035],
+                        243,
+                    );
+                }
+                self.stock([k * 0.199, 0.594, -0.814], [0.032, 0.43, 0.039], 255);
             }
-            self.stock([2.12, 1.04, 1.055], [0.46, 0.067, 0.055], 255);
-            for i in -2..=2 {
-                self.stock(
-                    [2.12 + i as f32 * 0.066, 0.731, 1.055],
-                    [0.033, 0.55, 0.024],
-                    197,
-                );
-            }
+            self.soft(
+                [0., 0.456, -0.625],
+                [0.489, 0.116, 0.474],
+                0.64,
+                [0.; 4],
+                249,
+            );
+            self.soft(
+                [0., 0.853, -0.824],
+                [0.514, 0.379, 0.105],
+                0.61,
+                [0.; 4],
+                249,
+            );
         }
         self.chair = None;
         // The binding sits below the cut ends. Carry the height field
@@ -339,53 +640,84 @@ impl Mesh {
                 + 0.002 * (angle * 113.).sin()
                 + 0.0021 * (angle * 67.).cos()
         };
-        self.grid(184, 12, 241, |u, v| {
+        self.grid(152, 12, 241, |u, v| {
             let a = TAU * u;
             let (s, c) = a.sin_cos();
-            let r = 1.195 * v + v * v * fringe(a);
+            let r = 1.315 * v + v * v * fringe(a);
             let (x, z) = (s * r, c * r);
             let wave = (x * 41. + z * 28.).sin() * (z * 35. - x * 19.).cos();
             let h = 0.036 + 0.0021 * wave + v * v * fringe(a) * 0.47;
             (
-                [x, h, 0.067 + z],
+                [1.154 * x, h, -0.191 + z],
                 unit([-0.043 * wave, 1., 0.06 * (z * 33. + x * 18.).sin()]),
                 [u, v],
             )
         });
-        self.grid(368, 3, 241, |u, v| {
+        self.grid(272, 3, 241, |u, v| {
             let a = TAU * u;
             let (s, c) = a.sin_cos();
-            let r = 1.195 + fringe(a) * (1. - v) + 0.003 * (v * PI).sin() - 0.006 * v;
+            let r = 1.315 + fringe(a) * (1. - v) + 0.003 * (v * PI).sin() - 0.006 * v;
             (
-                [s * r, (0.036 + 0.47 * fringe(a)) * (1. - v), 0.067 + c * r],
+                [
+                    1.154 * s * r,
+                    (0.036 + 0.47 * fringe(a)) * (1. - v),
+                    -0.191 + c * r,
+                ],
                 unit([s, 1.4 - 1.9 * v, c]),
                 [u, v],
             )
         });
         let pivot = [-2.295, 0., -1.524];
-        self.chair = Some((pivot, 0.46, pivot));
-        // The low round chair across from the reading lamp.
-        self.drum(
-            [-2.295, 0.285, -1.524],
-            [0.983, 0.495, 0.877],
+        self.chair = Some((pivot, 0.51, [-1.717, 0., -1.49]));
+        // The reference swivel chair has a continuous horseshoe back.
+        // Carry its corduroy around the roll and down to the swivel base.
+        self.vessel(
+            [-2.295, 0.042, -1.524],
+            [0.46, 0.418, 0.439],
             rib,
+            105,
+            &[
+                (0., 0.89),
+                (0.08, 0.98),
+                (0.17, 1.),
+                (0.82, 1.),
+                (0.96, 0.99),
+                (1., 0.96),
+            ],
+        );
+        self.vessel(
+            [-2.295, 0.437, -1.496],
+            [0.456, 0.164, 0.425],
             rib,
-            MATTE,
+            105,
+            &[
+                (0., 0.91),
+                (0.09, 0.99),
+                (0.13, 0.977),
+                (0.22, 1.),
+                (0.76, 1.),
+                (0.86, 0.99),
+                (0.91, 0.972),
+                (0.962, 0.84),
+                (1., 0.),
+            ],
         );
-        self.cushion([-2.295, 0.54, -1.517], [0.944, 0.193, 0.845], rib);
-        self.cushion([-2.295, 0.817, -1.835], [0.992, 0.647, 0.227], rib);
-        for x in [-2.702, -1.888] {
-            self.cushion([x, 0.685, -1.541], [0.177, 0.423, 0.713], rib);
-        }
-        forms.place(
-            self,
-            4,
-            [-2.298, 0.836, -1.602],
-            [0.482, 0.471, 0.203],
-            [-0.18, -0.21],
-            [148., 186., 169., 202.],
-            0x490069,
-        );
+        self.grid(42, 14, 105, |u, v| {
+            let a = (u - 0.5) * 4.25;
+            let (sn, cs) = a.sin_cos();
+            let (sy, cy) = (TAU * v).sin_cos();
+            let round = |x: f32| x.signum() * x.abs().powf(0.53);
+            let cap = (u.min(1. - u) * 16.).min(1.);
+            let r = 0.426 + 0.081 * round(cy) * cap;
+            let top = 0.733 + 0.406 * (0.5 + 0.5 * cs).powi(2);
+            let y = 0.097 + (top - 0.097) * (0.50 + 0.5 * round(sy));
+            (
+                [-2.295 + sn * r, y, -1.524 - cs * r * 0.948],
+                unit([sn * cy, sy * 0.34, -cs * cy]),
+                [u, v],
+            )
+        });
+        self.throw_pillow([-2.299, 0.828, -1.676], [0.458, 0.452, 0.19], -0.13, -0.205);
         self.reading_chair();
         self.cushion([2.315, 0.272, -1.352], [0.947, 0.437, 0.867], rib);
         self.cushion([2.315, 0.501, -1.316], [0.894, 0.216, 0.762], rib);
@@ -393,18 +725,52 @@ impl Mesh {
         for x in [1.907, 2.723] {
             self.cushion([x, 0.541, -1.312], [0.167, 0.413, 0.824], rib);
         }
-        forms.place(
-            self,
-            4,
-            [2.171, 0.81, -1.358],
-            [0.451, 0.459, 0.212],
-            [0.21, -0.293],
-            [436., 190., 452., 201.],
-            0x490069,
-        );
+        self.throw_pillow([2.199, 0.842, -1.305], [0.491, 0.421, 0.209], 0.09, -0.245);
         self.afghan(true);
         self.chair = None;
         self.afghan(false);
+        self.throw_pillow([-1.05, 0.887, 1.65], [0.575, 0.542, 0.25], 2.75, -0.294);
+        // The curled corduroy edges cast a narrow shadow on the end cushions.
+        self.cushion([-1.493, 0.586, 1.682], [0.205, 0.511, 0.96], rib);
+    }
+
+    // Two sewn panels share a pinched perimeter. Short tucks run
+    // inward from the seams and the filling rounds the centre.
+    fn throw_pillow(&mut self, centre: V, size: V, yaw: f32, tilt: f32) {
+        let (sy, cy) = yaw.sin_cos();
+        let (sx, cx) = tilt.sin_cos();
+        let rotate = |[x, y, z]: V| {
+            let (y, z) = (y * cx - z * sx, z * cx + y * sx);
+            [x * cy + z * sy, y, z * cy - x * sy]
+        };
+        for k in [-1., 1.] {
+            let surface = |a: f32, b: f32| {
+                let shell = ((1. - a * a) * (1. - b * b)).max(0.);
+                let fold = (a * 19. + b * 4.).sin() * (b * 13. + a * 4.).cos();
+                let loft = shell.powf(0.446) * (1. + 0.108 * fold * (1. - shell));
+                let x = a * (1. - 0.112 * (1. - b * b));
+                let y = b * (1. - 0.125 * (1. - a * a)) + 0.034 * a;
+                rotate([
+                    size[0] * x * 0.5,
+                    size[1] * y * 0.5,
+                    size[2] * k * loft * 0.5,
+                ])
+            };
+            self.grid(16, 16, 253, |u, v| {
+                let (a, b) = ((2. * u - 1.) * k, 2. * v - 1.);
+                let da = at(surface(a + 0.012, b), scale(surface(a - 0.012, b), -1.));
+                let db = at(surface(a, b + 0.012), scale(surface(a, b - 0.012), -1.));
+                let normal = scale(
+                    [
+                        da[1] * db[2] - da[2] * db[1],
+                        da[2] * db[0] - da[0] * db[2],
+                        da[0] * db[1] - da[1] * db[0],
+                    ],
+                    k,
+                );
+                (at(centre, surface(a, b)), unit(normal), [u, v])
+            });
+        }
     }
 
     // Trace the cloth over the crown, back, cushion and skirt. Coordinates
@@ -412,7 +778,7 @@ impl Mesh {
     fn afghan(&mut self, chair: bool) {
         let path: &[[f32; 2]] = if chair {
             &[
-                [0.29, -1.86],
+                [0.44, -1.86],
                 [1.24, -1.854],
                 [1.329, -1.819],
                 [1.367, -1.753],
@@ -480,9 +846,9 @@ impl Mesh {
                 + 0.006 * (u * 68. - v * 7.).cos()
                 + 0.003 * (u * 115. + v * 9.).sin();
             let mut x = if chair {
-                2.126 + 0.97 * u + 0.045 * ease((t - 7.) / 6.)
+                2.198 + 0.915 * u + 0.189 * ease((t - 7.) / 6.) + 0.029 * (t * 0.42).sin()
             } else {
-                0.64 + 1.35 * u + 0.048 * (v * 11.).sin()
+                0.59 + 1.41 * u + 0.089 * (v * 8.2).sin()
             };
             let skirt = ease((t - 13.) / 4.);
             let cross = if chair { 2.82 } else { 1.607 };
@@ -508,12 +874,16 @@ impl Mesh {
             drop *= wrap;
             let edge = (2. * u - 1.).powi(14);
             x += 0.0035 * edge * (t * 5.7).sin() + wrap * fold;
+            // The fabric cannot continue down through the carpet.
             y -= drop * (1. - 0.89 * skirt);
+            if chair {
+                z += 0.019 * (u * 19.3 + t * 0.44).sin() * wrap;
+            }
             y += fold * (1. - wrap) + skirt * (0.034 * (u * 14.).cos() + 0.017 * (u * 26.).sin());
             z += side
                 * (fold * (2. * ease((t - 2.) / 4.) - 1.)
                     + 0.016 * (u * 15. + v * 6.).cos() * skirt);
-            [x, y, z]
+            [x, y.max(0.026), z]
         };
         let (cols, rows) = if chair { (72, 60) } else { (48, 48) };
         // Accumulate arc length on each warp and weft. The swatch has
@@ -546,11 +916,21 @@ impl Mesh {
                 ],
                 sign,
             ));
-            (
-                drape(u, v),
-                normal,
-                chart[(v / dv).round() as usize * (cols + 1) + (u / du).round() as usize],
-            )
+            (drape(u, v), normal, {
+                // Even spacing along the folds keeps the knit attached to the drape.
+                let x = u * cols as f32;
+                let y = v * rows as f32;
+                let ix = (x as usize).min(cols - 1);
+                let iy = (y as usize).min(rows - 1);
+                let k = iy * (cols + 1) + ix;
+                std::array::from_fn(|axis| {
+                    let row = |i: usize| {
+                        chart[i][axis] + (x - ix as f32) * (chart[i + 1][axis] - chart[i][axis])
+                    };
+                    let near = row(k);
+                    near + (row(k + cols + 1) - near) * (y - iy as f32)
+                })
+            })
         });
     }
 }
