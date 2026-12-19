@@ -1,5 +1,7 @@
 //! Metres, Y up, viewer looking down -Z. Static room and moving cabinet
 //! are separate batches, sharing the atlas and the same depth buffer.
+#[path = "detail.rs"]
+mod detail;
 #[path = "interiors.rs"]
 mod interiors;
 #[path = "sky.rs"]
@@ -7,8 +9,6 @@ pub mod sky;
 #[path = "tube.rs"]
 mod tube;
 pub use tube::cabinet_z;
-// The final six bands of the Den pendant are drawn with transmission.
-pub const SHADE_INDICES: u32 = 32 * 6 * 6;
 #[path = "wick.rs"]
 pub mod wick;
 type V = [f32; 3];
@@ -39,6 +39,10 @@ pub struct Mesh {
     pub data: Vec<u8>,
     // Only the room batch reuses vertices. Other batches are lists.
     pub indices: Vec<u8>,
+    pub receivers: usize,
+    // Detailed rooms use 32-bit indices followed by a reduced reflection batch.
+    pub mirror_start: u32,
+    detail: Option<detail::Detail>,
     // Local foot centres, half-width and half-depth for contact shadows.
     pub feet: [f32; 4],
     pub plane: [f32; 5],
@@ -904,10 +908,16 @@ impl Mesh {
         id: usize,
     ) -> Option<Self> {
         let mut mesh = Self::default();
+        if id == 0 {
+            mesh.detail = Some(detail::Detail::default());
+        }
         mesh.interior(id, &kit.forms);
         // Only inflate the selected room. Bound expansion by the actual
         // number of vertices, never by a number supplied by the download.
-        let count = mesh.count() as usize;
+        if mesh.detail.is_none() {
+            mesh.receivers = mesh.count() as usize;
+        }
+        let count = mesh.receivers;
         let target = count * 6 + 64 * 7;
         let light =
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights.get(id)?, target)
@@ -919,14 +929,16 @@ impl Mesh {
         // a direct fraction. The last byte holds independent candle light.
         let (gains, directional) = light.split_at(count * 5);
         let (table, labels) = directional.split_at(64 * 7);
-        for (i, (v, &label)) in mesh.data.chunks_exact_mut(STRIDE).zip(labels).enumerate() {
+        let mut lights = vec![[0u8; 12]; count];
+        for (i, (v, &label)) in lights.iter_mut().zip(labels).enumerate() {
             let index = usize::from(label) * 7;
             for channel in 0..4 {
-                v[48 + channel] = gains[channel * count + i];
+                v[channel] = gains[channel * count + i];
             }
-            v[59] = gains[4 * count + i];
-            v[52..59].copy_from_slice(table.get(index..index + 7)?);
+            v[11] = gains[4 * count + i];
+            v[4..11].copy_from_slice(table.get(index..index + 7)?);
         }
+        mesh.light_mesh(&lights)?;
         mesh.split = mesh.count();
         if screen && kind == 2 {
             mesh.projection(ratio);

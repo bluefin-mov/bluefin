@@ -30,7 +30,7 @@ fn decoded_media_and_all_receiver_variants_share_valid_walkable_geometry() {
                 assert!(mesh.plane[3] > 0. && mesh.plane[4] > 0.);
             }
             assert_eq!(
-                mesh.split as usize * 6 + 448,
+                mesh.receivers * 6 + 448,
                 miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
                     kit.lights[id],
                     65536 * 6 + 448
@@ -38,10 +38,22 @@ fn decoded_media_and_all_receiver_variants_share_valid_walkable_geometry() {
                 .unwrap()
                 .len()
             );
-            assert!(mesh.split <= 65536);
-            assert_eq!(mesh.indices.len() % 6, 0);
-            for i in mesh.indices.chunks_exact(2) {
-                assert!((u16::from_le_bytes([i[0], i[1]]) as i32) < mesh.split);
+            assert!(mesh.receivers <= 65536);
+            if id == 0 {
+                assert!(mesh.split as usize > mesh.receivers * 2);
+                assert_eq!(mesh.indices.len() % 12, 0);
+                assert!(mesh.mirror_start > 0 && mesh.mirror_start % 3 == 0);
+                assert!(mesh.indices.len() > mesh.mirror_start as usize * 4);
+                for i in mesh.indices.chunks_exact(4) {
+                    assert!(u32::from_le_bytes(i.try_into().unwrap()) < mesh.split as u32);
+                }
+            } else {
+                assert_eq!(mesh.mirror_start, 0);
+                assert_eq!(mesh.receivers, mesh.split as usize);
+                assert_eq!(mesh.indices.len() % 6, 0);
+                for i in mesh.indices.chunks_exact(2) {
+                    assert!((u16::from_le_bytes([i[0], i[1]]) as i32) < mesh.split);
+                }
             }
             assert!(
                 mesh.data
@@ -566,7 +578,7 @@ fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
     let mut crown = ([0.; 2], 0);
     for v in shawl() {
         let (x, y, z) = (float(v), float(&v[4..]), float(&v[8..]));
-        assert!(x < 2.79 && z > -1.68 && z < -0.12);
+        assert!(x < 2.59 && z > -2.11 && z < -0.52);
         // Both edges hang low. Use distance along the yarn to distinguish
         // the free edge in front of the seat from the one down its back.
         let part = if y < 0.34 && float(&v[24..]) > 2.4 / 0.096 {
@@ -586,8 +598,8 @@ fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
     // All four feet remain on the carpet and under the turned seat.
     for dx in [-0.379, 0.379] {
         for dz in [-0.325, 0.328] {
-            let x = 1.955 + 0.578 * dx - 0.816 * dz;
-            let z = -0.94 + 0.816 * dx + 0.578 * dz;
+            let x = 1.74 + 0.578 * dx - 0.816 * dz;
+            let z = -1.36 + 0.816 * dx + 0.578 * dz;
             assert!(
                 room().any(|v| float(&v[4..]).abs() < 0.001
                     && (float(v) - x).hypot(float(&v[8..]) - z) < 0.06)
@@ -867,12 +879,143 @@ fn den_case_clears_wall_and_both_feet_rest_on_the_slab() {
         }
     }
     assert_eq!(foot, [true, true]);
-    let first = mesh.indices.len() - geometry::SHADE_INDICES as usize * 2;
-    for (i, b) in mesh.indices.chunks_exact(2).enumerate() {
-        let vertex = u16::from_le_bytes([b[0], b[1]]) as usize;
-        assert_eq!(
-            (float(&mesh.data[vertex * STRIDE + 44..]) * 255.).round() == 189.,
-            2 * i >= first
-        );
+}
+
+#[test]
+fn den_mat_meets_the_recessed_print_and_opal_glass_surrounds_the_bulb() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
+    let points = |code: u8| {
+        mesh.data
+            .chunks_exact(STRIDE)
+            .take(mesh.split as usize)
+            .filter(move |v| {
+                float(&v[32..]) == 52. && (float(&v[44..]) * 255.).round() as u8 == code
+            })
+    };
+    let bounds = |code: u8, at: usize| {
+        points(code)
+            .map(|v| float(&v[at..]))
+            .fold([f32::INFINITY, f32::NEG_INFINITY], |[lo, hi], x| {
+                [lo.min(x), hi.max(x)]
+            })
+    };
+    let print = bounds(242, 8);
+    let frame = bounds(243, 8);
+    assert!(frame[0] >= -2.68 && print[0] == print[1] && frame[1] > print[1]);
+    assert!(
+        points(243)
+            .any(|v| float(&v[8..]) < -2.6 && float(&v[8..]) > print[1] && float(v).abs() < 0.81)
+    );
+    assert!(
+        points(244)
+            .filter(|v| float(&v[8..]) < -2.6)
+            .all(|v| float(&v[8..]) > bounds(245, 8)[1])
+    );
+    assert!((bounds(246, 8)[0] - print[0]).abs() < 1e-5);
+    for x in bounds(242, 0) {
+        for y in bounds(242, 4) {
+            assert!(points(246).any(|v| (float(v) - x).abs() < 1e-5
+                && (float(&v[4..]) - y).abs() < 1e-5
+                && (float(&v[8..]) - print[0]).abs() < 1e-5));
+        }
     }
+    let shade = bounds(189, 4);
+    let bulb = bounds(194, 4);
+    assert!(shade[0] < bulb[0] && shade[1] > bulb[1]);
+    let diffuser = bounds(250, 4);
+    assert!(diffuser[0] > shade[0] && diffuser[1] < bulb[0]);
+    assert!(bounds(250, 0)[0] < 4.08 && bounds(250, 0)[1] > 4.70);
+    assert!(points(189).all(|v| (float(v) - 4.39).hypot(float(&v[8..]) - 1.59) <= 0.3541));
+}
+
+#[test]
+fn den_gallery_uses_the_reference_prints_and_the_restored_coast() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
+    let mut seen = [false; 2];
+    let mut coast = false;
+    let mut cushions = [false; 3];
+    for v in mesh.data.chunks_exact(STRIDE).take(mesh.split as usize) {
+        let (x, y, z) = (float(v), float(&v[4..]), float(&v[8..]));
+        match (float(&v[44..]) * 255.).round() as u8 {
+            145 if x > 2.9 && z < 0. => coast = true,
+            248 => {
+                let u = float(&v[24..]) * 512.;
+                let v = float(&v[28..]) * 384.;
+                if x < -3.3 {
+                    assert!((319.9..330.1).contains(&u) && (1.9..20.1).contains(&v));
+                    seen[1] = true;
+                } else {
+                    assert!(x < -3. && z < -1.1);
+                    assert!((257.9..308.1).contains(&u) && (1.9..98.1).contains(&v));
+                    seen[0] = true;
+                }
+            }
+            253 if x < 3. => cushions[if z > 0. { 2 } else { usize::from(x > 0.) }] = true,
+            60 => assert!(y > 0.),
+            _ => {}
+        }
+    }
+    assert!(coast && seen.into_iter().all(|x| x) && cushions.into_iter().all(|x| x));
+}
+
+#[test]
+fn den_dining_bay_and_hall_are_open_and_backed_by_real_surfaces() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
+    let room = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
+    let surface = |v: &[u8]| (float(&v[44..]) * 255.).round() as u8;
+    assert!(room().any(|v| surface(v) == 57 && float(v) > 5.7));
+    assert!(room().any(|v| surface(v) == 193 && float(v) > 5.45));
+    assert!(room().any(|v| surface(v) == 240 && float(v) < -6.9));
+    assert!(room().any(|v| surface(v) == 241 && float(v).abs() < 0.1 && float(&v[8..]) < -1.49));
+    // A wide projection must leave the dining passage unobstructed.
+    assert!(!room().any(|v| surface(v) == 240
+        && (float(v) - 3.05).abs() < 0.002
+        && (0.6..2.59).contains(&float(&v[8..]))));
+    for a in [-0.732_f32, 0.837, 2.303, 3.991] {
+        let (s, c) = a.sin_cos();
+        assert!(room().any(|v| surface(v) == 249
+            && (float(v) - 4.39 + 0.625 * s).hypot(float(&v[8..]) - 1.59 + 0.625 * c) < 0.17));
+    }
+}
+
+#[test]
+fn den_silver_reflects_only_the_room_in_a_visible_aperture() {
+    let kit = Kit::read(SCENE).unwrap();
+    let den = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
+    eprintln!(
+        "Den receivers {} vertices {} triangles {} mirror triangles {}",
+        den.receivers,
+        den.split,
+        den.mirror_start / 3,
+        (den.indices.len() / 4 - den.mirror_start as usize) / 3
+    );
+    let seat = geometry::seat(0);
+    let yaw = std::f32::consts::FRAC_PI_2;
+    for aspect in [0.46, 1., 1.78, 2.4] {
+        for (look, visible) in [(0., false), (-yaw, true), (yaw, false)] {
+            let c = camera::Camera::new(0, seat, [look, 0.], aspect, 1., true, den.plane);
+            assert_eq!(camera::sees_mirror(&c.projection, &c.view, c.eye), visible);
+        }
+    }
+    let surface = |i: usize| {
+        let start = i * STRIDE;
+        (float(&den.data[start + 44..]) * 255.).round() as u8
+    };
+    // The brass frame and silver are physical surfaces. The mirror must
+    // never include a second copy of itself in its reflected index range.
+    let mut silver = false;
+    let mut dining = false;
+    for (j, b) in den.indices.chunks_exact(4).enumerate() {
+        let k = u32::from_le_bytes(b.try_into().unwrap()) as usize;
+        if j >= den.mirror_start as usize {
+            assert_ne!(surface(k), 251);
+            dining |= surface(k) == 189;
+        } else if surface(k) == 251 && (float(&den.data[k * STRIDE..]) + 6.871).abs() < 0.0001 {
+            silver = true;
+        }
+    }
+    assert!(silver && dining);
 }

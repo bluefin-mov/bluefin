@@ -15,6 +15,19 @@ struct Mesh {
     indices: Vec<u8>,
 }
 impl Mesh {
+    // Offline visibility is evaluated at the original surface knots.
+    fn refine_form(&mut self, _: i32, _: &[u8]) -> bool {
+        false
+    }
+    fn refine_grid(
+        &mut self,
+        _: usize,
+        _: usize,
+        _: u32,
+        _: &impl Fn(f32, f32) -> (V, V, [f32; 2]),
+    ) -> bool {
+        false
+    }
     fn count(&self) -> i32 {
         self.vertices.len() as i32
     }
@@ -46,6 +59,9 @@ impl Mesh {
             216 | 217 => 0.09,  // brass or glazed surfaces
             218 => 0.14,        // foliage
             219 => 0.34,        // printed sleeve
+            243 | 247 => 0.095, // dark moulding and oxidised brass
+            249 | 253 => 0.14,  // terracotta pillow
+            245 | 246 => 0.65,  // linen mat and cut edge
             188 => 0.51,        // fabric lampshade
             255 => 0.22,        // finished timber
             _ => 0.31,
@@ -62,9 +78,11 @@ impl Mesh {
             126 => 0.18,
             188 => 0.62,
             189 => 0.49,
+            250 => 0.79, // opal bottom diffuser
             190 => 0.73,
             194 => 0.98,
             218 => 0.17,
+            252 => 0.56, // thin compound frond with gaps between leaflets
             _ => 0.,
         };
         self.vertices.push((p, n, albedo, transmission));
@@ -279,15 +297,16 @@ fn sources(id: usize) -> Vec<Emitter> {
     match id {
         0 => {
             bulb([0., 3.035, -0.33], 0.24, 1.76);
-            bulb([1.955, 1.627, -2.048], 0.16, 1.78);
-            bulb([-2.46, 1.205, -0.44], 0.11, 1.28);
+            bulb([1.463, 1.627, -2.224], 0.16, 1.78);
+            bulb([-2.689, 1.205, -0.485], 0.11, 1.28);
             bulb([-1.44, 2.239, 2.08], 0.24, 1.8);
-            bulb([2.12, 1.876, 1.79], 0.172, 1.74);
-            bulb([-2.19, 2.65, -2.174], 0.084, 0.37);
-            bulb([2.832, 1.184, 0.487], 0.145, 0.73);
+            bulb([4.39, 1.881, 1.59], 0.172, 1.74);
+            bulb([-1.957, 2.65, -2.174], 0.084, 0.81);
+            bulb([2.832, 1.184, -0.458], 0.145, 0.73);
             bulb([-4.52, 2.16, 0.66], 0.18, 1.44);
             bulb([-6.16, 2.16, 0.66], 0.18, 0.87);
-            bulb([0.92, 2.8, 2.21], 0.084, 0.31);
+            bulb([-6.815, 1.063, 0.432], 0.099, 0.39);
+            bulb([5.328, 2.72, 1.59], 0.19, 0.62);
         }
         1 => {
             for j in 0..5 {
@@ -607,8 +626,16 @@ fn integrate(
                         light.channel
                     };
                     let source = if light.channel == 2 {
-                        let a = ((i * 13 + depth * 7) % BOUNCES) as f32;
-                        let b = ((i * 7 + depth * 13) % BOUNCES) as f32;
+                        // Decorrelate the screen sample from the outgoing
+                        // hemisphere. A fixed sequence can couple a sector
+                        // of the phosphor to a single wall or chair.
+                        let offset = if den {
+                            seed.wrapping_mul(0x9e3779b1)
+                        } else {
+                            0
+                        };
+                        let a = ((i * 13 + depth * 7 + (offset >> 8) % BOUNCES) % BOUNCES) as f32;
+                        let b = ((i * 7 + depth * 13 + (offset >> 16) % BOUNCES) % BOUNCES) as f32;
                         at(
                             light.p,
                             at(
@@ -782,6 +809,8 @@ fn river(mesh: &Mesh) -> io::Result<()> {
     out.write_all(b"P6\n2048 256\n255\n")?;
     out.write_all(pixels.as_flattened())
 }
+#[path = "den_shadows.rs"]
+mod den_shadows;
 fn main() -> io::Result<()> {
     let pack = include_bytes!("../../assets/cabinets/furnishings.bin");
     assert!(matches!(&pack[..4], b"BFK6" | b"BFK7" | b"BFK8"));
@@ -806,11 +835,16 @@ fn main() -> io::Result<()> {
     let size = u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
     let import = std::env::args_os()
         .nth(1)
-        .filter(|name| name != "--river")
+        .filter(|name| name != "--river" && name != "--den-shadows")
         .map(std::fs::read)
         .transpose()?;
     let library = import.as_deref().unwrap_or(&pack[end + 4..end + 4 + size]);
     let forms = interiors::Forms::read(library).expect("invalid Blender library");
+    if std::env::args().nth(1).as_deref() == Some("--den-shadows") {
+        let mut mesh = Mesh::default();
+        mesh.interior(0, &forms);
+        return den_shadows::bake(&mesh);
+    }
     if std::env::args().nth(1).as_deref() == Some("--river") {
         let mut mesh = Mesh::default();
         mesh.interior(5, &forms);

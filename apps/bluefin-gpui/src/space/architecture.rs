@@ -141,7 +141,13 @@ impl Mesh {
                 (hi - 0.15, 0.04, 0.067, TRIM),
                 (hi - 0.123, 0.014, 0.12, BRASS),
             ] {
-                if id == 0 && side < 0. && y < 0.1 {
+                if id == 0 && side > 0. {
+                    self.stock(
+                        [x - w * 0.5, y, (front + 0.55) * 0.5],
+                        [w, d, 0.55 - front],
+                        finish,
+                    );
+                } else if id == 0 && side < 0. && y < 0.1 {
                     // Leave the doorway open down to the hallway runner.
                     for (a, b) in [(front, 0.145), (1.175, back)] {
                         self.stock([-x + w * 0.5, y, (a + b) * 0.5], [w, d, b - a], finish);
@@ -153,18 +159,10 @@ impl Mesh {
             let k = side;
             match id {
                 0 => {
-                    self.sconce(k, 2.85, 1.97, 1.29, 0.33);
                     if k < 0. {
-                        self.print_on_wall(
-                            k,
-                            1.839,
-                            -0.759,
-                            0.532,
-                            0.748,
-                            [117., 114., 138., 151.],
-                        );
+                        self.landscape([-3.049, 1.791, -1.538], PI * 0.5, 0.535, 0.751, 0);
                         // Panelled louvred door with a separate frame and pull.
-                        let z = 1.919;
+                        let z = -0.509;
                         self.stock([k * 3.009, 1.107, z], [0.057, 2.214, 1.003], TRIM);
                         for j in 0..27 {
                             self.stock(
@@ -183,6 +181,7 @@ impl Mesh {
                         self.stock([k * 2.96, 2.253, z], [0.114, 0.081, 1.13], TRIM);
                         self.stock([k * 2.917, 1.023, z - 0.43], [0.083, 0.164, 0.039], BRASS);
                     } else {
+                        self.chair = Some(([0.; 3], 0., [0., 0., -0.945]));
                         self.print_on_wall(k, 1.941, -0.142, 1.224, 0.918, [272., 87., 318., 118.]);
                         self.sideboard();
                         self.stock([2.805, 0.737, 0.636], [0.46, 0.053, 1.52], TRIM);
@@ -193,11 +192,12 @@ impl Mesh {
                         }
                         self.plant(
                             [2.732, 0.767, 0.928],
-                            0.59,
+                            0.41,
                             [241., 125., 250., 131.],
                             [192., 87., 213., 101.],
                             13,
                         );
+                        self.chair = None;
                     }
                 }
                 1 => {

@@ -4,7 +4,7 @@ use super::*;
 
 impl Mesh {
     // A surface of revolution with independent normals along the profile.
-    // A low segment count is sufficient for the small ceramic and brass parts.
+    // Keep the measured profile knots stable at both mesh densities.
     pub(super) fn vessel(
         &mut self,
         c: V,
@@ -14,22 +14,71 @@ impl Mesh {
         profile: &[(f32, f32)],
     ) {
         self.grid(
-            if matches!(finish, 189 | 190) { 32 } else { 16 },
+            match finish {
+                189 => 96,
+                190 | 105 => 32,
+                216 if size[0] > 0.15 => 32,
+                _ => 16,
+            },
             profile.len() - 1,
             finish,
             |u, v| {
-                let j = (v * (profile.len() - 1) as f32).round() as usize;
-                let (y, r) = profile[j];
+                let last = profile.len() - 1;
+                let q = v * last as f32;
+                let j = q.round() as usize;
                 let (a, b) = profile[j.saturating_sub(1)];
-                let (d, e) = profile[(j + 1).min(profile.len() - 1)];
+                let (d, e) = profile[(j + 1).min(last)];
+                let (mut y, mut r) = profile[j];
+                let mut tangent = [d - a, e - b];
+                if (q - j as f32).abs() > 0.0001 {
+                    // Monotone cubic through the turned sections. Limit the
+                    // tangent at lips and reversals so glass never folds back
+                    // across a ferrule or through the base of a vessel.
+                    let i = q.floor() as usize;
+                    let (p0, p1, p2, p3) = (
+                        profile[i.saturating_sub(1)],
+                        profile[i],
+                        profile[i + 1],
+                        profile[(i + 2).min(last)],
+                    );
+                    let slope = |a: f32, b: f32| {
+                        if a * b <= 0. {
+                            0.
+                        } else {
+                            2. * a * b / (a + b)
+                        }
+                    };
+                    let t = q - i as f32;
+                    let curve = |a: f32, b: f32, c: f32, d: f32| {
+                        let left = if i == 0 { c - b } else { slope(b - a, c - b) };
+                        let right = if i + 1 == last {
+                            c - b
+                        } else {
+                            slope(c - b, d - c)
+                        };
+                        b + (c - b) * t * t * (3. - 2. * t) + left * t * (1. - t).powi(2)
+                            - right * t * t * (1. - t)
+                    };
+                    y = curve(p0.0, p1.0, p2.0, p3.0);
+                    r = curve(p0.1, p1.1, p2.1, p3.1);
+                    tangent = [
+                        (p2.0 - p0.0) * (1. - t) + (p3.0 - p1.0) * t,
+                        (p2.1 - p0.1) * (1. - t) + (p3.1 - p1.1) * t,
+                    ];
+                }
+                let lift = if finish == 189 && q < 1. {
+                    0.020 * (1. - q) * (1. + (TAU * 16. * u).cos())
+                } else {
+                    0.
+                };
                 let (s, k) = (TAU * u).sin_cos();
                 let n = unit([
-                    s * (d - a) / size[0],
-                    (b - e) / size[1],
-                    k * (d - a) / size[2],
+                    s * tangent[0] / size[0],
+                    -tangent[1] / size[1],
+                    k * tangent[0] / size[2],
                 ]);
                 (
-                    at(c, [s * r * size[0], y * size[1], k * r * size[2]]),
+                    at(c, [s * r * size[0], (y + lift) * size[1], k * r * size[2]]),
                     n,
                     if finish == 189 || finish == 190 {
                         [u, y]
@@ -64,6 +113,10 @@ impl Mesh {
         match id {
             0 | 2 => {
                 let x = if id == 0 { 0.96 } else { 0.59 };
+                if id == 0 {
+                    // Rear shelving faces into the new dining bay.
+                    self.chair = Some(([x, 0., z], PI * 0.5, [5.81, 0., 1.59]));
+                }
                 let w = if id == 0 { 1.37 } else { 2.61 };
                 for side in [-1., 0., 1.] {
                     self.rear_rail([x + side * w * 0.5, 1.24, z - 0.152], [0.056, 2.48, 0.29]);
@@ -110,16 +163,21 @@ impl Mesh {
                     13,
                 );
                 if id == 0 {
-                    frame(self, -1.59, 1.629, 0.62, 1.024, [117., 114., 138., 151.]);
+                    self.chair = None;
+                    for z in [1.195, 1.985] {
+                        self.stock([5.60, 0.348, z], [0.372, 0.682, 0.776], 255);
+                        self.stock([5.408, 0.351, z], [0.022, 0.576, 0.686], 243);
+                        self.stock([5.382, 0.386, z], [0.027, 0.143, 0.018], 216);
+                    }
                     self.drum(
-                        [2.12, 0.808, 1.79],
+                        [4.39, 0.808, 1.59],
                         [1.16, 0.049, 1.16],
                         [250., 183., 277., 188.],
                         [270., 176., 335., 182.],
                         255,
                     );
                     self.plant(
-                        [2.12, 0.838, 1.79],
+                        [4.39, 0.838, 1.59],
                         0.417,
                         [174., 116., 180., 120.],
                         [205., 90., 211., 105.],
@@ -181,9 +239,44 @@ impl Mesh {
                 self.vessel([x, 2.315, z], [0.068, 0.885, 0.068], brass, 216, &top);
                 if id == 0 {
                     // Cream hall bowl and the amber leaded pendant over the table.
-                    self.vessel([2.12, 2., 1.79], [0.053, 1.2, 0.053], brass, 216, &top);
+                    // Patinated spun cap with a rolled edge sits on the crown.
                     self.vessel(
-                        [2.12, 1.821, 1.79],
+                        [4.39, 2.056, 1.59],
+                        [0.079, 0.094, 0.079],
+                        brass,
+                        247,
+                        &[
+                            (0., 0.91),
+                            (0.06, 1.),
+                            (0.13, 1.),
+                            (0.17, 0.92),
+                            (0.31, 0.86),
+                            (0.49, 0.48),
+                            (0.55, 0.33),
+                            (0.58, 0.42),
+                            (0.67, 0.42),
+                            (0.72, 0.24),
+                            (0.91, 0.24),
+                            (0.94, 0.33),
+                            (1., 0.32),
+                        ],
+                    );
+                    self.vessel(
+                        [4.39, 2.15, 1.59],
+                        [0.072, 1.05, 0.072],
+                        brass,
+                        247,
+                        &[
+                            (0., 0.078),
+                            (0.92, 0.078),
+                            (0.945, 0.26),
+                            (0.974, 0.82),
+                            (0.985, 1.),
+                            (1., 1.),
+                        ],
+                    );
+                    self.vessel(
+                        [4.39, 1.821, 1.59],
                         [0.055, 0.135, 0.055],
                         glass,
                         194,
@@ -198,21 +291,12 @@ impl Mesh {
                         ],
                     );
                     self.vessel(
-                        [2.12, 1.947, 1.79],
+                        [4.39, 1.947, 1.59],
                         [0.026, 0.092, 0.026],
                         brass,
                         216,
                         &[(0., 1.), (0.37, 1.), (0.42, 0.71), (1., 0.71)],
                     );
-                    for (y, r) in [(1.769, 0.357), (1.847, 0.353), (2.078, 0.089)] {
-                        self.vessel(
-                            [2.12, y, 1.79],
-                            [r, 0.009, r],
-                            brass,
-                            216,
-                            &[(0., 0.96), (0.5, 1.), (1., 0.96)],
-                        );
-                    }
                     self.vessel(
                         [x, 2.09, z],
                         [0.343, 0.233, 0.343],
@@ -462,12 +546,13 @@ impl Mesh {
         }
         self.chair = None;
         self.vessel(
-            [-2.295, 0., -1.524],
+            [-1.717, 0., -1.49],
             [0.417, 0.076, 0.371],
             wood,
             POLISH,
             &[(0., 0.94), (0.38, 0.975), (1., 1.)],
         );
+        self.chair = Some(([0.; 3], 0., [0.415, 0., 0.]));
         let shelf = 0.0375;
         for i in 0..3 {
             self.records(
@@ -506,10 +591,10 @@ impl Mesh {
                 ],
             );
         }
-        self.plant([-2.116, 2.405, -2.463], 0.706, clay, leaf, 26);
+        self.plant([-2.001, 2.405, -2.41], 0.367, clay, leaf, 26);
         // Two trails of pothos on the record case, each leaf cupped
         // along a midrib and positioned on its own node of the stem.
-        for (root, len, dir) in [(-2.61, 0.697, 1.), (-1.81, 0.513, -1.)] {
+        for (root, len, dir) in [(-2.785, 1.55, 1.), (-1.81, 0.63, -1.)] {
             let pos = |t: f32| {
                 [
                     root + dir * (0.037 * (t * 11.).sin() + 0.17 * (1. - t).powi(6)),
@@ -545,6 +630,7 @@ impl Mesh {
                 });
             }
         }
+        self.chair = None;
         // Lamp pedestal and planter stand on the left of the reading chair.
         let c = [-2.581, 0., -0.573];
         for (a, b) in [(-0.201, -0.147), (0.201, -0.147), (0., 0.264)] {
@@ -564,7 +650,7 @@ impl Mesh {
             POLISH,
             &[(0., 1.), (0.93, 1.), (1., 0.)],
         );
-        let lamp = [-2.46, 0.699, -0.44];
+        let lamp = [-2.689, 0.699, -0.485];
         self.vessel(
             lamp,
             [0.154, 0.524, 0.154],
@@ -598,7 +684,7 @@ impl Mesh {
             188,
             &[(0., 0.), (0.36, 0.97), (1., 1.)],
         );
-        self.plant([-2.684, 0.699, -0.683], 0.452, clay, leaf, 19);
+        self.plant([-2.499, 0.699, -0.799], 0.38, clay, leaf, 19);
         self.vessel(
             [0., 2.96, -0.33],
             [0.265, 0.18, 0.265],
@@ -618,14 +704,31 @@ impl Mesh {
 
 impl Mesh {
     pub(super) fn shade_glass(&mut self) {
+        // A shallow opal dish shields the filament when viewed from
+        // below the scalloped opening. A bronze retaining ring supports it.
+        self.vessel(
+            [4.39, 1.767, 1.59],
+            [0.317, 0.036, 0.317],
+            [0.; 4],
+            250,
+            &[(0., 0.), (0.125, 0.46), (0.46, 0.81), (1., 1.)],
+        );
+        self.vessel(
+            [4.39, 1.797, 1.59],
+            [0.357, 0.009, 0.357],
+            [0.; 4],
+            247,
+            &[(0., 0.88), (0.5, 0.895), (1., 0.998)],
+        );
         let glass = [310., 36., 318., 44.];
         self.vessel(
-            [2.12, 1.76, 1.79],
+            [4.39, 1.76, 1.59],
             [0.354, 0.322, 0.354],
             glass,
             189,
             &[
                 (0., 1.),
+                (0.085, 0.999),
                 (0.17, 0.995),
                 (0.38, 0.953),
                 (0.58, 0.85),

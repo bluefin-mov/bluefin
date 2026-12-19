@@ -42,7 +42,7 @@ impl<'a> Forms<'a> {
         finish: u32,
     ) {
         let (points, indices) = self.0[id];
-        let base = mesh.count() as u16;
+        let first = mesh.count();
         let (sy, cy) = angles[0].sin_cos();
         let (sx, cx) = angles[1].sin_cos();
         let rotate = |[x, y, z]: V| {
@@ -63,6 +63,10 @@ impl<'a> Forms<'a> {
             };
             mesh.point(p, n, uv, 52., finish);
         }
+        if mesh.refine_form(first, indices) {
+            return;
+        }
+        let base = first as u16;
         for i in indices.chunks_exact(2) {
             mesh.indices
                 .extend_from_slice(&(base + index(i)).to_le_bytes());

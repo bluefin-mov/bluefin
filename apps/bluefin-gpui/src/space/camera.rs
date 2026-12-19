@@ -26,6 +26,9 @@ impl Camera {
         // Show the flanking slats and cove in the apartment's resting view.
         let mut focal = match room {
             5 => 1.11,
+            // Pull back just enough on a wide display to keep the
+            // entire frame and its space below the crown in the shot.
+            0 if aspect > 1. => 1.22_f32.min((1.67 / aspect).max(1.005)),
             0 => 1.30,
             _ => 1.22,
         } * long;
@@ -40,8 +43,8 @@ impl Camera {
                 5 => 1.71,
                 _ => (width + 2. * x.abs() + 0.12).max(1.43),
             };
-            let reach = [1.36, 1.36, 1.36, 1.36, 3.23, 0.566][room];
-            let rest = [1.23, 1.23, 1.23, 1.23, 1.79, 0.53][room];
+            let reach = [1.545, 1.36, 1.36, 1.36, 3.23, 0.566][room];
+            let rest = [1.512, 1.23, 1.23, 1.23, 1.79, 0.53][room];
             let setback = (span * focal / (1.84 * aspect) - (seat(room)[2] - cabinet - z))
                 .clamp(rest - seat(room)[2], reach - seat(room)[2]);
             origin[2] += setback;
@@ -157,4 +160,30 @@ impl Camera {
             depth,
         ]
     }
+}
+
+// Reject the entire reflected draw when the silvered rectangle lies outside
+// an eye's frustum. Test the four corners in homogeneous clip space, including
+// off-centre projections for zoom, XR and the mini player.
+pub fn sees_mirror(proj: &[f32], view: &[f32], eye: [f32; 3]) -> bool {
+    if eye[0] <= -6.871 {
+        return false;
+    }
+    let mut outside = 31u8;
+    for y in [1.162, 1.930] {
+        for z in [0.413, 0.907] {
+            let d = [-6.871 - eye[0], y - eye[1], z - eye[2]];
+            let coord =
+                |j: usize| view[j] * d[0] + view[j + 4] * d[1] + view[j + 8] * d[2] + view[j + 12];
+            let (x, y, z) = (coord(0), coord(1), coord(2));
+            let clip = |j: usize| proj[j] * x + proj[j + 4] * y + proj[j + 8] * z + proj[j + 12];
+            let (x, y, w) = (clip(0), clip(1), clip(3));
+            outside &= (x < -w) as u8
+                | ((x > w) as u8) << 1
+                | ((y < -w) as u8) << 2
+                | ((y > w) as u8) << 3
+                | ((w <= 0.) as u8) << 4;
+        }
+    }
+    outside == 0
 }

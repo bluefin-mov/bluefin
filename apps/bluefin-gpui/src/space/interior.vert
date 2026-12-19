@@ -18,7 +18,7 @@ uniform vec4 feet;
 uniform vec4 westAxis,upAxis,northAxis;
 uniform vec4 visitor;
 uniform vec3 fabric;
-uniform bool cabinet;
+uniform bool cabinet,lookingGlass;
 out vec3 p,n,base;
 out vec2 uv;
 flat out int m;
@@ -175,7 +175,9 @@ void main(){
         vec3 right=normalize(cross(star,vec3(0.,1.,0.)));
         p=eye+30.*(star+.004*(texcoord.x*right+texcoord.y*cross(right,star)));
     }
-    gl_Position=projection*view*vec4(p-eye,1.);
+    vec3 imaged=p;
+    if(lookingGlass)imaged.x=2.*(-6.871)-p.x;
+    gl_Position=projection*view*vec4(imaged-eye,1.);
     if((material==62. || material==53. || material==59.) && gl_Position.w>30.){
         gl_Position.z=gl_Position.w-.03003*(1.-(gl_Position.w-30.)/160.);
     }
