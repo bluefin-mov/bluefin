@@ -34,7 +34,7 @@ This inventory covers the shared view in this app, its two web entry points and 
 
 | # | Menu entry and Rust shelf | Sections and primary choices |
 | --- | --- | --- |
-| 1 | Home · Home | Featured selection, previous/next for rotating samples including Noisestorm’s Crab Rave from Monstercat Instinct when YouTube is enabled, connected and on-device rows by source label (including Continue Watching when supplied), public media by shelf, Film extras and Live TV & radio. Connect and optional Add media outside the top bar. A large non-top header provides All titles / Discover. |
+| 1 | Home · Home | The latest available checkpoint leads as Continue Watching, Reading or Listening. Finishing an installment can advance to the next one. Previous and next cycle through library picks, public titles and the official Crab Rave release when YouTube is enabled. Select a shelf heading to browse that medium. Explore online loads public topics on demand. Details shows availability for the selected region. Connect and Add media are available from the header. |
 | 2 | Movies · Movies | Discover and All titles → featured film or poster → Play, Resume or Details. |
 | 3 | TV Shows · Series | Discover and All titles → featured show or poster → Play, Resume or Details. Details → Episodes selects another episode. Connected providers can require season selection. |
 | 4 | Live TV · Guide | Opens the schedule. Explore → Explore live (Live) → Live TV guide. See [Live TV](#live-tv). |

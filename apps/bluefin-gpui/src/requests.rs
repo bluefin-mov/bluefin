@@ -16,6 +16,7 @@ use bluefin_universal::protocol::{self, Session};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use uuid::Uuid;
+pub(super) use world::HomePicks;
 
 pub const SOURCE: &str = "bluefin-discovery";
 
@@ -463,12 +464,14 @@ impl Panel {
 
 impl Bluefin {
     pub(super) fn request_tick(&mut self, cx: &mut Context<Self>) {
+        self.home_picks_tick(cx);
         let world = self.world_shelf();
         #[cfg(all(feature = "static-site", target_family = "wasm"))]
         if self.market_hint.update(
             self.preferences.country.is_empty()
                 && (world.is_some()
-                    || (self.shelf == Shelf::Search && self.detail.is_some())
+                    || (matches!(self.shelf, Shelf::Home | Shelf::Search)
+                        && self.detail.is_some())
                     || (self.preferences.live
                         && self.preferences.directory
                         && matches!(self.shelf, Shelf::Guide | Shelf::Live))),

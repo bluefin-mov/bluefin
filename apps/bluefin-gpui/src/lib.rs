@@ -15,6 +15,7 @@ mod editions;
 mod guide;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod history;
+mod home;
 mod listening;
 mod live_probe;
 #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
@@ -215,6 +216,7 @@ struct Bluefin {
     rail_focus: Option<surface::Target>,
     feature_choice: usize,
     feature_index: usize,
+    home: home::Home,
     preferred_column: usize,
     detail_choice: usize,
     detail_scroll: ScrollHandle,
@@ -349,6 +351,7 @@ impl Bluefin {
             rail_focus: None,
             preferred_column: 0,
             feature_choice: 0,
+            home: Default::default(),
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             feature_index: host::home_turn(),
             #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
@@ -409,6 +412,8 @@ impl Bluefin {
         self.rail_focus = None;
     }
     fn browse(&mut self, shelf: Shelf) {
+        self.home.selection = None;
+        self.home.shortcuts = ScrollHandle::new();
         if shelf == Shelf::Home {
             self.feature_index = self.feature_index.wrapping_add(1);
         }
@@ -481,6 +486,11 @@ impl Bluefin {
         self.error.clear();
         self.searching = false;
         self.guide.directory.cancel_tuning();
+        self.home.selection = None;
+        if self.home_root() && self.resume_docked(&tile) {
+            self.close_detail();
+            return;
+        }
         // Resolve the primary action at activation time. The most recent
         // position may have changed since the feature card was drawn.
         let tile = series::playback(&tile, &self.items)
@@ -1664,9 +1674,10 @@ impl Bluefin {
             let destination = rows.first().map(|t| t.shelf).filter(|s| {
                 self.shelf == Shelf::Home
                     && *s != Shelf::Home
-                    && title == s.title()
+                    && !title.starts_with("Continue")
                     && rows.iter().all(|t| t.shelf == *s)
             });
+            let personal = title.starts_with("My ") || title == "Following";
             let mut row = div()
                 .id(format!("artwork-shelf-{title}"))
                 .flex()
@@ -2021,7 +2032,7 @@ impl Bluefin {
                     .child(title)
                     .when_some(destination, |d,shelf| d.cursor_pointer().hover(|d| d.opacity(0.78))
                         .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#).size(px(18.)).text_color(rgb(ink)))
-                        .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.changed(cx);}))))
+                        .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.all_titles = personal && shelf.has_library();this.changed(cx);}))))
             };
             let section = section
                 .id(format!("category-{index}"))
@@ -2769,6 +2780,9 @@ impl Bluefin {
         let discovery = !self.all_titles && self.shelf != Shelf::Search && self.parent.is_none();
         if let Some(first) = self.feature(&filtered) {
             header = header.child(self.feature_card(first, stage, false, cx));
+        }
+        if self.home_root() && !self.television {
+            header = header.child(self.home_shortcuts(ink, cx));
         }
         if self.shelf == Shelf::Radio && self.world_shelf().is_some() {
             header = header.child(

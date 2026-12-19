@@ -215,7 +215,10 @@ impl Checkpoint {
         } else {
             (position * 1000.).round() as u64
         };
-        key.save(value.min(total), total);
+        // Closing or backgrounding during startup must not erase a bookmark.
+        if value != 0 {
+            key.save(value.min(total), total);
+        }
     }
     fn attach(media: &HtmlVideoElement, tile: &Tile) -> Option<Self> {
         let live = matches!(tile.shelf, Shelf::Live | Shelf::Radio) || media.id() == "media";
@@ -354,26 +357,21 @@ impl Checkpoint {
                 if live {
                     return;
                 }
+                // WebKit sends resize with HAVE_METADATA and currentTime=0
+                // before loadedmetadata. Only playback events may write the
+                // playhead, otherwise the old position is gone before we seek.
                 match kind.as_str() {
-                    "error"
-                    | "playing"
-                    | "fullscreenchange"
-                    | "webkitfullscreenchange"
-                    | "webkitendfullscreen"
-                    | "webkitbeginfullscreen"
-                    | "webkitpresentationmodechanged"
-                    | "keydown" => (),
                     "loadedmetadata" => {
                         let start = target.position() as f64 / 1000.;
                         if start > 0. && start < video.duration() && video.current_time() < 1. {
                             video.set_current_time(start);
                         }
                     }
-                    "timeupdate" if position.abs_diff(last.get()) < 5 => (),
-                    _ => {
+                    event if super::progress::records_position(event, last.get(), position) => {
                         last.set(position);
                         Self::save(&target, &video);
                     }
+                    _ => (),
                 }
             }) as Box<dyn Fn(web_sys::Event)>);
         for kind in Self::EVENTS {

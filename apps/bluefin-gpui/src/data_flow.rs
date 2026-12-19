@@ -21,7 +21,7 @@ impl Bluefin {
         self.shelf.has_library() && self.all_titles && self.parent.is_none()
     }
 
-    fn library_member(&self, t: &Tile) -> bool {
+    pub(super) fn library_member(&self, t: &Tile) -> bool {
         self.shelf.accepts_title(t)
             && t.parent.is_none()
             && match t.source.as_str() {
@@ -234,13 +234,18 @@ impl Bluefin {
             Sort::Featured,
         )
         .into_iter()
-        // The standalone landing page must not contact publishers before the
-        // viewer chooses a catalog. Remote extras remain on their own shelves.
-        .filter(|tile| {
-            !cfg!(all(target_family = "wasm", feature = "static-site"))
-                || self.shelf != Shelf::Home
-                || tile.preview.is_none()
-        });
+        .chain(
+            self.home
+                .discoveries
+                .iter()
+                .filter(|t| self.home_root() && super::home::Home::allowed(t, &self.preferences)),
+        )
+        .chain(self.home.opened.iter().filter(|t| {
+            self.home_root()
+                && t.parent.is_none()
+                && self.preferences.permits(t)
+                && super::progress::checkpoint(t).is_some()
+        }));
         let mut rows: Vec<_> = local
             .chain(public)
             .chain(self.requests.rows.iter().filter(|t| {
@@ -270,6 +275,9 @@ impl Bluefin {
             })
             .collect();
         self.refine_results(&mut rows);
+        if self.home_root() {
+            self.arrange_home(&mut rows);
+        }
         // Sorting the show index must not rearrange the episode sequence.
         if self.parent.as_ref().is_some_and(super::series::direct) {
             return rows;

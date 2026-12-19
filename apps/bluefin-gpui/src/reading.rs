@@ -454,6 +454,7 @@ impl Bluefin {
             Ok(job) => (Some(job), String::new()),
             Err(e) => (None, e),
         };
+        self.home.remember(&tile);
         let cover = self.artwork(&tile);
         self.reader = Some(Reader::new(tile, cover, pending, error));
     }

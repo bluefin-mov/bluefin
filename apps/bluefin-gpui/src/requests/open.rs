@@ -619,6 +619,20 @@ impl Bluefin {
     }
     pub(super) fn anonymous_tick(&mut self, cx: &mut Context<Self>) {
         let state = &mut self.requests;
+        if self.shelf == Shelf::Home
+            && self.parent.is_none()
+            && self.preferences.source_enabled("wikimedia")
+        {
+            if state.world.is_some() || state.owner.is_some() || !state.query.is_empty() {
+                *state = Directory::default();
+            }
+            state.update_public(
+                self.detail.as_ref(),
+                self.market_hint.country(&self.preferences.country),
+                cx,
+            );
+            return;
+        }
         if state.world.is_some()
             || state.owner.is_some()
             || self.shelf != Shelf::Search

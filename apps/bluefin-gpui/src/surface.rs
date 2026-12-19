@@ -163,6 +163,9 @@ impl Bluefin {
     }
     // Empty slots reserve space while a page loads, but are never focus targets.
     pub(super) fn display_groups<'a>(&'a self, tiles: &[&'a Tile]) -> Vec<(String, Vec<&'a Tile>)> {
+        if self.home_root() {
+            return self.home_groups(tiles);
+        }
         let mut groups = crate::catalog::shelves(tiles, self.shelf);
         if let Some(i) = groups.iter().position(|(_, rows)| {
             rows.first().is_some_and(|t| {
@@ -175,22 +178,6 @@ impl Bluefin {
             groups[first..=i].rotate_right(1);
         }
         self.podcast_groups(&mut groups);
-        if self.shelf == crate::Shelf::Home
-            && self.sort == crate::Sort::Featured
-            && !self.all_titles
-        {
-            // Keep resume and user library rows in their original order.
-            for (_, row) in &mut groups {
-                if row.len() > 1
-                    && row
-                        .iter()
-                        .all(|t| t.source == "incompetech" || bundled_film(t).is_some())
-                {
-                    let count = row.len();
-                    row.rotate_left(self.feature_index % count);
-                }
-            }
-        }
         if self.sort == crate::Sort::Featured
             && crate::editions::index(self.shelf).is_some()
             && let Some(featured) = tiles.first().filter(|t| t.action != crate::Action::Open)
@@ -326,7 +313,8 @@ impl Bluefin {
                 .or(featured)
                 .or_else(|| tiles.first().copied());
             if let Some(tile) = tile.cloned() {
-                if matches!(key, "i" | "info")
+                if (self.home_root() && tile.action == crate::Action::Open)
+                    || matches!(key, "i" | "info")
                     || (current.is_none()
                         && featured.is_some()
                         && self.feature_choice == 1

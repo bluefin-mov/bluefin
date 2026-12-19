@@ -250,6 +250,7 @@ pub(super) struct Library {
     show: Option<Listing>,
     control: Option<Control>,
     episodes: Vec<Episode>,
+    resume_on_load: bool,
     pending: Option<instance::Job<Vec<Episode>>>,
     #[cfg(not(target_os = "tvos"))]
     wake: Option<gpui::Task<()>>,
@@ -400,15 +401,31 @@ impl Bluefin {
     pub(super) fn podcasts_tick(&mut self, cx: &mut Context<Self>) {
         let loading = self.podcasts.pending.is_some();
         self.podcasts.update(
-            self.shelf,
+            if self.home_root() {
+                Shelf::Podcasts
+            } else {
+                self.shelf
+            },
             &self.query,
             self.parent.as_ref(),
             &self.preferences,
         );
         if loading && self.podcasts.pending.is_none() {
-            self.selected =
-                crate::progress::continuation(&self.podcasts.rows.iter().collect::<Vec<_>>())
-                    .unwrap_or(0);
+            let resume =
+                crate::progress::continuation(&self.podcasts.rows.iter().collect::<Vec<_>>());
+            self.selected = resume.unwrap_or(0);
+            // After a reload only the episode identity remains. Resolve it in
+            // the fresh feed and never silently substitute an unrelated show.
+            if std::mem::take(&mut self.podcasts.resume_on_load)
+                && self.shelf == Shelf::Podcasts
+                && self.query.is_empty()
+                && self.detail.is_none()
+                && self.player.is_none()
+                && let Some(episode) = resume.and_then(|i| self.podcasts.rows.get(i))
+                && episode.action == Action::Play
+            {
+                self.podcasts_activate(episode.clone(), cx);
+            }
         }
         // A search can remove the selected category and its chip. Leave the
         // matching shows reachable even when only one topic remains.
@@ -481,10 +498,12 @@ impl Bluefin {
             .into_iter()
             .find(|row| {
                 (self.shelf == Shelf::Podcasts
+                    || self.home_root()
                     || (self.shelf == Shelf::Search && self.parent.is_none()))
                     && row.source == SOURCE
                     && row.id == selected.id
-                    && row.parent.as_ref() == self.parent.as_ref().map(|p| &p.id)
+                    && (self.home_root()
+                        || row.parent.as_ref() == self.parent.as_ref().map(|p| &p.id))
             })
             .filter(|row| host::preferences().is_ok_and(|p| p.permits(row)))
             .cloned()
@@ -504,10 +523,28 @@ impl Bluefin {
                     return;
                 };
                 let pending = instance::run(directory::load(show.clone()));
+                let resume = self.home_root() && crate::home::continuing(&tile);
                 self.enter_podcast(show, pending);
+                self.podcasts.resume_on_load = resume;
             }
             Action::Play => match host::Player::new(&tile) {
                 Ok(player) => {
+                    if let Some(show) = &self.parent {
+                        self.home.remember(show);
+                        self.home
+                            .opened
+                            .retain(|t| t.source != SOURCE || t.parent.as_ref() != Some(&show.id));
+                        if let Some(previous) = self
+                            .podcasts
+                            .episodes
+                            .iter()
+                            .position(|e| e.tile.id == tile.id)
+                            .and_then(|i| i.checked_sub(1))
+                        {
+                            self.home.remember(&self.podcasts.episodes[previous].tile);
+                        }
+                        self.home.remember(&tile);
+                    }
                     self.podcasts.control = None;
                     self.player = Some(instance::Player::Public(player));
                     self.playing = Some(tile);

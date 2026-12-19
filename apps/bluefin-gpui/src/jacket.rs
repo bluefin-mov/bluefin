@@ -2,7 +2,19 @@
 //! Titles are GPUI text, never markup interpolated into an SVG.
 use super::*;
 
-fn waves(seed: u32, vinyl: bool) -> gpui::Svg {
+// The Canvas renderer packs alpha masks into 1024px pages. GPUI also
+// supersamples vector artwork after scaling it for the display.
+pub(super) fn wave_size(requested: f32) -> f32 {
+    #[cfg(target_family = "wasm")]
+    {
+        let scale = web_sys::window().map_or(1., |w| w.device_pixel_ratio().max(1.) as f32);
+        requested.min(1020. / (scale * gpui::SMOOTH_SVG_SCALE_FACTOR))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    requested
+}
+
+pub(super) fn waves(seed: u32, vinyl: bool) -> gpui::Svg {
     use std::fmt::Write;
     let mut svg = String::from(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160"><g fill="none" stroke="black" stroke-width="1.25">"#,
@@ -92,15 +104,17 @@ pub(super) fn jacket(t: &Tile, width: f32, height: f32) -> gpui::Div {
     }
     let margin = edge * 0.094;
     let emblem = if t.shelf == Shelf::Music {
+        let side = wave_size(edge * 0.70);
         waves(seed, true)
-            .size(px(edge * 0.70))
-            .left(px(width * 0.17))
+            .size(px(side))
+            .left(px((width - side) * 0.5))
             .bottom(px(height * 0.012))
     } else {
+        let side = wave_size(edge - 3.);
         waves(seed, false)
-            .size(px(edge - 3.))
-            .bottom(px(-edge * 0.07))
-            .left(px((width - edge) * 0.5))
+            .size(px(side))
+            .bottom(px(-side * 0.07))
+            .left(px((width - side) * 0.5))
     };
     cover = cover
         .child(
