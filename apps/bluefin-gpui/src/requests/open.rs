@@ -55,7 +55,7 @@ pub(super) fn pages() -> Url {
     ]);
     url
 }
-fn number(id: &str) -> Option<u64> {
+pub(super) fn number(id: &str) -> Option<u64> {
     let s = id.strip_prefix('Q')?;
     if s.starts_with('0') || s.len() > 12 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -101,7 +101,15 @@ fn classify(title: &str, desc: &str) -> Option<(Shelf, &'static str)> {
     if desc.to_ascii_lowercase().ends_with("podcast") || title.ends_with("(podcast)") {
         return Some((Shelf::Podcasts, "Podcasts"));
     }
-    if has(&[" franchise", "film series", "cinematic universe"]) {
+    if has(&[
+        " franchise",
+        "film series",
+        "cinematic universe",
+        "book series",
+        "novel series",
+    ]) || (desc.to_lowercase().starts_with("series of ")
+        && desc.to_lowercase().contains("novels"))
+    {
         return Some((Shelf::Collections, "Franchises"));
     }
     if has(&[
@@ -214,6 +222,7 @@ pub(super) fn title_page(page: &Value, force: Option<(Shelf, &'static str)>) -> 
 fn term(query: &str, scope: Scope) -> String {
     let suffix = match scope {
         Scope::Media(Shelf::Movies) => " film",
+        Scope::Media(Shelf::Collections) => " franchise",
         Scope::Media(Shelf::Series) => " television series",
         Scope::Artists => " musician",
         Scope::Albums => " album",
@@ -247,7 +256,14 @@ async fn search(q: String, scope: Scope, offset: u32) -> Result<catalog::Page, S
     let rows = candidates
         .iter()
         .take(BATCH as usize)
-        .filter_map(|p| title_page(p, None))
+        .filter_map(|p| {
+            if scope == Scope::Media(Shelf::Collections) {
+                let t = title_page(p, None)?;
+                (t.category == "Franchises").then_some(t)
+            } else {
+                title_page(p, None)
+            }
+        })
         .filter(|t| match scope {
             Scope::Year => t.subtitle.contains(&q),
             Scope::Genre | Scope::Studio => matches!(t.shelf, Shelf::Movies | Shelf::Series),

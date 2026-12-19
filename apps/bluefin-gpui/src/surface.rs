@@ -164,7 +164,7 @@ impl Bluefin {
         };
         self.searching = false;
         if detail
-            && !(self.shelf == crate::Shelf::Search
+            && !((self.shelf == crate::Shelf::Search || self.in_franchise())
                 && tile.source == crate::podcasts::SOURCE
                 && tile.action == crate::Action::Browse)
         {
@@ -257,7 +257,10 @@ impl Bluefin {
         portrait: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.all_titles || self.parent.is_some() || self.shelf == crate::Shelf::Search {
+        if self.all_titles
+            || (self.parent.is_some() && !self.in_franchise())
+            || self.shelf == crate::Shelf::Search
+        {
             return false;
         }
         if self.shelf == crate::Shelf::Live

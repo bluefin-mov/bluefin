@@ -467,7 +467,7 @@ impl Bluefin {
         self.reset_scroll();
     }
     fn up_folder(&mut self) {
-        if self.podcast_back() {
+        if self.restore_franchises() || self.podcast_back() {
             return;
         }
         self.parent = self.library.ancestors.pop();
@@ -511,6 +511,9 @@ impl Bluefin {
             return;
         }
         if tile.source == requests::SOURCE {
+            if self.open_franchise(&tile) {
+                return;
+            }
             self.detail = Some(tile);
             return;
         }
@@ -615,6 +618,9 @@ impl Bluefin {
         }
     }
     fn show_search_detail(&mut self, tile: Tile) {
+        if self.open_franchise(&tile) {
+            return;
+        }
         if self.shelf == Shelf::Search
             && self.parent.is_none()
             && let Some(id) = requests::catalog::identity(&tile)
@@ -1853,8 +1859,7 @@ impl Bluefin {
                                     .object_fit(ObjectFit::Cover),
                             );
                         } else {
-                            cover =
-                                cover.child(cinema::fitted(art, width, height).rounded(px(17.)));
+                            cover = cover.child(cinema::marks::card(art, width, height, 17.));
                         }
                     } else {
                         cover = cover
@@ -1981,26 +1986,31 @@ impl Bluefin {
                                             )
                                         }),
                                 )
-                                .when(direct && !self.television, |d| {
-                                    d.child(
-                                        div()
-                                            .id("card-info")
-                                            .w(px(44.))
-                                            .h(px(44.))
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded_full()
-                                            .hover(|d| d.bg(rgba((ink << 8) | 22)))
-                                            .child(info_icon().size(px(21.)).text_color(rgb(ink)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.select_target(&details, true, cx);
-                                                this.changed(cx);
-                                            })),
-                                    )
-                                }),
+                                .when(
+                                    direct && !self.television && t.category != "Franchises",
+                                    |d| {
+                                        d.child(
+                                            div()
+                                                .id("card-info")
+                                                .w(px(44.))
+                                                .h(px(44.))
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .rounded_full()
+                                                .hover(|d| d.bg(rgba((ink << 8) | 22)))
+                                                .child(
+                                                    info_icon().size(px(21.)).text_color(rgb(ink)),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.select_target(&details, true, cx);
+                                                    this.changed(cx);
+                                                })),
+                                        )
+                                    },
+                                ),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_target(&action, !direct, cx);
@@ -2018,7 +2028,7 @@ impl Bluefin {
                 row = row.child(surface::spacer(remaining, ideal));
             }
             let footer = self.topic_footer(&title, near_end, ink, cx);
-            if topic && slots == 0 {
+            if topic && slots == 0 && !(self.in_franchise() && footer.is_none()) {
                 let h = ideal
                     * if self.shelf.cinema() || self.shelf == Shelf::Books {
                         1.46
@@ -2049,6 +2059,9 @@ impl Bluefin {
                         .text_sm()
                         .child(label),
                 );
+            }
+            if self.in_franchise() && slots == 0 && footer.is_none() {
+                row = row.child(div().text_sm().child("No matches in this catalog."));
             }
             let section = div()
                 .flex()
@@ -2429,7 +2442,11 @@ impl Bluefin {
                 .child(self.sources(ink, cx));
         }
         let filtered = home_tiles.unwrap_or_else(|| self.results());
-        if filtered.is_empty() && self.needs_library() && !self.shelf.has_library() {
+        if filtered.is_empty()
+            && self.needs_library()
+            && !self.my_library()
+            && (!self.shelf.has_library() || self.shelf == Shelf::Collections)
+        {
             return list.child(header).child(self.library_start(stage, ink, cx));
         }
         if let Some(controls) = self.shuffle_bar(&filtered, ink, cx) {
@@ -2567,7 +2584,7 @@ impl Bluefin {
         if !self.attached.connected
             && self.library.session.is_none()
             && self.plex.server.is_none()
-            && matches!(self.shelf, Shelf::Collections | Shelf::Sports)
+            && self.shelf == Shelf::Sports
         {
             header = header.child(
                 div()
@@ -2834,7 +2851,9 @@ impl Bluefin {
                 );
             }
         }
-        let discovery = !self.all_titles && self.shelf != Shelf::Search && self.parent.is_none();
+        let discovery = !self.all_titles
+            && self.shelf != Shelf::Search
+            && (self.parent.is_none() || self.in_franchise());
         let viewport = self.rails.viewport(&self.scroll, stage.width, stage.height);
         // The header is a direct scroll child. Its measured height includes
         // the hero, shortcuts and any messages. A data or viewport change
@@ -2850,7 +2869,8 @@ impl Bluefin {
             header = div().flex_none().h(bounds.size.height);
         } else {
             if let Some(first) = self.feature(&filtered) {
-                header = header.child(self.feature_card(first, stage, false, filtered.len() > 1, cx));
+                header =
+                    header.child(self.feature_card(first, stage, false, filtered.len() > 1, cx));
             }
             if self.home_root() && !self.television {
                 header = header.child(self.home_shortcuts(ink, viewport.is_some(), cx));
@@ -3050,7 +3070,7 @@ impl Bluefin {
                         .flex_none()
                         .w(px(width))
                         .h(px(height))
-                        .child(cinema::fitted(art, width, height).rounded_md()),
+                        .child(cinema::marks::card(art, width, height, 6.)),
                 );
             } else {
                 row = row.child(

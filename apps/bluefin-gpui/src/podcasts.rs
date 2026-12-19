@@ -228,6 +228,7 @@ impl Listing {
 // A show owns its search and ordering. Back returns to the same show
 // directory, including the horizontal rail position and the original query.
 struct DirectoryView {
+    parent: Option<Tile>,
     shelf: Shelf,
     online: crate::public_search::Directory,
     catalog: crate::requests::Directory,
@@ -376,6 +377,7 @@ impl Bluefin {
         self.parent = None;
         self.error.clear();
         if let Some(view) = self.podcasts.directory.take() {
+            self.parent = view.parent;
             self.shelf = view.shelf;
             self.public_search = view.online;
             self.requests = view.catalog;
@@ -456,12 +458,13 @@ impl Bluefin {
     }
 
     fn enter_podcast(&mut self, show: Listing, pending: instance::Job<Vec<Episode>>) {
-        let directory = if self.parent.is_some() {
+        let directory = if self.parent.is_some() && !self.in_franchise() {
             // Retrying a lookup keeps the directory and episode query.
             self.podcasts.directory.take()
         } else {
             self.public_search.pause();
             Some(DirectoryView {
+                parent: self.parent.take(),
                 shelf: self.shelf,
                 online: mem::take(&mut self.public_search),
                 catalog: self.requests.take_anonymous(),
@@ -498,11 +501,13 @@ impl Bluefin {
             .into_iter()
             .find(|row| {
                 (self.shelf == Shelf::Podcasts
+                    || self.in_franchise()
                     || self.home_root()
                     || (self.shelf == Shelf::Search && self.parent.is_none()))
                     && row.source == SOURCE
                     && row.id == selected.id
                     && (self.home_root()
+                        || self.in_franchise() && row.parent.is_none()
                         || row.parent.as_ref() == self.parent.as_ref().map(|p| &p.id))
             })
             .filter(|row| host::preferences().is_ok_and(|p| p.permits(row)))
@@ -516,7 +521,12 @@ impl Bluefin {
                 let show = if let Some(key) = &tile.parent {
                     self.podcasts.show.take().filter(|s| s.tile.id == *key)
                 } else {
-                    Listing::resolve(&tile.id, &self.public_search)
+                    if self.in_franchise() {
+                        index::listing(&tile.source_url, &tile.title, &tile.credit)
+                            .filter(|s| s.tile.id == tile.id)
+                    } else {
+                        Listing::resolve(&tile.id, &self.public_search)
+                    }
                 };
                 let Some(show) = show else {
                     self.error = "This podcast changed. Choose it again.".into();

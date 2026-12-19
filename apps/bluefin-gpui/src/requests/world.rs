@@ -12,6 +12,7 @@ pub(super) struct Browse {
 
 fn topics(shelf: Shelf) -> &'static [&'static str] {
     match shelf {
+        Shelf::Collections => franchises::TOPICS,
         Shelf::Movies => &[
             "All genres",
             "Drama",
@@ -203,20 +204,26 @@ impl Browse {
         Ok((rows, next))
     }
 
+    fn store_page(self, market: &str, limit: usize, body: &Value) -> Result<catalog::Page, String> {
+        let (rows, more) = apple::page(self.shelf, market, limit, body)?;
+        // The storefront expands the same window on each request. Filter
+        // after the offset so hidden books never skip a later visible title.
+        let visible = rows
+            .into_iter()
+            .skip(self.offset as usize)
+            .take(open::BATCH as usize)
+            .filter(editions::recommendable)
+            .collect();
+        Ok((visible, more.map(|_| limit as u32)))
+    }
+
     async fn fetch(self, country: Option<CountryCode>) -> Result<catalog::Page, String> {
         if self.store() {
             let market = country.map_or_else(|| "US".into(), |c| c.to_string());
             let limit = (self.offset as usize + open::BATCH as usize).min(200);
             let url = apple::url(self.shelf, topics(self.shelf)[self.topic], &market, limit)?;
             let body = podcasts::directory::search(url).await?;
-            let (mut rows, more) = apple::page(self.shelf, &market, limit, &body)?;
-            let offset = self.offset as usize;
-            rows = rows
-                .into_iter()
-                .skip(offset)
-                .take(open::BATCH as usize)
-                .collect();
-            return Ok((rows, more.filter(|_| limit < 200).map(|_| limit as u32)));
+            return self.store_page(&market, limit, &body);
         }
         let mut url = open::pages();
         url.query_pairs_mut().extend_pairs([
@@ -290,7 +297,11 @@ impl Directory {
             }
             return true;
         }
-        section.job = Some(if page.shelf == Shelf::Radio {
+        section.job = Some(if let Some(franchise) = self.franchise.clone() {
+            instance::run(franchise.fetch(section.name, offset, market))
+        } else if page.shelf == Shelf::Collections {
+            instance::run(franchises::directory(section.name, offset))
+        } else if page.shelf == Shelf::Radio {
             instance::run(radio::fetch(
                 section.name,
                 offset,
@@ -318,7 +329,8 @@ impl Directory {
                             &body,
                         )
                     })
-                    .map(|(rows, next)| {
+                    .map(|(mut rows, next)| {
+                        rows.retain(editions::recommendable);
                         section.cursor = next;
                         (
                             rows,
@@ -342,6 +354,12 @@ impl Directory {
             };
             section.next = next.filter(|n| Some(*n) > section.next);
             for tile in rows.into_iter().filter(|t| prefs.permits(t)) {
+                if self.world.is_some_and(|w| w.shelf == Shelf::Collections)
+                    && self.franchise.is_none()
+                    && self.rows.iter().any(|t| t.id == tile.id)
+                {
+                    continue;
+                }
                 let idx = self
                     .rows
                     .iter()
@@ -383,7 +401,7 @@ impl Bluefin {
             && !topics(shelf).is_empty()
             && self.category.is_empty()
             && self.source.is_empty()
-            && self.parent.is_none()
+            && (self.parent.is_none() || self.in_franchise())
             && self.query.is_empty()
             && self.marked.is_none()
             && (self.preferences.source_enabled(source)
@@ -400,9 +418,14 @@ impl Bluefin {
         owner: Option<Owner>,
         cx: &mut Context<Self>,
     ) {
+        let franchise = self
+            .parent
+            .as_ref()
+            .and_then(franchises::Franchise::from_tile);
         let state = &mut self.requests;
         let country = self.market_hint.country(&self.preferences.country);
         if state.world.is_none_or(|page| page.shelf != shelf)
+            || state.franchise != franchise
             || state.market != country
             || (shelf == Shelf::Radio && self.query.trim().is_empty() && !state.query.is_empty())
             || !match (&owner, &state.owner) {
@@ -414,7 +437,16 @@ impl Bluefin {
             if self.detail.as_ref().is_some_and(|t| t.source == SOURCE) {
                 self.detail = None;
             }
+            let inside = franchise.is_some();
+            let names = if inside {
+                franchises::FORMATS
+            } else {
+                topics(shelf)
+            };
+            let index = if inside { state.index.take() } else { None };
             *state = Directory {
+                index,
+                franchise,
                 owner,
                 market: country.clone(),
                 world: Some(Browse {
@@ -422,8 +454,9 @@ impl Bluefin {
                     topic: 0,
                     offset: 0,
                 }),
-                sections: topics(shelf)
+                sections: names
                     .iter()
+                    .filter(|name| !inside || franchises::enabled(name, &self.preferences))
                     .filter(|name| {
                         editions::index(shelf).is_none()
                             || self.preferences.source_enabled(apple::BOOKS)
@@ -433,13 +466,21 @@ impl Bluefin {
                     .collect(),
                 ..Default::default()
             };
-            if self.shelves.mode(shelf, topics(shelf)[0]) != 0 {
+            if shelf == Shelf::Collections && state.franchise.is_none() {
+                for (section, tiles) in state.sections.iter_mut().zip(franchises::featured()) {
+                    section.next = None;
+                    for tile in tiles.into_iter().filter(|t| self.preferences.permits(t)) {
+                        section.members.push(state.rows.len());
+                        state.rows.push(tile);
+                    }
+                }
+            } else if self.shelves.mode(shelf, names[0]) != 0 {
                 state.start(0, &self.preferences);
             }
         }
         let before = state.rows.len();
         state.poll_sections(&self.preferences, cx);
-        if state.rows.len() != before && shelf != Shelf::Radio {
+        if state.rows.len() != before && !matches!(shelf, Shelf::Radio | Shelf::Collections) {
             // Only public topic pages can seed Home. Keep no search terms,
             // credentials or request tickets from a connected account.
             self.home.discoveries.retain(|row| row.shelf != shelf);
@@ -531,7 +572,10 @@ impl Bluefin {
                     at -= 1;
                 }
             }
-            if index == 0 || self.shelf.cinema() || self.shelf == Shelf::Radio {
+            if index == 0
+                || self.shelf.cinema()
+                || matches!(self.shelf, Shelf::Radio | Shelf::Collections)
+            {
                 groups.insert(at, (section.name.into(), items));
                 at += 1;
                 if index == 0 && groups.get(at).is_some_and(|g| g.0 == "Watch now") {
@@ -680,7 +724,7 @@ pub(crate) fn first_page() -> Vec<Tile> {
                 Shelf::Books | Shelf::Audiobooks => apple::tile(shelf, "US", entry),
                 _ => open::title_page(entry, None),
             };
-            tiles.extend(tile.filter(|t| t.shelf == shelf));
+            tiles.extend(tile.filter(|t| t.shelf == shelf && editions::recommendable(t)));
         }
     }
     tiles
@@ -808,6 +852,40 @@ impl Bluefin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fiction_filters_every_window_without_shifting_search_offsets() {
+        let batch = open::BATCH as usize;
+        let page = Browse {
+            shelf: Shelf::Books,
+            topic: 0,
+            offset: 0,
+        };
+        let mut books: Vec<_> = (1..=2 * batch)
+            .map(|id| {
+                json!({"kind":"ebook","trackId":id,"trackName":"A Novel",
+                             "artistName":"A Writer","genres":["Fiction","Romance"]})
+            })
+            .collect();
+        books[0]["genreIds"] = json!(["9031", "38", "10043"]);
+        books[1]["genres"] = json!(["Fiction", "Erotic Romance"]);
+        books[batch]["genreIds"] = json!([9003, 10056]);
+        let body = |n| json!({"resultCount":n, "results":&books[..n]});
+        let (first, next) = page.store_page("US", batch, &body(batch)).unwrap();
+        assert_eq!(first.len(), batch - 2);
+        assert_eq!(first[0].id, "ebook-3");
+        let more = Browse {
+            offset: next.unwrap(),
+            ..page
+        };
+        let (second, _) = more.store_page("US", 2 * batch, &body(2 * batch)).unwrap();
+        assert_eq!(second.len(), batch - 1);
+        assert_eq!(second[0].id, format!("ebook-{}", batch + 2));
+        let (search, _) = apple::page(Shelf::Books, "US", batch, &body(batch)).unwrap();
+        assert_eq!(search.len(), batch);
+        assert_eq!(search[0].category, editions::MATURE);
+        assert_eq!(search[2].category, "Text");
+    }
 
     #[test]
     fn offline_home_has_real_catalog_entries_without_playback_grants() {

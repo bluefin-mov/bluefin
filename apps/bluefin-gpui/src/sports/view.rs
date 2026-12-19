@@ -389,10 +389,9 @@ impl View<'_, '_> {
         let url = text(person, "logo");
         let allowed = !url.is_empty() && self.app.sports.allows_preview(url);
         if allowed && let Some(image) = self.app.previews.image_url(url) {
-            // Hold a pale backing even for navy or black team marks.
             crest = crest
                 .rounded_full()
-                .bg(rgb(0xe5ebf4))
+                .bg(rgb(crate::cinema::marks::background(&image)))
                 .child(img(image).size(px(31.)).object_fit(ObjectFit::Contain));
         } else {
             let initials = person["abbreviation"]

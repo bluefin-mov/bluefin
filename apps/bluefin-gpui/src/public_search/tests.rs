@@ -107,6 +107,33 @@ fn pauses_preserve_rows_and_defer_incomplete_pages_until_the_next_action() {
 }
 
 #[test]
+fn book_discovery_uses_metadata_and_keeps_ordinary_romance() {
+    for (key, value) in [
+        ("primaryGenreId", json!(10043)),
+        ("primaryGenreName", json!("EROTICA")),
+        ("genres", json!(["Drama", "Erotic Romance"])),
+        ("collectionExplicitness", json!("explicit")),
+        ("trackExplicitness", json!("explicit")),
+        ("trackName", json!("An Erotic Novel")),
+        (
+            "description",
+            json!("A collection of <i>erotic fiction</i>."),
+        ),
+    ] {
+        let mut entry = book(8);
+        entry[key] = value;
+        let tile = apple::tile(Shelf::Books, "US", &entry).unwrap();
+        assert!(!editions::recommendable(&tile), "{key}");
+    }
+    let mut audio = json!({"wrapperType":"audiobook","collectionId":9,"collectionName":"A Romance",
+        "artistName":"An Author","primaryGenreName":"Romance","collectionExplicitness":"cleaned"});
+    let tile = |row: &Value| apple::tile(Shelf::Audiobooks, "US", row).unwrap();
+    assert!(editions::recommendable(&tile(&audio)));
+    audio["collectionExplicitness"] = json!("explicit");
+    assert!(!editions::recommendable(&tile(&audio)));
+}
+
+#[test]
 fn storefront_only_accepts_book_entities() {
     let term = "L'été & author=Ocean?limit=1";
     let q = apple::url(Shelf::Audiobooks, term, "CA", 30).unwrap();

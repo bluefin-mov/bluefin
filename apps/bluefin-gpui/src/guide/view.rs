@@ -145,27 +145,6 @@ fn icon(name: &str, filled: bool) -> gpui::Svg {
     gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" fill="{fill}" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#).as_bytes())
 }
 
-// Transparent station marks often supply only white or only black lettering.
-// Sample a bounded number of visible BGRA pixels to choose the backing plate.
-fn logo_background(pixels: &[u8]) -> u32 {
-    let stride = (pixels.len() / (4 * 256)).max(1);
-    let mut light = 0;
-    let mut dark = 0;
-    for p in pixels
-        .chunks_exact(4)
-        .step_by(stride)
-        .filter(|p| p[3] >= 128)
-    {
-        let luma = (p[2] as u32 * 3 + p[1] as u32 * 6 + p[0] as u32) / 10;
-        if luma >= 140 {
-            light += 1;
-        } else {
-            dark += 1;
-        }
-    }
-    if light > dark { NAVY } else { SILVER }
-}
-
 fn times(a: i64, b: i64) -> String {
     let format = if label(a, "%p") == label(b, "%p") {
         "%-I:%M"
@@ -339,7 +318,7 @@ impl Bluefin {
             .or(t.preview.as_deref());
         if let Some(image) = self.artwork(t).or_else(|| self.previews.image_url(url?)) {
             return logo
-                .bg(rgb(logo_background(image.as_bytes(0).unwrap_or_default())))
+                .bg(rgb(cinema::marks::background(&image)))
                 .p(px(4.))
                 .child(img(image).size_full().object_fit(ObjectFit::Contain));
         }
@@ -1183,12 +1162,6 @@ mod tests {
         assert_eq!(guide.cursor, guide.last_slot);
         guide.seek(slot(now), now);
         assert_eq!(guide.cursor, None);
-    }
-
-    #[test]
-    fn transparent_logos_get_a_contrasting_plate() {
-        assert_eq!(logo_background(&[0, 0, 0, 0, 255, 255, 255, 255]), NAVY);
-        assert_eq!(logo_background(&[255, 255, 255, 0, 0, 0, 0, 255]), SILVER);
     }
 
     #[test]

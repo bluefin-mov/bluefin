@@ -255,6 +255,17 @@ pub(super) fn url(request: &Request) -> Result<Url> {
     if let Some(topic) = &request.archive_topic {
         query.push_str(&format!(" AND subject:\"{}\"", media::literal(topic)));
     }
+    // Topic pages can seed Home. Leave deliberate keyword searches intact.
+    if request.query.is_none()
+        && matches!(
+            request.archive_shelf.as_deref(),
+            Some("books" | "audiobooks")
+        )
+    {
+        query.push_str(
+            r#" AND NOT (subject:erotica OR subject:"erotic fiction" OR subject:"erotic romance")"#,
+        );
+    }
     query.push_str(" AND NOT access-restricted-item:true");
     if let Some(q) = &request.query {
         let q = media::literal(q);
@@ -307,6 +318,11 @@ mod tests {
         input["archiveShelf"] = json!("books");
         assert!(!query(&input).contains("collection:standardebooks"));
         assert!(query(&input).contains("mediatype:texts"));
+        assert!(query(&input).contains("NOT (subject:erotica"));
+        let mut search = input.clone();
+        search["archiveTopic"] = Value::Null;
+        search["query"] = json!("Example");
+        assert!(!query(&search).contains("subject:erotica"));
         input["archiveTopic"] = json!("title OR private:*");
         assert!(Request::parse(&input).is_err());
         input["archiveTopic"] = Value::Null;

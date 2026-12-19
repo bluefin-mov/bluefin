@@ -12,6 +12,39 @@ use std::{
 };
 
 pub(super) const ARCHIVE: &str = "internet-archive";
+// Classify once when decoding public listings. Search still gets the complete
+// catalog, and rendering a shelf never has to rescan a book's synopsis.
+pub(crate) const MATURE: &str = "Mature books";
+
+pub(crate) fn recommendable(tile: &Tile) -> bool {
+    !matches!(tile.shelf, Shelf::Books | Shelf::Audiobooks) || tile.category != MATURE
+}
+
+pub(crate) fn mature_label(label: &str) -> bool {
+    label
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("erotica") || word.eq_ignore_ascii_case("erotic"))
+}
+
+pub(crate) fn mature_copy(title: &str, description: &str) -> bool {
+    if mature_label(title) {
+        return true;
+    }
+    let text = description.to_ascii_lowercase();
+    [
+        "erotic romance",
+        "erotic fiction",
+        "erotic novel",
+        "erotic short stories",
+        "erotic short story",
+        "erotica collection",
+        "explicit sexual content",
+        "explicit sex scenes",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
 pub const TOPICS: [&str; 9] = [
     "",
     "Fiction",
@@ -98,6 +131,13 @@ pub(super) fn convert(
                     | "https://creativecommons.org/publicdomain/mark/1.0"
             );
         let chapters = shelf == Shelf::Audiobooks && browse;
+        let category = if mature_copy(&item.title, &item.description) {
+            MATURE
+        } else if shelf == Shelf::Books {
+            "Text"
+        } else {
+            "Audiobooks"
+        };
         let tile = Tile {
             preview: None,
             id: item.id,
@@ -108,12 +148,7 @@ pub(super) fn convert(
             source: ARCHIVE.into(),
             source_title: "Internet Archive".into(),
             source_url: item.source_url,
-            category: if shelf == Shelf::Books {
-                "Text"
-            } else {
-                "Audiobooks"
-            }
-            .into(),
+            category: category.into(),
             parent: None,
             action: if readable {
                 Action::Read
@@ -297,7 +332,7 @@ impl Page {
             match result.and_then(|v| convert(p, shelf, self.next.as_deref(), &v)) {
                 Err(e) => self.error = e,
                 Ok((tiles, next)) => {
-                    for mut t in tiles {
+                    for mut t in tiles.into_iter().filter(recommendable) {
                         if items.iter().any(|x| x.id == t.id && x.source == ARCHIVE) {
                             continue;
                         }
