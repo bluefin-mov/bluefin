@@ -1648,6 +1648,7 @@ impl Bluefin {
             .pb_4();
         let groups = self.display_groups(tiles);
         let editable = self.shelf != Shelf::Home && !self.television;
+        let home = self.home_root() && !self.television;
         let deck = shelves::Deck::new(groups.iter().map(|g| g.0.as_str()), &self.scroll);
         let columns = self.shelf == Shelf::Home
             && !self.television
@@ -1659,8 +1660,24 @@ impl Bluefin {
                 .iter()
                 .all(|t| surface::bundled_film(t).is_some())
             && groups[1].1.iter().all(|t| t.shelf == Shelf::Music);
+        // The section list always has one child per Home group. Measure the
+        // placeholders too so a jump in either direction uses current bounds,
+        // even when the rail itself has not been painted for many frames.
+        let single_column = home && !columns;
+        let sections = self.rails.home_sections.clone();
+        if single_column {
+            page = page.on_children_prepainted(move |bounds, _, _| {
+                *sections.borrow_mut() = bounds;
+            });
+        }
+        let measured = self.rails.home_sections.borrow();
+        let recycle = single_column && measured.len() == groups.len();
         let mut leading = None;
         for (index, (title, rows)) in groups.into_iter().enumerate() {
+            if recycle && viewport.is_some_and(|v| v.outside_home(measured[index], true)) {
+                page = page.child(div().flex_none().h(measured[index].size.height));
+                continue;
+            }
             let mode = if editable {
                 self.shelves.mode(self.shelf, &title)
             } else {
@@ -1723,8 +1740,9 @@ impl Bluefin {
             } else {
                 rows.len().div_ceil(stride)
             };
-            let distant =
-                viewport.is_some_and(|page| page.distant(rail.bounds(), true)) && !rows.is_empty();
+            let distant = !single_column
+                && !rows.is_empty()
+                && viewport.is_some_and(|page| page.distant(rail.bounds(), true));
             let range = if grid {
                 row = row.flex_col();
                 let pitch = if self.shelf == Shelf::Books
@@ -1753,6 +1771,8 @@ impl Bluefin {
             } else if distant {
                 row = row.h(rail.bounds().size.height);
                 0..0
+            } else if home {
+                surface::card_range(&rail, slots, ideal, stage_width, 0)
             } else {
                 surface::visible_range(&rail, slots, ideal)
             };
@@ -1767,11 +1787,13 @@ impl Bluefin {
             }
             let batch = if grid { across } else { stride };
             for slot in range {
-                let mut line = div()
-                    .flex()
-                    .flex_none()
-                    .gap(px(surface::GAP))
-                    .when(two, |d| d.flex_col());
+                let mut line = (!home).then(|| {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(surface::GAP))
+                        .when(two, |d| d.flex_col())
+                });
                 for t in &rows[slot * batch..((slot + 1) * batch).min(rows.len())] {
                     let t = *t;
                     let action = surface::Target::from(t);
@@ -1832,8 +1854,12 @@ impl Bluefin {
                                 wide.is_none()
                                     || wide.as_ref().is_some_and(|key| self.previews.failed(key)),
                                 |d| {
-                                    d.when_some(self.previews.visible(t, cx), |d, layer| {
-                                        d.child(layer)
+                                    // A publisher jacket that Home cannot fetch must
+                                    // not enqueue a deferred update on every paint.
+                                    d.when(!home || self.home_preview(t), |d| {
+                                        d.when_some(self.previews.visible(t, cx), |d, layer| {
+                                            d.child(layer)
+                                        })
                                     })
                                 },
                             )
@@ -1897,87 +1923,86 @@ impl Bluefin {
                                 .border_color(rgb(PERIWINKLE)),
                         );
                     }
-                    line = line.child(
-                        div()
-                            .id(action.element_id())
-                            .relative()
-                            .when(focused, |d| d.font_weight(FontWeight::BOLD))
-                            .hover(|d| d.opacity(0.87))
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .w(px(width))
-                            .gap(px(4.))
-                            .cursor_pointer()
-                            .child(cover)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .w_full()
-                                    .gap_1()
-                                    .min_h(px(42.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .when(print, |d| {
-                                                        d.line_clamp(2).text_ellipsis()
-                                                    })
-                                                    .when(!print, |d| d.truncate())
-                                                    .text_size(px(if compact { 15. } else { 17. }))
-                                                    .line_height(px(21.))
-                                                    .child(t.title.clone()),
-                                            )
-                                            .when(!t.subtitle.is_empty() && !print, |d| {
-                                                d.child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(13.))
-                                                        .text_color(rgba((ink << 8) | 203))
-                                                        .child(if t.shelf == Shelf::Live {
-                                                            t.category.clone()
-                                                        } else {
-                                                            t.subtitle.clone()
-                                                        }),
-                                                )
-                                            }),
-                                    )
-                                    .when(direct && !self.television, |d| {
-                                        d.child(
+                    let card = div()
+                        .id(action.element_id())
+                        .relative()
+                        .when(focused, |d| d.font_weight(FontWeight::BOLD))
+                        .hover(|d| d.opacity(0.87))
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .w(px(width))
+                        .gap(px(4.))
+                        .cursor_pointer()
+                        .child(cover)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .w_full()
+                                .gap_1()
+                                .min_h(px(42.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
                                             div()
-                                                .id("card-info")
-                                                .w(px(44.))
-                                                .h(px(44.))
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .rounded_full()
-                                                .hover(|d| d.bg(rgba((ink << 8) | 22)))
-                                                .child(
-                                                    info_icon().size(px(21.)).text_color(rgb(ink)),
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.select_target(&details, true, cx);
-                                                    this.changed(cx);
-                                                })),
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .when(print, |d| d.line_clamp(2).text_ellipsis())
+                                                .when(!print, |d| d.truncate())
+                                                .text_size(px(if compact { 15. } else { 17. }))
+                                                .line_height(px(21.))
+                                                .child(t.title.clone()),
                                         )
-                                    }),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_target(&action, !direct, cx);
-                                this.changed(cx);
-                            })),
-                    );
+                                        .when(!t.subtitle.is_empty() && !print, |d| {
+                                            d.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(13.))
+                                                    .text_color(rgba((ink << 8) | 203))
+                                                    .child(if t.shelf == Shelf::Live {
+                                                        t.category.clone()
+                                                    } else {
+                                                        t.subtitle.clone()
+                                                    }),
+                                            )
+                                        }),
+                                )
+                                .when(direct && !self.television, |d| {
+                                    d.child(
+                                        div()
+                                            .id("card-info")
+                                            .w(px(44.))
+                                            .h(px(44.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .hover(|d| d.bg(rgba((ink << 8) | 22)))
+                                            .child(info_icon().size(px(21.)).text_color(rgb(ink)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.select_target(&details, true, cx);
+                                                this.changed(cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_target(&action, !direct, cx);
+                            this.changed(cx);
+                        }));
+                    if let Some(line) = line.as_mut() {
+                        line.extend([card.into_any_element()]);
+                    } else {
+                        row = row.child(card);
+                    }
                 }
-                row = row.child(line);
+                row = row.children(line);
             }
             if remaining > 0 && !grid {
                 row = row.child(surface::spacer(remaining, ideal));
@@ -2800,11 +2825,26 @@ impl Bluefin {
             }
         }
         let discovery = !self.all_titles && self.shelf != Shelf::Search && self.parent.is_none();
-        if let Some(first) = self.feature(&filtered) {
-            header = header.child(self.feature_card(first, stage, false, cx));
-        }
-        if self.home_root() && !self.television {
-            header = header.child(self.home_shortcuts(ink, cx));
+        let viewport = self.rails.viewport(&self.scroll, stage.width, stage.height);
+        // The header is a direct scroll child. Its measured height includes
+        // the hero, shortcuts and any messages. A data or viewport change
+        // invalidates the measurement before the placeholder can be used.
+        let skipped_header = viewport
+            .filter(|_| self.home_root() && !self.television)
+            .and_then(|page| {
+                self.scroll
+                    .bounds_for_item(0)
+                    .filter(|bounds| page.outside_home(*bounds, false))
+            });
+        if let Some(bounds) = skipped_header {
+            header = div().flex_none().h(bounds.size.height);
+        } else {
+            if let Some(first) = self.feature(&filtered) {
+                header = header.child(self.feature_card(first, stage, false, cx));
+            }
+            if self.home_root() && !self.television {
+                header = header.child(self.home_shortcuts(ink, viewport.is_some(), cx));
+            }
         }
         if self.shelf == Shelf::Radio && self.world_shelf().is_some() {
             header = header.child(
@@ -2891,7 +2931,6 @@ impl Bluefin {
                 );
         }
         list = list.child(header);
-        let viewport = self.rails.viewport(&self.scroll, stage.width, stage.height);
         if discovery && (!filtered.is_empty() || self.world_shelf().is_some()) {
             return list
                 .child(
@@ -3200,7 +3239,10 @@ impl Bluefin {
             let aspect = self.picture_aspect();
             self.room.select_media(tile, aspect);
             #[cfg(target_family = "wasm")]
-            if !finished && self.tv_only(w) && let Some(video) = self.video_element() {
+            if !finished
+                && self.tv_only(w)
+                && let Some(video) = self.video_element()
+            {
                 // One decoder, then one complete room. Never flash the 2D
                 // cabinet, a guessed aspect or the last seat during entry.
                 if video.has_attribute("data-plain-player") {
@@ -3442,8 +3484,10 @@ impl Bluefin {
         if playing {
             let playback = self.playback(w, layer == Layer::Card, cx);
             #[cfg(target_family = "wasm")]
-            if self.playing.as_ref().is_some_and(Tile::screen_media) && !self.television
-                && self.tv_only(w) {
+            if self.playing.as_ref().is_some_and(Tile::screen_media)
+                && !self.television
+                && self.tv_only(w)
+            {
                 return root.relative().bg(rgb(0x020609)).child(playback);
             }
             if !self.television

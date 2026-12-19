@@ -1458,6 +1458,8 @@ pub struct Window {
     touch_gestures: TouchGestureRecognizer,
     pub(crate) touch_scroll_region: Option<Bounds<Pixels>>,
     touch_prediction_enabled: bool,
+    #[cfg(target_family = "wasm")]
+    animation_frame_signal: Option<Instant>,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
@@ -2059,8 +2061,16 @@ impl Window {
                 if !pending_next_frame_callbacks.is_empty() {
                     handle
                         .update(&mut cx, |_, window, cx| {
+                            #[cfg(target_family = "wasm")]
+                            {
+                                window.animation_frame_signal = request_frame_options.signal_at;
+                            }
                             for callback in pending_next_frame_callbacks {
                                 callback(window, cx);
+                            }
+                            #[cfg(target_family = "wasm")]
+                            {
+                                window.animation_frame_signal = None;
                             }
                         })
                         .log_err();
@@ -2367,6 +2377,8 @@ impl Window {
                     .map_or_else(GestureTuning::default, |gestures| gestures.tuning()),
             ),
             touch_prediction_enabled: true,
+            #[cfg(target_family = "wasm")]
+            animation_frame_signal: None,
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
@@ -6336,7 +6348,11 @@ impl Window {
 
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
-            if let Some(gesture) = window.touch_gestures.tick_momentum() {
+            #[cfg(target_family = "wasm")]
+            let now = window.animation_frame_signal.unwrap_or_else(Instant::now);
+            #[cfg(not(target_family = "wasm"))]
+            let now = Instant::now();
+            if let Some(gesture) = window.touch_gestures.tick_momentum_at(now) {
                 window.dispatch_recognized_touch_gesture(gesture, cx);
             }
             if window.touch_gestures.has_momentum() {

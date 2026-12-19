@@ -15,7 +15,7 @@ const browser = await chromium.launch({ args: [
 ] })
 
 function instrument(mode) {
-  const stats = window.graphics = { contexts: [], devices: [], bindings: 0, lenses: 0, largestLens: 0, submits: 0, paints: 0, caveat: false }
+  const stats = window.graphics = { contexts: [], devices: [], bindings: 0, lenses: 0, diffusions: 0, largestLens: 0, largestFilter: 0, submits: 0, paints: 0, caveat: false }
   const hook = (object, method, handler) => {
     const original = object[method]
     object[method] = function (...args) { return handler(original.bind(this), args, this) }
@@ -42,6 +42,21 @@ function instrument(mode) {
   hook(GPUDevice.prototype, 'popErrorScope', async (run, args) => {
     const error = await run(...args)
     return mode === 'validation' ? new GPUValidationError('Test validation failure') : error
+  })
+  if (mode === 'normal') {
+    const frame = window.requestAnimationFrame.bind(window)
+    window.requestAnimationFrame = callback => frame(t => callback(window.heldFrame ?? t))
+  }
+  hook(GPUCommandEncoder.prototype, 'beginRenderPass', (run, args) => {
+    const pass = run(...args)
+    if (args[0].label === 'glass diffusion') {
+      stats.diffusions++
+      hook(pass, 'setViewport', (draw, rect) => {
+        stats.largestFilter = Math.max(stats.largestFilter, rect[2] * rect[3])
+        return draw(...rect)
+      })
+    }
+    return pass
   })
   hook(GPUCommandEncoder.prototype, 'copyTextureToTexture', (run, args) => {
     if (args[1].texture.label === 'glass backdrop') {
@@ -108,6 +123,9 @@ async function check(mode) {
     const stats = await page.evaluate(() => window.graphics)
     if (mode === 'normal') {
       assert.equal(stats.largestLens, 370 * 62 * 4, 'Copy only the navigation backdrop at 2×')
+      assert.equal(stats.diffusions, stats.lenses, 'Filter each resting backdrop once before bending it')
+      assert.equal(stats.largestFilter, Math.ceil(370 * 2 / 8) * Math.ceil(62 * 2 / 8),
+        'Diffuse only the reduced backdrop, including partial blocks')
       assert(stats.lenses <= stats.submits, 'Do not take a separate snapshot for each icon')
     }
     const gpu = ['normal', 'retry', 'lost'].includes(mode)
@@ -130,6 +148,38 @@ async function check(mode) {
     const canvas = page.locator('body > canvas')
     assert.equal(await canvas.count(), 1)
     await page.waitForFunction(() => document.querySelector('body > canvas')?.width === 780)
+    if (mode === 'normal') {
+      // Dispatch a real pan, then deliver callbacks with the same display
+      // timestamp. Elapsed CPU time must not advance inertial scrolling.
+      await page.evaluate(async () => {
+        const canvas = document.querySelector('body > canvas')
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+        // Deliver a fixed sample history even on a slow software adapter.
+        const end = performance.now()
+        const send = (type, i) => {
+          const event = new PointerEvent('pointer' + type, {
+            pointerType: 'touch', pointerId: 3, isPrimary: true, bubbles: true,
+            cancelable: true, clientX: 148, clientY: 555 - i * 16, button: 0, buttons: type === 'up' ? 0 : 1
+          })
+          Object.defineProperty(event, 'timeStamp', { value: end - (6 - i) * 14 })
+          canvas.dispatchEvent(event)
+        }
+        send('down', 0)
+        for (let i = 1; i <= 6; i++) send('move', i)
+        send('up', 6)
+        window.heldFrame = performance.now()
+        for (let i = 0; i < 3; i++) await frame()
+      })
+      const clip = { x: 20, y: 315, width: 300, height: 235 }
+      const held = await page.screenshot({ clip })
+      await page.waitForTimeout(100)
+      assert(held.equals(await page.screenshot({ clip })), 'Late callbacks must not move a held frame')
+      await page.evaluate(() => { delete window.heldFrame })
+      await page.evaluate(async () => {
+        for (let i = 0; i < 4; i++) await new Promise(resolve => requestAnimationFrame(resolve))
+      })
+      assert(!held.equals(await page.screenshot({ clip })), 'Momentum must resume on the next display frame')
+    }
     if (mode === 'lost') {
       await page.evaluate(() => {
         window.originalCanvas = document.querySelector('body > canvas')

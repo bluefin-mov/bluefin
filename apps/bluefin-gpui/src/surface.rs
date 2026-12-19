@@ -18,6 +18,7 @@ pub(super) struct Rail {
 pub(super) struct Rails {
     handles: RefCell<HashMap<String, Rail>>,
     measured: Cell<Option<(f32, f32, Pixels)>>,
+    pub home_sections: Rc<RefCell<Vec<Bounds<Pixels>>>>,
 }
 impl Rails {
     pub fn clear(&mut self) {
@@ -26,6 +27,7 @@ impl Rails {
     }
     pub fn invalidate(&self) {
         self.measured.set(None);
+        self.home_sections.borrow_mut().clear();
     }
 
     // The first layout measures real rows, including wrapped titles. During
@@ -77,15 +79,25 @@ impl Viewport {
         first.min(count)..last.min(count)
     }
 
+    // A measured Home row uses the current scroll offset before layout.
+    // Keep a small overlap for art preparation without laying out another
+    // screen of fallback jackets, captions and click targets on every pan.
+    pub fn outside_home(&self, bounds: Bounds<Pixels>, rail: bool) -> bool {
+        self.outside(bounds, rail, px(40.))
+    }
+
     // Rail bounds already include the page's last painted offset. Direct
     // children in bounds_for_item are measured before scrolling instead.
     pub fn distant(&self, bounds: Bounds<Pixels>, rail: bool) -> bool {
+        self.outside(bounds, rail, px(240.))
+    }
+
+    fn outside(&self, bounds: Bounds<Pixels>, rail: bool, margin: Pixels) -> bool {
         let shift = if rail {
             self.offset - self.previous
         } else {
             self.offset
         };
-        let margin = px(240.);
         bounds.size.height > px(0.)
             && (bounds.bottom() + shift < self.bounds.top() - margin
                 || bounds.top() + shift > self.bounds.bottom() + margin)
@@ -97,13 +109,23 @@ impl Viewport {
 pub(super) const GAP: f32 = 12.;
 const BUFFER: usize = 3;
 pub(super) fn visible_range(handle: &ScrollHandle, count: usize, width: f32) -> Range<usize> {
+    card_range(handle, count, width, 1920., BUFFER)
+}
+
+pub(super) fn card_range(
+    handle: &ScrollHandle,
+    count: usize,
+    width: f32,
+    fallback: f32,
+    neighbors: usize,
+) -> Range<usize> {
     let stride = width + GAP;
     let offset = (-f32::from(handle.offset().x)).max(0.);
     let measured = f32::from(handle.bounds().size.width);
-    let viewport = if measured > 0. { measured } else { 1920. };
+    let viewport = if measured > 0. { measured } else { fallback };
     let first = ((offset / stride).floor() as usize).min(count);
     let end = ((offset + viewport) / stride).ceil() as usize;
-    first.saturating_sub(BUFFER)..count.min(end + BUFFER)
+    first.saturating_sub(neighbors)..count.min(end + neighbors)
 }
 pub(super) fn spacer(count: usize, width: f32) -> gpui::Div {
     div().flex_none().w(px(count as f32 * (width + GAP) - GAP))

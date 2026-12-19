@@ -126,6 +126,7 @@ pub struct WgpuSurfaceConfig {
 
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
+    glass_filter: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_rasterization: wgpu::RenderPipeline,
@@ -229,9 +230,19 @@ impl WgpuResources {
     }
 }
 
+// Keep both textures on the GPU and reuse them across controls and frames.
+// Must match GLASS_BLOCK in shaders.wgsl.
+const GLASS_BLOCK: u32 = 8;
+struct GlassBackdrop {
+    source: wgpu::Texture,
+    sharp: wgpu::BindGroup,
+    reduced: wgpu::TextureView,
+    soft: wgpu::BindGroup,
+}
+
 struct WgpuRendererCore {
     // Bluefin: a reusable, GPU-only copy of the area under a control.
-    glass: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    glass: Option<GlassBackdrop>,
     resources: WgpuResources,
     atlas: Arc<WgpuAtlas>,
     path_globals_offset: u64,
@@ -823,6 +834,19 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        let glass_filter = create_pipeline(
+            "glass_filter",
+            "vs_glass_filter",
+            "fs_glass_filter",
+            &layouts.globals,
+            &layouts.instances,
+            Some(&layouts.texture),
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
         let glass = create_pipeline(
             "glass",
             "vs_quad",
@@ -984,6 +1008,7 @@ impl WgpuRendererCore {
 
         WgpuPipelines {
             quads,
+            glass_filter,
             glass,
             shadows,
             path_rasterization,
@@ -1591,11 +1616,9 @@ impl WgpuRendererCore {
             self.glass = None;
             return;
         }
-        if self
-            .glass
-            .as_ref()
-            .is_some_and(|(t, _)| t.width() >= w && t.height() >= h)
-        {
+        if self.glass.as_ref().is_some_and(|g| {
+            g.source.width() >= w && g.source.height() >= h && g.source.format() == frame.format()
+        }) {
             return;
         }
         let tex = self
@@ -1617,7 +1640,32 @@ impl WgpuRendererCore {
             });
         let view = tex.create_view(&Default::default());
         let group = self.create_texture_bind_group("glass backdrop", &view);
-        self.glass = Some((tex, group));
+        let reduced = self
+            .resources
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("glass diffusion"),
+                size: wgpu::Extent3d {
+                    width: tex.width().div_ceil(GLASS_BLOCK),
+                    height: tex.height().div_ceil(GLASS_BLOCK),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: frame.format(),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let soft = self.create_texture_bind_group("glass diffusion", &reduced);
+        self.glass = Some(GlassBackdrop {
+            source: tex,
+            sharp: group,
+            reduced,
+            soft,
+        });
     }
 
     fn record_frame(
@@ -1696,20 +1744,64 @@ impl WgpuRendererCore {
                             if width == 0 || height == 0 {
                                 continue;
                             }
-                            let (texture, group) = self.glass.as_ref().unwrap();
+                            let backdrop = self.glass.as_ref().unwrap();
                             drop(pass);
                             encoder.copy_texture_to_texture(
                                 wgpu::TexelCopyTextureInfo {
                                     origin: wgpu::Origin3d { x, y, z: 0 },
                                     ..frame.as_image_copy()
                                 },
-                                texture.as_image_copy(),
+                                backdrop.source.as_image_copy(),
                                 wgpu::Extent3d {
                                     width,
                                     height,
                                     depth_or_array_layers: 1,
                                 },
                             );
+                            let binding = &instance_bindings.quads;
+                            let offset = binding.first_instance + index as u32;
+                            // The travelling tab magnifies already painted icons. Keep
+                            // it on the sharp path, skipping the filter pass entirely.
+                            let magnifier = quad
+                                .background
+                                .as_solid()
+                                .is_some_and(|c| c.l > 0.1 && c.l < 0.9);
+                            let group = if magnifier {
+                                &backdrop.sharp
+                            } else {
+                                let mut filter =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("glass diffusion"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view: &backdrop.reduced,
+                                                resolve_target: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(
+                                                        wgpu::Color::TRANSPARENT,
+                                                    ),
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                                depth_slice: None,
+                                            },
+                                        )],
+                                        ..Default::default()
+                                    });
+                                filter.set_viewport(
+                                    0.,
+                                    0.,
+                                    width.div_ceil(GLASS_BLOCK) as f32,
+                                    height.div_ceil(GLASS_BLOCK) as f32,
+                                    0.,
+                                    1.,
+                                );
+                                filter.set_pipeline(&self.resources.pipelines.glass_filter);
+                                filter.set_bind_group(0, &self.resources.globals_bind_group, &[]);
+                                filter.set_bind_group(1, &binding.bind_group, &[]);
+                                filter.set_bind_group(2, &backdrop.sharp, &[]);
+                                filter.draw(0..4, offset..offset + 1);
+                                &backdrop.soft
+                            };
                             pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                                 label: Some("main_pass_continued"),
                                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1725,8 +1817,6 @@ impl WgpuRendererCore {
                                 ..Default::default()
                             });
 
-                            let binding = &instance_bindings.quads;
-                            let offset = binding.first_instance + index as u32;
                             pass.set_pipeline(&self.resources.pipelines.glass);
                             pass.set_bind_group(0, &self.resources.globals_bind_group, &[]);
                             pass.set_bind_group(1, &binding.bind_group, &[]);

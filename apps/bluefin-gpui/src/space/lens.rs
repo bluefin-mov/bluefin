@@ -3,13 +3,19 @@
 use super::*;
 use gpui_wgpu::wgpu as g;
 
+// Match the eight-pixel integration footprint in lens.wgsl.
+const BLOCK: u32 = 8;
+
 struct Pane {
     bounds: [u32; 4],
     texture: g::Texture,
+    filter_source: g::BindGroup,
+    reduced: g::TextureView,
     bind: g::BindGroup,
 }
 
 pub(super) struct Optics {
+    filter: g::RenderPipeline,
     pipeline: g::RenderPipeline,
     panes: Vec<Pane>,
     dirty: bool,
@@ -24,32 +30,35 @@ impl Optics {
             label: Some("Clear control optics"),
             source: g::ShaderSource::Wgsl(include_str!("lens.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&g::RenderPipelineDescriptor {
-            label: Some("Room glass"),
-            layout: None,
-            vertex: g::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(g::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            primitive: g::PrimitiveState {
-                topology: g::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = |fragment| {
+            device.create_render_pipeline(&g::RenderPipelineDescriptor {
+                label: Some("Room glass"),
+                layout: None,
+                vertex: g::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(g::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                primitive: g::PrimitiveState {
+                    topology: g::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         Self {
-            pipeline,
+            filter: pipeline("diffuse"),
+            pipeline: pipeline("fs"),
             panes: Vec::new(),
             dirty: true,
             density: 256,
@@ -108,6 +117,37 @@ impl Optics {
                     view_formats: &[],
                 });
                 let view = texture.create_view(&Default::default());
+                let filter_source = device.create_bind_group(&g::BindGroupDescriptor {
+                    label: Some("Room control optics"),
+                    layout: &self.filter.get_bind_group_layout(0),
+                    entries: &[
+                        g::BindGroupEntry {
+                            binding: 0,
+                            resource: g::BindingResource::TextureView(&view),
+                        },
+                        g::BindGroupEntry {
+                            binding: 1,
+                            resource: g::BindingResource::Sampler(sampler),
+                        },
+                    ],
+                });
+                let reduced = device
+                    .create_texture(&g::TextureDescriptor {
+                        label: Some("Room control diffusion"),
+                        size: g::Extent3d {
+                            width: width.div_ceil(BLOCK),
+                            height: height.div_ceil(BLOCK),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: g::TextureDimension::D2,
+                        format: frame.format(),
+                        usage: g::TextureUsages::TEXTURE_BINDING
+                            | g::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default());
                 let bind = device.create_bind_group(&g::BindGroupDescriptor {
                     label: Some("Room control optics"),
                     layout: &self.pipeline.get_bind_group_layout(0),
@@ -120,11 +160,17 @@ impl Optics {
                             binding: 1,
                             resource: g::BindingResource::Sampler(sampler),
                         },
+                        g::BindGroupEntry {
+                            binding: 2,
+                            resource: g::BindingResource::TextureView(&reduced),
+                        },
                     ],
                 });
                 self.panes.push(Pane {
                     bounds,
                     texture,
+                    filter_source,
+                    reduced,
                     bind,
                 });
             } else {
@@ -208,6 +254,24 @@ impl Optics {
                     depth_or_array_layers: 1,
                 },
             );
+        }
+        for pane in &self.panes {
+            let mut filter = encoder.begin_render_pass(&g::RenderPassDescriptor {
+                label: Some("Diffuse room control backdrop"),
+                color_attachments: &[Some(g::RenderPassColorAttachment {
+                    view: &pane.reduced,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: g::Operations {
+                        load: g::LoadOp::Clear(g::Color::TRANSPARENT),
+                        store: g::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            filter.set_pipeline(&self.filter);
+            filter.set_bind_group(0, &pane.filter_source, &[]);
+            filter.draw(0..4, 0..1);
         }
         let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
             label: Some("Clear room controls"),

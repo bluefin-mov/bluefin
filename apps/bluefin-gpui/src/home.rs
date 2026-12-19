@@ -379,7 +379,20 @@ pub(super) fn backdrop(tile: &Tile, width: f32, height: f32) -> gpui::Div {
 }
 
 impl Bluefin {
-    pub(super) fn home_shortcuts(&self, ink: u32, cx: &Context<Self>) -> impl IntoElement {
+    pub(super) fn home_preview(&self, t: &Tile) -> bool {
+        t.preview.as_deref().is_some_and(|url| {
+            url.starts_with("bluefin-series:")
+                || self.attached.allows_preview(url)
+                || self.home.allows_art(url, &self.preferences)
+        })
+    }
+
+    pub(super) fn home_shortcuts(
+        &self,
+        ink: u32,
+        measured: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let mut line = div()
             .id("home-browse")
             .flex()
@@ -416,13 +429,16 @@ impl Bluefin {
                 .child(nav_icon(icon).size(px(18.)).text_color(rgb(ink)))
                 .child(title)
         };
-        if self.home.online.available(&self.preferences) {
+        let online = self.home.online.available(&self.preferences);
+        if online {
             line = line.child(
                 chip("home-online", Shelf::Search, self.home.online.label())
                     .on_click(cx.listener(|ui, _, _, cx| ui.more_home_picks(cx))),
             );
         }
-        for s in [
+        let scroll = &self.home.shortcuts;
+        let clip = scroll.bounds();
+        for (index, s) in [
             Shelf::Books,
             Shelf::Audiobooks,
             Shelf::Podcasts,
@@ -434,7 +450,21 @@ impl Bluefin {
             Shelf::Series,
             Shelf::Movies,
             Shelf::Collections,
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if measured
+                && clip.size.width > px(0.)
+                && let Some(b) = scroll.bounds_for_item(index + usize::from(online))
+                && b.size.width > px(0.)
+                && (b.left() + scroll.offset().x > clip.right() + px(24.)
+                    || b.right() + scroll.offset().x < clip.left() - px(24.))
+            {
+                // Keep child indices, spacing and total travel unchanged.
+                line = line.child(div().flex_none().w(b.size.width).h(b.size.height));
+                continue;
+            }
             line = line.child(chip(s.title(), s, s.title()).on_click(cx.listener(
                 move |ui, _, _, cx| {
                     ui.browse(s);
