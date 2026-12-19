@@ -1134,6 +1134,7 @@ impl Bluefin {
                             })
                             .child("Now")
                             .on_click(cx.listener(|ui, _, w, cx| {
+                                #[cfg(not(target_os = "tvos"))]
                                 w.stop_touch_momentum();
                                 ui.guide.advance(0);
                                 ui.guide.star = false;

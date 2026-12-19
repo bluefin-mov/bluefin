@@ -4,6 +4,12 @@ use super::*;
 use crate::motion;
 use gpui::{DispatchPhase, MouseButton, Pixels, Point, TouchPhase};
 
+// tvOS uses the focus engine and has no touch surface over this menu.
+#[cfg(target_os = "tvos")]
+pub(super) fn floating_menu_input() -> impl IntoElement {
+    gpui::Empty
+}
+
 // The shelf extends behind the floating menu. Its rectangular scroll bounds
 // include the ellipsis as well as the draggable strip. Use the painted menu
 // bounds so a new contact anywhere on it immediately belongs to navigation.
