@@ -46,6 +46,7 @@ vec3 rimLight(vec2 q){
 
 out vec3 edgeLight;
 uniform highp int finishId;
+float cabinetZ(){return finishId==5?-2.118:-1.59;}
 flat out vec3 cell0,cell1,cell2,cell3,cell4,cell5;
 vec3 radiance(vec2 cell){
     vec3 encoded=textureLod(zones,vec2((cell.x+3.*cell.y+.5)/12.,.9),0.).rgb;
@@ -60,7 +61,7 @@ out vec3 ledFlux;
 mat2x3 ledBank(vec3 point,vec3 normal,bool spread){
     bool calibrated=stripBox.z==0.;
     vec2 size=calibrated?vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y)*.957:stripBox.zw;
-    vec3 pos=point-vec3(0.,.722,-1.59);
+    vec3 pos=point-vec3(0.,.722,cabinetZ());
     float c=cos(spin),s=sin(spin);
     mat3 local=mat3(c,0.,s, 0.,1.,0., -s,0.,c);
     vec3 center=calibrated?panelBox.xyz-vec3(0.,0.,.055):vec3(0.,stripBox.x,stripBox.y);
@@ -103,7 +104,7 @@ void main(){
     float angle=guest?-visitor.z:(material==56.?0.:spin);
     float c=cos(angle),s=sin(angle);
     mat3 turn=mat3(c,0.,-s, 0.,1.,0., s,0.,c);
-    p=cabinet?turn*position+vec3(0.,.722,-1.59):position;
+    p=cabinet?turn*position+vec3(0.,.722,cabinetZ()):position;
     n=cabinet?turn*normal:normal;
     if(guest){p=turn*position+vec3(visitor.x,0.,visitor.y);n=turn*normal;}
     if(material==52. && finishId==10 && abs(albedo.b*255.-166.5)<.75){

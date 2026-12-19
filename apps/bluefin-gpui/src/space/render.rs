@@ -163,7 +163,7 @@ pub struct Renderer {
 // reflected on the wall. Black or unsampleable pictures need no readback.
 pub(super) fn aperture([x, y, z, w, h]: [f32; 5], s: &Scene) -> [f32; 4] {
     let [ex, ey, ez] = geometry::seat(s.room_id());
-    let d = ez + 1.59 - z;
+    let d = ez - geometry::cabinet_z(s.room_id()) - z;
     if w <= 0. || h <= 0. {
         return [0.; 4];
     }
@@ -254,11 +254,16 @@ pub(super) fn pixels(
     })
 }
 impl GlPass {
-    fn sample_lights(&self, mix: f32) {
+    fn sample_lights(&self, raster: &[f32; 2], mix: f32) {
         let gl = &self.gl;
         gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&self.lights));
         gl.viewport(0, 0, 12, 5);
         gl.use_program(Some(&self.integrator));
+        gl.uniform2fv_with_f32_array(
+            gl.get_uniform_location(&self.integrator, "rasterScale")
+                .as_ref(),
+            raster,
+        );
         gl.disable(Gl::DEPTH_TEST);
         gl.disable(Gl::DITHER);
         gl.enable(Gl::BLEND);
@@ -337,6 +342,7 @@ impl GlPass {
             "lines",
             "curved",
             "finishId",
+            "rasterScale",
             "auditorium",
         ]
         .into_iter()
@@ -648,7 +654,15 @@ impl Renderer {
                 decoded.clamp(0.38, 3.5)
             }
         };
-        let key = (k, ratio.to_bits(), s.record);
+        let key = (
+            k,
+            if s.screen && k == 0 {
+                0
+            } else {
+                ratio.to_bits()
+            },
+            s.record,
+        );
         flag(&s.root, "data-seated", s.seated());
         if self.set != Some(key)
             && let Some(kit) = geometry::Kit::read(&self.source)
@@ -733,12 +747,10 @@ impl Renderer {
                 )
                 .is_ok()
             {
-                driver.sample_lights(super::show::light_mix(
-                    self.last,
-                    stamp,
-                    v.paused(),
-                    v.playback_rate(),
-                ));
+                driver.sample_lights(
+                    &s.raster_scale(),
+                    super::show::light_mix(self.last, stamp, v.paused(), v.playback_rate()),
+                );
                 self.last = stamp;
                 self.refresh_picture = false;
             } else {
@@ -746,6 +758,7 @@ impl Renderer {
             }
         }
         let u = &driver.uniforms;
+        gl.uniform2fv_with_f32_array(u.get("rasterScale"), &s.raster_scale());
         gl.uniform1i(u.get("finishId"), 5 + s.room_id() as i32);
         let composite = s.screen && (self.blocked || captions);
         flag(&s.root, "data-display-only", self.blocked);
@@ -813,9 +826,19 @@ impl Renderer {
         gl.uniform1i(u.get("cabinet"), 1);
         gl.draw_arrays(Gl::TRIANGLES, self.split, self.actor - self.split);
         gl.uniform1i(u.get("cabinet"), 0);
+        let panes = if !ar && self.wall == Some(0) && driver.indices > 0 {
+            geometry::SHADE_INDICES as i32
+        } else {
+            0
+        };
         if !ar {
             if driver.indices > 0 {
-                gl.draw_elements_with_i32(Gl::TRIANGLES, driver.indices, Gl::UNSIGNED_SHORT, 0);
+                gl.draw_elements_with_i32(
+                    Gl::TRIANGLES,
+                    driver.indices - panes,
+                    Gl::UNSIGNED_SHORT,
+                    0,
+                );
             } else {
                 gl.draw_arrays(Gl::TRIANGLES, 0, self.split);
             }
@@ -837,6 +860,24 @@ impl Renderer {
             gl.draw_arrays(Gl::TRIANGLES, self.actor, self.count - self.actor);
         }
         gl.uniform4f(u.get("visitor"), 0., 0., 0., 0.);
+        if panes > 0 {
+            gl.enable(Gl::BLEND);
+            gl.depth_mask(false);
+            gl.blend_func_separate(
+                Gl::SRC_ALPHA,
+                Gl::ONE_MINUS_SRC_ALPHA,
+                Gl::ONE,
+                Gl::ONE_MINUS_SRC_ALPHA,
+            );
+            gl.draw_elements_with_i32(
+                Gl::TRIANGLES,
+                panes,
+                Gl::UNSIGNED_SHORT,
+                (driver.indices - panes) * 2,
+            );
+            gl.depth_mask(true);
+            gl.disable(Gl::BLEND);
+        }
     }
     fn clear(&self, ar: bool) {
         let Driver::Gl(p) = &self.driver else {
@@ -937,9 +978,19 @@ impl Renderer {
             s.spin.get().sin_cos()
         };
         let at = |x: f32, y: f32| {
-            camera.project([cs * x + sn * z, y + 0.722, cs * z - sn * x - 1.59], w, h)
+            camera.project(
+                [
+                    cs * x + sn * z,
+                    y + 0.722,
+                    cs * z - sn * x + geometry::cabinet_z(s.room_id()),
+                ],
+                w,
+                h,
+            )
         };
-        let scale = if s.kind.get() == 0 { 1.045 } else { 1.002 };
+        let scale = if s.kind.get() == 0 { 1. } else { 1.002 };
+        let [u, v] = s.raster_scale();
+        let (width, height) = (width / u, height / v);
         let left = x - width * scale * 0.5;
         let top = y + height * scale * 0.5;
         let [tx, ty, tw] = at(left, top);

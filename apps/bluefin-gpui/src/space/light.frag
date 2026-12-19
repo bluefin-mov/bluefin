@@ -1,6 +1,7 @@
 #version 300 es
 precision highp float;
 uniform sampler2D picture;
+uniform vec2 rasterScale;
 out vec4 color;
 // Same emitter layout, integration and black-border handling as light.wgsl.
 void main(){
@@ -18,7 +19,8 @@ void main(){
         float v=row%2==1?1.-depth:depth;
         vec2 q=side?vec2(v,u):vec2(u,v);
         if(row==4)q=(vec2(mod(id.x,3.),floor(id.x/3.))+st)/vec2(3.,2.);
-        vec3 c=textureLod(picture,q,0.).rgb;
+        q=(q-.5)*rasterScale+.5;
+        vec3 c=textureLod(picture,q,0.).rgb*float(all(lessThanEqual(abs(q-.5),vec2(.5))));
         sum+=c*c;
         if(row!=4 && j<16){
             float d=.129+.086*st.y*4.;

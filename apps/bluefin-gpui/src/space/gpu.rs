@@ -10,6 +10,8 @@ pub struct Pass {
     surface: g::Surface<'static>,
     config: g::SurfaceConfiguration,
     pipeline: g::RenderPipeline,
+    panes: g::RenderPipeline,
+    pane_uniform: g::BindGroup,
     uniform: g::Buffer,
     sampler: g::Sampler,
     maps: Vec<g::TextureView>,
@@ -58,7 +60,7 @@ fn image_view(ctx: &WgpuContext, pixels: &image::RgbaImage) -> g::TextureView {
     );
     view
 }
-const UNIFORM_BYTES: usize = (132 + geometry::sky::WORDS) * 4;
+const UNIFORM_BYTES: usize = (136 + geometry::sky::WORDS) * 4;
 impl Pass {
     pub async fn new(
         canvas: &HtmlCanvasElement,
@@ -153,6 +155,51 @@ impl Pass {
             usage: g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Blend only the cut glass, after the opaque room has established
+        // depth. The decoder aperture must retain its independent alpha.
+        let panes = d.create_render_pipeline(&g::RenderPipelineDescriptor {
+            label: Some("Leaded glass"),
+            layout: None,
+            vertex: g::VertexState {
+                module: &shader,
+                entry_point: Some("leaded"),
+                compilation_options: Default::default(),
+                buffers: &[g::VertexBufferLayout {
+                    array_stride: geometry::STRIDE as u64,
+                    step_mode: g::VertexStepMode::Vertex,
+                    attributes: &g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2],
+                }],
+            },
+            fragment: Some(g::FragmentState {
+                module: &shader,
+                entry_point: Some("stainedGlass"),
+                compilation_options: Default::default(),
+                targets: &[Some(g::ColorTargetState {
+                    format,
+                    blend: Some(g::BlendState::ALPHA_BLENDING),
+                    write_mask: g::ColorWrites::ALL,
+                })],
+            }),
+            primitive: Default::default(),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+            depth_stencil: Some(g::DepthStencilState {
+                format: g::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(g::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+        });
+        let pane_uniform = d.create_bind_group(&g::BindGroupDescriptor {
+            label: None,
+            layout: &panes.get_bind_group_layout(0),
+            entries: &[g::BindGroupEntry {
+                binding: 0,
+                resource: uniform.as_entire_binding(),
+            }],
+        });
         let sampler = d.create_sampler(&g::SamplerDescriptor {
             min_filter: g::FilterMode::Linear,
             mag_filter: g::FilterMode::Linear,
@@ -178,6 +225,8 @@ impl Pass {
             surface,
             config,
             pipeline,
+            panes,
+            pane_uniform,
             uniform,
             sampler,
             maps,
@@ -303,7 +352,7 @@ impl Pass {
                 entries: &entries,
             })
         });
-        let mut values = [0f32; UNIFORM_BYTES / 4];
+        let mut values = [0f32; UNIFORM_BYTES / 4 - 4];
         values[80..84].copy_from_slice(&self.plane[..4]);
         values[84..88].copy_from_slice(&self.strip);
         values[88..136].copy_from_slice(self.phosphor.as_flattened());
@@ -345,7 +394,11 @@ impl Pass {
         }
         values[72..76].copy_from_slice(&render::aperture(self.plane, s));
         let mut bytes = [0u8; UNIFORM_BYTES];
-        for (slot, v) in bytes.chunks_exact_mut(4).zip(values) {
+        let [u, v] = s.raster_scale();
+        for (slot, v) in bytes
+            .chunks_exact_mut(4)
+            .zip([u, v, 0., 0.].into_iter().chain(values))
+        {
             slot.copy_from_slice(&v.to_le_bytes());
         }
         q.write_buffer(&self.uniform, 0, &bytes);
@@ -363,6 +416,10 @@ impl Pass {
                         g::BindGroupEntry {
                             binding: 1,
                             resource: g::BindingResource::Sampler(&self.sampler),
+                        },
+                        g::BindGroupEntry {
+                            binding: 2,
+                            resource: self.uniform.as_entire_binding(),
                         },
                     ],
                 })
@@ -419,9 +476,17 @@ impl Pass {
             pass.set_vertex_buffer(0, mesh.slice(..));
             let [split, actor, count] = self.bounds;
             pass.draw(split..actor, 1..2);
+            let mut glass = 0..0;
             if let Some(indices) = &self.indices {
                 pass.set_index_buffer(indices.slice(..), g::IndexFormat::Uint16);
-                pass.draw_indexed(0..(indices.size() / 2) as u32, 0, 0..1);
+                let end = (indices.size() / 2) as u32;
+                let split = if s.room_id() == 0 {
+                    end - geometry::SHADE_INDICES
+                } else {
+                    end
+                };
+                pass.draw_indexed(0..split, 0, 0..1);
+                glass = split..end;
             } else {
                 pass.draw(0..split, 0..1);
             }
@@ -430,6 +495,11 @@ impl Pass {
                 if values[55 + 4 * i] > 0. {
                     pass.draw(actor..count, instance..instance + 1);
                 }
+            }
+            if !glass.is_empty() {
+                pass.set_pipeline(&self.panes);
+                pass.set_bind_group(0, &self.pane_uniform, &[]);
+                pass.draw_indexed(glass, 0, 0..1);
             }
         }
         q.submit([encoder.finish()]);

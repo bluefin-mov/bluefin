@@ -569,7 +569,7 @@ fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
         assert!(x < 2.79 && z > -1.68 && z < -0.12);
         // Both edges hang low. Use distance along the yarn to distinguish
         // the free edge in front of the seat from the one down its back.
-        let part = if y < 0.34 && float(&v[24..]) > 2.4 * 6.7 {
+        let part = if y < 0.34 && float(&v[24..]) > 2.4 / 0.096 {
             &mut hem
         } else if y > 1.34 {
             &mut crown
@@ -710,7 +710,11 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                 close.viewport([viewport[0] + 56., 643.], [47., 64., viewport[0], 480.]);
                 let edge = |s: f32| {
                     let [px, py, d] = close.project(
-                        [x + s * w * 0.5, y + 0.722 + s * h * 0.5, z - 1.59],
+                        [
+                            x + s * w * 0.5,
+                            y + 0.722 + s * h * 0.5,
+                            z + geometry::cabinet_z(id),
+                        ],
                         viewport[0] + 56.,
                         643.,
                     );
@@ -726,8 +730,11 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                 assert!(((b[0] - a[0]) * aspect / (a[1] - b[1]) - w / h).abs() < 0.001);
                 if kind == 2 {
                     let projected = |u: f32, v: f32| {
-                        let [px, py, d] =
-                            front.project([x + u * w, 0.722 + y + v * h, z - 1.59], aspect, 1.);
+                        let [px, py, d] = front.project(
+                            [x + u * w, 0.722 + y + v * h, z + geometry::cabinet_z(id)],
+                            aspect,
+                            1.,
+                        );
                         [px / d, py / d]
                     };
                     let a = projected(-0.5, -0.5);
@@ -754,7 +761,11 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                 }
                 for sign in [-1., 1.] {
                     let [px, py, d] = front.project(
-                        [x + sign * w * 0.5, 0.722 + y + sign * h * 0.5, z - 1.59],
+                        [
+                            x + sign * w * 0.5,
+                            0.722 + y + sign * h * 0.5,
+                            z + geometry::cabinet_z(id),
+                        ],
                         aspect,
                         1.,
                     );
@@ -785,7 +796,11 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                     // The equivalent native projection stays on the same
                     // perspective line as the GPU quad for every head pose.
                     let points = [-1., 0., 1.].map(|offset| {
-                        c.project([x + w * offset * 0.5, y + 0.722, z - 1.59], aspect, 1.)
+                        c.project(
+                            [x + w * offset * 0.5, y + 0.722, z + geometry::cabinet_z(id)],
+                            aspect,
+                            1.,
+                        )
                     });
                     for j in 0..3 {
                         assert!((points[0][j] + points[2][j] - 2. * points[1][j]).abs() < 1e-5);
@@ -793,5 +808,71 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn den_remote_changes_the_raster_without_scaling_the_receiver() {
+    use geometry::PictureFit::{Original, Stretch, Zoom};
+    let kit = Kit::read(SCENE).unwrap();
+    let reference = Mesh::build(&kit, 0, true, 4. / 3., false, MODEL, 0).unwrap();
+    let [_, _, _, w, h] = reference.plane;
+    assert!((w / h - 4. / 3.).abs() < 1e-6);
+    for (width, height) in [(768, 576), (1920, 1080), (2390, 1000), (720, 1280)] {
+        let aspect = width as f32 / height as f32;
+        let mesh = Mesh::build(&kit, 0, true, aspect, false, MODEL, 0).unwrap();
+        assert_eq!(reference.plane, mesh.plane);
+        assert_eq!(reference.feet, mesh.feet);
+        assert_eq!(reference.phosphor, mesh.phosphor);
+        assert_eq!(
+            &reference.data[reference.split as usize * STRIDE..],
+            &mesh.data[mesh.split as usize * STRIDE..]
+        );
+        for fit in [Original, Zoom, Stretch] {
+            let [x, y] = fit.scale(width, height);
+            match fit {
+                Original => assert_eq!(x.min(y), 1.),
+                Zoom => assert_eq!(x.max(y), 1.),
+                Stretch => assert_eq!([x, y], [1., 1.]),
+            }
+            if fit != Stretch {
+                assert!((w * y / (h * x) - aspect).abs() < 1e-5);
+            }
+        }
+    }
+    assert_eq!(Original.next().next().next(), Original);
+    assert_eq!(Original.scale(0, 0), [1., 1.]);
+}
+
+#[test]
+fn den_case_clears_wall_and_both_feet_rest_on_the_slab() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
+    let mut foot = [false; 2];
+    for v in mesh
+        .data
+        .chunks_exact(STRIDE)
+        .take(mesh.actor as usize)
+        .skip(mesh.split as usize)
+    {
+        let (x, y, z) = (
+            float(v),
+            float(&v[4..]),
+            float(&v[8..]) + geometry::cabinet_z(0),
+        );
+        assert!(z > -2.68 && y >= -0.00001);
+        if y.abs() < 0.00001 {
+            assert!(x.abs() < 1.082 && (-2.65..-1.65).contains(&z));
+            foot[usize::from(x > 0.)] = true;
+        }
+    }
+    assert_eq!(foot, [true, true]);
+    let first = mesh.indices.len() - geometry::SHADE_INDICES as usize * 2;
+    for (i, b) in mesh.indices.chunks_exact(2).enumerate() {
+        let vertex = u16::from_le_bytes([b[0], b[1]]) as usize;
+        assert_eq!(
+            (float(&mesh.data[vertex * STRIDE + 44..]) * 255.).round() == 189.,
+            2 * i >= first
+        );
     }
 }

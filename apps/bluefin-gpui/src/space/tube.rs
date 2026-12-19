@@ -1,6 +1,13 @@
 //! Geometry shared by the offline shadow rays and the runtime cabinet.
 //! Glass depth is proportional to the shorter active raster dimension.
 pub(super) const DEPTH: f32 = 0.031;
+// The receiver has a 4:3 face in model coordinates. Keep its feet,
+// phosphor and walnut shell rigid as the decoded format changes.
+pub const UNIT: f32 = 0.91 / 0.467;
+pub const DEN_Z: f32 = -2.118;
+pub fn cabinet_z(room: usize) -> f32 {
+    if room == 0 { DEN_Z } else { -1.59 }
+}
 fn word(v: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([v[i], v[i + 1]])
 }
