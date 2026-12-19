@@ -324,6 +324,13 @@ impl GlPass {
             "lunarFlux",
             "incidenceMoon",
             "optics",
+            "lunarX",
+            "lunarY",
+            "lunarZ",
+            "earthShadow",
+            "wick",
+            "wax",
+            "celestial",
             "hasPicture",
             "composite",
             "led",
@@ -526,10 +533,20 @@ impl Renderer {
             self.tv = model;
         }
         if !self.replace_texture(5, &assets.plate)
-            || assets.sky.is_some_and(|b| !self.replace_texture(9, &b))
             || assets.still.is_some_and(|b| !self.replace_texture(10, &b))
         {
             return false;
+        }
+        if let Some(bytes) = assets.sky {
+            let Ok(mut pixels) = webp(&bytes) else {
+                return false;
+            };
+            if id == 5 {
+                geometry::sky::install_surface(&mut pixels, assets.lunar.as_deref());
+            }
+            if !self.upload_pixels(9, &pixels) {
+                return false;
+            }
         }
         self.wall = Some(id);
         true
@@ -538,9 +555,12 @@ impl Renderer {
         let Ok(img) = webp(bytes) else {
             return false;
         };
+        self.upload_pixels(unit, &img)
+    }
+    fn upload_pixels(&mut self, unit: usize, img: &image::RgbaImage) -> bool {
         let Driver::Gl(driver) = &mut self.driver else {
             if let Driver::Gpu(gpu) = &mut self.driver {
-                gpu.replace(unit, &img);
+                gpu.replace(unit, img);
                 return true;
             }
             return false;
@@ -759,6 +779,13 @@ impl Renderer {
             "lunarFlux",
             "incidenceMoon",
             "optics",
+            "lunarX",
+            "lunarY",
+            "lunarZ",
+            "earthShadow",
+            "wick",
+            "wax",
+            "celestial",
         ]
         .into_iter()
         .zip(sky.chunks_exact(4))
@@ -874,6 +901,12 @@ impl Renderer {
             );
         }
         camera.viewport(layout.extent, layout.picture);
+        s.wick_visible.set(
+            s.room_id() == 5 && {
+                let [x, y, z] = camera.project([0.363, 0.788, -0.762], 1., 1.);
+                z > 0. && (-0.06 * z..=1.06 * z).contains(&x) && (-0.06 * z..=1.06 * z).contains(&y)
+            },
+        );
         if s.root.has_attribute("data-composite") {
             self.composite(s, w, h, &camera);
         }

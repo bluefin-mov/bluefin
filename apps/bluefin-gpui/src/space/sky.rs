@@ -209,8 +209,149 @@ fn lunar(t: f64, m: f64) -> (f64, f64, f64) {
 }
 const EARTH: f64 = 6378.137; // WGS84 semi-major axis, kilometres
 const AU: f64 = 149_597_870.7;
-pub const WORDS: usize = 44;
+pub const WORDS: usize = 72;
 pub type Uniforms = [f32; WORDS];
+
+const SUN_RADIUS: f64 = 695700.;
+const MOON_RADIUS: f64 = 1737.4;
+const LUNAR_ALBEDO: f64 = 0.12;
+const EARTH_ALBEDO: f64 = 0.434;
+const FLATTENING: f64 = 1. / 298.257223563;
+// A Lambert disc with unit albedo has radiance E/pi. The projected
+// solid angle of the photosphere is pi*(R_sun/distance)^2. This gives
+// full Moon surface radiance in units of mean photospheric radiance.
+const LUNAR_RADIANCE: f64 = LUNAR_ALBEDO * (SUN_RADIUS / AU) * (SUN_RADIUS / AU);
+const FULL_MOON: f64 = LUNAR_ALBEDO * (MOON_RADIUS / 384400.) * (MOON_RADIUS / 384400.);
+
+// IAU pole and prime meridian from JPL NAIF pck00011 BODY301. Columns
+// are the Moon's mean Earth, east and north axes, expressed in J2000.
+fn lunar_axes(days: f64) -> [V; 3] {
+    let t = days / 36525.;
+    let mut ra = 269.9949 + 0.0031 * t;
+    let mut dec = 66.5392 + 0.0130 * t;
+    let mut w = 38.3213 + days * (13.17635815 - 1.4e-12 * days);
+    for [start, rate, a, b, c] in [
+        [125.045, -1935.5364525, -3.8787, 1.5419, 3.5610],
+        [250.089, -3871.072905, -0.1204, 0.0239, 0.1208],
+        [260.008, 475263.3328725, 0.0700, -0.0278, -0.0642],
+        [176.625, 487269.629985, -0.0172, 0.0068, 0.0158],
+        [357.529, 35999.0509575, 0., 0., 0.0252],
+        [311.589, 964468.49931, 0.0072, -0.0029, -0.0066],
+        [134.963, 477198.869325, 0., 0.0009, -0.0047],
+        [276.617, 12006.300765, 0., 0., -0.0046],
+        [34.226, 63863.5132425, 0., 0., 0.0028],
+        [15.134, -5806.6093575, -0.0052, 0.0008, 0.0052],
+        [119.743, 131.84064, 0., 0., 0.0040],
+        [239.961, 6003.1503825, 0., 0., 0.0019],
+        [25.053, 473327.79642, 0.0043, -0.0009, -0.0044],
+    ] {
+        let (s, k) = angle(start + rate * t).sin_cos();
+        ra += a * s;
+        dec += b * k;
+        w += c * s;
+    }
+    [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]
+        .map(|p| spin(tilt(spin(p, angle(w)), angle(90. - dec)), angle(90. + ra)))
+}
+
+// Visual phase function after Krisciunas & Schaefer (degrees). Taper
+// the empirical fit at conjunction where the illuminated area vanishes.
+fn phase_law(alpha: f64) -> f64 {
+    let deg = alpha.to_degrees();
+    10_f64.powf(-0.4 * (0.026 * deg + 4e-9 * deg.powi(4))) * mix_edge((180. - deg) / 8.)
+}
+
+fn lambert(alpha: f64) -> f64 {
+    ((alpha.sin() + (PI - alpha) * alpha.cos()) / PI).clamp(0., 1.)
+}
+
+// Visible-band flux relative to sunlight at one AU. A full lit hemisphere
+// returns geometric albedo times squared angular radius. Successive bounces
+// see the same side of the other body. Sum that geometric series explicitly.
+// The first solar bounce at Earth uses a Lambert phase approximation.
+struct Reflection {
+    solar: f64,
+    terrestrial: f64,
+    received: f64,
+}
+
+fn moonlight(
+    solar_output: f64,
+    sun_earth: f64,
+    sun_moon: f64,
+    dist: f64,
+    earth_phase: f64,
+    phase: f64,
+    shadow: f64,
+    radius: f64,
+) -> Reflection {
+    let solar = solar_output * (AU / sun_moon).powi(2);
+    let sky_at_earth = solar_output * (AU / sun_earth).powi(2);
+    let earth = EARTH_ALBEDO * (EARTH / dist).powi(2);
+    let moon = LUNAR_ALBEDO * (MOON_RADIUS / dist).powi(2);
+    let primary = solar * shadow * phase_law(phase);
+    let terrestrial =
+        earth * (sky_at_earth * lambert(earth_phase) + moon * primary) / (1. - earth * moon);
+    Reflection {
+        solar,
+        terrestrial,
+        received: LUNAR_ALBEDO * radius.sin().powi(2) * (primary + terrestrial),
+    }
+}
+
+// Normalized disc integral for the Lommel-Seeliger surface law.
+fn regolith(alpha: f64) -> f64 {
+    if alpha < 1e-6 {
+        return 1.;
+    }
+    let half = alpha * 0.5;
+    let integrated = 1. + half.sin() * half.tan() * (alpha * 0.25).tan().ln();
+    phase_law(alpha) / integrated.max(1e-6)
+}
+
+// Integrate the solar photosphere in concentric rings. The limb is
+// dimmer than the centre, including during partial and annular eclipses.
+fn photosphere(r: f64, b: f64, d: f64) -> f64 {
+    if d >= r + b {
+        return 1.;
+    }
+    if d + r <= b {
+        return 0.;
+    }
+    let mut energy = 0.;
+    let mut last = 0.;
+    for k in 1..=24 {
+        let a = k as f64 / 24.;
+        let cumulative = a * visible(r * a.sqrt(), b, d);
+        energy += (cumulative - last) * (0.4 + 0.6 * (1. - a + 0.5 / 24.).sqrt());
+        last = cumulative;
+    }
+    (energy / 0.8).clamp(0., 1.)
+}
+
+// Unused area in the existing city texture, outside all façade filters.
+// Use constant neutral terrain when an optional asset cannot be fetched.
+pub fn install_surface(atlas: &mut image::RgbaImage, grid: Option<&[u8]>) {
+    if atlas.dimensions() != (1536, 512) {
+        return;
+    }
+    let mut pairs = grid
+        .filter(|v| v.len() == 21760)
+        .unwrap_or_default()
+        .chunks_exact(2);
+    for w in [128, 64, 32, 16] {
+        for y in 0..w / 2 {
+            for x in 0..w {
+                let pair = pairs.next().unwrap_or(&[128, 128]);
+                atlas.put_pixel(
+                    1284 + x,
+                    388 - w + y,
+                    image::Rgba([pair[0], pair[1], 0, 255]),
+                );
+            }
+        }
+    }
+}
 
 fn difference(a: V, b: V) -> V {
     std::array::from_fn(|i| a[i] - b[i])
@@ -269,13 +410,13 @@ fn transmission(alt: f64, radius: f64) -> V {
 // the same surveyed footprints as the city. Rendering uses depth tests
 // against the detailed mesh. This separate mask avoids casting direct
 // light through towers without needing a shadow pass each frame.
-fn skyline(v: V, r: f64) -> f64 {
+fn skyline(v: V, r: f64) -> [f64; 2] {
     if v[1] > 0.38 || v[1] < -0.012 {
-        return 1.;
+        return [1.; 2];
     }
     let run = v[0].hypot(v[2]);
     let (dx, dz) = (v[0] / run, v[2] / run);
-    let mut open = 1.;
+    let mut open = [1.; 2];
     for row in include_bytes!("../../assets/skyline.bin").chunks_exact(9) {
         let metres = |i: usize| i16::from_le_bytes([row[i], row[i + 1]]) as f64 * 0.25;
         let x = metres(0);
@@ -289,18 +430,21 @@ fn skyline(v: V, r: f64) -> f64 {
         if across > f64::from(row[6].max(row[7])) + size {
             continue;
         }
-        let above = v[1] / run * along + 60. - metres(4);
-        if above >= size {
+        let above = v[1] / run * along - metres(4);
+        if above - 60. >= size {
             continue;
         }
         let (s, c) = (row[8] as f64 * PI / 512.).sin_cos();
         let width = 0.5
             * ((c * dz - s * dx).abs() * row[6] as f64 + (s * dz + c * dx).abs() * row[7] as f64);
-        open = f64::min(
-            open,
-            mix_edge(0.5 + above.max(across - width) / (2. * size)),
-        );
-        if open == 0. {
+        // A reflection in a horizontal plane is seen from the virtual
+        // seat 60 m below water. A rooftop can hide the reflected disc
+        // before it hides the direct one. Reuse the same footprint pass.
+        for (visibility, height) in open.iter_mut().zip([60., -60.]) {
+            let gap = (above + height).max(across - width);
+            *visibility = f64::min(*visibility, mix_edge(0.5 + gap / (2. * size)));
+        }
+        if open[0] == 0. {
             break;
         }
     }
@@ -341,7 +485,7 @@ fn solve(seconds: f64, air: bool) -> Uniforms {
     let local = [[-s, c, 0.], [c * cl, s * cl, sl], [-c * sl, -s * sl, cl]];
     // Rotate the Earth-fixed observer into the equator of date. Subtract
     // the same point from BOTH bodies before projecting the sky.
-    let e2 = 0.00669437999;
+    let e2 = FLATTENING * (2. - FLATTENING);
     let a = EARTH / (1. - e2 * sl * sl).sqrt();
     let observer = [
         (a + 0.060) * cl * c,
@@ -374,16 +518,25 @@ fn solve(seconds: f64, air: bool) -> Uniforms {
     let to_sun = horizon(unit(incoming));
     let cosine = (-dot(moon, to_sun)).clamp(-1., 1.);
     let fraction = 0.5 + 0.5 * cosine;
-    let rs = (695700. / length(sun_ray)).asin();
-    let rm = (1737.4 / length(moon_ray)).asin();
-    let uncovered = visible(rs, rm, dot(sun, moon).clamp(-1., 1.).acos());
-    // Apparent umbra as seen from Earth, including a narrow penumbra.
+    let rs = (SUN_RADIUS / length(sun_ray)).asin();
+    let rm = (MOON_RADIUS / length(moon_ray)).asin();
+    let uncovered = photosphere(rs, rm, dot(sun, moon).clamp(-1., 1.).acos());
+    // Average incident light over the lunar disc. Integrate the
+    // penumbra across the finite solar disc in the rare eclipse case.
     let anti = dot(unit(satellite), unit(solar)).clamp(-1., 1.).acos();
-    let shadow = visible(
-        (1737.4 / dist).asin(),
-        (EARTH / dist).asin() - rs,
-        PI - anti,
-    );
+    let penumbra = SUN_RADIUS / length(incoming) * dist;
+    let miss = dist * (PI - anti).sin();
+    let shadow = if anti < PI - 0.05 || miss >= EARTH + MOON_RADIUS + penumbra {
+        1.
+    } else {
+        let mut total = 0.;
+        for i in 0..32 {
+            let (s, c) = (i as f64 * 2.39996323).sin_cos();
+            let r = penumbra * ((i as f64 + 0.5) / 32.).sqrt();
+            total += visible(MOON_RADIUS, EARTH, (miss + c * r).hypot(s * r));
+        }
+        total / 32.
+    };
     let alt = |v: V| v[1].clamp(-1., 1.).asin();
     let apparent = |h: f64| if air { bend(h) } else { h };
     let sh = apparent(alt(sun));
@@ -409,28 +562,49 @@ fn solve(seconds: f64, air: bool) -> Uniforms {
     out[19] = mix_edge((fraction - 0.976) / 0.021) as f32;
     out[23] = tribute(seconds, sun[1]) as f32;
     out[27] = (t * 0.1) as f32; // Julian millennia since J2000
-    let direct = transmission(sh, rs).map(|x| x * uncovered / (au * au));
+    // Both spectra use the same unit (unattenuated direct sunlight at
+    // one AU). Only the display conversion applies night adaptation.
+    let direct = transmission(sh, rs).map(|x| x * uncovered * (AU / length(sun_ray)).powi(2));
     let phase = cosine.acos();
-    // Integrate the lit part of the visible sphere. Preserve the sharp
-    // opposition brightening of lunar regolith at low phase angles.
-    let lambert = (phase.sin() + (PI - phase) * cosine).max(0.) / PI;
-    let power = lambert
-        * (0.54 + 0.46 * (-phase * 6.).exp())
-        * (384400. / length(moon_ray)).powi(2)
-        * shadow
-        * (AU / length(incoming)).powi(2);
-    let reflected = transmission(mh, rm).map(|x| x * power);
+    let light = moonlight(1., au * AU, length(incoming), dist, anti, phase, shadow, rm);
+    let reflected = transmission(mh, rm).map(|x| x * light.received);
     out[28..31].copy_from_slice(&direct.map(|x| x as f32));
-    out[31] = skyline(s, rs) as f32;
+    let [sun_open, sun_water] = skyline(s, rs);
+    let [moon_open, moon_water] = skyline(m, rm);
+    out[31] = sun_open as f32;
     out[32..35].copy_from_slice(&reflected.map(|x| x as f32));
-    out[35] = skyline(m, rm) as f32;
-    // Rotate the geometric incident direction along with the refracted
-    // disc. The terminator must not shift as the Moon crosses the horizon.
+    out[35] = moon_open as f32;
+    out[68..72].copy_from_slice(&[
+        sun_water as f32,
+        moon_water as f32,
+        LUNAR_RADIANCE as f32,
+        1.,
+    ]);
+    // Bend the entire lunar frame together so refraction changes neither
+    // the visible surface nor the orientation of the terminator.
     let az = moon[2].atan2(moon[0]);
-    let local_sun = spin_xz(to_sun, -az);
-    let aligned = spin_xz(spin(local_sun, mh - alt(moon)), az);
-    out[36..39].copy_from_slice(&aligned.map(|x| x as f32));
+    let align = |v| spin_xz(spin(spin_xz(v, -az), mh - alt(moon)), az);
+    out[36..39].copy_from_slice(&align(to_sun).map(|x| x as f32));
     out[39] = shadow as f32;
+    let light_days = length(moon_ray) / (299792.458 * 86400.);
+    for (k, axis) in lunar_axes(t * 36525. - light_days).into_iter().enumerate() {
+        let projected = room(basis.map(|v| dot(v, axis)));
+        out[44 + 4 * k..47 + 4 * k].copy_from_slice(&align(projected).map(|v| v as f32));
+    }
+    out[47] = (regolith(phase) * light.solar) as f32;
+    // Earthshine is strongest on a thin crescent. At the Moon, the Earth
+    // presents its own illuminated fraction and solid angle.
+    out[51] = light.terrestrial as f32;
+    out[55] = (1. / FULL_MOON) as f32;
+    // Position of Earth's shadow in lunar radii, perpendicular to the
+    // solar rays. Resolve umbra and penumbra across the visible surface.
+    if anti > PI - 0.05 {
+        let separation = horizon(satellite);
+        let along = dot(separation, to_sun);
+        let axis = difference(to_sun.map(|a| a * along), separation).map(|a| a / MOON_RADIUS);
+        out[56..59].copy_from_slice(&align(axis).map(|v| v as f32));
+        out[59] = (SUN_RADIUS / length(incoming) * dist / MOON_RADIUS) as f32;
+    }
     let squeeze = |h: f64, r: f64| 2. * r / (apparent(h + r) - apparent(h - r));
     out[40] = squeeze(alt(sun), rs) as f32;
     out[41] = squeeze(alt(moon), rm) as f32;
@@ -464,6 +638,69 @@ fn tribute(utc: f64, altitude: f64) -> f64 {
 mod tests {
     use super::*;
     #[test]
+    fn lunar_reflectance_is_passive_and_conserves_energy() {
+        let r = (MOON_RADIUS / 384400.).asin();
+        let flux =
+            |power, phase, shadow| moonlight(power, AU, AU, 384400., PI - phase, phase, shadow, r);
+        for i in 0..=180 {
+            let phase = (i as f64).to_radians();
+            let dark = flux(0., phase, 1.);
+            assert_eq!((dark.solar, dark.terrestrial, dark.received), (0., 0., 0.));
+            let a = flux(1., phase, 1.);
+            let b = flux(0.5, phase, 1.);
+            assert_eq!(a.received, 2. * b.received);
+            assert!(a.received >= 0. && a.received <= FULL_MOON * 1.001);
+        }
+        let full = flux(1., 0., 1.);
+        assert!((full.received / FULL_MOON - 1.).abs() < 1e-9);
+        assert!((400000. ..410000.).contains(&(1. / full.received)));
+        let new = flux(1., PI, 1.);
+        assert!((0.00011..0.00013).contains(&new.terrestrial));
+        assert_eq!(new.received, FULL_MOON * new.terrestrial);
+        assert!(flux(1., 0., 0.).received < 1e-18);
+    }
+
+    #[test]
+    fn moon_facing_observer_and_apparent_sizes_match_de440() {
+        // Skyfield topocentric vectors, MOON_ME_DE440_ME421 orientation
+        // evaluated at emission. East longitude, latitude and distances in km.
+        for (stamp, lon, lat, sun, moon) in [
+            (1781776800., 6.73713, -1.42381, 151990433., 370539.086),
+            (1795649760., 0.93101, -5.05482, 147660476., 358013.165),
+            (1788584640., -0.15099, -5.50861, 150845288., 367857.239),
+            (1784973120., 1.17094, 6.93680, 151944157., 409800.106),
+            (1797483840., -8.51468, -3.24756, 147228647., 390472.053),
+            (1712604300., 1.41622, -0.17320, 149820933., 355471.428),
+            (1772537640., 4.29404, 1.33547, 148298593., 382751.838),
+            (1741935480., 2.75247, 0.24765, 148733877., 397066.310),
+            (1798075200., 0.17304, -4.69410, 147147676., 352334.431),
+            (1777621680., 2.70559, 6.56565, 150717529., 399415.632),
+            (1768856640., -5.39668, 3.75281, 147206536., 390234.923),
+        ] {
+            let u = new_york(stamp);
+            let facing = |i: usize| -(0..3).map(|j| u[8 + j] * u[i + j]).sum::<f32>();
+            assert!((facing(48).atan2(facing(44)).to_degrees() - lon).abs() < 0.01);
+            assert!((facing(52).asin().to_degrees() - lat).abs() < 0.01);
+            assert!((695700. / (u[7] as f64).sin() - sun).abs() < 11000.);
+            assert!((1737.4 / (u[11] as f64).sin() - moon).abs() < 50.);
+        }
+    }
+
+    #[test]
+    fn lunar_surface_has_relief_and_a_neutral_fallback() {
+        let grid = include_bytes!("../../assets/cabinets/lunar.bin");
+        let mut atlas = image::RgbaImage::new(1536, 512);
+        install_surface(&mut atlas, Some(grid));
+        assert_eq!(&atlas.get_pixel(1284, 260).0[..2], &grid[..2]);
+        assert_eq!(&atlas.get_pixel(1299, 379).0[..2], &grid[21758..]);
+        assert!(grid.chunks_exact(2).any(|v| v[1] > 160));
+        assert!(grid.chunks_exact(2).any(|v| v[1] < 96));
+        install_surface(&mut atlas, Some(&grid[..80]));
+        assert_eq!(atlas.get_pixel(1284, 260).0, [128, 128, 0, 255]);
+        assert_eq!(atlas.get_pixel(1283, 260).0, [0; 4]);
+    }
+
+    #[test]
     fn air_bends_the_horizon_but_not_the_terminator() {
         // Skyfield + DE440s, 10 °C, 1003 mbar, topocentric altitude.
         for (time, axis, expected) in [
@@ -486,6 +723,12 @@ mod tests {
         // The July sunrise is behind a building. The June Sun has risen
         // clear of those roofs. Neither can directly illuminate at night.
         assert_eq!(sunrise[31], 0.);
+        assert_eq!(sunrise[68], 0.);
+        assert!((380000. ..390000.).contains(&(1. / LUNAR_RADIANCE)));
+        for hour in 0..48 {
+            let u = new_york(1781776800. + hour as f64 * 3600.);
+            assert!(u[68] <= u[31] && u[69] <= u[35]);
+        }
         assert_eq!(new_york(1781776800.)[31], 1.);
         assert_eq!(&new_york(1797483840.)[28..31], &[0.; 3]);
         assert_eq!(&new_york(1797483840.)[32..35], &[0.; 3]);
@@ -496,14 +739,15 @@ mod tests {
     #[test]
     fn eclipses_use_three_body_geometry_and_distance() {
         let partial = new_york(1712604300.); // 2024-04-08 19:25 UTC
-        assert!((0.08..0.14).contains(&partial[42]));
+        // A central occultation masks brighter photospheric regions.
+        assert!((0.065..0.10).contains(&partial[42]));
         let total = new_york(1741935480.); // 2025-03-14 06:58 UTC
         assert!(total[15] > 0.999 && total[9] > 0.);
         assert!(total[39] < 0.001);
-        assert_eq!(&total[32..35], &[0.; 3]);
+        assert!(total[33] < 1e-10 * FULL_MOON as f32);
         let bright = new_york(1798075200.);
         let waning = new_york(1788584640.);
-        assert!(bright[33] > 0.9 && bright[33] > waning[33] * 8.);
+        assert!(bright[33] > 0.7 * FULL_MOON as f32 && bright[33] > waning[33] * 8.);
         assert_eq!(visible(1., 1., 0.), 0.);
         assert_eq!(visible(1., 0.5, 0.), 0.75);
         assert_eq!(visible(1., 1., 2.), 1.);

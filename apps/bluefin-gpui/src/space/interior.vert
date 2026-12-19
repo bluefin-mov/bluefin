@@ -13,7 +13,7 @@ out vec4 screenFlux;
 uniform mat4 projection, view;
 uniform vec3 eye;
 uniform float spin, amplitude;
-uniform vec4 harbor;
+uniform vec4 harbor,wick,wax;
 uniform vec4 feet;
 uniform vec4 westAxis,upAxis,northAxis;
 uniform vec4 visitor;
@@ -106,6 +106,14 @@ void main(){
     p=cabinet?turn*position+vec3(0.,.722,-1.59):position;
     n=cabinet?turn*normal:normal;
     if(guest){p=turn*position+vec3(visitor.x,0.,visitor.y);n=turn*normal;}
+    if(material==52. && finishId==10 && abs(albedo.b*255.-166.5)<.75){
+        p.y-=wax.x;
+    }
+    if(material==52. && finishId==10 && abs(albedo.b*255.-167.)<.5){
+        // Keep the base pinned to the wick. The tip follows the draught.
+        float t=texcoord.y;
+        p+=vec3(wick.x*t*t,.0155*t*(wick.z-1.),wick.y*t*t);
+    }
     if(material==54.){
         float travel=feet.x*(panelBox.w*.5+.012);
         p.x+=sign(position.x)*(travel*(1.-texcoord.x)-.002);

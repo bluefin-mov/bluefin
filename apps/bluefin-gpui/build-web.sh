@@ -29,7 +29,7 @@ esac
 cargo +nightly build "${features[@]}" --profile web-release --locked --lib --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$stage" \
     "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
-cp site/room-mic.js assets/cabinets/*.webp assets/cabinets/heritage.bin assets/cabinets/furnishings.bin "$stage/"
+cp site/room-mic.js assets/cabinets/*.webp assets/cabinets/heritage.bin assets/cabinets/furnishings.bin assets/cabinets/lunar.bin "$stage/"
 cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js} "$stage/"
 cat > "$stage/font-notices.txt" <<'CREDITS'
 Bluefin room assets
@@ -38,6 +38,10 @@ Statue of Liberty 3D Scan by gomeasure3d, via Objaverse and Sketchfab
 https://doi.org/10.5281/zenodo.10307962
 Simplified, reoriented, rescaled and recoloured.
 CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
+
+Lunar relief and relative surface reflectance derived from NASA's CGI Moon Kit
+NASA/GSFC/Arizona State University/MIT, LRO WAC and LOLA
+https://science.nasa.gov/svs/cgi-moon-kit/
 
 HYG Database v4.1 by David Nash
 https://github.com/astronexus/HYG-Database

@@ -1,4 +1,4 @@
-"""Pack the three linear Cycles responses with a lossless depth channel."""
+"""Pack room, display and moving emitter responses with a lossless depth channel."""
 from pathlib import Path
 import sys
 
@@ -38,15 +38,23 @@ for a,b,c in indices[(tags>=151)&(tags<=170)]:
     depth = s*inv[a]+t*inv[b]+(1.-s-t)*inv[c]
     np.maximum(target,depth,out=target,where=(s>=0.)&(t>=0.)&(s+t<=1.))
 
-atlas = np.empty((3*h,w,4),dtype=np.uint8)
+atlas = np.empty((3*h,2048,4),dtype=np.uint8)
 for layer,name in enumerate(('room','screen','fire')):
     data = np.asarray(Image.open(folder / (name+'.png')))
     assert data.shape==(h,w,3)
-    part = atlas[layer*h:(layer+1)*h]
+    part = atlas[layer*h:(layer+1)*h,:w]
     part[:,:,:3] = data
     part[:,:,3] = 255
     part[near==0.,:3] = 0
-atlas[:h,:,3] = np.rint(np.clip(400.*(near-.72),0.,255.)).astype(np.uint8)
+atlas[:h,:w,3] = np.rint(np.clip(400.*(near-.72),0.,255.)).astype(np.uint8)
+# The right-hand strip holds eight full-resolution radiance tiles.
+# Keep each source at the same lens coordinates for spatial interpolation.
+for k in range(8):
+    left,top = w+(k%2)*320,(k//2)*480
+    part = atlas[top:top+480,left:left+320]
+    part[:,:,:3] = np.asarray(Image.open(folder / f'burn{k}.png'))
+    part[near[96:576,944:1264]==0.,:3] = 0
+    part[:,:,3] = 255
 out = folder / 'still-life.webp'
 Image.fromarray(atlas).save(out, quality=94, method=6, exact=True)
 check = np.asarray(Image.open(out))
