@@ -15,6 +15,7 @@ const live = process.argv[2] === '--live'
 const site = live ? null : resolve(process.argv[2])
 const short = process.argv.includes('--short')
 const upload = process.argv.includes('--image')
+const textFile = process.argv.includes('--file')
 const typing = process.argv.includes('--type')
 const paste = process.argv.includes('--paste')
 const manual = process.argv.includes('--manual')
@@ -120,7 +121,10 @@ async function run() {
     await a.locator('#pair-show').waitFor()
     await a.locator('#pair-expiry').selectOption('86400')
   }
+  await a.evaluate(()=>Object.defineProperty(navigator,'canShare',{value:data=>data.files?.[0]?.type === 'image/png'}))
   await a.evaluate(()=>Object.defineProperty(navigator,'share',{value:async data=>{
+    if (data.files) window.pngOnly=data.files[0].type==='image/png' && data.files.length===1 && !data.url && !data.text
+    if (data.text) window.codeOnly=data.text===document.querySelector('#pair-code').value && !data.url && !data.files
     window.linkOnly=!!data.url && !data.files && data.url===document.querySelector('#pair-link').value
   }}))
   const t = Date.now()
@@ -128,6 +132,10 @@ async function run() {
   await a.locator('#pair-qr[src]').waitFor({timeout:5000})
   await a.locator('#pair-system').tap()
   assert(await a.evaluate(()=>window.linkOnly), 'Share must send the same private link, without a file')
+  await a.locator('#pair-send-code').tap()
+  await a.locator('#pair-send-qr').tap()
+  assert(await a.evaluate(()=>window.pngOnly && window.codeOnly), 'Share only the selected invitation format')
+  await a.locator('#pair-body').evaluate(e=>{e.scrollTop=0})
   if(process.argv.includes('--duration'))assert.match(await a.locator('#pair-time').textContent(),/2[34] hr/)
   console.log(continuous?'QR rendered online in':'QR rendered offline in',Date.now()-t,'ms from tap dispatch')
 
@@ -199,7 +207,7 @@ async function run() {
   console.log('Selected and copied short code and full link')
   let copied
   if (manual) {
-    await a.locator('#connect-dialog summary').tap()
+    await a.locator('#pair-share summary').tap()
     copied = await copy('long-copy')
     assert(copied === initial.key, 'Displayed key did not match the invitation')
   }
@@ -219,9 +227,18 @@ async function run() {
       console.log('Importing a full 390 × 844 browser screenshot')
     }
   }
+  if (textFile) {
+    await a.locator('#pair-share summary').tap()
+    const download=a.waitForEvent('download',{timeout:5000})
+    await a.locator('#pair-save-link').tap()
+    const file=await download
+    buffer=readFileSync(await file.path())
+    await file.delete()
+    assert(buffer.toString()===link,'Saved file differs from QR')
+  }
   if (resume) await a.goto('about:blank')
-  const b = await fresh(short || manual || upload || paste ? '' : link.slice(origin.length+1))
-  if (short || manual || upload || paste) {
+  const b = await fresh(short || manual || upload || textFile || paste ? '' : link.slice(origin.length+1))
+  if (short || manual || upload || textFile || paste) {
     await b.touchscreen.tap(307,29)
     const entry=b.locator('#pair-entry')
     await entry.waitFor({timeout:6000})
@@ -230,7 +247,12 @@ async function run() {
     await b.keyboard.press('Enter')
     await b.locator('#pair-message.problem').waitFor({timeout:3000})
     await entry.fill('')
-    if (upload) {
+    if (textFile) {
+      await b.locator('#pair-image').setInputFiles({name:'invitation.txt',mimeType:'text/plain',buffer})
+      await b.waitForFunction(()=>!!document.querySelector('#pair-entry').value)
+      assert((await entry.inputValue())===link && !(await state(b)).pending,'File import needs explicit consent')
+      await b.locator('#pair-submit').tap()
+    } else if (upload) {
       const open=async bytes=>{
         const choosing=b.waitForEvent('filechooser',{timeout:4000})
         await b.locator('#pair-import').tap()

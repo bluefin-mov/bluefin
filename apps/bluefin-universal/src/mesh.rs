@@ -584,6 +584,23 @@ fn ensure_ceremony(generation: u64) -> Result<()> {
     }
     Ok(())
 }
+/// Recover only a device enrollment that the user already accepted. Never
+/// start an invitation, sign-up or password ceremony from a lifecycle event.
+pub async fn resume_device_enrollment() -> Result<Progress> {
+    let _operation = Operation::enter()?;
+    let mut vault = Vault::load().await?;
+    if !matches!(
+        vault.saved.as_ref().map(|s| &s.state),
+        Some(Phase::Enrolling {
+            discard_requested: false,
+            ..
+        })
+    ) {
+        return Err("The saved device request changed.".into());
+    }
+    advance_saved(&mut vault, PAIRING_GENERATION.with(Cell::get)).await
+}
+
 pub async fn proceed() -> Result<Progress> {
     proceed_with_password(None).await
 }

@@ -258,7 +258,32 @@ async function receive(name, code, count, issuer) {
     await issuer.locator('#pair-yes').tap()
     console.log(name, 'entered the short code and both screens confirmed the same comparison')
   } else {
-    await page.locator('#pair-accept').tap({timeout:12000})
+    if (!issuer && env.BLUEFIN_TEST_INTERRUPT === '1') {
+      stage = 'Network interrupted after durable enrollment'
+      await context.setOffline(true)
+      await page.locator('#pair-accept').tap({timeout:12000})
+      await until(() => page.evaluate(async () => {
+        const record = JSON.parse(await platform.loadMeshVault())
+        return JSON.parse(record.value)?.state.phase === 'enrolling' &&
+          bluefinPreferences.getItem('bluefin.gpui.rememberLinks') === 'true'
+      }))
+      await page.goto('about:blank')
+      await context.setOffline(false)
+      await page.goto(origin + '/')
+      await unlock(page)
+      console.log('Reloaded an interrupted enrollment with no invitation in the URL')
+    } else await page.locator('#pair-accept').tap({timeout:12000})
+  }
+  if (name === 'B' && env.BLUEFIN_TEST_SCOPE === '1') {
+    stage = 'Device only, then explicit sharing'
+    const list = issuer.locator('#pair-devices')
+    const share = list.getByRole('button',{name:'Share Original library'})
+    await share.waitFor({timeout:60000})
+    assert.equal(await page.evaluate(async () => (await sources()).length), 0)
+    checkGrants(1)
+    await share.tap()
+    await list.getByRole('button',{name:'Confirm sharing'}).tap()
+    console.log('Device-only pairing created no grants. Confirmed library sharing for that peer.')
   }
   await until(() => page.evaluate(async first => {
     if (bluefinPreferences.getItem('bluefin.gpui.rememberLinks') !== 'true' || (await sources()).length !== 1) return false
@@ -279,6 +304,10 @@ async function issue(page, name) {
   if (!useShortCode || name !== 'A') await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
   await page.locator('#pair-show').waitFor({timeout:10000})
   await page.setViewportSize({ width: 1366, height: 850 })
+  if (name === 'A' && env.BLUEFIN_TEST_SCOPE === '1') {
+    await page.locator('#pair-scope').selectOption('device')
+    await page.waitForFunction(() => document.querySelector('#pair-scope').value === 'device')
+  }
   await page.locator('#pair-show').tap()
   await page.locator('#pair-qr[src]').waitFor({timeout:6000})
   if (useShortCode) {
@@ -365,6 +394,54 @@ async function verifyMedia(page, name, play = false) {
   if (play) console.log(name, 'decoded more than a second of video without either issuing browser')
 }
 
+async function recover(page) {
+  stage = 'Save protected account file'
+  const marker = 'recovery-check-' + crypto.randomUUID()
+  await page.evaluate(value => bluefinPreferences.setItem('bluefin.gpui.recoveryCheck',value), marker)
+  await page.touchscreen.tap(307,29)
+  await page.locator('#pair-recovery summary').tap({timeout:10000})
+  const [download] = await Promise.all([
+    page.waitForEvent('download', {timeout:10000}),
+    page.locator('#pair-backup').tap()
+  ])
+  const buffer = readFileSync(await download.path())
+  await download.delete()
+  console.log('Saved recovery file outside browser storage')
+  assert(!buffer.includes(marker) && !buffer.includes('peer_routes') && !buffer.includes('bluefin.gpui.'))
+  const oldSpace = await page.evaluate(() => bluefinConnectStorage.namespace)
+  stage = 'Erase all browser site data'
+  const cdp = await page.context().newCDPSession(page)
+  await page.goto('about:blank')
+  await cdp.send('Storage.clearDataForOrigin',{origin,storageTypes:'all'})
+  await page.goto(origin + '/')
+  await page.locator('#restore').waitFor()
+  const choose = async data => {
+    await page.locator('#backup-file').setInputFiles({name:'test.bluefin', mimeType:'application/octet-stream', buffer:data})
+    await page.waitForFunction(() => document.querySelector('#unlock').textContent.includes('Restore with passkey'))
+  }
+  stage = 'Reject a modified backup'
+  const bad = JSON.parse(buffer.toString())
+  bad.ciphertext = (bad.ciphertext.startsWith('A') ? 'B' : 'A') + bad.ciphertext.slice(1)
+  await choose(Buffer.from(JSON.stringify(bad)))
+  await page.locator('#unlock').click()
+  await page.waitForFunction(() => document.querySelector('#notice').textContent.includes('backup'))
+  assert(await page.evaluate(() => !localStorage.getItem('bluefin.browser.v1') && !globalThis.bluefinConnectStorage))
+  await page.locator('#existing').click()
+  console.log('Modified recovery file rejected before publishing any profile')
+  stage = 'Recover with the original passkey'
+  await choose(buffer)
+  await unlock(page)
+  assert(await page.evaluate(([marker, oldSpace]) =>
+    bluefinPreferences.getItem('bluefin.gpui.recoveryCheck') === marker &&
+    bluefinConnectStorage.namespace !== oldSpace &&
+    bluefinPreferences.getItem('bluefin.gpui.rememberLinks') === 'true', [marker, oldSpace]))
+  console.log('Restored encrypted preferences to a fresh namespace')
+  stage = 'Restore saved grants in the new namespace'
+  await until(() => page.evaluate(async () => platform.meshRemembered() && (await sources()).length === 1))
+  await verifyMedia(page, 'Recovered profile', true)
+  console.log('Cleared all site data, rejected tampering and recovered progress and library playback with the original passkey')
+}
+
 async function restore(page, name, count, play = false) {
   stage = name + ' reload'
   await page.reload({ waitUntil: 'domcontentloaded' })
@@ -426,6 +503,10 @@ try {
       await a.context().close()
     }
     await b.context().close()
+    if (env.BLUEFIN_TEST_RECOVERY === '1') {
+      await restore(c, 'C before export', 1)
+      await recover(c)
+    }
     await restore(c, 'C alone after reload', 1, true)
     checkGrants(3)
     stage = 'C sign-out'
@@ -445,7 +526,10 @@ try {
         const body = JSON.parse(await platform.loadMeshLibraryLinks())
         const journal = JSON.parse(body.value ?? '{}')
         const {reachable, libraries} = JSON.parse(await client.webLinkedLibraries())
+        const names = (await indexedDB.databases()).map(d => d.name)
         return {reachable, libraries: libraries.length, revision: body.revision,
+          scoped:names.includes('bluefin-mesh-v1-'+bluefinConnectStorage.namespace),
+          legacy:names.includes('bluefin-mesh-v1'), persistent:platform.meshRemembered(),
           receivers:journal.receivers?.length, approved:journal.receivers?.filter(r=>r.adopted).length,
           offers:journal.authorities?.length, approvals:journal.approvals?.length}
       }).catch(()=>null)

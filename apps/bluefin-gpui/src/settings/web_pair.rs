@@ -120,6 +120,31 @@ impl Bluefin {
                 self.settings.auto_connect = true;
                 pairing.action(action);
             }
+            "access" if ready => {
+                let Some(key) = data.as_string() else { return };
+                let Some((device, access)) = pairing.view.devices.iter().find_map(|device| {
+                    device
+                        .access
+                        .iter()
+                        .find(|a| a.key == key)
+                        .map(|a| (device, a))
+                }) else {
+                    self.settings.note =
+                        "Library access changed. Review the device and try again.".into();
+                    return;
+                };
+                let action = connect::Action::LibraryAccess(
+                    device.id.clone(),
+                    access.route.clone(),
+                    access.grant,
+                );
+                self.settings.note.clear();
+                self.settings.auto_connect = true;
+                pairing.action(action);
+            }
+            "scope" if ready => {
+                pairing.device_only = data.as_bool().unwrap_or(true);
+            }
             "show" if ready => {
                 let Some(seconds) = data
                     .as_f64()
@@ -266,7 +291,9 @@ impl Bluefin {
             "lookup":panel.lookup.is_some(), "inactive":panel.failed,
             "error": !p.error.is_empty() || !self.settings.note.is_empty(),
             "message":message, "peers":v.peers.len(),
-            "devices":v.devices, "phase":v.phase,
+            "devices":v.devices, "phase":v.phase, "deviceOnly":p.device_only,
+            "retrying": self.settings.restore_waiting, "verifying": self.settings.restoring.is_some(),
+            "enrolling": v.enrolling,
             "libraries":v.libraries.iter().map(|(_,label)|label).collect::<Vec<_>>(),
             "received":!p.code.is_empty() && (preview.is_some() || mesh::check_invitation(&p.code).is_ok()),
         }).to_string();

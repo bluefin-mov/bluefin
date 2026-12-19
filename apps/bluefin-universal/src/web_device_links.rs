@@ -139,6 +139,7 @@ thread_local! {
     static CLAIM_VIEW:RefCell<Option<(bool, Value)>>=const {RefCell::new(None)};
     static RETIRED:Cell<bool>=const {Cell::new(false)};
     static RETRYING:Cell<bool>=const {Cell::new(false)};
+    static WAIT: RefCell<Option<futures_util::future::AbortHandle>> = const { RefCell::new(None) };
     static PUMP_RUNNING:Cell<bool>=const {Cell::new(false)};
 }
 pub(crate) fn ensure_current() -> Result<()> {
@@ -244,6 +245,7 @@ impl Owner {
         save_vault(self.revision as f64,encoded).await.map_err(|_| "The device journal could not be saved. Keep this page open and resume the same request.")?;
         self.profile = next;
         self.revision += 1;
+        wake();
         crate::mesh::library_links::update_profile(
             self.profile.clone(),
             self.remember,
@@ -375,7 +377,12 @@ impl Owner {
         }
         Ok(value)
     }
-    async fn issue(&mut self, lifetime_seconds: u64, screen: Option<&ConnectScreen>) -> Result<()> {
+    async fn issue(
+        &mut self,
+        lifetime_seconds: u64,
+        device_only: bool,
+        screen: Option<&ConnectScreen>,
+    ) -> Result<()> {
         let consent_epoch = crate::mesh::library_links::consent_epoch();
         self.reconcile().await?;
         ensure_current()?;
@@ -406,7 +413,14 @@ impl Owner {
         next.issuer_state = Some(snapshot);
         // Consent is a local snapshot of eligible peers. Do not sign in or
         // open a media session to prepare a device invitation.
-        crate::mesh::library_links::capture(&next, operation, self.remember, consent_epoch).await?;
+        crate::mesh::library_links::capture(
+            &next,
+            operation,
+            self.remember,
+            consent_epoch,
+            device_only,
+        )
+        .await?;
         if cancelled() {
             return Ok(());
         }
@@ -455,7 +469,7 @@ impl Owner {
         }
         self.reconcile().await
     }
-    async fn begin(&mut self, code: String) -> Result<()> {
+    async fn begin(&mut self, code: String, device_only: bool) -> Result<()> {
         let consent_epoch = crate::mesh::library_links::consent_epoch();
         ensure_current()?;
         if self.host.is_some() || self.profile.issue.is_some() {
@@ -498,8 +512,14 @@ impl Owner {
                 request_id: operation,
                 phase: Phase::Preparing,
             });
-            crate::mesh::library_links::capture(&next, operation, self.remember, consent_epoch)
-                .await?;
+            crate::mesh::library_links::capture(
+                &next,
+                operation,
+                self.remember,
+                consent_epoch,
+                device_only,
+            )
+            .await?;
             self.commit(next).await?;
         }
         // The durable request is enough to render the waiting state. The
@@ -617,15 +637,18 @@ impl Owner {
             Command::Status => {
                 self.reconcile().await?;
             }
-            Command::Issue { lifetime_seconds } => {
+            Command::Issue {
+                lifetime_seconds,
+                device_only,
+            } => {
                 let lifetime = mesh_connect::device_invite_seconds(lifetime_seconds.as_ref())
                     .map_err(
-                        |_| "Choose a connection code duration between 30 seconds and 2 hours.",
+                        |_| "Choose a connection code duration between 30 seconds and 24 hours.",
                     )?;
-                self.issue(lifetime, screen).await?;
+                self.issue(lifetime, device_only, screen).await?;
             }
             Command::Retire => self.retire().await?,
-            Command::Claim { code } => self.begin(code).await?,
+            Command::Claim { code, device_only } => self.begin(code, device_only).await?,
             Command::Resume => self.advance().await?,
             Command::ClearExpired => {
                 let pending = self
@@ -694,7 +717,9 @@ impl Owner {
                     false,
                 );
             }
-            Command::StopSharing { ref id } | Command::Forget { ref id } => {
+            Command::LibraryAccess { ref id, .. }
+            | Command::StopSharing { ref id }
+            | Command::Forget { ref id } => {
                 if self.profile.pending.is_some()
                     || self.profile.issue.is_some()
                     || self.host.is_some()
@@ -711,7 +736,14 @@ impl Owner {
                     .find(|peer| crate::device_link_journal::hex(&peer.endpoint_id) == *id)
                     .copied()
                     .ok_or("The linked device was not found.")?;
-                crate::mesh::library_links::stop_sharing(peer).await?;
+                if let Command::LibraryAccess {
+                    ref route, grant, ..
+                } = command
+                {
+                    crate::mesh::library_links::change_access(&next, peer, route, grant).await?;
+                } else {
+                    crate::mesh::library_links::stop_sharing(peer).await?;
+                }
                 if matches!(command, Command::Forget { .. }) {
                     next.forget(peer.endpoint_id);
                     self.protocols.forget(peer.endpoint_id).await?;
@@ -738,15 +770,24 @@ impl Owner {
 enum Command {
     Status,
     Issue {
+        #[serde(default, rename = "deviceOnly")]
+        device_only: bool,
         #[serde(rename = "lifetimeSeconds")]
         lifetime_seconds: Option<Value>,
     },
     Retire,
     Claim {
+        #[serde(default, rename = "deviceOnly")]
+        device_only: bool,
         code: String,
     },
     Resume,
     ClearExpired,
+    LibraryAccess {
+        id: String,
+        route: String,
+        grant: bool,
+    },
     StopSharing {
         id: String,
     },
@@ -767,6 +808,13 @@ enum Command {
     },
     ProtocolsSuspend,
     ProtocolsResume,
+}
+// Wake sleeping work only. Never cancel an exchange or journal write.
+pub fn wake() {
+    if let Some(handle) = WAIT.with(|slot| slot.take()) {
+        handle.abort();
+    }
+    crate::mesh::library_links::wake();
 }
 fn start_pump() {
     if PUMP_RUNNING.with(|value| value.replace(true)) {
@@ -802,14 +850,18 @@ fn start_pump() {
                                 crate::mesh::library_links::pending_lookup_claim(&owner.profile)
                                     .await
                             {
-                                let _ = owner.begin(code).await;
+                                let _ = owner.begin(code, true).await;
                             }
                         }
                         OWNER.with(|value| *value.borrow_mut() = Some(owner));
                     }
                 }
             }
-            n0_future::time::sleep(Duration::from_millis(delay)).await;
+            let (handle, registration) = futures_util::future::AbortHandle::new_pair();
+            WAIT.with(|slot| slot.replace(Some(handle)));
+            let delay = n0_future::time::sleep(Duration::from_millis(delay));
+            let _ = futures_util::future::Abortable::new(delay, registration).await;
+            WAIT.with(|slot| slot.take());
         }
         PUMP_RUNNING.with(|value| value.set(false));
     });
