@@ -251,12 +251,39 @@ try {
       await page.waitForTimeout(390)
     }
     const order = () => page.evaluate(()=>JSON.parse(bluefinPreferences.getItem('bluefin.gpui.navigation.v1')||'[]'))
+    // The same translucent rim over high-contrast art can round a handful
+    // of channels differently after a compositing pass. Keep the entire
+    // strip, including its corners, and reject even a single shifted glyph.
     const strip = () => page.screenshot({clip:{x:17,y:781,width:300,height:40}})
+    const sameStrip = async (a,b) => {
+      if (a.equals(b)) return true
+      return page.evaluate(async images => {
+        const [first,second] = await Promise.all(images.map(async bytes => {
+          const image = await createImageBitmap(new Blob([bytes], {type:'image/png'}))
+          const canvas = document.createElement('canvas')
+          canvas.width = image.width
+          canvas.height = image.height
+          const ctx = canvas.getContext('2d')
+          ctx.drawImage(image,0,0)
+          image.close()
+          return ctx.getImageData(0,0,canvas.width,canvas.height).data
+        }))
+        if (first.length !== second.length) return false
+        let changed = 0
+        for (let i=0;i<first.length;i+=4) {
+          let peak = 0
+          for (let c=0;c<4;c++) peak = Math.max(peak,Math.abs(first[i+c]-second[i+c]))
+          if (peak > 4 || (peak && ++changed > first.length/4000)) return false
+        }
+        return true
+      },[new Uint8Array(a),new Uint8Array(b)])
+    }
     const before=await strip()
     await drag(260,803,-204,0)
-    assert(!(await strip()).equals(before),'A bar swipe did not move the destinations')
+    assert(!await sameStrip(before,await strip()),'A bar swipe did not move the destinations')
     await drag(50,803,204,0)
-    assert((await strip()).equals(before),'The return swipe changed the selected destination')
+    assert(await sameStrip(before,await strip()),'The return swipe changed the selected destination')
+    assert.deepEqual(await order(),[],'A swipe persisted a reorder')
     await drag(123,803,145,0,true,true)
     assert.deepEqual(await order(),[],'Cancelled drag persisted')
     await drag(123,803,145,0,true)

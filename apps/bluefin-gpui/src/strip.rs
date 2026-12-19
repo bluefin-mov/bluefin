@@ -39,6 +39,7 @@ pub(super) struct Strip {
     shift: Shift,
     last: Option<Entry>,
     focus: Option<(f64, f32)>,
+    lowering: Option<f64>,
 }
 
 // Keep the displayed position of every moving neighbor when a finger
@@ -81,6 +82,7 @@ struct Press {
     destination: usize,
     sliding: bool,
     lifted: bool,
+    scrub: bool,
     edge_at: f64,
 }
 
@@ -224,8 +226,24 @@ impl Strip {
             }
         } else if delta.abs() > 7. || p.sliding {
             self.snap = None;
+            if !p.sliding {
+                // An outward swipe at the end still scrolls to more pages.
+                // A drag into the visible tabs from the selection previews
+                // them instead. Keep ownership until release or cancel.
+                let slot = p.index as f32 - p.origin.round();
+                if (delta < 0. && slot <= 0.) || (delta > 0. && slot >= self.slots as f32 - 1.) {
+                    p.scrub = false;
+                }
+            }
             p.sliding = true;
-            self.offset = (p.origin - delta / stride).clamp(0., max);
+            if p.scrub {
+                self.offset = p.origin.round();
+                p.destination = (p.dragged(stride, self.slots).round() as usize
+                    + self.offset as usize)
+                    .min(count - 1);
+            } else {
+                self.offset = (p.origin - delta / stride).clamp(0., max);
+            }
         }
     }
 }
@@ -287,6 +305,10 @@ impl Bluefin {
                 destination: index,
                 lifted: false,
                 sliding: false,
+                scrub: self.preferences.glass
+                    && !strip.side
+                    && strip.last == Some(Entry::Page(self.order[index]))
+                    && (origin - strip.offset).abs() < 0.05,
                 edge_at: down + 550.,
             });
             let delay = cx
@@ -355,6 +377,18 @@ impl Bluefin {
                         if self.shelf != Shelf::More {
                             self.selected = saved;
                         }
+                    }
+                } else if p.sliding && p.scrub {
+                    let now = motion::now();
+                    let at = p.dragged(stride, strip.slots) + strip.offset;
+                    let outside = (position(point, !strip.side) - p.cross).abs() > 48.;
+                    let tab = if outside { p.index } else { p.destination };
+                    let target = Entry::Page(self.order[tab]);
+                    strip.last = Some(target);
+                    strip.focus = Some((now, at));
+                    strip.lowering = Some(now);
+                    if tab != p.index {
+                        self.go_to(target);
                     }
                 } else if p.sliding {
                     let from = strip.offset;
@@ -445,11 +479,12 @@ impl Bluefin {
         } else if !strip.shift.from.is_empty() {
             w.request_animation_frame();
         }
-        let mut viewport = div()
+        let mut surface = div()
             .relative()
-            .overflow_hidden()
             .when(side, |d| d.w_full().h(px(stride * slots as f32)))
             .when(!side, |d| d.flex_1().min_w_0().h(px(50.)));
+        let mut viewport = div().absolute().inset_0().overflow_hidden();
+        let mut floating = None;
         let current = if self.in_menu {
             nav.entries[self
                 .menu_slot
@@ -490,6 +525,7 @@ impl Bluefin {
         {
             let mut at = strip.shift.at(active, now);
             let mut spread = 0.;
+            let mut lift = 0_f32;
             if let Some((start, from)) = strip.focus {
                 let t = (now - start) as f32 / FLIGHT_MS;
                 if !reduce && t < 1. && (at - from).abs() < slots as f32 && lifted.is_none() {
@@ -498,6 +534,13 @@ impl Bluefin {
                         // Stretch along the direction of travel. Only the
                         // lens deforms. Labels and hit areas stay stationary.
                         spread = (at - from).abs().min(1.5) * (progress * (1. - progress)) * 0.68;
+                        if !side {
+                            lift = if strip.lowering == Some(start) {
+                                (1. - progress).max(0.)
+                            } else {
+                                (4. * progress * (1. - progress)).max(0.)
+                            };
+                        }
                     }
                     at = from + (at - from) * progress;
                     w.request_animation_frame();
@@ -505,47 +548,64 @@ impl Bluefin {
                     strip.focus = None;
                 }
             }
-            let pressed = !reduce
-                && self.preferences.glass
-                && strip
-                    .press
-                    .is_some_and(|p| p.index == active && !p.sliding && !p.lifted && !p.cancelled);
-            if pressed {
-                spread += 0.055;
+            if let Some(p) = strip.press.filter(|p| p.scrub && !p.lifted && !p.cancelled) {
+                if p.sliding {
+                    at = p.dragged(strip.measured.max(1.), slots) + origin;
+                }
+                if !reduce {
+                    let t = (now - p.down) as f32 / 135.;
+                    lift = motion::settle(t);
+                    if t < 1. {
+                        w.request_animation_frame();
+                    }
+                }
             }
-            let lens = place(div().absolute().px(px(1.5)), at - origin - spread * 0.5);
-            let lens = if side {
-                lens.h(px(stride * (1. + spread) - 3.))
-            } else {
-                lens.w(gpui::relative((1. + spread) / slots as f32))
-            };
-            viewport = viewport.child(
-                lens.child(
+            if lift > 0.005 {
+                let extra = (spread + 0.29 * lift).max(0.);
+                floating = Some(
                     div()
-                        .size_full()
-                        .relative()
-                        .rounded_full()
-                        .overflow_hidden()
-                        .when(self.preferences.glass, |d| {
-                            if spread.abs() > 0.001 {
-                                d.child(material::glass(1000., ink, true))
-                            } else {
-                                d.child(material::rim(1000., ink, true))
-                            }
-                        })
-                        .when(!self.preferences.glass, |d| {
-                            d.bg(rgb(PERIWINKLE))
-                                .child(texture::layer(&self.selection, 1000.))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .rounded_full()
-                                        .bg(rgba(0xd4deff80)),
-                                )
-                        }),
-                ),
-            );
+                        .absolute()
+                        .left(gpui::relative((at - origin - extra * 0.5) / slots as f32))
+                        .w(gpui::relative((1. + extra) / slots as f32))
+                        .top(px(-10. * lift))
+                        .h(px(50. + 20. * lift))
+                        .child(material::magnifier(ink, lift)),
+                );
+            } else {
+                let lens = place(div().absolute().px(px(1.5)), at - origin - spread * 0.5);
+                let lens = if side {
+                    lens.h(px(stride * (1. + spread) - 3.))
+                } else {
+                    lens.w(gpui::relative((1. + spread) / slots as f32))
+                };
+                viewport = viewport.child(
+                    lens.child(
+                        div()
+                            .size_full()
+                            .relative()
+                            .rounded_full()
+                            .overflow_hidden()
+                            .when(self.preferences.glass, |d| {
+                                if spread.abs() > 0.001 {
+                                    d.child(material::glass(1000., ink, true))
+                                } else {
+                                    d.child(material::rim(1000., ink, true))
+                                }
+                            })
+                            .when(!self.preferences.glass, |d| {
+                                d.bg(rgb(PERIWINKLE))
+                                    .child(texture::layer(&self.selection, 1000.))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .rounded_full()
+                                            .bg(rgba(0xd4deff80)),
+                                    )
+                            }),
+                    ),
+                );
+            }
         }
         // Paint the lifted item last so its label never passes behind a neighbor.
         let raised = lifted.map(|p| p.destination);
@@ -561,7 +621,8 @@ impl Bluefin {
                 continue;
             }
             let selected = Entry::Page(tab) == current;
-            let touching = self.preferences.glass
+            let touching = floating.is_none()
+                && self.preferences.glass
                 && strip
                     .press
                     .is_some_and(|p| p.index == i && !p.sliding && !p.lifted && !p.cancelled);
@@ -600,9 +661,10 @@ impl Bluefin {
                     .border_1()
                     .border_color(rgb(material::PAPER))
                 })
-                .when(!selected && !dragging && !touching, |d| {
-                    d.hover(|d| d.bg(rgba(0xffffff16)))
-                })
+                .when(
+                    !selected && !dragging && !touching && floating.is_none(),
+                    |d| d.hover(|d| d.bg(rgba(0xffffff16))),
+                )
                 .text_color(rgb(color))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(if !side {
@@ -620,8 +682,12 @@ impl Bluefin {
                 .child(div().min_w_0().truncate().child(nav.label(tab)));
             viewport = viewport.child(place(div().absolute().px(px(1.5)), at).child(item));
         }
+        surface = surface.child(viewport);
+        if let Some(lens) = floating {
+            surface = surface.child(lens);
+        }
         let owner = cx.weak_entity();
-        viewport.child(
+        surface.child(
             gpui::canvas(
                 |_, _, _| (),
                 move |bounds, _, w, _| {
@@ -732,6 +798,7 @@ mod tests {
                 destination: 1,
                 lifted: false,
                 sliding: false,
+                scrub: false,
                 edge_at: now + 665.,
             }),
             ..Default::default()
@@ -786,6 +853,20 @@ mod tests {
         assert_eq!(p.edge(80., 4), 0.);
         p.last += 32.;
         assert_eq!(p.dragged(80., 4), 0.4);
+    }
+
+    #[test]
+    fn dragging_the_selection_previews_without_moving_the_strip() {
+        let mut strip = started();
+        strip.press.as_mut().unwrap().scrub = true;
+        strip.update(237., 80., 14);
+        assert_eq!(strip.offset, 0.);
+        assert_eq!(strip.press.unwrap().destination, 2);
+        strip.update(245., 80., 14);
+        assert_eq!(strip.press.unwrap().destination, 3);
+        strip.update(30., 80., 14);
+        assert_eq!(strip.press.unwrap().destination, 0);
+        assert!(strip.press.unwrap().scrub);
     }
 
     #[test]

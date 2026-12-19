@@ -249,7 +249,9 @@ impl Bluefin {
             .flex_none()
             .rounded_full()
             .relative()
-            .when(self.preferences.glass, |d| d.child(material::rim(1000., ink, false)))
+            .when(self.preferences.glass, |d| {
+                d.child(material::rim(1000., ink, false))
+            })
             .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 15)))
             .p(px(2.));
         for (m, s) in [(1, "1"), (2, "2"), (3, "All")] {

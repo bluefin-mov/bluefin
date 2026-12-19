@@ -622,6 +622,17 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let transmitted = sine / 1.48;
     let through = sqrt(1.0 - transmitted*transmitted);
     let bend = bevel * 2.28 * (sine*through - cosine*transmitted);
+    let marker = input.background_solid.g;
+    if marker > 0.1 && marker < 0.9 {
+        // While scrubbing the selected tab the foreground itself is inside
+        // the lens. Retain crisp type instead of running a second diffusion.
+        let lift = clamp((marker*255.0 - 64.0)/127.0,0.0,1.0);
+        let offset = (centered*0.14 + normal*bend*0.91)*lift;
+        let scene = lens_sample(input.position.xy-origin-offset,extent);
+        let glint = dot(normal,vec2<f32>(-0.54,-0.84));
+        let highlight = (0.07 + 0.37*glint*glint)*lift*edge*edge;
+        return blend_color(vec4<f32>(mix(scene,vec3<f32>(1.0),highlight),1.0),clamp(depth+0.5,0.,1.));
+    }
     let p = input.position.xy - origin - normal*bend;
     // Symmetric taps, no channel split, color wash or saturation change.
     // Scatter high-frequency detail (especially text passing behind the
