@@ -73,6 +73,8 @@ printf '\nInter variable font\n' >> "$stage/font-notices.txt"
 cat assets/inter/OFL.txt >> "$stage/font-notices.txt"
 printf '\nLora variable font\n' >> "$stage/font-notices.txt"
 cat assets/lora/OFL.txt >> "$stage/font-notices.txt"
+printf "\n" >> "$stage/font-notices.txt"
+cat assets/wada/LICENSE.txt >> "$stage/font-notices.txt"
 if [[ ${2:-} == --web-admin ]]; then
     printf '%s\n' 'Server dashboard only' > "$stage/web-admin.txt"
 fi
