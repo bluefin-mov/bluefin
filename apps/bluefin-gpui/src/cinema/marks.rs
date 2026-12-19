@@ -35,7 +35,9 @@ fn tint(hue: f32, target: f32) -> u32 {
     let mut rgb = [0; 3];
     for _ in 0..9 {
         let mid = (lo + hi) * 0.5f32;
-        let span = 0.80 * mid.min(1. - mid);
+        // Bound the RGB spread as well as luminance. A green backing can
+        // otherwise turn fluorescent at the same luminance as soft coral.
+        let span = (0.80 * mid.min(1. - mid)).min(0.135);
         rgb = primary.map(|c| ((mid + span * (2. * c - 1.)) * 255.).round() as u8);
         if light(rgb[0], rgb[1], rgb[2]) < target {
             lo = mid
@@ -57,6 +59,7 @@ fn sample(bytes: &[u8]) -> Sample {
     let mut scores = [0.; 2];
     let levels = [0.032, 0.62];
     let mut chroma = [0f32; 2];
+    let mut pigments = [0f32; 6];
     let mut silhouette = 2166136261u32;
     let stride = (bytes.len() / 4).div_ceil(1024).max(1);
     // A fixed pixel stride can land between every thin stroke of a logo.
@@ -77,6 +80,21 @@ fn sample(bytes: &[u8]) -> Sample {
         let alpha = f32::from(p[3]) / 255.;
         let (r, g, b) = (f32::from(p[2]), f32::from(p[1]), f32::from(p[0]));
         let weight = alpha * (r.max(g).max(b) - r.min(g).min(b)) / 255.;
+        // Also remember secondary strokes. An exact complement of yellow
+        // can swallow the blue outline on a two-color logo.
+        if weight > 0.08 {
+            let mid = (r.max(g).max(b) + r.min(g).min(b)) * 0.5;
+            let sector = match (r > mid, g > mid, b > mid) {
+                (true, false, false) => 0, // red
+                (true, true, false) => 1,
+                (false, true, false) => 2, // green
+                (false, true, true) => 3,
+                (false, false, true) => 4, // blue
+                (true, false, true) => 5,
+                _ => unreachable!("nonzero chroma has distinct low and high channels"),
+            };
+            pigments[sector] += weight;
+        }
         chroma[0] += weight * (2. * r - g - b);
         chroma[1] += weight * 3f32.sqrt() * (g - b);
         let l = light(p[2], p[1], p[0]);
@@ -94,7 +112,24 @@ fn sample(bytes: &[u8]) -> Sample {
     // reinforce each other. Near-neutral marks have no meaningful hue.
     let [x, y] = chroma;
     let hue = (x.hypot(y) > ink * 3.).then(|| y.atan2(x) * 3. / std::f32::consts::PI);
-    let backing_hue = hue.map_or_else(|| (silhouette % 360) as f32 / 60., |h| h + 3.);
+    let backing_hue = hue.map_or_else(
+        || (silhouette % 360) as f32 / 60.,
+        |h| {
+            let opposite = h + 3.;
+            let penalty = |candidate: f32| {
+                let mut penalty = (candidate - opposite).abs() * 0.035 * ink;
+                for (sector, pigment) in pigments.iter().enumerate() {
+                    let distance = ((candidate - sector as f32 + 3.).rem_euclid(6.) - 3.).abs();
+                    penalty += pigment * (1. - distance).max(0.);
+                }
+                penalty
+            };
+            [opposite, opposite + 1., opposite - 1.]
+                .into_iter()
+                .min_by(|a, b| penalty(*a).total_cmp(&penalty(*b)))
+                .unwrap_or(opposite)
+        },
+    );
     Sample {
         color: tint(backing_hue, field_light),
         cutout: ink > 0. && clear,
@@ -282,7 +317,7 @@ mod tests {
             for level in [0.032, 0.62] {
                 let color = tint(angle as f32 / 60., level);
                 let [_, r, g, b] = color.to_be_bytes();
-                assert!(r.max(g).max(b) - r.min(g).min(b) >= 36);
+                assert!((36..=70).contains(&(r.max(g).max(b) - r.min(g).min(b))));
                 assert!((luminance(color) - level).abs() < 0.015);
             }
         }
