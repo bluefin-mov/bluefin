@@ -413,39 +413,43 @@ impl Bluefin {
         {
             return None;
         }
-        let first = tiles.iter().copied().find(|t| t.action != Action::Open)?;
-        if self.shelf != Shelf::Home || !self.rotatable(first) {
-            return Some(first);
+        if self.shelf == Shelf::Home {
+            return self
+                .home
+                .selection
+                .as_ref()
+                .and_then(|target| {
+                    tiles
+                        .iter()
+                        .copied()
+                        .chain(self.home_release())
+                        .find(|t| target.matches(t))
+                })
+                .or_else(|| tiles.first().copied())
+                .or_else(|| self.home_release());
         }
-        let candidates = self.feature_candidates(tiles);
-        let count = candidates.clone().count();
-        candidates.into_iter().nth(self.feature_index % count)
-    }
-
-    // Retain an in-progress title, a newly added file, or an owned library
-    // selection ahead of the rotating sample catalog.
-    fn rotatable(&self, t: &Tile) -> bool {
-        surface::bundled_film(t).is_some_and(|i| i < 3) && t.action == Action::Play
-    }
-
-    fn feature_candidates<'a, 'b: 'a>(
-        &self,
-        tiles: &'a [&'b Tile],
-    ) -> impl Iterator<Item = &'b Tile> + Clone {
-        tiles
-            .iter()
-            .copied()
-            .filter(|t| self.rotatable(t))
-            .take(11)
-            .chain(self.home_release())
+        tiles.iter().copied().find(|t| t.action != Action::Open)
     }
 
     pub(super) fn rotate_feature(&mut self, forward: bool) {
-        let count = self.feature_candidates(&self.results()).count();
-        if count > 1 {
-            self.feature_index =
-                (self.feature_index % count + if forward { 1 } else { count - 1 }) % count;
+        let rows = self.results();
+        let Some(first) = self.feature(&rows) else {
+            return;
+        };
+        let picks: Vec<_> = rows
+            .into_iter()
+            .filter(|t| t.category != "Film extras")
+            .chain(self.home_release())
+            .collect();
+        if picks.len() < 2 {
+            return;
         }
+        let current = picks
+            .iter()
+            .position(|t| std::ptr::eq(*t, first))
+            .unwrap_or(0);
+        let next = (current + if forward { 1 } else { picks.len() - 1 }) % picks.len();
+        self.home.selection = Some(surface::Target::from(picks[next]));
     }
 
     fn feature_brand(&self, tile: &Tile) -> Option<art::Images> {
@@ -565,6 +569,9 @@ impl Bluefin {
                     );
             }
         } else {
+            if video && self.home_root() && self.detail.is_none() {
+                scene = scene.child(home::backdrop(tile, frame.art_width, frame.art_height));
+            }
             scene = scene.when_some(self.previews.visible(tile, cx), |d, layer| d.child(layer));
             if !video
                 && matches!(
@@ -675,7 +682,18 @@ impl Bluefin {
         };
         let has_source = source_action(t);
         let action = primary(t);
+        let on_home = !detail && self.home_root();
+        let resume = on_home && home::continuing(t);
+        let listing = on_home && (action == Action::Open || t.source == requests::SOURCE);
         let label = match action {
+            _ if listing => match t.shelf {
+                Shelf::Books => "Where to read",
+                Shelf::Music | Shelf::Podcasts | Shelf::Audiobooks => "Where to listen",
+                _ => "Where to watch",
+            },
+            Action::Play if resume && t.parent.is_some() && material::progress(t).is_none() => {
+                "Play next"
+            }
             Action::Play if youtube::is_release(t) && self.shelf == Shelf::Home => "YouTube",
             Action::Play | Action::Read
                 if t.source_title.eq_ignore_ascii_case("Continue Watching")
@@ -683,12 +701,15 @@ impl Bluefin {
             {
                 "Resume"
             }
+            Action::Browse if resume && t.shelf == Shelf::Podcasts => "Resume",
             Action::Browse if t.shelf == Shelf::Podcasts => "Show episodes",
             Action::Browse if t.shelf == Shelf::Series => "Episodes",
             _ => action.label(),
         };
         let short = video || stage.stacked || height < 263. || stage.short;
-        let visible = if stage.full_screen {
+        let visible = if stage.short && on_home && video && !self.television {
+            height.min((stage.height - 146.).max(155.))
+        } else if stage.full_screen {
             height.min(stage.height)
         } else {
             height.min((stage.height - if detail { 36. } else { 96. }).max(164.))
@@ -731,7 +752,7 @@ impl Bluefin {
                         this.activate(t, cx);
                     }
                 } else {
-                    this.select_target(&first, false, cx);
+                    this.select_target(&first, listing, cx);
                 }
                 this.changed(cx);
             }));
@@ -747,7 +768,7 @@ impl Bluefin {
         } else {
             actions = actions.child(primary.when(separate, |d| d.flex_1()));
         }
-        if !detail {
+        if !detail && !listing {
             actions = actions.child(
                 self.action_pill("feature-info", "Details", None, focus == Some(1), tight)
                     .when(separate, |d| d.flex_1())
@@ -794,7 +815,7 @@ impl Bluefin {
                     }
                 })),
             );
-        } else if has_source {
+        } else if detail && has_source {
             let url = t.source_url.clone();
             actions = actions.child(
                 self.action_pill(
@@ -900,32 +921,49 @@ impl Bluefin {
             } else {
                 11.
             }))
-            .when(!short, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(21.))
-                                .h(px(3.))
-                                .rounded_full()
-                                .bg(rgb(PERIWINKLE)),
-                        )
-                        .child(
-                            overlay_text(
-                                caption(t),
-                                (body_size * 0.76).clamp(11., 17.),
-                                19.,
-                                1,
-                                FontWeight::BOLD,
-                                video,
+            .when(
+                on_home && !video && (resume || self.library_member(t)),
+                |d| {
+                    d.child(home::badge(
+                        t,
+                        if resume {
+                            home::label(t)
+                        } else {
+                            "From My Library"
+                        },
+                        material::progress(t),
+                    ))
+                },
+            )
+            .when(
+                !short && (!on_home || (!resume && !self.library_member(t))),
+                |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(21.))
+                                    .h(px(3.))
+                                    .rounded_full()
+                                    .bg(rgb(PERIWINKLE)),
                             )
-                            .flex_1(),
-                        ),
-                )
-            })
+                            .child(
+                                overlay_text(
+                                    caption(t),
+                                    (body_size * 0.76).clamp(11., 17.),
+                                    19.,
+                                    1,
+                                    FontWeight::BOLD,
+                                    video,
+                                )
+                                .flex_1(),
+                            ),
+                    )
+                },
+            )
             .when_some(heading, |d, h| d.child(h));
         if !meta.is_empty() && !(video && !separate && height < 180. && t.category != "Episode") {
             copy = copy.child(overlay_text(
@@ -966,8 +1004,15 @@ impl Bluefin {
         } else {
             height - visible + (visible * 0.084).clamp(16., 68.)
         };
-        let carousel =
-            !detail && self.shelf == Shelf::Home && (self.rotatable(t) || youtube::is_release(t));
+        let carousel = on_home && (self.home_release().is_some() || self.results().len() > 1);
+        let progress = resume.then(|| material::progress(t)).flatten();
+        let context = if resume {
+            Some(home::label(t))
+        } else if on_home && self.library_member(t) {
+            Some("From My Library")
+        } else {
+            None
+        };
 
         div()
             .id(if detail { "detail-stage" } else { "hero" })
@@ -991,19 +1036,20 @@ impl Bluefin {
             .when_some(upper,|d,layer|d.child(layer))
             .when_some(logo_load, |d, layer| d.child(layer))
             .child(copy)
+            .when_some(context.filter(|_| video), |d, title| d.child(
+                div().absolute().top(px(12.)).left(px(16.)).child(home::badge(t, title, progress))
+            ))
             .when(carousel, |d| {
-                let count = self.feature_candidates(&self.results()).count();
-                if count < 2 { return d; }
                 let mut controls = div().absolute()
-                    .when(separate, |d| d.top(px(((frame.art_height - 44.) * 0.5).max(0.))).left(px(5.)).right(px(5.)).justify_between())
-                    .when(!separate, |d| d.bottom(px(arrow_bottom)).right(px(inset))
+                    .when(separate || !video && stage.stacked, |d| d.top(px(((frame.art_height - 44.) * 0.5).max(0.))).left(px(5.)).right(px(5.)).justify_between())
+                    .when(!separate && (video || !stage.stacked), |d| d.bottom(px(arrow_bottom)).right(px(inset))
                         .rounded_full().bg(rgba((NAVY<<8)|161)).px_1()
                         .when(self.preferences.glass, |d| d.child(material::glass(1000., SILVER, false))))
                     .flex().items_center();
                 for (id, forward, path) in [("previous-feature", false, "M15 5 8 12l7 7"), ("next-feature", true, "M9 5l7 7-7 7")] {
                     controls = controls.child(div().id(id).size(px(44.)).flex().items_center()
                         .justify_center().rounded_full().cursor_pointer()
-                        .when(separate, |d| d.child(div().absolute().inset(px(5.)).rounded_full().bg(rgba((NAVY<<8)|123))))
+                        .when(separate || !video && stage.stacked, |d| d.child(div().absolute().inset(px(5.)).rounded_full().bg(rgba((NAVY<<8)|123))))
                         .hover(|d| d.bg(rgba((NAVY << 8) | 175)))
                         .child(gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="none" stroke="black" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" d="{path}"/></svg>"#).as_bytes()).size(px(19.)).text_color(rgb(material::PAPER)))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1011,13 +1057,6 @@ impl Bluefin {
                             this.feature_choice = 0;
                             this.changed(cx);
                         })));
-                    if !forward && !separate {
-                        for index in 0..count {
-                            controls = controls.child(div().mx(px(3.)).rounded_full().h(px(6.))
-                                .w(px(if index == self.feature_index % count { 16. } else { 6. }))
-                                .bg(rgba((SILVER<<8) | if index == self.feature_index % count { 255 } else { 115 })));
-                        }
-                    }
                 }
                 d.child(controls)
             })

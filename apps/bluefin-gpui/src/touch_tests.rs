@@ -543,6 +543,7 @@ fn library_phone(count: usize, all: bool) -> Phone {
                 .unwrap()
                 .clone();
             root.items.clear();
+            root.podcasts.rows.clear();
             root.library.rows = (0..count)
                 .map(|i| {
                     let mut tile = sample.clone();
@@ -696,4 +697,179 @@ fn first_tap_after_a_sheet_claims_an_existing_touch_still_works() {
     assert!(phone.read(|ui| ui.detail.is_none()));
     phone.tap(x, y);
     assert!(phone.read(|ui| ui.detail.is_some()));
+}
+
+#[test]
+fn home_resumes_across_media_and_skips_missing_or_finished_titles() {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |ui, _, _| {
+            let pick = |shelf, action| {
+                ui.items
+                    .iter()
+                    .find(|t| t.shelf == shelf && t.action == action)
+                    .unwrap()
+                    .clone()
+            };
+            let film = pick(Shelf::Movies, Action::Play);
+            let book = pick(Shelf::Books, Action::Read);
+            let song = pick(Shelf::Music, Action::Play);
+            let chapter = pick(Shelf::Audiobooks, Action::Play);
+            for (tile, label) in [
+                (&film, "Continue Watching"),
+                (&book, "Continue Reading"),
+                (&song, "Continue Listening"),
+                (&chapter, "Continue Listening"),
+            ] {
+                progress::Key::new(tile).save(31, 100);
+                let rows = ui.results();
+                let hero = ui.feature(&rows).unwrap();
+                assert_eq!(hero.id, tile.id);
+                assert_eq!(home::label(hero), label);
+                assert!(home::continuing(hero));
+                assert_eq!(material::progress(hero), Some(0.31));
+                assert!(
+                    !ui.grouped(&rows)
+                        .iter()
+                        .flat_map(|(_, r)| r)
+                        .any(|t| t.id == hero.id && t.source == hero.source)
+                );
+            }
+            progress::Key::new(&chapter).save(0, 100);
+            progress::Key::new(&song).save(100, 100);
+            assert_eq!(ui.feature(&ui.results()).unwrap().id, book.id);
+            ui.items.retain(|t| t.source != book.source);
+            assert_eq!(ui.feature(&ui.results()).unwrap().id, film.id);
+            for t in [&book, &film] {
+                progress::Key::new(t).save(0, 100);
+            }
+        })
+        .unwrap();
+}
+
+#[test]
+fn home_advances_episodes_without_restarting_finished_shows() {
+    let mut p = Phone::new();
+    p.read(|ui| {
+        let show = ui.items.iter().find(|t| series::direct(t)).unwrap();
+        let episodes: Vec<_> = ui
+            .items
+            .iter()
+            .filter(|t| t.parent.as_ref() == Some(&show.id))
+            .collect();
+        let key = progress::Key::new(episodes[0]);
+        key.save(13, 80);
+        assert_eq!(ui.feature(&ui.results()).unwrap().id, episodes[0].id);
+        key.save(80, 80);
+        let rows = ui.results();
+        let next = ui.feature(&rows).unwrap();
+        assert_eq!(next.id, episodes[1].id);
+        assert!(home::continuing(next));
+        assert!(material::progress(next).is_none());
+        let last = progress::Key::new(episodes.last().unwrap());
+        last.save(80, 80);
+        assert!(!ui.results().iter().any(|t| home::continuing(t)));
+        last.save(0, 80);
+        key.save(0, 80);
+    });
+}
+
+#[test]
+fn home_prioritizes_playable_library_and_rotates_without_losing_access_to_discovery() {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |ui, _, _| {
+            let mut film = ui
+                .items
+                .iter()
+                .find(|t| t.id == "sample-bunny")
+                .unwrap()
+                .clone();
+            film.source = instance::LIBRARY.into();
+            film.source_title = "Your library".into();
+            film.id = "first".into();
+            let mut folder = film.clone();
+            folder.id = "folder".into();
+            folder.action = Action::Browse;
+            let mut song = film.clone();
+            song.id = "second".into();
+            song.shelf = Shelf::Music;
+            song.category = "Audio".into();
+            ui.library.rows = vec![folder, film, song];
+            for index in 0..16 {
+                ui.feature_index = index;
+                let rows = ui.results();
+                let t = ui.feature(&rows).unwrap();
+                assert_eq!(t.id, if index % 2 == 0 { "first" } else { "second" });
+                assert_eq!(rows[1].source, instance::LIBRARY);
+                assert!(rows.iter().any(|t| t.action == Action::Open));
+                let groups = ui.grouped(&rows);
+                assert!(groups[0].0.starts_with("My "));
+                assert!(
+                    groups
+                        .iter()
+                        .all(|(_, row)| row.iter().all(|t| t.shelf == row[0].shelf))
+                );
+            }
+            ui.library.rows[1].plan["progress"] = serde_json::json!(420);
+            let t = ui.feature(&ui.results()).unwrap();
+            assert_eq!(t.id, "first");
+            assert!(home::continuing(t));
+            ui.library.rows.clear();
+            ui.feature_index = 0;
+            let groups = ui.grouped(&ui.results());
+            for title in [
+                "Movies",
+                "Music",
+                "TV Shows",
+                "Books",
+                "Audiobooks",
+                "Podcasts",
+            ] {
+                assert!(groups.iter().any(|(name, _)| name == title), "{title}");
+            }
+            let mut seen = Vec::new();
+            for index in 0..24 {
+                ui.feature_index = index;
+                let t = ui.feature(&ui.results()).unwrap();
+                if !seen.contains(&t.shelf) {
+                    seen.push(t.shelf);
+                }
+                if t.action == Action::Open {
+                    assert!(!t.source_url.is_empty());
+                }
+            }
+            assert!(seen.len() >= 6);
+        })
+        .unwrap();
+}
+
+#[test]
+fn home_podcast_progress_follows_release_order_and_permissions() {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |ui, _, _| {
+            let show = ui.podcasts.rows[0].clone();
+            let mut current = show.clone();
+            current.parent = Some(show.id.clone());
+            current.id = "episode-first".into();
+            current.action = Action::Play;
+            current.plan = serde_json::json!({"item":{"kind":"audio"}});
+            let mut next = current.clone();
+            next.id = "episode-next".into();
+            ui.home.remember(&show);
+            ui.home.remember(&next);
+            ui.home.remember(&current);
+            let key = progress::Key::new(&current);
+            key.save(10, 90);
+            let head = ui.feature(&ui.results()).unwrap();
+            assert_eq!(head.id, current.id);
+            assert_eq!(home::label(head), "Continue Listening");
+            key.save(90, 90);
+            assert_eq!(ui.feature(&ui.results()).unwrap().id, next.id);
+            ui.preferences.hidden.push(next.id.clone());
+            assert!(!ui.results().iter().any(|t| home::continuing(t)));
+            key.save(0, 90);
+        })
+        .unwrap();
 }

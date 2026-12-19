@@ -283,6 +283,16 @@ impl Cache {
                     }
                     cx.defer(move |cx| {
                         let _ = this.update(cx, move |view, cx| {
+                            // Public Home cards can use packaged art and cached pixels.
+                            // Never contact a third party just to render a recommendation.
+                            if view.home_root()
+                                && view.detail.is_none()
+                                && !url.starts_with("bluefin-series:")
+                                && !view.attached.allows_preview(&url)
+                                && !view.home.allows_art(&url, &view.preferences)
+                            {
+                                return;
+                            }
                             if view.previews.known(&url) || view.previews.queue.len() >= 12 {
                                 return;
                             }
@@ -293,6 +303,7 @@ impl Cache {
                                 && !view.podcasts.allows_preview(&url)
                                 && !view.public_search.allows_preview(&url)
                                 && !super::cinema::art::permits(view, &url)
+                                && !view.home.allows_art(&url, &view.preferences)
                                 && !view.requests.allows_preview(&url)
                                 && !view.requests.allows_public_image(&url)
                                 && !view.items.iter().any(|t| {

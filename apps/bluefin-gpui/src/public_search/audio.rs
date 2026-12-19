@@ -154,6 +154,41 @@ impl Bluefin {
         prefs: &Availability,
         cx: &mut Context<Self>,
     ) {
+        if self.home_root() && tile.action == Action::Play {
+            // The retained chapter is metadata only. Reopen the work and get
+            // a new plan from the Archive, just as on its chapter page.
+            let Some(work) = self
+                .home
+                .opened
+                .iter()
+                .find(|work| {
+                    work.source == ARCHIVE
+                        && tile.parent.as_ref() == Some(&work.id)
+                        && prefs.permits(work)
+                })
+                .cloned()
+            else {
+                self.error = UNAVAILABLE.into();
+                return;
+            };
+            self.public_search.audio = Some(Chapters {
+                work: work.id.clone(),
+                country: prefs.country.clone(),
+                pending: None,
+            });
+            self.public_search.rows = self
+                .home
+                .opened
+                .iter()
+                .filter(|t| {
+                    t.source == ARCHIVE && t.parent.as_ref() == Some(&work.id) && prefs.permits(t)
+                })
+                .cloned()
+                .collect();
+            self.parent = Some(work);
+            self.selected = 0;
+            self.reset_scroll();
+        }
         let action = match tile.action {
             Action::Chapters => {
                 self.public_search.pause();
@@ -267,12 +302,28 @@ impl Bluefin {
             Load::Play(chapter)
                 if prefs.permits(&chapter) && self.detail.is_none() && self.player.is_none() =>
             {
+                let meta = (*chapter).clone();
                 let Ok(tile) = result.and_then(|body| resolve(*chapter, body)) else {
                     self.archive_fallback(work);
                     return;
                 };
                 match host::Player::new(&tile) {
                     Ok(player) => {
+                        self.home
+                            .opened
+                            .retain(|t| t.source != ARCHIVE || t.parent.as_ref() != Some(&work.id));
+                        let mut files = directory.rows.iter().filter(|t| {
+                            t.source == ARCHIVE
+                                && t.parent.as_ref() == Some(&work.id)
+                                && t.action == Action::Play
+                        });
+                        if files.any(|t| t.id == meta.id)
+                            && let Some(next) = files.next()
+                        {
+                            self.home.remember(next);
+                        }
+                        self.home.remember(&meta);
+                        self.home.remember(&work);
                         self.player = Some(instance::Player::Public(player));
                         self.playing = Some(tile);
                     }

@@ -401,6 +401,31 @@ impl Bluefin {
         }
     }
 
+    // Returning from Home to the same public file must keep the decoder,
+    // object URL and exact playhead. Account-backed plans still go through
+    // their owning library's authorization and playback path.
+    pub(crate) fn resume_docked(&mut self, tile: &Tile) -> bool {
+        let Some(dock) = &self.music.dock else {
+            return false;
+        };
+        if !matches!(&dock.player, instance::Player::Public(_))
+            || dock.tile.id != tile.id
+            || dock.tile.source != tile.source
+            || dock.tile.plan != tile.plan
+        {
+            return false;
+        }
+        let (paused, ended, _) = dock.player.state();
+        if ended {
+            return false;
+        }
+        if paused {
+            dock.player.toggle();
+        }
+        self.restore_player();
+        true
+    }
+
     pub(crate) fn toggle_docked(&self) {
         if let Some(d) = &self.music.dock {
             d.player.toggle();

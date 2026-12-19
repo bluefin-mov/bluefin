@@ -437,7 +437,29 @@ impl Bluefin {
                 state.start(0, &self.preferences);
             }
         }
+        let before = state.rows.len();
         state.poll_sections(&self.preferences, cx);
+        if state.rows.len() != before && shelf != Shelf::Radio {
+            // Only public topic pages can seed Home. Keep no search terms,
+            // credentials or request tickets from a connected account.
+            self.home.discoveries.retain(|row| row.shelf != shelf);
+            self.home.discoveries.extend(
+                state
+                    .rows
+                    .iter()
+                    .filter(|t| {
+                        t.parent.is_none()
+                            && t.shelf == shelf
+                            && ((t.source == SOURCE
+                                && t.plan["wikidata"].is_u64()
+                                && t.plan["ticket"].is_null())
+                                || t.source == apple::BOOKS
+                                || t.source == editions::ARCHIVE)
+                    })
+                    .take(24)
+                    .cloned(),
+            );
+        }
         state.update_public(self.detail.as_ref(), country, cx);
     }
 
@@ -634,6 +656,114 @@ impl Bluefin {
     }
     pub(crate) fn topic_name(&self, name: &str) -> bool {
         self.requests.sections.iter().any(|s| s.name == name)
+    }
+}
+
+// A viewer can sample current public topics from Home. The ordinary landing
+// page is local. Only fixed topics, never library titles, are used here.
+#[derive(Default)]
+pub(crate) struct HomePicks {
+    queue: Vec<Browse>,
+    active: Vec<(Shelf, instance::Job<catalog::Page>)>,
+    round: usize,
+    received: bool,
+}
+
+fn enabled(shelf: Shelf, prefs: &Availability) -> bool {
+    if matches!(shelf, Shelf::Books | Shelf::Audiobooks) {
+        prefs.source_enabled(apple::BOOKS)
+    } else {
+        prefs.source_enabled("wikimedia")
+            && (shelf != Shelf::Podcasts || prefs.source_enabled(podcasts::SOURCE))
+    }
+}
+
+impl HomePicks {
+    pub fn available(&self, p: &Availability) -> bool {
+        enabled(Shelf::Movies, p) || enabled(Shelf::Books, p)
+    }
+    pub fn showing(&self) -> bool {
+        self.received
+    }
+    pub fn label(&self) -> &'static str {
+        if !self.active.is_empty() || !self.queue.is_empty() {
+            "Loading picks…"
+        } else if self.round == 0 {
+            "Explore online"
+        } else if self.received {
+            "New picks"
+        } else {
+            "Retry online"
+        }
+    }
+}
+
+impl Bluefin {
+    pub(crate) fn more_home_picks(&mut self, cx: &mut Context<Self>) {
+        if !self.home.online.active.is_empty() || !self.home.online.queue.is_empty() {
+            return;
+        }
+        self.home.online.received = false;
+        // Keep the hero pinned as each asynchronous response arrives.
+        if self.home.selection.is_none() {
+            self.home.selection = self.feature(&self.results()).map(surface::Target::from);
+        }
+        let state = &mut self.home.online;
+        for shelf in [
+            Shelf::Podcasts,
+            Shelf::Music,
+            Shelf::Audiobooks,
+            Shelf::Books,
+            Shelf::Series,
+            Shelf::Movies,
+        ] {
+            if enabled(shelf, &self.preferences) {
+                state.queue.push(Browse {
+                    shelf,
+                    topic: state.round % topics(shelf).len(),
+                    offset: 0,
+                });
+            }
+        }
+        state.round = state.round.wrapping_add(1);
+        self.changed(cx);
+    }
+
+    pub(super) fn home_picks_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.home_root() {
+            self.home.online = HomePicks::default();
+            return;
+        }
+        let state = &mut self.home.online;
+        let picks = &mut self.home.discoveries;
+        state.active.retain_mut(|(shelf, job)| {
+            if !enabled(*shelf, &self.preferences) {
+                return false;
+            }
+            let Some(reply) = job.poll() else { return true };
+            if let Ok((rows, _)) = reply {
+                let mut visible = rows
+                    .into_iter()
+                    .filter(|t| t.shelf == *shelf && self.preferences.permits(t))
+                    .peekable();
+                if visible.peek().is_some() {
+                    picks.retain(|t| t.shelf != *shelf);
+                    picks.extend(visible.take(20));
+                    state.received = true;
+                }
+            }
+            false
+        });
+        while state.active.len() < 2 {
+            let Some(page) = state.queue.pop() else { break };
+            if !enabled(page.shelf, &self.preferences) {
+                continue;
+            }
+            let mut job =
+                instance::run(page.fetch(self.market_hint.country(&self.preferences.country)));
+            job.notify_on_completion(cx);
+            state.active.push((page.shelf, job));
+        }
     }
 }
 

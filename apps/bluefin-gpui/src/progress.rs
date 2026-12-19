@@ -7,6 +7,36 @@ const MAX: usize = 128;
 #[cfg(target_family = "wasm")]
 const KEY: &str = "bluefin.gpui.progress.v1";
 thread_local! {static SAVED:RefCell<Vec<Record>>=RefCell::new(load());}
+// Only actual playback can replace a saved position. Pointer, volume and
+// layout events can fire before the seek to the saved position completes.
+#[cfg(any(target_family = "wasm", test))]
+pub(super) fn records_position(event: &str, previous: u64, second: u64) -> bool {
+    match event {
+        "timeupdate" => second.abs_diff(previous) >= 5,
+        "seeked" | "pause" | "ended" | "pagehide" => true,
+        _ => false,
+    }
+}
+
+#[test]
+fn startup_events_cannot_erase_the_saved_playhead_before_metadata_arrives() {
+    for event in [
+        "play",
+        "waiting",
+        "resize",
+        "volumechange",
+        "loadedmetadata",
+        "pointermove",
+        "emptied",
+    ] {
+        assert!(!records_position(event, 42, 0));
+    }
+    assert!(records_position("seeked", 42, 43));
+    assert!(records_position("pagehide", 42, 42));
+    assert!(!records_position("timeupdate", 42, 43));
+    assert!(records_position("timeupdate", 42, 47));
+}
+
 fn load() -> Vec<Record> {
     #[cfg(target_family = "wasm")]
     if let Some(mut items) = super::host::store()
@@ -26,14 +56,16 @@ fn load() -> Vec<Record> {
 #[derive(Clone)]
 pub(super) struct Key(String, String);
 impl Key {
-    pub(super) fn new(tile: &Tile) -> Self {
-        let prefix = format!("{}|", tile.source);
-        let id = if tile.source == "browser-files" {
+    fn id(tile: &Tile) -> &str {
+        if tile.source == "browser-files" {
             tile.plan["resumeKey"].as_str().unwrap_or(&tile.id)
         } else {
             &tile.id
-        };
-        let key = prefix.clone() + id;
+        }
+    }
+    pub(super) fn new(tile: &Tile) -> Self {
+        let prefix = format!("{}|", tile.source);
+        let key = prefix.clone() + Self::id(tile);
         Self(
             key,
             tile.parent
@@ -72,6 +104,26 @@ impl Key {
             }
         })
     }
+}
+
+// Rank is the order of the last actual checkpoint, independent of wall-clock
+// changes. A finished child can still lead to a following episode.
+pub(super) fn checkpoint(tile: &Tile) -> Option<(usize, bool)> {
+    if matches!(tile.shelf, Shelf::Live | Shelf::Guide | Shelf::Radio) {
+        return None;
+    }
+    SAVED.with_borrow(|items| {
+        if items.is_empty() {
+            return None;
+        }
+        let id = Key::id(tile);
+        let matches = |key: &str| key.split_once('|') == Some((tile.source.as_str(), id));
+        items
+            .iter()
+            .enumerate()
+            .find(|(_, r)| matches(&r.0) || matches(&r.1))
+            .map(|(rank, r)| (rank, r.2 == r.3))
+    })
 }
 
 pub(super) fn fraction(tile: &Tile) -> Option<f32> {
