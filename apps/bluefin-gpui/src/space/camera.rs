@@ -1,8 +1,9 @@
 //! One rectilinear lens and one rigid eye pose for the room, its reflections
 //! and the native decoder plane. XR supplies its own per-eye poses.
-use super::geometry::seat;
+use super::geometry::{cabinet_z, seat};
 
 pub struct Camera {
+    cabinet: f32,
     pub eye: [f32; 3],
     pub view: [f32; 16],
     pub projection: [f32; 16],
@@ -21,8 +22,13 @@ impl Camera {
         // Choose the distance first. A short lens on tall or panoramic
         // windows used to magnify objects dramatically near both edges.
         let long = aspect.max(1.);
+        let cabinet = cabinet_z(room);
         // Show the flanking slats and cove in the apartment's resting view.
-        let mut focal = if room == 5 { 1.11 * long } else { 1.22 * long };
+        let mut focal = match room {
+            5 => 1.11,
+            0 => 1.30,
+            _ => 1.22,
+        } * long;
         if room == 4 && aspect > 1. {
             focal = 1.068 * long;
         }
@@ -36,7 +42,7 @@ impl Camera {
             };
             let reach = [1.36, 1.36, 1.36, 1.36, 3.23, 0.566][room];
             let rest = [1.23, 1.23, 1.23, 1.23, 1.79, 0.53][room];
-            let setback = (span * focal / (1.84 * aspect) - (seat(room)[2] + 1.59 - z))
+            let setback = (span * focal / (1.84 * aspect) - (seat(room)[2] - cabinet - z))
                 .clamp(rest - seat(room)[2], reach - seat(room)[2]);
             origin[2] += setback;
             // The auditorium has a raked central aisle.
@@ -44,9 +50,9 @@ impl Camera {
                 // Clear the headrests even at the back of the rake on a tall phone.
                 origin[1] += 0.222 * setback;
                 // Keep the aperture and its borders inside panoramic windows.
-                focal = focal.min(1.78 * (origin[2] + 1.59 - z) / (plane[4] + 0.16));
+                focal = focal.min(1.78 * (origin[2] - cabinet - z) / (plane[4] + 0.16));
             }
-            let fit = 1.88 * (origin[2] + 1.59 - z) * aspect / span;
+            let fit = 1.88 * (origin[2] - cabinet - z) * aspect / span;
             focal = focal.min(if room == 4 { fit } else { fit.max(1.07 * long) });
         }
         let f = if zoom < 1. {
@@ -107,6 +113,7 @@ impl Camera {
             eye,
             view,
             projection,
+            cabinet,
         }
     }
 
@@ -131,7 +138,7 @@ impl Camera {
         zoom: f32,
         margin: f32,
     ) {
-        let distance = (self.eye[2] + 1.59 - z).max(0.01);
+        let distance = (self.eye[2] - self.cabinet - z).max(0.01);
         let f = 2. * margin * zoom * distance * (aspect / width).min(1. / height);
         self.projection[0] = f / aspect;
         self.projection[5] = f;

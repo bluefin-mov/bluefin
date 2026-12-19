@@ -118,7 +118,20 @@ impl Mesh {
                     let core: V =
                         std::array::from_fn(|j| q[j].clamp(r - d[j] * 0.5, d[j] * 0.5 - r));
                     let n = unit(at(q, scale(core, -1.)));
-                    let p = at(at(c, core), scale(n, r));
+                    // Avoid flat upholstery. A shallow crown with a gathered welt
+                    // tapers to the same position along every shared face edge.
+                    let uvw: V = std::array::from_fn(|j| 2. * q[j] / d[j]);
+                    let crown = (1. - uvw[a] * uvw[a]) * (1. - uvw[b] * uvw[b]);
+                    let loft = if d[1] < 0.29 { 0.008 } else { 0.012 };
+                    let seam = 0.0028 * (-(crown - 0.16).powi(2) * 188.).exp();
+                    let p = at(at(c, core), scale(n, r + loft * crown - seam));
+                    let mut slope = n;
+                    for j in [a, b] {
+                        let other = if j == a { b } else { a };
+                        slope[j] +=
+                            4. * loft * uvw[j] * (1. - uvw[other] * uvw[other]) * crown / d[j];
+                    }
+                    let n = unit(slope);
                     let uv = map(
                         chart,
                         0.5 + (p[a] - c[a]) / d[a],
@@ -353,17 +366,23 @@ impl Mesh {
             );
         }
         let edge = [l + 3., t + 4., l + 9., b - 5.];
+        // Allow 30 mm at the skirting, with the loaded feet on the slab.
+        let (centre, depth) = if id == 0 {
+            (-2.15, 1.)
+        } else {
+            (-1.623, 0.804)
+        };
         self.joinery(
-            [0., 0.342, -1.623],
-            [w, 0.676, 0.75],
+            [0., 0.342, centre],
+            [w, 0.676, depth - 0.054],
             [l, t, r, b],
             [l, lip, r, t],
             edge,
             MATTE,
         );
         self.joinery(
-            [0., 0.701, -1.623],
-            [w + 0.044, 0.042, 0.804],
+            [0., 0.701, centre],
+            [w + 0.044, 0.042, depth],
             [l, t - 2., r, t + 1.],
             [l + 16., lip + 2., r - 16., t - 1.],
             edge,
@@ -513,6 +532,9 @@ impl Mesh {
                 [254., 235., 376., 252.],
                 POLISH,
             );
+        }
+        if id == 0 {
+            self.shade_glass();
         }
     }
     fn drape(&mut self, c: V, w: f32, h: f32, folds: usize) {
@@ -994,7 +1016,7 @@ impl Mesh {
             for z in [-0.318, 0.22, 0.758] {
                 self.soft(
                     [k * 1.12, 0.729, z],
-                    [0.851, 0.267, 0.69],
+                    [0.851, 0.267, 0.539],
                     0.44,
                     leather,
                     MATTE,
@@ -1004,14 +1026,14 @@ impl Mesh {
         for x in [-0.85, 0., 0.85] {
             self.soft(
                 [x, 0.737, 0.806],
-                [1.04, 0.254, 0.8],
+                [0.852, 0.254, 0.8],
                 0.3,
                 [229., 279., 362., 307.],
                 MATTE,
             );
             self.soft(
                 [x, 0.908, 1.024],
-                [1.09, 0.504, 0.335],
+                [0.854, 0.504, 0.335],
                 0.41,
                 [271., 266., 402., 289.],
                 MATTE,

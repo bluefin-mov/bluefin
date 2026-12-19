@@ -85,8 +85,22 @@ impl Interior {
         );
         let (plate, sky, still, vintage, lunar) = futures_util::future::join5(
             plate,
-            optional(matches!(id, 2 | 5), "waterfront.webp"),
-            optional(id == 5, "still-life.webp"),
+            optional(
+                matches!(id, 0 | 2 | 5),
+                if id == 0 {
+                    "coast.webp"
+                } else {
+                    "waterfront.webp"
+                },
+            ),
+            optional(
+                matches!(id, 0 | 5),
+                if id == 0 {
+                    "textiles.webp"
+                } else {
+                    "still-life.webp"
+                },
+            ),
             optional(vintage, "heritage.bin"),
             optional(id == 5, "lunar.bin"),
         )
@@ -147,6 +161,7 @@ struct Scene {
     aisle: Cell<f32>,
     lines: Cell<bool>,
     curve: Cell<bool>,
+    fit: Cell<geometry::PictureFit>,
     spin: Cell<f32>,
     target: Cell<f32>,
     kind: Cell<usize>,
@@ -337,6 +352,15 @@ impl Scene {
             geometry::era(self.screen, self.kind.get())
         }
     }
+    fn raster_scale(&self) -> [f32; 2] {
+        if self.screen && self.kind.get() == 0 {
+            self.fit
+                .get()
+                .scale(self.video.video_width(), self.video.video_height())
+        } else {
+            [1.; 2]
+        }
+    }
     fn theater(&self) -> bool {
         self.screen && self.kind.get() == 2
     }
@@ -458,6 +482,20 @@ impl Scene {
             && e.text_content().as_deref() != Some(name)
         {
             e.set_text_content(Some(name));
+        }
+        if let Some(b) = self.button("raster") {
+            flag(&b, "hidden", !self.screen || self.kind.get() != 0);
+            let name = self.fit.get().label();
+            if b.get_attribute("data-mode").as_deref() != Some(name) {
+                let _ = b.set_attribute("data-mode", name);
+                let _ = b.set_attribute(
+                    "aria-label",
+                    &format!("TV remote, aspect ratio, {name}. Change picture size"),
+                );
+                if let Ok(Some(label)) = b.query_selector("span") {
+                    label.set_text_content(Some(name));
+                }
+            }
         }
         for key in ["lines", "curve"] {
             if let Some(b) = self.button(key) {
@@ -1406,6 +1444,12 @@ impl Scene {
                     self.lines.set(!self.lines.get());
                     send(Command::Lines);
                 }
+                "raster" if self.screen && self.kind.get() == 0 => {
+                    self.fit.set(self.fit.get().next());
+                    if let Some(r) = self.renderer.borrow_mut().as_mut() {
+                        r.refresh_picture();
+                    }
+                }
                 "curve" => {
                     self.curve.set(!self.curve.get());
                     send(Command::Curve);
@@ -1564,6 +1608,7 @@ impl Gallery {
             drawn_opening: Cell::new(0.),
             aisle: Default::default(),
             curve: Cell::new(ui.room.curved),
+            fit: Cell::default(),
             lines: Cell::new(ui.room.lines),
             spin: Cell::new(0.),
             target: Cell::new(0.),

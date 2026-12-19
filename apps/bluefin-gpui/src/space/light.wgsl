@@ -3,6 +3,7 @@
 // Only this pass and the screen material can read the video.
 @group(0) @binding(0) var picture:texture_2d<f32>;
 @group(0) @binding(1) var linearSampler:sampler;
+@group(0) @binding(2) var<uniform> rasterScale:vec4f;
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
     return vec4f(f32((i<<1u)&2u)*2.-1.,f32(i&2u)*2.-1.,0.,1.);
 }
@@ -25,7 +26,8 @@
         let v=select(depth,1.-depth,row%2==1);
         var q=select(vec2f(u,v),vec2f(v,u),side);
         if row==4 {q=(vec2f(id.x%3.,floor(id.x/3.))+st)/vec2f(3.,2.);}
-        let c=textureSampleLevel(picture,linearSampler,q,0.).rgb;
+        q=(q-.5)*rasterScale.xy+.5;
+        let c=textureSampleLevel(picture,linearSampler,q,0.).rgb*select(0.,1.,all(abs(q-.5)<=vec2f(.5)));
         sum+=c*c;
         if row!=4 && j<16 {
             let d=.129+.086*st.y*4.;

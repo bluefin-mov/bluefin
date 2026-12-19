@@ -6,6 +6,9 @@ mod interiors;
 pub mod sky;
 #[path = "tube.rs"]
 mod tube;
+pub use tube::cabinet_z;
+// The final six bands of the Den pendant are drawn with transmission.
+pub const SHADE_INDICES: u32 = 32 * 6 * 6;
 #[path = "wick.rs"]
 pub mod wick;
 type V = [f32; 3];
@@ -71,6 +74,42 @@ impl<'a> Kit<'a> {
             timber,
             lights,
         })
+    }
+}
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub enum PictureFit {
+    #[default]
+    Original,
+    Zoom,
+    Stretch,
+}
+impl PictureFit {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Original => Self::Zoom,
+            Self::Zoom => Self::Stretch,
+            Self::Stretch => Self::Original,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Zoom => "Zoom to fill",
+            Self::Stretch => "Stretch to fit",
+        }
+    }
+    // Inverse UV transform. Coordinates outside the active raster are
+    // unexcited phosphor. The same transform drives video light sampling.
+    pub fn scale(self, width: u32, height: u32) -> [f32; 2] {
+        if width == 0 || height == 0 {
+            return [1.; 2];
+        }
+        let ratio = width as f32 * 0.75 / height as f32;
+        match self {
+            Self::Original => [(1. / ratio).max(1.), ratio.max(1.)],
+            Self::Zoom => [(1. / ratio).min(1.), ratio.min(1.)],
+            Self::Stretch => [1.; 2],
+        }
     }
 }
 pub fn seat(id: usize) -> [f32; 3] {
@@ -334,20 +373,19 @@ impl Mesh {
         }
     }
 
-    fn vintage(&mut self, model: &[u8], ratio: f32) -> Option<()> {
+    fn vintage(&mut self, model: &[u8]) -> Option<()> {
         let len = u32::from_le_bytes(model.get(4..8)?.try_into().ok()?) as usize;
-        let (dw, dh) = crate::room::extension(ratio);
-        let unit = (1.37 / (0.61 + dw)).min(0.91 / (0.467 + dh));
+        let unit = tube::UNIT;
         self.plane = [
             -0.065402 * unit,
-            (0.030781 + crate::room::FOOT + dh * 0.5) * unit,
+            (0.030781 + crate::room::FOOT) * unit,
             0.1924 * unit,
-            (0.36 + dw) * unit,
-            (0.27 + dh) * unit,
+            0.36 * unit,
+            0.27 * unit,
         ];
-        self.feet = [0.240 + dw * 0.5, -0.036, 0.032, 0.148].map(|n| n * unit);
+        self.feet = [0.240, -0.036, 0.032, 0.148].map(|n| n * unit);
         for v in model.get(8..8 + len)?.chunks_exact(16) {
-            let (p, n, uv, glass) = tube::vertex(v, dw, dh, unit, crate::room::FOOT);
+            let (p, n, uv, glass) = tube::vertex(v, 0., 0., unit, crate::room::FOOT);
             self.point(p, n, uv, if glass { TUBE } else { HERITAGE }, WHITE);
         }
         Some(())
@@ -894,7 +932,7 @@ impl Mesh {
             mesh.projection(ratio);
         } else if screen && kind == 10 {
             mesh.oled(ratio);
-        } else if !screen || kind != 0 || mesh.vintage(model, ratio).is_none() {
+        } else if !screen || kind != 0 || mesh.vintage(model).is_none() {
             mesh.cabinet(kind, screen, ratio, record);
         }
         mesh.actor = mesh.count();

@@ -195,7 +195,7 @@ fn furnished_rooms_fit_the_lazy_route() {
         (hardware, (1152, 1536)),
         (irradiance, (1536, 1344)),
         (atlas, (1152, 384)),
-        (weave, (384, 768)),
+        (weave, (384, 384)),
     ] {
         assert_eq!(
             image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::WebP)

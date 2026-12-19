@@ -240,11 +240,11 @@ fn den_cabinet() -> World {
     let len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
     let mut mesh = Mesh::default();
     for v in data[8..8 + len].chunks_exact(16) {
-        let (p, n, _, glass) = tube::vertex(v, 0.12, 0., 1.37 / 0.73, 0.2284);
+        let (p, n, _, glass) = tube::vertex(v, 0., 0., tube::UNIT, 0.2284);
         mesh.indices
             .extend_from_slice(&(mesh.vertices.len() as u16).to_le_bytes());
         mesh.vertices.push((
-            at(p, [0., 0.722, -1.59]),
+            at(p, [0., 0.722, tube::cabinet_z(0)]),
             n,
             0.,
             if glass { 1. } else { 0. },
@@ -398,17 +398,17 @@ fn sources(id: usize) -> Vec<Emitter> {
             _ => (),
         }
     }
-    // At its reference 16:9 size the Den tube sits on the 722 mm
+    // At its original 4:3 size the Den tube sits on the 722 mm
     // sideboard. Bake at the phosphor, not at the centre of the case.
     // Its two channels hold direct visibility and indirect return.
     if id == 0 {
-        let scale = 1.37 / (0.61 + 0.12);
-        let (w, h) = (0.48 * scale, 0.27 * scale);
+        let scale = tube::UNIT;
+        let (w, h) = (0.36 * scale, 0.27 * scale);
         add(
             [
                 -0.065402 * scale,
                 0.722 + 0.259181 * scale,
-                -1.59 + 0.1924 * scale,
+                tube::cabinet_z(0) + 0.1924 * scale,
             ],
             [w, 0., 0.],
             [0., h, 0.],
@@ -565,7 +565,7 @@ fn integrate(
             let power = direct(p, n, q, s) / samples as f32;
             e[s.channel] += power;
             // The tube evaluates direct exit rays at playback for its
-            // adjustable aspect and cabinet angle. Only bake its return.
+            // fixed aperture and current angle. Only bake its return.
             if !den && s.channel == 2 {
                 profile[patch(u, v)] += power;
                 profile[6] += power;

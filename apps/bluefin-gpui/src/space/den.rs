@@ -247,7 +247,7 @@ impl Mesh {
         for x in [-0.676, 0., 0.676] {
             // Recessed cane below the rails. The chart is in repeats per metre.
             self.panel(
-                [x, 0.353, -1.242],
+                [x, 0.353, -1.671],
                 [0.573, 0., 0.],
                 [0., 0.531, 0.],
                 [0., 0., 630. * 8., 315. * 7.5],
@@ -255,7 +255,7 @@ impl Mesh {
             );
             for k in [-1., 1.] {
                 self.joinery(
-                    [x + 0.306 * k, 0.351, -1.238],
+                    [x + 0.306 * k, 0.351, -1.667],
                     [0.039, 0.589, 0.039],
                     edge,
                     wood,
@@ -263,7 +263,7 @@ impl Mesh {
                     POLISH,
                 );
                 self.joinery(
-                    [x, 0.351 + 0.283 * k, -1.238],
+                    [x, 0.351 + 0.283 * k, -1.667],
                     [0.587, 0.037, 0.042],
                     wood,
                     wood,
@@ -275,7 +275,7 @@ impl Mesh {
         let brass = [286., 203., 287., 214.];
         for x in [-0.371, -0.301, 0.301, 0.371] {
             self.joinery(
-                [x, 0.353, -1.197],
+                [x, 0.353, -1.626],
                 [0.016, 0.164, 0.021],
                 brass,
                 brass,
@@ -332,14 +332,36 @@ impl Mesh {
             }
         }
         self.chair = None;
-        // A bound circular rug sits proud of the wall-to-wall carpet.
-        self.drum(
-            [0., 0.018, 0.067],
-            [2.39, 0.036, 2.39],
-            [0.; 4],
-            [0.; 4],
-            241,
-        );
+        // The binding sits below the cut ends. Carry the height field
+        // around the lip so the silhouette and its shadow follow the pile.
+        let fringe = |angle: f32| {
+            0.003 * (angle * 37.).cos()
+                + 0.002 * (angle * 113.).sin()
+                + 0.0021 * (angle * 67.).cos()
+        };
+        self.grid(184, 12, 241, |u, v| {
+            let a = TAU * u;
+            let (s, c) = a.sin_cos();
+            let r = 1.195 * v + v * v * fringe(a);
+            let (x, z) = (s * r, c * r);
+            let wave = (x * 41. + z * 28.).sin() * (z * 35. - x * 19.).cos();
+            let h = 0.036 + 0.0021 * wave + v * v * fringe(a) * 0.47;
+            (
+                [x, h, 0.067 + z],
+                unit([-0.043 * wave, 1., 0.06 * (z * 33. + x * 18.).sin()]),
+                [u, v],
+            )
+        });
+        self.grid(368, 3, 241, |u, v| {
+            let a = TAU * u;
+            let (s, c) = a.sin_cos();
+            let r = 1.195 + fringe(a) * (1. - v) + 0.003 * (v * PI).sin() - 0.006 * v;
+            (
+                [s * r, (0.036 + 0.47 * fringe(a)) * (1. - v), 0.067 + c * r],
+                unit([s, 1.4 - 1.9 * v, c]),
+                [u, v],
+            )
+        });
         let pivot = [-2.295, 0., -1.524];
         self.chair = Some((pivot, 0.46, pivot));
         // The low round chair across from the reading lamp.
@@ -380,118 +402,154 @@ impl Mesh {
             [436., 190., 452., 201.],
             0x490069,
         );
-        // Distances along the back, seat, arm and skirt maintain stitch size
-        // over the folds. The right selvage falls outside the arm.
-        const PATH: &[[f32; 2]] = &[
-            [0.125, -1.91],
-            [0.85, -1.914],
-            [1.252, -1.864],
-            [1.332, -1.811],
-            [1.368, -1.72],
-            [1.362, -1.618],
-            [1.283, -1.524],
-            [0.954, -1.504],
-            [0.711, -1.483],
-            [0.656, -1.453],
-            [0.641, -1.334],
-            [0.648, -1.061],
-            [0.639, -0.943],
-            [0.592, -0.892],
-            [0.482, -0.881],
-            [0.174, -0.866],
-        ];
-        let mut distance = [0.; PATH.len()];
-        for (i, pair) in PATH.windows(2).enumerate() {
-            distance[i + 1] =
-                distance[i] + (pair[0][0] - pair[1][0]).hypot(pair[0][1] - pair[1][1]);
-        }
-        let point = |u: f32, v: f32| {
-            let r = (v * (PATH.len() - 1) as f32).clamp(0., (PATH.len() - 1) as f32);
-            let i = (r as usize).min(PATH.len() - 2);
-            let blend = |a: f32, b: f32| a + (b - a) * (r - i as f32);
-            let s = blend(distance[i], distance[i + 1]);
-            let mut y = blend(PATH[i][0], PATH[i + 1][0]);
-            let mut z = blend(PATH[i][1], PATH[i + 1][1]);
-            // Keep a layer of yarn over the rounded crown and in front
-            // of the upholstery even at a trough in the fabric.
-            y += 0.042 * ((y - 1.19) / 0.16).clamp(0., 1.);
-            z += 0.046 * ((z + 1.63) / 0.10).clamp(0., 1.) * ((y - 0.62) / 0.16).clamp(0., 1.);
-            let push = (s - 1.9).clamp(0., 0.45);
-            let arm = (1. - ((s - 2.59) * 1.87).powi(2)).max(0.);
-            let mut x = 2.025 + 0.742 * u + 0.288 * push;
-            let side = (x - 2.791).max(0.) * ((s - 1.41) / 0.59).clamp(0., 1.);
-            x -= side * 0.77;
-            y += arm * ((u - 0.22) * 1.93).clamp(0., 1.) * 0.245 - side * 1.26;
-            y += 0.042 * (u * 7. + 1.).sin() * ((s - 2.7) * 3.).clamp(0., 1.);
-            // Scalloped selvage and the low ridges where colour rows meet.
-            // The individual plies are in the Cycles bake, below pixel scale
-            // at the normal viewing distance.
-            let ridge = 0.0022 * (u * TAU * 16. + 0.39 * (s * 43.).sin()).cos();
-            x += 0.004 * (s * 119.).sin() * (2. * u - 1.).powi(12);
-            let fold =
-                ridge + 0.011 * (u * 29. + s * 1.7).sin() + 0.008 * (u * 53. - s * 3.1).cos();
-            y += fold + 0.021 * (TAU * u * 2.).sin();
-            z += fold * (if s > 1.4 { 1. } else { -1. });
-            ([x, y, z], [s * 6.7, u * 4.96])
-        };
-        self.grid(72, 60, 0x00003c, |u, v| {
-            let (p, uv) = point(u, v);
-            let diff = |x: V, y: V| at(x, scale(y, -1.));
-            let a = diff(point(u + 0.0004, v).0, point(u - 0.0004, v).0);
-            let b = diff(point(u, v - 0.0004).0, point(u, v + 0.0004).0);
-            let n = unit([
-                a[1] * b[2] - a[2] * b[1],
-                a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0],
-            ]);
-            (p, n, uv)
-        });
+        self.afghan(true);
         self.chair = None;
-        // A second throw lies over the couch back and pools on the seat.
-        let point = |u: f32, v: f32| {
-            let path = [
-                [2.34, 0.63],
-                [2.297, 1.156],
-                [2.237, 1.266],
-                [2.113, 1.299],
-                [1.914, 1.297],
-                [1.811, 1.237],
-                [1.79, 0.811],
-                [1.775, 0.662],
-                [1.734, 0.639],
-                [1.496, 0.637],
-                [1.251, 0.638],
-                [1.153, 0.597],
-                [1.109, 0.398],
-            ];
-            let t = v.clamp(0., 1.) * (path.len() - 1) as f32;
-            let i = (t as usize).min(path.len() - 2);
-            let mut s = 0.;
-            for (j, pair) in path.windows(2).take(i + 1).enumerate() {
-                let dz: f32 = pair[0][0] - pair[1][0];
-                s += dz.hypot(pair[0][1] - pair[1][1]) * (t - j as f32).min(1.);
-            }
-            let lerp = |k: usize| path[i][k] + (t - i as f32) * (path[i + 1][k] - path[i][k]);
-            let fold = 0.014 * (u * 27. + s * 1.1).sin() + 0.009 * (u * 51. + s * 3.1).cos();
-            let p = [
-                0.412 + u * 1.112 + 0.045 * (2.4 * s).sin(),
-                lerp(1) - 0.10 * ((lerp(1) - 0.7) / 0.4).clamp(0., 1.) + fold,
-                lerp(0) - fold,
-            ];
-            (p, [s * 6.7, u * 5.84])
+        self.afghan(false);
+    }
+
+    // Trace the cloth over the crown, back, cushion and skirt. Coordinates
+    // are in metres in the furniture frame, before turning the armchair.
+    fn afghan(&mut self, chair: bool) {
+        let path: &[[f32; 2]] = if chair {
+            &[
+                [0.29, -1.86],
+                [1.24, -1.854],
+                [1.329, -1.819],
+                [1.367, -1.753],
+                [1.372, -1.655],
+                [1.351, -1.572],
+                [1.293, -1.523],
+                [1.191, -1.506],
+                [0.812, -1.489],
+                [0.691, -1.467],
+                [0.648, -1.424],
+                [0.629, -1.32],
+                [0.63, -1.126],
+                [0.623, -1.014],
+                [0.607, -0.949],
+                [0.556, -0.904],
+                [0.445, -0.893],
+                [0.278, -0.89],
+                [0.135, -0.854],
+            ]
+        } else {
+            &[
+                [0.57, 2.274],
+                [1.034, 2.251],
+                [1.133, 2.222],
+                [1.179, 2.152],
+                [1.19, 2.048],
+                [1.182, 1.956],
+                [1.147, 1.883],
+                [1.059, 1.842],
+                [0.836, 1.818],
+                [0.713, 1.787],
+                [0.659, 1.727],
+                [0.642, 1.639],
+                [0.641, 1.386],
+                [0.631, 1.252],
+                [0.591, 1.171],
+                [0.538, 1.135],
+                [0.432, 1.12],
+                [0.265, 1.099],
+                [0.173, 1.087],
+            ]
         };
-        self.grid(48, 48, 60, |u, v| {
-            let (p, uv) = point(u, v);
-            let a = at(point(u + 0.001, v).0, scale(p, -1.));
-            let b = at(point(u, v + 0.001).0, scale(point(u, v - 0.001).0, -1.));
-            (
-                p,
-                unit([
+        let ease = |x: f32| {
+            let x = x.clamp(0., 1.);
+            x * x * (3. - 2. * x)
+        };
+        let drape = |u: f32, v: f32| {
+            let t = v.clamp(0., 1.) * (path.len() - 1) as f32;
+            let j = (t as usize).min(path.len() - 2);
+            let a = t - j as f32;
+            let coord = |k: usize| {
+                // Local monotone tangents keep the bends within the anchors.
+                let slope = |i: usize| {
+                    let l = path[i][k] - path[i.saturating_sub(1)][k];
+                    let r = path[(i + 1).min(path.len() - 1)][k] - path[i][k];
+                    if l * r > 0. { 2. * l * r / (l + r) } else { 0. }
+                };
+                path[j][k]
+                    + (path[j + 1][k] - path[j][k]) * ease(a)
+                    + a * (1. - a) * ((1. - a) * slope(j) - a * slope(j + 1))
+            };
+            let (mut y, mut z) = (coord(0), coord(1));
+            let side = if chair { 1. } else { -1. };
+            let fold = 0.011 * (u * 35. + v * 6.).sin()
+                + 0.006 * (u * 68. - v * 7.).cos()
+                + 0.003 * (u * 115. + v * 9.).sin();
+            let mut x = if chair {
+                2.126 + 0.97 * u + 0.045 * ease((t - 7.) / 6.)
+            } else {
+                0.64 + 1.35 * u + 0.048 * (v * 11.).sin()
+            };
+            let skirt = ease((t - 13.) / 4.);
+            let cross = if chair { 2.82 } else { 1.607 };
+            let mut drop = (x - cross).max(0.);
+            if chair {
+                // Carry the fabric over the top of the 748 mm armrest.
+                let over =
+                    ease((x - 2.49) / 0.163) * ease((t - 6.) / 3.) * (1. - ease((t - 14.) / 2.));
+                // Round the end outside the front cap of the arm. Do not
+                // start the vertical fall until the farthest stitch is clear.
+                let across = ease((x - 2.49) / 0.148);
+                let advance = ease((t - 11.) / 3.) * (1. - ease((t - 15.) / 3.));
+                z += across * advance * 0.109;
+                let rolled = 0.776 - 0.037 * ease((t - 13.55) / 0.69) - 0.607 * skirt;
+                y += over * (rolled - y).max(0.);
+                let skirt_over = ease((t - 14.) / 2.);
+                z = z.max(-0.951 + 0.114 * skirt_over - 1.5 * (1. - ease((t - 13.) / 1.))) * across
+                    + z * (1. - across);
+            }
+            // Fullness goes into the side fall, with a rolled turn at the edge.
+            let wrap = ease(drop / 0.084);
+            x += wrap * (0.04 - drop);
+            drop *= wrap;
+            let edge = (2. * u - 1.).powi(14);
+            x += 0.0035 * edge * (t * 5.7).sin() + wrap * fold;
+            y -= drop * (1. - 0.89 * skirt);
+            y += fold * (1. - wrap) + skirt * (0.034 * (u * 14.).cos() + 0.017 * (u * 26.).sin());
+            z += side
+                * (fold * (2. * ease((t - 2.) / 4.) - 1.)
+                    + 0.016 * (u * 15. + v * 6.).cos() * skirt);
+            [x, y, z]
+        };
+        let (cols, rows) = if chair { (72, 60) } else { (48, 48) };
+        // Accumulate arc length on each warp and weft. The swatch has
+        // 4 groups of 3 double crochets by 6 courses in 96 mm.
+        let mut chart = vec![[0.; 2]; (cols + 1) * (rows + 1)];
+        let step = |a: V, b: V| (a[0] - b[0]).hypot(a[1] - b[1]).hypot(a[2] - b[2]) / 0.096;
+        let (du, dv) = (1. / cols as f32, 1. / rows as f32);
+        for j in 0..=rows {
+            for i in 0..=cols {
+                let k = j * (cols + 1) + i;
+                let (u, v) = (i as f32 * du, j as f32 * dv);
+                let p = drape(u, v);
+                if j > 0 {
+                    chart[k][0] = chart[k - cols - 1][0] + step(p, drape(u, v - dv));
+                }
+                if i > 0 {
+                    chart[k][1] = chart[k - 1][1] + step(p, drape(u - du, v));
+                }
+            }
+        }
+        self.grid(cols, rows, 60, |u, v| {
+            let a = at(drape(u + du * 0.5, v), scale(drape(u - du * 0.5, v), -1.));
+            let b = at(drape(u, v + dv * 0.5), scale(drape(u, v - dv * 0.5), -1.));
+            let sign = if chair { -1. } else { 1. };
+            let normal = unit(scale(
+                [
                     a[1] * b[2] - a[2] * b[1],
                     a[2] * b[0] - a[0] * b[2],
                     a[0] * b[1] - a[1] * b[0],
-                ]),
-                uv,
+                ],
+                sign,
+            ));
+            (
+                drape(u, v),
+                normal,
+                chart[(v / dv).round() as usize * (cols + 1) + (u / du).round() as usize],
             )
         });
     }
