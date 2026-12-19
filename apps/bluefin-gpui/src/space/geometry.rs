@@ -6,6 +6,8 @@ mod interiors;
 pub mod sky;
 #[path = "tube.rs"]
 mod tube;
+#[path = "wick.rs"]
+pub mod wick;
 type V = [f32; 3];
 pub const STRIDE: usize = 60;
 const WHITE: u32 = 0xffffff;

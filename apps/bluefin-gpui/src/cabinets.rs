@@ -272,11 +272,19 @@ fn tabletop_detail_fits_the_optional_image_route() {
     assert!(data.len() <= 512 * 1024);
     let reader =
         image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::WebP);
-    assert_eq!(reader.into_dimensions().unwrap(), (1408, 1920));
+    assert_eq!(reader.into_dimensions().unwrap(), (2048, 1920));
     let image = image::load_from_memory_with_format(data, image::ImageFormat::WebP)
         .unwrap()
         .into_rgba8();
-    let layers: Vec<_> = image.as_raw().chunks_exact(1408 * 640 * 4).collect();
+    let layers: Vec<_> = image.as_raw().chunks_exact(2048 * 640 * 4).collect();
+    let mut seen = std::collections::HashSet::new();
+    for k in 0..8 {
+        let light =
+            image::imageops::crop_imm(&image, 1408 + (k % 2) * 320, (k / 2) * 480, 320, 480)
+                .to_image();
+        assert!(light.pixels().any(|v| v[0] > 128));
+        assert!(seen.insert(light.into_raw()));
+    }
     let samples = |layer: &[u8]| layer.chunks_exact(4).filter(|v| v[0] > 64).count();
     for plane in &layers {
         assert!(samples(plane) > 1000);

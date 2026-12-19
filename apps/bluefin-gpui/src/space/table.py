@@ -292,7 +292,10 @@ for tag,m in mats.items():
             for poly in mesh.polygons:
                 poly.use_smooth=False
             mesh.update()
+    if tag==166:
+        cotton = item
     if tag==167:
+        plume = item
         item.visible_shadow=False
         item.visible_diffuse=False
         m.cycles.emission_sampling='NONE'
@@ -313,7 +316,7 @@ dist.inputs[1].default_value=(.362,.764,-.732)
 link(wax,ramp(wax,dist.outputs['Value'],[(.0,(1.,.797,.321)),(.008,(.79,.379,.097)),
     (.023,(.164,.048,.006)),(.041,(.009,.002,.0004))]),bs(wax).inputs['Emission Color'])
 wax.cycles.emission_sampling='NONE'
-lathe('Wax',.362,-.762,[(.742,.0001),(.742,.030),(.775,.030),(.774,.017),(.773,.0001)],wax)
+pool=lathe('Wax',.362,-.762,[(.742,.0001),(.742,.030),(.775,.030),(.774,.017),(.773,.0001)],wax)
 # Raised brass wires follow two families of helices around the votive.
 wire=solid('Burnished lattice',(.395,.208,.078),.26,.72)
 for j in range(20):
@@ -401,8 +404,24 @@ def light(group, p, width, height, power, rgb, target=(0.,.77,-.765)):
     sc.collection.objects.link(o)
     data.color=rgb
     lights.append((group,data,power))
+    return o
 
-light('fire',(.363,.788,-.762),.004,0.,.146,(1.,.392,.083))
+if mode == 'burn':
+    # Fixed seed, identical lens, independent path integrals. Render only
+    # the crystal, brass, votive and stone where the parallax is appreciable.
+    sc.render.use_border = sc.render.use_crop_to_border = True
+    sc.render.border_min_x,sc.render.border_max_x = 944.01/1408,1264.01/1408
+    sc.render.border_min_y,sc.render.border_max_y = 64.01/640,544.01/640
+    plume.visible_camera=False  # the player draws the live luminous shell
+    shape=[v.co.copy() for v in plume.data.vertices]
+    level=[v.co.copy() for v in pool.data.vertices]
+    # Approximate the radiating soot column by three finite sources.
+    emitters=[]
+    for weight in (.32,.53,.15):
+        lamp=light('fire',(.363,.788,-.762),.0031,0.,.146*weight,(1.,.392,.083))
+        emitters.append(lamp)
+else:
+    light('fire',(.363,.788,-.762),.004,0.,.146,(1.,.392,.083))
 light('screen',(0.,1.278,-1.563),1.67,.94,22.,(1.,1.,1.))
 for side in (-1.,1.):
     light('room',(.69*side,1.977,-.64),.14,.14,6.6,(1.,.63,.37))
@@ -439,7 +458,27 @@ for p,d,power in [
     if p[1]<.77:
         o.visible_glossy=False
     cards.append((card,power))
-for which in (['room','screen','fire'] if mode=='atlas' else [mode]):
+passes=['room','screen','fire'] if mode=='atlas' else [mode]
+if mode=='burn':
+    passes=['burn'+str(i) for i in range(8)]
+for name in passes:
+    which=name
+    if mode=='burn':
+        which='fire'
+        i=int(name[-1])
+        lean=.0058 if i%2 else -.0058
+        drop,height=[(0.,1.26),(0.,.74),(.009,1.),(.026,1.)][i//2]
+        for v,pt in zip(plume.data.vertices,shape):
+            t=(pt.y-.781)/.0155
+            v.co=pt+Vector((lean*t*t,(height-1.)*.0155*t-drop,0.))
+        for o,t in zip(emitters,(.24,.49,.75)):
+            o.location=(.362+(.0024+lean)*t*t,.781+.0155*height*t-drop,-.762)
+        for v,pt in zip(pool.data.vertices,level):
+            v.co=pt-Vector((0.,drop if pt.y>.75 else 0.,0.))
+        cotton.location.y=-drop
+        dist.inputs[1].default_value=(.362+.21*lean,.764-drop,-.732)
+        plume.data.update()
+        pool.data.update()
     for group,source,power in lights:
         source.energy=power if which==group or (proof and group!='screen') else 0.
     for card,power in cards:
@@ -450,7 +489,7 @@ for which in (['room','screen','fire'] if mode=='atlas' else [mode]):
     bs(flame).inputs['Emission Strength'].default_value=34. if lit else 0.
     if not proof:
         sc.view_settings.exposure=-1.65
-    sc.render.filepath=str(folder/(which+'.png'))
+    sc.render.filepath=str(folder/(name+'.png'))
     if mode=='model':
         bpy.ops.wm.save_as_mainfile(filepath=str(folder/'Penthouse.blend'),compress=True)
     else:

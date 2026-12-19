@@ -60,6 +60,7 @@ type Drag = (i32, f32, f32, [f32; 2]);
 struct Interior {
     plate: Vec<u8>,
     sky: Option<Vec<u8>>,
+    lunar: Option<Vec<u8>>,
     still: Option<Vec<u8>>,
     vintage: Option<Vec<u8>>,
 }
@@ -82,16 +83,18 @@ impl Interior {
                 "oled-360.webp",
             ][id],
         );
-        let (plate, sky, still, vintage) = futures_util::future::join4(
+        let (plate, sky, still, vintage, lunar) = futures_util::future::join5(
             plate,
             optional(matches!(id, 2 | 5), "waterfront.webp"),
             optional(id == 5, "still-life.webp"),
             optional(vintage, "heritage.bin"),
+            optional(id == 5, "lunar.bin"),
         )
         .await;
         Some(Self {
             plate: plate?,
             sky: sky?,
+            lunar: lunar.flatten(),
             still: still?,
             vintage: vintage?,
         })
@@ -125,6 +128,9 @@ struct Scene {
     dirty: Cell<bool>,
     closed: Cell<bool>,
     daylight: Cell<[f32; 8]>,
+    ignition: Cell<Option<f64>>,
+    wick_visible: Cell<bool>,
+    wick_pending: Cell<bool>,
     manhattan: Cell<(i64, geometry::sky::Uniforms)>,
     lamp: Cell<[f32; 4]>,
     leds: Cell<room::VideoLeds>,
@@ -185,8 +191,21 @@ impl Scene {
             local[28..32].fill(1.);
             local[40..43].fill(1.);
             local[43] = local[5];
+            local[68..72].fill(1.);
             local
         };
+        if id == 5 {
+            let clock = motion::now();
+            let start = self.ignition.get().unwrap_or_else(|| {
+                self.ignition.set(Some(clock));
+                clock
+            });
+            let flame = geometry::wick::burn((clock - start) * 0.001, self.reduced);
+            sky[60..68].copy_from_slice(&flame);
+            if flame[3] == 0. {
+                self.wick_visible.set(false);
+            }
+        }
         if matches!(id, 2 | 5) {
             // Bounded phase keeps ripples precise on mobile GPUs. Vessels
             // traverse integer numbers of routes over the same period.
@@ -865,6 +884,25 @@ impl Scene {
                 && !self.root.has_attribute("data-edit"))
         {
             self.schedule();
+        }
+        // A paused decoder supplies no animation callbacks. Refresh only
+        // while the candle can be seen, and never throttle camera input.
+        if self.wick_visible.get()
+            && !self.reduced
+            && self.video.paused()
+            && !moving
+            && !self.wick_pending.replace(true)
+        {
+            let weak = Rc::downgrade(self);
+            wasm_bindgen_futures::spawn_local(async move {
+                host::delay(42).await;
+                if let Some(room) = weak.upgrade() {
+                    room.wick_pending.set(false);
+                    if room.wick_visible.get() && room.video.paused() && !room.closed.get() {
+                        room.wake();
+                    }
+                }
+            });
         }
     }
     fn walk(&self, forward: f32, right: f32) {
@@ -1548,6 +1586,9 @@ impl Gallery {
             look: Cell::new([0.; 2]),
             eye: Cell::new([0.; 3]),
             daylight: Cell::new([0.; 8]),
+            ignition: Cell::new(None),
+            wick_visible: Cell::new(false),
+            wick_pending: Cell::new(false),
             manhattan: Cell::new((i64::MIN, [0.; geometry::sky::WORDS])),
             zoom: Cell::new(1.),
             drag: Cell::new(None),
