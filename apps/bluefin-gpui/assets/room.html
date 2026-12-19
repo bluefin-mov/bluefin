@@ -19,6 +19,21 @@ video[data-room-plane]:not(:fullscreen):not([data-native-player]) {
  opacity:1!important;clip-path:none!important;filter:none!important;pointer-events:none!important;border-radius:0!important
 }
 video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([data-native-player]) {filter:url(#bf-video-spill)!important}
+/* The same decoder owns native playback, even when a browser silently
+   declines video fullscreen. Never leave its controls under the canvas. */
+video[data-native-player]:not([data-native-player=inline]) {
+ position:fixed!important;inset:0!important;display:block!important;width:100%!important;height:100%!important;
+ max-width:none!important;max-height:none!important;object-fit:contain!important;background:#000!important;
+ transform:none!important;translate:none!important;clip-path:none!important;filter:none!important;
+ opacity:1!important;pointer-events:auto!important;visibility:visible!important;border-radius:0!important;z-index:35!important
+}
+#bf-room [data-key=back-to-room] {display:none}
+body:has(video[data-native-player]) #bf-room {visibility:hidden;pointer-events:none}
+body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
+ display:flex;position:absolute;top:max(12px,env(safe-area-inset-top));left:max(12px,env(safe-area-inset-left));
+ align-items:center;visibility:visible;pointer-events:auto;color:white;background:#101a2ab8;backdrop-filter:blur(16px);
+ height:44px;border:1px solid #ffffff47;border-radius:22px;font:600 14px system-ui;padding:0 16px
+}
 #bf-room-output {position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none}
 #bf-room[data-composite] :is([data-key=vr],[data-key=ar],[data-key=curve]) {display:none}
 
@@ -145,6 +160,7 @@ video[data-room-plane][data-edge-light][data-edge-filter]:not(:fullscreen):not([
     </filter>
   </defs>
 </svg>
+<button data-key="back-to-room">Return to room</button>
 <canvas aria-label="Drag to look around. Pinch or scroll to zoom."></canvas>
 <div class="dialog-frame"><aside aria-label="Watch together">
 <strong>Bluefin Connect</strong>

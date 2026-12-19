@@ -186,6 +186,7 @@ impl Checkpoint {
         "playing",
         "error",
         "fullscreenchange",
+        "webkitfullscreenchange",
         "webkitbeginfullscreen",
         "webkitendfullscreen",
         "webkitpresentationmodechanged",
@@ -342,6 +343,7 @@ impl Checkpoint {
                             | "ended"
                             | "error"
                             | "fullscreenchange"
+                            | "webkitfullscreenchange"
                             | "webkitendfullscreen"
                             | "webkitbeginfullscreen"
                             | "webkitpresentationmodechanged"
@@ -356,6 +358,7 @@ impl Checkpoint {
                     "error"
                     | "playing"
                     | "fullscreenchange"
+                    | "webkitfullscreenchange"
                     | "webkitendfullscreen"
                     | "webkitbeginfullscreen"
                     | "webkitpresentationmodechanged"

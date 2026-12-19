@@ -333,6 +333,20 @@ async function exercise(page, name, shot) {
           assert(await active.evaluate(m => !m.paused && !m.hasAttribute('data-native-player')))
         }
         assert.equal(await page.evaluate(() => window.nativeVisits), 2)
+        // A void WebKit call can silently fail. The same decoder must
+        // become usable above the canvas, with a way back to this room.
+        await active.evaluate(m => Object.defineProperty(m,'webkitEnterFullscreen',{
+          configurable:true,value(){}
+        }))
+        await control('native')
+        const back = room.locator('[data-key=back-to-room]')
+        await back.waitFor({state:'visible'})
+        assert(await decoder.evaluate((m,src)=>m.controls && !m.paused && m.currentSrc===src &&
+          document.elementFromPoint(innerWidth/2,innerHeight/2)===m,before[1]))
+        await back.tap()
+        await back.waitFor({state:'hidden'})
+        assert(await room.isVisible())
+        assert(await decoder.evaluate(m=>!m.paused && !m.controls && !m.hasAttribute('data-native-player')))
         await active.evaluate(m => {delete m.webkitEnterFullscreen})
         await control('play')
         await room.locator('[data-key=play][aria-label="Play"]').waitFor({state:'visible'})
@@ -364,7 +378,7 @@ async function exercise(page, name, shot) {
         await control('expand')
         await page.waitForFunction(() => document.querySelector('video[data-tv-expanded]'))
         assert.equal(await button('expand').getAttribute('aria-pressed'), 'true')
-        assert.equal(await button('expand').getAttribute('aria-label'), 'Exit full screen TV')
+        assert.equal(await button('expand').getAttribute('aria-label'), 'Exit full screen room')
         for (const [action, value] of [['lines','false'],['curve',String(composited)]]) {
           assert.equal(await button(action).getAttribute('aria-pressed'), value)
         }

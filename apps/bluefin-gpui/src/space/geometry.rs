@@ -118,6 +118,7 @@ impl PictureFit {
 }
 pub fn seat(id: usize) -> [f32; 3] {
     match id {
+        0 => [0., 1.38, 1.3],
         4 => [0., 1.54, 0.48],
         5 => super::lounge::SEAT,
         _ => [0., 1.211, 0.714],

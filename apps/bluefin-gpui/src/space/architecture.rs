@@ -142,14 +142,10 @@ impl Mesh {
                 (hi - 0.123, 0.014, 0.12, BRASS),
             ] {
                 if id == 0 && side > 0. {
-                    self.stock(
-                        [x - w * 0.5, y, (front + 0.55) * 0.5],
-                        [w, d, 0.55 - front],
-                        finish,
-                    );
+                    self.stock([7.02 - w * 0.5, y, mid], [w, d, length], finish);
                 } else if id == 0 && side < 0. && y < 0.1 {
                     // Leave the doorway open down to the hallway runner.
-                    for (a, b) in [(front, 0.145), (1.175, back)] {
+                    for (a, b) in [(front, -0.2), (1.52, back)] {
                         self.stock([-x + w * 0.5, y, (a + b) * 0.5], [w, d, b - a], finish);
                     }
                 } else {
@@ -160,29 +156,30 @@ impl Mesh {
             match id {
                 0 => {
                     if k < 0. {
-                        self.landscape([-3.049, 1.791, -1.538], PI * 0.5, 0.535, 0.751, 0);
+                        self.landscape([-3.799, 1.791, -1.86], PI * 0.5, 0.535, 0.751, 0);
                         // Panelled louvred door with a separate frame and pull.
-                        let z = -0.509;
-                        self.stock([k * 3.009, 1.107, z], [0.057, 2.214, 1.003], TRIM);
+                        let z = -0.837;
+                        self.stock([k * 3.759, 1.107, z], [0.057, 2.214, 1.003], TRIM);
                         for j in 0..27 {
                             self.stock(
-                                [k * 2.968, 0.271 + j as f32 * 0.067, z],
+                                [k * 3.718, 0.271 + j as f32 * 0.067, z],
                                 [0.036, 0.049, 0.783],
                                 TRIM,
                             );
                         }
                         for sign in [-1., 1.] {
                             self.stock(
-                                [k * 2.963, 1.123, z + sign * 0.507],
+                                [k * 3.713, 1.123, z + sign * 0.507],
                                 [0.103, 2.246, 0.082],
                                 TRIM,
                             );
                         }
-                        self.stock([k * 2.96, 2.253, z], [0.114, 0.081, 1.13], TRIM);
-                        self.stock([k * 2.917, 1.023, z - 0.43], [0.083, 0.164, 0.039], BRASS);
+                        self.stock([k * 3.71, 2.253, z], [0.114, 0.081, 1.13], TRIM);
+                        self.stock([k * 3.667, 1.023, z - 0.43], [0.083, 0.164, 0.039], BRASS);
                     } else {
-                        self.chair = Some(([0.; 3], 0., [0., 0., -0.945]));
-                        self.print_on_wall(k, 1.941, -0.142, 1.224, 0.918, [272., 87., 318., 118.]);
+                        // The sideboard continues along the TV wall, with no dividing return.
+                        self.chair = Some(([3.05, 0., 0.636], PI * 0.5, [4.361, 0., -2.68]));
+                        self.print_on_wall(k, 1.724, 0.581, 1.117, 0.838, [272., 87., 318., 118.]);
                         self.sideboard();
                         self.stock([2.805, 0.737, 0.636], [0.46, 0.053, 1.52], TRIM);
                         for dz in [-0.652, 0.652] {
@@ -190,13 +187,6 @@ impl Mesh {
                                 self.stock([px, 0.36, 0.636 + dz], [0.064, 0.72, 0.064], TRIM);
                             }
                         }
-                        self.plant(
-                            [2.732, 0.767, 0.928],
-                            0.41,
-                            [241., 125., 250., 131.],
-                            [192., 87., 213., 101.],
-                            13,
-                        );
                         self.chair = None;
                     }
                 }
@@ -348,8 +338,6 @@ impl Mesh {
                     &[(0., 0.), (0., 0.96), (0.72, 1.), (1., 1.)],
                 );
             }
-        } else if id == 0 {
-            self.ceiling_spot([0., hi - 0.051, -0.33], 0.163);
         }
     }
 }

@@ -188,7 +188,7 @@ fn both_loudspeakers_have_recessed_cones_and_separate_finish_groups() {
 #[test]
 fn window_banks_and_sleeves_are_geometry() {
     let kit = Kit::read(SCENE).unwrap();
-    for (kind, id, sleeves) in [(0, 0, 161), (4, 2, 150), (10, 5, 0)] {
+    for (kind, id, sleeves) in [(0, 0, 3 * 38 + 5), (4, 2, 150), (10, 5, 0)] {
         let mesh = Mesh::build(&kit, kind, true, 16. / 9., false, MODEL, id).unwrap();
         let points = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
         let material = |v: &[u8], code: u8| {
@@ -566,6 +566,9 @@ fn den_transfer_distinguishes_shadow_from_light_bounced_around_furniture() {
     assert!(samples().any(|v| v[1] > 40 && v[2] == 0));
 }
 
+#[path = "chair.rs"]
+mod chair;
+
 #[test]
 fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
     let kit = Kit::read(SCENE).unwrap();
@@ -573,15 +576,36 @@ fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
     let room = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
     let shawl =
         || room().filter(|v| (float(&v[44..]) * 255.).round() == 60. && float(&v[8..]) < 0.);
-    assert!(shawl().count() > 4000);
+    // Check the final interpolated surface and its rolled binding.
+    assert!(shawl().count() >= (chair::COLS * 3 + 1) * (chair::ROWS * 3 + 1));
+    let mut contacts = [0; 5];
+    let (sine, cosine) = (-0.655_f32).sin_cos();
     let mut hem = ([0.; 2], 0);
     let mut crown = ([0.; 2], 0);
     for v in shawl() {
         let (x, y, z) = (float(v), float(&v[4..]), float(&v[8..]));
-        assert!(x < 2.59 && z > -2.11 && z < -0.52);
-        // Both edges hang low. Use distance along the yarn to distinguish
-        // the free edge in front of the seat from the one down its back.
-        let part = if y < 0.34 && float(&v[24..]) > 2.4 / 0.096 {
+        assert!(x < 2.90 && z > -2.04 && z < -0.34);
+        let dx = x - 2.05;
+        let dz = z + 1.205;
+        let local = [
+            2.315 + dx * cosine - dz * sine,
+            y,
+            -1.352 + dx * sine + dz * cosine,
+        ];
+        for (k, (centre, extent)) in chair::CUSHIONS.iter().enumerate() {
+            let r = (extent[0].min(extent[1]).min(extent[2]) * 0.38).min(0.152);
+            let delta =
+                [0, 1, 2].map(|i| ((local[i] - centre[i]).abs() - extent[i] * 0.5 + r).max(0.));
+            let distance = delta[0].hypot(delta[1]).hypot(delta[2]) - r;
+            // Include the shallow crown and keep the yarn above the core.
+            assert!(distance > 0.006, "throw entered cushion {k} at {local:?}");
+            if distance < 0.029 {
+                contacts[k] += 1;
+            }
+        }
+        // UV is measured on the unstrained sheet, even around the arm.
+        let length = chair::ROWS as f32 * chair::STEP;
+        let part = if y < 0.34 && float(&v[24..]) * 0.096 > length - 0.08 {
             &mut hem
         } else if y > 1.34 {
             &mut crown
@@ -592,14 +616,20 @@ fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
         part.0[1] += z;
         part.1 += 1;
     }
+    assert!(
+        contacts[1] > 100 && contacts[2] > 1000 && contacts[4] > 500,
+        "{contacts:?}"
+    );
     assert!(hem.1 > 0 && crown.1 > 0);
     let direction = |i: usize| hem.0[i] / (hem.1 as f32) - crown.0[i] / (crown.1 as f32);
-    assert!(direction(0) < -0.38 && direction(1) > 0.34);
+    // The free corner falls over the outside of the arm. Test its
+    // travel in the chair frame so the fabric may gather to one side.
+    assert!(direction(0) * sine + direction(1) * cosine > 0.47);
     // All four feet remain on the carpet and under the turned seat.
     for dx in [-0.379, 0.379] {
         for dz in [-0.325, 0.328] {
-            let x = 1.74 + 0.578 * dx - 0.816 * dz;
-            let z = -1.36 + 0.816 * dx + 0.578 * dz;
+            let x = 2.05 + 0.793 * dx - 0.609 * dz;
+            let z = -1.205 + 0.609 * dx + 0.793 * dz;
             assert!(
                 room().any(|v| float(&v[4..]).abs() < 0.001
                     && (float(v) - x).hypot(float(&v[8..]) - z) < 0.06)
@@ -674,7 +704,8 @@ fn each_interior_has_independent_light_paths_and_room_materials() {
                 assert!(float(v).abs() <= 1.105);
             }
         } else {
-            assert!(room().any(|v| matches!(finish(v), 189 | 190) && float(&v[8..]) > 1.5));
+            assert!(room().any(|v| matches!(finish(v), 189 | 190)
+                && float(&v[8..]) > if id == 0 { 1.02 } else { 1.5 }));
             assert!(room().any(|v| finish(v) == 191));
         }
         if matches!(id, 0 | 1) {
@@ -925,8 +956,8 @@ fn den_mat_meets_the_recessed_print_and_opal_glass_surrounds_the_bulb() {
     assert!(shade[0] < bulb[0] && shade[1] > bulb[1]);
     let diffuser = bounds(250, 4);
     assert!(diffuser[0] > shade[0] && diffuser[1] < bulb[0]);
-    assert!(bounds(250, 0)[0] < 4.08 && bounds(250, 0)[1] > 4.70);
-    assert!(points(189).all(|v| (float(v) - 4.39).hypot(float(&v[8..]) - 1.59) <= 0.3541));
+    assert!(bounds(250, 0)[0] < 5.04 && bounds(250, 0)[1] > 5.66);
+    assert!(points(189).all(|v| (float(v) - 5.35).hypot(float(&v[8..]) - 1.03) <= 0.3541));
 }
 
 #[test]
@@ -943,7 +974,7 @@ fn den_gallery_uses_the_reference_prints_and_the_restored_coast() {
             248 => {
                 let u = float(&v[24..]) * 512.;
                 let v = float(&v[28..]) * 384.;
-                if x < -3.3 {
+                if x < -4.05 {
                     assert!((319.9..330.1).contains(&u) && (1.9..20.1).contains(&v));
                     seen[1] = true;
                 } else {
@@ -961,23 +992,61 @@ fn den_gallery_uses_the_reference_prints_and_the_restored_coast() {
 }
 
 #[test]
+fn den_walk_continues_into_the_dining_area_and_down_the_hall() {
+    let origin = [0., 0.64];
+    let right = camera::den_step(origin, [4., 0.]);
+    assert!(right[0] > 3.8);
+    assert!(camera::den_step(right, [1.4, 0.])[0] < 4.3);
+    let left = camera::den_step(origin, [-5., 0.]);
+    assert!(left[0] < -4.9);
+    assert!(camera::den_step(left, [0., 1.8])[1] < 1.24);
+    assert!(camera::den_step(origin, [0., -2.])[1] > -1.41);
+}
+
+#[test]
 fn den_dining_bay_and_hall_are_open_and_backed_by_real_surfaces() {
     let kit = Kit::read(SCENE).unwrap();
     let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
     let room = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
     let surface = |v: &[u8]| (float(&v[44..]) * 255.).round() as u8;
-    assert!(room().any(|v| surface(v) == 57 && float(v) > 5.7));
-    assert!(room().any(|v| surface(v) == 193 && float(v) > 5.45));
-    assert!(room().any(|v| surface(v) == 240 && float(v) < -6.9));
-    assert!(room().any(|v| surface(v) == 241 && float(v).abs() < 0.1 && float(&v[8..]) < -1.49));
-    // A wide projection must leave the dining passage unobstructed.
+    assert!(room().any(|v| surface(v) == 57 && float(v) > 7.01));
+    assert!(room().any(|v| surface(v) == 193 && float(v) > 6.6));
+    assert!(room().any(|v| surface(v) == 240 && float(v) < -7.69));
+    assert!(room().any(|v| surface(v) == 241 && float(v).abs() < 0.1 && float(&v[8..]) < -1.14));
+    // No partition or floor-to-ceiling return divides the dining table
+    // from the seating. The sideboard stands against the long front wall.
     assert!(!room().any(|v| surface(v) == 240
-        && (float(v) - 3.05).abs() < 0.002
-        && (0.6..2.59).contains(&float(&v[8..]))));
+        && (3.0..7.0).contains(&float(v))
+        && (-2.67..3.43).contains(&float(&v[8..]))));
+    assert!(room().any(|v| surface(v) == 145 && float(v) > 3.8 && float(&v[8..]) < -2.6));
+    for (x, z) in [
+        (-1.712, -2.415),
+        (-2.884, -0.959),
+        (5.35, 1.03),
+        (6.81, 1.43),
+    ] {
+        assert!(
+            room()
+                .filter(|v| surface(v) == 252 && (float(v) - x).hypot(float(&v[8..]) - z) < 0.31)
+                .count()
+                > 300
+        );
+    }
+    for (x, z) in [
+        (0., -1.48),
+        (-5.27, 0.66),
+        (-6.91, 0.66),
+        (-2.135, -2.19),
+        (6.56, 1.92),
+    ] {
+        assert!(room().any(|v| surface(v) == 188
+            && (float(v) - x).hypot(float(&v[8..]) - z) < 0.1
+            && float(&v[4..]) > 2.));
+    }
     for a in [-0.732_f32, 0.837, 2.303, 3.991] {
         let (s, c) = a.sin_cos();
         assert!(room().any(|v| surface(v) == 249
-            && (float(v) - 4.39 + 0.625 * s).hypot(float(&v[8..]) - 1.59 + 0.625 * c) < 0.17));
+            && (float(v) - 5.35 + 0.625 * s).hypot(float(&v[8..]) - 1.03 + 0.625 * c) < 0.17));
     }
 }
 
@@ -1013,9 +1082,38 @@ fn den_silver_reflects_only_the_room_in_a_visible_aperture() {
         if j >= den.mirror_start as usize {
             assert_ne!(surface(k), 251);
             dining |= surface(k) == 189;
-        } else if surface(k) == 251 && (float(&den.data[k * STRIDE..]) + 6.871).abs() < 0.0001 {
+        } else if surface(k) == 251 && (float(&den.data[k * STRIDE..]) + 7.621).abs() < 0.0001 {
             silver = true;
         }
     }
     assert!(silver && dining);
+}
+
+#[test]
+fn den_keeps_the_original_glass_finish_and_directional_reflections() {
+    let sheet = image::load_from_memory(include_bytes!("../../assets/cabinets/moon-print.webp"))
+        .unwrap()
+        .to_rgb8();
+    assert_eq!(sheet.dimensions(), (512, 1024));
+    // Check the mean of each quadrant. Individual highlights can be
+    // neutral, and WebP decoders differ in chroma upsampling.
+    for (x, y) in [(356, 44), (408, 44), (356, 82), (408, 82)] {
+        let tile = image::imageops::crop_imm(&sheet, x, y, 52, 38).to_image();
+        for (k, expected) in [57, 61, 55].into_iter().enumerate() {
+            let mean = tile.pixels().map(|p| i32::from(p[k])).sum::<i32>() / (52 * 38);
+            assert!(
+                (mean - expected).abs() <= 3,
+                "glass channel {k} averaged {mean}"
+            );
+        }
+    }
+    let probe = image::imageops::crop_imm(&sheet, 260, 196, 248, 56).to_image();
+    let rays = probe.pixels().map(|p| p.0[0]);
+    assert!(rays.clone().any(|l| l > 220));
+    assert!(rays.clone().any(|l| l < 90));
+    // Bilinear filtering across the azimuth seam needs both guard columns.
+    let seam: u32 = (0..56)
+        .map(|y| u32::from(probe.get_pixel(0, y)[0].abs_diff(probe.get_pixel(246, y)[0])))
+        .sum();
+    assert!(seam < 56 * 8);
 }

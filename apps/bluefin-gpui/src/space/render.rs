@@ -712,8 +712,15 @@ impl Renderer {
             "data-edge-light",
             s.backlight() && s.spin.get().abs() < 0.14,
         );
+        // Drop an old programme only when the Den tube is idle. Buffering,
+        // seeking and pausing keep the last complete frame behind the glass.
+        let blank = k == 0 && s.screen && s.song.is_none() && (v.ended() || v.ready_state() == 0);
+        if blank {
+            self.last = -1.;
+        }
         let stamp = v.current_time();
         let upload = s.screen
+            && !blank
             && !v.seeking()
             && v.ready_state() >= 2
             && v.video_width() > 0
@@ -723,7 +730,7 @@ impl Renderer {
         let Driver::Gl(driver) = &mut self.driver else {
             if let Driver::Gpu(gpu) = &mut self.driver {
                 let display_only = s.screen && !gpu.can_sample(v);
-                let composite = display_only || s.screen && captions;
+                let composite = !blank && (display_only || s.screen && captions);
                 flag(&s.root, "data-display-only", display_only);
                 flag(v, "data-edge-filter", display_only);
                 if upload && !display_only {
@@ -765,7 +772,7 @@ impl Renderer {
         let u = &driver.uniforms;
         gl.uniform2fv_with_f32_array(u.get("rasterScale"), &s.raster_scale());
         gl.uniform1i(u.get("finishId"), 5 + s.room_id() as i32);
-        let composite = s.screen && (self.blocked || captions);
+        let composite = !blank && s.screen && (self.blocked || captions);
         flag(&s.root, "data-display-only", self.blocked);
         flag(v, "data-edge-filter", self.blocked);
         flag(&s.video, "data-room-plane", composite && s.song.is_none());
@@ -928,7 +935,11 @@ impl Renderer {
             s.seated(),
             self.plane,
         );
-        if s.screen && s.seated() && television::expanded(&s.video) {
+        if s.screen
+            && s.seated()
+            && s.root.has_attribute("data-fill-tv")
+            && television::expanded(&s.video)
+        {
             camera.focus(
                 self.plane,
                 aspect,

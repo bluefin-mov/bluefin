@@ -9,10 +9,10 @@ fn surface(x: usize, y: usize) -> (V, V) {
     let up = [0., 1., 0.];
     match (x / 256, y) {
         (k, 0..224) => {
-            let z = 5.31 * v(0, 224.) - 2.68;
-            let x = u * 6.1 - 3.05;
+            let z = 6.12 * v(0, 224.) - 2.68;
+            let x = u * 7.6 - 3.8;
             // Start immediately above the cut pile, including the binding.
-            let h = if ((x / 1.154).hypot(z + 0.191)) < 1.32 {
+            let h = if ((x / 1.36).hypot(z - 0.16)) < 1.32 {
                 0.045
             } else {
                 0.004
@@ -27,9 +27,9 @@ fn surface(x: usize, y: usize) -> (V, V) {
             let front = k == 0;
             (
                 [
-                    6.10 * u - 3.05,
+                    10.82 * u - 3.8,
                     3.20 * v(224, 128.),
-                    if front { -2.674 } else { 2.624 },
+                    if front { -2.674 } else { 3.434 },
                 ],
                 [0., 0., if front { 1. } else { -1. }],
             )
@@ -37,12 +37,16 @@ fn surface(x: usize, y: usize) -> (V, V) {
         (k, 352..480) => {
             let sign = if k == 0 { -1. } else { 1. };
             (
-                [sign * 3.044, 3.20 * v(352, 128.), 5.31 * u - 2.68],
+                [
+                    if k == 0 { -3.794 } else { 7.014 },
+                    3.20 * v(352, 128.),
+                    6.12 * u - 2.68,
+                ],
                 [-sign, 0., 0.],
             )
         }
-        (0, _) => ([3.05 + u * 2.76, 0.005, 0.55 + 2.08 * v(480, 160.)], up),
-        _ => ([-6.95 + u * 3.9, 0.027, 0.145 + v(480, 160.) * 1.03], up),
+        (0, _) => ([3.8 + u * 3.22, 0.005, -2.68 + 6.12 * v(480, 160.)], up),
+        _ => ([-7.70 + u * 3.9, 0.027, -0.2 + v(480, 160.) * 1.72], up),
     }
 }
 
@@ -138,4 +142,54 @@ pub(super) fn bake(mesh: &Mesh) -> io::Result<()> {
     let mut out = io::stdout().lock();
     out.write_all(b"P5\n512 640\n255\n")?;
     out.write_all(&buf)
+}
+
+// Directional radiance at the convex faceplate. Reflecting the live eye
+// vector into this probe needs one filtered lookup, even in the mini view.
+// Only the practicals are baked here. Their dimmer and tint stay live.
+pub(super) fn glass(mesh: &Mesh) -> io::Result<()> {
+    let world = World::scene(mesh);
+    let tv = den_cabinet();
+    let lamps: Vec<_> = sources(0).into_iter().filter(|l| l.channel == 0).collect();
+    let centre = [
+        -0.065402 * tube::UNIT,
+        0.722 + 0.259181 * tube::UNIT,
+        tube::DEN_Z + 0.1924 * tube::UNIT,
+    ];
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    out.write_all(b"P5\n248 56\n255\n")?;
+    for y in 0..56 {
+        for x in 0..248 {
+            let mut sum = 0.;
+            for k in 0..16 {
+                let u = (x as f32 + (k % 4) as f32 * 0.25 + 0.125 - 1.) / 246.;
+                let v = (y as f32 + (k / 4) as f32 * 0.25 + 0.125) / 56.;
+                let (s, c) = ((u - 0.5) * 2. * PI).sin_cos();
+                let (h, r) = ((0.5 - v) * PI).sin_cos();
+                let d = [s * r, h, c * r];
+                let Some((t, n, a, pass)) = world.trace(centre, d, 20.) else {
+                    continue;
+                };
+                let p = at(at(centre, scale(d, t)), scale(n, 0.001));
+                let mut light = 0.075;
+                for lamp in &lamps {
+                    let ray = sub(lamp.p, p);
+                    let r2 = dot(ray, ray);
+                    // See the luminous side of a shade, even where its
+                    // outward normal points away from the enclosed bulb.
+                    if pass > 0. && r2 < 0.135 {
+                        light += lamp.power * pass / (0.07 + r2);
+                    } else if dot(n, ray) > 0. {
+                        light += lamp.power * dot(n, norm(ray)) * path(&world, &tv, p, ray)
+                            / (0.07 + r2);
+                    }
+                }
+                sum += light * a;
+            }
+            // Compress hot shades and leave precision for the dark sofa.
+            let e = sum / 16.;
+            out.write_all(&[(255. * (e / (e + 0.22)).sqrt()).round() as u8])?;
+        }
+    }
+    out.flush()
 }

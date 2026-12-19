@@ -43,8 +43,8 @@ impl Camera {
                 5 => 1.71,
                 _ => (width + 2. * x.abs() + 0.12).max(1.43),
             };
-            let reach = [1.545, 1.36, 1.36, 1.36, 3.23, 0.566][room];
-            let rest = [1.512, 1.23, 1.23, 1.23, 1.79, 0.53][room];
+            let reach = [2.16, 1.36, 1.36, 1.36, 3.23, 0.566][room];
+            let rest = [2.10, 1.23, 1.23, 1.23, 1.79, 0.53][room];
             let setback = (span * focal / (1.84 * aspect) - (seat(room)[2] - cabinet - z))
                 .clamp(rest - seat(room)[2], reach - seat(room)[2]);
             origin[2] += setback;
@@ -166,13 +166,13 @@ impl Camera {
 // an eye's frustum. Test the four corners in homogeneous clip space, including
 // off-centre projections for zoom, XR and the mini player.
 pub fn sees_mirror(proj: &[f32], view: &[f32], eye: [f32; 3]) -> bool {
-    if eye[0] <= -6.871 {
+    if eye[0] <= -7.621 {
         return false;
     }
     let mut outside = 31u8;
     for y in [1.162, 1.930] {
         for z in [0.413, 0.907] {
-            let d = [-6.871 - eye[0], y - eye[1], z - eye[2]];
+            let d = [-7.621 - eye[0], y - eye[1], z - eye[2]];
             let coord =
                 |j: usize| view[j] * d[0] + view[j + 4] * d[1] + view[j + 8] * d[2] + view[j + 12];
             let (x, y, z) = (coord(0), coord(1), coord(2));
@@ -186,4 +186,46 @@ pub fn sees_mirror(proj: &[f32], view: &[f32], eye: [f32; 3]) -> bool {
         }
     }
     outside == 0
+}
+
+// Floor plan of the open Den. Resolve one axis at a time to slide along
+// furniture and through the hall opening when walking diagonally.
+pub(super) fn den_step([mut x, mut z]: [f32; 2], [dx, dz]: [f32; 2]) -> [f32; 2] {
+    let clear = |x: f32, z: f32| {
+        if x < -3.58 {
+            return x > -7.09 && (0.09..1.23).contains(&z);
+        }
+        if x > 6.41 || !(-1.84..3.12).contains(&z) {
+            return false;
+        }
+        if x.abs() < 1.84 && z > 1.89 {
+            return false;
+        }
+        if z < -1.405 && (x.abs() < 1.26 || (1.2..2.03).contains(&x)) {
+            return false;
+        }
+        for (cx, cz, r) in [
+            (-2.01, -1.19, 0.71),
+            (2.05, -1.205, 0.83),
+            (-3.04, -0.817, 0.51),
+            (5.35, 1.03, 1.23),
+        ] {
+            if (x - cx) * (x - cx) + (z - cz) * (z - cz) < r * r {
+                return false;
+            }
+        }
+        true
+    };
+    let count = ((dx.abs() + dz.abs()) / 0.09).ceil().clamp(1., 32.) as usize;
+    for _ in 0..count {
+        let nx = x + dx / count as f32;
+        let nz = z + dz / count as f32;
+        if clear(nx, z) {
+            x = nx
+        }
+        if clear(x, nz) {
+            z = nz
+        }
+    }
+    [x, z]
 }
