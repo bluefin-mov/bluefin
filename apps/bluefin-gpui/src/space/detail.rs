@@ -22,11 +22,13 @@ fn density(cols: usize, rows: usize, finish: u32) -> (usize, usize) {
         (105, 42, _) => (3, 3), // continuous rolled arms
         (253, _, _) => (3, 3),  // pillows
         (249, 24, 12) => (2, 2),
+        (60, 38, 94) => (3, 3),
+        (240, _, _) => (2, 2),
         (60, _, _) => (2, 2),     // both throws
         (241, 152, 12) => (2, 5), // raised shag
         (241, 272, 3) => (2, 1),
         (126, _, 10) => (3, 2),    // pinch pleats
-        (252, 2, 16) => (2, 3),    // fern
+        (252, 2, 9) => (2, 5),     // fern
         (218, 2..=6, _) => (2, 2), // heart-shaped trailing leaves
         (189, 96, _) => (3, 1),    // scalloped glass
         (188 | 216 | 217 | 105 | 190 | 255, 16 | 32, 2..=16) => (3, 2),
@@ -140,7 +142,7 @@ impl Mesh {
             ] {
                 for side in [-1., 1.] {
                     let q = side * w + lean * ring as f32 * 0.5;
-                    let p = [1.154 * (s * r + c * q), h, c * r - s * q - 0.191];
+                    let p = [1.36 * (s * r + c * q), h, c * r - s * q + 0.16];
                     let n = [
                         s * 0.38 + c * side * 0.24,
                         0.862,

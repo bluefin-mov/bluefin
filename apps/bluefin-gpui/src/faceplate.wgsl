@@ -99,8 +99,14 @@ struct Out {
         let beam=.2182*sin(q)/q*(1.-smoothstep(.40,.59,cycles));
         let light=pow(max(.01,(1.-beam*cos(phase*6.2831853))/(1.+beam)),1./2.2);
         let vignette=1.-mix(.06,.34,scene.optics.w)*smoothstep(.42,.69,length(t-.5));
-        let emission=select(vec3(.017,.024,.025),sig,inside)*mix(1.,light,scene.field.w);
-        rgb=emission*vignette*(1.-fresnel)+reflection*scene.optics.w;
+        // The portable view has no room probe. Retain the mean reflectance
+        // of the same Television 01 glass even with beam curvature disabled.
+        let coating=vec3(.222,.240,.217);
+        let house=scene.lamp.w*(.27+.73*scene.lamp.rgb*scene.lamp.rgb);
+        let backing=coating*coating*(.03+.52*house);
+        let emission=select(vec3(0.),sig,inside)*mix(1.,light,scene.field.w);
+        let beamColor=emission*vignette*(1.-fresnel);
+        rgb=sqrt(beamColor*beamColor+backing)+reflection;
     }
     if scene.optics.z>0. { rgb=pow(max(rgb,vec3(0.)),vec3(2.2)); }
     return vec4(rgb,1.);

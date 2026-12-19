@@ -541,13 +541,11 @@ impl Scene {
             "data-expanded",
             television::expanded(&self.video),
         );
-        let local_fullscreen = self.video_only_fullscreen();
+        if !television::expanded(&self.video) {
+            flag(&self.root, "data-fill-tv", false);
+        }
         if let Some(b) = self.button("zoom-tv") {
-            flag(
-                &b,
-                "hidden",
-                !local_fullscreen || television::expanded(&self.video),
-            );
+            flag(&b, "hidden", television::expanded(&self.video));
         }
         if let Some(b) = self.button("expand") {
             let full = television::expanded(&self.video);
@@ -555,11 +553,9 @@ impl Scene {
             let _ = b.set_attribute(
                 "aria-label",
                 if full {
-                    "Exit full screen TV"
-                } else if local_fullscreen {
-                    "Full screen room"
+                    "Exit full screen room"
                 } else {
-                    "Full screen TV"
+                    "Full screen room"
                 },
             );
         }
@@ -761,7 +757,7 @@ impl Scene {
     }
     fn redraw(self: &Rc<Self>, at: f64, frame: JsValue) {
         self.frame.set(None);
-        if self.closed.get() {
+        if self.closed.get() || (self.screen && self.video.has_attribute("data-native-player")) {
             return;
         }
         let elapsed = (at - self.last.replace(at)).clamp(0., 90.) as f32;
@@ -955,17 +951,21 @@ impl Scene {
         }
         let [x, y, z] = self.eye.get();
         // Keep the camera inside the circulation area of the actual set.
+        let (a, b) = self.look.get()[0].sin_cos();
+        let dx = forward * a + right * b;
+        let dz = right * a - forward * b;
+        if self.room_id() == 0 {
+            let [x, z] = camera::den_step([x, z], [dx, dz]);
+            self.eye.set([x, y, z]);
+            return;
+        }
         let (side, front, rear) = match self.room_id() {
             5 => (0.63, -0.48, 0.62),
             4 => (0.32, -0.52, 2.85),
             _ => (1.63, -0.76, 1.12),
         };
-        let (a, b) = self.look.get()[0].sin_cos();
-        self.eye.set([
-            (x + forward * a + right * b).clamp(-side, side),
-            y,
-            (z - forward * b + right * a).clamp(front, rear),
-        ]);
+        self.eye
+            .set([(x + dx).clamp(-side, side), y, (z + dz).clamp(front, rear)]);
     }
     fn look_around(&self) {
         self.tap.set(false);
@@ -1054,6 +1054,10 @@ impl Scene {
                     .is_some_and(|t| t.is_instance_of::<HtmlVideoElement>())
             {
                 if kind.ends_with("fullscreenchange") {
+                    if !self.video.has_attribute("data-native-player") {
+                        self.activity.set(motion::now());
+                        flag(&self.root, "data-idle", false);
+                    }
                     self.sync();
                 }
                 return;
@@ -1398,7 +1402,12 @@ impl Scene {
                         television::expand(&self.video);
                     }
                 }
-                "expand" | "zoom-tv" => {
+                "expand" => {
+                    flag(&self.root, "data-fill-tv", false);
+                    television::expand(&self.video);
+                }
+                "zoom-tv" => {
+                    flag(&self.root, "data-fill-tv", true);
                     if !television::expanded(&self.video) && self.party.borrow().is_none() {
                         self.walk_mode.set(false);
                         self.reset();
@@ -1413,6 +1422,11 @@ impl Scene {
                         (self.video.current_time() + if k == "forward" { 10. } else { -10. })
                             .clamp(0., self.video.duration()),
                     );
+                }
+                "back-to-room" => {
+                    host::presentation::back_to_room(&self.video);
+                    flag(&self.root, "data-idle", false);
+                    self.activity.set(motion::now());
                 }
                 "native" => {
                     host::presentation::open(&self.video);
@@ -1483,6 +1497,8 @@ const ROOT_EVENTS: &[&str] = &[
 ];
 const MEDIA_EVENTS: &[&str] = &[
     "playing",
+    "webkitendfullscreen",
+    "webkitpresentationmodechanged",
     "pause",
     "durationchange",
     "timeupdate",
@@ -1794,6 +1810,7 @@ impl Drop for Gallery {
     fn drop(&mut self) {
         let s = &self.scene;
         s.closed.set(true);
+        host::presentation::back_to_room(&s.video);
         s.presentation.take();
         party::leave(s);
         if let Some(session) = s.xr.borrow_mut().take() {

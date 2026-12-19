@@ -10,10 +10,14 @@ mod auditorium;
 #[path = "forms.rs"]
 mod forms;
 pub(super) use forms::Forms;
+#[path = "chair.rs"]
+mod chair;
 #[path = "city.rs"]
 mod city;
 #[path = "den.rs"]
 mod den;
+#[path = "greenery.rs"]
+mod greenery;
 #[path = "objects.rs"]
 mod objects;
 
@@ -66,7 +70,9 @@ impl Mesh {
         };
         // Save the fine sampling for mouldings, seats and pools of light.
         let steps = |v| {
-            if finish == 192 {
+            if finish == 240 {
+                (steps(v) * 2).div_ceil(3)
+            } else if finish == 192 {
                 steps(v).div_ceil(5)
             } else if c[2] > 2.6 || c[1] > 3.19 {
                 steps(v).div_ceil(2)
@@ -201,6 +207,8 @@ impl Mesh {
         let oled = id == 5;
         let (x, z, front, back, lo, hi) = if oled {
             (1.78, 1.8, -1.8, 1.25, 0.425, 2.035)
+        } else if id == 0 {
+            (3.8, 2.68, -2.68, 3.44, 0., 3.2)
         } else {
             (3.05, 2.68, -2.68, 2.63, 0., 3.2)
         };
@@ -516,12 +524,16 @@ impl Mesh {
             self.soft([side, 0.6, -0.77], [1.12, 0.73, 0.23], 0.42, cloth, MATTE);
             self.soft([side, 0.6, 1.13], [1.12, 0.73, 0.23], 0.42, cloth, MATTE);
         }
+        if id == 0 {
+            self.chair = Some(([0.; 3], 0., [0., 0., 0.83]));
+        }
         for i in -1..=1 {
             let x = i as f32 * 1.04;
             self.soft([x, 0.34, 1.67], [1.11, 0.56, 1.03], 0.3, cloth, MATTE);
             let (centre, height) = if id == 0 { (0.72, 0.9) } else { (0.77, 1.) };
             self.soft([x, centre, 2.05], [1.08, height, 0.38], 0.4, cloth, MATTE);
         }
+        self.chair = None;
         if id == 3 {
             self.drum(
                 [0., 0.217, -0.458],
@@ -582,7 +594,7 @@ impl Mesh {
         // Shelf cheeks, lips and inset records have distinct silhouettes.
         let cases: &[(f32, f32, f32, f32, Chart, Chart, usize)] = match id {
             0 => &[(
-                -1.83,
+                -1.94,
                 1.211,
                 1.025,
                 2.348,
@@ -679,10 +691,10 @@ impl Mesh {
         }
         match id {
             0 => {
-                self.drape([2.09, 1.605, -2.601], 1.91, 3.19, 18);
+                self.drape([2.358, 1.605, -2.601], 2.29, 3.19, 22);
                 let wood = [401., 185., 421., 191.];
                 self.drum(
-                    [1.463, 0.907, -2.224],
+                    [1.641, 0.907, -2.228],
                     [0.642, 0.071, 0.642],
                     wood,
                     wood,
@@ -692,7 +704,7 @@ impl Mesh {
                 forms.place(
                     self,
                     1,
-                    [1.463, 1.226, -2.224],
+                    [1.641, 1.226, -2.228],
                     [0.266, 0.558, 0.266],
                     [0.; 2],
                     [409., 151., 418., 175.],
@@ -701,7 +713,7 @@ impl Mesh {
                 forms.place(
                     self,
                     0,
-                    [1.463, 1.687, -2.224],
+                    [1.641, 1.687, -2.228],
                     [0.54, 0.446, 0.54],
                     [0.; 2],
                     [403., 123., 425., 147.],

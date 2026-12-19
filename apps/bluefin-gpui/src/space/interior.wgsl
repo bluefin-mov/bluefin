@@ -109,7 +109,7 @@ fn cabinetZ()->f32 {return select(-1.59,-2.118,scene.media.x==5.);}
     // Reflect only the projected position. Shading still uses the actual
     // object, light sources and normals, seen from a reflected eye.
     var imaged=p;
-    if(instance>=8u){imaged.x=2.*(-6.871)-p.x;}
+    if(instance>=8u){imaged.x=2.*(-7.621)-p.x;}
     var clip=scene.project*scene.view*vec4f(imaged-scene.eye.xyz,1.);
     clip.z=(clip.z+clip.w)*.5;
     // Retain precision indoors. Beyond 30 units extend the depth
@@ -688,22 +688,22 @@ fn denRepeat(origin:vec2f,span:vec2f,q:vec2f)->vec3f {
 // A square centimetre-scale light field for each room plane. Keep
 // sampling inside the half-texel margins of the selected chart.
 fn denDirect(p:vec3f,finish0:i32)->f32 {
-    let floor0:vec2f=vec2f((p.x+3.05)/6.1,(p.z+2.68)/5.31);
+    let floor0:vec2f=vec2f((p.x+3.8)/7.6,(p.z+2.68)/6.12);
     var lightPixel:vec2f=vec2f(-1.);
     if((finish0==57 || finish0==241) && p.y<.059){
         lightPixel=vec2f(.5,384.5)+floor0*vec2f(255.,223.);
-        if(p.x< -3.05){
-            lightPixel=vec2f(256.5,864.5)+vec2f((p.x+6.95)/3.9,(p.z-.145)/1.03)*vec2f(255.,159.);
+        if(p.x< -3.8){
+            lightPixel=vec2f(256.5,864.5)+vec2f((p.x+7.70)/3.9,(p.z+.2)/1.72)*vec2f(255.,159.);
         }
-        if(p.x>3.05){
-            lightPixel=vec2f(.5,864.5)+vec2f((p.x-3.05)/2.76,(p.z-.55)/2.08)*vec2f(255.,159.);
+        if(p.x>3.8){
+            lightPixel=vec2f(.5,864.5)+vec2f((p.x-3.8)/3.22,(p.z+2.68)/6.12)*vec2f(255.,159.);
         }
-    }else if(finish0==195 && p.y>3.18 && abs(p.x)<3.05){
+    }else if(finish0==195 && p.y>3.18 && abs(p.x)<3.8){
         lightPixel=vec2f(256.5,384.5)+floor0*vec2f(255.,223.);
-    }else if(finish0==240 && abs(p.x)<=3.051 && p.z>= -2.681 && p.z<=2.631){
-        if(abs(p.z+2.68)<.005 || abs(p.z-2.63)<.005){
-            lightPixel=vec2f(.5+256.*step(0.,p.z),608.5)+vec2f(floor0.x,p.y/3.2)*vec2f(255.,127.);
-        }else if(abs(p.x)>3.049){
+    }else if(finish0==240 && p.x>= -3.801 && p.x<=7.021 && p.z>= -2.681 && p.z<=3.441){
+        if(abs(p.z+2.68)<.005 || abs(p.z-3.44)<.005){
+            lightPixel=vec2f(.5+256.*step(0.,p.z),608.5)+vec2f((p.x+3.8)/10.82,p.y/3.2)*vec2f(255.,127.);
+        }else if(p.x< -3.799 || p.x>7.019){
             lightPixel=vec2f(.5+256.*step(0.,p.x),736.5)+vec2f(floor0.y,p.y/3.2)*vec2f(255.,127.);
         }
     }
@@ -748,7 +748,7 @@ fn pendant(p0:vec3f,normal0:vec3f,st:vec2f,pitch0:f32)->vec4f {
     let pigment:vec3f=mix(pane.rgb,vec3f(.957,.826,.61),milk*sqrt(pane.g));
     let optical:f32=(.99-.38*swirl-.16*streak)/sqrt(.567+.433*cosine*cosine);
     let trans:vec3f=exp(log(pigment)*optical);
-    let bulb:vec3f=vec3f(4.39,1.881,1.59)-p0;
+    let bulb:vec3f=vec3f(5.35,1.881,1.03)-p0;
     // Milk glass transmits irradiance diffusely. Depth stops the view
     // ray at the nearest pane, so only the open base reveals the lamp.
     let lampPower:vec3f=scene.lamp.rgb*scene.lamp.w;
@@ -764,7 +764,7 @@ fn pendant(p0:vec3f,normal0:vec3f,st:vec2f,pitch0:f32)->vec4f {
 // Intersect a ray from the bulb with the revolved shade profile. Each
 // interval is a truncated cone. Below the lip, light escapes untinted.
 fn pendantBeam(p0:vec3f)->vec3f {
-    let ray0:vec3f=p0-vec3f(4.39,1.881,1.59);
+    let ray0:vec3f=p0-vec3f(5.35,1.881,1.03);
     let slope0:f32=ray0.y/max(.001,length(ray0.xz));
     let azimuth:f32=fract(atan2(ray0.x,ray0.z+.000001)/6.2831853+1.);
     var r0:f32=1.;var r1:f32=.995;var h0:f32=0.;var h1:f32=.17;
@@ -782,7 +782,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
     let p=i.p;let uv=i.uv;let m=i.m;
     let lookingGlass=i.batch>=8u;
     var observer=scene.eye.xyz;
-    if(lookingGlass){observer.x=2.*(-6.871)-observer.x;}
+    if(lookingGlass){observer.x=2.*(-7.621)-observer.x;}
     var n=normalize(i.n);let v=normalize(observer-p);
     let tint=scene.lamp.rgb*scene.lamp.rgb;let level=scene.lamp.w;
     let cinema=scene.effects.z>.5;
@@ -796,17 +796,17 @@ fn pendantBeam(p0:vec3f)->vec3f {
     // Intersect the eye ray with the silver, in metres. Remove backing
     // only through the aperture. Ordinary depth then occludes the reflected
     // image at the moulding, lamp, table and both sides of the passage.
-    if(lookingGlass || (era==5 && p.x<= -6.8709)){
+    if(lookingGlass || (era==5 && p.x<= -7.6209)){
         let distanceX=observer.x-p.x;
-        let tGlass=(observer.x+6.871)/distanceX;
+        let tGlass=(observer.x+7.621)/distanceX;
         let pane=abs(observer.yz+tGlass*(p.yz-observer.yz)-vec2f(1.546,.66));
         let within=pane.x<=.384 && pane.y<=.247;
         if(lookingGlass){
-            if(p.x<= -6.8709 || !within){discard;}
+            if(p.x<= -7.6209 || !within){discard;}
         }else if(within){discard;}
     }
-    var source=vec3f(1.463,1.627,-2.224);
-    var overhead=vec3f(0.,3.02,-.33);
+    var source=vec3f(1.641,1.627,-2.228);
+    var overhead=vec3f(0.,3.036,-1.48);
     if era==6 {source=vec3f(-1.59,2.73,-2.23);overhead=vec3f(0.,2.81,.02);}
     if era==7 {source=vec3f(-1.28,2.265,-1.911);overhead=vec3f(2.32,1.68,-1.53);}
     if era==8 {source=vec3f(sign(p.x)*1.66,2.12,-2.25);overhead=vec3f(0.,2.98,.12);}
@@ -1599,12 +1599,12 @@ fn pendantBeam(p0:vec3f)->vec3f {
             let head=abs(uv.y-size);
             let ruling=1.-smoothstep(.003,.008+pixelWidth,abs(head-.079));
             let foil=(1.-smoothstep(.031,.055,head))*grain(floor(vec2f(uv.x*7.,uv.y*65.)));
-            let spine=pow(max(0.,-n.z),3.);
+            let spine=pow(max(0.,select(-n.z,-n.x,era==5)),3.);
             photo=mix(cloth,vec3f(.746,.558,.312),.83*max(ruling,foil))*(.41+.59*spine);
         }
         // Solid panelling behind the den's floor lamp and fern. The
         // original artwork contains the same lamp at a different depth.
-        if(era==5 && p.x< -3.049 && p.z> -1.82 && p.z<.31 && rearCode<.5){
+        if(era==5 && p.x< -3.799 && p.z> -1.82 && p.z<.31 && rearCode<.5){
             let stave=p.z*4.8;
             let ridge=smoothstep(.0,.022,abs(fract(stave)-.5));
             let fibres=.97+.073*sin(stave*56.+1.9*sin(3.*p.y))+.14*grain(floor(p.zy*vec2f(398.,57.)));
@@ -1822,7 +1822,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
         if(finish==189){return pendant(p,n,uv,pixelWidth);}
         if(finish==250){
             // Warm pressed opal under the pendant, brighter on axis.
-            let d0:vec2f=p.xz-vec2f(4.39,1.59);
+            let d0:vec2f=p.xz-vec2f(5.35,1.03);
             let r0:f32=length(d0);
             let prism:f32=.986+.014*sin(297.*r0)*(1.-smoothstep(.002,.012,pixelWidth));
             let fall0:f32=prism*(.45+.93*exp(-19.*dot(d0,d0)))*(1.-.5*smoothstep(.279,.315,r0));
@@ -1964,7 +1964,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
                 let vein0:f32=1.-smoothstep(.014,.083,min(blade0,span0));
                 let pair0:f32=grain(vec2f(floor(rank0),step(.5,uv.x)));
                 let bloom0:f32=1.-smoothstep(.05,.33,blade0);
-                photo=vec3f(.309,.393,.083)*(.618+.416*pair0+.341*bloom0+.159*span0)+vec3f(.119,.092,.021)*vein0;
+                photo=vec3f(.351,.417,.086)*(.63+.411*pair0+.271*bloom0+.194*span0)+vec3f(.119,.092,.021)*vein0;
             }else if(finish==240 || finish==191){
                 // Quarter-cut veneer. Bend the long grain around the
                 // cathedral figure without bending the physical board edges.
@@ -2010,18 +2010,18 @@ fn pendantBeam(p0:vec3f)->vec3f {
                 photo=vec3f(.744,.589,.389)*(.79+.19*smoothstep(.046,.064,uv.y)+.048*linen);
                 if(finish==246){photo=vec3f(.631,.499,.344)*(.85+.31*n.y);}
             }else if(finish==241 || rug){
-                let radius:f32=length((p.xz-vec2f(0.,-.191))/vec2f(1.154,1.));
+                let radius:f32=length((p.xz-vec2f(0.,.16))/vec2f(1.36,1.));
                 let lay:f32=ripples(p.xz*7.2);
                 let st:vec2f=p.xz+.009*vec2f(lay,ripples(p.zx*11.));
                 let brushed:f32=abs(dot(v,normalize(n+vec3f(.18*lay,.11,.08))));
                 let relief:f32=1.-smoothstep(.0016,.0087,pixelWidth);
                 // Contact shadows follow the two different seat footprints.
-                let rightFoot=p.xz-vec2f(1.74,-1.36);
-                let leftFoot=p.xz-vec2f(-1.717,-1.49);
-                let localFoot=vec2f(dot(rightFoot,vec2f(.578,.816)),dot(rightFoot,vec2f(-.816,.578)));
+                let rightFoot=p.xz-vec2f(2.05,-1.205);
+                let leftFoot=p.xz-vec2f(-2.01,-1.193);
+                let localFoot=vec2f(dot(rightFoot,vec2f(.793,.609)),dot(rightFoot,vec2f(-.609,.793)));
                 let overhang=max(abs(localFoot)-vec2f(.39,.337),vec2f(0.));
                 let baseShade=blob(overhang*9.)+blob(max(0.,length(leftFoot)-.354)*vec2f(8.1,0.));
-                let pedestal=p.xz-vec2f(1.463,-2.224);
+                let pedestal=p.xz-vec2f(1.641,-2.228);
                 let weight=(1.-.67*min(1.,baseShade))*(1.-.78*blob(pedestal*3.78));
                 let fade:f32=1.-smoothstep(.001,.005,pixelWidth);
                 let loopPile:f32=swatch(st/.096,vec2f(0.,1.));
@@ -2049,7 +2049,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
                 }
             }else if(weave || (p.x< -1.73 && p.x> -2.91 && p.y<.536 && p.z> -2.09 && p.z< -1.01 && finish==0)){
                 let inChair:f32=step(p.z,.006)*step(1.22,p.x);
-                let local:vec2f=mix(p.xz,vec2f(dot(p.xz,vec2f(.578,.816)),dot(p.xz,vec2f(-.816,.578))),inChair);
+                let local:vec2f=mix(p.xz,vec2f(dot(p.xz,vec2f(.793,.609)),dot(p.xz,vec2f(-.609,.793))),inChair);
                 let cloth:vec2f=vec2f(local.x+.007*sin(local.y*7.+p.y*3.),p.y-local.y);
                 let facing:f32=abs(dot(n,v));
                 let ribs:f32=swatch(cloth/.096,vec2f(1.));
@@ -2065,7 +2065,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
                 photo=honey*(plush+.104*raised)+vec3f(.156,.098,.046)*down;
             }else if(finish==216){photo=vec3f(.456,.324,.164);}
             else if(finish==217){photo=vec3f(.367,.184,.083);}
-            else if(finish==218){photo=vec3f(.312,.471,.117)*(.78+.32*grain(floor(p.xy*32.)));}
+            else if(finish==218){photo=vec3f(.319,.411,.093)*(.79+.28*grain(floor(p.xy*11.)));}
             else if(finish==188){photo=vec3f(.876,.726,.519)*(.96+.04*cos(uv.x*250.));}
             else if(finish==219){
                 let stock=grain(vec2f(floor(uv.x*850.),floor(p.y*1.72)));
@@ -2097,41 +2097,41 @@ fn pendantBeam(p0:vec3f)->vec3f {
             // Use the visibility and interreflection of the actual mesh.
             // Lamp pools and contact shadows must stay put as the eye moves.
             let desk:vec3f=source-p;
-            let reading:vec3f=vec3f(-2.689,1.205,-.485)-p;
-            let shelf:vec3f=vec3f(-1.957,2.65,-2.174)-p;
+            let reading:vec3f=vec3f(-3.177,1.205,-.78)-p;
+            let shelf:vec3f=vec3f(-2.135,2.91,-2.19)-p;
             let spill=max(0.,dot(n,desk))*inverseSqrt(.18+dot(desk,desk))/(.31+dot(desk,desk));
             let fill=max(0.,dot(n,reading))*inverseSqrt(.16+dot(reading,reading))/(.27+dot(reading,reading));
             let bay=max(0.,dot(n,shelf))*inverseSqrt(.074+dot(shelf,shelf))/(.17+dot(shelf,shelf));
-            let credenza=vec3f(2.832,1.194,-.458)-p;
+            let credenza=vec3f(4.212,1.184,-2.477)-p;
             let pictureLight=max(0.,dot(n,credenza))*inverseSqrt(.015+dot(credenza,credenza))/(.093+dot(credenza,credenza));
             let key:f32=min(2.492,2.86*indirect.x/(1.+.957*indirect.x));
             // Preserve the local falloff of individual practicals. Baked
             // visibility damps the analytic lobes behind shades and furniture.
             let halo:f32=clamp(.081+.42*key,0.,.701);
-            let dining0:vec3f=vec3f(4.39,1.881,1.59)-p;
+            let dining0:vec3f=vec3f(5.35,1.881,1.03)-p;
             let diningFall:f32=max(0.,dot(n,dining0))*inverseSqrt(.01+dot(dining0,dining0))/(.12+dot(dining0,dining0));
             let pool:f32=smoothstep(-.32,.57,shelf.y/max(.03,length(shelf)));
-            brightness=.024+.34*key+halo*(1.48*spill+1.59*fill+(1.+pool)*bay+1.01*pictureLight+1.53*diningFall);
+            brightness=.037+.385*key+halo*(1.48*spill+1.59*fill+(1.+pool)*bay+1.01*pictureLight+1.53*diningFall);
             if(finish==240 || finish==191){
                 let cornice:f32=smoothstep(.034,.52,3.2-p.y);
                 brightness*=.63+.37*cornice;
             }
             if(finish==248 || finish==245 || finish==246){brightness+=.13;}
-            if(p.x< -3.06){
-                let farLamp:vec3f=vec3f(-6.815,1.063,.432)-p;
+            if(p.x< -3.81){
+                let farLamp:vec3f=vec3f(-7.565,1.063,.432)-p;
                 brightness+=.139*max(0.,dot(n,normalize(farLamp)))/(.073+dot(farLamp,farLamp));
             }
             if(finish==188){brightness=.22;}
             // The hallway runner has a flat woven border and a small lozenge repeat.
-            if(finish==241 && p.x< -3.){
+            if(finish==241 && p.x< -3.8){
                 let band=abs(p.z-.66);
                 let braid=cos(p.x*76.+p.z*68.)*cos(p.x*76.-p.z*68.);
-                let hem=1.-smoothstep(.007,.015,abs(band-.287));
-                photo=mix(vec3f(.352,.119,.043),vec3f(.684,.464,.216),.23+.26*braid+.45*hem+.21*abs(cos(p.x*27.))*smoothstep(.232,.255,band));
+                let hem=1.-smoothstep(.007,.015,abs(band-.394));
+                photo=mix(vec3f(.352,.119,.043),vec3f(.684,.464,.216),.23+.26*braid+.45*hem+.21*abs(cos(p.x*27.))*smoothstep(.316,.356,band));
             }
-            if(finish==252){brightness=.344+.49*brightness+.47*min(4.,bay+fill+spill);}
+            if(finish==252){brightness=.299+.57*brightness+.38*min(4.,bay+fill+spill);}
             if(rug && p.x>3.){
-                let recess0:vec2f=p.xz-vec2f(4.39,1.59);
+                let recess0:vec2f=p.xz-vec2f(5.35,1.03);
                 let radial0:f32=length(recess0);
                 let chair0:f32=length(vec2f(max(abs(recess0.x),abs(recess0.y))-.65,min(abs(recess0.x),abs(recess0.y))));
                 photo*=1.-.52*exp(-radial0*radial0*3.1)-.45*exp(-chair0*chair0*13.);
@@ -2148,8 +2148,17 @@ fn pendantBeam(p0:vec3f)->vec3f {
                     let plaster0:f32=ripples(p.xz*46.);
                     let grit0:f32=grain(floor(p.xz*316.))-.5;
                     photo=vec3f(.693,.513,.333)*(.906+.199*plaster0+.096*grit0);
-                    brightness*=.638;
+                    // Warm reflected light on the stippled plaster next to the gallery.
+                    let spread=length(p.xz-overhead.xz);
+                    let ceilingBounce=exp(-2.21*max(0.,spread-.33));
+                    brightness=brightness*.831+.078+1.42*ceilingBounce;
+                    photo*=vec3f(1.045,1.,.94);
                 }
+            }
+            if(finish==193){
+                // The spines face along the room, beneath a brass downlight.
+                let dCase=vec3f(6.56,2.773,1.92)-p;
+                brightness+=.28+.73*key+.43*max(0.,dot(n,dCase))/(.41+dot(dCase,dCase));
             }
             if(finish==219 && p.x< -1.){
                 let deck0:f32=fract((p.y-.0375)/.587);
@@ -2164,7 +2173,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
                 photo*=.799+.23*endgrain0+.139*pores0+.125*chamfer0;
             }
             if(finish==242 || finish==248){brightness*=1.31;}
-            if(yarn){brightness*=.908+.132*max(0.,n.y);}
+            if(yarn){brightness*=.872+.188*max(0.,n.y);}
             if(finish==242 || yarn){brightness+=.139;}
         }
         let energy=(.009+1.55*level*brightness)*mix(vec3f(1.),scene.lamp.rgb,vec3f(.41));
@@ -2201,12 +2210,12 @@ fn pendantBeam(p0:vec3f)->vec3f {
         // Warm self-emission at the actual shade and stair-light surfaces.
         if(finish==188){
             if(era==5){
-                let axis=vec2f(1.463,-2.224);
+                let axis=vec2f(1.641,-2.228);
                 let radius=p.xz-axis;
                 var outputLux=1.14;
-                if(p.x< -3.05 && p.y<1.3){
+                if(p.x< -3.8 && p.y<1.3){
                     let height0:f32=(p.y-1.003)/.145;
-                    let crease1:f32=atan2(p.z-.432,p.x+6.815)*42.;
+                    let crease1:f32=atan2(p.z-.432,p.x+7.565)*42.;
                     let trim1:f32=smoothstep(.017,.056,min(height0,1.-height0));
                     let core1:f32=exp(-11.*(height0-.41)*(height0-.41));
                     let cloth1:f32=(.088*cos(crease1)+.033*cos(crease1*2.))*(1.-smoothstep(.002,.013,pixelWidth));
@@ -2216,6 +2225,11 @@ fn pendantBeam(p0:vec3f)->vec3f {
                     let ring1:f32=smoothstep(.025,.17,bowl1);
                     let opal1:f32=ripples(p.xz*89.+p.y*15.);
                     outputLux=(.44+1.25*bowl1)*(.92+.16*opal1)*(.137+.863*ring1);
+                    if(abs(p.x)<.32 && p.y>2.89){
+                        let grooves=cos(72.*atan2(p.z+1.48,p.x));
+                        let flute=grooves*(1.-smoothstep(.004,.019,pixelWidth))*smoothstep(.05,.2,1.-bowl1);
+                        outputLux=(.63+1.49*bowl1)*(.92+.18*opal1+.12*flute);
+                    }
                 }
                 if(dot(radius,radius)<.098 && p.y>1.44 && p.y<1.93){
                     // Ivory knife-pleat linen, warmest over the filament.
@@ -2249,7 +2263,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
                 let tip=fract(uv.y);
                 let veins=cos((tip+.33*abs(uv.x-.5))*54.);
                 let edge=1.-smoothstep(.0,.034,abs(uv.x-.5));
-                glow*=vec3f(1.63,.91,.61)*(.83+.42*max(0.,n.y)+.22*edge+.073*veins+.36*rim);
+                glow*=vec3f(1.51,.94,.64)*(.79+.36*max(0.,n.y)+.22*edge+.073*veins+.36*rim);
             }
             room=glow*scene.lamp.rgb*level+green*green*sky*indirect.y;
             room+=scene.lamp.rgb*level*rim*.006;
@@ -2261,10 +2275,10 @@ fn pendantBeam(p0:vec3f)->vec3f {
             let daylight=mix(pane,skyTint*vec3f(1.,1.-.24*gold,1.-.51*gold)+min(photo,vec3f(.35))*.33,scene.sky.x)+.7*twilight+vec3f(.27,.084,.018)*gold;
             room=daylight*daylight;
         }
-        if(era==5 && scene.lamp.w>.001 && p.x>2.83 && p.z>.21){
+        if(era==5 && scene.lamp.w>.001 && p.x>3.80 && p.z> -1.12){
             // Spectral correction of the traced, neutral practical. Other
             // sources and the direct cone below the shade stay independent.
-            let toBulb:vec3f=vec3f(4.39,1.881,1.59)-p;
+            let toBulb:vec3f=vec3f(5.35,1.881,1.03)-p;
             let flux:f32=max(0.,dot(n,normalize(toBulb)))/(.12+dot(toBulb,toBulb));
             let through:vec3f=pendantBeam(p);
             let visibility:f32=min(1.,2.03*indirect.x);
@@ -2280,13 +2294,13 @@ fn pendantBeam(p0:vec3f)->vec3f {
             let metal0:f32=step(.5,abs(f32(finish)-217.));
             let gloss0:f32=.26+metal0*.08;
             let br:vec3f=mix(vec3f(1.),vec3f(.937,.721,.318),metal0);
-            let practical:f32=lamp(vec3f(-2.689,1.205,-.485)-p,n,v,gloss0).y+lamp(vec3f(4.39,1.881,1.59)-p,n,v,gloss0).y;
+            let practical:f32=lamp(vec3f(-3.177,1.205,-.78)-p,n,v,gloss0).y+lamp(vec3f(5.35,1.881,1.03)-p,n,v,gloss0).y;
             let rail0:f32=.014+.049*edge1+.068*pow(max(0.,1.-abs(ray1.y+.42)),6.);
             let strip0:f32=pow(max(0.,dot(ray1,normalize(vec3f(.14,.16,-1.)))),38.);
             let rim0:f32=pow(max(0.,dot(ray1,normalize(vec3f(-.7,.53,-.4)))),57.);
             room+=scene.lamp.rgb*level*br*(min(.62,practical*.32)+(rail0+.48*strip0+.38*rim0)*(.21+.79*metal0));
         }
-        if(era==5 && finish==216 && p.x< -2.2 && p.y>.71 && p.y<1.44 && p.z>-.72 && p.z<-.163){
+        if(era==5 && finish==216 && p.x< -2.2 && p.y>.71 && p.y<1.44 && p.z> -1.03 && p.z< -.535){
             // Polished dome. The bright lower rolled edge catches the
             // reflected table, with a narrow highlight from the ceiling.
             let refl0:vec3f=reflect(-v,n);
@@ -2300,8 +2314,8 @@ fn pendantBeam(p0:vec3f)->vec3f {
             // collect different highlights from the linen shade and dome.
             let br0:vec3f=reflect(-v,n);
             let brass0:f32=step(.5,abs(f32(finish)-217.));
-            let light0:vec3f=normalize(vec3f(-2.689,1.205,-.485)-p);
-            let light1:vec3f=normalize(vec3f(1.463,1.627,-2.224)-p);
+            let light0:vec3f=normalize(vec3f(-3.177,1.205,-.78)-p);
+            let light1:vec3f=normalize(vec3f(1.641,1.627,-2.228)-p);
             let glaze0:f32=pow(max(0.,dot(br0,light0)),60.)+pow(max(0.,dot(br0,light1)),33.);
             let glaze1:f32=pow(max(0.,dot(br0,normalize(vec3f(-.62,.39,.484)))),91.);
             let streak0:f32=pow(max(0.,1.-abs(br0.y-.11)),11.);
@@ -2309,7 +2323,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
             let dazzle0:f32=.27*streak0+.19*sweep0+1.16*glaze0+.83*glaze1;
             let metal1:vec3f=mix(vec3f(1.,.87,.766),vec3f(1.,.717,.291),brass0);
             room+=scene.lamp.rgb*metal1*level*dazzle0*(.355+.813*brass0);
-            if(p.x< -2.29 && p.y>.698 && p.y<1.43 && p.z>-.74){
+            if(p.x< -2.29 && p.y>.698 && p.y<1.43 && p.z> -1.03 && p.z< -.535){
                 let band1:f32=exp(-abs(p.y-1.214)*133.)+exp(-abs(p.y-.713)*101.);
                 let column1:f32=exp(-abs(br0.x+.36)*17.)+exp(-abs(br0.x-.61)*29.);
                 room+=scene.lamp.rgb*level*metal1*(.44*band1+column1*(.529+.51*band1));
@@ -2487,18 +2501,54 @@ fn pendantBeam(p0:vec3f)->vec3f {
         let tube=1.-step(.5,abs(f32(m)-26.));
         let border=tube*smoothstep(.69,1.04,rolloff);
         let veil=(.012+.048*border+.19*rimLight)*level*tube;
-        let reflection=glint*scene.lamp.rgb+veil*vec3f(.86,.94,1.);
         let paneThrough=mix(1.,sqrt(glassThrough(abs(dot(n,v)))),tube);
         let transmission=select(1.,scene.feet.y,cinema)*paneThrough*shade*(1.-glint)*(1.-.17*border-veil);
-
         let pictureUV=(phosphor-.5)*scene.rasterScale.xy+.5;
-        if any(abs(pictureUV-.5)>vec2f(.5)) {
-            // Dark glass still catches the room and lamp reflections.
+        let outside=any(abs(pictureUV-.5)>vec2f(.5));
+        let heritage=m==26 && era==5 && i.base.b>.5;
+        var reflection=glint*scene.lamp.rgb+veil*vec3f(.86,.94,1.);
+        if heritage {
+            // The original glass island follows the faceplate, never the
+            // distorted beam, line pitch, film crop or decoder's UVs.
+            let coating=denSample(vec2f(352.5,40.5),vec2f(111.,83.),uv);
+            // Box-correct the reflected eye ray to the Den probe. Use the
+            // actual point on the crown, including cabinet rotation.
+            let wall=mix(vec3f(-3.8,0.,-2.68),vec3f(7.02,3.2,3.44),step(vec3f(0.),reflected));
+            let t=abs(wall-p)/max(abs(reflected),vec3f(.00001));
+            let ray=normalize(p+reflected*min(t.x,min(t.y,t.z))-vec3f(-.12744,1.227,-1.743));
+            let angle=vec2f(atan2(ray.x,ray.z)*.15915494,-asin(clamp(ray.y,-1.,1.))*.31830989)+.5;
+            let env=denSample(vec2f(261.,196.5),vec2f(246.,55.),angle).r;
+            let reflectedLux=.22*env*env/max(.055,1.-env*env);
+            let house=level*(vec3f(.27)+.73*tint);
+            // The phosphor backing sees diffuse room light. The polished
+            // surface above it preserves the contrast of lights and shade.
+            let lip=max(abs(uv.x-.5),abs(uv.y-.5));
+            let visible=1.-.60*smoothstep(.433,.511,lip);
+            let fill=vec3f(.054)+.203*skylight+level*(.52+.10*tint);
+            let backing=coating*coating*fill*visible;
+            let reflectedRoom=house*(.015+8.5*reflectedLux)+.13*skylight;
+            let spec=fresnel*reflectedRoom;
+            reflection=sqrt(backing+spec/(1.+spec))+scene.lamp.rgb*glint;
+        }
+        if outside {
+            if heritage {return vec4f(reflection,1.);}
             return vec4f(reflection+vec3f(.012,.015,.014)*paneThrough,1.);
         }
-        if scene.media.z>.5 {return vec4f(reflection,1.-transmission);}
+        if scene.media.z>.5 {
+            // The browser composites a protected decoder underneath this
+            // surface. Keep its reflected colour valid premultiplied alpha.
+            let opacity=max(reflection.r,max(reflection.g,reflection.b));
+            return vec4f(reflection,max(1.-transmission,opacity));
+        }
         var signal=vec3f(.045,.061,.085);
         if hasPicture {signal=tex(movie,clamp(pictureUV,vec2f(0.),vec2f(1.)));}
+        if heritage {
+            // Only the phosphor emits. Ambient return is additive in linear
+            // light and is identical in an unscanned band and at video black.
+            if !hasPicture {return vec4f(reflection,1.);}
+            let emitted=signal*transmission;
+            return vec4f(sqrt(emitted*emitted+reflection*reflection),1.);
+        }
         return vec4f(signal*transmission+reflection,1.);
     }
     if m<16 {

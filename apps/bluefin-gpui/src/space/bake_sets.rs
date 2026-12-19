@@ -296,17 +296,16 @@ fn sources(id: usize) -> Vec<Emitter> {
     let mut bulb = |p: V, span: f32, power: f32| add(p, [span, 0., 0.], [0., 0., span], 0, power);
     match id {
         0 => {
-            bulb([0., 3.035, -0.33], 0.24, 1.76);
-            bulb([1.463, 1.627, -2.224], 0.16, 1.78);
-            bulb([-2.689, 1.205, -0.485], 0.11, 1.28);
-            bulb([-1.44, 2.239, 2.08], 0.24, 1.8);
-            bulb([4.39, 1.881, 1.59], 0.172, 1.74);
-            bulb([-1.957, 2.65, -2.174], 0.084, 0.81);
-            bulb([2.832, 1.184, -0.458], 0.145, 0.73);
-            bulb([-4.52, 2.16, 0.66], 0.18, 1.44);
-            bulb([-6.16, 2.16, 0.66], 0.18, 0.87);
-            bulb([-6.815, 1.063, 0.432], 0.099, 0.39);
-            bulb([5.328, 2.72, 1.59], 0.19, 0.62);
+            bulb([0., 3.036, -1.48], 0.255, 2.84);
+            bulb([1.641, 1.627, -2.228], 0.16, 2.08);
+            bulb([-3.177, 1.205, -0.78], 0.11, 1.61);
+            bulb([5.35, 1.881, 1.03], 0.172, 2.29);
+            bulb([-2.135, 2.91, -2.19], 0.084, 1.026);
+            bulb([4.212, 1.184, -2.477], 0.145, 1.03);
+            bulb([-5.27, 2.13, 0.66], 0.146, 1.49);
+            bulb([-6.91, 2.13, 0.66], 0.146, 1.02);
+            bulb([-7.565, 1.063, 0.432], 0.099, 0.48);
+            bulb([6.56, 2.773, 1.92], 0.095, 0.79);
         }
         1 => {
             for j in 0..5 {
@@ -365,7 +364,7 @@ fn sources(id: usize) -> Vec<Emitter> {
         }
     }
     if id == 0 {
-        add([2.09, 1.68, -2.67], [1.83, 0., 0.], [0., 2.5, 0.], 1, 1.35);
+        add([2.358, 1.68, -2.67], [2.21, 0., 0.], [0., 2.5, 0.], 1, 1.35);
     }
     if matches!(id, 1 | 2 | 5) {
         let (p, x, y) = match id {
@@ -835,11 +834,16 @@ fn main() -> io::Result<()> {
     let size = u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
     let import = std::env::args_os()
         .nth(1)
-        .filter(|name| name != "--river" && name != "--den-shadows")
+        .filter(|name| name != "--river" && name != "--den-shadows" && name != "--den-glass")
         .map(std::fs::read)
         .transpose()?;
     let library = import.as_deref().unwrap_or(&pack[end + 4..end + 4 + size]);
     let forms = interiors::Forms::read(library).expect("invalid Blender library");
+    if std::env::args().nth(1).as_deref() == Some("--den-glass") {
+        let mut mesh = Mesh::default();
+        mesh.interior(0, &forms);
+        return den_shadows::glass(&mesh);
+    }
     if std::env::args().nth(1).as_deref() == Some("--den-shadows") {
         let mut mesh = Mesh::default();
         mesh.interior(0, &forms);

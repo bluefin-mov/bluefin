@@ -22,11 +22,13 @@ The auditorium uses a separate square material atlas under the existing `auditor
 
 ### Den materials and TV remote
 
-The TUNR has a rigid 4∶3 faceplate. In **View → TV remote**, Original fits the full picture, Zoom to fill crops the longer dimension and Stretch to fit uses the entire tube. Changing modes updates the beam, the six light emitters and the native decoder projection together. The curved glass continues reflecting the room over the unlit phosphor. The stand has a 1 m deep slab and leaves 30 mm behind it.
+The TUNR has a rigid 4∶3 faceplate. In **View → TV remote**, Original fits the full picture, Zoom to fill crops the longer dimension and Stretch to fit uses the entire tube. Changing modes updates the beam, the six light emitters and the native decoder projection together. The original Television 01 mesh, normals and diffuse glass island remain fixed as the raster changes. The **Curve** and **Scan lines** controls affect only the beam. The Den uses a directional light probe traced from the glass into the furnished room. The reflection follows the eye ray and the lamp dimmer, including over unlit phosphor. This is a static-room approximation, so moving guests have no reflections. When the browser composites the video separately, the glass is a premultiplied overlay. The stand has a 1 m deep slab and leaves 30 mm behind it.
 
-The **Den** loads two additional textures on demand. The right wall uses the supplied coastal painting with local restoration to the sky. The frame fits the painting at 4∶3. The conifer print hangs above the swivel chair, with the smallest print just inside the corridor. The dining area opens off the side of the lounge. The lamp, four chairs and bookcase share the same floor and light bake as the lounge. The moon landscape sits inside a recessed linen mat with mitred walnut moulding and an inner brass slip. The upholstery atlas contains crochet, shag, loop carpet and corduroy. Each 96 mm crochet tile uses four staggered groups of three double crochets by six courses. Three plies wind around each yarn path. This is an estimated gauge. The folds, raised rug and individual locks curling over its binding use runtime geometry. The renderer filters the baked fibre detail by pixel footprint.
+The **Den** loads two additional textures on demand. The right wall uses the supplied coastal painting with local restoration to the sky. The frame fits the painting at 4∶3. The conifer print hangs above the swivel chair, with the smallest print just inside the corridor. The lounge and dining area share one 10.82 × 6.12 m space. The dimensions are inferred from the panorama. The lamp, four chairs and bookcase share the same floor and light bake as the lounge. The moon landscape sits inside a recessed linen mat with mitred walnut moulding and an inner brass slip. The upholstery atlas contains crochet, shag, loop carpet and corduroy. Each 96 mm crochet tile uses four staggered groups of three double crochets by six courses. Three plies wind around each yarn path. This is an estimated gauge. The folds, raised rug and individual locks curling over its binding use runtime geometry. The renderer filters the baked fibre detail by pixel footprint.
 
 The pendant models amber opalescent glass and an opal dish beneath the filament. The panes diffuse the light and occlude the view through the shade, so both backends use the same depth pass as the room. The diffuse transmission coefficients for the panes and dish are estimated at 0.49 and 0.79. The receiver shader intersects the direction from the bulb with the conical bands and filters the resulting colour by baked visibility. This approximates the colour of direct light. Indirect light uses scalar transport coefficients.
+
+The chair throw is one continuous rectangular cloth. An offline solver settles it over the seat, arms and back. The browser interpolates the stored folds with the crochet coordinates attached to the original cloth.
 
 The Den evaluates each curved surface again between the lighting probes when it loads. Chairs, lamps, foliage, knitted throws and upholstery use finer steps than the bake. The bottom 640 rows of the Den material sheet store irradiance and contact shadows for eight room planes. The lighting bake traces the TV cabinet in its neutral pose. The picture, bulb levels and daylight update separately.
 
@@ -68,7 +70,7 @@ The GPU integrates the current picture into a 3 × 2 field in linear light. At e
 
 ### Rebuilding
 
-Run from the GPUI app directory with Rust, Blender 4.5 LTS and FFmpeg with WebP support. The atlas packer uses Python with NumPy and Pillow. Set CANDLE_GLB to the original Mint jar download. The pack supplies the existing cabinet materials. Keep temporary geometry, renders and local file metadata out of the release.
+Run from the GPUI app directory with Rust, Blender 4.5 LTS and FFmpeg with WebP support. The atlas packer uses Python with NumPy and Pillow. Set CANDLE_GLB to the original Mint jar download and TV_DIFFUSE to the original Television_01_diff_2k.jpg from Poly Haven. The pack supplies the existing cabinet materials. Keep temporary geometry, renders and local file metadata out of the release.
 
 ```sh
 set -eu
@@ -78,10 +80,14 @@ blender -b --factory-startup --python-exit-code 1 -P src/space/weave.py -- "$scr
 ffmpeg -loglevel error -i "$scratch/cane.png" -vf format=yuv420p -frames:v 1 -map_metadata -1 -c:v libwebp -quality 89 -compression_level 6 "$scratch/weave.webp"
 blender -b --factory-startup --python-exit-code 1 -P src/space/textiles.py -- "$scratch"
 ffmpeg -loglevel error -i "$scratch/afghan.png" -i "$scratch/shag.png" -i "$scratch/loop.png" -i "$scratch/rib.png" -filter_complex 'xstack=inputs=4:layout=0_0|512_0|0_512|512_512,format=yuv420p' -frames:v 1 -map_metadata -1 -c:v libwebp -quality 85 -compression_level 6 assets/cabinets/textiles.webp
+rustc --edition 2024 -O src/space/bake_throw.rs -o "$scratch/bake-throw"
+"$scratch/bake-throw" > "$scratch/throw.bin"
+cp "$scratch/throw.bin" assets/cabinets/throw.bin
 cargo build --locked --release --example bake-sets --target-dir "$scratch/target"
 cp "$scratch/target/release/examples/bake-sets" "$scratch/bake-sets"
 "$scratch/bake-sets" --den-shadows > "$scratch/den.pgm"
-sh src/space/den-materials.sh "$scratch/den.pgm"
+"$scratch/bake-sets" --den-glass > "$scratch/probe.pgm"
+sh src/space/den-materials.sh "$scratch/den.pgm" "$scratch/probe.pgm" "$TV_DIFFUSE"
 BLUEFIN_TABLE="$scratch/seat.mesh" "$scratch/bake-sets" "$scratch/forms.bin"
 for pass in room:40 screen:28 fire:32 burn:64; do
     blender -b --factory-startup --python-exit-code 1 -P src/space/table.py -- "$scratch" "${pass%:*}" "${pass#*:}"

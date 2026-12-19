@@ -176,7 +176,7 @@ void main(){
         p=eye+30.*(star+.004*(texcoord.x*right+texcoord.y*cross(right,star)));
     }
     vec3 imaged=p;
-    if(lookingGlass)imaged.x=2.*(-6.871)-p.x;
+    if(lookingGlass)imaged.x=2.*(-7.621)-p.x;
     gl_Position=projection*view*vec4(imaged-eye,1.);
     if((material==62. || material==53. || material==59.) && gl_Position.w>30.){
         gl_Position.z=gl_Position.w-.03003*(1.-(gl_Position.w-30.)/160.);

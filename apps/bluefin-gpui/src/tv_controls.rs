@@ -28,7 +28,7 @@ pub(crate) fn expanded(v: &HtmlVideoElement) -> bool {
 
 pub(crate) fn native(v: &HtmlVideoElement) -> bool {
     v.owner_document()
-        .and_then(|d| d.fullscreen_element())
+        .and_then(|d| current(&d))
         .is_some_and(|el| &el == <HtmlVideoElement as AsRef<web_sys::Element>>::as_ref(v))
 }
 
