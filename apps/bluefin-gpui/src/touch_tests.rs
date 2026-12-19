@@ -1047,3 +1047,42 @@ fn home_podcast_progress_follows_release_order_and_permissions() {
         })
         .unwrap();
 }
+
+#[test]
+fn guide_category_swipes_never_seek_the_timeline() {
+    for expanded in [false, true] {
+        let mut phone = Phone::new();
+        phone
+            .window
+            .update(&mut phone.app, |ui, _, cx| {
+                ui.preferences.directory = true;
+                ui.preferences.glass = true;
+                ui.browse(Shelf::Guide);
+                ui.guide.expanded = expanded;
+                ui.changed(cx);
+            })
+            .unwrap();
+        phone.draw();
+        let rail = phone.read(|ui| ui.guide.genres.clone());
+        let y = f32::from(rail.bounds().center().y);
+        let end = rail.max_offset().x;
+        assert!(end > px(100.), "rail missing at {y}");
+        let mut drag = |from, to, row, phase| {
+            phone.input(TouchPhase::Started, from, row);
+            phone.input(TouchPhase::Moved, to, row);
+            phone.input(phase, to, row);
+            phone.read(|ui| ui.guide.cursor)
+        };
+        assert_eq!(drag(275., 175., y, TouchPhase::Ended), None);
+        assert_eq!(rail.offset().x, px(-100.));
+        rail.set_offset(point(-end, px(0.)));
+        assert_eq!(drag(275., 175., y, TouchPhase::Cancelled), None);
+        assert_eq!(rail.offset().x, -end);
+        assert!(drag(275., 175., y + 150., TouchPhase::Ended).is_some());
+        assert_eq!(rail.offset().x, -end);
+        let future = drag(130., 250., y, TouchPhase::Ended);
+        assert!(future.is_some());
+        assert_eq!(rail.offset().x, -end + px(120.));
+        assert_eq!(drag(260., 179., y, TouchPhase::Ended), future);
+    }
+}

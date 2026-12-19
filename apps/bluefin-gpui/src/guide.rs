@@ -443,6 +443,7 @@ pub(super) struct Guide {
     pub star: bool,
     tick: Option<Job<()>>,
     pub scroll: ScrollHandle,
+    pub genres: ScrollHandle,
     // The row pitch is updated on layout so keyboard navigation can reveal
     // rows that are outside the currently materialized window.
     pitch: std::cell::Cell<f32>,

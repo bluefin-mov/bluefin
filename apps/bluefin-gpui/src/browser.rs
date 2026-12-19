@@ -192,6 +192,8 @@ impl Checkpoint {
         "webkitbeginfullscreen",
         "webkitendfullscreen",
         "webkitpresentationmodechanged",
+        "enterpictureinpicture",
+        "leavepictureinpicture",
         "play",
         "emptied",
         "keydown",
@@ -223,6 +225,7 @@ impl Checkpoint {
         }
     }
     fn attach(media: &HtmlVideoElement, tile: &Tile) -> Option<Self> {
+        presentation::inline_only(media);
         let live = matches!(tile.shelf, Shelf::Live | Shelf::Radio) || media.id() == "media";
         let key = super::progress::Key::new(tile);
         let target = key.clone();
@@ -252,6 +255,7 @@ impl Checkpoint {
             wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
                 let position = video.current_time() as u64;
                 let kind = event.type_();
+                presentation::pip_event(&video, &kind);
                 // Packaged hosts publish a local output scalar only on volume
                 // changes. Never poll the device or read it on the public web.
                 #[cfg(not(feature = "static-site"))]
@@ -394,6 +398,7 @@ impl Checkpoint {
         })
     }
     fn detach(&self, media: &HtmlVideoElement) {
+        presentation::inline_only(media);
         if let Some(key) = &self.key {
             Self::save(key, media);
         }
@@ -1055,6 +1060,25 @@ pub(super) async fn watch_page(path: &str) -> Result<(String, String), String> {
 
 // The connected-library service owns its media element and records its own
 // position. Share the inline controls and back gesture without changing it.
+pub(super) fn library_decoder() -> Option<HtmlVideoElement> {
+    let doc = web_sys::window()?.document()?;
+    if let Some(element) = doc.get_element_by_id("media") {
+        return element.dyn_into().ok();
+    }
+    let video = doc
+        .create_element("video")
+        .ok()?
+        .dyn_into::<HtmlVideoElement>()
+        .ok()?;
+    video.set_id("media");
+    video.set_hidden(true);
+    video.set_controls(true);
+    video.set_attribute("playsinline", "").ok()?;
+    presentation::inline_only(&video);
+    doc.body()?.append_child(&video).ok()?;
+    Some(video)
+}
+
 pub(super) struct LibraryVideo(HtmlVideoElement, Checkpoint);
 impl LibraryVideo {
     pub(super) fn attach(tile: &Tile, cx: &mut gpui::Context<super::Bluefin>) -> Option<Self> {

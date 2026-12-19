@@ -592,10 +592,10 @@ impl Library {
             .as_ref()
             .map_or(0., |d| d.playback_position_ticks as f64 / 10_000_000.);
         #[cfg(target_family = "wasm")]
-        if let Some(e) = web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|d| d.get_element_by_id("media"))
         {
+            // The shared transport needs an element only for library playback.
+            // Keep the sign-in page and browsing session free of empty players.
+            let e = super::host::library_decoder().ok_or("Video playback unavailable")?;
             #[cfg(feature = "static-site")]
             super::host::playing(&e, &tile.title, &tile.subtitle, false);
             if item.kind == "Audio" {

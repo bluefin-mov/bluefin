@@ -246,29 +246,10 @@ pub(crate) fn room_failed(video: &HtmlVideoElement) {
 }
 
 pub(crate) fn pip(v: &HtmlVideoElement, root: &HtmlElement) {
-    let video = v.clone();
     let panel = root.clone();
-    let fallback = move || {
-        if method(&video, "webkitSetPresentationMode")
-            .is_none_or(|f| f.call1(&video, &"picture-in-picture".into()).is_err())
-        {
-            notice(&panel, "Picture in Picture is unavailable for this video.");
-        }
-    };
-    if let Some(f) = method(v, "requestPictureInPicture")
-        && let Ok(result) = f.call0(v)
-    {
-        wasm_bindgen_futures::spawn_local(async move {
-            if wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result))
-                .await
-                .is_err()
-            {
-                fallback();
-            }
-        });
-    } else {
-        fallback();
-    }
+    presentation::request_pip(v, move || {
+        notice(&panel, "Picture in Picture is unavailable for this video.");
+    });
 }
 
 pub(crate) fn captions(v: &HtmlVideoElement) {

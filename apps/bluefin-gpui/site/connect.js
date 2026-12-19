@@ -48,6 +48,7 @@ function fieldChanged() {
   edit++
   note()
   visible('submit', !!codeField().value.trim())
+  requestAnimationFrame(revealField)
   if (state?.error) send('reset')
 }
 async function paste() {
@@ -64,6 +65,36 @@ async function paste() {
   }
 }
 
+// Safari can move and shrink the visible viewport without resizing the
+// layout viewport. Keep the header in view and scroll only the form.
+function fitPanel() {
+  const view = window.visualViewport
+  if (!dialog.open || !view) return
+  document.body.style.setProperty('--pair-tile', (768 / window.devicePixelRatio) + 'px')
+  dialog.style.setProperty('--pair-height', view.height + 'px')
+  dialog.style.setProperty('--pair-offset', view.offsetTop + 'px')
+}
+function revealField() {
+  const field = document.activeElement
+  const body = get('body')
+  if (!dialog.open || !body.contains(field) || !field.matches('input,select')) return
+  const frame = body.getBoundingClientRect()
+  const rect = field.getBoundingClientRect()
+  const submit = get('submit')
+  const bottom = field === codeField() && !submit.hidden &&
+    submit.getBoundingClientRect().bottom - rect.top < frame.height - 18
+    ? submit.getBoundingClientRect().bottom : rect.bottom
+  if (rect.top < frame.top + 8) body.scrollTop += rect.top - frame.top - 8
+  else if (bottom > frame.bottom - 8) body.scrollTop += bottom - frame.bottom + 8
+}
+function resizePanel() {
+  fitPanel()
+  requestAnimationFrame(revealField)
+}
+function resetPanel() {
+  get('body').scrollTop = 0
+}
+
 export function installConnect(action) {
   send = action
   dialog = document.createElement('dialog')
@@ -71,7 +102,8 @@ export function installConnect(action) {
   dialog.setAttribute('aria-labelledby', 'pair-title')
   // Constant markup only. Peer data is written via textContent or value.
   dialog.innerHTML = `
-    <header><h2 id="pair-title">bluefin Connect</h2><button id="pair-close" aria-label="Close Connect">${icon('close')}</button></header>
+    <header><h2 id="pair-title" tabindex="-1">bluefin Connect</h2><button id="pair-close" aria-label="Close Connect">${icon('close')}</button></header>
+    <div id="pair-body">
     <p role="status" id="pair-message"></p>
     <div id="pair-main">
       <div id="pair-success" hidden>
@@ -82,17 +114,17 @@ export function installConnect(action) {
       </div>
       <div id="pair-start">
         <button id="pair-show"><span id="pair-fin"></span>Invite a device</button>
-        <p class="small">Send a private link or show a code. Each invite works once.</p>
+        <p class="small">Share a private, single-use link or code.</p>
         <label class="expiry" for="pair-expiry">Expires in
-          <select id="pair-expiry">
+          <span class="choice"><select id="pair-expiry">
             <option value="30">30 seconds</option><option value="300">5 minutes</option>
             <option value="1800" selected>30 minutes</option><option value="3600">1 hour</option>
             <option value="86400">24 hours</option><option value="custom">Custom</option>
-          </select>
+          </select></span>
         </label>
         <div class="edit" id="pair-custom" hidden>
           <input id="pair-length" type="number" inputmode="numeric" min="1" max="86400" step="1" value="15" aria-label="Duration">
-          <select aria-label="Time unit" id="pair-unit"><option value="1">Seconds</option><option value="60" selected>Minutes</option><option value="3600">Hours</option></select>
+          <span class="choice"><select aria-label="Time unit" id="pair-unit"><option value="1">Seconds</option><option value="60" selected>Minutes</option><option value="3600">Hours</option></select></span>
         </div>
         <div class="split">or</div>
       </div>
@@ -102,7 +134,7 @@ export function installConnect(action) {
         <button id="pair-submit" class="primary" hidden>Connect</button>
         <input id="pair-image" type="file" accept="image/png,image/jpeg" hidden>
         <button id="pair-import">${icon('file')}Open QR image</button>
-        <p class="small">Choose a photo or drop an image here. It stays on this device.</p>
+        <p class="small">Choose or drop a photo. It stays on this device.</p>
       </div>
       <div id="pair-ready" hidden>
         <p id="pair-review"></p>
@@ -141,8 +173,16 @@ export function installConnect(action) {
       <button id="pair-yes" class="primary">They match · Connect</button>
       <button id="pair-no">Decline</button>
     </div>
-    <p role="status" id="pair-note"></p>`
+    <p role="status" id="pair-note"></p>
+    </div>`
   document.body.append(dialog)
+  dialog.addEventListener('focusin', () => requestAnimationFrame(revealField))
+  dialog.querySelector('details').addEventListener('toggle', event => {
+    if (!event.target.open) return
+    const body = get('body')
+    const summary = event.target.querySelector('summary')
+    body.scrollTop += summary.getBoundingClientRect().top - body.getBoundingClientRect().top
+  })
   get('fin').append(document.querySelector('#arrival .fin').cloneNode(true))
   const on = (id, fn) => { get(id).onclick = fn }
   on('close', () => { finishReview(false); send('close') })
@@ -154,6 +194,7 @@ export function installConnect(action) {
     visible('start',true)
     visible('receive',true)
     text('message','')
+    resetPanel()
     get('show').focus({preventScroll:true})
   })
   get('expiry').onchange = () => {
@@ -256,7 +297,7 @@ export function showInvitation(locator, link, side, pixels, deadline, manual) {
   }
   timer = setInterval(countdown,1000)
   countdown()
-  dialog.scrollTop = 0
+  resetPanel()
 }
 
 export function clearInvitation() {
@@ -295,7 +336,7 @@ export function confirmMatch(digits,issuer) {
     note()
     text('digits',digits)
     get('no').focus({preventScroll:true})
-    dialog.scrollTop=0
+    resetPanel()
   })
 }
 
@@ -304,6 +345,9 @@ export function closeConnect() {
   edit++
   finishReview(false)
   clearInvitation()
+  window.visualViewport?.removeEventListener('resize', resizePanel)
+  window.visualViewport?.removeEventListener('scroll', fitPanel)
+  document.body.style.removeProperty('--pair-tile')
   dialog.close()
   codeField().value = get('image').value = ''
   get('libraries').replaceChildren()
@@ -330,7 +374,11 @@ export function updateConnect(raw) {
   const success = linked && idle && !next.received && !next.error
   if (pending) codeField().value = ''
   lastPeers = next.peers
-  if (success && get('success').hidden) dialog.scrollTop = 0
+  // Preserve a user's scroll position during status and countdown updates.
+  const changedStep = (success && get('success').hidden) ||
+    (hasQR && get('share').hidden) || (idle && next.received && get('ready').hidden) ||
+    (idle && !next.received && !success && get('start').hidden) ||
+    (next.error && next.message !== state?.message)
   visible('success',success)
   visible('install',success && document.documentElement.hasAttribute('data-installable'))
   visible('start', idle && !next.received && !success)
@@ -360,11 +408,15 @@ export function updateConnect(raw) {
     }))
   }
   state = next
+  if (changedStep && !review) resetPanel()
   if (opening) {
     get('expiry').value='1800'
     visible('custom', false)
     dialog.showModal()
-    dialog.scrollTop = 0
-    if (idle) get(next.received ? 'accept' : 'show').focus({preventScroll:true})
+    fitPanel()
+    window.visualViewport?.addEventListener('resize', resizePanel)
+    window.visualViewport?.addEventListener('scroll', fitPanel)
+    resetPanel()
+    if (idle) get(next.received ? 'accept' : 'title').focus({preventScroll:true})
   }
 }

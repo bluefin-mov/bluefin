@@ -9,6 +9,7 @@ const EVENTS: &[&str] = &[
     "webkitbeginfullscreen",
     "webkitendfullscreen",
     "webkitpresentationmodechanged",
+    "enterpictureinpicture",
     "pause",
     "play",
     "error",
@@ -64,6 +65,7 @@ impl Scene {
             .ok()?
             .dyn_into::<HtmlVideoElement>()
             .ok()?;
+        host::presentation::inline_only(&output);
         output.set_muted(true);
         output.set_attribute("playsinline", "").ok()?;
         output.set_attribute("aria-hidden", "true").ok()?;
@@ -72,7 +74,14 @@ impl Scene {
         // WebKit may deliver beginfullscreen inside the metadata callback.
         let listener = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
             if let Some(s) = weak.upgrade() {
-                s.presentation_event(&event.type_());
+                let kind = event.type_();
+                if let Some(v) = event
+                    .current_target()
+                    .and_then(|t| t.dyn_into::<HtmlVideoElement>().ok())
+                {
+                    host::presentation::pip_event(&v, &kind);
+                }
+                s.presentation_event(&kind);
             }
         });
         // No requested frame rate. Capture only new canvas frames, with

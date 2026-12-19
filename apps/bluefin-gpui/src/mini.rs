@@ -25,33 +25,16 @@ impl Bluefin {
         let Some(video) = self.video_element() else {
             return;
         };
-        let fallback = move || {
-            method(&video, "webkitSetPresentationMode")
-                .is_some_and(|f| f.call1(&video, &"picture-in-picture".into()).is_ok())
-        };
-        let Some(video) = self.video_element() else {
-            return;
-        };
-        if let Some(request) = method(&video, "requestPictureInPicture")
-            && let Ok(result) = request.call0(&video)
-        {
-            cx.spawn(async move |owner, cx| {
-                if wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result))
-                    .await
-                    .is_err()
-                {
-                    let _ = owner.update(cx, |ui, cx| {
-                        if ui.video_element().is_some_and(|m| m == video) && !fallback() {
-                            ui.error = "Picture in Picture isn’t available for this video.".into();
-                            cx.notify();
-                        }
-                    });
-                }
-            })
-            .detach();
-        } else if !fallback() {
-            self.error = "Picture in Picture isn’t available in this browser.".into();
-        }
+        let owner = cx.weak_entity();
+        let mut app = cx.to_async();
+        host::presentation::request_pip(&video, move || {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = owner.update(&mut app, |ui, cx| {
+                    ui.error = "Picture in Picture isn’t available for this video.".into();
+                    cx.notify();
+                });
+            });
+        });
     }
 
     pub(crate) fn mini_gesture(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -90,10 +73,11 @@ impl Bluefin {
                                 return;
                             }
                             let size = w.viewport_size();
-                            let edge = e.position.x < px(22.)
-                                || e.position.x > size.width - px(22.)
-                                || e.position.y > size.height - px(22.)
-                                || e.position.y < px(22.);
+                            // Reserve the top and bottom edges for system gestures.
+                            let edge = movement.x.abs() > movement.y.abs()
+                                && ((movement.x < px(-34.) && e.position.x < px(22.))
+                                    || (movement.x > px(34.)
+                                        && e.position.x > size.width - px(22.)));
                             #[cfg(target_family = "wasm")]
                             if edge && ui.video_element().is_some() {
                                 ui.picture_in_picture(cx);
