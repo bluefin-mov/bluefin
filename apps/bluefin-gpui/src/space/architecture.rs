@@ -223,7 +223,6 @@ impl Mesh {
                     if k > 0. {
                         // The panes sit behind the steel mullions. Separate
                         // sills and jambs cast shadows through the opening.
-                        self.bank(1.);
                         for i in 0..6 {
                             self.stock(
                                 [2.991, 1.81, -1.56 + 0.552 * i as f32],

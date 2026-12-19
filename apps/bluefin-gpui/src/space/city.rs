@@ -3,10 +3,12 @@
 //! -X faces bearing 36.5°, +Z faces 306.5°. The same rotation is applied
 //! to the sky. All landmarks share a metric origin beneath the seat.
 use super::*;
+#[path = "fleet.rs"]
+mod fleet;
 
 impl Mesh {
     fn exterior(&mut self, corners: [V; 4], [a, b, c, d]: Chart, n: V) {
-        let base = self.count() as u16;
+        let base = self.count() as u32;
         // The red component tags the sky, the water and the building
         // faces so that sunlight does not brighten night-time window lights.
         let surface = if d < 119. {
@@ -101,15 +103,59 @@ impl Mesh {
                 self.indices.extend_from_slice(&(base + i).to_le_bytes());
             }
         }
-        self.harbor();
-        self.liberty();
-        self.bank(-1.);
-        self.bank(1.);
+    }
+    // The harbour has its own outdoor lighting. Append it after the indoor
+    // bake so additional buildings never consume receiver slots or require
+    // a new lightmap. Both banks use the existing wide-index draw path.
+    pub(in super::super) fn waterfront(&mut self, id: usize, pack: Option<&[u8]>) -> Option<()> {
+        // The static loader verifies the release digest before decompression.
+        // A portable player carries the same source bytes inside the module.
+        let decoded;
+        let [land, statue, roofs, facades, lights] = if let Some(data) = pack {
+            decoded = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, 524288).ok()?;
+            let mut bytes = decoded.strip_prefix(b"NYH1")?;
+            let mut read = || {
+                let n = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+                let (value, rest) = bytes.get(4..)?.split_at_checked(n)?;
+                bytes = rest;
+                Some(value)
+            };
+            let sections = [read()?, read()?, read()?, read()?, read()?];
+            if !bytes.is_empty() {
+                return None;
+            }
+            sections
+        } else {
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            return None;
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+            [
+                &include_bytes!("../../assets/harbor.bin")[..],
+                &include_bytes!("../../assets/liberty.bin")[..],
+                &include_bytes!("../../assets/rooflines.bin")[..],
+                &include_bytes!("../../assets/facades.bin")[..],
+                &include_bytes!("../../assets/obstacles.bin")[..],
+            ]
+        };
+        if lights.len() % 8 != 0
+            || facades.len() != include_bytes!("../../assets/skyline.bin").len() / 10 * 18
+        {
+            return None;
+        }
+        if id == 5 {
+            self.harbor(land)?;
+            self.liberty(statue)?;
+            self.bank(-1., roofs, facades)?;
+            self.beacons(lights);
+            self.fleet();
+        }
+        self.bank(1., roofs, facades)?;
+        Some(())
     }
     // View-dependent detail set from NYC Open Data building footprints.
     // Quarter-metre centres and roof heights, metre spans and a quarter-turn
     // bearing in 256 steps, then a facade and crown profile. World depth and height use the same scale.
-    pub(super) fn bank(&mut self, side: f32) {
+    fn bank(&mut self, side: f32, mut roofs: &[u8], facades: &[u8]) -> Option<()> {
         let sea = SEA;
         let scale = SCALE;
         self.exterior(
@@ -126,7 +172,6 @@ impl Mesh {
         // Indexed LoD2 roof sections for the principal waterfront towers.
         // Skip planes facing away from the entire walkable room, including
         // both ends of the wider loft window. No per-frame occlusion pass.
-        let mut roofs = &include_bytes!("../../assets/rooflines.bin")[..];
         for (id, row) in include_bytes!("../../assets/skyline.bin")
             .chunks_exact(10)
             .enumerate()
@@ -136,21 +181,35 @@ impl Mesh {
             // Seed floor lighting from position, independent of draw order.
             let profile = row[9];
             let seed = row[0].wrapping_mul(73).wrapping_add(row[2]);
-            let finish = 0xff0000 | (u32::from(profile) << 8) | u32::from(seed);
+            let start = self.count();
+            let surface = &facades[id * 18..][..18];
+            let finish = 0xf00000
+                | (u32::from(surface[1]) << 16)
+                | (u32::from(surface[0]) << 8)
+                | u32::from(seed);
             if roofs.len() >= 3 && u16::from_le_bytes([roofs[0], roofs[1]]) as usize == id {
                 let parts = roofs[2];
                 roofs = &roofs[3..];
                 let mut bottom = 0.;
                 let mut last = 0.;
                 for _ in 0..parts {
+                    if roofs.len() < 3 {
+                        return None;
+                    }
                     let height = u16::from_le_bytes([roofs[0], roofs[1]]) as f32 * 0.5;
                     if height != last {
                         bottom = last;
                         last = height;
                     }
                     let count = roofs[2] as usize;
-                    let (contour, rest) = roofs[3..].split_at(count * 4);
-                    let (indices, rest) = rest.split_at((count - 2) * 3);
+                    if count < 3 {
+                        return None;
+                    }
+                    let (contour, rest) = roofs[3..].split_at_checked(count * 4)?;
+                    let (indices, rest) = rest.split_at_checked((count - 2) * 3)?;
+                    if indices.iter().any(|&i| usize::from(i) >= count) {
+                        return None;
+                    }
                     roofs = rest;
                     // Replace the flat survey steps inside the domed and
                     // pyramidal roofs with the sloped surfaces below.
@@ -174,14 +233,14 @@ impl Mesh {
                     // The eye stays near 60 metres above the water. The
                     // top of a higher roof is hidden from the entire room.
                     if height <= ROOF_LIMIT {
-                        let first = self.count() as u16;
+                        let first = self.count() as u32;
                         for i in 0..count {
                             let p = point(i, height);
                             self.point(p, [0., 1., 0.], [p[0] / scale, p[2] / scale], 53., finish);
                         }
                         for &i in indices {
                             self.indices
-                                .extend_from_slice(&(first + i as u16).to_le_bytes());
+                                .extend_from_slice(&(first + i as u32).to_le_bytes());
                         }
                     }
                     for i in 0..count {
@@ -192,7 +251,7 @@ impl Mesh {
                         if hidden(a, n) {
                             continue;
                         }
-                        let first = self.count() as u16;
+                        let first = self.count() as u32;
                         let span = (b[2] - a[2]).hypot(b[0] - a[0]) / scale;
                         for (p, q) in [
                             (a, [0., bottom]),
@@ -245,6 +304,7 @@ impl Mesh {
                         _ => (),
                     }
                 }
+                self.skyline_exposure(start, metres(4), surface);
                 continue;
             }
             if x * side <= 0. {
@@ -278,7 +338,7 @@ impl Mesh {
                     if n[1] == 0. && !faceted && points.iter().all(|&p| hidden(p, n)) {
                         return;
                     }
-                    let first = self.count() as u16;
+                    let first = self.count() as u32;
                     for (p, q) in points.into_iter().zip(uv) {
                         self.point(p, n, q, 53., finish);
                     }
@@ -358,7 +418,7 @@ impl Mesh {
                 tier(0., h, width, depth, 1.);
                 if x.abs() < 1475. && h > 31.25 && width.min(depth) > 16. {
                     // Mechanical floors and lift over-runs only on the
-                    // nearer roofs. Keep the scene in 16-bit indices.
+                    // nearer roofs.
                     let plant = 3.1 + (id % 5) as f32;
                     tier(h, h + plant, width * 0.38, depth * 0.34, 1.);
                     if id % 5 == 0 {
@@ -366,7 +426,9 @@ impl Mesh {
                     }
                 }
             }
+            self.skyline_exposure(start, h, surface);
         }
+        roofs.is_empty().then_some(())
     }
 }
 
@@ -406,7 +468,7 @@ impl Mesh {
                 if hidden(p, normal) {
                     continue;
                 }
-                let start = self.count() as u16;
+                let start = self.count() as u32;
                 let u = j as f32 * r0 * step;
                 let end = u + r0 * step;
                 for (v, st) in [
@@ -424,7 +486,7 @@ impl Mesh {
         }
     }
     fn harbor_quad(&mut self, corners: [V; 4], n: V, tag: f32, colour: u32, span: f32) {
-        let first = self.count() as u16;
+        let first = self.count() as u32;
         for (p, st) in corners
             .into_iter()
             .zip([[0., 0.], [span, 0.], [span, 1.], [0., 1.]])
@@ -437,36 +499,51 @@ impl Mesh {
     }
     // The longer sightlines use metre coordinates for the ground,
     // bridge spans and distant towers. Heights are in decimetres.
-    fn harbor(&mut self) {
-        let bytes = include_bytes!("../../assets/harbor.bin");
+    fn harbor(&mut self, bytes: &[u8]) -> Option<()> {
+        if bytes.len() < 2 {
+            return None;
+        }
         let count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-        let (vertices, indices) = bytes[2..].split_at(count * 7);
-        let first = self.count() as u16;
+        let (vertices, indices) = bytes[2..].split_at_checked(count * 7)?;
+        if indices.len() % 6 != 0 {
+            return None;
+        }
+        let first = self.count() as u32;
         for v in vertices.chunks_exact(7) {
             let m = |i: usize| i16::from_le_bytes([v[i], v[i + 1]]) as f32;
             let height = m(2) * 0.1;
             let p = [m(0) * SCALE, SEA + height * SCALE, ORIGIN_Z + m(4) * SCALE];
             self.point(p, [0., 1., 0.], [height, v[6] as f32], 62., 0x505257);
         }
+        self.triangles(first, count, indices)
+    }
+    fn triangles(&mut self, first: u32, count: usize, indices: &[u8]) -> Option<()> {
         for pair in indices.chunks_exact(2) {
+            let index = u16::from_le_bytes([pair[0], pair[1]]);
+            if usize::from(index) >= count {
+                return None;
+            }
             self.indices
-                .extend_from_slice(&(first + u16::from_le_bytes([pair[0], pair[1]])).to_le_bytes());
+                .extend_from_slice(&(first + u32::from(index)).to_le_bytes());
         }
+        Some(())
     }
     // Indexed statue scan, Fort Wood, shoreline cap, apron, crowns and trunks.
     // Offsets in centimetres around the mapped centre of Fort Wood.
-    fn liberty(&mut self) {
-        let mut bytes = &include_bytes!("../../assets/liberty.bin")[..];
+    fn liberty(&mut self, mut bytes: &[u8]) -> Option<()> {
         for (part, paint) in [0x599887, 0x967e64, 0x5e7435, 0xb59c80, 0x47652d, 0x563b25]
             .into_iter()
             .enumerate()
         {
+            if bytes.len() < 4 {
+                return None;
+            }
             let count = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
             let faces = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-            let (points, next) = bytes[4..].split_at(9 * count);
-            let (indices, rest) = next.split_at(6 * faces);
+            let (points, next) = bytes[4..].split_at_checked(9 * count)?;
+            let (indices, rest) = next.split_at_checked(6 * faces)?;
             bytes = rest;
-            let first = self.count() as u16;
+            let first = self.count() as u32;
             for row in points.chunks_exact(9) {
                 let offset = |i: usize| i16::from_le_bytes([row[i], row[i + 1]]) as f32 * 0.01;
                 let normal = [6, 7, 8].map(|i| row[i] as i8 as f32 / 127.);
@@ -477,17 +554,39 @@ impl Mesh {
                 ];
                 self.point(p, normal, [offset(2), part as f32], 61., paint);
             }
-            for pair in indices.chunks_exact(2) {
-                let index = first + u16::from_le_bytes([pair[0], pair[1]]);
-                self.indices.extend_from_slice(&index.to_le_bytes());
+            self.triangles(first, count, indices)?;
+        }
+        bytes.is_empty().then_some(())
+    }
+    // FAA obstacle position, AMSL elevation in decimetres, lighting
+    // type and stable phase. Resolve the optical footprint in the shader.
+    fn beacons(&mut self, bytes: &[u8]) {
+        for row in bytes.chunks_exact(8) {
+            let m = |i| i16::from_le_bytes([row[i], row[i + 1]]) as f32;
+            let p = [
+                m(0) * SCALE,
+                SEA + m(4) * 0.1 * SCALE,
+                ORIGIN_Z + m(2) * SCALE,
+            ];
+            let start = self.count() as u32;
+            for uv in [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]] {
+                self.point(
+                    p,
+                    [0., 1., 0.],
+                    uv,
+                    63.,
+                    (u32::from(row[6]) << 8) | u32::from(row[7]),
+                );
+            }
+            for j in [0, 1, 2, 0, 2, 3] {
+                self.indices.extend_from_slice(&(start + j).to_le_bytes());
             }
         }
-        debug_assert!(bytes.is_empty());
     }
     fn river(&mut self, side: f32) {
         // A flared grid with a higher density near the windows. The long
         // swells displace its vertices; the shorter ripples perturb normals.
-        let first = self.count() as u16;
+        let first = self.count() as u32;
         for j in 0..=16 {
             // Extend beyond the old 4 km cut-off, dropping towards the
             // geometric horizon instead of covering low distant islands.
@@ -537,7 +636,7 @@ impl Mesh {
                 }
                 let len = (a[0] - b[0]).hypot(a[2] - b[2]) / SCALE;
                 let lip = |[x, _, z]: V| [x, SEA + 4.3 * SCALE, z];
-                let first = self.count() as u16;
+                let first = self.count() as u32;
                 for (p, q) in [
                     (a, [distance, 0.]),
                     (b, [distance + len, 0.]),
@@ -582,48 +681,5 @@ impl Mesh {
                 }
             }
         }
-        if side < 0. {
-            for boat in 0..2 {
-                self.ferry(boat);
-            }
-        }
-    }
-    // Catamaran in local metres. Positive Z runs from the stern to the
-    // bow. The shader moves and banks the entire assembly as a rigid body.
-    fn ferry(&mut self, id: usize) {
-        let tag = 58. + 2. * id as f32;
-        let mut section =
-            |x: f32, z: f32, w: f32, l: f32, y: f32, h: f32, taper: f32, paint: u32| {
-                let points = |y: f32, s: f32| {
-                    [
-                        [x - w * s, y, z - l],
-                        [x + w * s, y, z - l],
-                        [x + w * s, y, z + l * 0.54],
-                        [x + w * s * taper, y, z + l],
-                        [x - w * s * taper, y, z + l],
-                        [x - w * s, y, z + l * 0.54],
-                    ]
-                };
-                let a = points(y, if y < 0. { 0.71 } else { 1. });
-                let b = points(y + h, 1.);
-                for i in 0..6 {
-                    let j = (i + 1) % 6;
-                    let n = unit([b[j][2] - b[i][2], 0., b[i][0] - b[j][0]]);
-                    let width = (b[j][2] - b[i][2]).hypot(b[j][0] - b[i][0]);
-                    self.harbor_quad([a[i], a[j], b[j], b[i]], n, tag, paint, width);
-                }
-                for q in [[0, 1, 2, 5], [5, 2, 3, 4]] {
-                    self.harbor_quad(q.map(|i| b[i]), [0., 1., 0.], tag, paint, 1.);
-                }
-            };
-        for k in [-1., 1.] {
-            section(3.44 * k, 0., 1.22, 15.2, -0.78, 2.18, 0.10, 0x15304e);
-        }
-        section(0., 0., 4.9, 14.8, 1.38, 0.73, 0.49, 0xcf4226);
-        section(0., -0.4, 4.44, 12.6, 2.1, 2.95, 0.78, 0xe6e8e5);
-        section(0., -0.4, 4.75, 13., 5.04, 0.41, 0.78, 0xb8cade);
-        section(0., 4.3, 3.41, 6.52, 5.42, 2.9, 0.6, 0xf4f3e9);
-        section(0., 4.3, 3.62, 6.7, 8.29, 0.38, 0.6, 0xe2e6e6);
-        section(0., 2.26, 0.32, 0.35, 8.67, 2.71, 1., 0x606367);
     }
 }

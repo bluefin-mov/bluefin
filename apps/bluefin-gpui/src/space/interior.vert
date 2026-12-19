@@ -13,6 +13,8 @@ out vec4 screenFlux;
 uniform mat4 projection, view;
 uniform vec3 eye;
 uniform float spin, amplitude;
+uniform vec4 fleet[10];
+uniform vec4 solar;
 uniform vec4 harbor,wick,wax;
 uniform vec4 feet;
 uniform vec4 westAxis,upAxis,northAxis;
@@ -138,31 +140,54 @@ void main(){
     }
     ledFlux=ledColor(ledFlux);
     edgeLight=ledColor(edgeLight);
+    // Two neighbouring skyline bearings yield a continuous shadow as
+    // the sun clears the roof. Occlusion is interpolated up the wall.
+    if(material==53. && albedo.r>.9){
+        float bearing=8.+atan(solar.z,solar.x)*1.27323954;
+        int j=int(bearing)%8;
+        int a=j%4;
+        int b=(j+1)%4;
+        float left=paths[a];
+        float rightEdge=paths[b];
+        if(j>=4){left=distribution[a];}
+        if(j>=3 && j<7){rightEdge=distribution[b];}
+        ledFlux=vec3(mix(left,rightEdge,fract(bearing)),remaining.x,remaining.y*510.);
+    }
     if(material==53. && albedo.r>.3 && albedo.r<.7){
         // Long gravity waves. Phase is shared with hull motion and normals.
-        float t=harbor.x*.006135923;
+        float t=max(0.,harbor.x)*.006135923;
         p.y+=.0026*sin(dot(p.xz,vec2(8.,-5.))-t*138.)+
              .0014*cos(dot(p.xz,vec2(3.,12.))-t*160.);
     }
-    if(material==58. || material==60.){
-        float twin=step(59.,material);
-        float signZ=1.-2.*twin;
-        float t=harbor.x*.006135923;
-        float phase=fract(.5+.298*twin+harbor.x*(4.-twin)/1024.);
-        float x=-2.86-1.45*twin;
-        float z=(phase-.5)*signZ*(15.6+7.2*twin);
-        float roll=.018*sin(t*211.+x);
-        float pitch=.016*sin(t*132.+z*.56);
+    // Navigation lights move with their wheelhouse, even as the
+    // hull pitches. Use the water phase under the keel in world units.
+    if(material>=64. && material<=83.){
+        int vessel=(int(material)-64)%10;
+        vec4 pose=fleet[vessel];
+        float signZ=sign(pose.z);
+        float t=max(0.,harbor.x)*.006135923;
+        float x=pose.x*.0076;
+        float z=.13+pose.y*.0076;
+        float sway=clamp(27./abs(pose.z),.22,1.);
+        float roll=.029*sin(t*105.+x)*sway;
+        float pitch=.013*sin(t*132.+z*.56)*sway;
         vec3 hull=position*.0076;
         float heave=.0026*sin(8.*x-5.*z-t*138.)+.0014*cos(3.*x+12.*z-t*160.);
-        p=vec3(x,.82+heave,z)+vec3(signZ*(hull.x-roll*hull.y),
+        p=vec3(x,.82+heave*sway,z)+vec3(signZ*(hull.x-roll*hull.y),
                hull.y+roll*hull.x-pitch*hull.z,signZ*(hull.z+pitch*hull.y));
         n=vec3(signZ*normal.x,normal.y,signZ*normal.z);
     }
     // Exterior geometry uses one scene unit per 131.58 m. Translate
     // around the eye so a metre walked indoors is also a metre outdoors.
-    if(material==53. || (material>=58. && material<=62.)){
+    if(material==53. || (material>=58. && material<=83.)){
         p+=(eye-vec3(0.,1.278,.13))*(1.-.0076);
+    }
+    // A finite angular footprint keeps distant point lights legible.
+    // Depth testing at the fixture hides lights behind nearer roofs.
+    if(material==63. || (material>=74. && material<=83.)){
+        vec3 ray=normalize(p-eye);
+        vec3 right=normalize(cross(ray,vec3(0.,1.,0.)));
+        p+=length(p-eye)*.00317*(texcoord.x*right+texcoord.y*cross(right,ray));
     }
     if(material==57.){
         // Apply the two catalogue proper motions before Earth's rotation.
@@ -178,7 +203,7 @@ void main(){
     vec3 imaged=p;
     if(lookingGlass)imaged.x=2.*(-7.621)-p.x;
     gl_Position=projection*view*vec4(imaged-eye,1.);
-    if((material==62. || material==53. || material==59.) && gl_Position.w>30.){
+    if((material==62. || material==63. || material==53. || material==59.) && gl_Position.w>30.){
         gl_Position.z=gl_Position.w-.03003*(1.-(gl_Position.w-30.)/160.);
     }
     if(material==53. && albedo.r<.2)gl_Position.z=.999998*gl_Position.w;

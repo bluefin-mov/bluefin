@@ -4,6 +4,8 @@
 mod detail;
 #[path = "interiors.rs"]
 mod interiors;
+#[path = "marine.rs"]
+pub mod marine;
 #[path = "sky.rs"]
 pub mod sky;
 #[path = "tube.rs"]
@@ -63,6 +65,7 @@ pub struct Kit<'a> {
     pub weave: &'a [u8],
     pub irradiance: &'a [u8],
     pub timber: &'a [u8],
+    pub bay: Option<&'a [u8]>,
     pub lights: [&'a [u8]; 6],
 }
 impl<'a> Kit<'a> {
@@ -71,6 +74,7 @@ impl<'a> Kit<'a> {
             crate::cabinets::room_pack(data)?;
         Some(Self {
             forms: interiors::Forms::read(forms)?,
+            bay: None,
             texture,
             weave,
             hardware,
@@ -256,6 +260,24 @@ impl Mesh {
             self.data.extend_from_slice(&f.to_le_bytes());
         }
         self.data.extend_from_slice(&[0; 12]);
+    }
+    // The city has no indoor light bake. Use the same vertex channels
+    // for the sine of the obstructed elevation at eight compass bearings.
+    // A facade's upper floors clear the surrounding roofs before its base.
+    fn skyline_exposure(&mut self, start: i32, roof: f32, profile: &[u8]) {
+        for vertex in self.data[start as usize * STRIDE..].chunks_exact_mut(STRIDE) {
+            let height = (f32::from_le_bytes(vertex[4..8].try_into().unwrap()) - 0.82) / 0.0076;
+            let mut total = 0.;
+            for (slot, neighbour) in vertex[48..56].iter_mut().zip(profile[2..].chunks_exact(2)) {
+                let dy = (2. * f32::from(neighbour[0]) - height).max(0.);
+                let range = 4. * f32::from(neighbour[1]).max(1.);
+                let horizon = dy / (dy * dy + range * range).sqrt();
+                total += horizon;
+                *slot = (horizon * 255.).round() as u8;
+            }
+            vertex[56] = (total * (255. / 8.)).round() as u8;
+            vertex[57] = (roof * 0.5).round() as u8;
+        }
     }
     pub fn count(&self) -> i32 {
         (self.data.len() / STRIDE) as i32
@@ -940,6 +962,17 @@ impl Mesh {
             v[4..11].copy_from_slice(table.get(index..index + 7)?);
         }
         mesh.light_mesh(&lights)?;
+        if matches!(id, 2 | 5) {
+            // Widen the compact interior once. No second pass is needed
+            // for these rooms, so the reflection range is empty.
+            mesh.indices = mesh
+                .indices
+                .chunks_exact(2)
+                .flat_map(|p| [p[0], p[1], 0, 0])
+                .collect();
+            mesh.waterfront(id, kit.bay)?;
+            mesh.mirror_start = (mesh.indices.len() / 4) as u32;
+        }
         mesh.split = mesh.count();
         if screen && kind == 2 {
             mesh.projection(ratio);

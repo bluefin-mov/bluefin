@@ -79,6 +79,18 @@ fi
 if [[ ${2:-} == --static-site ]]; then
     printf '\nInter variable font (Latin web subset)\n' >> "$stage/font-notices.txt"
     cat assets/inter/Web-OFL.txt >> "$stage/font-notices.txt"
+    # The city shares the room asset cache. A static launch only needs
+    # the small skyline occlusion mask until someone opens a windowed room.
+    python3 - "$stage/bay.bin" <<'PYTHON'
+import sys, zlib
+from pathlib import Path
+records = bytearray(b"NYH1")
+for name in ("harbor", "liberty", "rooflines", "facades", "obstacles"):
+    data = Path("assets", name + ".bin").read_bytes()
+    records.extend(len(data).to_bytes(4, "little"))
+    records.extend(data)
+Path(sys.argv[1]).write_bytes(zlib.compress(records, 9))
+PYTHON
     node site/package.mjs "$stage"
 fi
 mv "$stage" "$dest"

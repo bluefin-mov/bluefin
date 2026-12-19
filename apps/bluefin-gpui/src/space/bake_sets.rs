@@ -28,13 +28,15 @@ impl Mesh {
     ) -> bool {
         false
     }
+    // The river atlas stores static surfaces only.
+    fn skyline_exposure(&mut self, _: i32, _: f32, _: &[u8]) {}
     fn count(&self) -> i32 {
         self.vertices.len() as i32
     }
     fn point(&mut self, p: V, n: V, _: [f32; 2], material: f32, finish: u32) {
         self.surface.push((material, finish));
         self.exterior
-            .push(matches!(material, 53. | 57. | 58. | 59. | 60. | 61. | 62.));
+            .push(material == 53. || (57.0..=83.0).contains(&material));
         let (p, n) = self.seated_furniture(p, n);
         // Approximate diffuse hemispherical reflectances in linear light.
         // Specular energy is evaluated from the actual eye ray at playback.
@@ -89,6 +91,8 @@ impl Mesh {
     }
 }
 mod interiors;
+#[path = "marine.rs"]
+pub mod marine;
 mod tube;
 fn at(a: V, b: V) -> V {
     std::array::from_fn(|j| a[j] + b[j])
@@ -748,8 +752,9 @@ fn encode(result: &[Transport]) -> Vec<u8> {
 fn river(mesh: &Mesh) -> io::Result<()> {
     let mut pixels = vec![[0u8; 3]; 2048 * 256];
     let mut depth = vec![0f32; 2048 * 256];
-    for triangle in mesh.indices.chunks_exact(6) {
-        let ids = [0, 2, 4].map(|i| u16::from_le_bytes([triangle[i], triangle[i + 1]]) as usize);
+    for triangle in mesh.indices.chunks_exact(12) {
+        let ids =
+            [0, 4, 8].map(|i| u32::from_le_bytes(triangle[i..i + 4].try_into().unwrap()) as usize);
         let (tag, paint) = mesh.surface[ids[0]];
         if !(tag == 53. && paint >= 0xcc0000 || tag == 59. || tag == 61. || tag == 62.) {
             continue;
@@ -792,7 +797,7 @@ fn river(mesh: &Mesh) -> io::Result<()> {
                 let hash = ((paint as usize % 251) * 733 + x * 337 + y * 121 + 17 * x * y) % 283;
                 // One texel covers several floors. Integrate whole suites
                 // by facade use, retaining brighter crowns and piers.
-                let profile = (paint >> 8) & 255;
+                let profile = ((paint >> 8) & 255) % 26;
                 let height = (y as f32 + 0.5) / (r * 610. * 0.0076);
                 let windows = if tag == 61. {
                     140
@@ -866,9 +871,8 @@ fn main() -> io::Result<()> {
     }
     if std::env::args().nth(1).as_deref() == Some("--river") {
         let mut mesh = Mesh::default();
-        mesh.interior(5, &forms);
-        eprintln!("Penthouse geometry uses {} vertices", mesh.vertices.len());
-        assert!(mesh.vertices.len() <= 65536, "harbour index overflow");
+        mesh.waterfront(5, None).expect("harbour asset");
+        eprintln!("Harbour geometry uses {} vertices", mesh.vertices.len());
         return river(&mesh);
     }
     // Export exactly the same indexed surfaces to Cycles as the web player.
