@@ -129,7 +129,23 @@ struct RootView: View {
             }
         }
         #endif
-        #if os(iOS) || os(visionOS)
+        #if os(iOS) && (BLUEFIN_GPUI_FIRST || BLUEFIN_ROOMS)
+        .overlay(alignment: .bottom) {
+            if let playback = store.playback, playback.item.Type != "Audio" {
+                RoomPlayer(player: playback.player, playback: playback, movie: playback.item.Type == "Movie", close: {
+                    guard store.playback === playback else { return }
+                    store.dismissPlayback()
+                    Task { await store.refresh() }
+                }, minimize: { store.roomMinimized.toggle() }, compact: store.roomMinimized)
+                .frame(maxWidth: store.roomMinimized ? 380 : .infinity, maxHeight: store.roomMinimized ? 88 : .infinity)
+                .mask { if store.roomMinimized { RoundedRectangle(cornerRadius: 28) } else { Rectangle().ignoresSafeArea() } }
+                .padding(.horizontal, store.roomMinimized ? 12 : 0)
+                .padding(.bottom, store.roomMinimized ? 88 : 0)
+                .statusBarHidden(!store.roomMinimized)
+                .id(playback.id)
+            }
+        }
+        #elseif os(iOS) || os(visionOS)
         .background {
             NativeVideoPresentation(playback: store.playback.flatMap { $0.item.Type == "Audio" ? nil : $0 }) { playback in
                 guard store.playback === playback else { return }
@@ -1790,7 +1806,13 @@ struct TVVideoPlaybackPresentation: ViewModifier {
 
     func body(content: Content) -> some View {
         content.fullScreenCover(item: video, onDismiss: { Task { await store.refresh() } }) { playback in
+            #if BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
+            RoomPlayer(player: playback.player, playback: playback, movie: playback.item.Type == "Movie", close: {
+                if store.playback === playback { store.dismissPlayback() }
+            })
+            #else
             PlaybackScreen(playback: playback).environmentObject(store)
+            #endif
         }
         .transaction { transaction in
             // Scope this to presentation. The store can publish other changes

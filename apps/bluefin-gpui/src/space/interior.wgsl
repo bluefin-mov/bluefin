@@ -25,10 +25,9 @@ struct Scene {
 struct Vertex {
     @builtin(position) pos:vec4f,
     @location(0) p:vec3f, @location(1) n:vec3f, @location(2) uv:vec2f,
-    @location(3) @interpolate(flat) m:i32, @location(4) base:vec3f,
-    @location(5) @interpolate(flat) batch:u32,
+    @location(3) @interpolate(flat) materialBatch:vec2i, @location(4) base:vec3f,
     @location(14) ledFlux:vec3f,
-    @location(15) screenFlux:vec4f,
+    @location(5) screenFlux:vec4f,
     @location(6) edgeLight:vec3f,
     @location(13) transport:vec4f,
     @location(7) @interpolate(flat) cell0:vec3f,
@@ -188,7 +187,7 @@ fn cabinetZ()->f32 {return select(-1.59,-2.118,scene.media.x==5.);}
         let strength=e/max(.02,1.-e);
         screenFlux=vec4f(source*strength,remaining.z);
     }
-    return Vertex(clip,p,normal,uv,i32(material+.5),tint,instance,ledFlux,screenFlux,edgeLight,transport,
+    return Vertex(clip,p,normal,uv,vec2i(i32(material+.5),i32(instance)),tint,ledFlux,screenFlux,edgeLight,transport,
         patches[0],patches[1],patches[2],patches[3],patches[4],patches[5]);
 }
 fn ledColor(c:vec3f)->vec3f {
@@ -803,8 +802,8 @@ fn pendantBeam(p0:vec3f)->vec3f {
     return mix(vec3f(1.),through,smoothstep(-.46,-.23,slope0))*(1.-smoothstep(1.6,2.9,slope0));
 }
 @fragment fn fs(i:Vertex)->@location(0) vec4f {
-    let p=i.p;let uv=i.uv;let m=i.m;
-    let lookingGlass=i.batch>=8u;
+    let p=i.p;let uv=i.uv;let m=i.materialBatch.x;let batchId=u32(i.materialBatch.y);
+    let lookingGlass=batchId>=8u;
     var observer=scene.eye.xyz;
     if(lookingGlass){observer.x=2.*(-7.621)-observer.x;}
     var n=normalize(i.n);let v=normalize(observer-p);
@@ -2915,7 +2914,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
     var lipGlow=0.;
     // The inner lip sees the nearby phosphor through the edge of the glass.
     // Measure from the face in cabinet space, including the asymmetric bezel.
-    if (i.batch==1u && (hasPicture || scene.media.z>.5) && scene.media.w>.5 && scene.phosphor[1].w>0.) {
+    if (batchId==1u && (hasPicture || scene.media.z>.5) && scene.media.w>.5 && scene.phosphor[1].w>0.) {
         let d=p-vec3f(0.,.722,cabinetZ());
         let local=vec3f(cs*d.x-sn*d.z,d.y,sn*d.x+cs*d.z)-scene.panelBox.xyz;
         let size=vec2f(scene.panelBox.w,-scene.panelBox.w*scene.aperture.x/scene.aperture.y);
@@ -2933,7 +2932,7 @@ fn pendantBeam(p0:vec3f)->vec3f {
                 lipGlow=min(.39,sqrt(scene.effects.w*dot(tinting,vec3f(.333))));
             }
         }
-    }else if i.batch==1u && hasPicture && scene.media.w>.5 && !cinema && m!=30 {
+    }else if batchId==1u && hasPicture && scene.media.w>.5 && !cinema && m!=30 {
         let rim=diffuser(1.,.5+p.x/max(.1,scene.panelBox.w));
         let polish=select(.01,.059,m==22);
         let reflected=pow(1.-min(1.,abs(dot(n,v))),2.);

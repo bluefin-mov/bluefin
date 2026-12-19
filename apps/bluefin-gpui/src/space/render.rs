@@ -163,19 +163,6 @@ pub struct Renderer {
 }
 // Project an eye ray to normalized screen coordinates for the light
 // reflected on the wall. Black or unsampleable pictures need no readback.
-pub(super) fn aperture([x, y, z, w, h]: [f32; 5], s: &Scene) -> [f32; 4] {
-    let [ex, ey, ez] = geometry::seat(s.room_id());
-    let d = ez - geometry::cabinet_z(s.room_id()) - z;
-    if w <= 0. || h <= 0. {
-        return [0.; 4];
-    }
-    [
-        d / w,
-        -d / h,
-        0.5 + (ex - x) / w,
-        0.5 + (y + 0.722 - ey) / h,
-    ]
-}
 fn program(gl: &Gl, vertex: &str, fragment: &str) -> Result<WebGlProgram, JsValue> {
     let p = gl.create_program().ok_or("program")?;
     for (ty, s) in [(Gl::VERTEX_SHADER, vertex), (Gl::FRAGMENT_SHADER, fragment)] {
@@ -791,7 +778,10 @@ impl Renderer {
         gl.uniform4fv_with_f32_array(u.get("lamp"), &s.lighting());
         gl.uniform4fv_with_f32_array(u.get("panelBox"), &self.plane[..4]);
         gl.uniform4fv_with_f32_array(u.get("stripBox"), &self.strip);
-        gl.uniform4fv_with_f32_array(u.get("aperture"), &aperture(self.plane, s));
+        gl.uniform4fv_with_f32_array(
+            u.get("aperture"),
+            &camera::aperture(self.plane, s.room_id()),
+        );
         gl.uniform1i(u.get("led"), s.backlight() as i32);
         gl.uniform1i(u.get("curved"), s.curve.get() as i32);
         gl.uniform1i(u.get("lines"), s.lines.get() as i32);
@@ -970,13 +960,15 @@ impl Renderer {
             self.composite(s, w, h, &camera);
         }
         match &mut self.driver {
-            Driver::Gpu(gpu) => gpu.draw(
-                s,
-                [cw, ch],
-                &camera,
-                self.last >= 0. && !s.root.has_attribute("data-display-only"),
-                &self.visitors,
-            ),
+            Driver::Gpu(gpu) => {
+                gpu.draw(
+                    s,
+                    [cw, ch],
+                    &camera,
+                    self.last >= 0. && !s.root.has_attribute("data-display-only"),
+                    &self.visitors,
+                );
+            }
             Driver::Gl(p) => {
                 p.gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
                 p.gl.viewport(0, 0, cw as i32, ch as i32);

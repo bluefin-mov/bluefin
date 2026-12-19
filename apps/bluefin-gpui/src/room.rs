@@ -116,7 +116,10 @@ pub(super) fn extension(ratio: f32) -> (f32, f32) {
 // The mesh and front render have a 467 mm frame. The feet are
 // 228.4 mm below its centre, before extending the vertical rails.
 #[cfg(any(target_family = "wasm", test))]
-pub(super) const FOOT: f32 = 0.2284;
+#[path = "space/foot.rs"]
+mod foot;
+#[cfg(any(target_family = "wasm", test))]
+pub(super) use foot::FOOT;
 
 #[cfg(any(target_family = "wasm", test))]
 pub(super) struct Stand {

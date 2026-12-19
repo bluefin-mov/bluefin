@@ -99,7 +99,10 @@ impl Player {
         #[cfg(target_os = "tvos")]
         {
             let source = source.map_err(|e| e.to_string())?;
-            super::television::play(source.public_stream().ok_or("No public stream available")?)?;
+            super::television::play(
+                source.public_stream().ok_or("No public stream available")?,
+                item.shelf == Shelf::Movies,
+            )?;
             Ok(Self)
         }
         #[cfg(not(target_os = "tvos"))]

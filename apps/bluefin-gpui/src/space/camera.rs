@@ -229,3 +229,17 @@ pub(super) fn den_step([mut x, mut z]: [f32; 2], [dx, dz]: [f32; 2]) -> [f32; 2]
     }
     [x, z]
 }
+
+pub(super) fn aperture([x, y, z, w, h]: [f32; 5], room: usize) -> [f32; 4] {
+    let [ex, ey, ez] = seat(room);
+    let d = ez - cabinet_z(room) - z;
+    if w <= 0. || h <= 0. {
+        return [0.; 4];
+    }
+    [
+        d / w,
+        -d / h,
+        0.5 + (ex - x) / w,
+        0.5 + (y + 0.722 - ey) / h,
+    ]
+}
