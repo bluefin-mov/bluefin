@@ -80,7 +80,7 @@ impl Grid {
         }
     }
 
-    fn ruler(self, status: String) -> gpui::Div {
+    fn ruler(self, status: String, glass: bool) -> gpui::Div {
         let mut times = div()
             .relative()
             .flex()
@@ -106,7 +106,9 @@ impl Grid {
             .h(px(if self.tv { 38. } else { 32. }))
             .text_size(px(self.caption()))
             .font_weight(FontWeight::SEMIBOLD)
-            .child(div().w(px(self.rail)).pl_1().truncate().child(label(
+            .relative()
+            .when(glass, |d| d.child(material::navigation(1000., self.ink)))
+            .child(div().w(px(self.rail)).pl_2().truncate().child(label(
                 self.start,
                 if self.narrow {
                     "%a %-d %b"
@@ -118,7 +120,7 @@ impl Grid {
             .child(
                 div()
                     .flex_none()
-                    .pr_1()
+                    .pr_2()
                     .text_color(self.tint(205))
                     .child(status),
             )
@@ -786,26 +788,53 @@ impl Bluefin {
         let (top, bottom) = overlay.unwrap_or_default();
         page = page.child(self.guide_controls(grid, cx));
         if self.preferences.directory && stage.height > 420. && !self.searching {
+            let chip = |active: bool| {
+                div()
+                    .relative()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(40.))
+                    .px_3()
+                    .rounded_full()
+                    .text_sm()
+                    .when(self.preferences.glass, |d| {
+                        d.child(material::glass(1000., grid.ink, active))
+                            .when(active, |d| d.font_weight(FontWeight::BOLD))
+                    })
+                    .when(!self.preferences.glass, |d| {
+                        if active {
+                            d.bg(rgb(SILVER)).text_color(rgb(NAVY))
+                        } else {
+                            d.bg(grid.tint(20))
+                        }
+                    })
+            };
             let mut genres = div()
                 .id("live-genres")
+                .track_scroll(&self.guide.genres)
                 .flex()
                 .flex_none()
                 .gap_2()
                 .overflow_x_scroll()
-                .restrict_scroll_to_axis();
+                .restrict_scroll_to_axis()
+                // The floating header allows vertical scrolling through to
+                // channels. Consume horizontal input even at the rail ends
+                // so the timeline behind it never inherits the same swipe.
+                .on_scroll_wheel(cx.listener(|ui, e: &gpui::ScrollWheelEvent, w, cx| {
+                    let delta = e.delta.pixel_delta(w.line_height());
+                    if e.modifiers.shift && delta.x == px(0.) {
+                        let rail = &ui.guide.genres;
+                        let x = (rail.offset().x + delta.y).clamp(-rail.max_offset().x, px(0.));
+                        rail.set_offset(gpui::point(x, px(0.)));
+                        cx.notify();
+                    }
+                    if e.modifiers.shift || delta.x.abs() > delta.y.abs() {
+                        cx.stop_propagation();
+                    }
+                }));
             if let Some(name) = &self.guide.genre {
-                genres = genres.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .h(px(40.))
-                        .px_3()
-                        .rounded_full()
-                        .bg(rgb(SILVER))
-                        .text_color(rgb(NAVY))
-                        .child(explore::title(name)),
-                );
+                genres = genres.child(chip(true).child(explore::title(name)));
             }
             for (i, (label, query)) in [
                 ("All", ""),
@@ -827,22 +856,9 @@ impl Bluefin {
             {
                 let active = self.guide.genre.is_none() && self.query == query;
                 genres = genres.child(
-                    div()
+                    chip(active)
                         .id(("live-genre", i))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .h(px(40.))
-                        .px_3()
-                        .rounded_full()
-                        .text_sm()
                         .cursor_pointer()
-                        .bg(if active {
-                            rgba((SILVER << 8) | 240)
-                        } else {
-                            grid.tint(20)
-                        })
-                        .when(active, |d| d.text_color(rgb(NAVY)))
                         .child(label)
                         .on_click(cx.listener(move |ui, _, w, cx| {
                             ui.guide.genre = None;
@@ -967,7 +983,7 @@ impl Bluefin {
                 }
                 cx.stop_propagation();
             }));
-        page = page.child(grid.ruler(status));
+        page = page.child(grid.ruler(status, overlay.is_some() && self.preferences.glass));
         let mut list = div()
             .id("guide-rows")
             .flex()

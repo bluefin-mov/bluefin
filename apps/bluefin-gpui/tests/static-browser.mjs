@@ -141,7 +141,39 @@ try {
         v.src.startsWith('blob:') && v.videoWidth && v.currentTime > 0.1))
       await page.waitForSelector('#bf-room[data-ready]', {timeout:45000})
       const decoder = await clip.elementHandle()
-      await decoder.evaluate(v => v.pause())
+      // A short fixture may have ended while the room initialized on a
+      // software renderer. PiP intentionally rejects finished media.
+      await decoder.evaluate(v => {
+        v.pause()
+        if (v.ended) v.currentTime = 0.1
+      })
+      await page.waitForFunction(v => !v.ended && !v.seeking && v.readyState >= 2, decoder)
+      // Simulate a host ignoring the opt-out on app switch, then an
+      // intentional PiP request on the same, genuinely decoded video.
+      const pip = await decoder.evaluate(v => {
+        const disabled = () => v.hasAttribute('disablepictureinpicture')
+        const result = [disabled()]
+        let mode = 'picture-in-picture'
+        Object.defineProperties(v,{
+          webkitPresentationMode:{configurable:true,get:()=>mode},
+          webkitSetPresentationMode:{configurable:true,value:next=>{mode=next}},
+          requestPictureInPicture:{configurable:true,value:async()=>{
+            result.push(disabled())
+            v.dispatchEvent(new Event('enterpictureinpicture'))
+          }}
+        })
+        v.dispatchEvent(new Event('webkitpresentationmodechanged'))
+        result.push(mode)
+        document.querySelector('#bf-room [data-key=pip]').click()
+        result.push(disabled())
+        v.dispatchEvent(new Event('leavepictureinpicture'))
+        result.push(disabled())
+        delete v.webkitPresentationMode
+        delete v.webkitSetPresentationMode
+        delete v.requestPictureInPicture
+        return result
+      })
+      assert.deepEqual(pip,[true,'inline',false,false,true])
       await page.locator('#bf-room [data-key=collapse]').evaluate(el => el.click())
       await page.waitForFunction(v => !document.querySelector('#bf-room') &&
         v.isConnected && v.getBoundingClientRect().width === 80, decoder, {timeout:45000})
@@ -209,7 +241,7 @@ try {
         const style = getComputedStyle(el)
         return [style.backgroundColor,style.backdropFilter || style.webkitBackdropFilter]
       }
-      const controls = ['#playback-notice','#update','#media-status','#connect-dialog']
+      const controls = ['#playback-notice','#update','#media-status','#pair-show','#pair-entry']
       const glass = controls.map(id => read(document.querySelector(id)))
       document.body.toggleAttribute('data-opaque',true)
       const opaque = read(document.querySelector('#playback-notice'))
@@ -305,6 +337,7 @@ try {
     assert(!JSON.stringify(await ctx.storageState()).includes('private-value'))
     await page.waitForTimeout(2000)
     await capture('client-phone')
+    assert.equal(await page.locator('video').count(),0, 'Browsing has no idle player')
     if (file) await localPlayback(() => page.touchscreen.tap(169, 32))
     const drag = async (x,y,dx,dy,hold=false,cancel=false) => {
       const finger=(type,x,y)=>cdp.send('Input.dispatchTouchEvent',{

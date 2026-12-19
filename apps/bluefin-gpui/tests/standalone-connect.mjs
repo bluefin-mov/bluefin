@@ -98,7 +98,7 @@ async function state(page) {
 }
 async function run() {
   const a = await fresh()
-  console.log('Empty browser unlocked',await a.evaluate(()=>new URL(document.scripts[0].src).pathname.split('/')[2]))
+  console.log('Empty browser unlocked',await a.evaluate(()=>new URL([...document.scripts].find(s=>s.src.endsWith('/boot.js')).src).pathname.split('/')[2]))
   if (!continuous) await a.context().setOffline(true)
   await a.touchscreen.tap(307,29)
   await a.locator('#pair-show').waitFor({timeout:6000})

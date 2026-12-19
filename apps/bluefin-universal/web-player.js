@@ -70,10 +70,10 @@ export function stopMedia(owner) {
   if(owner!==undefined&&owner!==null&&current?.owner!==owner){
     return retirements.get(owner)||Promise.reject(Error('The media retirement owner is unknown.'));
   }
-  const mine=++revision,old=stopLocal(),expectedOwner=media().__bluefinOutputOwner;
+  const mine=++revision,old=stopLocal(),expectedOwner=media()?.__bluefinOutputOwner;
   const result=sequential(async()=>{
     await workerMessage({op:'clear'});
-    if(mine===revision&&expectedOwner===undefined&&media().__bluefinOutputOwner===undefined)
+    if(mine===revision&&expectedOwner===undefined&&media()?.__bluefinOutputOwner===undefined)
       status('Playback stopped; media-worker cleanup acknowledged');
   });
   if(old)retirements.set(old.owner,result);
@@ -160,7 +160,7 @@ export function delay(ms){return new Promise(resolve=>setTimeout(resolve,ms));}
 addEventListener('pagehide',()=>{stopMedia().catch(()=>{});});
 export function interruptMedia() {
   const retirement=stopMedia(),mine=revision;
-  retirement.catch(()=>{if(mine===revision&&media().__bluefinOutputOwner===undefined)status('Immediate media cancellation was not acknowledged; retirement is still pending');});
+  retirement.catch(()=>{if(mine===revision&&media()?.__bluefinOutputOwner===undefined)status('Immediate media cancellation was not acknowledged; retirement is still pending');});
 }
 addEventListener('bluefin-mesh-retired',event=>{if(current?.meshHandle===event.detail)stopMedia(current.owner).catch(()=>status('Device sign-out cleanup is still pending'));});
 

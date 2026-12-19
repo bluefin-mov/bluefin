@@ -1322,6 +1322,9 @@ impl Bluefin {
         } else {
             self.query.clone()
         };
+        let guide = self.shelf == Shelf::Guide;
+        let focused = guide && self.guide.focused("search-field");
+        let glass = guide && self.preferences.glass;
         div()
             .id("search-field")
             .relative()
@@ -1331,13 +1334,15 @@ impl Bluefin {
             .rounded_full()
             .px_4()
             .py_3()
-            .border_1()
-            .border_color(rgba((ink << 8) | if self.searching { 180 } else { 40 }))
-            .bg(rgba((ink << 8) | 12))
-            .when(
-                self.shelf == Shelf::Guide && self.guide.focused("search-field"),
-                |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)),
-            )
+            .when(glass, |d| {
+                d.child(material::glass(1000., ink, self.searching || focused))
+            })
+            .when(!glass, |d| {
+                d.border_1()
+                    .border_color(rgba((ink << 8) | if self.searching { 180 } else { 40 }))
+                    .bg(rgba((ink << 8) | 12))
+                    .when(focused, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
+            })
             .child(nav_icon(Shelf::Search).size(px(20.)).text_color(rgb(ink)))
             .child(div().flex_1().min_w_0().when(!self.query.is_empty(), |d|d.pr_8()).truncate().child(text))
             .child(
