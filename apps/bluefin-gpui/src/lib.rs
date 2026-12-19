@@ -3438,9 +3438,7 @@ impl Bluefin {
                 || size.width < px(790.)
                 || size.height < px(540.)
                 || search_input::touch_first());
-        let floating = !self.music.docked()
-            && !behind
-            && !side
+        let floating = !side
             && !nav.top
             && (self.shelf != Shelf::Guide || floating_guide || self.detail.is_some())
             && !playing
@@ -3550,20 +3548,35 @@ impl Bluefin {
         } else {
             root
         };
-        let scroll_insets =
-            floating.then_some((padding + area.origin.y, bottom + padding + px(78.)));
+        // Keep the same scroll viewport during playback, collapse and restore.
+        // Only the end of the list needs clearance for the floating controls.
+        let keyboard = floating
+            && self.shelf == Shelf::Search
+            && self.detail.is_none()
+            && self.searching
+            && size.height < px(540.)
+            && search_input::touch_first();
+        let tabs = !expanded_guide && !keyboard;
+        let mini_bottom = bottom + padding + px(if tabs { 74. } else { 0. });
+        let mini_inset = floating.then_some((if bleed { padding } else { px(0.) }, mini_bottom));
+        let trailing = mini_bottom
+            + px(if self.music.docked() || (behind && !self.television) {
+                70.
+            } else if tabs {
+                4.
+            } else {
+                0.
+            });
+        let scroll_insets = floating.then_some((padding + area.origin.y, trailing));
         if floating && floating_guide {
-            stage.guide_insets = Some((
-                (padding + area.origin.y).into(),
-                (bottom + padding + px(if expanded_guide { 0. } else { 78. })).into(),
-            ));
+            stage.guide_insets = Some(((padding + area.origin.y).into(), trailing.into()));
         }
         if expanded_guide {
             let guide = self.guide_view(stage, ink, cx).into_any_element();
             return root
                 .flex_col()
                 .gap_0()
-                .child(self.with_mini_player(guide, w, cx));
+                .child(self.with_mini_player(guide, mini_inset, w, cx));
         }
         let menu = self
             .nav(&nav, if full { material::PAPER } else { ink }, w, cx)
@@ -3627,7 +3640,7 @@ impl Bluefin {
         } else {
             page
         };
-        let page = if behind && self.music.expanded() {
+        let page = if behind && self.music.expanded() && !floating {
             div()
                 .flex()
                 .flex_1()
@@ -3637,7 +3650,7 @@ impl Bluefin {
                 .child(page)
                 .into_any_element()
         } else {
-            self.with_mini_player(page, w, cx)
+            self.with_mini_player(page, mini_inset, w, cx)
         };
         let change = (
             self.shelf,
@@ -3667,13 +3680,7 @@ impl Bluefin {
             root.flex_row().child(menu).child(page)
         } else if nav.top {
             root.flex_col().child(menu).child(page)
-        } else if floating
-            && self.shelf == Shelf::Search
-            && self.detail.is_none()
-            && self.searching
-            && size.height < px(540.)
-            && search_input::touch_first()
-        {
+        } else if keyboard {
             // Keep the results accessible in the space above the software
             // keyboard. Done, a result tap or dismissing it brings back tabs.
             root.flex_col().child(page)

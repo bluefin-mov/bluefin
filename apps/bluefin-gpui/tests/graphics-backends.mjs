@@ -15,14 +15,15 @@ const browser = await chromium.launch({ args: [
 ] })
 
 function instrument(mode) {
-  const stats = window.graphics = { contexts: [], devices: [], bindings: 0, lenses: 0, diffusions: 0, largestLens: 0, largestFilter: 0, submits: 0, paints: 0, caveat: false }
+  const stats = window.graphics = { contexts: [], devices: [], bindings: 0, lenses: 0, diffusions: 0, largestLens: 0, largestFilter: 0, submits: 0, paints: 0, copies: 0, caveat: false }
+  let pendingLenses = 0
   const hook = (object, method, handler) => {
     const original = object[method]
     object[method] = function (...args) { return handler(original.bind(this), args, this) }
   }
   Object.defineProperty(GPUAdapterInfo.prototype, 'isFallbackAdapter', { get: () => mode === 'software' })
   hook(GPU.prototype, 'requestAdapter', (run, args) => {
-    if (mode === 'absent') return Promise.resolve(null)
+    if (mode === 'absent' || mode === 'webgl') return Promise.resolve(null)
     if (mode === 'stalled') return new Promise(() => {})
     return run(...args)
   })
@@ -61,6 +62,7 @@ function instrument(mode) {
   hook(GPUCommandEncoder.prototype, 'copyTextureToTexture', (run, args) => {
     if (args[1].texture.label === 'glass backdrop') {
       const { width, height } = args[2]
+      pendingLenses++
       stats.lenses++
       stats.largestLens = Math.max(stats.largestLens, width * height)
     }
@@ -68,6 +70,8 @@ function instrument(mode) {
   })
   hook(GPUQueue.prototype, 'submit', (run, args) => {
     stats.submits++
+    stats.maxLenses = Math.max(stats.maxLenses || 0, pendingLenses)
+    pendingLenses = 0
     if (mode === 'lost' && stats.bindings === 2) stats.restored = true
     return run(...args)
   })
@@ -82,8 +86,22 @@ function instrument(mode) {
       if (args[0] === 'webgl2') {
         stats.caveat ||= args[1]?.failIfMajorPerformanceCaveat === true
         if (mode === 'absent') return null
+        // Let the test rasterizer exercise the real WebGL paths, without
+        // changing the application's hardware requirement.
+        if (mode === 'webgl') return run(args[0], { ...args[1], failIfMajorPerformanceCaveat: false })
       }
     }
+    return run(...args)
+  })
+  if (mode === 'webgl') {
+    // Override the software adapter label only in this dedicated test.
+    hook(WebGL2RenderingContext.prototype, 'getParameter', (run, args) => {
+      const value = run(...args)
+      return typeof value === 'string' && /swiftshader|llvmpipe/i.test(value) ? 'Test GPU' : value
+    })
+  }
+  hook(WebGL2RenderingContext.prototype, 'copyTexSubImage2D', (run, args, context) => {
+    if (context.canvas.isConnected && args[7] === 124 && args[6] >= 740) stats.copies++
     return run(...args)
   })
   hook(CanvasRenderingContext2D.prototype, 'clearRect', (run, args, context) => {
@@ -118,7 +136,7 @@ async function check(mode) {
       await page.locator('#unlock').click()
       await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
     }
-    await page.waitForFunction(() => window.graphics.submits || window.graphics.paints)
+    await page.waitForFunction(() => window.graphics.submits || window.graphics.paints || window.graphics.copies)
     if (mode === 'normal') await page.waitForFunction(() => window.graphics.lenses > 0)
     const stats = await page.evaluate(() => window.graphics)
     if (mode === 'normal') {
@@ -126,12 +144,14 @@ async function check(mode) {
       assert.equal(stats.diffusions, stats.lenses, 'Filter each resting backdrop once before bending it')
       assert.equal(stats.largestFilter, Math.ceil(370 * 2 / 6) * Math.ceil(62 * 2 / 6),
         'Diffuse only the reduced backdrop, including partial blocks')
-      assert(stats.lenses <= stats.submits, 'Do not take a separate snapshot for each icon')
+      assert.equal(stats.maxLenses, 2,
+        'The header and bottom bar each need a single lens, including at rest')
     }
     const gpu = ['normal', 'retry', 'lost'].includes(mode)
     assert.deepEqual(errors, [])
     assert.equal(stats.submits > 0, gpu)
-    assert.equal(stats.paints > 0, !gpu)
+    assert.equal(stats.paints > 0, !gpu && mode !== 'webgl')
+    assert.equal(stats.copies > 0, mode === 'webgl', 'WebGL2 must sample the navigation backdrop')
     assert.equal(stats.caveat, !gpu)
     assert.equal(stats.devices.length, { normal: 1, retry: 2, validation: 1, rejected: 2, lost: 1 }[mode] ?? 0)
     if (stats.devices.length) assert.equal(stats.contexts[0], 'webgpu')
@@ -240,10 +260,10 @@ async function check(mode) {
       assert(await page.evaluate(() => window.originalCanvas === document.querySelector('body > canvas')))
       assert.equal(await page.locator('#gate').count(), 0)
     }
-    const beforeResize = await page.evaluate(() => window.graphics.submits + window.graphics.paints)
+    const beforeResize = await page.evaluate(() => window.graphics.submits + window.graphics.paints + window.graphics.copies)
     await page.setViewportSize({ width: 720, height: 390 })
     await page.waitForFunction(() => document.querySelector('body > canvas')?.width === 1440)
-    await page.waitForFunction(before => window.graphics.submits + window.graphics.paints > before,
+    await page.waitForFunction(before => window.graphics.submits + window.graphics.paints + window.graphics.copies > before,
       beforeResize)
     assert.deepEqual(errors, [])
     if (gpu) assert.equal(await page.evaluate(() => window.graphics.bindings), mode === 'lost' ? 2 : 1)
@@ -257,7 +277,7 @@ async function check(mode) {
 }
 
 try {
-  for (const mode of ['normal', 'retry', 'lost', 'surface', 'rejected', 'validation', 'software', 'absent', 'stalled']) await check(mode)
+  for (const mode of ['normal', 'webgl', 'retry', 'lost', 'surface', 'rejected', 'validation', 'software', 'absent', 'stalled']) await check(mode)
 } finally {
   await browser.close()
 }

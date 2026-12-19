@@ -967,6 +967,7 @@ fn sync_glass(enabled: bool) -> bool {
     if let Some(body) = window.document().and_then(|d| d.body()) {
         if glass {
             let _ = body.remove_attribute("data-opaque");
+            television::shell_lenses(&body);
         } else {
             let _ = body.set_attribute("data-opaque", "");
         }

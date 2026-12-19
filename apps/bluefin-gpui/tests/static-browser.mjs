@@ -75,7 +75,9 @@ try {
       if (process.env.BLUEFIN_QA_CAPTURE) await page.screenshot({path: join(process.env.BLUEFIN_QA_CAPTURE, name + '.png'), scale:'css'})
     }
     const checkGate = async () => {
-      await page.emulateMedia({reducedMotion:'reduce'})
+      await page.emulateMedia({colorScheme:'dark',reducedMotion:'reduce'})
+      assert.equal(await page.locator('.signature path').first().evaluate(p => getComputedStyle(p).fill),
+        'rgb(162, 172, 176)', 'The fin stays silver on both create and unlock screens')
       await page.waitForFunction(() => getComputedStyle(document.querySelector('.identity'),'::after').animationName === 'none')
       await page.evaluate(() => document.fonts.ready)
       for (const [width,height] of [[320,490],[390,844],[462,822],[844,350],[1200,820]]) {
@@ -124,26 +126,38 @@ try {
     await page.keyboard.press('Escape')
     const file = process.env.BLUEFIN_TEST_WEBM
     const localPlayback = async (trigger) => {
-      const before = received.length
       const choice = page.waitForEvent('filechooser', {timeout:5000})
       await trigger()
       await (await choice).setFiles(file)
-      if (await page.locator('canvas').count()) {
-        await page.waitForTimeout(1200)
-        await capture('files-in-app')
-        await page.touchscreen.tap(74,378)
-      }
+      await page.waitForTimeout(1200)
+      await capture('files-in-app')
+      await page.touchscreen.tap(74,360)
+      const clip = page.locator('video[src^="blob:"]').first()
       await page.waitForFunction(() => [...document.querySelectorAll('video')].some(v =>
-        v.src.startsWith('blob:') && v.videoWidth && v.currentTime > 0.5),null,{timeout:7000})
-      const display = await page.evaluate(() => {
-        const clip = document.querySelector('video[src^="blob:"]')
-        return {native:document.fullscreenElement === clip, controls:clip.controls, inline:clip.hasAttribute('playsinline')}
-      })
-      assert.deepEqual(display,{native:true,controls:true,inline:false})
-      assert.equal(received.length, before)
+        v.src.startsWith('blob:') && v.videoWidth && v.currentTime > 0.1))
+      await page.waitForSelector('#bf-room[data-ready]', {timeout:45000})
+      const decoder = await clip.elementHandle()
+      await decoder.evaluate(v => v.pause())
+      await page.locator('#bf-room [data-key=collapse]').evaluate(el => el.click())
+      await page.waitForFunction(v => !document.querySelector('#bf-room') &&
+        v.isConnected && v.getBoundingClientRect().width === 80, decoder)
+      const position = await decoder.boundingBox()
+      assert(Math.abs(position.x - 18) <= 1 && Math.abs(position.y - 706) <= 1)
+      await page.mouse.move(145,380)
+      await page.mouse.wheel(0,350)
+      await page.waitForTimeout(650)
+      await capture('docked-scroll')
+      assert.deepEqual(await decoder.boundingBox(), position)
+      // If docking switches off the edge-to-edge scroller, the top tools
+      // disappear with the hero and this tap misses the file chooser.
+      const [picker] = await Promise.all([page.waitForEvent('filechooser'),trigger()])
+      await picker.setFiles([])
+      assert(await decoder.evaluate(v => v.isConnected && v.paused))
       assert(!JSON.stringify(await ctx.storageState()).includes(file.split('/').pop().split('.')[0]))
-      await page.keyboard.press('Escape')
+      await page.touchscreen.tap(350,728)
       await page.waitForFunction(() => !document.querySelector('video[src^="blob:"]'))
+      await page.mouse.wheel(0,-400)
+      await page.waitForTimeout(450)
     }
     assert.equal(await page.locator('input[type=file], #open-file').count(), 0)
     assert.equal(await page.locator('#existing').isVisible(), true)
@@ -166,6 +180,49 @@ try {
     await page.evaluate(() => delete navigator.credentials.create)
     await unlock()
     await page.waitForTimeout(1000)
+    // A slow decoder can need feedback before a room has been mounted.
+    // Exercise the real timer, CSS cascade and recovery on that path.
+    await page.evaluate(() => {
+      const clip = document.createElement('video')
+      clip.id = 'buffering-test'
+      clip.hidden = clip.autoplay = true
+      document.body.append(clip)
+      bluefinPlaying(clip, 'Buffering test', '', false)
+      clip.dispatchEvent(new Event('waiting'))
+    })
+    const badge = page.locator('#playback-notice')
+    await badge.waitFor({state:'visible'})
+    assert.equal(await badge.locator('[role=status]').textContent(), 'Loading…')
+    const surfaces = await page.evaluate(() => {
+      const status = document.querySelector('#media-status')
+      status.textContent = 'Loading…'
+      const read = el => {
+        const style = getComputedStyle(el)
+        return [style.backgroundColor,style.backdropFilter || style.webkitBackdropFilter]
+      }
+      const controls = ['#playback-notice','#update','#media-status','#connect-dialog']
+      const glass = controls.map(id => read(document.querySelector(id)))
+      document.body.toggleAttribute('data-opaque',true)
+      const opaque = read(document.querySelector('#playback-notice'))
+      document.body.removeAttribute('data-opaque')
+      status.textContent = ''
+      const clip = document.querySelector('#buffering-test')
+      clip.dispatchEvent(new Event('canplay'))
+      return {glass, opaque, recovered:document.querySelector('#playback-notice').hidden}
+    })
+    for (const [fill, filter] of surfaces.glass) {
+      assert.equal(fill, 'rgba(0, 0, 0, 0)')
+      assert.match(filter, /blur\(/)
+      assert.match(filter, /bf-shell-lens-(pill|deck)/)
+    }
+    assert.notEqual(surfaces.opaque[0], 'rgba(0, 0, 0, 0)')
+    assert.equal(surfaces.opaque[1], 'none')
+    assert(surfaces.recovered)
+    await page.evaluate(() => {
+      const clip = document.querySelector('#buffering-test')
+      bluefinStopped(clip)
+      clip.remove()
+    })
     const mediaInfo = await page.evaluate(async () => {
       const boot = document.querySelector('script[src$="/boot.js"]').src
       const { localQuality } = await import(new URL('bluefin_gpui.js', boot))

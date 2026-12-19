@@ -623,23 +623,45 @@ fn fs_glass_filter(input: GlassFilter) -> @location(0) vec4<f32> {
     return vec4<f32>(sum * (1.0/9.0), 1.0);
 }
 
+// Pass the lens geometry once per vertex. In particular the WebGL2
+// backend must not decode an instance texture for every covered pixel.
+struct Lens {
+    @builtin(position) position: vec4<f32>,
+    @location(0) clip_distances: vec4<f32>,
+    @location(1) @interpolate(flat) rect: vec4<f32>,
+    @location(2) @interpolate(flat) radii: vec4<f32>,
+    @location(3) @interpolate(flat) optics: vec2<f32>,
+}
+
+@vertex
+fn vs_glass(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> Lens {
+    let unit = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
+    let q = load_quad(instance);
+    let r = q.corner_radii;
+    return Lens(to_device_position(unit, q.bounds),
+        distance_from_clip_rect(unit, q.bounds, q.content_mask),
+        vec4<f32>(q.bounds.origin, q.bounds.size),
+        vec4<f32>(r.top_left, r.top_right, r.bottom_right, r.bottom_left),
+        vec2<f32>(-q.background.gradient_angle_or_pattern_height, q.background.solid.l));
+}
+
 @fragment
-fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
+fn fs_glass(input: Lens) -> @location(0) vec4<f32> {
     if any(input.clip_distances < vec4<f32>(0.0)) { return vec4<f32>(0.0); }
-    let q = load_quad(input.quad_id);
-    let scale = -q.background.gradient_angle_or_pattern_height;
-    let half_size = q.bounds.size * 0.5;
-    let local = input.position.xy - q.bounds.origin;
+    let scale = input.optics.x;
+    let half_size = input.rect.zw * 0.5;
+    let local = input.position.xy - input.rect.xy;
+    let corners = input.radii;
     let centered = local - half_size;
-    let radius = min(min(half_size.x,half_size.y), pick_corner_radius(centered,q.corner_radii));
+    let radius = min(min(half_size.x,half_size.y), pick_corner_radius(centered,Corners(corners.x, corners.y, corners.z, corners.w)));
     let delta = abs(centered) - half_size + radius;
     let depth = -quad_sdf_impl(delta, radius, half_size);
     if depth < -0.5 { return vec4<f32>(0.0); }
     var grad = max(delta, vec2<f32>(0.0))*sign(centered);
     if continuous_corner(radius, half_size) { grad = grad * abs(grad); }
     let normal = grad/max(length(grad),0.001);
-    let origin = floor(max(q.bounds.origin,vec2<f32>(0.0)));
-    let extent = floor(min(globals.viewport_size, q.bounds.origin + q.bounds.size)) - origin;
+    let origin = floor(max(input.rect.xy,vec2<f32>(0.0)));
+    let extent = floor(min(globals.viewport_size, input.rect.xy + input.rect.zw)) - origin;
     // A rounded dielectric edge, index of refraction 1.48. Snell's law
     // bends the displaced image inward, reaching zero on the flat face.
     // A steep outer shoulder turns a passing edge back on itself in a
@@ -652,7 +674,7 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let transmitted = sine / 1.48;
     let through = sqrt(1.0 - transmitted*transmitted);
     let bend = bevel * 2.28 * (sine*through - cosine*transmitted);
-    let marker = input.background_solid.g;
+    let marker = input.optics.y;
     if marker > 0.1 && marker < 0.9 {
         // While scrubbing the selected tab the foreground itself is inside
         // the lens. Retain crisp type instead of running a second diffusion.
@@ -678,7 +700,7 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     let d = vec2<f32>(r,-r);
     let field = (lens_sample(p-d,size) + lens_sample(p+d,size) +
                  lens_sample(p-d.xx,size) + lens_sample(p+d.xx,size)) * 0.25;
-    let dark_ink = input.background_solid.g > 0.5;
+    let dark_ink = input.optics.y > 0.5;
     let luminance = dot(field,vec3<f32>(0.2126,0.7152,0.0722));
     let contrast = select(luminance,1.0-luminance,dark_ink);
     // Adapt the face behind the ink, leaving the lip clear. Opposing

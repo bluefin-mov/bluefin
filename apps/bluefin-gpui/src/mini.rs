@@ -7,6 +7,8 @@ use gpui::{Pixels, Point, TouchPhase};
 pub(super) struct Contact {
     start: Option<(u64, Point<Pixels>)>,
     drag: Point<Pixels>,
+    #[cfg(target_family = "wasm")]
+    preview: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 #[cfg(target_family = "wasm")]
 fn method(video: &web_sys::HtmlVideoElement, name: &str) -> Option<js_sys::Function> {
@@ -140,16 +142,21 @@ impl Bluefin {
             pip = method(&video, "requestPictureInPicture").is_some()
                 || method(&video, "webkitSetPresentationMode").is_some();
             if resting {
-                host::television::hide(&video);
-                host::clear_tube(&video);
                 let drag = self.mini_pull.drag;
+                let last = self.mini_pull.preview.clone();
                 preview = preview.child(
                     gpui::canvas(
                         |_, _, _| (),
                         move |bounds, _, _, _| {
                             let mut preview = bounds;
                             preview.origin += drag;
-                            host::place_video(&video, preview, 10.);
+                            // The library moves under this fixed decoder. Avoid
+                            // reapplying inline styles on every scroll frame.
+                            if last.replace(Some(preview)) != Some(preview) {
+                                host::television::hide(&video);
+                                host::clear_tube(&video);
+                                host::place_video(&video, preview, 10.);
+                            }
                         },
                     )
                     .absolute()

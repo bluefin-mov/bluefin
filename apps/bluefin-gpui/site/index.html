@@ -20,13 +20,14 @@
     html[data-arriving],html[data-arriving] body {background:#071828;color:#a2acb0;margin:0}
     html[data-arriving] body > :not(#arrival) {display:none!important}
     html[data-arriving] #arrival {position:fixed;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:16px;font:600 23px system-ui,sans-serif;color:#eef3fa;text-align:center}
-    #arrival img {width:min(32vw,20vh,128px)}
+    .fin {display:block;width:100%;height:auto;color:#a2acb0}
+    #arrival .fin {width:min(32vw,20vh,128px)}
     #arrival a {color:inherit;font:500 16px system-ui,sans-serif;border:1px solid #8088a5;border-radius:32px;padding:12px 22px;text-decoration:none;animation:offer 0s 9s backwards}
     @keyframes offer {from {visibility:hidden}}
     html[data-retry] #arrival a {animation:none}
     @media (prefers-color-scheme:light) {
       html[data-arriving],html[data-arriving] body {background:#c1c9d0}
-      html[data-arriving] #arrival {color:#071828}
+      html[data-arriving] #arrival, .fin {color:#071828}
     }
   </style>
   <script>ARRIVAL_SCRIPT</script>
@@ -35,12 +36,13 @@
 </head>
 <body>
   <div id="arrival" role="status">
-    <img width="128" height="128" style="height:auto" alt="" src="ARRIVAL_MARK">
+    ARRIVAL_MARK
     <span>bluefin</span>
     <a href="/">Reopen Bluefin</a>
     <noscript>Enable JavaScript to open Bluefin.</noscript>
   </div>
   <video id="media" controls playsinline hidden></video>
+  <div id="shell-lenses" aria-hidden="true"></div>
   <div id="update" hidden>
     <button type="button">Update Bluefin</button>
     <button type="button" aria-label="Update on next launch">Later</button>
@@ -53,7 +55,7 @@
   <main id="gate">
     <div class="welcome">
       <div class="identity" aria-hidden="true">
-        <img class="signature" alt="" src="/assets/BUILD_ID/bluefin.svg" width="128" height="128">
+        GATE_MARK
       </div>
       <section aria-labelledby="title">
         <h1 id="title">bluefin</h1>

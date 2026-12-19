@@ -243,6 +243,9 @@ struct GlassBackdrop {
 struct WgpuRendererCore {
     // Bluefin: a reusable, GPU-only copy of the area under a control.
     glass: Option<GlassBackdrop>,
+    // WebGL swapchain textures are render-only. Reuse one sampleable frame
+    // when there is glass to draw, then present with a GPU blit.
+    glass_frame: Option<(wgpu::TextureView, wgpu::util::TextureBlitter)>,
     resources: WgpuResources,
     atlas: Arc<WgpuAtlas>,
     path_globals_offset: u64,
@@ -849,7 +852,7 @@ impl WgpuRendererCore {
 
         let glass = create_pipeline(
             "glass",
-            "vs_quad",
+            "vs_glass",
             "fs_glass",
             &layouts.globals,
             &layouts.instances,
@@ -1450,6 +1453,7 @@ impl WgpuRendererCore {
 
         Self {
             glass: None,
+            glass_frame: None,
             resources: WgpuResources {
                 device,
                 queue,
@@ -1601,10 +1605,6 @@ impl WgpuRendererCore {
     // Allocate only when Glass mode is visible. Reuse a single surface,
     // rounding up in blocks to avoid churn during hover and small resizes.
     fn prepare_glass(&mut self, scene: &Scene, frame: &wgpu::Texture) {
-        if !frame.usage().contains(wgpu::TextureUsages::COPY_SRC) || self.uses_webgl_instance_data {
-            self.glass = None;
-            return;
-        }
         let (mut w, mut h) = (0, 0);
         for quad in &scene.quads {
             if quad.background.is_glass() {
@@ -1614,7 +1614,31 @@ impl WgpuRendererCore {
         }
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 6_000_000 {
             self.glass = None;
+            self.glass_frame = None;
             return;
+        }
+        if frame.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            self.glass_frame = None;
+        } else if self.glass_frame.as_ref().is_none_or(|(view, _)| {
+            view.texture().size() != frame.size() || view.texture().format() != frame.format()
+        }) {
+            let device = &self.resources.device;
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("copyable glass frame"),
+                size: frame.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: frame.format(),
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.glass_frame = Some((
+                texture.create_view(&Default::default()),
+                wgpu::util::TextureBlitter::new(device, frame.format()),
+            ));
         }
         if self.glass.as_ref().is_some_and(|g| {
             g.source.width() >= w && g.source.height() >= h && g.source.format() == frame.format()
@@ -1691,6 +1715,9 @@ impl WgpuRendererCore {
             })?;
         self.prepare_texture_bind_groups(scene);
         self.prepare_glass(scene, frame_view.texture());
+        let surface = frame_view;
+        let resolved = self.glass_frame.as_ref().map(|(view, _)| view.clone());
+        let frame_view = resolved.as_ref().unwrap_or(surface);
 
         let mut encoder =
             self.resources()
@@ -1930,6 +1957,9 @@ impl WgpuRendererCore {
             &mut encoder,
             frame_view,
         );
+        if let Some((source, blitter)) = &self.glass_frame {
+            blitter.copy(&self.resources.device, &mut encoder, source, surface);
+        }
         let submission = self
             .resources()
             .queue

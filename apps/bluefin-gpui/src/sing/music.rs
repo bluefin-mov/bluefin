@@ -379,6 +379,7 @@ impl Bluefin {
     }
 
     pub(crate) fn dock_music(&mut self) {
+        self.mini_pull = Default::default();
         #[cfg(target_family = "wasm")]
         {
             self.room.gallery = None;
@@ -778,6 +779,7 @@ impl Bluefin {
     pub(crate) fn with_mini_player(
         &mut self,
         page: gpui::AnyElement,
+        inset: Option<(gpui::Pixels, gpui::Pixels)>,
         w: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -793,12 +795,30 @@ impl Bluefin {
             let dock = self.music.dock.as_ref().unwrap();
             self.compact_player(&dock.tile, &dock.player, true, cx)
         };
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
+        let dock = div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .child(mini)
+            .child(self.mini_gesture(cx));
+        let column = div().flex().flex_col().flex_1().min_h_0().min_w_0();
+        if let Some((x, bottom)) = inset {
+            return column
+                .relative()
+                .child(page)
+                .child(
+                    div()
+                        .absolute()
+                        .left(x)
+                        .right(x)
+                        .bottom(bottom)
+                        .flex()
+                        .justify_center()
+                        .child(dock.max_w(px(580.)).occlude()),
+                )
+                .into_any_element();
+        }
+        column
             .gap_2()
             .child(
                 div()
@@ -809,14 +829,7 @@ impl Bluefin {
                     .overflow_hidden()
                     .child(page),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .w_full()
-                    .child(mini)
-                    .child(self.mini_gesture(cx)),
-            )
+            .child(dock)
             .into_any_element()
     }
 }

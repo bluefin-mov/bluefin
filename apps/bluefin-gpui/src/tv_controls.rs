@@ -289,7 +289,7 @@ pub(crate) fn highlight(event: &web_sys::Event) {
     }
 }
 
-// Small optical maps are generated once, on the first playback that needs
+// Small optical maps are generated once, on the first surface that needs
 // glass. They contain no frame data, network URLs, or per-frame work.
 fn lens_map(width: u32, height: u32, radius: f32) -> Option<String> {
     let canvas = web_sys::window()?
@@ -319,13 +319,12 @@ fn lens_map(width: u32, height: u32, radius: f32) -> Option<String> {
         .filter(|s| s.starts_with("data:image/png;base64,"))
 }
 
-fn dock_lenses(root: &HtmlElement, room: bool) -> String {
+fn dock_lenses(root: &HtmlElement, prefix: &str) -> String {
     thread_local! {
         static MAPS: std::cell::OnceCell<[Option<String>;2]> = const {std::cell::OnceCell::new()};
     }
-    let prefix = if room { "room" } else { "tv" };
     let mut defs = String::from(
-        r#"<svg aria-hidden="true" width="0" height="0" style="position:absolute;pointer-events:none"><defs>"#,
+        r#"<svg aria-hidden="true" style="position:absolute;width:0;height:0;pointer-events:none"><defs>"#,
     );
     MAPS.with(|maps| {
         let maps = maps.get_or_init(|| [lens_map(192,76,14.), lens_map(52,24,12.)]);
@@ -342,6 +341,17 @@ fn dock_lenses(root: &HtmlElement, room: bool) -> String {
     });
     defs.push_str("</defs></svg>");
     defs
+}
+
+// Notices may appear before a decoder has a room or transport. Keep their
+// filters outside that transient subtree so a room switch cannot remove them.
+pub(crate) fn shell_lenses(body: &HtmlElement) {
+    if let Some(doc) = body.owner_document()
+        && let Some(host) = doc.get_element_by_id("shell-lenses")
+        && host.first_child().is_none()
+    {
+        host.set_inner_html(&dock_lenses(body, "shell"));
+    }
 }
 
 pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
@@ -363,7 +373,7 @@ pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
             .replace("bf-playback", "room-playback");
     }
     let lenses = if glass {
-        dock_lenses(root, room)
+        dock_lenses(root, if room { "room" } else { "tv" })
     } else {
         String::new()
     };
@@ -873,7 +883,9 @@ fn panel(v: &HtmlVideoElement) -> Option<HtmlElement> {
         .ok()
 }
 pub(crate) fn hide(video: &HtmlVideoElement) {
-    if let Some(root) = panel(video) {
+    if let Some(root) = panel(video)
+        && !root.hidden()
+    {
         root.set_hidden(true);
     }
 }
