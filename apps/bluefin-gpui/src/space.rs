@@ -60,6 +60,7 @@ type Drag = (i32, f32, f32, [f32; 2]);
 struct Interior {
     plate: Vec<u8>,
     sky: Option<Vec<u8>>,
+    bay: Option<Vec<u8>>,
     lunar: Option<Vec<u8>>,
     still: Option<Vec<u8>>,
     vintage: Option<Vec<u8>>,
@@ -83,7 +84,7 @@ impl Interior {
                 "oled-360.webp",
             ][id],
         );
-        let (plate, sky, still, vintage, lunar) = futures_util::future::join5(
+        let (plate, sky, still, vintage, lunar, bay) = futures_util::join!(
             plate,
             optional(
                 matches!(id, 0 | 2 | 5),
@@ -103,11 +104,15 @@ impl Interior {
             ),
             optional(vintage, "heritage.bin"),
             optional(id == 5, "lunar.bin"),
-        )
-        .await;
+            optional(
+                cfg!(feature = "static-site") && matches!(id, 2 | 5),
+                "bay.bin"
+            ),
+        );
         Some(Self {
             plate: plate?,
             sky: sky?,
+            bay: bay?,
             lunar: lunar.flatten(),
             still: still?,
             vintage: vintage?,
@@ -222,10 +227,20 @@ impl Scene {
             }
         }
         if matches!(id, 2 | 5) {
-            // Bounded phase keeps ripples precise on mobile GPUs. Vessels
-            // traverse integer numbers of routes over the same period.
-            if !self.reduced {
-                sky[24] = now.rem_euclid(1024.) as f32;
+            // Common period of the 1024 s water cycle and both beacon
+            // intervals (2 s red, 1.5 s white). Reserve -1 for steady lamps.
+            sky[24] = if self.reduced {
+                -1.
+            } else {
+                now.rem_euclid(3072.) as f32
+            };
+            if id == 5 {
+                let seconds = sky[24].max(0.).rem_euclid(1024.);
+                let (fleet, lamps) = sky[72..].split_at_mut(geometry::marine::PASSAGES.len() * 4);
+                for (i, ship) in geometry::marine::PASSAGES.iter().enumerate() {
+                    fleet[4 * i..4 * i + 4].copy_from_slice(&ship.pose(seconds));
+                    lamps[4 * i..4 * i + 4].copy_from_slice(&ship.lamps);
+                }
             }
             sky[25] = sky[23];
             sky[26] = geometry::sky::lighting_hour(now);

@@ -158,6 +158,7 @@ pub struct Renderer {
     plane: [f32; 5],
     strip: [f32; 4],
     source: Vec<u8>,
+    bay: Option<Vec<u8>>,
     tv: Vec<u8>,
 }
 // Project an eye ray to normalized screen coordinates for the light
@@ -338,6 +339,8 @@ impl GlPass {
             "wick",
             "wax",
             "celestial",
+            "fleet[0]",
+            "navigation[0]",
             "hasPicture",
             "composite",
             "led",
@@ -513,6 +516,7 @@ impl Renderer {
             plane: [0.; 5],
             strip: [0.; 4],
             source,
+            bay: None,
             tv,
         }
     }
@@ -520,6 +524,7 @@ impl Renderer {
         self.wall.is_some() && self.wall == expected
     }
     pub fn install(&mut self, id: usize, assets: Interior) -> bool {
+        self.bay = assets.bay;
         if let Some(model) = assets.vintage
             && self.tv.is_empty()
         {
@@ -668,8 +673,9 @@ impl Renderer {
         );
         flag(&s.root, "data-seated", s.seated());
         if self.set != Some(key)
-            && let Some(kit) = geometry::Kit::read(&self.source)
+            && let Some(mut kit) = geometry::Kit::read(&self.source)
         {
+            kit.bay = self.bay.as_deref();
             let Some(mesh) =
                 geometry::Mesh::build(&kit, k, s.screen, ratio, s.record, &self.tv, s.room_id())
             else {
@@ -817,6 +823,9 @@ impl Renderer {
         {
             gl.uniform4fv_with_f32_array(u.get(name), data);
         }
+        let (fleet, lamps) = sky[72..].split_at(geometry::marine::PASSAGES.len() * 4);
+        gl.uniform4fv_with_f32_array(u.get("fleet[0]"), fleet);
+        gl.uniform4fv_with_f32_array(u.get("navigation[0]"), lamps);
         gl.uniform1f(u.get("amplitude"), s.meter());
         if s.theater() {
             gl.uniform4fv_with_f32_array(u.get("feet"), &s.show_cues());
@@ -838,7 +847,10 @@ impl Renderer {
         gl.uniform1i(u.get("cabinet"), 1);
         gl.draw_arrays(Gl::TRIANGLES, self.split, self.actor - self.split);
         gl.uniform1i(u.get("cabinet"), 0);
-        let reflect = !ar && driver.mirror_start > 0 && camera::sees_mirror(projection, view, eye);
+        let reflect = !ar
+            && driver.mirror_start > 0
+            && driver.mirror_start < driver.indices
+            && camera::sees_mirror(projection, view, eye);
         if !ar {
             if driver.mirror_start > 0 {
                 gl.draw_elements_with_i32(Gl::TRIANGLES, driver.mirror_start, Gl::UNSIGNED_INT, 0);

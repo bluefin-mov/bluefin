@@ -209,7 +209,7 @@ fn lunar(t: f64, m: f64) -> (f64, f64, f64) {
 }
 const EARTH: f64 = 6378.137; // WGS84 semi-major axis, kilometres
 const AU: f64 = 149_597_870.7;
-pub const WORDS: usize = 72;
+pub const WORDS: usize = 72 + 8 * super::marine::PASSAGES.len();
 pub type Uniforms = [f32; WORDS];
 
 const SUN_RADIUS: f64 = 695700.;

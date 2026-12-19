@@ -39,11 +39,16 @@ fn decoded_media_and_all_receiver_variants_share_valid_walkable_geometry() {
                 .len()
             );
             assert!(mesh.receivers <= 65536);
-            if id == 0 {
-                assert!(mesh.split as usize > mesh.receivers * 2);
+            if matches!(id, 0 | 2 | 5) {
+                assert!(mesh.split as usize > mesh.receivers);
                 assert_eq!(mesh.indices.len() % 12, 0);
                 assert!(mesh.mirror_start > 0 && mesh.mirror_start % 3 == 0);
-                assert!(mesh.indices.len() > mesh.mirror_start as usize * 4);
+                if id == 0 {
+                    assert!(mesh.split as usize > mesh.receivers * 2);
+                    assert!(mesh.indices.len() > mesh.mirror_start as usize * 4);
+                } else {
+                    assert_eq!(mesh.indices.len(), mesh.mirror_start as usize * 4);
+                }
                 for i in mesh.indices.chunks_exact(4) {
                     assert!(u32::from_le_bytes(i.try_into().unwrap()) < mesh.split as u32);
                 }
@@ -305,14 +310,14 @@ fn window_banks_and_sleeves_are_geometry() {
                 assert!(exterior().any(|v| float(&v[36..]) == 0.));
                 // Lower Manhattan has towers. The opposite sightline has
                 // Liberty Island, low-rise buildings and Fort Wood.
-                assert!(exterior().any(|v| float(&v[36..]) == 1.));
+                assert!(exterior().any(|v| float(&v[36..]) > 0.93));
                 // The room overlooks the river from 60 m above the surface
                 // in the compressed exterior coordinate system.
                 assert!(exterior().any(|v| float(&v[16..]) > 0.99
                     && (float(&v[4..]) - 0.82).abs() < 0.001
                     && (float(&v[36..]) - 119. / 255.).abs() < 0.001));
                 if side < 0. {
-                    assert!(exterior().filter(|v| float(&v[36..]) == 1.).count() > 4000);
+                    assert!(exterior().filter(|v| float(&v[36..]) > 0.93).count() > 4000);
                 }
             }
             // Independent WGS84 bearings from the harbour viewpoint.
@@ -369,7 +374,11 @@ fn window_banks_and_sleeves_are_geometry() {
                     && (float(&v[24..]) - metres).abs() < 1.
                     && (bearing(v) - bearing_deg).abs() < 0.5));
             }
-            for tag in [58., 60.] {
+            assert_eq!(points().filter(|v| float(&v[32..]) == 63.).count(), 192 * 4);
+            assert!(points().any(|v| float(&v[32..]) == 53. && v[56] > 0));
+            for lane in 0..geometry::marine::PASSAGES.len() {
+                let tag = 64. + lane as f32;
+                assert!(points().filter(|v| float(&v[32..]) == tag + 10.).count() >= 16);
                 assert!(points().filter(|v| float(&v[32..]) == tag).count() > 150);
             }
         }
@@ -425,7 +434,7 @@ fn light_profiles_preserve_white_and_resolve_shadowed_screen_regions() {
             mesh.data
                 .chunks_exact(STRIDE)
                 .take(mesh.split as usize)
-                .filter(|v| v[gain] > 7)
+                .filter(|v| float(&v[32..]) != 53. && v[gain] > 7)
         };
         // A white picture must reproduce the traced energy irrespective
         // of source direction, within the rounding of the six weights.
@@ -1187,4 +1196,36 @@ fn den_keeps_the_original_glass_finish_and_directional_reflections() {
         .map(|y| u32::from(probe.get_pixel(0, y)[0].abs_diff(probe.get_pixel(246, y)[0])))
         .sum();
     assert!(seam < 56 * 8);
+}
+
+#[test]
+fn lazy_harbour_matches_the_embedded_mesh_and_rejects_incomplete_records() {
+    let mut kit = Kit::read(SCENE).unwrap();
+    let sections: [&[u8]; 5] = [
+        include_bytes!("../../assets/harbor.bin"),
+        include_bytes!("../../assets/liberty.bin"),
+        include_bytes!("../../assets/rooflines.bin"),
+        include_bytes!("../../assets/facades.bin"),
+        include_bytes!("../../assets/obstacles.bin"),
+    ];
+    let packet = |short: Option<usize>| {
+        let mut bytes = b"NYH1".to_vec();
+        for (i, section) in sections.iter().enumerate() {
+            let size = section.len() - usize::from(Some(i) == short);
+            bytes.extend((size as u32).to_le_bytes());
+            bytes.extend(&section[..size]);
+        }
+        miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 1)
+    };
+    let embedded = Mesh::build(&kit, 10, true, 16. / 9., false, MODEL, 5).unwrap();
+    let pack = packet(None);
+    kit.bay = Some(&pack);
+    let lazy = Mesh::build(&kit, 10, true, 16. / 9., false, MODEL, 5).unwrap();
+    assert!(embedded.data == lazy.data && embedded.indices == lazy.indices);
+    for i in 0..sections.len() {
+        let short = packet(Some(i));
+        let mut truncated = Kit::read(SCENE).unwrap();
+        truncated.bay = Some(&short);
+        assert!(Mesh::build(&truncated, 10, true, 16. / 9., false, MODEL, 5).is_none());
+    }
 }

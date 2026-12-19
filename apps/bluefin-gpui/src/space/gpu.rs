@@ -431,6 +431,10 @@ impl Pass {
             let [split, actor, count] = self.bounds;
             pass.draw(split..actor, 1..2);
             let reflect = self.mirror_start != 0
+                && self
+                    .indices
+                    .as_ref()
+                    .is_some_and(|b| b.size() > u64::from(self.mirror_start) * 4)
                 && camera::sees_mirror(&camera.projection, &camera.view, camera.eye);
             if let Some(indices) = &self.indices {
                 if self.mirror_start != 0 {
