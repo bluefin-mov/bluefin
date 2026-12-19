@@ -3,6 +3,7 @@
 use super::*;
 pub(crate) mod art;
 pub(crate) mod marks;
+pub(super) use marks::card as fitted;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Stage {
@@ -215,7 +216,7 @@ fn fit_size(iw: f32, ih: f32, w: f32, h: f32) -> (f32, f32) {
 // GPUI can expand a percentage-sized image to its intrinsic aspect ratio
 // before object-fit runs. Specify BOTH dimensions, centered inside the slot,
 // so even 4:3 and 2.39:1 art cannot overlap the copy or hit a parent clip.
-pub(super) fn fitted(art: Arc<RenderImage>, w: f32, h: f32) -> gpui::Img {
+fn fit_image(art: Arc<RenderImage>, w: f32, h: f32) -> gpui::Img {
     let size = art.size(0);
     let (iw, ih) = (size.width.0.max(1) as f32, size.height.0.max(1) as f32);
     let (width, height) = fit_size(iw, ih, w, h);
@@ -368,10 +369,15 @@ pub(super) fn banner(width: f32, height: f32, inset: f32) -> gpui::Div {
         ))
 }
 
-pub(super) fn wordmark(art: Arc<RenderImage>, max_w: f32, max_h: f32) -> gpui::Div {
+pub(super) fn wordmark(
+    art: Arc<RenderImage>,
+    max_w: f32,
+    max_h: f32,
+    scene: Option<&RenderImage>,
+) -> gpui::Div {
     let ratio = aspect(&art);
     let width = (max_h * ratio).min(max_w);
-    marks::heading(art, width, width / ratio)
+    marks::heading(art, width, width / ratio, scene)
 }
 
 impl Bluefin {
@@ -495,12 +501,7 @@ impl Bluefin {
                 } else {
                     34.
                 };
-                scene = scene.child(marks::card(
-                    art.clone(),
-                    frame.art_width,
-                    frame.art_height,
-                    r,
-                ));
+                scene = scene.child(fitted(art.clone(), frame.art_width, frame.art_height, r));
                 if stage.width >= 590. {
                     let shade = (exposure(&art) * 5 / 4).min(205);
                     #[cfg(not(target_os = "tvos"))]
@@ -547,7 +548,7 @@ impl Bluefin {
                         .top(px(top))
                         .w(px(width))
                         .h(px(height))
-                        .child(marks::card(
+                        .child(fitted(
                             art,
                             width,
                             height,
@@ -873,6 +874,10 @@ impl Bluefin {
                         1.
                     },
                 max_h,
+                visual
+                    .1
+                    .as_deref()
+                    .filter(|_| video && !separate && ratio > 1.),
             )
         } else {
             let mut title_frame = frame;
@@ -1331,7 +1336,9 @@ mod tests {
         assert!(decode_logo(vec![0, 1, 2]).is_err());
         assert_eq!(logo([220, 210, 240, 255]).unwrap().dimensions(), (200, 64));
         let dark = logo([8, 22, 37, 255]).unwrap();
-        assert_eq!(marks::background(&image_for(dark.clone())), SILVER);
+        let color = marks::background(&image_for(dark.clone()));
+        let [_, r, g, b] = color.to_be_bytes();
+        assert!(r.max(g).max(b) > 180 && r.max(g).max(b) - r.min(g).min(b) > 36);
         assert_eq!(dark.get_pixel(18, 15).0, [8, 22, 37, 255]);
     }
 

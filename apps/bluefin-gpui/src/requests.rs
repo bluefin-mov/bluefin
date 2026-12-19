@@ -1051,8 +1051,8 @@ impl Bluefin {
                 .when_some(self.previews.visible_url(url.clone(), cx), |d, l| {
                     d.child(l)
                 })
-                .when_some(image, |d, image| {
-                    d.child(cinema::marks::card(image, art_width, art_height, 0.))
+                .when_some(image.clone(), |d, image| {
+                    d.child(cinema::fitted(image, art_width, art_height, 0.))
                 });
             if landscape {
                 let pad = (art_width * 0.045).clamp(14., 72.);
@@ -1064,6 +1064,7 @@ impl Bluefin {
                         art,
                         room * 0.66,
                         (art_height * 0.33).min(165.),
+                        image.as_deref(),
                     ));
                 } else {
                     let font = (width * 0.079).clamp(22., 58.).min(art_height * 0.20);
@@ -1110,6 +1111,7 @@ impl Bluefin {
                     logo,
                     (width - art_width - 20.).max(64.).min(400.),
                     art_height.min(88.),
+                    None,
                 ));
             }
         }
@@ -1237,7 +1239,7 @@ impl Bluefin {
                                 .bg(rgba((ink << 8) | 18))
                                 .when_some(self.previews.visible(t, cx), |d, l| d.child(l))
                                 .when_some(self.artwork(t), |d, a| {
-                                    d.child(cinema::marks::card(
+                                    d.child(cinema::fitted(
                                         a,
                                         46.,
                                         if t.shelf == Shelf::Music { 46. } else { 69. },

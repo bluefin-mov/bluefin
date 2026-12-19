@@ -28,13 +28,38 @@ pub enum Action {
     Claim(String),
     Resume,
     ClearExpired,
+    #[cfg(target_arch = "wasm32")]
+    StopSharing(String),
+    #[cfg(target_arch = "wasm32")]
+    Forget(String),
 }
+
+// Present only the existing short device label and library display names.
+// The operation always addresses the exact saved endpoint, never a row number.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    #[serde(skip)]
+    pub id: String,
+    pub label: String,
+    pub outgoing: Vec<String>,
+    pub incoming: Vec<String>,
+    pub files: usize,
+    pub groups: usize,
+    pub can_stop: bool,
+}
+
 #[derive(Default)]
 pub struct View {
     pub pending: bool,
     pub expired: bool,
     pub busy: bool,
     pub peers: Vec<String>,
+    #[cfg(target_arch = "wasm32")]
+    pub devices: Vec<Device>,
+    #[cfg(target_arch = "wasm32")]
+    pub phase: String,
     pub reachable: usize,
     pub invitation: Option<ConnectInvite>,
     pub issuing: bool,
@@ -240,6 +265,8 @@ impl Devices {
         }
         let command = match action {
             Action::Status => json!({"operation":"status"}),
+            Action::Forget(id) => json!({"operation":"forget","id":id}),
+            Action::StopSharing(id) => json!({"operation":"stopSharing","id":id}),
             Action::Show(seconds) => json!({"operation":"issue","lifetimeSeconds":seconds}),
             Action::Hide => json!({"operation":"retire"}),
             Action::Claim(code) => json!({"operation":"claim","code":device_code(&code)?}),
@@ -252,10 +279,23 @@ impl Devices {
             screen.as_ref(),
         )
         .await?;
-        let links = crate::mesh::library_links::sources()
-            .await
-            .unwrap_or_default();
+        let (links,devices) = crate::mesh::library_links::panel(&state).await
+            .unwrap_or_else(|_| (json!({"progress":"Cannot read saved library access. Unlock this profile and retry."}), vec![]));
+        let phase = if state["retrying"] == true {
+            "Waiting for the other device or relay. Your saved request will retry automatically."
+        } else {
+            match state["pending"]["phase"].as_str() {
+                Some("preparing") => {
+                    "Request saved. Waiting for the inviting device to come online."
+                }
+                Some("confirming") => "Device found. Confirming the secure link…",
+                Some("acknowledging") => "Saving the final confirmation on both devices…",
+                _ => "",
+            }
+        };
         Ok(View {
+            phase: phase.into(),
+            devices,
             pending: !state["pending"].is_null(),
             expired: state["pending"]["expiresAtUnixMs"]
                 .as_u64()

@@ -138,6 +138,7 @@ thread_local! {
     // the committed, public recipient view while the network owns the journal.
     static CLAIM_VIEW:RefCell<Option<(bool, Value)>>=const {RefCell::new(None)};
     static RETIRED:Cell<bool>=const {Cell::new(false)};
+    static RETRYING:Cell<bool>=const {Cell::new(false)};
     static PUMP_RUNNING:Cell<bool>=const {Cell::new(false)};
 }
 pub(crate) fn ensure_current() -> Result<()> {
@@ -338,6 +339,11 @@ impl Owner {
                     .saturating_add(mesh_connect::device_link::DELIVERY_RETENTION_MS)
                     .into();
             }
+        }
+        if RETRYING.with(Cell::get)
+            && (self.profile.pending.is_some() || self.profile.issue.is_some())
+        {
+            value["retrying"] = true.into();
         }
         value["remembered"] = self.remember.into();
         value["resources"] = self.resources.view()?;
@@ -688,8 +694,11 @@ impl Owner {
                     false,
                 );
             }
-            Command::Forget { id } => {
-                if self.profile.pending.is_some() || self.host.is_some() {
+            Command::StopSharing { ref id } | Command::Forget { ref id } => {
+                if self.profile.pending.is_some()
+                    || self.profile.issue.is_some()
+                    || self.host.is_some()
+                {
                     return Err("Finish the active device operation before removing a link.".into());
                 }
                 if id.len() != 64 {
@@ -699,14 +708,16 @@ impl Owner {
                 let peer = next
                     .peers
                     .iter()
-                    .find(|peer| crate::device_link_journal::hex(&peer.endpoint_id) == id)
+                    .find(|peer| crate::device_link_journal::hex(&peer.endpoint_id) == *id)
                     .copied()
                     .ok_or("The linked device was not found.")?;
-                next.forget(peer.endpoint_id);
-                crate::mesh::library_links::account_changed();
-                self.protocols.forget(peer.endpoint_id).await?;
-                self.resources.forget(&id).await?;
-                self.commit(next).await?;
+                crate::mesh::library_links::stop_sharing(peer).await?;
+                if matches!(command, Command::Forget { .. }) {
+                    next.forget(peer.endpoint_id);
+                    self.protocols.forget(peer.endpoint_id).await?;
+                    self.resources.forget(id).await?;
+                    self.commit(next).await?;
+                }
             }
         }
         // Connect needs the device journal and library handoff only. Do not
@@ -736,6 +747,9 @@ enum Command {
     },
     Resume,
     ClearExpired,
+    StopSharing {
+        id: String,
+    },
     Forget {
         id: String,
     },
@@ -759,15 +773,30 @@ fn start_pump() {
         return;
     }
     wasm_bindgen_futures::spawn_local(async {
+        let mut failures = 0u32;
         while ensure_current().is_ok() {
+            let mut delay = 250;
             if !BUSY.with(Cell::get) {
                 if let Ok(_operation) = Operation::enter() {
                     if let Some(mut owner) = OWNER.with(|value| value.borrow_mut().take()) {
-                        let _ = owner.listen().await;
-                        let _ = owner.reconcile().await;
+                        let mut failed = owner.listen().await.is_err();
+                        failed |= owner.reconcile().await.is_err();
                         if owner.profile.pending.is_some() {
-                            let _ = owner.advance().await;
+                            failed |= owner.advance().await.is_err();
                         }
+                        // Successful receipts advance promptly. A sleeping peer should
+                        // not trigger four new connection attempts every second.
+                        failures = if failed { (failures + 1).min(5) } else { 0 };
+                        RETRYING.with(|v| v.set(failed));
+                        delay = if failed {
+                            500u64 << failures
+                        } else if owner.profile.pending.is_some() {
+                            100
+                        } else if owner.profile.issue.is_some() {
+                            250
+                        } else {
+                            1200
+                        };
                         if owner.profile.pending.is_none() && owner.profile.issue.is_none() {
                             if let Ok(Some(code)) =
                                 crate::mesh::library_links::pending_lookup_claim(&owner.profile)
@@ -780,7 +809,7 @@ fn start_pump() {
                     }
                 }
             }
-            n0_future::time::sleep(Duration::from_millis(250)).await;
+            n0_future::time::sleep(Duration::from_millis(delay)).await;
         }
         PUMP_RUNNING.with(|value| value.set(false));
     });

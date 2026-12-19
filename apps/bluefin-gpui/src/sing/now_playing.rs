@@ -166,7 +166,7 @@ impl Music {
         if let Some(art) = &self.credits.cover {
             // Embedded covers also include portrait scans and wide artwork.
             // Keep the transport stationary when the image arrives.
-            return sleeve.child(cinema::fitted(art.clone(), side, side).rounded(px(radius)));
+            return sleeve.child(cinema::fitted(art.clone(), side, side, radius));
         }
         // A small vinyl sleeve, stable per album, for files without embedded art.
         let name = if self.credits.album.is_empty() {

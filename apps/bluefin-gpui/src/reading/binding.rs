@@ -236,7 +236,11 @@ impl Reader {
             .overflow_hidden()
             .bg(rgb(0x38281b));
         jacket = if let Some(art) = &self.cover {
-            jacket.child(img(art.clone()).size_full().object_fit(ObjectFit::Contain))
+            jacket
+                .when_some(crate::cinema::marks::cutout_background(art), |d, color| {
+                    d.bg(rgb(color))
+                })
+                .child(img(art.clone()).size_full().object_fit(ObjectFit::Contain))
         } else {
             jacket.child(self.cloth(width))
         };

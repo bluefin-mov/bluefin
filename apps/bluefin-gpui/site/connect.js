@@ -112,6 +112,7 @@ export function installConnect(action) {
         <button id="pair-install" hidden>Install Bluefin</button>
         <button id="pair-another">Link another device</button>
       </div>
+      <section id="pair-devices" aria-label="Linked devices" hidden></section>
       <div id="pair-start">
         <button id="pair-show"><span id="pair-fin"></span>Invite a device</button>
         <p class="small">Share a private, single-use link or code.</p>
@@ -201,7 +202,12 @@ export function installConnect(action) {
     visible('custom',get('expiry').value === 'custom')
     note()
   }
+  // Ask for eviction protection only when the user chooses to link.
+  const retain = () => {
+    try { navigator.storage?.persist?.().catch(() => {}) } catch {}
+  }
   on('show', () => {
+    retain()
     note()
     const seconds = get('expiry').value === 'custom'
       ? get('length').valueAsNumber * Number(get('unit').value)
@@ -212,8 +218,8 @@ export function installConnect(action) {
   on('stop', () => { finishReview(false); send('stop') })
   on('clear', () => send('clear'))
   on('refresh', () => send('refresh'))
-  on('submit', () => { note(); send('claim', codeField().value) })
-  on('accept', () => send('claim'))
+  on('submit', () => { retain(); note(); send('claim', codeField().value) })
+  on('accept', () => { retain(); send('claim') })
   on('cancel', () => { finishReview(false); send('cancelLookup') })
   on('reset', () => { codeField().value = ''; note(); send('reset') })
   on('copy', () => copy(get('code')))
@@ -351,10 +357,47 @@ export function closeConnect() {
   dialog.close()
   codeField().value = get('image').value = ''
   get('libraries').replaceChildren()
+  get('devices').replaceChildren()
   text('message','')
   text('review','')
   state = lastPeers = undefined
   linked = false
+}
+
+// No endpoint IDs, credentials or share codes are included in this view.
+function deviceRow(device) {
+  const row = document.createElement('article')
+  const actions = document.createElement('div')
+  const element = (tag, value) => {
+    const node = document.createElement(tag)
+    node.textContent = value
+    return node
+  }
+  const button = (title, click) => {
+    const b = element('button', title)
+    b.onclick = click
+    return b
+  }
+  const change = (kind, title) => {
+    const info = kind === 'forget'
+      ? 'Remove this link and withdraw libraries shared through it? Separately authorized accounts stay signed in.'
+      : 'Withdraw your library grants to this device? The device will stay linked.'
+    const cancel = button('Cancel', () => { reset(); actions.firstChild.focus() })
+    actions.replaceChildren(element('p', info), cancel, button(title, () => send(kind, device.label)))
+    cancel.focus({preventScroll:true})
+  }
+  const reset = () => {
+    actions.replaceChildren()
+    if (device.canStop) actions.append(button('Stop sharing', () => change('unshare','Confirm withdrawal')))
+    actions.append(button('Remove device', () => change('forget','Confirm removal')))
+  }
+  row.append(element('strong', device.label))
+  row.append(element('p', 'You share · ' + (device.outgoing.join(', ') || 'No libraries')))
+  row.append(element('p', 'Shared with you · ' + (device.incoming.join(', ') || 'No libraries')))
+  if (device.files || device.groups) row.append(element('p', 'File shares · ' + device.files + '   Groups · ' + device.groups))
+  reset()
+  row.append(actions)
+  return row
 }
 
 export function updateConnect(raw) {
@@ -382,6 +425,10 @@ export function updateConnect(raw) {
   visible('success',success)
   visible('install',success && document.documentElement.hasAttribute('data-installable'))
   visible('start', idle && !next.received && !success)
+  visible('devices', idle && !next.received && !!next.devices?.length)
+  if (JSON.stringify(state?.devices) !== JSON.stringify(next.devices)) {
+    get('devices').replaceChildren(...(next.devices || []).map(deviceRow))
+  }
   visible('receive', idle && !next.received && !success)
   visible('submit', !!codeField().value.trim())
   visible('ready', idle && next.received)
@@ -395,7 +442,7 @@ export function updateConnect(raw) {
   visible('long-wrap', !!get('long').value)
   text('progress',next.preparing ? 'Creating your code…' : next.lookup ? 'Finding the other screen…' :
     next.expired ? 'This request expired.' : busy ? 'Connecting…' :
-    pending && !hasQR ? 'Request saved. Pairing resumes when both devices are online.' : '')
+    pending && next.phase ? next.phase : pending && !hasQR ? 'Request saved. Pairing resumes when both devices are online.' : '')
   text('message',success ? 'Device linked.' : next.message || (next.inactive ? 'Short code unavailable. Use the QR or link.' :
     next.peers && !pending ? next.peers+' linked '+(next.peers===1?'device':'devices') : ''))
   get('message').classList.toggle('problem', next.error)

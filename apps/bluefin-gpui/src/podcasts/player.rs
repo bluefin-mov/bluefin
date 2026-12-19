@@ -173,7 +173,7 @@ impl Bluefin {
             .when(!side_by_side, |d| d.flex_col());
         if let Some(art) = self.artwork(tile) {
             body = body.child(div().relative().size(px(edge)).flex_none().child(
-                crate::cinema::fitted(art, edge, edge).rounded(px(if short { 12. } else { 20. })),
+                crate::cinema::fitted(art, edge, edge, if short { 12. } else { 20. }),
             ));
         } else {
             body = body.child(
