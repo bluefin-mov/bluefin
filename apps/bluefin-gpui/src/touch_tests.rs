@@ -107,6 +107,39 @@ fn phone_swipes_have_one_owner_and_navigation_accepts_the_first_tap() {
 }
 
 #[test]
+fn home_recycles_distant_shelves_without_changing_scroll_or_shortcut_targets() {
+    let mut p = Phone::new();
+    p.draw();
+    let (scroll, shortcuts, movies) = p.read(|r| {
+        (
+            r.scroll.clone(),
+            r.home.shortcuts.clone(),
+            r.rails.handle("Movies"),
+        )
+    });
+    let page = scroll.max_offset().y;
+    let header = scroll.bounds_for_item(0).unwrap().size.height;
+    let width = shortcuts.max_offset().x;
+    let generation = p.read(|r| r.data_passes);
+    assert!(page > header && width > px(0.));
+    shortcuts.set_offset(point(-width, px(0.)));
+    movies.set_offset(point(px(-64.), px(0.)));
+    for y in [px(0.), -page, -page, -header, px(0.)] {
+        scroll.set_offset(point(px(0.), y));
+        p.draw();
+        assert_eq!(scroll.max_offset().y, page);
+        assert_eq!(scroll.bounds_for_item(0).unwrap().size.height, header);
+        assert_eq!(movies.offset().x, px(-64.));
+        assert_eq!(shortcuts.max_offset().x, width);
+        assert_eq!(shortcuts.offset().x, -width);
+    }
+    assert_eq!(p.read(|r| r.data_passes), generation);
+    let last = shortcuts.bounds();
+    p.tap(f32::from(last.right()) - 30., f32::from(last.center().y));
+    assert_eq!(p.read(|r| r.shelf), Shelf::Collections);
+}
+
+#[test]
 fn selection_drag_previews_and_commits_once_without_reordering() {
     let mut p = Phone::new();
     p.window

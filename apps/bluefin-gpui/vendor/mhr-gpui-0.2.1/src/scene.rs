@@ -205,12 +205,15 @@ impl Scene {
         self.quads.sort_by_key(|quad| quad.order);
         self.paths.sort_by_key(|path| path.order);
         self.underlines.sort_by_key(|underline| underline.order);
+        // Draws bind a whole atlas page. Tile numbers are local to
+        // their page, so sorting by tile can alternate textures for
+        // every glyph in a line. Keep painter order as the primary key.
         self.monochrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+            .sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
         self.subpixel_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+            .sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
         self.polychrome_sprites
-            .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
+            .sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
         self.surfaces.sort_by_key(|surface| surface.order);
     }
 
@@ -1203,6 +1206,25 @@ mod tests {
             tile: tile(),
             transformation: TransformationMatrix::unit(),
         }
+    }
+
+    #[test]
+    fn atlas_pages_batch_without_crossing_paint_order() {
+        let mut scene = Scene::default();
+        for (order, page, tile) in [(0, 1, 0), (0, 0, 1), (0, 1, 2), (1, 0, 0)] {
+            let mut sprite = monochrome_sprite();
+            sprite.order = order;
+            sprite.tile.texture_id.index = page;
+            sprite.tile.tile_id = TileId(tile);
+            scene.monochrome_sprites.push(sprite);
+        }
+        scene.finish();
+        let pages: Vec<_> = scene
+            .monochrome_sprites
+            .iter()
+            .map(|s| (s.order, s.tile.texture_id.index))
+            .collect();
+        assert_eq!(pages, [(0, 0), (0, 1), (0, 1), (1, 0)]);
     }
 
     fn center() -> Point<ScaledPixels> {

@@ -593,6 +593,36 @@ fn lens_sample(p: vec2<f32>, extent: vec2<f32>) -> vec3<f32> {
     return textureSampleLevel(t_sprite, s_sprite, uv, 0.0).rgb;
 }
 
+// Prefilter the backdrop, never the labels or the underlying page.
+// Sixteen bilinear reads integrate all 64 source pixels in a block.
+// Adjacent blocks share no taps and the final partial block replicates
+// the edge of this control, never stale pixels from a previous control.
+const GLASS_BLOCK: f32 = 8.0;
+struct GlassFilter {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) extent: vec2<f32>,
+}
+
+@vertex
+fn vs_glass_filter(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> GlassFilter {
+    let unit = vec2<f32>(f32(vertex & 1u), f32(vertex >> 1u));
+    let b = load_quad(instance).bounds;
+    let extent = floor(min(globals.viewport_size, b.origin + b.size)) - floor(max(b.origin, vec2<f32>(0.0)));
+    return GlassFilter(vec4<f32>(unit*2.0-1.0, 0.0, 1.0), extent);
+}
+
+@fragment
+fn fs_glass_filter(input: GlassFilter) -> @location(0) vec4<f32> {
+    let center = input.position.xy * GLASS_BLOCK;
+    var sum = vec3<f32>(0.0);
+    for (var y = -3; y <= 3; y += 2) {
+        for (var x = -3; x <= 3; x += 2) {
+            sum += lens_sample(center + vec2<f32>(f32(x),f32(y)), input.extent);
+        }
+    }
+    return vec4<f32>(sum * (1.0/16.0), 1.0);
+}
+
 @fragment
 fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     if any(input.clip_distances < vec4<f32>(0.0)) { return vec4<f32>(0.0); }
@@ -608,8 +638,8 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
     var grad = max(delta, vec2<f32>(0.0))*sign(centered);
     if continuous_corner(radius, half_size) { grad = grad * abs(grad); }
     let normal = grad/max(length(grad),0.001);
-    let origin = max(q.bounds.origin,vec2<f32>(0.0));
-    let extent = min(globals.viewport_size, q.bounds.origin + q.bounds.size) - origin;
+    let origin = floor(max(q.bounds.origin,vec2<f32>(0.0)));
+    let extent = floor(min(globals.viewport_size, q.bounds.origin + q.bounds.size)) - origin;
     // A rounded dielectric edge, index of refraction 1.48. Snell's law
     // bends the displaced image inward, reaching zero on the flat face.
     // A steep outer shoulder turns a passing edge back on itself in a
@@ -633,38 +663,29 @@ fn fs_glass(input: QuadVarying) -> @location(0) vec4<f32> {
         let highlight = (0.07 + 0.37*glint*glint)*lift*edge*edge;
         return blend_color(vec4<f32>(mix(scene,vec3<f32>(1.0),highlight),1.0),clamp(depth+0.5,0.,1.));
     }
-    let p = input.position.xy - origin - normal*bend;
-    // Symmetric taps, no channel split, color wash or saturation change.
-    // Scatter high-frequency detail (especially text passing behind the
-    // bar) more on the face than at the lip. All weights sum to one.
-    let d = vec2<f32>(1.48,-1.48)*scale;
-    let r = (4.25 - 2.65*edge)*scale;
+    // Bend a continuous field at the rim. The soft face keeps small
+    // marks passing behind a label from being mistaken for its ink.
+    let p = (input.position.xy - origin - normal*bend*0.71) / GLASS_BLOCK;
+    let size = ceil(extent / GLASS_BLOCK);
+    // Fold neighboring taps into bilinear pairs. The five weights
+    // [1, 2, 3, 2, 1] per axis keep the center stronger than the tails.
+    let r = clamp(scale*0.46, 0.56, 4.0/3.0) * (1.0 - 0.30*edge);
     let a = vec2<f32>(r,0.);
-    let left = lens_sample(p-a,extent);
-    let right = lens_sample(p+a,extent);
-    let top = lens_sample(p-a.yx,extent);
-    let bottom = lens_sample(p+a.yx,extent);
-    let field = lens_sample(p,extent) * 0.12 +
-        (lens_sample(p+d,extent)+lens_sample(p-d,extent)+
-         lens_sample(p+d.xx,extent)+lens_sample(p-d.xx,extent))*0.13 +
-        (left+right+top+bottom)*0.09;
-    // Broad illuminated areas transmit more light than small, high
-    // contrast marks. Adapt to the field without adding a base color.
-    let luma = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let d = vec2<f32>(r,-r);
+    let field = (lens_sample(p,size) +
+                 lens_sample(p-a,size) + lens_sample(p+a,size) +
+                 lens_sample(p-a.yx,size) + lens_sample(p+a.yx,size) +
+                 lens_sample(p-d,size) + lens_sample(p+d,size) +
+                 lens_sample(p-d.xx,size) + lens_sample(p+d.xx,size)) / 9.0;
     let dark_ink = input.background_solid.g > 0.5;
-    let contrast = select(dot(field,luma), 1.0-dot(field,luma), dark_ink);
-    let variation = max(abs(left-right),abs(top-bottom));
-    let detail = smoothstep(0.08,0.5,dot(variation,luma));
-    let chroma = max(max(field.r,field.g),field.b) - min(min(field.r,field.g),field.b);
-    let neutral = 1.0 - smoothstep(0.045,0.31,chroma);
-    let knee = max(contrast - 0.10, 0.0);
-    let shoulder = (1.36 + 4.2*detail*neutral)*knee;
-    let glare = (knee / max(contrast,0.001)) * (shoulder / (1.0+shoulder)) * (1.0-0.24*edge);
-    let body = mix(field, vec3<f32>(select(0.0,1.0,dark_ink)),glare);
+    let luminance = dot(field,vec3<f32>(0.2126,0.7152,0.0722));
+    let contrast = select(luminance,1.0-luminance,dark_ink);
+    let glare = max(contrast - 0.11, 0.0);
+    let body = mix(field,vec3<f32>(select(0.0,1.0,dark_ink)),glare/(0.49+glare));
     let key = dot(normal,vec2<f32>(-0.46,-0.8879));
-    let rim = 1.0-smoothstep(0.0,1.1*scale,depth);
-    let reflection = (0.025 + key*key*select(0.25,0.34,key>0.0))*rim +
-        (0.018 + 0.044*max(key,0.0))*edge;
+    let rim = 1.0-smoothstep(0.0,1.2*scale,depth);
+    let sheen = (0.066 + 0.026*edge)*(1.0-smoothstep(0.08,0.48,luminance));
+    let reflection = sheen + (0.025 + 0.18*key*key)*rim + 0.032*max(key,0.0)*edge;
     return blend_color(vec4<f32>(mix(body,vec3<f32>(1.0),reflection),1.),clamp(depth+0.5,0.,1.));
 }
 

@@ -130,8 +130,11 @@ pub(super) fn fraction(tile: &Tile) -> Option<f32> {
     if matches!(tile.shelf, Shelf::Live | Shelf::Guide | Shelf::Radio) {
         return None;
     }
-    let key = Key::new(tile);
     SAVED.with_borrow(|items| {
+        if items.is_empty() {
+            return None;
+        }
+        let key = Key::new(tile);
         let r = items.iter().find(|r| r.0 == key.0 || r.1 == key.0)?;
         (r.2 < r.3).then_some(r.2 as f32 / r.3 as f32)
     })

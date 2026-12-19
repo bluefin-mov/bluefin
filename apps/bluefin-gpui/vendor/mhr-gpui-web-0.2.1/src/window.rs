@@ -101,7 +101,7 @@ pub struct WebWindow {
     display: Rc<dyn PlatformDisplay>,
     lifecycle: Rc<Cell<WebWindowLifecycle>>,
     active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
-    _raf_closure: Closure<dyn FnMut()>,
+    _raf_closure: Closure<dyn FnMut(f64)>,
     _resize_observer: Option<web_sys::ResizeObserver>,
     _resize_observer_closure: Closure<dyn FnMut(js_sys::Array)>,
     _safe_area_observer: Option<web_sys::ResizeObserver>,
@@ -477,9 +477,22 @@ impl WebWindowInner {
         });
     }
 
-    fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut()> {
+    fn create_raf_closure(self: &Rc<Self>) -> Closure<dyn FnMut(f64)> {
         let this = Rc::clone(self);
-        let closure = Closure::new(move || {
+        // Map DOMHighResTimeStamp to our monotonic clock once. Measuring
+        // elapsed time at callback entry would inject main-thread latency
+        // into the scroll distance even at a steady display cadence.
+        let origin = self.browser_window.performance().and_then(|clock| {
+            let uptime = std::time::Duration::try_from_secs_f64(clock.now() / 1000.).ok()?;
+            web_time::Instant::now().checked_sub(uptime)
+        });
+        let closure = Closure::new(move |timestamp: f64| {
+            let signal_at = origin.and_then(|base| {
+                let elapsed = std::time::Duration::try_from_secs_f64(timestamp / 1000.).ok()?;
+                let signal = base.checked_add(elapsed)?;
+                // Ignore timestamps from a different origin or a broken polyfill.
+                (timestamp > 0. && signal <= web_time::Instant::now()).then_some(signal)
+            });
             // The request that fired is no longer pending; clear it before
             // running the frame so wakeups issued while the frame executes
             // (e.g. views invalidated during draw) schedule the next request
@@ -491,7 +504,7 @@ impl WebWindowInner {
                     callback(RequestFrameOptions {
                         require_presentation: false,
                         force_render: this.force_next_frame.take(),
-                        signal_at: None,
+                        signal_at,
                         signal_source: FrameRequestSource::NativeCallback,
                     })
                 },

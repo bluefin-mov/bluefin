@@ -69,11 +69,11 @@ pub(super) fn rim(radius: f32, ink: u32, selected: bool) -> gpui::Div {
         .inset_0()
         .rounded(px(radius))
         .border_1()
-        .border_color(rgba(edge | if selected { 108 } else { 31 }))
+        .border_color(rgba(edge | if selected { 44 } else { 13 }))
         .bg(linear_gradient(
             180.,
-            linear_color_stop(rgba(0xffffff00 | if selected { 38 } else { 14 }), 0.),
-            linear_color_stop(rgba(0xffffff00), if selected { 0.30 } else { 0.13 }),
+            linear_color_stop(rgba(0xffffff00 | if selected { 34 } else { 9 }), 0.),
+            linear_color_stop(rgba(0xffffff00), if selected { 0.92 } else { 0.18 }),
         ))
 }
 
