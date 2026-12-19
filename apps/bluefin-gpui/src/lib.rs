@@ -293,6 +293,15 @@ impl Bluefin {
                 e,
             ),
         };
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let feature_index = host::home_turn();
+        #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+        let feature_index = if cfg!(test) {
+            0
+        } else {
+            uuid::Uuid::new_v4().as_bytes()[0] as usize
+        };
+        cinema::marks::start(feature_index);
         let mut root = Self {
             #[cfg(target_family = "wasm")]
             dismiss_video: false,
@@ -355,14 +364,7 @@ impl Bluefin {
                 discoveries: requests::first_page(),
                 ..Default::default()
             },
-            #[cfg(all(target_family = "wasm", feature = "static-site"))]
-            feature_index: host::home_turn(),
-            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
-            feature_index: if cfg!(test) {
-                0
-            } else {
-                uuid::Uuid::new_v4().as_bytes()[0] as usize
-            },
+            feature_index,
             detail_choice: 0,
             detail_scroll: ScrollHandle::new(),
             settings: settings::Settings::startup(),
