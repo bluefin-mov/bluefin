@@ -2,6 +2,7 @@
 //! decoder timing. All image sizes share the same content identity.
 use super::*;
 pub(crate) mod art;
+pub(crate) mod marks;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Stage {
@@ -163,34 +164,17 @@ impl Frame {
     }
 }
 
-// Library logos and verified title marks share this path. Keep their colors and
-// proportions, and provide a quiet silver backing for dark transparent marks.
+// Keep alpha intact so every card can fill its own bounds around the mark.
 pub(super) fn decode_logo(bytes: Vec<u8>) -> Result<image::RgbaImage, String> {
     let logo = instance::decode_artwork(bytes, (800, 400))?;
     if logo.width() < 80 || logo.height() < 18 {
         return Err("Title art is too small".into());
     }
-    let mut ink = 0u64;
-    let mut brightness = 0u64;
-    for p in logo.pixels() {
-        let [r, g, b, a] = p.0.map(u64::from);
-        ink += a;
-        brightness += (54 * r + 183 * g + 19 * b) * a;
-    }
+    let ink: u64 = logo.pixels().map(|p| u64::from(p[3])).sum();
     if ink < u64::from(logo.width()) * u64::from(logo.height()) * 2 {
         return Err("Empty title art".into());
     }
-    if brightness < 100 * 256 * ink {
-        let mut field = image::RgbaImage::from_pixel(
-            logo.width() + 28,
-            logo.height() + 24,
-            image::Rgba([(SILVER >> 16) as u8, (SILVER >> 8) as u8, SILVER as u8, 255]),
-        );
-        image::imageops::overlay(&mut field, &logo, 14, 12);
-        Ok(field)
-    } else {
-        Ok(logo)
-    }
+    Ok(logo)
 }
 
 pub(super) fn symbol(action: Action) -> gpui::Svg {
@@ -387,11 +371,7 @@ pub(super) fn banner(width: f32, height: f32, inset: f32) -> gpui::Div {
 pub(super) fn wordmark(art: Arc<RenderImage>, max_w: f32, max_h: f32) -> gpui::Div {
     let ratio = aspect(&art);
     let width = (max_h * ratio).min(max_w);
-    div()
-        .flex_none()
-        .w(px(width))
-        .h(px(width / ratio))
-        .child(img(art).size_full().object_fit(ObjectFit::Contain))
+    marks::heading(art, width, width / ratio)
 }
 
 impl Bluefin {
@@ -515,8 +495,12 @@ impl Bluefin {
                 } else {
                     34.
                 };
-                scene = scene
-                    .child(fitted(art.clone(), frame.art_width, frame.art_height).rounded(px(r)));
+                scene = scene.child(marks::card(
+                    art.clone(),
+                    frame.art_width,
+                    frame.art_height,
+                    r,
+                ));
                 if stage.width >= 590. {
                     let shade = (exposure(&art) * 5 / 4).min(205);
                     #[cfg(not(target_os = "tvos"))]
@@ -556,19 +540,20 @@ impl Bluefin {
                         },
                     )
                 };
-                scene =
-                    scene.child(
-                        div()
-                            .absolute()
-                            .right_0()
-                            .top(px(top))
-                            .w(px(width))
-                            .h(px(height))
-                            .child(
-                                fitted(art, width, height)
-                                    .rounded(px(if tile.shelf == Shelf::Books { 8. } else { 18. })),
-                            ),
-                    );
+                scene = scene.child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .top(px(top))
+                        .w(px(width))
+                        .h(px(height))
+                        .child(marks::card(
+                            art,
+                            width,
+                            height,
+                            if tile.shelf == Shelf::Books { 8. } else { 18. },
+                        )),
+                );
             }
         } else {
             if video && self.home_root() && self.detail.is_none() {
@@ -1346,7 +1331,7 @@ mod tests {
         assert!(decode_logo(vec![0, 1, 2]).is_err());
         assert_eq!(logo([220, 210, 240, 255]).unwrap().dimensions(), (200, 64));
         let dark = logo([8, 22, 37, 255]).unwrap();
-        assert_eq!(dark.get_pixel(0, 0).0, [162, 172, 176, 255]);
+        assert_eq!(marks::background(&image_for(dark.clone())), SILVER);
         assert_eq!(dark.get_pixel(18, 15).0, [8, 22, 37, 255]);
     }
 

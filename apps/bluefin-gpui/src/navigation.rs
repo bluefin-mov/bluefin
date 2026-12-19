@@ -95,7 +95,7 @@ impl Bluefin {
     // When all sources are disabled or empty, public catalog
     // search works before pairing. Keep folders, filters and retries intact.
     pub(super) fn needs_library(&self) -> bool {
-        (self.shelf.cinema() || self.shelf == Shelf::Collections)
+        (self.shelf.cinema() || (self.shelf == Shelf::Collections && self.world_shelf().is_none()))
             && self.parent.is_none()
             && self.source.is_empty()
             && self.category.is_empty()

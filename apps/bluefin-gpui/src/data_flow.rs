@@ -7,6 +7,7 @@ impl Shelf {
         matches!(
             self,
             Self::Movies
+                | Self::Collections
                 | Self::Series
                 | Self::Books
                 | Self::Audiobooks
@@ -183,6 +184,14 @@ impl Bluefin {
     }
 
     pub(super) fn results(&self) -> Vec<&Tile> {
+        if self.in_franchise() {
+            return self
+                .requests
+                .rows
+                .iter()
+                .filter(|t| t.shelf != Shelf::Collections)
+                .collect();
+        }
         let local = self
             .on_device
             .rows
@@ -255,13 +264,15 @@ impl Bluefin {
             }))
             .filter(|t| t.shelf != Shelf::Live || self.guide.directory.ready(t))
             .filter(|t| !self.my_library() || self.library_member(t))
+            // Cover cached search hits and resumed books as well as new pages.
             .filter(|t| {
                 self.my_library()
                     || self.parent.is_some()
                     || !self.query.trim().is_empty()
-                    || editions::index(self.shelf).is_none_or(|i| {
-                        self.editions[i].topic.is_empty() || t.source == "internet-archive"
-                    })
+                    || (editions::recommendable(t)
+                        && editions::index(self.shelf).is_none_or(|i| {
+                            self.editions[i].topic.is_empty() || t.source == editions::ARCHIVE
+                        }))
             })
             // A late provider response can still hold the previous tab's rows.
             // Filter the merged result before it feeds features, rails or lists.

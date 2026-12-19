@@ -313,17 +313,21 @@ fn search_facets_select_and_return_to_menu() {
 }
 
 #[test]
-fn empty_collections_offer_scoped_search_connect_and_library_setup() {
+fn disabled_franchise_directory_offers_library_setup() {
     for (width, height, tv) in [(390., 844., false), (1280., 720., true)] {
         for shelf in [Shelf::Collections] {
             let mut a = Audit::new(width, height, tv);
             a.leave(Shelf::Home);
+            a.window
+                .update(&mut a.app, |ui, _, _| {
+                    ui.preferences.sources.insert("wikimedia".into(), false);
+                })
+                .unwrap();
             a.more(shelf);
             a.read(|ui| assert!(ui.needs_library() && ui.results().is_empty()));
             a.press("enter");
-            a.page(Shelf::Search);
-            a.read(|ui| assert_eq!(ui.finder.scope, search::Scope::Media(shelf)));
-            a.leave(Shelf::Search);
+            a.page(Shelf::Sources);
+            a.leave(Shelf::Sources);
             a.more(shelf);
             a.press("down");
             a.press("down");

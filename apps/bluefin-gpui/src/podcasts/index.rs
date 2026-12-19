@@ -44,7 +44,7 @@ fn text(value: &str) -> Option<String> {
     (!value.is_empty() && value.len() <= 200 && !value.chars().any(char::is_control))
         .then(|| value.into())
 }
-fn listing(feed: &str, title: &str, author: &str) -> Option<Listing> {
+pub(super) fn listing(feed: &str, title: &str, author: &str) -> Option<Listing> {
     let feed = path(feed)?;
     let title = text(title)?;
     let author = text(author).unwrap_or_else(|| "Publisher feed".into());

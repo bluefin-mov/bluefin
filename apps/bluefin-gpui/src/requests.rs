@@ -4,6 +4,7 @@ use super::*;
 mod art;
 pub(super) mod catalog;
 mod comparison;
+mod franchises;
 mod listings;
 mod open;
 mod radio;
@@ -225,6 +226,8 @@ fn exact_ticket(rows: &[Tile], id: CatalogId) -> Option<Uuid> {
 #[derive(Default)]
 pub struct Directory {
     world: Option<world::Browse>,
+    franchise: Option<franchises::Franchise>,
+    index: Option<Box<franchises::Index>>,
     sections: Vec<world::Section>,
     market: Option<CountryCode>,
     owner: Option<Owner>,
@@ -1049,7 +1052,7 @@ impl Bluefin {
                     d.child(l)
                 })
                 .when_some(image, |d, image| {
-                    d.child(cinema::fitted(image, art_width, art_height))
+                    d.child(cinema::marks::card(image, art_width, art_height, 0.))
                 });
             if landscape {
                 let pad = (art_width * 0.045).clamp(14., 72.);
@@ -1234,14 +1237,12 @@ impl Bluefin {
                                 .bg(rgba((ink << 8) | 18))
                                 .when_some(self.previews.visible(t, cx), |d, l| d.child(l))
                                 .when_some(self.artwork(t), |d, a| {
-                                    d.child(
-                                        cinema::fitted(
-                                            a,
-                                            46.,
-                                            if t.shelf == Shelf::Music { 46. } else { 69. },
-                                        )
-                                        .rounded_md(),
-                                    )
+                                    d.child(cinema::marks::card(
+                                        a,
+                                        46.,
+                                        if t.shelf == Shelf::Music { 46. } else { 69. },
+                                        6.,
+                                    ))
                                 }),
                         )
                     })

@@ -134,6 +134,33 @@ fn phone_swipes_have_one_owner_and_navigation_accepts_the_first_tap() {
 }
 
 #[test]
+fn search_only_books_never_become_features_or_home_recommendations() {
+    let mut phone = Phone::new();
+    phone
+        .window
+        .update(&mut phone.app, |ui, _, _| {
+            let book = public_search::apple::tile(
+                Shelf::Books,
+                "US",
+                &serde_json::json!({"kind":"ebook","trackId":17,"trackName":"Example",
+                               "artistName":"A Writer","genreIds":["9031","10043"]}),
+            )
+            .unwrap();
+            ui.home.selection = Some(surface::Target::from(&book));
+            ui.home.discoveries.insert(0, book.clone());
+            ui.public_search.rows.push(book.clone());
+            let rows = ui.results();
+            assert!(rows.iter().all(|t| t.id != book.id));
+            assert!(ui.feature(&rows).is_none_or(|t| t.id != book.id));
+            ui.shelf = Shelf::Books;
+            assert!(ui.results().iter().all(|t| t.id != book.id));
+            ui.query = book.title.clone();
+            assert!(ui.results().iter().any(|t| t.id == book.id));
+        })
+        .unwrap();
+}
+
+#[test]
 fn home_shows_all_explore_shelves_before_network_and_keeps_them_stable() {
     let mut phone = Phone::new();
     phone
@@ -1085,4 +1112,40 @@ fn guide_category_swipes_never_seek_the_timeline() {
         assert_eq!(rail.offset().x, -end + px(120.));
         assert_eq!(drag(260., 179., y, TouchPhase::Ended), future);
     }
+}
+
+#[test]
+fn collections_open_a_franchise_and_return_to_its_rail() {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |ui, _, _| ui.browse(Shelf::Collections))
+        .unwrap();
+    p.draw();
+    p.read(|r| {
+        let rows = r.results();
+        assert!(!r.needs_library() && !r.my_library());
+        assert!(rows.len() >= 18);
+        assert_eq!(r.grouped(&rows)[0].1[0].title, "Star Wars");
+    });
+    p.tap(99., 247.);
+    p.read(|r| {
+        assert!(r.in_franchise() && r.detail.is_none());
+        assert_eq!(r.parent.as_ref().unwrap().title, "Star Wars");
+        let groups = r.display_groups(&r.results());
+        let names = groups.iter().map(|g| g.0.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            ["Movies", "TV shows", "Books", "Audiobooks", "Podcasts"]
+        );
+    });
+    p.tap(49., 91.);
+    p.read(|r| {
+        assert!(r.parent.is_none());
+        assert_eq!(r.grouped(&r.results())[0].1[0].title, "Star Wars");
+    });
+    p.tap(274., 91.);
+    p.read(|r| {
+        assert!(r.my_library());
+        assert!(r.results().iter().all(|tile| r.library_member(tile)));
+    });
 }

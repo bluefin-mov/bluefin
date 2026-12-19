@@ -1,6 +1,6 @@
 //! Store metadata only. Never follow a feed, sample, media or destination URL
 //! from a result.
-use super::{Action, Shelf, Tile};
+use super::{Action, Shelf, Tile, editions};
 use serde_json::Value;
 use url::Url;
 
@@ -111,6 +111,30 @@ fn artwork(raw: &str) -> Option<String> {
     })
 }
 
+// The storefront returns Erotica (10043) and Erotic Romance (10056)
+// even with explicit=No. Check every genre, including localized listings.
+fn mature(entry: &Value) -> bool {
+    let genre = |v: &Value| {
+        matches!(v.as_str(), Some("10043" | "10056")) || matches!(v.as_u64(), Some(10043 | 10056))
+    };
+    genre(&entry["primaryGenreId"])
+        || entry["genreIds"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(genre))
+        || text(&entry["primaryGenreName"]).is_some_and(editions::mature_label)
+        || entry["genres"]
+            .as_array()
+            .is_some_and(|names| names.iter().filter_map(text).any(editions::mature_label))
+        || [
+            "trackExplicitness",
+            "collectionExplicitness",
+            "contentAdvisoryRating",
+        ]
+        .iter()
+        .any(|key| text(&entry[*key]).is_some_and(|v| v.eq_ignore_ascii_case("explicit")))
+        || entry["isExplicit"] == true
+}
+
 pub(crate) fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {
     let (id, title, path) = match shelf {
         Shelf::Books if entry["kind"] == "ebook" => {
@@ -183,7 +207,12 @@ pub(crate) fn tile(shelf: Shelf, country: &str, entry: &Value) -> Option<Tile> {
         description,
         source: source.into(),
         source_title: source_title.into(),
-        category: category.into(),
+        category: if mature(entry) || editions::mature_copy(title, &body) {
+            editions::MATURE
+        } else {
+            category
+        }
+        .into(),
         credit: format!("{creator} · Listed on {source_title}"),
         source_url,
         preview: ["artworkUrl600", "artworkUrl100"]
