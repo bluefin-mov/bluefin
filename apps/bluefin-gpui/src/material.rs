@@ -209,20 +209,9 @@ pub(super) fn moving_glass(radius: f32, ink: u32, offset: f32, cx: &App) -> gpui
     } else {
         (offset / 96.).sin()
     };
-    // The resting header sits on the page margin. Sample the frame only
-    // after scrolling has carried artwork underneath the bar.
-    let group = if offset.abs() > 0.5 {
-        navigation(radius, ink)
-    } else {
-        // The area underneath is solid at rest. Keep the same neutral
-        // face and highlights without copying a uniform rectangle.
-        rim(radius, ink, false).bg(linear_gradient(
-            180.,
-            linear_color_stop(rgba(0xffffff23), 0.),
-            linear_color_stop(rgba(0xffffff12), 0.65),
-        ))
-    };
-    group.child(
+    // Keep the same lens at rest and during a pan. Swapping it at the
+    // first fractional offset makes the whole toolbar flash on contact.
+    navigation(radius, ink).child(
         div()
             .absolute()
             .inset_0()

@@ -81,7 +81,7 @@ export function installConnect(action) {
         <button id="pair-another">Link another device</button>
       </div>
       <div id="pair-start">
-        <button id="pair-show"><img id="pair-fin" alt="" width="86" height="86">Invite a device</button>
+        <button id="pair-show"><span id="pair-fin"></span>Invite a device</button>
         <p class="small">Send a private link or show a code. Each invite works once.</p>
         <label class="expiry" for="pair-expiry">Expires in
           <select id="pair-expiry">
@@ -143,7 +143,7 @@ export function installConnect(action) {
     </div>
     <p role="status" id="pair-note"></p>`
   document.body.append(dialog)
-  get('fin').src = new URL('bluefin.svg', document.querySelector('#bluefin-theme').href).href
+  get('fin').append(document.querySelector('#arrival .fin').cloneNode(true))
   const on = (id, fn) => { get(id).onclick = fn }
   on('close', () => { finishReview(false); send('close') })
   dialog.oncancel = event => { event.preventDefault(); review ? finishReview(false) : send('close') }

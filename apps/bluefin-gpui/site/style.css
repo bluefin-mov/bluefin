@@ -77,9 +77,9 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 #update, #media-status:not(:empty), #playback-notice {
   position: fixed; z-index: 40; left: 50%; transform: translateX(-50%);
   bottom: calc(80px + env(safe-area-inset-bottom)); width: max-content; max-width: min(90%,32rem);
-  padding: 12px 18px; text-align: center; color: #eef3fa; background: var(--navy);
-  border: 1px solid #eef3fa40; border-top-color: #eef3fa78; border-radius: 26px;
-  box-shadow: 0 6px 24px #02091340, inset 0 1px 2px #eef3fa21;
+  padding: 12px 18px; text-align: center; color: white; background: #262626;
+  border: 1px solid #ffffff40; border-top-color: #ffffff78; border-radius: 26px;
+  box-shadow: 0 6px 24px #0004, inset 0 1px 2px #ffffff21;
 }
 #playback-notice {
   top: 42%; bottom: auto; transform: translate(-50%,-50%); pointer-events: none;
@@ -92,16 +92,6 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 #playback-notice button {
   flex: none; pointer-events: auto; width: 44px; border-radius: 50%; color: inherit;
   background-color: #eef3fa25; font: 500 24px/1 system-ui;
-}
-@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
-  @media not (prefers-reduced-transparency:reduce) {
-    body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice) {
-      background: transparent;
-      box-shadow: inset 0 1px 1px #fff9, inset 0 -1px 1px #fff4, 0 5px 16px #0003;
-      text-shadow: 0 1px 3px #000d, 0 0 1px #000;
-      -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px);
-    }
-  }
 }
 #gate {
   position: fixed; inset: 0; z-index: 12;
@@ -125,7 +115,6 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
   position: relative; width: clamp(48px,min(40vw,24cqh - 42px),174px); aspect-ratio: 1;
   margin: 0 0 clamp(4px,4cqh - 11px,1.85rem); flex: none;
 }
-.signature { color: var(--silver); display: block; width: 100%; height: auto }
 .identity::before {
   position: absolute; content: ""; z-index: -1; pointer-events: none; left: 50%; transform: translate(-50%,-50%);
 }
@@ -186,7 +175,6 @@ li { margin-block: .7rem; padding-left: .25rem }
 footer { display: flex; flex-wrap: wrap; gap: 1.25rem; font-size: .9rem; padding-top: .6rem }
 a { color: inherit }
 @media (prefers-color-scheme: light) {
-  .signature { color: var(--navy) }
   :root { --ink: var(--navy); --paper: #c1c9d0; --grain: url(silver.png); --edge: #07182848 }
   #unlock, .done { border-color: #07182850 }
   .identity::before { background: radial-gradient(ellipse closest-side,transparent 0%,#8088a548 45%,transparent) }
@@ -253,26 +241,6 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
   overflow-y: auto;
   -webkit-user-select: text; user-select: text
 }
-@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
-  @media not (prefers-reduced-transparency:reduce) {
-    body:not([data-opaque]) #connect-dialog {
-      background: transparent;
-      color: white;
-      text-shadow: 0 1px 3px #000d, 0 0 1px #000;
-      box-shadow: inset 0 1px 1px #fff9, inset 0 -1px 1px #fff4, 0 8px 26px #0003;
-      -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
-    }
-  }
-}
-@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
-  @media not (prefers-reduced-transparency:reduce) {
-    body:not([data-opaque]) #connect-dialog :is(button,a,input,select,#pair-message:not(:empty)),
-    body:not([data-opaque]) :is(#playback-notice,#update) button {
-      background: transparent; color: white; border-color:#fff5; text-shadow:inherit;
-    }
-    body:not([data-opaque]) #connect-dialog button.primary {box-shadow: inset 0 1px 1px #fffc,inset 0 0 0 1px #fff8}
-  }
-}
 #connect-dialog header, #connect-dialog .edit, #connect-dialog .tools {
   display:flex; align-items:center; gap:8px;
 }
@@ -291,8 +259,8 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
 #connect-dialog a {font-weight:600}
 #connect-dialog button.primary {background:#bbc7f4;color:var(--navy);font-weight:675;min-height:50px}
 #connect-dialog #pair-close {width:44px;height:44px;min-height:44px;margin:0;padding:8px;border-radius:50%}
-#connect-dialog #pair-show {margin:0 auto 9px;flex-direction:column;gap:5px;padding:10px;font-size:1.04rem;letter-spacing:-.02em;border-radius:24px;background:linear-gradient(155deg,#33455e,#0e2236);color:#e8ecf9;box-shadow:inset 0 1px #e1edff30}
-#connect-dialog #pair-fin {display:block;width:86px;height:86px;object-fit:contain}
+#connect-dialog #pair-show {margin:0 auto 9px;flex-direction:column;gap:5px;padding:10px;font-size:1.04rem;letter-spacing:-.02em;border-radius:24px;background:var(--tile);color:inherit;box-shadow:inset 0 1px #ffffff30}
+#connect-dialog #pair-fin {display:block;width:86px;height:86px}
 #connect-dialog .expiry {display:flex;align-items:center;justify-content:space-between;gap:8px;padding-left:10px}
 #connect-dialog select {font:inherit;font-size:16px;color:inherit;background:var(--tile);border:1px solid var(--ring);border-radius:14px;min-height:44px;padding:0 10px}
 #connect-dialog option {color:CanvasText;background:Canvas}
@@ -338,3 +306,43 @@ body > video:not([hidden]):fullscreen { transform: none !important; inset: 0 !im
 #install-guide .fine, #install-guide details { font-size: .84rem; line-height: 1.45 }
 #install-guide summary { cursor: pointer; padding-top: .5rem }
 #install-guide { overflow-y: auto }
+
+/* The shell and the transport share the same optical maps and rim. Older
+   WebKit can treat an unknown negated media feature as an unknown condition.
+   Enable glass by capability and honor explicit accessibility choices. */
+#shell-lenses { position:absolute; width:0; height:0; pointer-events:none }
+@supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
+  body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice, #connect-dialog, #install-guide, #privacy) {
+    --blur: 4px;
+    --lens: var(--bf-lens-pill,);
+    background: transparent; color:white;
+    border-color:#ffffff52 #ffffff22 #ffffff38 #ffffff26;
+    box-shadow:inset 0 1px 2px #ffffff38,inset 2px 0 5px #ffffff0d,inset -1px -2px 6px #ffffff1c,0 2px 6px #0002,0 10px 24px #0002;
+    text-shadow:0 1px 3px #000e,0 0 1px #000;
+    -webkit-backdrop-filter:blur(var(--blur)) brightness(.8);
+    backdrop-filter:blur(var(--blur)) brightness(.8);
+  }
+  body:not([data-opaque]) :is(#connect-dialog, #install-guide, #privacy) {
+    --blur: 12px;
+    --lens: var(--bf-lens-deck,);
+  }
+  @supports (backdrop-filter:url(#lens) blur(1px)) {
+    body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice, #connect-dialog, #install-guide, #privacy) {
+      backdrop-filter:blur(var(--blur)) brightness(.8) var(--lens);
+    }
+  }
+  body:not([data-opaque]) dialog::backdrop { background:#0006; backdrop-filter:none }
+  body:not([data-opaque]) :is(#install-guide,#privacy) :is(button,.desktop-download),
+  body:not([data-opaque]) #connect-dialog :is(button,a,input,select,#pair-message:not(:empty)),
+  body:not([data-opaque]) :is(#playback-notice,#update) button {
+    background:transparent; color:white; border-color:#fff5; text-shadow:inherit;
+  }
+  body:not([data-opaque]) dialog .close {border:1px solid #fff5}
+  body:not([data-opaque]) #install-guide .done,
+  body:not([data-opaque]) #connect-dialog button.primary {box-shadow:inset 0 1px 1px #fffc,inset 0 0 0 1px #fff8}
+}
+@media (prefers-reduced-transparency:reduce), (prefers-contrast:more) {
+  body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice, #connect-dialog, #install-guide, #privacy) {
+    background:#262626; -webkit-backdrop-filter:none; backdrop-filter:none;
+  }
+}

@@ -354,13 +354,14 @@ impl Bluefin {
         } else {
             0.
         };
-        let inset = margin
-            * curve
-            * if self.page_bleeds(&nav) {
-                1. - landing
-            } else {
-                1.
-            };
+        let target = if !nav.side && !nav.top {
+            margin.max((width - 580.) * 0.5)
+        } else if self.page_bleeds(&nav) {
+            0.
+        } else {
+            margin
+        };
+        let inset = (margin + (target - margin) * landing) * curve;
         let left = (f32::from(area.origin.x) + rail) * landing + inset;
         let right = f32::from(viewport.width - area.right()) * landing + inset;
         #[cfg(target_family = "wasm")]

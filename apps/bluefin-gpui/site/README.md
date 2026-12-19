@@ -11,13 +11,17 @@ cd apps/bluefin-gpui
 node tests/static-browser.mjs /tmp/bluefin-static
 node tests/graphics-backends.mjs /tmp/bluefin-static
 node tests/startup-recovery.mjs /tmp/bluefin-static
+node tests/tab-return.mjs /tmp/bluefin-static
 ```
 
 The integration test requires Playwright and Chromium. It intercepts the official
 origin locally and uses a virtual authenticator. No outside credentials are used.
 The test rejects third-party traffic at startup, exercises cancellation, creates a
 passkey, renders the GPUI canvas, saves a preference, locks and reopens the
-profile, and verifies rejection of tampered ciphertext.
+profile, and verifies rejection of tampered ciphertext. Set `BLUEFIN_TEST_WEBM`
+to a disposable local WebM clip to check playback, dock the video, scroll Home
+and tap the fixed toolbar. The preview must stay aligned with the floating
+controls and keep the same paused decoder throughout the scroll.
 
 The static player uses passkeys exclusively and has no dependency on Apple
 signing or an Apple account. Packaging drops WebAssembly debug names and
@@ -75,8 +79,9 @@ downloads, installations in another browser or copies on disk.
 
 The entry screen supports an install prompt when the browser provides one.
 On iPhone and iPad, Add to Home Screen explains the Safari Share action.
-The adaptive SVG favicon, plain SVG mark and maskable PNGs share a vector
-outline. Home-screen caches can keep the icon selected at installation.
+The favicon, inline mark and maskable PNGs share a vector outline. The page
+sets the fin color alongside the background during startup and recovery.
+Home-screen caches can keep the icon selected at installation.
 The browser follows changes to the system motion preference during a session.
 Rendering follows the browser’s animation callbacks. A visible canvas keeps
 the same device-pixel density during a gesture and at rest, subject to the
@@ -93,8 +98,11 @@ wgpu’s software adapter classification. The final fallback is a Rust Canvas 2D
 renderer with cached glyph masks and images. The browser decides how to
 accelerate that canvas. No adapter information is persisted or sent.
 
+WebGPU and WebGL 2 use the same lens shader on the region under each
+floating control group. Render-only WebGL surfaces need an intermediate
+GPU texture while glass is visible. WebGPU can copy directly from the canvas.
 The graphics test uses a Chromium software adapter with controlled responses
-to exercise startup, recovery and rotation. For hardware verification, check
+to exercise glass, startup, recovery and rotation. For hardware verification, check
 queue submissions and the adapter fallback flag on a real device.
 
 ## Live TV

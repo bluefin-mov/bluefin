@@ -34,7 +34,6 @@ for (const name of ['navy', 'silver', 'periwinkle']) {
   copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
 }
 copyFileSync('assets/inter/inter-latin.woff2', join(build, 'inter-latin.woff2'))
-writeFileSync(join(build, 'bluefin.svg'), signature)
 writeFileSync(join(build, 'favicon.svg'), favicon)
 writeFileSync(join(stage, 'favicon.svg'), favicon)
 for (const mode of ['dark', 'light']) {
@@ -91,9 +90,9 @@ renameSync(build, join(stage, 'assets', id))
 // The recovery code and vector must survive a restored page whose
 // build-specific URLs are gone. Authorize just this exact script.
 const arrival = readFileSync('site/arrival.js','utf8').replaceAll('\r\n','\n').trim()
-const mark = 'data:image/svg+xml;base64,' + Buffer.from(signature).toString('base64')
+const mark = signature()
 let index = readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id)
-  .replace('ARRIVAL_SCRIPT', () => arrival).replace('ARRIVAL_MARK', mark)
+  .replace('ARRIVAL_SCRIPT', () => arrival).replace('ARRIVAL_MARK', mark).replace('GATE_MARK', signature('fin signature'))
 if (!desktop) index = index.replace('download="Bluefin-Desktop.zip" href="/assets/' + id + '/desktop.bin"', 'href="https://bluefin.mov/#desktop"')
 writeFileSync(join(stage, 'index.html'), index)
 writeFileSync(join(stage, '_headers'),readFileSync('site/_headers','utf8')
@@ -114,7 +113,7 @@ writeFileSync(join(stage, '404.html'), `<!doctype html>
 <html lang="en" data-arriving data-retry>
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Bluefin</title>${shellStyle}</head>
-<body><main id="arrival"><img width="128" alt="Bluefin" src="${mark}">
+<body><main id="arrival">${mark}
 <a href="/">Open Bluefin</a></main></body></html>`)
 if (desktop) execFileSync('python3', ['desktop/package.py', stage, desktop, join(stage, 'assets', id, 'desktop.bin')], {stdio:'inherit'})
 for (const file of readdirSync(stage, { recursive: true })) {
