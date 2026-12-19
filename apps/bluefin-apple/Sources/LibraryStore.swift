@@ -964,18 +964,7 @@ struct PublicPlaybackProgress {
                 }
                 func prepare(_ snapshot: [String: Any]) -> PendingPlayback {
                     PendingPlayback(request: {
-                        // Only a local admission refusal is safe to repeat. No
-                        // media plan has been created yet. Keep account and item
-                        // ownership across the wait, even if Home is refreshing.
-                        for delay in [80, 180, 360] {
-                            do { return try await RustBridge.call("playback", session: session, fields: snapshot) }
-                            catch RustBridgeAdmissionError.busy {
-                                try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
-                                guard self.accountGeneration == generation, self.playbackRevision == revision,
-                                      !self.signingOut else { throw CancellationError() }
-                            }
-                        }
-                        return try await RustBridge.call("playback", session: session, fields: snapshot)
+                        try await RustBridge.call("playback", session: session, fields: snapshot)
                     }, cleanup: { try await RustBridge.cleanupPlaybackPlan($0, session: session) })
                 }
                 var pending = prepare(fields)

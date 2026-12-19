@@ -109,31 +109,22 @@ private struct GPUIWebView: UIViewRepresentable {
     private static let scheme = "bluefin-gpui"
     private static let connectHandler = "bluefinConnect"
     // The page dispatches a plain Event. Only the isolated world can post to Swift.
-    // WebKit may report inactive in the isolated world by the time the Rust
-    // event queue delivers a tap. Keep one short-lived trusted gesture here.
-    // The page cannot forge isTrusted or modify this world's state.
+    // Older WebKit versions lack UserActivation, so remember a recent trusted input.
     private static let connectScript = """
         (() => {
             let lastInput = -Infinity
-            let consumed = false
-            for (const type of ['pointerup', 'touchend', 'click', 'keydown']) {
-                window.addEventListener(type, event => {
-                    if (!event.isTrusted || event.repeat) return
-                    lastInput = performance.now()
-                    consumed = false
-                }, {capture:true, passive:true})
+            if (!navigator.userActivation) {
+                for (const type of ['pointerup', 'click', 'keydown']) {
+                    window.addEventListener(type, event => {
+                        if (event.isTrusted) lastInput = performance.now()
+                    }, true)
+                }
             }
-            const reset = () => { lastInput = -Infinity; consumed = true }
-            window.addEventListener('pagehide', reset)
-            document.addEventListener('visibilitychange', reset)
-            window.bluefinHasInput = () => {
-                if (consumed || document.hidden) return false
-                if (!navigator.userActivation?.isActive && performance.now() - lastInput > 1500) return false
-                reset()
-                return true
-            }
+            window.bluefinHasInput = () => navigator.userActivation?.isActive ?? (performance.now() - lastInput < 1000)
             window.addEventListener('bluefin-connect', event => {
-                if (event.target !== window || event.constructor !== Event || !window.bluefinHasInput()) return
+                if (event.target !== window || event.constructor !== Event) return
+                if (!(navigator.userActivation?.isActive ?? (performance.now() - lastInput < 1000))) return
+                lastInput = -Infinity
                 window.webkit.messageHandlers.\(connectHandler).postMessage(null)
             })
         })()
@@ -356,6 +347,13 @@ private struct GPUIWebView: UIViewRepresentable {
         onConnect()
     }
 
+    static func hasTrustedInput(in view: WKWebView) async throws -> Bool {
+        // The overload labeled in:in: is callback-based and returns Void.
+        // Read the actual Boolean from the isolated client world.
+        let result = try await view.evaluateJavaScript("window.bluefinHasInput()", in: nil, contentWorld: .defaultClient)
+        return result as? Bool == true
+    }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
         let frame = message.frameInfo
@@ -370,9 +368,9 @@ private struct GPUIWebView: UIViewRepresentable {
             do {
                 guard let self, let view, self.active, library.current, view.url == self.entry else { throw CancellationError() }
                 if ["play","youtube","favorite","record","native","sendRequest"].contains(operation) {
-                    let authorized = try await view.evaluateJavaScript("window.bluefinHasInput()", in:nil, in:.defaultClient)
+                    let authorized = try await Self.hasTrustedInput(in: view)
                     guard self.active, library.current, view.url == self.entry else { throw CancellationError() }
-                    guard authorized as? Bool == true else {
+                    guard authorized else {
                         if operation == "play" {
                             replyHandler(#"{"playing":false,"reason":"input"}"#, nil)
                             return
