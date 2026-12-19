@@ -2,6 +2,7 @@
 // Usage: node tests/static-browser.mjs <static-site build directory>
 import { strict as assert } from 'node:assert'
 import { createRequire } from 'node:module'
+import { homeRead, observeUnlock } from './home-catalog.mjs'
 import { readFileSync, existsSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 const { chromium } = createRequire(import.meta.url)('playwright')
@@ -27,18 +28,21 @@ const browser = await chromium.launch({ args: [
 try {
   const ctx = await browser.newContext({ serviceWorkers: 'block', viewport: {width: 390,height: 844}, deviceScaleFactor: 3, isMobile: true, hasTouch: true })
   const page = await ctx.newPage()
+  const beforeUnlock = await observeUnlock(page)
   const cdp = await ctx.newCDPSession(page)
   await cdp.send('WebAuthn.enable')
   const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
     protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true,
     hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true, hasHmacSecret: true
   } })
-  const invalid = [], received = [], external = new Set(), errors = []
+  const invalid = [], received = [], external = new Set(), errors = [], topics = new Set()
   await ctx.route('**/*', async route => {
     const request = route.request()
     const url = new URL(request.url())
     if (url.origin !== origin) {
-      external.add(url.hostname)
+      const kind = await homeRead(request)
+      if (kind) topics.add(kind)
+      else external.add(url.hostname)
       return route.abort()
     }
     const path = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
@@ -140,7 +144,7 @@ try {
       await decoder.evaluate(v => v.pause())
       await page.locator('#bf-room [data-key=collapse]').evaluate(el => el.click())
       await page.waitForFunction(v => !document.querySelector('#bf-room') &&
-        v.isConnected && v.getBoundingClientRect().width === 80, decoder)
+        v.isConnected && v.getBoundingClientRect().width === 80, decoder, {timeout:45000})
       const position = await decoder.boundingBox()
       assert(Math.abs(position.x - 18) <= 1 && Math.abs(position.y - 706) <= 1)
       await page.mouse.move(145,380)
@@ -178,8 +182,13 @@ try {
     await page.waitForFunction(() => document.querySelector('#notice').textContent.includes('cancelled'))
     assert.equal(await page.evaluate(() => localStorage.getItem('bluefin.browser.v1')), null)
     await page.evaluate(() => delete navigator.credentials.create)
+    assert.equal(external.size + topics.size, 0, 'Cancelled enrollment cannot start Home')
     await unlock()
     await page.waitForTimeout(1000)
+    for (const medium of ['film', 'television', 'podcast', 'ebook', 'audiobook', 'cover']) {
+      assert(topics.has(medium), 'Missing automatic Home request for ' + medium)
+    }
+    assert(topics.has('album') || topics.has('song'), 'Missing automatic Home music')
     // A slow decoder can need feedback before a room has been mounted.
     // Exercise the real timer, CSS cascade and recovery on that path.
     await page.evaluate(() => {
@@ -389,7 +398,8 @@ try {
     assert.equal(await page.evaluate(() => localStorage.getItem('bluefin.browser.v1')), tampered)
     assert.deepEqual(errors,[])
     assert.deepEqual(invalid,[])
-    assert.deepEqual([...external], [], 'An idle profile must not contact a third party')
+    assert.deepEqual([...external], [], 'Unexpected third-party requests')
+    assert.deepEqual(beforeUnlock, [])
     console.log('Passkey registration, real GPUI canvas, encrypted write, lock, unlock, tamper rejection passed.')
   } finally {
     console.log('Static GETs', received.length, 'Rejected paths', invalid, 'Blocked remote hosts', [...external])

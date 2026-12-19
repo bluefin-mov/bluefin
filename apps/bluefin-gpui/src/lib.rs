@@ -351,7 +351,10 @@ impl Bluefin {
             rail_focus: None,
             preferred_column: 0,
             feature_choice: 0,
-            home: Default::default(),
+            home: home::Home {
+                discoveries: requests::first_page(),
+                ..Default::default()
+            },
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             feature_index: host::home_turn(),
             #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
@@ -1890,7 +1893,9 @@ impl Bluefin {
                             .text_color(rgb(SILVER))
                             .child(t.action.label())
                     };
-                    if !direct && !self.television
+                    // The entire listing opens its in-app detail. Keep
+                    // external store actions there, off the cover art.
+                    if !direct && !self.television && !(home && t.action == Action::Open)
                         || self.television && self.rail_focus.as_ref().is_some_and(|f| f.matches(t))
                     {
                         cover = cover.child(
@@ -2121,7 +2126,7 @@ impl Bluefin {
             .p(px(3.))
             .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 15)))
             .when(self.preferences.glass, |d| {
-                d.child(material::moving_glass(1000., ink, offset, cx))
+                d.child(material::navigation(1000., ink))
             });
         let tool = |id| {
             div()
@@ -2840,7 +2845,7 @@ impl Bluefin {
             header = div().flex_none().h(bounds.size.height);
         } else {
             if let Some(first) = self.feature(&filtered) {
-                header = header.child(self.feature_card(first, stage, false, cx));
+                header = header.child(self.feature_card(first, stage, false, filtered.len() > 1, cx));
             }
             if self.home_root() && !self.television {
                 header = header.child(self.home_shortcuts(ink, viewport.is_some(), cx));
@@ -3349,6 +3354,17 @@ impl Render for Bluefin {
         }
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         self.browser_navigation(w, cx);
+        #[cfg(not(test))]
+        // The web app only starts after passkey verification. Hydrate Home
+        // from enabled Explore sources without waiting for a tap or scroll.
+        if self.home_root()
+            && self.detail.is_none()
+            && self.player.is_none()
+            && !self.home.online.browsing()
+            && self.home.online.available(&self.preferences)
+        {
+            self.more_home_picks(cx);
+        }
         self.synchronize(cx);
         self.pairing_tick(w, cx);
         self.music_tick(w, cx);
@@ -3776,6 +3792,10 @@ pub fn run() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Focus moves to browser chrome during a gesture. The browser
+                // already schedules or suspends frames for a hidden document.
+                #[cfg(target_family = "wasm")]
+                inactive_frame_interval: None,
                 ..Default::default()
             },
             |w, cx| cx.new(|cx| Bluefin::new(w, cx)),

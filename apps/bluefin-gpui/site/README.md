@@ -16,7 +16,7 @@ node tests/tab-return.mjs /tmp/bluefin-static
 
 The integration test requires Playwright and Chromium. It intercepts the official
 origin locally and uses a virtual authenticator. No outside credentials are used.
-The test rejects third-party traffic at startup, exercises cancellation, creates a
+The test rejects third-party traffic before unlock, exercises cancellation, creates a
 passkey, renders the GPUI canvas, saves a preference, locks and reopens the
 profile, and verifies rejection of tampered ciphertext. Set `BLUEFIN_TEST_WEBM`
 to a disposable local WebM clip to check playback, dock the video, scroll Home
@@ -290,6 +290,14 @@ argument to check missing styles and modules, retired builds, navigation
 restoration and missing pages under the packaged content security policy.
 
 ## Browse, availability and requests
+
+Home starts with recent activity and playable library titles. Explore shelves
+open the full paged catalogs for each medium. On unlock, Home shows an initial
+selection and requests current public topics and visible covers from enabled
+sources. Wikimedia and Apple can see the network address of these requests.
+The queries use public categories and storefront region, never library titles
+or playback history. Disable unwanted sources in Settings. New picks rotates
+topics. A failed refresh keeps the previous results in place.
 
 Explore browses public titles. My Library limits results to personal sources
 and followed podcasts. A film’s studio or a series’ original network is a

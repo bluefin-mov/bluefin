@@ -15,6 +15,9 @@ const browser = await chromium.launch({ args: [
 ] })
 
 function instrument(mode) {
+  // Mobile browsers can deliver visible display callbacks while the
+  // document itself lacks focus. This must not apply a second frame cap.
+  if (mode === 'normal') Object.defineProperty(Document.prototype, 'hasFocus', {value: () => false})
   const stats = window.graphics = { contexts: [], devices: [], bindings: 0, lenses: 0, diffusions: 0, largestLens: 0, largestFilter: 0, submits: 0, paints: 0, copies: 0, caveat: false }
   let pendingLenses = 0
   const hook = (object, method, handler) => {
@@ -244,9 +247,16 @@ async function check(mode) {
       await page.waitForTimeout(100)
       assert(held.equals(await page.screenshot({ clip })), 'Late callbacks must not move a held frame')
       await page.evaluate(() => { delete window.heldFrame })
-      await page.evaluate(async () => {
-        for (let i = 0; i < 4; i++) await new Promise(resolve => requestAnimationFrame(resolve))
+      const coast = await page.evaluate(async () => {
+        const samples = []
+        for (let i = 0; i < 6; i++) {
+          await new Promise(resolve => requestAnimationFrame(resolve))
+          samples.push(window.graphics.submits)
+        }
+        return samples
       })
+      assert(coast.slice(1).every((v, i) => v === coast[i] + 1),
+        'Visible momentum must follow display callbacks even without focus: ' + coast)
       assert(!held.equals(await page.screenshot({ clip })), 'Momentum must resume on the next display frame')
     }
     if (mode === 'lost') {

@@ -2,6 +2,7 @@
 // node tests/startup-recovery.mjs /absolute/path/to/release
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
+import { homeRead, observeUnlock } from './home-catalog.mjs'
 import { readFileSync, existsSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 const { chromium } = createRequire(import.meta.url)('playwright')
@@ -22,6 +23,7 @@ try {
   const ctx = await browser.newContext({serviceWorkers:'block', isMobile:true, hasTouch:true,
     viewport:{width:462,height:822}, colorScheme:'dark'})
   const page = await ctx.newPage()
+  const beforeUnlock = await observeUnlock(page)
   const cdp = await ctx.newCDPSession(page)
   await cdp.send('WebAuthn.enable')
   await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',
@@ -32,6 +34,7 @@ try {
   await ctx.route('**/*', async route => {
     const req = route.request()
     const url = new URL(req.url())
+    if (url.origin !== origin && await homeRead(req)) return route.abort()
     const path = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
     if (url.origin !== origin || req.method() !== 'GET' || url.search || req.postData() ||
         req.headers().cookie || req.headers().authorization || !existsSync(join(site,path))) {
@@ -43,6 +46,19 @@ try {
   })
   await page.addInitScript(() => {
     const fault = () => sessionStorage.getItem('qa-fault')
+    if (fault() === 'hold') {
+      const compile = WebAssembly.compileStreaming
+      WebAssembly.compileStreaming = async response => {
+        const module = await compile(response)
+        window.compiled = true
+        return module
+      }
+      const verify = navigator.credentials.get.bind(navigator.credentials)
+      navigator.credentials.get = async options => {
+        await new Promise(resolve => { window.confirmPasskey = resolve })
+        return verify(options)
+      }
+    }
     const get = window.fetch
     let attempt = 0
     window.fetch = async (...args) => {
@@ -87,6 +103,16 @@ try {
   await page.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.qa', 'retained'))
   await page.waitForTimeout(250)
   console.log('Stalled body retried with real progress and one passkey')
+  await page.evaluate(() => sessionStorage.setItem('qa-fault','hold'))
+  await page.reload()
+  await page.locator('#unlock').click()
+  await page.waitForFunction(() => window.compiled && window.confirmPasskey)
+  assert(await page.evaluate(() => !window.bluefinPreferences && !window.bluefinConnectStorage &&
+    !document.querySelector('canvas') && !!document.querySelector('#gate')))
+  await page.evaluate(() => window.confirmPasskey())
+  await ready()
+  assert.equal(downloads,2)
+  console.log('Prepared the public module during verification without opening a profile or starting GPUI')
   await open('compiler')
   await ready()
   assert.equal(downloads,2)
@@ -117,6 +143,10 @@ try {
   await ready()
   assert.equal(downloads,6)
   console.log('Cache unavailable, loaded from verified download')
+  await page.waitForTimeout(250)
+  await open('storage')
+  await ready()
+  assert.equal(downloads,6, 'The verified public fallback must survive a reload without CacheStorage')
   await open('graphics')
   await page.getByRole('button',{name:'Reload',exact:true}).waitFor()
   assert.match(await page.locator('#notice').innerText(),/graphics/)
@@ -126,6 +156,7 @@ try {
   await ready()
   assert(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.qa') === 'retained'))
   assert.equal(unexpected,0)
+  assert.deepEqual(beforeUnlock, [])
   assert.equal(errors,0)
   console.log('Hung startup offered reload, saved passkey and graphics recovered')
 } finally {

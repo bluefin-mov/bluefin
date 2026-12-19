@@ -594,9 +594,8 @@ fn lens_sample(p: vec2<f32>, extent: vec2<f32>) -> vec3<f32> {
 }
 
 // Prefilter the backdrop, never the labels or the underlying page.
-// Nine bilinear reads integrate all 36 source pixels in a block.
-// Adjacent blocks share no taps and the final partial block replicates
-// the edge of this control, never stale pixels from a previous control.
+// Integrate a tent on the small surface. Never sample stale pixels beyond
+// the copied rectangle. The full-resolution face needs just one lookup.
 const GLASS_BLOCK: f32 = 6.0;
 struct GlassFilter {
     @builtin(position) position: vec4<f32>,
@@ -615,12 +614,14 @@ fn vs_glass_filter(@builtin(vertex_index) vertex: u32, @builtin(instance_index) 
 fn fs_glass_filter(input: GlassFilter) -> @location(0) vec4<f32> {
     let center = input.position.xy * GLASS_BLOCK;
     var sum = vec3<f32>(0.0);
-    for (var y = -2; y <= 2; y += 2) {
-        for (var x = -2; x <= 2; x += 2) {
-            sum += lens_sample(center + vec2<f32>(f32(x),f32(y)), input.extent);
+    for (var y = -2; y <= 3; y += 1) {
+        for (var x = -2; x <= 3; x += 1) {
+            // Bilinear pairs cover 12×12 pixels with a symmetric 1:2:3:3:2:1 tent.
+            let weight = f32((3-min(abs(x),abs(x-1)))*(3-min(abs(y),abs(y-1))));
+            sum += weight * lens_sample(center + 2.0*vec2<f32>(f32(x),f32(y)) - 1.0, input.extent);
         }
     }
-    return vec4<f32>(sum * (1.0/9.0), 1.0);
+    return vec4<f32>(sum * (1.0/144.0), 1.0);
 }
 
 // Pass the lens geometry once per vertex. In particular the WebGL2
@@ -666,7 +667,7 @@ fn fs_glass(input: Lens) -> @location(0) vec4<f32> {
     // bends the displaced image inward, reaching zero on the flat face.
     // A steep outer shoulder turns a passing edge back on itself in a
     // narrow band. Flatten the face well before it reaches the label.
-    let bevel = min(radius*0.68, 12.0*scale);
+    let bevel = min(radius*0.45, 7.5*scale);
     let slope = 1.0 - clamp(depth/max(bevel, 0.001), 0.0, 1.0);
     let edge = slope*slope;
     let sine = 0.995*smoothstep(0.12,1.0,slope);
@@ -685,32 +686,24 @@ fn fs_glass(input: Lens) -> @location(0) vec4<f32> {
         let highlight = (0.07 + 0.37*glint*glint)*lift*edge*edge;
         return blend_color(vec4<f32>(mix(scene,vec3<f32>(1.0),highlight),1.0),clamp(depth+0.5,0.,1.));
     }
-    // Magnify the face slightly. Near the shoulder, bend the backdrop
-    // sharply and narrow the sampling footprint so highlights survive
-    // the turn. The four bilinear footprints overlap across the face.
     let shoulder = 1.0 - smoothstep(0.0, bevel, depth);
-    // Vary magnification along the perimeter as well as across it.
-    // Straight lines then follow the pill at its ends and long edges.
-    let bound = vec2<f32>(18.0*scale);
-    let flare = clamp(centered * 0.075, -bound, bound);
-    let offset = centered * 0.036 + flare*shoulder + normal*bend*0.58;
-    let p = (input.position.xy - origin - offset) / GLASS_BLOCK;
-    let size = ceil(extent / GLASS_BLOCK);
-    let r = clamp(scale * 0.24, 0.37, 0.72) * (1.0 - 0.55*shoulder);
-    let d = vec2<f32>(r,-r);
-    let field = (lens_sample(p-d,size) + lens_sample(p+d,size) +
-                 lens_sample(p-d.xx,size) + lens_sample(p+d.xx,size)) * 0.25;
+    // The face stays registered to the scene. Refraction is normal to
+    // the curved lip, with no sideways shear along a straight edge.
+    let offset = normal * bend * 0.65 + centered * (0.012 + 0.016*shoulder);
+    let field = lens_sample((input.position.xy - origin - offset) / GLASS_BLOCK, ceil(extent / GLASS_BLOCK));
     let dark_ink = input.optics.y > 0.5;
     let luminance = dot(field,vec3<f32>(0.2126,0.7152,0.0722));
     let contrast = select(luminance,1.0-luminance,dark_ink);
-    // Adapt the face behind the ink, leaving the lip clear. Opposing
-    // specular arcs reveal the curvature even against a flat backdrop.
-    let glare = max(contrast - 0.12, 0.0) * (1.0 - 0.84*shoulder);
-    let body = mix(field,vec3<f32>(select(0.0,1.0,dark_ink)),glare/(0.58+glare));
-    let key = dot(normal,vec2<f32>(-0.46,-0.8879));
-    let rim = 1.0-smoothstep(0.0,1.35*scale,depth);
-    let sheen = (0.095 + 0.055*shoulder)*(1.0-smoothstep(0.06,0.52,luminance));
-    let reflection = sheen + (0.04 + 0.33*key*key)*rim + 0.055*max(key,0.0)*edge;
+    // Preserve chroma at the shoulder. Compress highlights behind white
+    // labels and deep shadows behind dark labels without a colored tint.
+    // Roll off bright detail monotonically so letters passing under the
+    // controls never become a second set of foreground labels.
+    let veil = (1.0 - 1.0/(1.0 + 1.74*contrast)) * (1.0 - 0.48*shoulder);
+    let body = mix(field,vec3<f32>(select(0.0,1.0,dark_ink)),veil);
+    let key = dot(normal,vec2<f32>(-0.38,-0.925));
+    let rim = 1.0-smoothstep(0.0,0.94*scale,depth);
+    let sheen = 0.085*(1.0-smoothstep(0.07,0.52,luminance));
+    let reflection = sheen + (0.055 + 0.32*key*key)*rim + 0.026*max(key,0.0)*shoulder;
     return blend_color(vec4<f32>(mix(body,vec3<f32>(1.0),reflection),1.),clamp(depth+0.5,0.,1.));
 }
 

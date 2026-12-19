@@ -69,12 +69,12 @@ pub(super) fn rim(radius: f32, ink: u32, selected: bool) -> gpui::Div {
         .inset_0()
         .rounded(px(radius))
         .border_1()
-        .border_color(rgba(edge | if selected { 52 } else { 16 }))
+        .border_color(rgba(edge | if selected { 27 } else { 10 }))
         .bg(linear_gradient(
             180.,
-            linear_color_stop(rgba(0xffffff00 | if selected { 57 } else { 9 }), 0.),
+            linear_color_stop(rgba(0xffffff00 | if selected { 36 } else { 6 }), 0.),
             linear_color_stop(
-                rgba(if selected { 0xffffff1a } else { 0xffffff00 }),
+                rgba(if selected { 0xffffff13 } else { 0xffffff00 }),
                 if selected { 1. } else { 0.18 },
             ),
         ))
@@ -199,26 +199,6 @@ pub(super) fn toggle(enabled: bool, ink: u32) -> gpui::Div {
 pub(super) fn chevron(ink: u32) -> gpui::Svg {
     gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#)
         .size(px(17.)).flex_none().text_color(rgba((ink<<8)|165))
-}
-
-// The specular edge follows scroll travel. This is evaluated only when
-// the scroll surface repaints and requires no separate animation clock.
-pub(super) fn moving_glass(radius: f32, ink: u32, offset: f32, cx: &App) -> gpui::Div {
-    let phase = if motion::reduced(cx) {
-        0.
-    } else {
-        (offset / 96.).sin()
-    };
-    // Keep the same lens at rest and during a pan. Swapping it at the
-    // first fractional offset makes the whole toolbar flash on contact.
-    navigation(radius, ink).child(
-        div()
-            .absolute()
-            .inset_0()
-            .rounded(px(radius))
-            .border_1()
-            .border_color(rgba(0xffffff00 | (32. + 20. * phase) as u32)),
-    )
 }
 
 // Fade the page only when content actually passes under floating controls.

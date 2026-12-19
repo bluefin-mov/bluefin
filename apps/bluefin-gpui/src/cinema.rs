@@ -614,10 +614,13 @@ impl Bluefin {
         t: &Tile,
         stage: Stage,
         detail: bool,
+        multiple: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let video = is_video(t);
         let separate = video && stage.width < 590.;
+        let on_home = !detail && self.home_root();
+        let carousel = on_home && (multiple || self.home_release().is_some());
         let visual = if youtube::is_release(t) && self.shelf == Shelf::Home {
             let image = self.release_art.get_or_init(|| {
                 cx.svg_renderer()
@@ -644,7 +647,10 @@ impl Bluefin {
             // Thumbnail encoders round dimensions to whole blocks. Keep
             // the reserved height for near-16:9 frames, including during
             // loading. The image itself always fits at its exact aspect.
-            if (ratio - 16. / 9.).abs() < 0.02 {
+            if (on_home && t.source == requests::SOURCE) || (ratio - 16. / 9.).abs() < 0.02 {
+                // Explore can return a poster, a title mark or a still.
+                // Reserve the same space while it loads so an arriving
+                // cover cannot shift every shelf during a swipe.
                 f.art_height = (f.art_width * 9. / 16.).round();
             } else if ratio > 1. {
                 f.art_height = (f.art_width / ratio).round();
@@ -684,7 +690,6 @@ impl Bluefin {
         };
         let has_source = source_action(t);
         let action = primary(t);
-        let on_home = !detail && self.home_root();
         let resume = on_home && home::continuing(t);
         let listing = on_home && (action == Action::Open || t.source == requests::SOURCE);
         let label = match action {
@@ -885,7 +890,11 @@ impl Bluefin {
                 max_h,
             )
         } else {
-            let (title_size, line) = frame.title(display_title, lines, cx);
+            let mut title_frame = frame;
+            if split {
+                title_frame.copy_width = frame.art_width * 0.52 - 2. * stage.bleed.max(12.);
+            }
+            let (title_size, line) = title_frame.title(display_title, lines, cx);
             overlay_text(
                 display_title.to_owned(),
                 title_size,
@@ -906,6 +915,7 @@ impl Bluefin {
             };
             let mut layer = banner(w, frame.art_height, inset.max(12.))
                 .when(split, |d| d.bg(rgb(NAVY)).justify_center())
+                .when(split && carousel, |d| d.pb(px(48.)))
                 .child(heading.take().unwrap());
             if !summary.is_empty() && summary != meta && frame.art_height >= 165. {
                 let size = body_size * 0.94;
@@ -1021,7 +1031,6 @@ impl Bluefin {
         } else {
             height - visible + (visible * 0.084).clamp(16., 68.)
         };
-        let carousel = on_home && (self.home_release().is_some() || self.results().len() > 1);
         let progress = resume.then(|| material::progress(t)).flatten();
         let context = if resume {
             Some(home::label(t))
@@ -1058,7 +1067,9 @@ impl Bluefin {
             ))
             .when(carousel, |d| {
                 let mut controls = div().absolute()
-                    .when(separate || !video && stage.stacked, |d| d.top(px(((frame.art_height - 44.) * 0.5).max(0.))).left(px(5.)).right(px(5.)).justify_between())
+                    .when(split, |d| d.left(px(stage.bleed.max(12.))).top(px(frame.art_height - 52.))
+                        .rounded_full().when(self.preferences.glass, |d| d.child(material::glass(1000., SILVER, false))))
+                    .when(!split && (separate || !video && stage.stacked), |d| d.top(px(((frame.art_height - 44.) * 0.5).max(0.))).left(px(5.)).right(px(5.)).justify_between())
                     .when(!separate && (video || !stage.stacked), |d| d.bottom(px(arrow_bottom)).right(px(inset))
                         .rounded_full().when(!self.preferences.glass,|d| d.bg(rgba((NAVY<<8)|161))).px_1()
                         .when(self.preferences.glass, |d| d.child(material::glass(1000., SILVER, false))))
@@ -1067,7 +1078,7 @@ impl Bluefin {
                     controls = controls.child(div().id(id).size(px(44.)).flex().items_center()
                         .justify_center().rounded_full().cursor_pointer()
                         .relative()
-                        .when(separate || !video && stage.stacked, |d| d.child(div().absolute().inset(px(5.)).rounded_full()
+                        .when(!split && (separate || !video && stage.stacked), |d| d.child(div().absolute().inset(px(5.)).rounded_full()
                             .when(self.preferences.glass,|d| d.child(material::rim(1000., SILVER, false)))
                             .when(!self.preferences.glass,|d| d.bg(rgba((NAVY<<8)|123)))))
                         .hover(|d| d.bg(rgba(0xffffff18)))
@@ -1189,7 +1200,7 @@ impl Bluefin {
             .gap_4()
             .when(!stage.full_screen, |d| d.p_2().px(px(stage.bleed.max(8.))))
             .when_some(insets, |d, (start, end)| d.pt(start + px(8.)).pb(end))
-            .child(self.feature_card(tile, stage, true, cx));
+            .child(self.feature_card(tile, stage, true, false, cx));
         let mut meta = div().flex().flex_wrap().items_center().gap_3().child(
             self.button("close-detail", "‹ Back", ink)
                 .on_click(cx.listener(|this, _, _, cx| {

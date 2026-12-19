@@ -164,13 +164,19 @@ impl Bluefin {
         let positions = lines.clone();
         let grip=div().size(px(44.)).flex_none().cursor_grab().flex().items_center().justify_center()
             .child(gpui::svg().size(px(21.)).text_color(rgba((ink<<8)|180)).data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1" stroke="black" stroke-width="3.6" stroke-linecap="round"/></svg>"#))
-            .relative().child(gpui::canvas(move|bounds,_,_|positions[index].1.set(bounds.center().y),
-                move|bounds,_,w,_|{
+            .relative().child(gpui::canvas(move|bounds,w,_|{
+                    positions[index].1.set(bounds.center().y);
+                    w.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
+                },
+                move|bounds,grip,w,_|{
                     let clip=w.content_mask().bounds;
                     if !active && !bounds.intersects(&clip){return}
                     let pointer=move |contact:Option<u64>,phase:TouchPhase,point:Point<Pixels>,w:&mut Window,cx:&mut App|{
                         if phase==TouchPhase::Started {
-                            if !bounds.contains(&point)||!clip.contains(&point){return}
+                            // A shelf can scroll beneath a floating bar. Its
+                            // grip must only acquire a visible contact. Once
+                            // acquired, a drag may continue outside the grip.
+                            if !bounds.contains(&point)||!grip.is_hovered_at(point,w){return}
                         }
                         let handled=owner.update(cx,|ui,cx|{
                             if ui.shelf!=page{return false}

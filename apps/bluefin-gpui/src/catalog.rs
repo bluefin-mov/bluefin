@@ -174,11 +174,13 @@ impl Availability {
         } else {
             self.source_enabled(&t.source)
         }) && (t.countries.is_empty() || t.countries.contains(&self.country))
-            && !self.hidden.contains(&t.id)
-            && !self.hidden.contains(&format!("{}|{}", t.source, t.id))
-            && t.parent.as_ref().is_none_or(|parent| {
-                !self.hidden.contains(parent)
-                    && !self.hidden.contains(&format!("{}|{}", t.source, parent))
+            && (self.hidden.is_empty() || {
+                let visible = |id: &str| {
+                    !self.hidden.iter().any(|key| {
+                        key == id || key.strip_prefix(&t.source).and_then(|s| s.strip_prefix('|')) == Some(id)
+                    })
+                };
+                visible(&t.id) && t.parent.as_deref().is_none_or(visible)
             })
     }
     #[cfg(any(test, target_family = "wasm"))]

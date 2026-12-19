@@ -18,23 +18,59 @@ async function trusted(bytes, manifest) {
   return 'sha256-' + btoa(String.fromCharCode(...hash)) === manifest.digest
 }
 
+// Some browser sessions acknowledge Cache.put but lose the entry on
+// navigation. Switch stores only after observing a miss after a write.
+// Keep a single public binary, never a serialized module or profile.
+let useDatabase = false
+function playerRecord(record) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open(cacheName, 1)
+    open.onupgradeneeded = () => open.result.createObjectStore('binary')
+    open.onerror = open.onblocked = () => reject(Error('Storage unavailable'))
+    open.onsuccess = () => {
+      const db = open.result
+      try {
+        const tx = db.transaction('binary', record ? 'readwrite' : 'readonly')
+        const store = tx.objectStore('binary')
+        const request = record ? store.put(record, 'current') : store.get('current')
+        tx.oncomplete = () => resolve(request.result)
+        tx.onabort = () => reject(Error('Storage interrupted'))
+      } catch (error) { reject(error) }
+      finally { db.close() }
+    }
+  })
+}
+
 async function cached(manifest) {
-  const entry = await (await caches.open(cacheName)).match(cacheKey)
-  if (!entry) return
-  const digest = entry.headers.get('X-Bluefin-Digest')
+  let entry
+  try { entry = await (await caches.open(cacheName)).match(cacheKey) } catch {}
+  let record
+  if (!entry) {
+    if (!localStorage.getItem(cacheName)) return
+    useDatabase = true
+    record = await playerRecord()
+    if (!(record?.bytes instanceof Uint8Array)) return
+  }
+  const digest = entry ? entry.headers.get('X-Bluefin-Digest') : record.digest
   const source = [manifest, manifest.delta?.base].find(m => m && (digest === m.digest || digest === m.raw))
   if (!source) return
   const raw = digest === source.raw
   const size = raw ? source.unpacked : source.size
-  const bytes = await receive(entry, size)
+  const bytes = entry ? await receive(entry, size) : record.bytes
   if (await trusted(bytes, {size,digest})) return {bytes, raw, source}
 }
 
 async function remember(bytes, digest) {
-  const cache = await caches.open(cacheName)
-  await cache.put(cacheKey, new Response(bytes, {
-    headers: { 'X-Bluefin-Digest':digest, 'Content-Type':'application/octet-stream' }
-  }))
+  if (!useDatabase) {
+    try {
+      const cache = await caches.open(cacheName)
+      await cache.put(cacheKey, new Response(bytes, {
+        headers: { 'X-Bluefin-Digest':digest, 'Content-Type':'application/octet-stream' }
+      }))
+    } catch { useDatabase = true }
+  }
+  if (useDatabase) await playerRecord({bytes, digest})
+  try { localStorage.setItem(cacheName, '1') } catch {}
 }
 
 function inflate(bytes, size) {
@@ -121,6 +157,7 @@ async function binary(manifest, signal, progress, retry) {
       }), 12000)
       const bytes = await receive(response, manifest.size, progress)
       if (!await timed(trusted(bytes, manifest), 5000)) throw Error('Invalid binary')
+      signal.throwIfAborted()
       void remember(bytes, manifest.digest).catch(() => {})
       return {bytes,raw:false}
     } catch (error) {
@@ -141,7 +178,7 @@ async function compile({bytes,raw:unpacked}, size) {
     try {
       return await timed(WebAssembly.compileStreaming(new Response(decompress(), {
         headers: { 'Content-Type':'application/wasm' }
-      })), 8500)
+      })), 1800)
     } catch {
       // A streaming implementation may reject or stall on a constructed
       // response. Give the byte API a fresh decoder and a bounded wait.
@@ -167,37 +204,51 @@ async function windowReady() {
   }
 }
 
-export async function launch(manifest, ui, retry) {
+// Only public code is prepared while the passkey prompt is up. Importing the
+// bindings does not instantiate Wasm. The profile owner alone calls launch.
+export function prepare(manifest, retry = false) {
   const session = new AbortController()
-  const step = (name, detail) => {
-    session.signal.throwIfAborted()
-    ui.stage(name, detail)
-  }
   let stage = 'download'
-  let initialized = false
-  try {
-    step('download', 'Checking this device…')
-    const [bindings, bytes] = await Promise.all([
-      timed(import('./bluefin_gpui.js'), 20000).catch(error => {
-        stage = 'interface'
-        throw error
-      }),
-      timed(binary(manifest, session.signal, (received, total, attempt) => {
-        if (!session.signal.aborted) ui.progress(received, total, attempt)
-      }, retry), 120000)
-    ])
+  let transfer, report
+  const update = (bytes, total, attempt) => {
+    const percent = Math.floor(100 * bytes / total)
+    if (transfer?.percent === percent && transfer.total === total && bytes) return
+    transfer = {bytes, total, percent, attempt}
+    report?.(stage, transfer)
+  }
+  const bindings = timed(import('./bluefin_gpui.js'), 20000).catch(error => {
+    stage = 'interface'
+    throw error
+  })
+  const player = timed(binary(manifest, session.signal, update, retry), 120000).then(bytes => {
+    session.signal.throwIfAborted()
     stage = 'compile'
-    step(stage, 'Preparing the player…')
-    const module = await compile(bytes, manifest.unpacked)
-    stage = 'graphics'
-    step(stage, 'Starting graphics and controls…')
-    initialized = true
-    await timed(bindings.default({module_or_path:module}), 15000)
-    await windowReady()
-    return {ready:true}
-  } catch {
-    return {ready:false, stage, reload:initialized || stage === 'interface'}
-  } finally {
+    transfer = undefined
+    report?.(stage)
+    return compile(bytes, manifest.unpacked)
+  })
+  // A cancelled or slow ceremony may outlive either promise.
+  const prepared = Promise.all([bindings, player]).catch(() => {
     session.abort()
+    return null
+  })
+  return {
+    cancel: () => session.abort(),
+    async launch(onProgress) {
+      report = onProgress
+      report(stage, transfer)
+      const result = await prepared
+      report = undefined
+      if (!result) return {ready:false, stage, reload:stage === 'interface'}
+      onProgress('graphics')
+      try {
+        const [glue, module] = result
+        await timed(glue.default({module_or_path:module}), 15000)
+        await windowReady()
+        return {ready:true}
+      } catch {
+        return {ready:false, stage:'graphics', reload:true}
+      }
+    }
   }
 }

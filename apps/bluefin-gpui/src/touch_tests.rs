@@ -12,6 +12,21 @@ impl Phone {
     fn new() -> Self {
         Self::at(390., 844.)
     }
+    // Tests for the bundled player and its info button require the
+    // playable Movies row on screen, as when public catalogs are off.
+    fn local() -> Self {
+        let mut p = Self::new();
+        p.window
+            .update(&mut p.app, |r, _, cx| {
+                for source in ["wikimedia", public_search::apple::BOOKS] {
+                    r.preferences.sources.insert(source.into(), false);
+                }
+                r.changed(cx);
+            })
+            .unwrap();
+        p.draw();
+        p
+    }
     fn at(width: f32, height: f32) -> Self {
         let mut app = HeadlessAppContext::new(gpui_platform::bench_text_system());
         let window = app
@@ -74,7 +89,19 @@ impl Phone {
     fn offsets(&mut self) -> (f32, f32) {
         self.read(|r| {
             (
-                r.rails.handle("Movies").offset().x.into(),
+                r.rails
+                    .handle(
+                        if r.home.discoveries.iter().any(|t| {
+                            t.shelf == Shelf::Movies && home::Home::allowed(t, &r.preferences)
+                        }) {
+                            "Explore movies"
+                        } else {
+                            "Movies"
+                        },
+                    )
+                    .offset()
+                    .x
+                    .into(),
                 r.scroll.offset().y.into(),
             )
         })
@@ -85,7 +112,7 @@ impl Phone {
 fn phone_swipes_have_one_owner_and_navigation_accepts_the_first_tap() {
     let mut p = Phone::new();
     let generation = p.read(|r| r.data_passes);
-    let rect = p.read(|r| r.rails.handle("Movies").bounds());
+    let rect = p.read(|r| r.rails.handle("Explore movies").bounds());
     let y = f32::from(rect.origin.y) + 38.;
     assert!((100.0..760.).contains(&y), "movies at {rect:?}");
     p.input(TouchPhase::Started, 260., y);
@@ -107,6 +134,64 @@ fn phone_swipes_have_one_owner_and_navigation_accepts_the_first_tap() {
 }
 
 #[test]
+fn home_shows_all_explore_shelves_before_network_and_keeps_them_stable() {
+    let mut phone = Phone::new();
+    phone
+        .window
+        .update(&mut phone.app, |ui, _, _| {
+            ui.feature_index = 16383;
+            let expected = [
+                ("Explore movies", Shelf::Movies),
+                ("Explore TV shows", Shelf::Series),
+                ("Explore music", Shelf::Music),
+                ("Explore books", Shelf::Books),
+                ("Explore audiobooks", Shelf::Audiobooks),
+                ("Explore podcasts", Shelf::Podcasts),
+            ];
+            let covers = |ui: &Bluefin| {
+                let rows = ui.results();
+                let groups = ui.grouped(&rows);
+                for (i, (name, shelf)) in expected.iter().enumerate() {
+                    assert_eq!(groups[i].0, *name);
+                    assert!(groups[i].1.len() >= 6);
+                    assert!(
+                        groups[i]
+                            .1
+                            .iter()
+                            .all(|t| t.shelf == *shelf && t.preview.is_some())
+                    );
+                }
+                groups[0].1.iter().map(|t| t.id.clone()).collect::<Vec<_>>()
+            };
+            let first = covers(ui);
+            let mut addition = ui
+                .home
+                .discoveries
+                .iter()
+                .find(|t| t.shelf == Shelf::Movies)
+                .unwrap()
+                .clone();
+            addition.id = "another-public-movie".into();
+            ui.home.discoveries.push(addition);
+            let updated = covers(ui);
+            assert_eq!(&updated[..first.len()], first);
+            assert_eq!(updated.len(), first.len() + 1);
+            for turn in 1..=8 {
+                if turn % 4 == 0 {
+                    continue;
+                }
+                ui.feature_index = turn;
+                let hero = ui.feature(&ui.results()).unwrap();
+                assert!(matches!(
+                    hero.source.as_str(),
+                    requests::SOURCE | public_search::apple::BOOKS
+                ));
+            }
+        })
+        .unwrap();
+}
+
+#[test]
 fn home_recycles_distant_shelves_without_changing_scroll_or_shortcut_targets() {
     let mut p = Phone::new();
     p.draw();
@@ -114,7 +199,7 @@ fn home_recycles_distant_shelves_without_changing_scroll_or_shortcut_targets() {
         (
             r.scroll.clone(),
             r.home.shortcuts.clone(),
-            r.rails.handle("Movies"),
+            r.rails.handle("Explore movies"),
         )
     });
     let page = scroll.max_offset().y;
@@ -194,7 +279,7 @@ fn floating_menu_takes_the_first_tap_during_a_vertical_fling() {
 #[test]
 fn cancelling_a_touch_never_opens_a_card() {
     let mut p = Phone::new();
-    let y = p.read(|r| f32::from(r.rails.handle("Movies").bounds().origin.y) + 45.);
+    let y = p.read(|r| f32::from(r.rails.handle("Explore movies").bounds().origin.y) + 45.);
     p.input(TouchPhase::Started, 92., y);
     p.input(TouchPhase::Cancelled, 92., y);
     assert!(p.read(|r| r.player.is_none() && r.detail.is_none()));
@@ -202,7 +287,7 @@ fn cancelling_a_touch_never_opens_a_card() {
 
 #[test]
 fn late_art_does_not_move_a_card_or_reset_its_scroll_position() {
-    let mut p = Phone::new();
+    let mut p = Phone::local();
     let bounds = p.read(|r| r.rails.handle("Movies").bounds());
     let y = f32::from(bounds.origin.y) + 42.;
     p.input(TouchPhase::Started, 210., y);
@@ -236,7 +321,7 @@ fn only_visible_cards_and_neighbors_are_built_for_large_rails() {
 
 #[test]
 fn info_target_opens_details_without_starting_playback() {
-    let mut p = Phone::new();
+    let mut p = Phone::local();
     let bounds = p.read(|r| r.rails.handle("Movies").bounds());
     p.tap(
         f32::from(bounds.origin.x) + 120.,
@@ -317,6 +402,7 @@ fn tv_returns_to_hero_and_menu_from_distant_columns_and_restores_choice() {
     p.window
         .update(&mut p.app, |r, _, cx| {
             r.television = true;
+            r.home.discoveries.clear(); // This fixture constructs its own 18-title row.
             r.preferences.top_bar = true;
             r.in_menu = true;
             let movie = r
@@ -586,7 +672,7 @@ fn music_shuffle_does_not_trap_remote_or_override_explicit_selection() {
 }
 
 fn library_phone(count: usize, all: bool) -> Phone {
-    let mut p = Phone::new();
+    let mut p = Phone::local();
     p.window
         .update(&mut p.app, |root, _, cx| {
             let sample = root
@@ -613,6 +699,41 @@ fn library_phone(count: usize, all: bool) -> Phone {
         })
         .unwrap();
     p
+}
+
+#[test]
+fn a_shelf_grip_behind_the_home_tab_cannot_capture_its_tap() {
+    let mut p = library_phone(150, false);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            // Keep the synthetic collections separate from the single
+            // bundled Films row and avoid polling a real library.
+            for tile in &mut ui.library.rows {
+                tile.category = "Movie".into();
+            }
+            ui.shelf = Shelf::Movies;
+            ui.reset_scroll();
+            cx.notify();
+        })
+        .unwrap();
+    p.draw();
+    p.draw();
+    let (scroll, row) = p.read(|ui| {
+        let groups = ui.display_groups(&ui.results());
+        let row = groups
+            .iter()
+            .map(|(name, _)| ui.rails.handle(name))
+            .find(|r| r.bounds().origin.y > px(860.))
+            .expect("a shelf below the fold");
+        (ui.scroll.clone(), row)
+    });
+    // The grab handle is centered 23 points above the 11 point gap.
+    scroll.set_offset(point(px(0.), px(836.) - row.bounds().origin.y));
+    p.draw();
+    p.draw();
+    assert!((row.bounds().origin.y - px(836.)).abs() < px(2.));
+    p.tap(44., 802.);
+    assert_eq!(p.read(|ui| ui.shelf), Shelf::Home);
 }
 
 #[test]
@@ -738,7 +859,7 @@ fn home_rotation_includes_the_official_release_without_a_catalog_row() {
 
 #[test]
 fn first_tap_after_a_sheet_claims_an_existing_touch_still_works() {
-    let mut phone = Phone::new();
+    let mut phone = Phone::local();
     let bounds = phone.read(|ui| ui.rails.handle("Movies").bounds());
     let x = f32::from(bounds.origin.x) + 120.;
     let y = f32::from(bounds.origin.y + bounds.size.height) - 22.;

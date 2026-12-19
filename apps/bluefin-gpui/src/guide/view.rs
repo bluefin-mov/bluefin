@@ -236,12 +236,7 @@ impl Bluefin {
             .when(!self.preferences.glass, |d| d.bg(grid.tint(21)))
             .relative()
             .when(self.preferences.glass, |d| {
-                d.child(material::moving_glass(
-                    1000.,
-                    grid.ink,
-                    -f32::from(self.guide.scroll.offset().y),
-                    cx,
-                ))
+                d.child(material::navigation(1000., grid.ink))
             })
             .child(button("earlier", "").on_click(step(-1)))
             .child(button("now", "Live").on_click(step(0)))
@@ -1140,7 +1135,7 @@ impl Bluefin {
                             .cursor_pointer()
                             .occlude()
                             .when(self.preferences.glass, |d| {
-                                d.child(material::moving_glass(24., SILVER, offset, cx))
+                                d.child(material::navigation(24., SILVER))
                             })
                             .child("Now")
                             .on_click(cx.listener(|ui, _, w, cx| {
