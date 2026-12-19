@@ -23,10 +23,10 @@ func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Boo
 }
 
 @_cdecl("bluefin_tv_play")
-@MainActor func playPublicStream(_ raw: UnsafePointer<CChar>) -> Bool {
+@MainActor func playPublicStream(_ raw: UnsafePointer<CChar>, _ movie: Bool) -> Bool {
     guard let url = URL(string: String(cString: raw)), url.scheme == "https",
           url.host != nil, url.user == nil, url.password == nil else { return false }
-    return GPUITelevision.shared.play(url)
+    return GPUITelevision.shared.play(url, movie: movie)
 }
 
 @_silgen_name("bluefin_gpui_refresh") private func refreshWindow(_ reset: Bool)
@@ -380,16 +380,20 @@ struct GPUITelevisionRoot: View {
         #endif
     }
 
-    private var playback: AVPlayerViewController?
+    private var playback: UIViewController?
+    private var publicPlayer: AVPlayer?
     private var status: NSKeyValueObservation?
     private var completion: NSObjectProtocol?
 
-    func play(_ url: URL) -> Bool {
+    func play(_ url: URL, movie: Bool) -> Bool {
         guard let root = surface?.rootViewController, root.presentedViewController == nil,
               playback == nil else { return false }
         let item = AVPlayerItem(url: url)
-        let controller = AVPlayerViewController()
-        controller.player = AVPlayer(playerItem: item)
+        let player = AVPlayer(playerItem: item)
+        publicPlayer = player
+        let controller = UIHostingController(rootView: RoomPlayer(player: player, movie: movie, close: { [weak self] in
+            self?.playback?.dismiss(animated: true)
+        }))
         controller.modalPresentationStyle = .fullScreen
         playback = controller
         remote.setActive(false)
@@ -410,7 +414,7 @@ struct GPUITelevisionRoot: View {
                 controller.present(alert, animated: true)
             }
         }
-        root.present(controller, animated: true) { controller.player?.play() }
+        root.present(controller, animated: true)
         return true
     }
 
@@ -443,7 +447,8 @@ struct GPUITelevisionRoot: View {
         }
         if let controller = playback {
             guard controller.presentingViewController == nil else { return }
-            controller.player?.pause()
+            publicPlayer?.pause()
+            publicPlayer = nil
             if let completion { NotificationCenter.default.removeObserver(completion) }
             completion = nil
             status = nil

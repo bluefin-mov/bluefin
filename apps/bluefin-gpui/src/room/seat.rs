@@ -2,34 +2,6 @@
 //! aperture at the bezel. The crown of a convex tube sits closer to the
 //! viewer than its rim, so the rim sets the bounds of the fixed picture.
 use super::*;
-const SCREENS: [[f32; 4]; space::TELEVISIONS.len()] = [
-    [575., 351., 354., 199.],
-    [532., 285., 536., 301.],
-    [378., 221., 844., 475.],
-    [532., 285., 536., 301.],
-    [532., 285., 536., 301.],
-    [508., 269., 584., 329.],
-    [539., 235., 522., 294.],
-    [542., 237., 516., 290.],
-    [546., 241., 508., 286.],
-    [561., 254., 478., 269.],
-    [447., 252., 706., 397.],
-];
-
-const UPRIGHT: [[f32; 4]; space::TELEVISIONS.len()] = [
-    [158., 769., 388., 218.],
-    [111., 696., 587., 331.],
-    [66., 747., 678., 382.],
-    [111., 696., 587., 331.],
-    [111., 696., 587., 331.],
-    [86., 680., 638., 359.],
-    [119., 644., 570., 322.],
-    [123., 646., 563., 318.],
-    [127., 649., 557., 314.],
-    [143., 663., 524., 295.],
-    [32., 668., 746., 419.],
-];
-
 type View = (usize, bool);
 #[derive(Default)]
 pub(super) struct Seat {
@@ -78,28 +50,10 @@ impl Bluefin {
             f32::from(viewport.size.height),
         );
         let portrait = width < height * 0.85;
-        let (iw, ih, [x, y, w, h]) = if portrait {
-            (810., 1755., UPRIGHT[index])
-        } else {
-            (1600., 900., SCREENS[index])
-        };
-        let enlarged = host::television::expanded(&video);
-        let scale = if enlarged {
-            (width / w).min(height / h) * 0.985
-        } else {
-            (width / iw)
-                .max(height / ih)
-                .min(width * 0.94 / w)
-                .min(height * 0.87 / h)
-        };
-        // Keep the entire aperture visible, recentering an off-axis CRT only
-        // as far as the frame allows. Never stretch the room to fill a gap.
-        let origin = |edge: f32, span: f32, image: f32, focus: f32| {
-            let remaining = span - image * scale;
-            edge + (span * 0.5 - focus * scale).clamp(remaining.min(0.), remaining.max(0.))
-        };
-        let left = origin(f32::from(viewport.left()), width, iw, x + w * 0.5);
-        let top = origin(f32::from(viewport.top()), height, ih, y + h * 0.5);
+        let ([left, top, iw, ih, scale], [x, y, w, h]) =
+            space::catalog::fixed(index, width, height, host::television::expanded(&video));
+        let left = left + f32::from(viewport.left());
+        let top = top + f32::from(viewport.top());
         let mut base = div()
             .size_full()
             .relative()

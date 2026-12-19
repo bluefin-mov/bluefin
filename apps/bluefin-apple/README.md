@@ -28,7 +28,7 @@ every device. Older 32-bit iOS hardware and Apple TV generations without tvOS
 cannot run these targets. Simulator success cannot qualify hardware decoding,
 HDR output, AirPlay, PiP, or Siri Remote behavior on a physical Apple TV.
 
-## Optional shared GPUI interface
+## Shared GPUI interface
 
 The iOS, iPadOS and Mac Catalyst apps can present the same Rust GPUI
 WebAssembly release as the browser. From this directory, stage the contents
@@ -53,6 +53,32 @@ To open GPUI at launch on iPhone or iPad, append
 interface** returns to the native library for the rest of that session.
 Without the bundle, Bluefin opens the native library directly. The same flag
 selects the shared surface in the separate Metal TV build.
+
+### Shared video rooms
+
+Stage the player before generating either Apple project. The GPUI iPhone and
+Apple TV builds link the same Rust mesh builder, WGSL shaders, lights, camera
+and fixed seat layout that the browser uses. AVFoundation remains responsible
+for decoding and progress. Core Video supplies a Metal texture for each new
+frame. A fixed seat uses the same decoder while the first pipeline compiles
+or when a stream does not expose a texture.
+
+Build the room library for the same target as the Apple core. Pass its
+absolute path as `BLUEFIN_ROOM_LIB` to `xcodebuild`. For example, run
+`tools/build-rooms.sh aarch64-apple-ios-sim` with the matching Rust target
+installed. For Apple TV use `aarch64-apple-tvos` or
+`aarch64-apple-tvos-sim` with nightly Rust and its rust-src component.
+Use the GPUI TV project with the matching `BLUEFIN_TV_GPUI_LIB`.
+Rebuild both Apple libraries after changes to the TV playback interface.
+
+For release checks, start a local episode and a movie. Confirm moving video
+in Den and Penthouse respectively, then switch rooms without a timeline
+jump. Test Native and return, minimize and restore on iPhone, and Back to
+the TV catalog. On a Siri Remote, swipe to look around, hold Select and
+swipe vertically to zoom, then release and swipe to look around again.
+On a button remote, select Zoom, press Up or Down, and select again to
+keep that magnification. Run `GPUIRemoteInputTests` for drag cancellation,
+click handling, and bounds.
 
 To reopen GPUI, choose **Settings → Experimental → Open Bluefin GPUI**. In a release
 with the **Bluefin Connect** action, tap it to open the native Connect sheet

@@ -11,6 +11,7 @@ use std::{
 };
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlVideoElement};
+mod ambient;
 mod camera;
 mod geometry;
 mod gpu;
@@ -23,19 +24,8 @@ mod show;
 mod voice;
 mod xr;
 
-pub(super) const TELEVISIONS: [&str; 11] = [
-    "Den",
-    "Hi-Fi · Flat screen",
-    "Theater",
-    "Hi-Fi · Wide",
-    "Studio loft",
-    "Parlor · CRT",
-    "Den · Pioneer",
-    "Parlor · Console",
-    "Loft · Space age",
-    "Hi-Fi · Aurora",
-    "Penthouse",
-];
+pub(super) mod catalog;
+pub(super) use catalog::TELEVISIONS;
 enum Command {
     Ready,
     Restore,
@@ -75,16 +65,7 @@ impl Interior {
                 Some(None)
             }
         };
-        let plate = cabinets::resource(
-            [
-                "moon-print.webp",
-                "parlor-360.webp",
-                "loft-360.webp",
-                "cinema-360.webp",
-                "auditorium-360.webp",
-                "oled-360.webp",
-            ][id],
-        );
+        let plate = cabinets::resource(catalog::PLATES[id]);
         let (plate, sky, still, vintage, lunar, bay) = futures_util::join!(
             plate,
             optional(
@@ -193,61 +174,26 @@ impl Scene {
         } else {
             0.
         };
-        let mut sky = if id == 5 {
-            // Recheck UTC at presentation, including the first frame after
-            // waking a suspended tab. Keep orbit math out of the frame loop.
-            let (last, cached) = self.manhattan.get();
-            let tick = now.floor() as i64;
-            if tick == last {
-                cached
-            } else {
-                let updated = geometry::sky::new_york(now);
-                self.manhattan.set((tick, updated));
-                updated
-            }
-        } else {
-            let mut local = [0.; geometry::sky::WORDS];
-            local[..8].copy_from_slice(&self.daylight.get());
-            local[9] = -1.;
-            local[11] = 0.0045;
-            local[28..32].fill(1.);
-            local[40..43].fill(1.);
-            local[43] = local[5];
-            local[68..72].fill(1.);
-            local
-        };
+        let mut flame = [0.; 8];
         if id == 5 {
             let clock = motion::now();
             let start = self.ignition.get().unwrap_or_else(|| {
                 self.ignition.set(Some(clock));
                 clock
             });
-            let flame = geometry::wick::burn((clock - start) * 0.001, self.reduced);
-            sky[60..68].copy_from_slice(&flame);
+            flame = geometry::wick::burn((clock - start) * 0.001, self.reduced);
             if flame[3] == 0. {
                 self.wick_visible.set(false);
             }
         }
-        if matches!(id, 2 | 5) {
-            // Common period of the 1024 s water cycle and both beacon
-            // intervals (2 s red, 1.5 s white). Reserve -1 for steady lamps.
-            sky[24] = if self.reduced {
-                -1.
-            } else {
-                now.rem_euclid(3072.) as f32
-            };
-            if id == 5 {
-                let seconds = sky[24].max(0.).rem_euclid(1024.);
-                let (fleet, lamps) = sky[72..].split_at_mut(geometry::marine::PASSAGES.len() * 4);
-                for (i, ship) in geometry::marine::PASSAGES.iter().enumerate() {
-                    fleet[4 * i..4 * i + 4].copy_from_slice(&ship.pose(seconds));
-                    lamps[4 * i..4 * i + 4].copy_from_slice(&ship.lamps);
-                }
-            }
-            sky[25] = sky[23];
-            sky[26] = geometry::sky::lighting_hour(now);
-        }
-        sky
+        ambient::uniforms(
+            id,
+            now,
+            self.daylight.get(),
+            &self.manhattan,
+            self.reduced,
+            flame,
+        )
     }
     fn button(&self, key: &str) -> Option<web_sys::Element> {
         self.root
@@ -363,8 +309,8 @@ impl Scene {
         !self.walk_mode.get() && self.xr.borrow().is_none() && self.party.borrow().is_none()
     }
     fn room_id(&self) -> usize {
-        if self.screen && self.kind.get() == 10 {
-            5
+        if self.screen {
+            catalog::television_room(self.kind.get())
         } else {
             geometry::era(self.screen, self.kind.get())
         }

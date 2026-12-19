@@ -1,8 +1,11 @@
 //! The room owns a transient presentation surface, sharing GPUI's validated
 //! adapter, device and queue. No second adapter request or CPU video staging.
 use super::*;
+#[cfg(not(target_family = "wasm"))]
+use super::{WgpuContext, g};
 use crate::turntable::{depth, texture};
 use g::util::DeviceExt;
+#[cfg(target_family = "wasm")]
 use gpui_wgpu::{WgpuContext, overlay, wgpu as g};
 
 pub struct Pass {
@@ -10,6 +13,7 @@ pub struct Pass {
     surface: g::Surface<'static>,
     config: g::SurfaceConfiguration,
     pipeline: g::RenderPipeline,
+    #[cfg(target_family = "wasm")]
     optics: lens::Optics,
     uniform: g::Buffer,
     sampler: g::Sampler,
@@ -62,6 +66,7 @@ fn image_view(ctx: &WgpuContext, pixels: &image::RgbaImage) -> g::TextureView {
 }
 const UNIFORM_BYTES: usize = (136 + geometry::sky::WORDS) * 4;
 impl Pass {
+    #[cfg(target_family = "wasm")]
     pub async fn new(
         canvas: &HtmlCanvasElement,
         source: &[u8],
@@ -70,7 +75,6 @@ impl Pass {
     ) -> Option<Self> {
         let ctx = overlay::shared()?;
         let kit = geometry::Kit::read(source)?;
-        let d = &ctx.device;
         // Probe on a disposable surface. The real canvas is still unbound
         // if validation fails and the compatibility renderer takes over.
         let probe = canvas
@@ -83,6 +87,18 @@ impl Pass {
             .instance
             .create_surface(g::SurfaceTarget::Canvas(probe))
             .ok()?;
+        Self::build(ctx, test, &kit, tv, canvas, album).await
+    }
+
+    pub(super) async fn build(
+        ctx: WgpuContext,
+        test: g::Surface<'static>,
+        kit: &geometry::Kit<'_>,
+        tv: &[u8],
+        #[cfg(target_family = "wasm")] canvas: &HtmlCanvasElement,
+        #[cfg(target_family = "wasm")] album: Option<&RenderImage>,
+    ) -> Option<Self> {
+        let d = &ctx.device;
         let cap = test.get_capabilities(&ctx.adapter);
         let format = cap.formats.into_iter().find(|t| {
             matches!(
@@ -92,8 +108,11 @@ impl Pass {
         })?;
         let mut config = test.get_default_config(&ctx.adapter, 1, 1)?;
         config.format = format;
-        config.usage |= g::TextureUsages::COPY_SRC;
-        config.alpha_mode = g::CompositeAlphaMode::PreMultiplied;
+        #[cfg(target_family = "wasm")]
+        {
+            config.usage |= g::TextureUsages::COPY_SRC;
+            config.alpha_mode = g::CompositeAlphaMode::PreMultiplied;
+        }
         let validation = d.push_error_scope(g::ErrorFilter::Validation);
         let memory = d.push_error_scope(g::ErrorFilter::OutOfMemory);
         let shader = d.create_shader_module(g::ShaderModuleDescriptor {
@@ -163,16 +182,23 @@ impl Pass {
         });
         let mut maps = Vec::with_capacity(12);
         for unit in 0..11 {
-            let img = render::pixels(unit, &kit, tv, album).ok()?;
+            #[cfg(target_family = "wasm")]
+            let img = render::pixels(unit, kit, tv, album).ok()?;
+            #[cfg(not(target_family = "wasm"))]
+            let img = pixels(unit, kit, tv)?;
             maps.push(image_view(&ctx, &img));
         }
         maps.push(allocate(&ctx, 12, 5, true));
+        #[cfg(target_family = "wasm")]
         let optics = lens::Optics::new(d, format);
         let memory = memory.pop();
         let validation = validation.pop();
         if memory.await.is_some() || validation.await.is_some() || ctx.device_lost() {
             return None;
         }
+        #[cfg(not(target_family = "wasm"))]
+        let surface = test;
+        #[cfg(target_family = "wasm")]
         let surface = ctx
             .instance
             .create_surface(g::SurfaceTarget::Canvas(canvas.clone()))
@@ -182,6 +208,7 @@ impl Pass {
             surface,
             config,
             pipeline,
+            #[cfg(target_family = "wasm")]
             optics,
             uniform,
             sampler,
@@ -231,11 +258,13 @@ impl Pass {
         self.maps[unit] = image_view(&self.ctx, img);
         self.group = None;
     }
+    #[cfg(target_family = "wasm")]
     pub fn can_sample(&self, v: &HtmlVideoElement) -> bool {
         let lim = self.ctx.device.limits().max_texture_dimension_2d;
         (v.current_src().starts_with("blob:") || v.cross_origin().is_some())
             && v.video_width().max(v.video_height()) <= lim
     }
+    #[cfg(target_family = "wasm")]
     pub fn upload(&mut self, v: &HtmlVideoElement, mix: f32) {
         self.blend = Some(mix);
         let (w, h) = (v.video_width(), v.video_height());
@@ -262,6 +291,14 @@ impl Pass {
             movie.size(),
         );
     }
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn movie(&mut self, movie: g::Texture, mix: f32) {
+        self.maps[4] = movie.create_view(&Default::default());
+        self.blend = Some(mix);
+        self.source = None;
+        self.group = None;
+    }
+
     pub fn draw(
         &mut self,
         s: &Scene,
@@ -269,7 +306,7 @@ impl Pass {
         camera: &camera::Camera,
         picture: bool,
         people: &[Option<[f32; 3]>; party::COUNT],
-    ) {
+    ) -> bool {
         let d = &self.ctx.device;
         let q = &self.ctx.queue;
         if self.depth.is_none() || self.config.width != w || self.config.height != h {
@@ -283,7 +320,7 @@ impl Pass {
             g::CurrentSurfaceTexture::Success(f) | g::CurrentSurfaceTexture::Suboptimal(f) => f,
             _ => {
                 self.depth = None;
-                return;
+                return false;
             }
         };
         let color = frame.texture.create_view(&Default::default());
@@ -331,6 +368,9 @@ impl Pass {
             self.feet
         };
         values[40..44].copy_from_slice(&mount);
+        #[cfg(not(target_family = "wasm"))]
+        let composite = false;
+        #[cfg(target_family = "wasm")]
         let composite = s.root.has_attribute("data-composite");
         values[44..48].copy_from_slice(&[
             5. + s.room_id() as f32,
@@ -351,7 +391,7 @@ impl Pass {
                 values[52 + 4 * i..56 + 4 * i].copy_from_slice(&[x, z, yaw, 1.]);
             }
         }
-        values[72..76].copy_from_slice(&render::aperture(self.plane, s));
+        values[72..76].copy_from_slice(&camera::aperture(self.plane, s.room_id()));
         let mut bytes = [0u8; UNIFORM_BYTES];
         let [u, v] = s.raster_scale();
         for (slot, v) in bytes
@@ -431,7 +471,7 @@ impl Pass {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &*group, &[]);
-            let Some(mesh) = &self.mesh else { return };
+            let Some(mesh) = &self.mesh else { return false };
             pass.set_vertex_buffer(0, mesh.slice(..));
             let [split, actor, count] = self.bounds;
             pass.draw(split..actor, 1..2);
@@ -465,9 +505,11 @@ impl Pass {
                 }
             }
         }
+        #[cfg(target_family = "wasm")]
         self.optics
             .composite(s, d, &self.sampler, &frame.texture, &color, &mut encoder);
         q.submit([encoder.finish()]);
         frame.present();
+        true
     }
 }

@@ -4,6 +4,49 @@ import XCTest
 @testable import BluefinTV
 
 final class GPUIRemoteInputTests: XCTestCase {
+    func testRoomSelectDragIsMomentaryAndPreservesTheLensOnRelease() {
+        var camera = RoomCamera()
+        camera.pan(60, -45, span: 600)
+        let before = camera
+        camera.beginSelect()
+        camera.pan(70, -75, span: 600)
+        let partial = camera.zoom
+        XCTAssertGreaterThan(partial, 1)
+        camera.pan(30, -40, span: 600)
+        XCTAssertGreaterThan(camera.zoom, partial)
+        XCTAssertEqual(camera.yaw, before.yaw)
+        XCTAssertEqual(camera.pitch, before.pitch)
+        XCTAssertFalse(camera.endSelect(), "Dragging must not also activate a control")
+        let zoom = camera.zoom
+        camera.pan(0, 40, span: 600)
+        XCTAssertEqual(camera.zoom, zoom)
+        XCTAssertNotEqual(camera.pitch, before.pitch)
+        camera.beginSelect()
+        camera.pan(0, 115, span: 600)
+        XCTAssertFalse(camera.endSelect())
+        XCTAssertEqual(camera.zoom, 1, accuracy: 0.0001)
+    }
+
+    func testRoomClickCancelAndButtonOnlyRemote() {
+        var camera = RoomCamera()
+        camera.beginSelect()
+        XCTAssertTrue(camera.endSelect())
+        camera.beginSelect()
+        XCTAssertFalse(camera.endSelect(cancelled: true))
+        XCTAssertFalse(camera.holding)
+        camera.buttonZoom = true
+        camera.pan(0, -40, span: 510)
+        let first = camera.zoom
+        XCTAssertGreaterThan(first, 1)
+        camera.pan(0, 40, span: 510)
+        XCTAssertEqual(camera.zoom, 1, accuracy: 0.0001)
+        XCTAssertEqual(camera.pitch, 0)
+        camera.buttonZoom = false
+        camera.pan(0, -40, span: 510)
+        XCTAssertGreaterThan(camera.pitch, 0)
+        XCTAssertEqual(camera.zoom, 1, accuracy: 0.0001)
+    }
+
     func testEachSwipeMovesOnceEvenIfItContinuesOrReverses() {
         var pan = GPUIRemotePan()
         let motions: [(CGPoint, GPUIRemoteKey)] = [

@@ -53,7 +53,10 @@ struct PublicPlaybackProgress {
     @Published private(set) var libraryProblem: String?
     @Published var error: String?
     @Published var playbackNotice: String?
-    @Published var playback: PlaybackController?
+    @Published var roomMinimized = false
+    @Published var playback: PlaybackController? {
+        didSet { if oldValue !== playback { roomMinimized = false } }
+    }
     @Published var startingPlayback = false
     enum StartFailure: String { case network, source, busy }
     private(set) var startFailure: StartFailure?

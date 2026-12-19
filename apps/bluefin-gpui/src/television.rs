@@ -108,13 +108,13 @@ pub extern "C" fn bluefin_gpui_press(code: i32) -> bool {
     })
 }
 
-pub(super) fn play(url: &str) -> Result<(), String> {
+pub(super) fn play(url: &str, movie: bool) -> Result<(), String> {
     unsafe extern "C" {
-        fn bluefin_tv_play(url: *const std::ffi::c_char) -> bool;
+        fn bluefin_tv_play(url: *const std::ffi::c_char, movie: bool) -> bool;
     }
     let url = std::ffi::CString::new(url).map_err(|_| "Invalid stream URL")?;
     // The main-thread host copies the string during this synchronous call.
-    if unsafe { bluefin_tv_play(url.as_ptr()) } {
+    if unsafe { bluefin_tv_play(url.as_ptr(), movie) } {
         Ok(())
     } else {
         Err("This video could not be opened in the TV player.".into())

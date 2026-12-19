@@ -1,0 +1,593 @@
+//! Metal host for Bluefin's WebGPU rooms. AVFoundation supplies a read-only
+//! texture on the same GPU. No media address or authentication crosses the ABI.
+#![allow(dead_code)]
+use chrono::{Datelike, Timelike};
+use std::{cell::Cell, path::PathBuf};
+use wgpu as g;
+
+#[path = "../src/space/ambient.rs"]
+mod ambient;
+#[path = "../src/space/pack.rs"]
+mod cabinets;
+#[path = "../src/space/camera.rs"]
+mod camera;
+#[path = "../src/space/catalog.rs"]
+mod catalog;
+#[path = "../src/space/geometry.rs"]
+mod geometry;
+#[path = "../src/space/gpu.rs"]
+mod gpu;
+#[path = "../src/space/lounge.rs"]
+mod lounge;
+#[path = "../src/space/show.rs"]
+mod show;
+#[path = "../src/space/targets.rs"]
+mod turntable;
+mod party {
+    pub const COUNT: usize = 5;
+}
+#[path = "../src/space/foot.rs"]
+mod room;
+
+#[derive(Clone)]
+struct WgpuContext {
+    adapter: g::Adapter,
+    device: g::Device,
+    queue: g::Queue,
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl WgpuContext {
+    fn device_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+fn decode(bytes: &[u8]) -> Option<image::RgbaImage> {
+    let r = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::WebP);
+    let (w, h) = r.into_dimensions().ok()?;
+    if w.max(h) > 2048 {
+        return None;
+    }
+    Some(
+        image::load_from_memory_with_format(bytes, image::ImageFormat::WebP)
+            .ok()?
+            .into_rgba8(),
+    )
+}
+fn pixels(unit: usize, kit: &geometry::Kit, tv: &[u8]) -> Option<image::RgbaImage> {
+    decode(match unit {
+        0 => kit.texture,
+        1 => kit.weave,
+        6 => kit.irradiance,
+        7 => kit.timber,
+        8 => kit.hardware,
+        2 if !tv.is_empty() => {
+            let n = u32::from_le_bytes(tv.get(4..8)?.try_into().ok()?) as usize;
+            tv.get(n.checked_add(8)?..)?
+        }
+        _ => {
+            return Some(image::RgbaImage::from_pixel(
+                1,
+                1,
+                image::Rgba([5, 10, 12, 255]),
+            ));
+        }
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Frame {
+    time: f64,
+    utc: f64,
+    duration: f64,
+    seconds: f64,
+    width: u32,
+    height: u32,
+    video_w: u32,
+    video_h: u32,
+    kind: u32,
+    flags: u32,
+    offset: i32,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    light: f32,
+    gain: f32,
+    rate: f32,
+}
+struct Scene {
+    frame: Frame,
+    controls_changed: Cell<bool>,
+    spin: Cell<f32>,
+    curve: Cell<bool>,
+    lines: Cell<bool>,
+    manhattan: Cell<(i64, geometry::sky::Uniforms)>,
+    site: Option<[f32; 2]>,
+    start: f64,
+    curtains: show::Curtains,
+}
+impl Scene {
+    fn room_id(&self) -> usize {
+        catalog::television_room(self.frame.kind as usize)
+    }
+    fn reduced(&self) -> bool {
+        self.frame.flags & 4 != 0
+    }
+    fn theater(&self) -> bool {
+        self.frame.kind == 2
+    }
+    fn backlight(&self) -> bool {
+        true
+    }
+    fn meter(&self) -> f32 {
+        self.frame.gain * 2.
+    }
+    fn phase(&self) -> show::Phase {
+        show::phase(
+            self.frame.duration,
+            self.frame.seconds,
+            self.frame.flags & 16 != 0,
+            None,
+            self.frame.flags & 32 != 0,
+        )
+    }
+    fn show_cues(&self) -> [f32; 4] {
+        let [open, shutter] = self
+            .curtains
+            .position(self.frame.time * 1000., self.reduced());
+        [
+            open,
+            shutter,
+            if self.phase() == show::Phase::Feature {
+                0.
+            } else {
+                1.
+            },
+            0.,
+        ]
+    }
+    fn lighting(&self) -> [f32; 4] {
+        let mut level = self.frame.light;
+        if level < 0. {
+            let elapsed = (self.frame.time - self.start) as f32;
+            level = match self.phase() {
+                show::Phase::End => 1.,
+                show::Phase::Credits => 0.24,
+                _ if self.reduced() => 0.,
+                _ => (1. - elapsed / 2.2).clamp(0., 1.),
+            }
+        }
+        [1., 0.69, 0.41, level]
+    }
+    fn raster_scale(&self) -> [f32; 2] {
+        if self.frame.kind != 0 {
+            return [1.; 2];
+        }
+        use geometry::PictureFit::*;
+        let fit = match self.frame.flags >> 8 {
+            1 => Zoom,
+            2 => Stretch,
+            _ => Original,
+        };
+        fit.scale(self.frame.video_w, self.frame.video_h)
+    }
+    fn sky_uniforms(&self) -> geometry::sky::Uniforms {
+        let f = self.frame;
+        let now = chrono::DateTime::from_timestamp(f.utc as i64 + i64::from(f.offset) * 60, 0)
+            .unwrap_or_default();
+        let daylight = geometry::sun(
+            now.ordinal(),
+            if now.date_naive().leap_year() {
+                366
+            } else {
+                365
+            },
+            (now.hour() * 60 + now.minute()) as i32,
+            f.offset,
+            self.site,
+        );
+        ambient::uniforms(
+            self.room_id(),
+            f.utc,
+            daylight,
+            &self.manhattan,
+            self.reduced(),
+            geometry::wick::burn(f.time - self.start, self.reduced()),
+        )
+    }
+}
+
+pub struct Player {
+    ctx: WgpuContext,
+    pass: gpu::Pass,
+    scene: Scene,
+    path: PathBuf,
+    source: Vec<u8>,
+    current: Option<(u32, u32)>,
+    plane: [f32; 5],
+    last: f64,
+    surface_frame: Option<g::Texture>,
+    #[cfg(target_vendor = "apple")]
+    lease: Option<Lease>,
+}
+
+impl Player {
+    fn select(&mut self, f: Frame) -> Option<()> {
+        let ratio = f.video_w as f32 / f.video_h as f32;
+        let key = (f.kind, if f.kind == 0 { 0 } else { ratio.to_bits() });
+        if self.current == Some(key) {
+            return Some(());
+        }
+        let id = catalog::television_room(f.kind as usize);
+        let read = |name: &str| std::fs::read(self.path.join(name)).ok();
+        let kit = geometry::Kit::read(&self.source)?;
+        let tv = if id == 0 {
+            read("heritage.bin")?
+        } else {
+            vec![]
+        };
+        let mesh = geometry::Mesh::build(
+            &kit,
+            f.kind as usize,
+            true,
+            if id == 4 {
+                ratio
+            } else {
+                ratio.clamp(0.38, 3.5)
+            },
+            false,
+            &tv,
+            id,
+        )?;
+        if self.current.map(|v| v.0) != Some(f.kind) {
+            if id == 0 {
+                self.pass.replace(2, &pixels(2, &kit, &tv)?);
+            }
+            self.pass.replace(5, &decode(&read(catalog::PLATES[id])?)?);
+            if matches!(id, 0 | 2 | 5) {
+                let mut sky = decode(&read(if id == 0 {
+                    "coast.webp"
+                } else {
+                    "waterfront.webp"
+                })?)?;
+                if id == 5 {
+                    geometry::sky::install_surface(&mut sky, read("lunar.bin").as_deref());
+                }
+                self.pass.replace(9, &sky);
+            }
+            if matches!(id, 0 | 5) {
+                self.pass.replace(
+                    10,
+                    &decode(&read(if id == 0 {
+                        "textiles.webp"
+                    } else {
+                        "still-life.webp"
+                    })?)?,
+                );
+            }
+            self.scene.start = f.time;
+            self.scene.curtains = show::Curtains {
+                at: f.time * 1000.,
+                ..Default::default()
+            };
+        }
+        self.plane = mesh.plane;
+        self.pass.geometry(&mesh);
+        self.current = Some(key);
+        Some(())
+    }
+
+    fn present(&mut self, f: Frame) -> bool {
+        if self.surface_frame.is_none() || self.select(f).is_none() {
+            return false;
+        }
+        let s = &mut self.scene;
+        s.frame = f;
+        s.curve.set(f.flags & 1 != 0);
+        s.lines.set(f.flags & 2 != 0);
+        s.curtains = s
+            .curtains
+            .change(f.time * 1000., s.phase() == show::Phase::End);
+        let aspect = f.width as f32 / f.height as f32;
+        let mut camera = camera::Camera::new(
+            s.room_id(),
+            geometry::seat(s.room_id()),
+            [f.yaw, f.pitch],
+            aspect,
+            f.zoom,
+            true,
+            self.plane,
+        );
+        if f.flags & 8 != 0 {
+            camera.focus(
+                self.plane,
+                aspect,
+                f.zoom,
+                if f.kind == 0 { 0.92 } else { 0.985 },
+            );
+        }
+        self.pass
+            .draw(s, [f.width, f.height], &camera, true, &[None; party::COUNT])
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+mod metal {
+    use super::*;
+    use objc2::rc::Retained;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::{
+        ffi::{CStr, c_char, c_void},
+        path::Path,
+    };
+
+    // Keep the Core Video wrapper alive until Metal has finished using its
+    // IOSurface, including when a new picture arrives before GPU completion.
+    unsafe extern "C" {
+        fn CFRetain(value: *const c_void) -> *const c_void;
+        fn CFRelease(value: *const c_void);
+    }
+    pub(super) struct Lease(*const c_void);
+    // Core Foundation retain/release are thread-safe. The wrapper is immutable.
+    unsafe impl Send for Lease {}
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) }
+        }
+    }
+
+    async unsafe fn create(layer: *mut c_void, path: &Path, zone: &str) -> Option<Player> {
+        let source = std::fs::read(path.join("furnishings.bin")).ok()?;
+        let kit = geometry::Kit::read(&source)?;
+        let instance = g::Instance::new(g::InstanceDescriptor::new_without_display_handle());
+        // The Swift host owns this CAMetalLayer for the entire renderer lifetime.
+        let surface = unsafe {
+            instance.create_surface_unsafe(g::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+        }
+        .ok()?;
+        let adapter = instance
+            .request_adapter(&g::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        let (device, queue) = adapter
+            .request_device(&g::DeviceDescriptor {
+                // Apple family GPUs can expose 15 inter-stage locations. The
+                // room packs material and batch into one flat pair on all GPUs.
+                required_limits: g::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits())
+                    .using_alignment(adapter.limits()),
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
+        let ctx = WgpuContext {
+            device,
+            queue,
+            adapter,
+            lost,
+        };
+        let pass = gpu::Pass::build(ctx.clone(), surface, &kit, &[]).await?;
+        let scene = Scene {
+            frame: Frame::default(),
+            controls_changed: Cell::new(true),
+            spin: Cell::new(0.),
+            curve: Cell::new(true),
+            lines: Cell::new(true),
+            manhattan: Cell::new((i64::MIN, [0.; geometry::sky::WORDS])),
+            site: geometry::zone(zone),
+            start: 0.,
+            curtains: Default::default(),
+        };
+        Some(Player {
+            ctx,
+            pass,
+            scene,
+            path: path.into(),
+            source,
+            current: None,
+            plane: [0.; 5],
+            last: -1.,
+            surface_frame: None,
+            lease: None,
+        })
+    }
+
+    /// # Safety
+    /// Pass a live CAMetalLayer, a bundle folder and a time zone as C strings.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bluefin_room_create(
+        layer: *mut c_void,
+        path: *const c_char,
+        zone: *const c_char,
+    ) -> *mut Player {
+        if layer.is_null() || path.is_null() || zone.is_null() {
+            return std::ptr::null_mut();
+        }
+        let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+        let zone = unsafe { CStr::from_ptr(zone) }.to_string_lossy();
+        pollster::block_on(unsafe { create(layer, Path::new(path.as_ref()), &zone) })
+            .map_or(std::ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
+    }
+
+    /// # Safety
+    /// A unique live renderer, its frame parameters, and either a matching
+    /// Core Video BGRA8 Metal texture and owner, or two nulls for redraw.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bluefin_room_draw(
+        player: *mut Player,
+        frame: *const Frame,
+        texture: *mut c_void,
+        owner: *const c_void,
+    ) -> bool {
+        let (Some(p), Some(&f)) = (unsafe { player.as_mut() }, unsafe { frame.as_ref() }) else {
+            return false;
+        };
+        if f.kind as usize >= catalog::TELEVISIONS.len()
+            || p.ctx.device_lost()
+            || [f.width, f.height, f.video_w, f.video_h]
+                .iter()
+                .any(|v| *v == 0 || *v > p.ctx.device.limits().max_texture_dimension_2d)
+        {
+            return false;
+        }
+        if !texture.is_null() {
+            if owner.is_null() {
+                return false;
+            }
+            let format = g::TextureFormat::Bgra8Unorm;
+            let size = g::Extent3d {
+                width: f.video_w,
+                height: f.video_h,
+                depth_or_array_layers: 1,
+            };
+            let Some(raw) = (unsafe { Retained::retain(texture.cast()) }) else {
+                return false;
+            };
+            let hal = unsafe {
+                g::hal::metal::Device::texture_from_raw(
+                    raw,
+                    format,
+                    objc2_metal::MTLTextureType::Type2D,
+                    1,
+                    1,
+                    size.into(),
+                )
+            };
+            let video = unsafe {
+                p.ctx.device.create_texture_from_hal::<g::hal::api::Metal>(
+                    hal,
+                    &g::TextureDescriptor {
+                        label: Some("Decoded frame"),
+                        size,
+                        format,
+                        usage: g::TextureUsages::TEXTURE_BINDING,
+                        dimension: g::TextureDimension::D2,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        view_formats: &[],
+                    },
+                )
+            };
+            let mix = show::light_mix(p.last, f.seconds, f.rate == 0., f.rate as f64);
+            p.last = f.seconds;
+            p.pass.movie(video.clone(), mix);
+            p.surface_frame = Some(video);
+            if let Some(old) = p.lease.replace(Lease(unsafe { CFRetain(owner) })) {
+                p.ctx.queue.on_submitted_work_done(move || drop(old));
+            }
+        }
+        p.present(f)
+    }
+    /// # Safety
+    /// The host calls this once on the serial render queue, after its last draw.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bluefin_room_destroy(player: *mut Player) {
+        if !player.is_null() {
+            let mut p = unsafe { Box::from_raw(player) };
+            if let Some(last) = p.lease.take() {
+                p.ctx.queue.on_submitted_work_done(move || drop(last));
+            }
+            let _ = p.ctx.device.poll(g::PollType::wait_indefinitely());
+        }
+    }
+}
+#[cfg(target_vendor = "apple")]
+use metal::Lease;
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Seat {
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bluefin_room_seat(kind: u32, width: f32, height: f32, enlarged: bool) -> Seat {
+    if kind as usize >= catalog::TELEVISIONS.len()
+        || !(width > 0. && height > 0.)
+        || !width.is_finite()
+        || !height.is_finite()
+    {
+        return Seat::default();
+    }
+    let ([left, top, iw, ih, s], [x, y, w, h]) =
+        catalog::fixed(kind as usize, width, height, enlarged);
+    Seat {
+        left,
+        top,
+        width: iw * s,
+        height: ih * s,
+        x: left + x * s,
+        y: top + y * s,
+        w: w * s,
+        h: h * s,
+    }
+}
+#[repr(C)]
+pub struct Label {
+    bytes: *const u8,
+    len: usize,
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn bluefin_room_label(kind: u32) -> Label {
+    let label = catalog::TELEVISIONS
+        .get(kind as usize)
+        .copied()
+        .unwrap_or_default();
+    Label {
+        bytes: label.as_ptr(),
+        len: label.len(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_selection_has_an_in_bounds_screen_and_shared_name() {
+        for kind in 0..catalog::TELEVISIONS.len() as u32 {
+            assert!(bluefin_room_label(kind).len > 0);
+            for (width, height) in [(390., 844.), (1920., 1080.), (1024., 768.)] {
+                let r = bluefin_room_seat(kind, width, height, false);
+                assert!(
+                    r.w > 0.
+                        && r.h > 0.
+                        && r.x >= 0.
+                        && r.y >= 0.
+                        && r.x + r.w <= width
+                        && r.y + r.h <= height
+                );
+            }
+        }
+    }
+    #[test]
+    fn room_shader_fits_apple_family_limits() {
+        let shader = include_str!("../src/space/interior.wgsl");
+        let outputs = shader
+            .split("struct Vertex {")
+            .nth(1)
+            .unwrap()
+            .split('}')
+            .next()
+            .unwrap();
+        let limit = g::Limits::downlevel_defaults().max_inter_stage_shader_variables;
+        for var in outputs.split("@location(").skip(1) {
+            assert!(var.split(')').next().unwrap().parse::<u32>().unwrap() < limit);
+        }
+    }
+}
