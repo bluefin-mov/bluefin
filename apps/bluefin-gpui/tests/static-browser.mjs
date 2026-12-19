@@ -195,7 +195,20 @@ try {
       await page.mouse.wheel(0,-400)
       await page.waitForTimeout(450)
     }
-    assert.equal(await page.locator('input[type=file], #open-file').count(), 0)
+    // Recovery can select encrypted files before unlock. A media file
+    // chooser must never be reachable from the locked profile.
+    assert.equal(await page.locator('input[type=file]:not(#backup-file), #open-file').count(), 0)
+    assert.equal(await page.locator('#backup-file[hidden]').count(), 1)
+    assert.equal(await page.locator('#backup-file').getAttribute('accept'), '.bluefin,application/octet-stream')
+    assert(await page.isVisible('#restore'))
+    await page.locator('#backup-file').setInputFiles({
+      name:'invalid.bluefin',mimeType:'application/octet-stream',buffer:Buffer.from('invalid')
+    })
+    await page.waitForFunction(()=>document.querySelector('#notice').textContent.includes('backup'))
+    assert(!await page.isVisible('body > canvas'))
+    assert(await page.evaluate(()=>!globalThis.bluefinConnectStorage && !localStorage.getItem('bluefin.browser.v1')))
+    await page.reload()
+    await page.waitForFunction(()=>!document.querySelector('#unlock').disabled)
     assert.equal(await page.locator('#existing').isVisible(), true)
     if (process.env.BLUEFIN_QA_CAPTURE) {
       for (const [width,height,mode] of [[1280,800,'dark'], [1280,800,'light'], [390,844,'dark'],[844,390,'dark'],[320,568,'light']]) {

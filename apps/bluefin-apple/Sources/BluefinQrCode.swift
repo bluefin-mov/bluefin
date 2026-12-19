@@ -20,8 +20,11 @@ struct BluefinQrCode: View {
     @State private var problem: String?
     @State private var retry = UUID()
     @State private var enlarged = false
-    @State private var sharing = false
-    @State private var sharedPng: Data?
+    private enum Share: Int, Identifiable {
+        case link, code, image
+        var id: Int { rawValue }
+    }
+    @State private var share: Share?
     @State private var copyMessage: String?
 
     private struct RenderKey: Hashable {
@@ -60,11 +63,9 @@ struct BluefinQrCode: View {
 
     #if !os(tvOS)
     @ViewBuilder private func shareInvitation(_ text: String) -> some View {
-        if let link = Self.browserInvitation(text) {
-            ShareLink(item: link) { Label("Share private link", systemImage: "square.and.arrow.up") }
-            if let code = displayCode {
-                ShareLink(item: code) { Label("Share code", systemImage: "number") }
-            }
+        if Self.browserInvitation(text) != nil {
+            Button("Share private link") { share = .link }
+            if displayCode != nil { Button("Share code") { share = .code } }
         }
     }
     #endif
@@ -123,7 +124,7 @@ struct BluefinQrCode: View {
                     Menu {
                         shareInvitation(text)
                         Button("Enlarge QR code") { enlarged = true }
-                        Button("Share QR image") { sharedPng = image.png; sharing = true }
+                        Button("Share QR image") { share = .image }
                         Button("Copy QR image") { copyImage(image.png) }
                         Button("Copy invitation link") { copyText(Self.browserInvitation(text)?.absoluteString ?? text, message: "Invitation link copied.") }
                     } label: { Label("QR options", systemImage: "ellipsis.circle") }
@@ -134,7 +135,7 @@ struct BluefinQrCode: View {
                     Button("Enlarge QR code") { enlarged = true }
                     #if !os(tvOS)
                     shareInvitation(text)
-                    Button("Share QR image") { sharedPng = image.png; sharing = true }
+                    Button("Share QR image") { share = .image }
                     Button("Copy QR image") { copyImage(image.png) }
                     #endif
                 }
@@ -158,16 +159,22 @@ struct BluefinQrCode: View {
             else { image = nil; renderedKey = nil; problem = nil; copyMessage = nil }
         }
         .onChange(of: text) { _ in
-            enlarged = false; sharing = false; sharedPng = nil
+            enlarged = false; share = nil
         }
         .sheet(isPresented: $enlarged) {
             expandedCode
         }
         #if !os(tvOS)
-        .sheet(isPresented: $sharing) {
-            if let sharedPng { BluefinQrShare(png: sharedPng) }
+        .sheet(item: $share) { choice in
+            switch choice {
+            case .link:
+                if let text, let link = Self.browserInvitation(text) { BluefinQrShare(item: link) }
+            case .code:
+                if let code = displayCode { BluefinQrShare(item: code) }
+            case .image:
+                if let image = currentImage { BluefinQrShare(item: BluefinQrPngShareItem(png: image.png)) }
+            }
         }
-        .onChange(of: sharing) { shown in if !shown { sharedPng = nil } }
         #endif
     }
 
@@ -289,9 +296,9 @@ struct BluefinQrCode: View {
 }
 
 private struct BluefinQrShare: UIViewControllerRepresentable {
-    let png: Data
+    let item: Any
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [BluefinQrPngShareItem(png: png)], applicationActivities: nil)
+        UIActivityViewController(activityItems: [item], applicationActivities: nil)
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
