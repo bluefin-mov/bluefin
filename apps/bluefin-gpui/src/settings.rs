@@ -77,6 +77,8 @@ enum Op {
     Pair,
     Issue,
     ToggleQr,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    CopyPrivateLink,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     CopyCode,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -203,6 +205,8 @@ pub struct Settings {
     servers: Vec<plex::Server>,
     plex_label: String,
     pub pairing: pairing::Pairing,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    copy_private_link: bool,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     web_pair: web_pair::Browser,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -750,6 +754,12 @@ impl Settings {
                             }
                             rows.push(Row::action("Copy invitation link", "", Op::CopyInvitation));
                         }
+                        #[cfg(any(
+                            target_os = "linux",
+                            target_os = "macos",
+                            target_os = "windows"
+                        ))]
+                        rows.push(Row::action("Copy private link", "", Op::CopyPrivateLink));
                     }
                     rows.push(Row::action("Stop sharing this code", "", Op::Hide));
                 } else if v.expired {
@@ -763,16 +773,12 @@ impl Settings {
                 } else {
                     let code = &self.pairing.code;
                     rows.push(Row::action(
-                        "Show my QR code",
+                        "Invite a device",
                         "Single use · 30 min",
                         Op::Issue,
                     ));
                     rows.push(Row::action(
-                        if cfg!(all(target_family = "wasm", feature = "static-site")) {
-                            "Enter code or link"
-                        } else {
-                            "Enter a code"
-                        },
+                        "Code or invitation link",
                         if code.len() > 32 || code.contains(':') || code.contains('/') {
                             "Invitation ready"
                         } else if code.is_empty() {
@@ -1132,6 +1138,23 @@ impl Bluefin {
     }
     pub fn pairing_tick(&mut self, _w: &Window, cx: &mut Context<Self>) {
         let visible = self.shelf == Shelf::Settings && self.settings.page == Page::Pair;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if std::mem::take(&mut self.settings.copy_private_link) && visible {
+            let now = chrono::Utc::now().timestamp_millis() as u64;
+            if let Some(link) = self
+                .settings
+                .pairing
+                .view
+                .invitation
+                .as_ref()
+                .and_then(|invite| bluefin_universal::connect::private_device_link(invite, now))
+            {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                self.settings.note = "Link copied. Only share it with a device you trust.".into();
+            } else {
+                self.settings.note = "This invitation is no longer available.".into();
+            }
+        }
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         let restoring = self.settings.auto_connect;
         #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
@@ -1496,6 +1519,8 @@ impl Bluefin {
                     .unwrap_or(bluefin_universal::connect::DEFAULT_INVITE_SECONDS);
                 model.pairing.action(DeviceAction::Show(duration))
             }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Op::CopyPrivateLink => model.copy_private_link = true,
             Op::ToggleQr => model.pairing.expanded = !model.pairing.expanded,
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Op::CopyCode | Op::CopyInvitation => {

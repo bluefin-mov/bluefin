@@ -65,9 +65,14 @@
 	<string>Connect to the media server you choose on your home network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Dictate search words on this device or monitor your voice while singing. Bluefin does not save or transmit microphone audio.</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>mov.bluefin.app.connect-recovery</string>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>processing</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

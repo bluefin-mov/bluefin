@@ -36,6 +36,9 @@ struct RoomPlayer: View {
         self.close = close
         self.minimize = minimize
         self.compact = compact
+        #if os(tvOS)
+        _visible = State(initialValue: false)
+        #endif
         _options = State(initialValue: RoomSettings(kind: movie ? 10 : 0))
     }
     private enum Panel { case main, rooms, picture, lights }
@@ -85,6 +88,7 @@ struct RoomPlayer: View {
         activity += 1
     }
     private func select(_ kind: Int) {
+        if options.kind != kind { ready = nil }
         options.kind = kind
         center()
         open(.main)
@@ -151,24 +155,27 @@ struct RoomPlayer: View {
     private func press(_ key: UIPress.PressType, down: Bool, cancelled: Bool) {
         #if os(tvOS)
         if key == .select {
+            if visible {
+                if !down && !cancelled { run(focus) }
+                return
+            }
             if down { options.camera.beginSelect(); activity += 1; return }
             guard options.camera.endSelect(cancelled: cancelled) else { return }
             if options.camera.buttonZoom { options.camera.buttonZoom = false }
-            else if visible { run(focus) }
             else { open(.main) }
             return
         }
         guard down, !cancelled else { return }
         if key == .menu {
             if options.camera.buttonZoom { options.camera.buttonZoom = false }
-            else if visible && panel != .main { open(.main) }
+            else if visible { visible = false; panel = .main; focus = 0 }
             else { close() }
         } else if key == .playPause { toggle() }
         else if visible && !options.camera.holding {
             let n = actions.count
             let step = panel == .rooms ? 4 : 1
             let delta = key == .leftArrow ? -1 : key == .rightArrow ? 1 : key == .upArrow ? -step : step
-            focus = (focus + delta + n) % n
+            focus = min(n - 1, max(0, focus + delta))
             activity += 1
         } else {
             options.camera.pan(key == .leftArrow ? -40 : key == .rightArrow ? 40 : 0,
@@ -209,7 +216,7 @@ struct RoomPlayer: View {
     private var help: String {
         if panel == .lights { return "Room \(options.light < 0 ? "Auto" : "\(Int(options.light * 100))%")   ·   Screen \(Int(options.gain * 100))%" }
         if panel == .rooms { return "Rooms" }
-        return television ? "Swipe to look around   ·   Hold Select and swipe up or down to zoom" : "Drag to look around  ·  Pinch to zoom"
+        return television ? "Swipe to choose   ·   Press Back to look around" : "Drag to look around  ·  Pinch to zoom"
     }
     @ViewBuilder private var controls: some View {
         VStack(spacing: 10) {
@@ -247,6 +254,7 @@ struct RoomPlayer: View {
             Text(help).font(television ? .caption : .caption2).shadow(radius: 3)
             dock
         }
+        .accessibilityIdentifier("bluefinRoomControls")
         .frame(maxWidth: television ? 1440 : 640)
         .padding(television ? 38 : 12)
         .foregroundStyle(.white)
@@ -259,9 +267,14 @@ struct RoomPlayer: View {
                 pan: { dx,dy,span in
                     options.camera.pan(dx,dy,span:span)
                     if visible { visible = false }
-                }, pinch: { options.camera.magnify($0); visible = false }, tap: tap,
+                }, menuOpen: television && visible, pinch: { options.camera.magnify($0); visible = false }, tap: tap,
                 press: press, capture: !native).ignoresSafeArea()
-            if ready != true && !native {
+            if ready == nil && !native {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    ProgressView("Opening " + Self.name(options.kind)).tint(.white)
+                }.allowsHitTesting(false)
+            } else if ready == false && !native {
                 RoomSeat(player: player, kind: options.kind, enlarged: options.fill)
                     .ignoresSafeArea().allowsHitTesting(false)
             }
@@ -279,6 +292,11 @@ struct RoomPlayer: View {
             }
         }
         .animation(reduced ? nil : .easeOut(duration: 0.18), value: visible)
+        #if os(tvOS)
+        // Own Back at the presentation boundary, before the system dismisses
+        // a library fullScreenCover. UIKit handles only the other buttons.
+        .onExitCommand { press(.menu, down: true, cancelled: false) }
+        #endif
         .environment(\.colorScheme, .dark)
         .onAppear {
             options.reduced = reduced
@@ -302,6 +320,7 @@ struct RoomPlayer: View {
             if let progress { player.removeTimeObserver(progress); self.progress = nil }
         }
         .task(id: activity) {
+            guard !television else { return }
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             if !Task.isCancelled && !scrubbing && panel == .main && status == nil { visible = false }
         }

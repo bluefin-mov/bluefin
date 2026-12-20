@@ -95,6 +95,13 @@ internal data class DeviceLinkInvite(val code: String, val link: String, val han
         require(deviceLinkHex(handle) && expiresAtUnixMs > 0)
         require(manualCode == null || normalizeDeviceLinkManualCode(manualCode) != null)
     }
+    // Share the same capability as the QR. Its fragment stays out of the
+    // HTTP request and its origin never comes from a peer-supplied URL.
+    fun browserLink(now: Long): String? {
+        if (now >= expiresAtUnixMs || code.length > 8192 ||
+            !code.matches(Regex("MC1-[A-Z0-9-]+"))) return null
+        return "https://bluefin.mov/#bluefin-connect=" + code
+    }
     fun json() = JSONObject().put("code", code).put("link", link).put("handle", handle)
         .put("expiresAtUnixMs", expiresAtUnixMs).put("singleUse", true).put("intent", "deviceLink")
         .put("manualCode", manualCode)

@@ -1,9 +1,9 @@
 import SwiftUI
-#if os(iOS) && !targetEnvironment(macCatalyst)
+#if os(tvOS) || (os(iOS) && !targetEnvironment(macCatalyst))
 import BackgroundTasks
 import UIKit
 
-/// iOS owns scheduling after suspension. Intent and approvals remain in protected storage.
+/// The operating system owns scheduling after suspension. Intent and approvals remain in protected storage.
 @MainActor enum BluefinConnectBackground {
     private static let identifier = "mov.bluefin.app.connect-recovery"
     private static weak var store: LibraryStore?
@@ -63,8 +63,22 @@ import UIKit
     private static func recover(_ store: LibraryStore) async -> Bool {
         do {
             try Task.checkCancellation()
-            await BluefinDeviceLinks.shared.startMesh()
-            try await BluefinLibraryLinks.shared.performBackgroundPass(store: store)
+            guard !store.preview, !store.signingOut else { return false }
+            // Keep the lease while saved work is advancing. A single pass can
+            // return before the peer has seen its code or acknowledged a claim.
+            defer { BluefinLibraryLinks.shared.bind(store) }
+            var delay: UInt64 = 1
+            while BluefinDeviceLinks.shared.hasPendingConnection || BluefinLibraryLinks.shared.hasPendingWork {
+                try Task.checkCancellation()
+                guard !store.signingOut else { return false }
+                await BluefinDeviceLinks.shared.startMesh()
+                try Task.checkCancellation()
+                try await BluefinLibraryLinks.shared.performBackgroundPass(store: store)
+                if UIApplication.shared.applicationState == .active { break }
+                guard BluefinDeviceLinks.shared.hasPendingConnection || BluefinLibraryLinks.shared.hasPendingWork else { break }
+                try await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                delay = min(5, delay * 2)
+            }
             return true
         } catch { return false }
     }

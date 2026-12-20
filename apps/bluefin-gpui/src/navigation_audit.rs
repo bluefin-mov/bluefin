@@ -469,3 +469,25 @@ fn search_categories_follow_the_rendered_column_count() {
         a.page(Shelf::Podcasts);
     }
 }
+
+#[test]
+fn remote_reaches_both_home_tools_and_exits_without_activation() {
+    let mut audit = Audit::new(1920., 1080., false);
+    audit
+        .window
+        .update(&mut audit.app, |ui, _, _| {
+            ui.in_menu = true;
+            assert!(ui.remote_home_tool("up"));
+            assert_eq!(ui.home_tool, Some(Entry::Connect));
+            assert!(ui.remote_home_tool("left"));
+            assert_eq!(ui.home_tool, Some(Entry::Page(Shelf::Search)));
+            assert!(ui.remote_home_tool("down"));
+            assert!(ui.home_tool.is_none());
+            assert_eq!(ui.shelf, Shelf::Home);
+            assert!(ui.remote_home_tool("up"));
+            assert!(ui.remote_home_tool("enter"));
+            assert_eq!(ui.settings.title(), "bluefin Connect");
+            assert!(ui.home_tool.is_none());
+        })
+        .unwrap();
+}

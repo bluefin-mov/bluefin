@@ -5,6 +5,8 @@ import UIKit
 #endif
 
 enum BluefinConnectionCodeWindow: Int, CaseIterable {
+    case thirtySeconds = 30
+    case fiveMinutes = 300
     case fifteenMinutes = 900
     case thirtyMinutes = 1_800
     case oneHour = 3_600
@@ -17,6 +19,8 @@ enum BluefinConnectionCodeWindow: Int, CaseIterable {
 
     var title: String {
         switch self {
+        case .thirtySeconds: "30 seconds"
+        case .fiveMinutes: "5 minutes"
         case .fifteenMinutes: "15 minutes"
         case .thirtyMinutes: "30 minutes"
         case .oneHour: "1 hour"
@@ -116,6 +120,9 @@ struct MeshConnectionsView: View {
     @State private var updatingShare = false
     @State private var discardClaim = false
     @State private var managing = false
+    @State private var incoming = ""
+    @State private var shareLibrary = false
+    @State private var choosingExpiry = false
     private var identity: String { TrailersAccount.identity(store.session) }
 
     var body: some View {
@@ -153,6 +160,8 @@ struct MeshConnectionsView: View {
         .task(id: invitation?.handle) { await observe() }
         .task(id: invitation?.expiration) { await expire() }
         .onChange(of: store.accountContext) { _ in
+            incoming = ""
+            shareLibrary = false
             clearInvitation()
             inviteRequest = nil
             managing = false
@@ -160,6 +169,8 @@ struct MeshConnectionsView: View {
             inviteFailure = nil
         }
         .onDisappear {
+            incoming = ""
+            shareLibrary = false
             clearInvitation()
             inviteRequest = nil
         }
@@ -173,7 +184,7 @@ struct MeshConnectionsView: View {
                     .font(.largeTitle.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 HStack(alignment: .top, spacing: 56) {
-                    inviteControl.frame(maxWidth: 610, maxHeight: .infinity, alignment: .top)
+                    inviteControl.frame(maxWidth: 548, maxHeight: .infinity, alignment: .top)
                         .focusSection()
                     connectActions.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .focusSection()
@@ -186,9 +197,8 @@ struct MeshConnectionsView: View {
             .focusSection()
             #else
             VStack(spacing: 28) {
-                if visibleInvitation != nil { inviteControl }
+                inviteControl
                 connectActions
-                if visibleInvitation == nil { inviteControl }
             }
             .frame(maxWidth: 520).frame(maxWidth: .infinity)
             .padding(.horizontal, 24).padding(.top, 20).padding(.bottom, 32)
@@ -199,12 +209,20 @@ struct MeshConnectionsView: View {
 
     private var connectActions: some View {
         VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Connect your devices")
-                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                Text("Scan the QR code on your other device or enter the code below it.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+            Text("Code or invitation link").font(.headline)
+            TextField("XXXX-XXXX", text: $incoming)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .onSubmit(submitInvitation)
+                .accessibilityIdentifier("bluefinConnectEntry")
+                #if !os(tvOS)
+                .textFieldStyle(.roundedBorder)
+                #endif
+            if !incoming.isEmpty {
+                Button("Connect", action: submitInvitation)
+                    .bluefinActionStyle(primary: true)
+                    .disabled(busy || deviceLinks.busy || store.signingOut || store.preview)
+                    .accessibilityIdentifier("bluefinConnectSubmit")
             }
             #if os(iOS) && !targetEnvironment(macCatalyst)
             Button {
@@ -224,7 +242,7 @@ struct MeshConnectionsView: View {
                 problem = nil
                 pairing = .scanner(in: store)
             } label: {
-                Label("Enter a code", systemImage: "number")
+                Label("More ways to connect", systemImage: "ellipsis.circle")
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
             .bluefinActionStyle()
@@ -256,6 +274,8 @@ struct MeshConnectionsView: View {
                     .accessibilityLabel(library.label + (store.session?.meshSessionId == library.id ? ", selected" : ", select library"))
                 }
             }
+            Text(deviceLinks.linkStatus).font(.headline)
+                .accessibilityIdentifier("bluefinConnectProgress")
             Text(libraryLinks.status ?? connectionStatus).font(.callout).foregroundStyle(.secondary)
                 .accessibilityIdentifier("meshConnectionStatus")
             if let shortCode = libraryLinks.shortCode, visibleInvitation == nil {
@@ -288,25 +308,6 @@ struct MeshConnectionsView: View {
                 Text(MeshInstallationIdentity.deviceLabel).font(.caption).foregroundStyle(.secondary)
                 Text(deviceLinks.linkStatus)
                     .accessibilityIdentifier("bluefinDeviceLinkStatus")
-                #if os(tvOS)
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Codes expire after").font(.headline)
-                    HStack(spacing: 10) {
-                        ForEach(BluefinConnectionCodeWindow.allCases, id: \.self) { window in
-                            Button(window.title) { codeWindow = window }
-                                .bluefinTVChoice(selected: codeWindow == window)
-                        }
-                    }
-                }
-                .accessibilityIdentifier("bluefinConnectCodeDuration")
-                #else
-                Picker("Codes expire after", selection: $codeWindow) {
-                    ForEach(BluefinConnectionCodeWindow.allCases, id: \.self) { window in
-                        Text(window.title).tag(window)
-                    }
-                }
-                .accessibilityIdentifier("bluefinConnectCodeDuration")
-                #endif
                 if deviceLinks.canResumeClaim {
                     Button("Resume device link") {
                         changeSharing { try await deviceLinks.resumeClaim() }
@@ -427,9 +428,9 @@ struct MeshConnectionsView: View {
 
     private var artworkWidth: CGFloat {
         #if os(tvOS)
-        return 608
+        return 440
         #else
-        return 460
+        return 300
         #endif
     }
 
@@ -441,11 +442,24 @@ struct MeshConnectionsView: View {
         return invite.handle == libraryLinks.pairingCodeHandle ? libraryLinks.pairingCode : nil
     }
 
+    private func submitInvitation() {
+        let value = incoming.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !busy, !deviceLinks.busy, !store.signingOut, !store.preview else { return }
+        guard value.utf8.count <= 8192 else { problem = "This invitation is too long."; return }
+        problem = nil
+        var request = MeshPairingPresentation.scanner(in: store)
+        request.code = value
+        incoming = ""
+        pairing = request
+    }
+
+    private var sharingSelected: Bool { shareLibrary && store.session?.meshSessionId != nil }
+
     private func showDeviceCode() {
         problem = nil
         inviteFailure = nil
         do {
-            let consent = try BluefinLibraryIssuerScope.selected(in: store)
+            let consent = sharingSelected ? try BluefinLibraryIssuerScope.selected(in: store) : []
             Task { await deviceLinks.showCode(consent: consent) }
         } catch { problem = error.localizedDescription }
     }
@@ -463,18 +477,59 @@ struct MeshConnectionsView: View {
 
     private var inviteControl: some View {
         VStack(spacing: 14) {
-            BluefinQrCode(text: visibleInvitation.map { "bluefin://connect/\($0.code)" },
-                          expiresAt: visibleInvitation?.expiration,
-                          compactControls: true, maximumArtworkWidth: artworkWidth,
-                          connectionCode: connectionCode,
-                          showCode: showDeviceCode,
-                          sharesLibrary: store.session?.meshSessionId != nil,
-                          preparingCode: busy || deviceLinks.busy,
-                          showCodeDisabled: store.preview || store.signingOut)
-                .accessibilityIdentifier(visibleInvitation == nil ? "bluefinConnectArtwork" : "bluefinConnectQRCode")
-            if visibleInvitation == nil, let account = store.session, account.meshSessionId != nil {
-                Text("Only show this code to a device you trust. It can request its own access to the selected library as \(account.username).")
-                    .font(.footnote).foregroundStyle(.secondary)
+            if visibleInvitation == nil {
+                Button(action: showDeviceCode) {
+                    VStack(spacing: 8) {
+                        BluefinVectorArtwork().frame(width: 128, height: 128)
+                        if busy || deviceLinks.busy {
+                            ProgressView("Preparing invitation")
+                        } else {
+                            Text(sharingSelected ? "Invite and share library" : "Invite a device")
+                                .font(.headline)
+                        }
+                    }.frame(maxWidth: .infinity).padding(.vertical, 10)
+                }
+                .bluefinActionStyle()
+                .disabled(busy || deviceLinks.busy || store.preview || store.signingOut)
+                .accessibilityIdentifier("bluefinConnectShowCode")
+                Text("Share a private, single-use link or code.")
+                    .font(.callout).foregroundStyle(.secondary)
+                #if os(tvOS)
+                Button {
+                    choosingExpiry = true
+                } label: {
+                    HStack {
+                        Text("Expires in")
+                        Spacer()
+                        Text(codeWindow.title)
+                        Image(systemName: "chevron.up.chevron.down")
+                    }
+                }
+                .bluefinActionStyle()
+                .accessibilityIdentifier("bluefinConnectCodeDuration")
+                .confirmationDialog("Expires in", isPresented: $choosingExpiry) {
+                    ForEach(BluefinConnectionCodeWindow.allCases, id: \.self) { window in
+                        Button(window.title) { codeWindow = window }
+                    }
+                }
+                #else
+                Picker("Expires in", selection: $codeWindow) {
+                    ForEach(BluefinConnectionCodeWindow.allCases, id: \.self) { window in
+                        Text(window.title).tag(window)
+                    }
+                }
+                .accessibilityIdentifier("bluefinConnectCodeDuration")
+                #endif
+                if store.session?.meshSessionId != nil {
+                    Toggle("Share selected library", isOn: $shareLibrary)
+                        .accessibilityIdentifier("bluefinConnectShareLibrary")
+                }
+            } else {
+                BluefinQrCode(text: visibleInvitation.map { "bluefin://connect/\($0.code)" },
+                              expiresAt: visibleInvitation?.expiration,
+                              compactControls: true, maximumArtworkWidth: artworkWidth,
+                              connectionCode: connectionCode)
+                    .accessibilityIdentifier("bluefinConnectQRCode")
             }
             if let invitation = visibleInvitation {
                 if invitation.intent == "device_connect" || invitation.intent == "device_approval" {

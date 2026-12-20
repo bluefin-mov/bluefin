@@ -58,6 +58,10 @@ pub extern "C" fn bluefin_gpui_press(code: i32) -> bool {
         app.update(|cx| {
             window
                 .update(cx, |bluefin, w, cx| {
+                    if bluefin.remote_home_tool(key) {
+                        bluefin.changed(cx);
+                        return true;
+                    }
                     if code == 5
                         && bluefin.in_menu
                         && !bluefin.searching
