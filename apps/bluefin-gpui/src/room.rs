@@ -210,7 +210,7 @@ fn fit(width: f32, height: f32, ratio: f32) -> (f32, f32) {
     (w, w / ratio)
 }
 
-const HUES: [u32; 5] = [0xffa75b, 0x66dbda, 0x939eff, 0xff8f95, 0xe6f1ff];
+use crate::player_layout::{HUES, white_at};
 // A manual change belongs to one TV, even when several share an interior.
 // Every TV and the theater surround start with the video backlight on.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -361,40 +361,13 @@ impl Room {
         }
     }
 
-    // Local wall clock only. No location, account or smart-home access.
-    fn white_at(minute: u32) -> u32 {
-        let points = [
-            (0, 0xff8a3a_u32),
-            (330, 0xff8a3a),
-            (420, HUES[0]),
-            (600, 0xffdec1),
-            (780, 0xfff4ea),
-            (960, 0xffe3cb),
-            (1170, HUES[0]),
-            (1350, 0xff8a3a),
-            (1440, 0xff8a3a),
-        ];
-        for pair in points.windows(2) {
-            let ((start, a), (end, b)) = (pair[0], pair[1]);
-            if minute <= end {
-                let f = (minute - start) as f32 / (end - start) as f32;
-                let t = f * f * (3. - 2. * f);
-                let blend = |shift: u32| {
-                    let value = |v: u32| ((v >> shift) & 255) as f32;
-                    ((value(a) * (1. - t) + value(b) * t).round() as u32) << shift
-                };
-                return blend(16) | blend(8) | blend(0);
-            }
-        }
-        HUES[0]
-    }
     pub fn refresh_light(&mut self, cx: &mut Context<Bluefin>) {
         if !self.auto_white || self.level == 0 || self.clock.is_some() {
             return;
         }
         use chrono::Timelike;
         let now = chrono::Local::now();
-        self.daylight = Self::white_at(now.hour() * 60 + now.minute());
+        self.daylight = white_at(now.hour() * 60 + now.minute());
         let timer = cx
             .background_executor()
             .timer(std::time::Duration::from_secs((60 - now.second()).into()));
@@ -1729,8 +1702,8 @@ mod tests {
 
 #[test]
 fn adaptive_white_follows_local_time_and_returns_to_night() {
-    assert_eq!(Room::white_at(0), Room::white_at(1439));
-    assert_eq!(Room::white_at(420), HUES[0]);
-    assert!(Room::white_at(780) > Room::white_at(420));
-    assert!(Room::white_at(420) > Room::white_at(1350));
+    assert_eq!(white_at(0), white_at(1439));
+    assert_eq!(white_at(420), HUES[0]);
+    assert!(white_at(780) > white_at(420));
+    assert!(white_at(420) > white_at(1350));
 }

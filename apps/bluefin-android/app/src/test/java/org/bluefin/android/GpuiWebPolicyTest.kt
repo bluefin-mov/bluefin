@@ -12,6 +12,21 @@ class GpuiWebPolicyTest {
     private val policy = GpuiWebPolicy("")
     private val local = "https://appassets.androidplatform.net"
 
+    @Test fun sharedPlayerCanReadEveryRoomAndOnlyThePackagedNames() {
+        val images = listOf("coast", "textiles", "moon-print") +
+            (0..10).flatMap { listOf("seat-$it", "upright-$it") }
+        for (name in images) {
+            val file = "$name.webp"
+            val asset = policy.route("$local/gpui/$file", "GET", false)
+            assertEquals(file, asset.file)
+            assertEquals("image/webp", asset.mime)
+        }
+        assertEquals("application/octet-stream", policy.route("$local/gpui/lunar.bin", "GET", false).mime)
+        for (path in listOf("seat-11.webp", "seat-00.webp", "upright--1.webp", "coast.webp?v=1", "../lunar.bin")) {
+            assertSame(GpuiRoute.DENY, policy.route("$local/gpui/$path", "GET", false))
+        }
+    }
+
     @Test fun radioStationsRequirePublicMediaDestinations() {
         val catalog = "https://all.api.radio-browser.info/json/stations/search?hidebroken=true&limit=100&offset=0&order=votes&reverse=true&name=FM"
         assertSame(GpuiRoute.NETWORK, policy.route(catalog, "GET", false))

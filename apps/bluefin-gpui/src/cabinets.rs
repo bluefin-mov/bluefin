@@ -172,14 +172,14 @@ fn furnished_rooms_fit_the_lazy_route() {
     assert!(atlas.starts_with(b"RIFF"));
     for samples in lights {
         let light =
-            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(samples, 65536 * 6 + 448)
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(samples, 65536 * 6 + 640)
                 .unwrap();
-        let count = (light.len() - 448) / 6;
+        let count = (light.len() - 640) / 6;
         assert!((0..count).any(|i| light[i] > 0 && light[2 * count + i] > 0));
     }
     assert!(room_pack(&b[..b.len() - 1]).is_none());
     assert!(room_pack(&b[..screen.len()]).is_none());
-    assert!(room_pack(b"BFK8\xff\xff\xff\xff").is_none());
+    assert!(room_pack(b"BFK9\xff\xff\xff\xff").is_none());
 }
 
 #[test]

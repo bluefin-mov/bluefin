@@ -62,13 +62,18 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
         val NETWORK = GpuiRoute()
         val DENY = GpuiRoute()
         private val snippet = Regex("""snippets/[A-Za-z0-9_-]{1,80}-[0-9a-f]{16}/[A-Za-z0-9_-]{1,96}\.js""")
+        private val roomImages = (listOf(
+            "walnut", "amplifier", "heritage", "den-360", "parlor-360", "loft-360", "cinema-360",
+            "auditorium-360", "oled-360", "waterfront", "still-life", "den", "parlor", "loft",
+            "cinema", "nocturne", "textiles", "coast", "moon-print"
+        ) + (0..10).flatMap { listOf("seat-$it", "upright-$it") }).map { "$it.webp" }.toSet()
         fun module(path: String) = when (path) {
             MODULE.file -> MODULE
             WASM.file -> WASM
             WORKER.file -> WORKER
             "room-mic.js" -> GpuiRoute(path, "text/javascript")
-            "heritage.bin", "furnishings.bin" -> GpuiRoute(path, "application/octet-stream")
-            "walnut.webp", "amplifier.webp", "heritage.webp", "den-360.webp", "parlor-360.webp", "loft-360.webp", "cinema-360.webp", "auditorium-360.webp", "oled-360.webp", "waterfront.webp", "still-life.webp", "den.webp", "parlor.webp", "loft.webp", "cinema.webp", "nocturne.webp" -> GpuiRoute(path, "image/webp")
+            "heritage.bin", "furnishings.bin", "lunar.bin" -> GpuiRoute(path, "application/octet-stream")
+            in roomImages -> GpuiRoute(path, "image/webp")
             else -> if (snippet.matches(path)) GpuiRoute(path, "text/javascript") else DENY
         }
     }

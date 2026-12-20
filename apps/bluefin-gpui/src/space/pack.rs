@@ -11,7 +11,7 @@ type RoomPack<'a> = (
     [&'a [u8]; 6],
 );
 pub(crate) fn room_pack(bytes: &[u8]) -> Option<RoomPack<'_>> {
-    let mut rest = bytes.strip_prefix(b"BFK8")?;
+    let mut rest = bytes.strip_prefix(b"BFK9")?;
     let mut webp = || {
         let n = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?) as usize;
         let (part, tail) = rest.get(4..)?.split_at_checked(n)?;

@@ -243,3 +243,26 @@ pub(super) fn aperture([x, y, z, w, h]: [f32; 5], room: usize) -> [f32; 4] {
         0.5 + (y + 0.722 - ey) / h,
     ]
 }
+
+/// Move in the current heading, using the same furniture and wall bounds on all clients.
+pub(super) fn step(
+    room: usize,
+    [x, y, z]: [f32; 3],
+    yaw: f32,
+    forward: f32,
+    right: f32,
+) -> [f32; 3] {
+    let (a, b) = yaw.sin_cos();
+    let dx = forward * a + right * b;
+    let dz = right * a - forward * b;
+    if room == 0 {
+        let [x, z] = den_step([x, z], [dx, dz]);
+        return [x, y, z];
+    }
+    let (side, front, rear) = match room {
+        5 => (0.63, -0.48, 0.62),
+        4 => (0.32, -0.52, 2.85),
+        _ => (1.63, -0.76, 1.12),
+    };
+    [(x + dx).clamp(-side, side), y, (z + dz).clamp(front, rear)]
+}

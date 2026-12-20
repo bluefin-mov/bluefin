@@ -14,7 +14,7 @@ pub use tube::cabinet_z;
 #[path = "wick.rs"]
 pub mod wick;
 type V = [f32; 3];
-pub const STRIDE: usize = 60;
+pub const STRIDE: usize = 64;
 const WHITE: u32 = 0xffffff;
 const SOLID: f32 = 16.;
 const WOOD: f32 = 17.;
@@ -259,7 +259,7 @@ impl Mesh {
         ] {
             self.data.extend_from_slice(&f.to_le_bytes());
         }
-        self.data.extend_from_slice(&[0; 12]);
+        self.data.extend_from_slice(&[0; 16]);
     }
     // The city has no indoor light bake. Use the same vertex channels
     // for the sine of the obstructed elevation at eight compass bearings.
@@ -941,7 +941,7 @@ impl Mesh {
             mesh.receivers = mesh.count() as usize;
         }
         let count = mesh.receivers;
-        let target = count * 6 + 64 * 7;
+        let target = count * 6 + 64 * 10;
         let light =
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights.get(id)?, target)
                 .ok()?;
@@ -949,17 +949,19 @@ impl Mesh {
             return None;
         }
         // Expand one byte per receiver into six angular weights and
-        // a direct fraction. The last byte holds independent candle light.
+        // a direct fraction and RGB path reflectance. Candle light is independent.
         let (gains, directional) = light.split_at(count * 5);
-        let (table, labels) = directional.split_at(64 * 7);
-        let mut lights = vec![[0u8; 12]; count];
+        let (table, labels) = directional.split_at(64 * 10);
+        let mut lights = vec![[0u8; 16]; count];
         for (i, (v, &label)) in lights.iter_mut().zip(labels).enumerate() {
-            let index = usize::from(label) * 7;
+            let index = usize::from(label) * 10;
             for channel in 0..4 {
                 v[channel] = gains[channel * count + i];
             }
             v[11] = gains[4 * count + i];
-            v[4..11].copy_from_slice(table.get(index..index + 7)?);
+            let profile = table.get(index..index + 10)?;
+            v[4..11].copy_from_slice(&profile[..7]);
+            v[12..15].copy_from_slice(&profile[7..]);
         }
         mesh.light_mesh(&lights)?;
         if matches!(id, 2 | 5) {

@@ -1,12 +1,36 @@
 // One pixel per light, in linear RGB. Rows 0/1 run along the top/bottom,
 // 2/3 down each side. Row 4 represents the six broad screen emitters.
-// Only this pass and the screen material can read the video.
+// Only the integration pass and the screen itself read decoded pixels.
 @group(0) @binding(0) var picture:texture_2d<f32>;
 @group(0) @binding(1) var linearSampler:sampler;
 @group(0) @binding(2) var<uniform> rasterScale:vec4f;
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
     return vec4f(f32((i<<1u)&2u)*2.-1.,f32(i&2u)*2.-1.,0.,1.);
 }
+// Area integrate the visible raster in linear light. Fractional pixels
+// straddling two bins share their energy. Unlit glass contributes zero,
+// including at the edge of a letterbox. Square-root encoding preserves
+// low luminances in the small portable UNORM attachment.
+@fragment fn integrate(@builtin(position) pixel:vec4f)->@location(0) vec4f {
+    let size=vec2f(textureDimensions(picture));
+    let span=size*rasterScale.xy/vec2f(96.,64.);
+    let lo=floor(pixel.xy)*span+.5*size*(1.-rasterScale.xy);
+    let hi=lo+span;
+    let start=vec2i(max(floor(lo),vec2f(0.)));
+    let end=vec2i(min(ceil(hi),size));
+    var energy=vec3f(0.);
+    for(var y=start.y;y<end.y;y++){
+        let dy=min(hi.y,f32(y+1))-max(lo.y,f32(y));
+        for(var x=start.x;x<end.x;x++){
+            let dx=min(hi.x,f32(x+1))-max(lo.x,f32(x));
+            let c=textureLoad(picture,vec2i(x,y),0).rgb;
+            let linear=select(pow((c+.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(.04045));
+            energy+=linear*(dx*dy);
+        }
+    }
+    return vec4f(sqrt(energy/(span.x*span.y)),1.);
+}
+
 @fragment fn fs(@builtin(position) pixel:vec4f)->@location(0) vec4f {
     let id=floor(pixel.xy);
     let row=i32(id.y);
@@ -14,6 +38,16 @@
     let count=select(12.,8.,side);
     if id.x>=select(count,6.,row==4) {return vec4f(0.);}
     var sum=vec3f(0.);
+    if row==4 {
+        let base=vec2i(i32(id.x)%3,i32(id.x)/3)*32;
+        for(var y=0;y<32;y++){
+            for(var x=0;x<32;x++){
+                let c=textureLoad(picture,base+vec2i(x,y),0).rgb;
+                sum+=c*c;
+            }
+        }
+        return vec4f(sqrt(sum/1024.),1.);
+    }
     var inner=vec3f(0.);
     var field=vec3f(0.);
     // Stable, staggered strata break up alignment with text and fine stripes.
@@ -25,11 +59,9 @@
         let depth=.009+.099*st.y;
         let v=select(depth,1.-depth,row%2==1);
         var q=select(vec2f(u,v),vec2f(v,u),side);
-        if row==4 {q=(vec2f(id.x%3.,floor(id.x/3.))+st)/vec2f(3.,2.);}
-        q=(q-.5)*rasterScale.xy+.5;
-        let c=textureSampleLevel(picture,linearSampler,q,0.).rgb*select(0.,1.,all(abs(q-.5)<=vec2f(.5)));
+        let c=textureSampleLevel(picture,linearSampler,q,0.).rgb;
         sum+=c*c;
-        if row!=4 && j<16 {
+        if j<16 {
             let d=.129+.086*st.y*4.;
             let h=select(d,1.-d,row%2==1);
             let b=textureSampleLevel(picture,linearSampler,select(vec2f(u,h),vec2f(h,u),side),0.).rgb;
@@ -44,20 +76,14 @@
         }
     }
     var light=sum/64.;
-    if row!=4 {
-        // Prefer the nearest band with a usable signal. Lift shadows before
-        // the 8-bit temporal blend, preserving hue and a dim neutral idle bias.
-        inner/=16.;
-        field/=16.;
-        let nearWeight=smoothstep(.001,.023,max(light.r,max(light.g,light.b)));
-        let midWeight=smoothstep(.001,.018,max(inner.r,max(inner.g,inner.b)));
-        light=mix(mix(field,inner,.24+.76*midWeight),light,.2+.8*nearWeight);
-        let peak=max(light.r,max(light.g,light.b));
-        light*=pow(max(peak,.001),-.56);
-        light+=vec3f(.024)*max(0.,1.-peak*12.);
-    }else{
-        // Preserve dark screen detail in the normalized 8-bit light buffer.
-        light=sqrt(light);
-    }
+    // Prefer the nearest band with a usable signal. Lift shadows before
+    // the 8-bit temporal blend, preserving hue and zero radiance on black.
+    inner/=16.;
+    field/=16.;
+    let nearWeight=smoothstep(.001,.023,max(light.r,max(light.g,light.b)));
+    let midWeight=smoothstep(.001,.018,max(inner.r,max(inner.g,inner.b)));
+    light=mix(mix(field,inner,.24+.76*midWeight),light,.2+.8*nearWeight);
+    let peak=max(light.r,max(light.g,light.b));
+    light*=pow(max(peak,.001),-.56);
     return vec4f(light,1.);
 }

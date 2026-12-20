@@ -8,6 +8,7 @@ layout(location=4) in vec3 albedo;
 layout(location=5) in vec4 paths;
 layout(location=6) in vec4 distribution;
 layout(location=7) in vec4 remaining;
+layout(location=8) in vec4 pathTint;
 out vec4 transport;
 out vec4 screenFlux;
 uniform mat4 projection, view;
@@ -221,7 +222,7 @@ void main(){
                    +distribution.w*cell3+remaining.x*cell4+remaining.y*cell5;
         float coeff=finishId==5?paths.w:paths.z;
         float e=coeff*coeff;
-        screenFlux=vec4(source*(e/max(.02,1.-e)),remaining.z);
+        screenFlux=vec4(source*(e/max(.02,1.-e))*pathTint.rgb*(255./96.),remaining.z);
     }
     uv=texcoord;
     m=int(material+.5);

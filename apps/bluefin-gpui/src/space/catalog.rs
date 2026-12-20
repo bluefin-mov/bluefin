@@ -1,3 +1,5 @@
+pub(crate) const TV_ORDER: [usize; 11] = [0, 10, 2, 5, 4, 1, 6, 7, 8, 3, 9];
+
 pub(crate) const TELEVISIONS: [&str; 11] = [
     "Den",
     "Hi-Fi · Flat screen",

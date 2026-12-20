@@ -24,7 +24,7 @@ out vec4 color;
 in vec3 edgeLight,ledFlux;
 in vec4 transport;
 
-uniform sampler2D zones;
+uniform sampler2D zones, screenMap;
 vec3 zone(float row,float u){
     float count=row>1.5?8.:12.;
     return textureLod(zones,vec2(clamp(u*count,.5,count-.5)/12.,(row+.5)/5.),0.).rgb;
@@ -106,8 +106,12 @@ float pool(vec2 p,vec2 centre,vec2 r){
     float q=1.+footprint(p,centre,r);
     return 1./(q*q);
 }
-// The reflected ray must reach the active display. Filter its angular
-// footprint against six linear picture averages, never another video copy.
+// Glossy surfaces resolve the reflected part of the screen. Broader
+// lobes approach the same six integrated sources as the diffuse bake.
+vec3 screenEnergy(vec2 uv) {
+    vec3 encoded=textureLod(screenMap,uv,0.).rgb;
+    return encoded*encoded;
+}
 vec3 displayRay(vec3 pos,vec3 dir,vec3 center,vec2 size,float rough) {
     if(dir.z>=-.001 || pos.z<=center.z){return vec3(0.);}
     float travel=(center.z-pos.z)/dir.z;
@@ -119,6 +123,15 @@ vec3 displayRay(vec3 pos,vec3 dir,vec3 center,vec2 size,float rough) {
     vec3 mid=mix(cell1,cell4,st.y);
     vec3 right=mix(cell2,cell5,st.y);
     vec3 source=mid+max(0.,st.x)*(right-mid)+max(0.,-st.x)*(left-mid);
+    float detailWeight=1.-smoothstep(.075,.32,max(radius.x,radius.y));
+    if(detailWeight*mask.x*mask.y>.001){
+        vec2 uv=vec2(.5+q.x,.5-q.y);
+        vec2 dx=vec2(radius.x*.58,0.);
+        vec2 dy=vec2(0.,radius.y*.58);
+        vec3 fine=(screenEnergy(uv)*2.+screenEnergy(uv-dx)+screenEnergy(uv+dx)
+                  +screenEnergy(uv-dy)+screenEnergy(uv+dy))/6.;
+        source=mix(source,fine,detailWeight);
+    }
     return source*(mask.x*mask.y)/(1.+dot(radius,radius));
 }
 // Blurred image of a finite emitter. The angular radius includes the
@@ -1751,9 +1764,13 @@ void main(){
             vec3 offset=p-vec3(0.,.722,cabinetZ());
             vec3 pos=vec3(cs*offset.x-sn*offset.z,offset.y,sn*offset.x+cs*offset.z);
             vec3 recv=vec3(cs*N.x-sn*N.z,N.y,sn*N.x+cs*N.z);
-            vec3 mirror=reflect(-V,N);
-            vec3 specDir=vec3(cs*mirror.x-sn*mirror.z,mirror.y,sn*mirror.x+cs*mirror.z);
-            float gloss=(finish==255 || finish==217 || finish==216)?.089:.009;
+            // Finite-area GGX highlights on the tube's receivers. Rough
+            // cloth remains diffuse, polished metal reflects tinted light.
+            bool metal=finish==216;
+            bool polished=finish==255 || finish==217;
+            float roughness=metal?.34:(polished?.28:.69);
+            vec3 f0=metal?vec3(.68,.40,.16):vec3(.04);
+            vec3 viewDir=vec3(cs*V.x-sn*V.z,V.y,sn*V.x+cs*V.z);
             vec3 lights[6]=vec3[6](cell0,cell1,cell2,cell3,cell4,cell5);
             vec3 incident=vec3(0.);
             vec3 bounced=vec3(0.);
@@ -1767,10 +1784,19 @@ void main(){
                 float emissionCos=max(0.,-dot(face.xyz,dir));
                 float through=glassThrough(emissionCos);
                 float fall=omega*max(0.,dot(recv,dir))*emissionCos*through;
-                float lobe=max(0.,dot(specDir,dir));
-                float lobe4=lobe*lobe*lobe*lobe;
-                incident+=lights[j]*fall;
-                highlight+=lights[j]*(fall*gloss*lobe4*lobe4*lobe4);
+                vec3 halfRay=viewDir+dir;
+                vec3 halfDir=halfRay*inversesqrt(max(.00001,dot(halfRay,halfRay)));
+                float nh=clamp(dot(recv,halfDir),0.,1.);
+                float vh=clamp(dot(viewDir,halfDir),0.,1.);
+                float nv=max(.001,dot(recv,viewDir));
+                float nl=max(.001,dot(recv,dir));
+                float alpha=roughness*roughness;
+                float a2=min(1.,alpha*alpha+omega);
+                float denom=1.-nh*nh*(1.-a2);
+                float vis=.5/max(.001,nl*sqrt(nv*nv*(1.-a2)+a2)+nv*sqrt(nl*nl*(1.-a2)+a2));
+                vec3 fresnel=f0+(1.-f0)*pow(1.-vh,5.);
+                incident+=lights[j]*fall*(1.-fresnel);
+                highlight+=lights[j]*fall*fresnel*(a2*vis/(denom*denom));
                 // A short-range diffuse return from the cabinet and nearby
                 // surfaces preserves left/right colour as the set turns.
                 bounced+=lights[j]*(omega*emissionCos*through)*max(0.,.31+.69*dot(recv,dir));

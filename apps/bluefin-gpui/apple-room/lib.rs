@@ -17,8 +17,11 @@ mod catalog;
 mod geometry;
 #[path = "../src/space/gpu.rs"]
 mod gpu;
+mod layout;
 #[path = "../src/space/lounge.rs"]
 mod lounge;
+#[path = "../src/player_layout.rs"]
+mod player_layout;
 #[path = "../src/space/show.rs"]
 mod show;
 #[path = "../src/space/targets.rs"]
@@ -94,6 +97,8 @@ pub struct Frame {
     light: f32,
     gain: f32,
     rate: f32,
+    eye: Eye,
+    hue: u32,
 }
 struct Scene {
     frame: Frame,
@@ -157,14 +162,22 @@ impl Scene {
                 _ => (1. - elapsed / 2.2).clamp(0., 1.),
             }
         }
-        [1., 0.69, 0.41, level]
+        let f = self.frame;
+        let rgb = if f.flags & 128 != 0 {
+            let minute = (f.utc as i64 / 60 + i64::from(f.offset)).rem_euclid(1440) as u32;
+            player_layout::white_at(minute)
+        } else {
+            player_layout::HUES[f.hue as usize % player_layout::HUES.len()]
+        };
+        let channel = |shift: u32| ((rgb >> shift) & 255) as f32 / 255.;
+        [channel(16), channel(8), channel(0), level]
     }
     fn raster_scale(&self) -> [f32; 2] {
         if self.frame.kind != 0 {
             return [1.; 2];
         }
         use geometry::PictureFit::*;
-        let fit = match self.frame.flags >> 8 {
+        let fit = match (self.frame.flags >> 8) & 3 {
             1 => Zoom,
             2 => Stretch,
             _ => Original,
@@ -265,9 +278,11 @@ impl Player {
                     })?)?,
                 );
             }
-            self.scene.start = f.time;
+            // Recreating the surface after docked playback must not relight
+            // a dark room or replay the curtain opening.
+            self.scene.start = f.time - if f.flags & 2048 != 0 { 2.2 } else { 0. };
             self.scene.curtains = show::Curtains {
-                at: f.time * 1000.,
+                at: self.scene.start * 1000.,
                 ..Default::default()
             };
         }
@@ -285,17 +300,27 @@ impl Player {
         s.frame = f;
         s.curve.set(f.flags & 1 != 0);
         s.lines.set(f.flags & 2 != 0);
+        s.spin.set(if f.flags & 1024 != 0 && !s.theater() {
+            std::f32::consts::PI
+        } else {
+            0.
+        });
         s.curtains = s
             .curtains
             .change(f.time * 1000., s.phase() == show::Phase::End);
         let aspect = f.width as f32 / f.height as f32;
+        let seated = f.flags & 64 == 0;
         let mut camera = camera::Camera::new(
             s.room_id(),
-            geometry::seat(s.room_id()),
+            if seated {
+                geometry::seat(s.room_id())
+            } else {
+                [f.eye.x, f.eye.y, f.eye.z]
+            },
             [f.yaw, f.pitch],
             aspect,
             f.zoom,
-            true,
+            seated,
             self.plane,
         );
         if f.flags & 8 != 0 {
@@ -538,6 +563,34 @@ pub extern "C" fn bluefin_room_seat(kind: u32, width: f32, height: f32, enlarged
         h: h * s,
     }
 }
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Eye {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bluefin_room_step(
+    kind: u32,
+    eye: Eye,
+    yaw: f32,
+    forward: f32,
+    reset: bool,
+) -> Eye {
+    if kind as usize >= catalog::TELEVISIONS.len() {
+        return Eye::default();
+    }
+    let room = catalog::television_room(kind as usize);
+    let [x, y, z] = if reset {
+        geometry::seat(room)
+    } else {
+        camera::step(room, [eye.x, eye.y, eye.z], yaw, forward, 0.)
+    };
+    Eye { x, y, z }
+}
+
 #[repr(C)]
 pub struct Label {
     bytes: *const u8,

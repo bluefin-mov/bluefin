@@ -6,6 +6,7 @@ struct GlPass {
     program: WebGlProgram,
     integrator: WebGlProgram,
     lights: web_sys::WebGlFramebuffer,
+    radiance: web_sys::WebGlFramebuffer,
     uniforms: std::collections::HashMap<&'static str, WebGlUniformLocation>,
     textures: Vec<WebGlTexture>,
     vertices: web_sys::WebGlBuffer,
@@ -245,8 +246,8 @@ pub(super) fn pixels(
 impl GlPass {
     fn sample_lights(&self, raster: &[f32; 2], mix: f32) {
         let gl = &self.gl;
-        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&self.lights));
-        gl.viewport(0, 0, 12, 5);
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&self.radiance));
+        gl.viewport(0, 0, 96, 64);
         gl.use_program(Some(&self.integrator));
         gl.uniform2fv_with_f32_array(
             gl.get_uniform_location(&self.integrator, "rasterScale")
@@ -255,6 +256,16 @@ impl GlPass {
         );
         gl.disable(Gl::DEPTH_TEST);
         gl.disable(Gl::DITHER);
+        gl.disable(Gl::BLEND);
+        let reducing = gl.get_uniform_location(&self.integrator, "reducing");
+        let picture = gl.get_uniform_location(&self.integrator, "picture");
+        gl.uniform1i(reducing.as_ref(), 1);
+        gl.uniform1i(picture.as_ref(), 4);
+        gl.draw_arrays(Gl::TRIANGLES, 0, 3);
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&self.lights));
+        gl.viewport(0, 0, 12, 5);
+        gl.uniform1i(reducing.as_ref(), 0);
+        gl.uniform1i(picture.as_ref(), 12);
         gl.enable(Gl::BLEND);
         gl.blend_color(mix, mix, mix, mix);
         gl.blend_func(Gl::CONSTANT_ALPHA, Gl::ONE_MINUS_CONSTANT_ALPHA);
@@ -394,29 +405,37 @@ impl GlPass {
             );
             textures.push(t);
         }
-        let zones = gl.create_texture().ok_or("light texture")?;
-        gl.active_texture(Gl::TEXTURE0 + 11);
-        gl.bind_texture(Gl::TEXTURE_2D, Some(&zones));
-        gl.tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA8, 12, 5);
-        for wrap in [Gl::TEXTURE_WRAP_S, Gl::TEXTURE_WRAP_T] {
-            gl.tex_parameteri(Gl::TEXTURE_2D, wrap, Gl::CLAMP_TO_EDGE as i32);
-        }
-        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
-        gl.uniform1i(gl.get_uniform_location(&program, "zones").as_ref(), 11);
-        let lights = gl.create_framebuffer().ok_or("light buffer")?;
-        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&lights));
-        gl.framebuffer_texture_2d(
-            Gl::FRAMEBUFFER,
-            Gl::COLOR_ATTACHMENT0,
-            Gl::TEXTURE_2D,
-            Some(&zones),
-            0,
-        );
-        if gl.check_framebuffer_status(Gl::FRAMEBUFFER) != Gl::FRAMEBUFFER_COMPLETE {
-            return Err("light buffer".into());
-        }
-        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
-        textures.push(zones);
+        let mut light_target = |unit, name: &str, width, height| -> Result<_, String> {
+            let zones = gl.create_texture().ok_or("light texture")?;
+            gl.active_texture(Gl::TEXTURE0 + unit);
+            gl.bind_texture(Gl::TEXTURE_2D, Some(&zones));
+            gl.tex_storage_2d(Gl::TEXTURE_2D, 1, Gl::RGBA8, width, height);
+            for wrap in [Gl::TEXTURE_WRAP_S, Gl::TEXTURE_WRAP_T] {
+                gl.tex_parameteri(Gl::TEXTURE_2D, wrap, Gl::CLAMP_TO_EDGE as i32);
+            }
+            gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
+            gl.uniform1i(
+                gl.get_uniform_location(&program, name).as_ref(),
+                unit as i32,
+            );
+            let lights = gl.create_framebuffer().ok_or("light buffer")?;
+            gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&lights));
+            gl.framebuffer_texture_2d(
+                Gl::FRAMEBUFFER,
+                Gl::COLOR_ATTACHMENT0,
+                Gl::TEXTURE_2D,
+                Some(&zones),
+                0,
+            );
+            if gl.check_framebuffer_status(Gl::FRAMEBUFFER) != Gl::FRAMEBUFFER_COMPLETE {
+                return Err("light buffer".into());
+            }
+            gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+            textures.push(zones);
+            Ok(lights)
+        };
+        let lights = light_target(11, "zones", 12, 5)?;
+        let radiance = light_target(12, "screenMap", 96, 64)?;
         gl.active_texture(Gl::TEXTURE4);
         let elements = gl.create_buffer().ok_or("index buffer")?;
         gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&elements));
@@ -436,7 +455,7 @@ impl GlPass {
                 offset,
             );
         }
-        for attribute in 5..=7 {
+        for attribute in 5..=8 {
             gl.enable_vertex_attrib_array(attribute);
             gl.vertex_attrib_pointer_with_i32(
                 attribute,
@@ -454,6 +473,7 @@ impl GlPass {
             program,
             integrator,
             lights,
+            radiance,
             uniforms,
             textures,
             vertices,
@@ -1070,6 +1090,7 @@ impl Drop for GlPass {
             self.gl.delete_texture(Some(texture));
         }
         self.gl.delete_framebuffer(Some(&self.lights));
+        self.gl.delete_framebuffer(Some(&self.radiance));
         self.gl.delete_program(Some(&self.integrator));
         self.gl.delete_program(Some(&self.program));
         self.gl.delete_buffer(Some(&self.vertices));

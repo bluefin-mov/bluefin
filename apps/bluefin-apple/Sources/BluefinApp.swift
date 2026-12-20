@@ -137,10 +137,10 @@ struct RootView: View {
                     store.dismissPlayback()
                     Task { await store.refresh() }
                 }, minimize: { store.roomMinimized.toggle() }, compact: store.roomMinimized)
-                .frame(maxWidth: store.roomMinimized ? 380 : .infinity, maxHeight: store.roomMinimized ? 88 : .infinity)
-                .mask { if store.roomMinimized { RoundedRectangle(cornerRadius: 28) } else { Rectangle().ignoresSafeArea() } }
-                .padding(.horizontal, store.roomMinimized ? 12 : 0)
-                .padding(.bottom, store.roomMinimized ? 88 : 0)
+                .frame(maxWidth: store.roomMinimized ? RoomLayout.shared.maxWidth : .infinity,
+                       maxHeight: store.roomMinimized ? RoomLayout.shared.height : .infinity)
+                .padding(.horizontal, store.roomMinimized ? 10 : 0)
+                .padding(.bottom, store.roomMinimized ? RoomLayout.shared.clearance + 10 : 0)
                 .statusBarHidden(!store.roomMinimized)
                 .id(playback.id)
             }

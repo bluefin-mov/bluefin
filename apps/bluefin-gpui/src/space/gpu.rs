@@ -19,6 +19,8 @@ pub struct Pass {
     sampler: g::Sampler,
     maps: Vec<g::TextureView>,
     group: Option<g::BindGroup>,
+    reduce: g::RenderPipeline,
+    reduced: g::BindGroup,
     emitters: g::RenderPipeline,
     source: Option<g::BindGroup>,
     blend: Option<f32>,
@@ -123,7 +125,7 @@ impl Pass {
             label:Some("Listening room"),layout:None,
             vertex:g::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),
             buffers:&[g::VertexBufferLayout{array_stride:geometry::STRIDE as u64,step_mode:g::VertexStepMode::Vertex,
-                attributes:&g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4,6=>Unorm8x4,7=>Unorm8x4]}]},
+                attributes:&g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4,6=>Unorm8x4,7=>Unorm8x4,8=>Unorm8x4]}]},
             fragment:Some(g::FragmentState{module:&shader,entry_point:Some("fs"),compilation_options:Default::default(),
                 targets:&[Some(g::ColorTargetState{format,blend:None,write_mask:g::ColorWrites::ALL})]}),
             primitive:Default::default(),multisample:Default::default(),multiview_mask:None,cache:None,
@@ -141,34 +143,38 @@ impl Pass {
             dst_factor: g::BlendFactor::OneMinusConstant,
             operation: g::BlendOperation::Add,
         };
-        let emitters = d.create_render_pipeline(&g::RenderPipelineDescriptor {
-            label: Some("Sample room lights"),
-            layout: None,
-            vertex: g::VertexState {
-                module: &integrator,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(g::FragmentState {
-                module: &integrator,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(g::ColorTargetState {
-                    format: g::TextureFormat::Rgba8Unorm,
-                    blend: Some(g::BlendState {
-                        color: component,
-                        alpha: g::BlendComponent::REPLACE,
-                    }),
-                    write_mask: g::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-            depth_stencil: None,
-        });
+        let light_pipeline = |entry, temporal: bool| {
+            d.create_render_pipeline(&g::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: None,
+                vertex: g::VertexState {
+                    module: &integrator,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(g::FragmentState {
+                    module: &integrator,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(g::ColorTargetState {
+                        format: g::TextureFormat::Rgba8Unorm,
+                        blend: temporal.then_some(g::BlendState {
+                            color: component,
+                            alpha: g::BlendComponent::REPLACE,
+                        }),
+                        write_mask: g::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+                depth_stencil: None,
+            })
+        };
+        let reduce = light_pipeline("integrate", false);
+        let emitters = light_pipeline("fs", true);
         let uniform = d.create_buffer(&g::BufferDescriptor {
             label: None,
             size: UNIFORM_BYTES as u64,
@@ -180,7 +186,7 @@ impl Pass {
             mag_filter: g::FilterMode::Linear,
             ..Default::default()
         });
-        let mut maps = Vec::with_capacity(12);
+        let mut maps = Vec::with_capacity(13);
         for unit in 0..11 {
             #[cfg(target_family = "wasm")]
             let img = render::pixels(unit, kit, tv, album).ok()?;
@@ -189,6 +195,21 @@ impl Pass {
             maps.push(image_view(&ctx, &img));
         }
         maps.push(allocate(&ctx, 12, 5, true));
+        maps.push(allocate(&ctx, 96, 64, true));
+        let reduced = d.create_bind_group(&g::BindGroupDescriptor {
+            label: Some("Screen radiance"),
+            layout: &emitters.get_bind_group_layout(0),
+            entries: &[
+                g::BindGroupEntry {
+                    binding: 0,
+                    resource: g::BindingResource::TextureView(&maps[12]),
+                },
+                g::BindGroupEntry {
+                    binding: 1,
+                    resource: g::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
         #[cfg(target_family = "wasm")]
         let optics = lens::Optics::new(d, format);
         let memory = memory.pop();
@@ -214,6 +235,8 @@ impl Pass {
             sampler,
             maps,
             group: None,
+            reduce,
+            reduced,
             emitters,
             source: None,
             blend: None,
@@ -406,15 +429,11 @@ impl Pass {
             let source = self.source.get_or_insert_with(|| {
                 d.create_bind_group(&g::BindGroupDescriptor {
                     label: None,
-                    layout: &self.emitters.get_bind_group_layout(0),
+                    layout: &self.reduce.get_bind_group_layout(0),
                     entries: &[
                         g::BindGroupEntry {
                             binding: 0,
                             resource: g::BindingResource::TextureView(&self.maps[4]),
-                        },
-                        g::BindGroupEntry {
-                            binding: 1,
-                            resource: g::BindingResource::Sampler(&self.sampler),
                         },
                         g::BindGroupEntry {
                             binding: 2,
@@ -423,6 +442,24 @@ impl Pass {
                     ],
                 })
             });
+            {
+                let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
+                    label: Some("Integrate displayed pixels"),
+                    color_attachments: &[Some(g::RenderPassColorAttachment {
+                        view: &self.maps[12],
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: g::Operations {
+                            load: g::LoadOp::Clear(g::Color::BLACK),
+                            store: g::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.reduce);
+                pass.set_bind_group(0, &*source, &[]);
+                pass.draw(0..3, 0..1);
+            }
             let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
                 label: Some("Integrate video light"),
                 color_attachments: &[Some(g::RenderPassColorAttachment {
@@ -437,7 +474,7 @@ impl Pass {
                 ..Default::default()
             });
             pass.set_pipeline(&self.emitters);
-            pass.set_bind_group(0, &*source, &[]);
+            pass.set_bind_group(0, &self.reduced, &[]);
             let a = mix as f64;
             pass.set_blend_constant(g::Color {
                 r: a,

@@ -100,11 +100,11 @@ func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Boo
     return true
 }
 
-@_cdecl("bluefin_tv_play")
-@MainActor func playPublicStream(_ raw: UnsafePointer<CChar>, _ movie: Bool) -> Bool {
+@_cdecl("bluefin_tv_play_title")
+@MainActor func playPublicStream(_ raw: UnsafePointer<CChar>, _ movie: Bool, _ title: UnsafePointer<CChar>) -> Bool {
     guard let url = URL(string: String(cString: raw)), url.scheme == "https",
           url.host != nil, url.user == nil, url.password == nil else { return false }
-    return GPUITelevision.shared.play(url, movie: movie)
+    return GPUITelevision.shared.play(url, movie: movie, title: String(cString: title))
 }
 
 @_silgen_name("bluefin_gpui_refresh") private func refreshWindow(_ reset: Bool)
@@ -437,17 +437,54 @@ struct GPUITelevisionRoot: View {
     private var status: NSKeyValueObservation?
     private var completion: NSObjectProtocol?
 
-    func play(_ url: URL, movie: Bool) -> Bool {
-        guard let root = surface?.rootViewController, root.presentedViewController == nil,
+    private var dock: UIHostingController<TelevisionDock>?
+    private var releasedPublicFocus = false
+
+    func showDock(_ model: RoomDock) -> Bool {
+        guard let surface, let parent = surface.rootViewController, dock == nil else { return false }
+        let host = UIHostingController(rootView: TelevisionDock(dock: model))
+        parent.addChild(host)
+        let bar = host.view!
+        bar.backgroundColor = .clear
+        bar.isUserInteractionEnabled = false
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        parent.view.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.centerXAnchor.constraint(equalTo: parent.view.centerXAnchor),
+            bar.bottomAnchor.constraint(equalTo: parent.view.safeAreaLayoutGuide.bottomAnchor, constant: -110),
+            bar.widthAnchor.constraint(equalToConstant: RoomLayout.shared.maxWidth * 2),
+            bar.heightAnchor.constraint(equalToConstant: RoomLayout.shared.height * 2)
+        ])
+        host.didMove(toParent: parent)
+        dock = host
+        if publicPlayer != nil && !releasedPublicFocus {
+            releasedPublicFocus = true
+            _ = pressKey(GPUIRemoteKey.menu.rawValue)
+        }
+        surface.makeKeyAndVisible()
+        remote.setActive(true)
+        return true
+    }
+    private func removeDock() {
+        dock?.willMove(toParent: nil)
+        dock?.view.removeFromSuperview()
+        dock?.removeFromParent()
+        dock = nil
+    }
+
+    func play(_ url: URL, movie: Bool, title: String) -> Bool {
+        guard !showingLibraryPlayer, let root = previous?.rootViewController, root.presentedViewController == nil,
               playback == nil else { return false }
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         publicPlayer = player
-        let controller = UIHostingController(rootView: RoomPlayer(player: player, movie: movie, close: { [weak self] in
+        let controller = UIHostingController(rootView: RoomPlayer(player: player, movie: movie, title: title, close: { [weak self] in
             self?.playback?.dismiss(animated: true)
         }))
         controller.modalPresentationStyle = .fullScreen
         playback = controller
+        surface?.isHidden = true
+        previous?.makeKeyAndVisible()
         remote.setActive(false)
         completion = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime,
                                                              object: item, queue: .main) { [weak controller] _ in
@@ -490,6 +527,20 @@ struct GPUITelevisionRoot: View {
             surface?.isHidden = true
             previous?.makeKeyAndVisible()
         }
+        if let dock {
+            let player = dock.rootView.dock.player
+            if (showingMedia && store?.playback?.player === player) ||
+                (publicPlayer === player && playback?.presentingViewController != nil) {
+                drawLibrary()
+                return
+            }
+            removeDock()
+            if showingMedia {
+                surface?.isHidden = true
+                previous?.makeKeyAndVisible()
+                remote.setActive(false)
+            }
+        }
         if showingLibraryPlayer {
             guard !showingMedia else { return }
             showingLibraryPlayer = false
@@ -505,9 +556,15 @@ struct GPUITelevisionRoot: View {
             completion = nil
             status = nil
             playback = nil
+            surface?.makeKeyAndVisible()
             remote.setActive(true)
-            _ = pressKey(GPUIRemoteKey.menu.rawValue)
+            if !releasedPublicFocus { _ = pressKey(GPUIRemoteKey.menu.rawValue) }
+            releasedPublicFocus = false
         }
+        drawLibrary()
+    }
+
+    private func drawLibrary() {
         if surface?.isKeyWindow == true && UIApplication.shared.applicationState == .active {
             remote.advance(at: CACurrentMediaTime())
             drawFrame()
@@ -524,6 +581,12 @@ struct GPUITelevisionRoot: View {
             remote.accessibilityValue = String((history + String(key.rawValue)).suffix(32))
         }
         #endif
+        if let dock, dock.rootView.dock.handle(key, leave: {
+            self.removeDock()
+            self.remote.setActive(false)
+            self.surface?.isHidden = true
+            self.previous?.makeKeyAndVisible()
+        }) { return true }
         return pressKey(key.rawValue)
     }
 }
