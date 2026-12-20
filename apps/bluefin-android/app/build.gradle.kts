@@ -88,6 +88,11 @@ if (gpuiWebDir != null) {
         "loft.webp" to 512 * 1024,
         "cinema.webp" to 512 * 1024,
     )
+    bundle["lunar.bin"] = 128 * 1024
+    for (image in listOf("textiles", "coast", "moon-print") +
+        (0..10).flatMap { listOf("seat-$it", "upright-$it") }) {
+        bundle["$image.webp"] = 512 * 1024
+    }
     val module = root.resolve("bluefin_gpui.js")
     check(Files.isRegularFile(module.toPath(), LinkOption.NOFOLLOW_LINKS) && module.length() in 1..4_194_304L) {
         "Missing or invalid Bluefin GPUI web module"

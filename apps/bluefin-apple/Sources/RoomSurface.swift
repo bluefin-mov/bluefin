@@ -36,12 +36,31 @@ struct RoomSettings: Equatable {
     var camera = RoomCamera()
     var kind: Int
     var light: Float = -1
-    var gain: Float = 0.65
+    var levels = Array(repeating: Float(0.65), count: RoomLayout.shared.rooms.count)
+    var gain: Float {
+        get { levels[kind] }
+        set { levels[kind] = min(1, max(0.01, newValue)) }
+    }
+    var autoWhite = false
+    var hue: UInt32 = 0
+    var rear = false
+    var walking = false
+    var eye = SIMD3<Float>.zero
+    mutating func step(_ distance: Float, reset: Bool = false) {
+        if walking || reset {
+            let next = bluefin_room_step(UInt32(kind), BluefinRoomEye(x: eye.x, y: eye.y, z: eye.z),
+                                         camera.yaw, distance, reset)
+            eye = SIMD3(next.x, next.y, next.z)
+        } else {
+            camera.magnify(exp(distance))
+        }
+    }
     var lines = true
     var curve = true
     var fill = false
     var fit = 0
     var reduced = false
+    var returning = false
 }
 
 /// The decoder and its clock stay on the same AVPlayerItem. Only a Metal
@@ -300,6 +319,8 @@ struct RoomSurface: UIViewRepresentable {
             f.zoom = options.camera.zoom
             f.gain = options.gain
             f.light = options.light
+            f.eye = BluefinRoomEye(x: options.eye.x, y: options.eye.y, z: options.eye.z)
+            f.hue = options.hue
             f.rate = owner.player.rate
             f.flags = UInt32(options.fit << 8)
             if options.curve { f.flags |= 1 }
@@ -308,6 +329,10 @@ struct RoomSurface: UIViewRepresentable {
             if options.fill { f.flags |= 8 }
             if f.seconds >= f.duration && f.duration > 0 { f.flags |= 16 }
             if owner.episode { f.flags |= 32 }
+            if options.walking { f.flags |= 64 }
+            if options.autoWhite { f.flags |= 128 }
+            if options.rear { f.flags |= 1024 }
+            if options.returning { f.flags |= 2048 }
             busy = true
             renderer.submit(f, buffer: buffer) { [weak self] success in
                 guard let self, clock != nil else { return }

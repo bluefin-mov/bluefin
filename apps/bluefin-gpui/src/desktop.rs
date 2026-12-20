@@ -102,6 +102,7 @@ impl Player {
             super::television::play(
                 source.public_stream().ok_or("No public stream available")?,
                 item.shelf == Shelf::Movies,
+                &item.title,
             )?;
             Ok(Self)
         }

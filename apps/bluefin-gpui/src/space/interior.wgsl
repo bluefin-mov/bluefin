@@ -22,6 +22,7 @@ struct Scene {
 @group(0) @binding(11) var waterfront:texture_2d<f32>;
 @group(0) @binding(12) var stillLife:texture_2d<f32>;
 @group(0) @binding(13) var zones:texture_2d<f32>;
+@group(0) @binding(14) var screenMap:texture_2d<f32>;
 struct Vertex {
     @builtin(position) pos:vec4f,
     @location(0) p:vec3f, @location(1) n:vec3f, @location(2) uv:vec2f,
@@ -40,7 +41,7 @@ struct Vertex {
 fn cabinetZ()->f32 {return select(-1.59,-2.118,scene.media.x==5.);}
 @vertex fn vs(@location(0) point:vec3f, @location(1) n:vec3f, @location(2) uv:vec2f,
     @location(3) material:f32, @location(4) base:vec3f, @location(5) transport:vec4f,
-    @location(6) distribution:vec4f, @location(7) remaining:vec4f, @builtin(instance_index) instance:u32)->Vertex {
+    @location(6) distribution:vec4f, @location(7) remaining:vec4f, @location(8) pathTint:vec4f, @builtin(instance_index) instance:u32)->Vertex {
     let batch=instance&7u;
     var angle=0.; var off=vec3f(0.); var tint=base;
     if batch==1u {angle=select(scene.eye.w,0.,material==56.);off=vec3f(0.,.722,cabinetZ());}
@@ -185,7 +186,9 @@ fn cabinetZ()->f32 {return select(-1.59,-2.118,scene.media.x==5.);}
         let coeff=select(transport.z,transport.w,scene.media.x==5.);
         let e=coeff*coeff;
         let strength=e/max(.02,1.-e);
-        screenFlux=vec4f(source*strength,remaining.z);
+        // RGB transfer includes neutral direct paths and the colour
+        // absorbed by both diffuse intersections on indirect paths.
+        screenFlux=vec4f(source*strength*pathTint.rgb*(255./96.),remaining.z);
     }
     return Vertex(clip,p,normal,uv,vec2i(i32(material+.5),i32(instance)),tint,ledFlux,screenFlux,edgeLight,transport,
         patches[0],patches[1],patches[2],patches[3],patches[4],patches[5]);
@@ -276,8 +279,12 @@ fn pool(p:vec2f,centre:vec2f,r:vec2f)->f32 {
     let q=1.+footprint(p,centre,r);
     return 1./(q*q);
 }
-// The reflected ray must reach the active display. Filter its angular
-// footprint against six linear picture averages, never another video copy.
+// Glossy surfaces resolve the reflected part of the screen. Broader
+// lobes approach the same six integrated sources as the diffuse bake.
+fn screenEnergy(uv:vec2f)->vec3f {
+    let encoded=tex(screenMap,uv);
+    return encoded*encoded;
+}
 fn displayRay(i:Vertex,pos:vec3f,dir:vec3f,center:vec3f,size:vec2f,rough:f32)->vec3f {
     if(dir.z>=-.001 || pos.z<=center.z){return vec3f(0.);}
     var travel=(center.z-pos.z)/dir.z;
@@ -289,6 +296,15 @@ fn displayRay(i:Vertex,pos:vec3f,dir:vec3f,center:vec3f,size:vec2f,rough:f32)->v
     var mid=mix(i.cell1,i.cell4,st.y);
     var right=mix(i.cell2,i.cell5,st.y);
     var source=mid+max(0.,st.x)*(right-mid)+max(0.,-st.x)*(left-mid);
+    let detailWeight=1.-smoothstep(.075,.32,max(radius.x,radius.y));
+    if(detailWeight*mask.x*mask.y>.001){
+        let uv=vec2f(.5+q.x,.5-q.y);
+        let dx=vec2f(radius.x*.58,0.);
+        let dy=vec2f(0.,radius.y*.58);
+        let fine=(screenEnergy(uv)*2.+screenEnergy(uv-dx)+screenEnergy(uv+dx)
+                  +screenEnergy(uv-dy)+screenEnergy(uv+dy))/6.;
+        source=mix(source,fine,detailWeight);
+    }
     return source*(mask.x*mask.y)/(1.+dot(radius,radius));
 }
 // Blurred image of a finite emitter. The angular radius includes the
@@ -1962,9 +1978,13 @@ fn pendantBeam(p0:vec3f)->vec3f {
             let offset=p-vec3f(0.,.722,cabinetZ());
             let pos=vec3f(cs*offset.x-sn*offset.z,offset.y,sn*offset.x+cs*offset.z);
             let recv=vec3f(cs*n.x-sn*n.z,n.y,sn*n.x+cs*n.z);
-            let mirror=reflect(-v,n);
-            let specDir=vec3f(cs*mirror.x-sn*mirror.z,mirror.y,sn*mirror.x+cs*mirror.z);
-            let gloss=select(.009,.089,finish==255 || finish==217 || finish==216);
+            // Finite-area GGX highlights on the tube's receivers. Rough
+            // cloth remains diffuse, polished metal reflects tinted light.
+            let metal=finish==216;
+            let polished=finish==255 || finish==217;
+            let roughness=select(select(.69,.28,polished),.34,metal);
+            let f0=select(vec3f(.04),vec3f(.68,.40,.16),metal);
+            let viewDir=vec3f(cs*v.x-sn*v.z,v.y,sn*v.x+cs*v.z);
             var lights=array<vec3f,6>(i.cell0,i.cell1,i.cell2,i.cell3,i.cell4,i.cell5);
             var incident=vec3f(0.);
             var bounced=vec3f(0.);
@@ -1978,10 +1998,19 @@ fn pendantBeam(p0:vec3f)->vec3f {
                 let emissionCos=max(0.,-dot(face.xyz,dir));
                 let through=glassThrough(emissionCos);
                 let fall=omega*max(0.,dot(recv,dir))*emissionCos*through;
-                let lobe=max(0.,dot(specDir,dir));
-                let lobe4=lobe*lobe*lobe*lobe;
-                incident+=lights[j]*fall;
-                highlight+=lights[j]*(fall*gloss*lobe4*lobe4*lobe4);
+                let halfRay=viewDir+dir;
+                let halfDir=halfRay*inverseSqrt(max(.00001,dot(halfRay,halfRay)));
+                let nh=clamp(dot(recv,halfDir),0.,1.);
+                let vh=clamp(dot(viewDir,halfDir),0.,1.);
+                let nv=max(.001,dot(recv,viewDir));
+                let nl=max(.001,dot(recv,dir));
+                let alpha=roughness*roughness;
+                let a2=min(1.,alpha*alpha+omega);
+                let denom=1.-nh*nh*(1.-a2);
+                let vis=.5/max(.001,nl*sqrt(nv*nv*(1.-a2)+a2)+nv*sqrt(nl*nl*(1.-a2)+a2));
+                let fresnel=f0+(1.-f0)*pow(1.-vh,5.);
+                incident+=lights[j]*fall*(1.-fresnel);
+                highlight+=lights[j]*fall*fresnel*(a2*vis/(denom*denom));
                 // A short-range diffuse return from the cabinet and nearby
                 // surfaces preserves left/right colour as the set turns.
                 bounced+=lights[j]*(omega*emissionCos*through)*max(0.,.31+.69*dot(recv,dir));

@@ -125,7 +125,7 @@ impl Mesh {
         for t in 0..segments * 7 {
             let k = rim + t / 7;
             let vertex = &self.data[k * STRIDE..(k + 1) * STRIDE];
-            let light: [u8; 12] = vertex[48..60].try_into().unwrap();
+            let light: [u8; 16] = vertex[48..].try_into().unwrap();
             let theta = TAU * (t as f32 + sample()) / (segments * 7) as f32;
             let (s, c) = theta.sin_cos();
             let roots = 1.306 + sample() * 0.005;
@@ -150,7 +150,7 @@ impl Mesh {
                     ];
                     self.point(p, n, [theta / TAU, 1.], 52., 241);
                     let end = self.data.len();
-                    self.data[end - 12..].copy_from_slice(&light);
+                    self.data[end - 16..].copy_from_slice(&light);
                 }
             }
             cell(&mut self.indices, base + 3, 1, 2);
@@ -158,7 +158,7 @@ impl Mesh {
         }
     }
 
-    pub(super) fn light_mesh(&mut self, lights: &[[u8; 12]]) -> Option<()> {
+    pub(super) fn light_mesh(&mut self, lights: &[[u8; 16]]) -> Option<()> {
         let mut vertices = self.data.chunks_exact_mut(STRIDE);
         let Some(detail) = self.detail.take() else {
             for (v, g) in vertices.zip(lights) {
@@ -196,11 +196,22 @@ impl Mesh {
                     // Orient the interpolated lobe toward lit corners.
                     // A dark corner has no direction and must not tint white.
                     let mut lobes = [0usize; 6];
+                    let mut spectrum = [0u64; 3];
+                    let mut exposure = 0u64;
                     for c in 0..4 {
                         let light = &lights[indices[c]];
                         let strength = weights[c] * (light[3] as usize).pow(2);
+                        exposure += strength as u64;
+                        for l in 0..3 {
+                            spectrum[l] += strength as u64 * u64::from(light[12 + l]);
+                        }
                         for l in 0..6 {
                             lobes[l] += strength * light[4 + l] as usize;
+                        }
+                    }
+                    if exposure != 0 {
+                        for (channel, sum) in dst[12..15].iter_mut().zip(spectrum) {
+                            *channel = ((sum + exposure / 2) / exposure) as u8;
                         }
                     }
                     let total: usize = lobes.iter().sum();

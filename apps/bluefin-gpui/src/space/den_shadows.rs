@@ -184,7 +184,7 @@ pub(super) fn glass(mesh: &Mesh) -> io::Result<()> {
                             / (0.07 + r2);
                     }
                 }
-                sum += light * a;
+                sum += light * a.mean;
             }
             // Compress hot shades and leave precision for the dark sofa.
             let e = sum / 16.;

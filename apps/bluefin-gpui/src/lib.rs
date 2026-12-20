@@ -21,6 +21,7 @@ mod live_probe;
 #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
 mod local_media;
 mod mini;
+mod player_layout;
 mod podcasts;
 mod progress;
 mod public_search;
@@ -3631,7 +3632,7 @@ impl Bluefin {
             && size.height < px(540.)
             && search_input::touch_first();
         let tabs = !expanded_guide && !keyboard;
-        let mini_bottom = bottom + padding + px(if tabs { 74. } else { 0. });
+        let mini_bottom = bottom + padding + px(if tabs { player_layout::NAV_CLEARANCE } else { 0. });
         let mini_inset = floating.then_some((if bleed { padding } else { px(0.) }, mini_bottom));
         let trailing = mini_bottom
             + px(if self.music.docked() || (behind && !self.television) {

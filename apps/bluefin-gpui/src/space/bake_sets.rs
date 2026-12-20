@@ -116,13 +116,43 @@ fn dot(a: V, b: V) -> f32 {
 fn norm(a: V) -> V {
     scale(a, dot(a, a).max(1e-14).sqrt().recip())
 }
+// RGB diffuse reflectance relative to the hemispherical estimates
+// above. These are material estimates, not measured spectra. Preserve
+// luminance and reserve transmitted energy before tracing the next hit.
+#[derive(Clone, Copy)]
+struct Reflectance {
+    mean: f32,
+    rgb: V,
+}
+fn reflectance(finish: u32, mean: f32, transmission: f32) -> Reflectance {
+    let tint = match finish & 255 {
+        50 | 60 | 188 | 219 | 245 | 246 => [1., 0.83, 0.62], // cane, yarn, linen
+        57 | 249 | 253 => [1., 0.42, 0.16],                  // terracotta and shag
+        105 | 241 => [1., 0.74, 0.39],                       // corduroy and carpet
+        126 => [1., 0.63, 0.28],                             // curtains
+        151 => [1., 0.83, 0.65],
+        152 => [1., 0.55, 0.48],
+        153 => [1., 0.66, 0.42],
+        154 | 218 | 252 => [0.38, 1., 0.23], // foliage
+        155 | 158 | 170 => [1., 0.36, 0.07], // amber liquid
+        159 | 160 | 168 | 223 => [0.65, 0.76, 1.],
+        216 | 225 | 247 => [1., 0.62, 0.24],       // brass
+        224 | 226 | 228 => [1., 0.22, 0.14],       // auditorium textiles
+        234 | 235 | 240 | 255 => [1., 0.52, 0.26], // walnut
+        _ => [1.; 3],
+    };
+    let luma = dot(tint, [0.2126, 0.7152, 0.0722]);
+    let rgb = tint.map(|c| (c * mean / luma).min(1. - transmission));
+    Reflectance { mean, rgb }
+}
+
 #[derive(Clone)]
 struct Triangle {
     a: V,
     ab: V,
     ac: V,
     centroid: V,
-    albedo: f32,
+    albedo: Reflectance,
     transmission: f32,
 }
 struct Node {
@@ -185,7 +215,12 @@ impl World {
                     a,
                     ab,
                     ac,
-                    albedo: mesh.vertices[u16::from_le_bytes([tri[0], tri[1]]) as usize].2,
+                    albedo: {
+                        let index = u16::from_le_bytes([tri[0], tri[1]]) as usize;
+                        let (_, _, mean, transmission) = mesh.vertices[index];
+                        let finish = mesh.surface.get(index).map_or(0, |&(_, finish)| finish);
+                        reflectance(finish, mean, transmission)
+                    },
                     centroid: scale(at(a, at(b, c)), 1. / 3.),
                 });
             }
@@ -197,7 +232,7 @@ impl World {
         scene.build(0, scene.faces.len());
         scene
     }
-    fn trace(&self, p: V, d: V, limit: f32) -> Option<(f32, V, f32, f32)> {
+    fn trace(&self, p: V, d: V, limit: f32) -> Option<(f32, V, Reflectance, f32)> {
         let inv = d.map(|x| if x.abs() < 1e-10 { 1e10 } else { x.recip() });
         let mut count = 1;
         let mut stack = [0; 48];
@@ -474,7 +509,7 @@ fn sources(id: usize) -> Vec<Emitter> {
 #[derive(Clone, Copy, Default)]
 struct Transport {
     gains: [u8; 5],
-    profile: [f32; 7],
+    profile: [f32; 10],
 }
 fn patch(u: f32, v: f32) -> usize {
     (u * 3.) as usize + if v < 0.5 { 3 } else { 0 }
@@ -487,7 +522,7 @@ fn integrate(
     seed: usize,
     cabinet: Option<&World>,
 ) -> Transport {
-    let mut profile = [0.; 7];
+    let mut profile = [0.; 10];
     let den = cabinet.is_some();
     let p = at(p, scale(n, 0.002));
     let mut e = [0.; 5];
@@ -591,6 +626,10 @@ fn integrate(
             if !den && s.channel == 2 {
                 profile[patch(u, v)] += power;
                 profile[6] += power;
+                // Identity colour transfer for a direct path.
+                for c in &mut profile[7..] {
+                    *c += power;
+                }
             }
         }
     }
@@ -617,7 +656,8 @@ fn integrate(
         if let Some((r, m, albedo, _)) = world.trace(p, d, 12.) {
             let mut q = at(at(p, scale(d, r)), scale(m, 0.002));
             let mut normal = m;
-            let mut fraction = albedo / BOUNCES as f32;
+            let mut fraction = albedo.mean / BOUNCES as f32;
+            let mut throughput = scale(albedo.rgb, 1. / BOUNCES as f32);
             // A second diffuse reflection carries light around occluding
             // furniture and onto walls behind the screen. Sampling only
             // alternate rays at depth two keeps the estimator unbiased.
@@ -649,12 +689,16 @@ fn integrate(
                     } else {
                         light.p
                     };
-                    let power = direct(q, normal, source, light) * fraction;
+                    let radiance = direct(q, normal, source, light);
+                    let power = radiance * fraction;
                     e[channel] += power;
                     if light.channel == 2 {
                         let u = (source[0] - light.p[0]) / light.x[0] + 0.5;
                         let v = (source[1] - light.p[1]) / light.y[1] + 0.5;
                         profile[patch(u, v)] += power;
+                        for k in 0..3 {
+                            profile[7 + k] += radiance * throughput[k];
+                        }
                     }
                 }
                 if depth == 1 || i % 2 != 0 {
@@ -668,7 +712,10 @@ fn integrate(
                     break;
                 };
                 q = at(at(q, scale(ray, r2)), scale(n2, 0.002));
-                fraction *= 2. * reflectance;
+                fraction *= 2. * reflectance.mean;
+                for k in 0..3 {
+                    throughput[k] *= 2. * reflectance.rgb[k];
+                }
                 normal = n2;
             }
         }
@@ -677,9 +724,14 @@ fn integrate(
     Transport {
         gains: e.map(|v| ((v / (1. + v)).sqrt() * 255.).round() as u8),
         profile: if total > 0.000004 {
+            // Encode deviations from neutral at a lower weight so
+            // sharp shadow boundaries still get distinct angular lobes.
+            for c in &mut profile[7..] {
+                *c = (*c - total) * 0.20;
+            }
             profile.map(|v| v / total)
         } else {
-            [0.; 7]
+            [0.; 10]
         },
     }
 }
@@ -688,9 +740,10 @@ fn integrate(
 // independent of the dictionary so a compressed shadow stays a shadow.
 fn encode(result: &[Transport]) -> Vec<u8> {
     const COUNT: usize = 64;
-    let mut table = [[0f32; 7]; COUNT];
+    let mut table = [[0f32; 10]; COUNT];
     let mut label = vec![0u8; result.len()];
-    let dist = |a: &[f32; 7], b: &[f32; 7]| -> f32 { (0..7).map(|j| (a[j] - b[j]).powi(2)).sum() };
+    let dist =
+        |a: &[f32; 10], b: &[f32; 10]| -> f32 { (0..10).map(|j| (a[j] - b[j]).powi(2)).sum() };
     // Farthest point initialization keeps narrow openings represented.
     let mut nearest = vec![f32::MAX; result.len()];
     for k in 1..COUNT {
@@ -704,10 +757,10 @@ fn encode(result: &[Transport]) -> Vec<u8> {
         table[k] = result[best].profile;
     }
     for _ in 0..12 {
-        let mut sums = [[0.; 7]; COUNT];
+        let mut sums = [[0.; 10]; COUNT];
         let mut sizes = [0u32; COUNT];
         for (t, index) in result.iter().zip(label.iter_mut()) {
-            if t.profile == [0.; 7] {
+            if t.profile == [0.; 10] {
                 continue;
             }
             let mut best = 1;
@@ -733,7 +786,7 @@ fn encode(result: &[Transport]) -> Vec<u8> {
     }
     // Store channels in planes so broad areas of complete occlusion
     // compress even where another emitter illuminates fine details.
-    let mut data = Vec::with_capacity(6 * result.len() + COUNT * 7);
+    let mut data = Vec::with_capacity(6 * result.len() + COUNT * 10);
     for channel in 0..4 {
         data.extend(result.iter().map(|t| t.gains[channel]));
     }
@@ -741,7 +794,9 @@ fn encode(result: &[Transport]) -> Vec<u8> {
     // root to six bits so distant areas compress into uniform runs.
     data.extend(result.iter().map(|t| t.gains[4] & 0xfc));
     for row in table {
-        data.extend(row.map(|v| (255. * v).round() as u8));
+        data.extend(row[..7].iter().map(|v| (255. * v).round() as u8));
+        // One byte per colour per dictionary entry, no extra bytes per vertex.
+        data.extend(row[7..].iter().map(|v| ((1. + v * 5.) * 96.).round() as u8));
     }
     data.extend(label);
     miniz_oxide::deflate::compress_to_vec_zlib(&data, 9)
@@ -832,7 +887,7 @@ fn river(mesh: &Mesh) -> io::Result<()> {
 mod den_shadows;
 fn main() -> io::Result<()> {
     let pack = include_bytes!("../../assets/cabinets/furnishings.bin");
-    assert!(matches!(&pack[..4], b"BFK6" | b"BFK7" | b"BFK8"));
+    assert!(matches!(&pack[..4], b"BFK6" | b"BFK7" | b"BFK8" | b"BFK9"));
     let mut end = 4;
     for _ in 0..4 {
         end += 4 + u32::from_le_bytes(pack[end..end + 4].try_into().unwrap()) as usize;
@@ -889,7 +944,7 @@ fn main() -> io::Result<()> {
         }
         return out.write_all(&mesh.indices);
     }
-    io::stdout().write_all(b"BFK8")?;
+    io::stdout().write_all(b"BFK9")?;
     io::stdout().write_all(&pack[4..original])?;
     io::stdout().write_all(&(irradiance.len() as u32).to_le_bytes())?;
     io::stdout().write_all(irradiance)?;

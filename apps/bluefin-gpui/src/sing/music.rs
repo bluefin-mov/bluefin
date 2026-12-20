@@ -814,7 +814,7 @@ impl Bluefin {
                         .bottom(bottom)
                         .flex()
                         .justify_center()
-                        .child(dock.max_w(px(580.)).occlude()),
+                        .child(dock.max_w(px(crate::player_layout::BAR_LIMIT)).occlude()),
                 )
                 .into_any_element();
         }

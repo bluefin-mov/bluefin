@@ -403,7 +403,7 @@ impl Scene {
                 // Keep protocol indices stable while grouping the six interiors
                 // ahead of alternative sets in the same rooms.
                 let order: &[usize] = if self.screen {
-                    &[0, 10, 2, 5, 4, 1, 6, 7, 8, 3, 9]
+                    &catalog::TV_ORDER
                 } else {
                     &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
                 };
@@ -915,23 +915,13 @@ impl Scene {
             }
             return;
         }
-        let [x, y, z] = self.eye.get();
-        // Keep the camera inside the circulation area of the actual set.
-        let (a, b) = self.look.get()[0].sin_cos();
-        let dx = forward * a + right * b;
-        let dz = right * a - forward * b;
-        if self.room_id() == 0 {
-            let [x, z] = camera::den_step([x, z], [dx, dz]);
-            self.eye.set([x, y, z]);
-            return;
-        }
-        let (side, front, rear) = match self.room_id() {
-            5 => (0.63, -0.48, 0.62),
-            4 => (0.32, -0.52, 2.85),
-            _ => (1.63, -0.76, 1.12),
-        };
-        self.eye
-            .set([(x + dx).clamp(-side, side), y, (z + dz).clamp(front, rear)]);
+        self.eye.set(camera::step(
+            self.room_id(),
+            self.eye.get(),
+            self.look.get()[0],
+            forward,
+            right,
+        ));
     }
     fn look_around(&self) {
         self.tap.set(false);

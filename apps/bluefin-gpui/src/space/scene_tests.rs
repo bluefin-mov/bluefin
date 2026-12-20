@@ -30,10 +30,10 @@ fn decoded_media_and_all_receiver_variants_share_valid_walkable_geometry() {
                 assert!(mesh.plane[3] > 0. && mesh.plane[4] > 0.);
             }
             assert_eq!(
-                mesh.receivers * 6 + 448,
+                mesh.receivers * 6 + 640,
                 miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
                     kit.lights[id],
-                    65536 * 6 + 448
+                    65536 * 6 + 640
                 )
                 .unwrap()
                 .len()
@@ -443,6 +443,19 @@ fn light_profiles_preserve_white_and_resolve_shadowed_screen_regions() {
                 |v| (252..=258).contains(&v[52..58].iter().map(|&x| u16::from(x)).sum::<u16>())
             )
         );
+        // RGB transport is stored separately from the normalized lobe.
+        // A purely direct path preserves the source. Coloured intermediate
+        // surfaces filter the return even for an initially white screen.
+        assert!(
+            lit().any(|v| v[60].abs_diff(v[62]) > 4),
+            "room {id} lacks colour transfer"
+        );
+        for v in lit().filter(|v| v[58] == 255) {
+            assert!(
+                v[60..63].iter().all(|c| c.abs_diff(96) <= 2),
+                "direct path tinted in {id}"
+            );
+        }
         for patch in 0..6 {
             assert!(
                 lit().any(|v| v[52 + patch] > 120),
@@ -623,7 +636,7 @@ fn penthouse_bloom_silhouettes_and_flame_follow_the_reference_camera() {
 fn a_corrupt_direction_index_cannot_address_another_light_record() {
     let mut kit = Kit::read(SCENE).unwrap();
     let mut decoded =
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[0], 65536 * 6 + 448)
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[0], 65536 * 6 + 640)
             .unwrap();
     *decoded.last_mut().unwrap() = 64;
     let damaged = miniz_oxide::deflate::compress_to_vec_zlib(&decoded, 1);
@@ -635,9 +648,9 @@ fn a_corrupt_direction_index_cannot_address_another_light_record() {
 fn den_transfer_distinguishes_shadow_from_light_bounced_around_furniture() {
     let kit = Kit::read(SCENE).unwrap();
     let field =
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[0], 65536 * 6 + 448)
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(kit.lights[0], 65536 * 6 + 640)
             .unwrap();
-    let count = (field.len() - 448) / 6;
+    let count = (field.len() - 640) / 6;
     let samples =
         || (0..count).map(|i| std::array::from_fn::<_, 4, _>(|channel| field[channel * count + i]));
     assert!(samples().any(|v| v[2] > 150 && v[3] > 0));
