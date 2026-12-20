@@ -561,7 +561,12 @@ import UIKit
         default: throw CancellationError()
         }
         try Task.checkCancellation()
-        guard current, response.count <= 3_145_728 else { throw CancellationError() }
+        // A verified text may be 4 MiB before JSON escaping. Keep artwork,
+        // library pages and every other operation on the smaller budget.
+        let fields = input["input"] as? [String:Any]
+        let book = operation == "public" && fields?["operation"] as? String == "freeLibraryResource"
+            && fields?["action"] as? String == "read"
+        guard current, response.count <= (book ? 12_582_912 : 3_145_728) else { throw CancellationError() }
         return (response,operation == "art")
     }
 }

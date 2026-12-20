@@ -101,7 +101,14 @@ Project Gutenberg requires a United States selection in Sources. Read opens
 complete UTF-8 editions within the platform's response limits. Bluefin
 checks publisher markers for catalog editions and verifies pinned digests for
 the two fixed editions. The full-screen reader paginates at UTF-8 boundaries
-and preserves credits. Unsupported editions retain a publisher link. Reviewed LibriVox works expose all supplied chapters in order,
+and preserves credits. On the public site, an allowlisted numeric edition
+route retrieves the plain text from a fixed mirror without sending profile
+data or cookies. The same 4 MiB reader limit applies to those downloads.
+Store listings offer a separate Read in Bluefin action when a readable
+edition with the same title and author is available from an enabled source.
+Unsupported editions retain a publisher link.
+
+Reviewed LibriVox works expose all supplied chapters in order,
 with previous/next chapter controls during playback.
 
 Selecting a title checks its source preference again. Source, master library,

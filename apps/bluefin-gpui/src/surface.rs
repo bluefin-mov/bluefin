@@ -246,6 +246,16 @@ impl Bluefin {
             }
         }
         self.world_groups(&mut groups);
+        // A store's first page should never displace the in-app reader.
+        // Explicit shelf ordering remains authoritative.
+        if self.shelf == crate::Shelf::Books
+            && let Some(i) = groups
+                .iter()
+                .position(|(name, _)| name == "Read in Bluefin")
+        {
+            let first = usize::from(i > 0 && groups[0].0 == "Continue");
+            groups[first..=i].rotate_right(1);
+        }
         self.shelves.sort(self.shelf, &mut groups, |g| &g.0);
         groups
     }

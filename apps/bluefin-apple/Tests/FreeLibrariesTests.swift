@@ -129,6 +129,34 @@ import AVFoundation
         XCTAssertEqual(plan.item.mediaItem.Id, "free-library:blender:sample-bunny")
     }
 
+    func testResourceReadsReachTheStrictParserWithoutAnAccountOrRelayFields() async throws {
+        let account = AccountSession(server: "https://example.invalid", token: "fixture",
+            userId: "reader", username: "reader", deviceId: "test", allowHttp: false)
+        for operation in ["freeLibraryResource", "externalSourceResource"] {
+            // The action check runs after the exact field check but before any
+            // publisher lookup. This exercises the real Swift to Rust path offline.
+            do {
+                let _: MeshJSON = try await FreeLibraryAPI.request(operation, fields: ["action": "invalid"])
+                XCTFail("Should not read an invalid action")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, "Choose a permitted document or image action")
+            }
+            do {
+                let _: MeshJSON = try await FreeLibraryAPI.request(operation,
+                    fields: ["action": "invalid", "relayAllowlist": [String]()])
+                XCTFail("Caller-supplied relay metadata must still be rejected")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, "Public resources do not accept credentials, media URLs or extra fields")
+            }
+            do {
+                let _: MeshJSON = try await RustBridge.call(operation, session: account)
+                XCTFail("Private accounts cannot be used to read public documents")
+            } catch {
+                XCTAssertEqual(error.localizedDescription, "Public resources cannot use an account connection.")
+            }
+        }
+    }
+
     func testActualCoreGutenbergBookOpensInNativeReaderAndRespectsSourceSwitch() async throws {
         let (name, preferences) = try preferences()
         defer { preferences.removePersistentDomain(forName: name) }

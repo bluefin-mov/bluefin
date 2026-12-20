@@ -146,6 +146,12 @@ enum RustBridge {
             guard session == nil else {
                 throw BluefinError.message("Foreground scores use public Sports data.")
             }
+        case "freeLibraryResource", "externalSourceResource":
+            // Exact publisher reads accept only the document descriptor. Adding
+            // relay metadata here makes even a valid offline grant fail parsing.
+            guard session == nil else {
+                throw BluefinError.message("Public resources cannot use an account connection.")
+            }
         case "publicLiveGuide", "publicLiveDirectoryBrowse", "publicLiveDirectoryPlan":
             guard session == nil else {
                 throw BluefinError.message("Public channels cannot use an account connection.")
