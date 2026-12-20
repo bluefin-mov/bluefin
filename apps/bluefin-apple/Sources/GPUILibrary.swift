@@ -450,6 +450,9 @@ import UIKit
         defer { inFlight -= 1 }
         let response: Data
         switch operation {
+        case "jacket":
+            guard input.count == 2, let fields = input["input"] as? [String:Any] else { throw CancellationError() }
+            response = try await GPUIPublisherCover.read(fields, jacket:true)
         case "page": response = try await page(input,store)
         case "discoveryAccess":
             let caps: BluefinCapabilities = try await store.authenticated("bluefinCapabilities")
@@ -567,14 +570,14 @@ import UIKit
         let book = operation == "public" && fields?["operation"] as? String == "freeLibraryResource"
             && fields?["action"] as? String == "read"
         guard current, response.count <= (book ? 12_582_912 : 3_145_728) else { throw CancellationError() }
-        return (response,operation == "art")
+        return (response,operation == "art" || operation == "jacket")
     }
 }
 
 /// Both publishers serve JPEGs without cross-origin browser access. Accept
 /// catalog identities only. Never forward the paired library's URL or session.
 enum GPUIPublisherCover {
-    static func url(_ fields: [String: Any]) -> URL? {
+    static func url(_ fields: [String: Any], jacket: Bool = false) -> URL? {
         guard fields.count == 4, let source = fields["sourceId"] as? String,
               let id = fields["itemId"] as? String,
               ["enabled", "freeLibrariesEnabled"].allSatisfy({ name in
@@ -594,6 +597,7 @@ enum GPUIPublisherCover {
             let n = id.dropFirst(6)
             guard (1...9).contains(n.utf8.count), n.first != "0",
                   n.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            if jacket { return URL(string:"https://www.gutenberg.org/files/\(n)/\(n)-h/images/cover.jpg") }
             return URL(string:"https://www.gutenberg.org/cache/epub/\(n)/pg\(n).cover.medium.jpg")
         default: return nil
         }
@@ -614,9 +618,9 @@ enum GPUIPublisherCover {
         c.httpMaximumConnectionsPerHost = 4
         return URLSession(configuration:c,delegate:NoRedirects(),delegateQueue:nil)
     }()
-    static func read(_ fields: [String: Any]) async throws -> Data {
-        let limit = 256 * 1024
-        guard let url = url(fields), let id = fields["itemId"] as? String else { throw CancellationError() }
+    static func read(_ fields: [String: Any], jacket: Bool = false) async throws -> Data {
+        let limit = jacket ? 1024 * 1024 : 256 * 1024
+        guard let url = url(fields, jacket:jacket), let id = fields["itemId"] as? String else { throw CancellationError() }
         let (stream, response) = try await client.bytes(from:url)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200,
               http.url == url, http.mimeType == "image/jpeg",
@@ -627,6 +631,7 @@ enum GPUIPublisherCover {
             bytes.append(byte)
         }
         guard bytes.starts(with:[0xff,0xd8,0xff]) else { throw CancellationError() }
+        if jacket { return bytes }
         return try JSONSerialization.data(withJSONObject:["schema":1, "itemId":id, "jpeg":bytes.base64EncodedString()])
     }
 }

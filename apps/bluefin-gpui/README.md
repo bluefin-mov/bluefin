@@ -76,7 +76,11 @@ app fetches up to three covers at a time and cancels pending loads when leaving
 the shelf. The reviewed books are arranged in genre shelves. A cover request accepts an
 Archive work identifier or a numeric Gutenberg edition. The browser uses
 the Bluefin public read service. Apple and Android hosts can request those
-JPEGs directly. Both paths use fixed publisher hosts and a 256 KiB limit.
+JPEGs directly. Shelf thumbnails use fixed publisher hosts and a 256 KiB limit.
+On opening a book, the reader can request its full jacket separately, up
+to 1 MiB. The illustration fits inside the binding without stretching or
+cropping. A missing jacket leaves the shelf cover or a typeset title in
+place. The book keeps the same dimensions through loading and page turns.
 Select All titles to browse the same works alphabetically.
 
 Live TV opens the guide in local time. Left and Right move through the schedule
@@ -365,9 +369,10 @@ The web build embeds Ubuntu Light. See the [font notices](../bluefin-universal/a
 
 Visible Blender Studio catalog cards fetch their own preview from
 video.blender.org. Visible Project Gutenberg editions use covers from
-www.gutenberg.org. These requests reach the publisher and
+www.gutenberg.org. Bluefin.mov fetches Gutenberg art by edition through
+the same fixed catalog service as book text. Direct publisher requests
 can reveal the viewer’s network address. They carry no library credentials.
 The preview cache permits four simultaneous requests and clears when source
-preferences change. Direct previews are limited to 1 MiB each. The browser
-cover service and mobile bridges have the lower limit described above. Cards without a usable
-image retain their source or artist label.
+preferences change. Direct previews are limited to 1 MiB each. Shelf covers
+use the lower limit described above. Cards without a usable image retain
+their source or artist label.

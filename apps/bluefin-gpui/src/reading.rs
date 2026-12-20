@@ -23,6 +23,7 @@ pub(super) struct Reader {
     right_scroll: ScrollHandle,
     credits: bool,
     cover: Option<Arc<RenderImage>>,
+    jacket: Option<instance::Job<image::RgbaImage>>,
     closed: bool,
     zoom: f32,
     turn_animation: Option<Turn>,
@@ -115,6 +116,18 @@ impl PageLayout {
 
     fn book_width(self) -> Pixels {
         self.leaf * self.columns as f32 + px(2. * EDGE)
+    }
+
+    fn book_height(self) -> Pixels {
+        self.height + px(2. * EDGE)
+    }
+
+    fn volume(self) -> gpui::Div {
+        div()
+            .relative()
+            .w(self.book_width())
+            .h(self.book_height())
+            .flex_none()
     }
 
     fn first(self, page: usize) -> usize {
@@ -283,6 +296,7 @@ impl Reader {
         let anchor = bookmark.position() as usize;
         Self {
             bookmark,
+            jacket: None,
             cover,
             closed: anchor == 0,
             zoom: 1.,
@@ -308,11 +322,21 @@ impl Reader {
     pub(super) fn synchronize(&mut self, prefs: &Availability, cx: &mut Context<Bluefin>) {
         if !prefs.permits(&self.tile) {
             self.pending = None;
+            self.jacket = None;
             self.text.clear();
             self.original = None;
             self.pages.clear();
             self.error = "This edition is unavailable with the current source choices.".into();
             return;
+        }
+        if let Some(result) = self.jacket.as_ref().and_then(instance::Job::poll) {
+            self.jacket = None;
+            if let Ok(image) = result {
+                self.cover = Some(image_for(image));
+            }
+        }
+        if let Some(job) = &mut self.jacket {
+            job.notify_on_completion(cx);
         }
         if let Some(result) = self.pending.as_ref().and_then(host::Pending::poll) {
             self.pending = None;
@@ -456,7 +480,11 @@ impl Bluefin {
         };
         self.home.remember(&tile);
         let cover = self.artwork(&tile);
-        self.reader = Some(Reader::new(tile, cover, pending, error));
+        let mut reader = Reader::new(tile, cover, pending, error);
+        if reader.pending.is_some() && (reader.closed || reader.cover.is_none()) {
+            reader.jacket = previews::jacket(&reader.tile, reader.cover.is_some());
+        }
+        self.reader = Some(reader);
     }
 
     pub(super) fn reader_key(&mut self, key: &str, _w: &mut Window, cx: &mut Context<Self>) {
@@ -624,7 +652,11 @@ impl Bluefin {
             }
             footer = footer.child(source());
         } else if reader.pending.is_some() || reader.pages.is_empty() {
-            body = body.child(div().relative().size_full().child(reader.cover(l)));
+            body = body.child(
+                l.volume()
+                    .child(binding::case(l, 0.))
+                    .child(reader.cover(l, 1.)),
+            );
             footer = footer.justify_center().child("Loading the complete book…");
         } else {
             let total = reader.pages.len();

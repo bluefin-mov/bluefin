@@ -316,19 +316,12 @@ impl Reader {
 
     pub(super) fn spread(&self, l: PageLayout, w: &mut Window, cx: &Context<Bluefin>) -> Div {
         let turn = self.transition(w, cx);
-        let mut scene = div()
-            .relative()
-            .w(l.book_width())
-            .h(l.height + px(2. * EDGE))
-            .flex_none();
-        if !self.closed || turn.is_some() {
-            let progress = self.page as f32 / self.pages.len().max(1) as f32;
-            scene = scene.child(binding::case(l, progress));
-        }
+        let progress = self.page as f32 / self.pages.len().max(1) as f32;
+        let mut scene = l.volume().child(binding::case(l, progress));
         scene = if let Some((from, to, t)) = turn {
             scene.child(self.turning(l, from, to, t))
         } else if self.closed {
-            scene.cursor_pointer().child(self.cover(l))
+            scene.cursor_pointer().child(self.cover(l, 1.))
         } else {
             scene.child(self.open_book(l, self.page))
         };

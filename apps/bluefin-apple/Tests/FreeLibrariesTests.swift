@@ -129,6 +129,13 @@ import AVFoundation
         XCTAssertEqual(plan.item.mediaItem.Id, "free-library:blender:sample-bunny")
     }
 
+    func testResourceResponsePreservesPublisherBytes() throws {
+        let book = "\u{feff}War and Peace\r\nCafé\r\n"
+        let data = try JSONEncoder().encode(MeshJSON.object(["ok": .bool(true), "value": .object(["text": .string(book)])]))
+        let value = try RustBridge.resourceValue(data, as: MeshJSON.self)
+        XCTAssertEqual(Array(try XCTUnwrap(value["text"].string).utf8), Array(book.utf8))
+    }
+
     func testResourceReadsReachTheStrictParserWithoutAnAccountOrRelayFields() async throws {
         let account = AccountSession(server: "https://example.invalid", token: "fixture",
             userId: "reader", username: "reader", deviceId: "test", allowHttp: false)
