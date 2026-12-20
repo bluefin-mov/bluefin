@@ -61,3 +61,26 @@ test('file saves stream a granted download, refuse redirects and keep credential
   assert.equal(alerts.length,4)
   assert.equal(read.mock.callCount(),2)
 })
+
+test('only an exact book route can fetch same-origin edition bytes', async t => {
+  const original = globalThis.location
+  globalThis.location = new URL('https://bluefin.mov/')
+  t.after(() => { if (original) globalThis.location = original; else delete globalThis.location })
+  const signal = new AbortController().signal
+  const mock = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url.href, 'https://bluefin.mov/catalog/books/11')
+    assert.equal(options.credentials, 'omit')
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.referrerPolicy, 'no-referrer')
+    return new Response('Alice', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } })
+  })
+  const url = 'https://bluefin.mov/catalog/books/11'
+  for (const suffix of ['?profile=1', '#fragment', '/cover', '%2f']) {
+    await assert.rejects(providerBytes(url + suffix, 128, signal), /Invalid provider request/)
+  }
+  await assert.rejects(providerBytes(url, 128, signal, true), /Invalid provider request/)
+  const [bytes, type] = await providerBytes(url, 128, signal)
+  assert.equal(new TextDecoder().decode(bytes), 'Alice')
+  assert.equal(type, 'text/plain')
+  assert.equal(mock.mock.callCount(), 1)
+})

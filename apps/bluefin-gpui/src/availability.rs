@@ -7,6 +7,7 @@ use url::Url;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
+    Read,
     #[cfg(target_family = "wasm")]
     Download,
     Offer,
@@ -43,6 +44,9 @@ impl Link {
         #[cfg(target_family = "wasm")]
         if self.kind == Kind::Download {
             return Err("Choose an available file.");
+        }
+        if self.kind == Kind::Read {
+            return Err("Choose the public edition in Bluefin.");
         }
         if self.expires <= chrono::Utc::now().timestamp() as u64 {
             return Err("This offer expired. Reopen the title to check again.");
@@ -332,7 +336,27 @@ impl Bluefin {
         Ok(())
     }
 
-    fn follow_link(&self, link: &Link, cx: &mut Context<Self>) -> Result<(), &'static str> {
+    fn alternate_book(&self, tile: &Tile) -> Option<&Tile> {
+        editions::alternate(
+            tile,
+            self.items.iter().chain(&self.public_search.rows),
+            &self.preferences,
+        )
+    }
+    fn follow_link(&mut self, link: &Link, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        if link.kind == Kind::Read {
+            let edition = self
+                .detail
+                .as_ref()
+                .and_then(|tile| self.alternate_book(tile))
+                .filter(|t| t.id == link.action && t.source_title == link.name)
+                .cloned()
+                .ok_or("This edition is no longer available.")?;
+            self.close_detail();
+            self.open_reader(edition);
+            self.changed(cx);
+            return Ok(());
+        }
         #[cfg(target_family = "wasm")]
         if link.kind == Kind::Download {
             return self.save_file(self.detail.as_ref().ok_or("Choose a file.")?);
@@ -347,10 +371,22 @@ impl Bluefin {
         {
             return Vec::new();
         }
-        let links = options(
+        let mut links = options(
             tile,
             self.market_hint.country(&self.preferences.country).as_ref(),
         );
+        if let Some(book) = self.alternate_book(tile) {
+            links.insert(
+                0,
+                Link {
+                    name: book.source_title.clone(),
+                    action: book.id.clone(),
+                    url: String::new(),
+                    expires: u64::MAX,
+                    kind: Kind::Read,
+                },
+            );
+        }
         #[cfg(target_family = "wasm")]
         let links = self.download_link(tile).into_iter().chain(links).collect();
         links
@@ -373,6 +409,7 @@ impl Bluefin {
             let label = match link.kind {
                 #[cfg(target_family = "wasm")]
                 Kind::Download => "Download ↓".to_owned(),
+                Kind::Read => format!("Read in Bluefin · {}", link.name),
                 Kind::Search => format!("Search {} ↗", link.name),
                 _ => format!("{} ↗", link.label()),
             };

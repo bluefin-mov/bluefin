@@ -182,6 +182,49 @@ pub(super) fn convert(
     };
     Ok((tiles, next))
 }
+/// A store listing is never a text grant. Offer a separately credited
+/// public edition only when both the work and its author match.
+pub(super) fn alternate<'a>(
+    listing: &Tile,
+    available: impl Iterator<Item = &'a Tile>,
+    prefs: &Availability,
+) -> Option<&'a Tile> {
+    if listing.shelf != Shelf::Books
+        || listing.action != Action::Open
+        || listing.source != "apple-books"
+        || !prefs.permits(listing)
+        || listing.title.trim().is_empty()
+        || listing.subtitle.trim().is_empty()
+    {
+        return None;
+    }
+    let equal = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    available
+        .filter(|item| {
+            if item.action != Action::Read
+                || item.shelf != Shelf::Books
+                || item.parent.is_some()
+                || !matches!(item.source.as_str(), ARCHIVE | "gutenberg")
+            {
+                return false;
+            }
+            let (title, author) = if item.source == ARCHIVE {
+                item.title
+                    .rsplit_once(" by ")
+                    .unwrap_or((&item.title, &item.subtitle))
+            } else {
+                (item.title.as_str(), item.subtitle.as_str())
+            };
+            equal(title, &listing.title)
+                && (equal(author, &listing.subtitle)
+                    || author.split_once(", ").is_some_and(|(last, first)| {
+                        equal(&format!("{first} {last}"), &listing.subtitle)
+                    }))
+                && prefs.book_request(item).is_ok()
+        })
+        .min_by_key(|t| t.source != "gutenberg")
+}
+
 /// Only a single public DjVu transcript of this exact work can be selected.
 /// A PDF, a private/removed file or a changed grant keeps the source fallback.
 pub(super) fn transcript(work: &Tile, response: &Value) -> Result<Tile, String> {
@@ -418,6 +461,31 @@ mod tests {
         }
     }
     #[test]
+    fn stores_offer_a_separate_edition_only_for_enabled_matching_public_works() {
+        let mut p = prefs();
+        p.country = "US".into();
+        let books = super::super::catalog::load(&p);
+        let book = books.iter().find(|b| b.id == "book-11").unwrap();
+        let mut store = book.clone();
+        store.source = "apple-books".into();
+        store.action = Action::Open;
+        store.id = "ebook-123456".into();
+        store.plan = Value::Null;
+        store.subtitle = "Lewis Carroll".into();
+        assert_eq!(alternate(&store, books.iter(), &p).unwrap().id, book.id);
+        store.subtitle = "Someone Else".into();
+        assert!(alternate(&store, books.iter(), &p).is_none());
+        store.subtitle = book.subtitle.clone();
+        p.sources.insert("gutenberg".into(), false);
+        assert!(alternate(&store, books.iter(), &p).is_none());
+        p.sources.clear();
+        p.hidden.push("gutenberg|book-11".into());
+        assert!(alternate(&store, books.iter(), &p).is_none());
+        p.hidden.clear();
+        store.shelf = Shelf::Audiobooks;
+        assert!(alternate(&store, books.iter(), &p).is_none());
+    }
+    #[test]
     fn publisher_covers_are_exact_and_search_uses_only_archive() {
         assert_eq!(
             standard_ebooks_cover("archive-laozi_tao-te-ching").as_deref(),
@@ -469,6 +537,16 @@ mod tests {
             .pop()
             .unwrap();
         assert_eq!(work.action, Action::Read);
+        let mut store = work.clone();
+        store.action = Action::Open;
+        store.source = "apple-books".into();
+        let mut copy = work.clone();
+        copy.title = "Book by Author".into();
+        copy.subtitle = "Standard Ebooks".into();
+        assert_eq!(
+            alternate(&store, [&copy].into_iter(), &p).unwrap().id,
+            work.id
+        );
         let input = p.book_request(&work).unwrap();
         assert_eq!(input["parentItemId"], work.id);
         let files = free::Request::parse(&input).unwrap();

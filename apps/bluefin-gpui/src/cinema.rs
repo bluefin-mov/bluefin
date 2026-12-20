@@ -684,6 +684,9 @@ impl Bluefin {
                 Shelf::Music | Shelf::Podcasts | Shelf::Audiobooks => "Where to listen",
                 _ => "Where to watch",
             },
+            Action::Open if t.shelf == Shelf::Books && t.source == "apple-books" => {
+                "View in store ↗"
+            }
             Action::Play if resume && t.parent.is_some() && material::progress(t).is_none() => {
                 "Play next"
             }

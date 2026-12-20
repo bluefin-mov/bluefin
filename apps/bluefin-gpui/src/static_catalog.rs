@@ -295,7 +295,25 @@ pub(crate) async fn public_read(input: &Value, signal: &AbortSignal) -> Result<V
             let request = public_resources::Request::parse(input)?;
             let plan = library(request.plan_input(), signal).await?;
             let selection = public_resources::Selection::from_plan(request, &plan)?;
-            let (body, mime) = bytes(selection.url(), selection.max_bytes(), signal).await?;
+            let edition = (input["sourceId"] == "gutenberg"
+                && input["country"] == "US"
+                && selection.mime() == "text/plain"
+                && web_sys::window().is_some_and(|w| {
+                    matches!(
+                        w.location().origin().as_deref(),
+                        Ok("https://bluefin.mov" | "http://127.0.0.1:48327")
+                    )
+                }))
+            .then_some(&input["itemId"])
+            .and_then(Value::as_str)
+            .and_then(|id| {
+                id.strip_prefix("book-")
+                    .or_else(|| id.strip_prefix("ebook-"))
+            })
+            .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+            .map(|number| format!("https://bluefin.mov/catalog/books/{number}"));
+            let url = edition.as_deref().unwrap_or_else(|| selection.url());
+            let (body, mime) = bytes(url, selection.max_bytes(), signal).await?;
             Ok(selection.complete(&body, &mime)?)
         }
         "freeLibraryCover" => {

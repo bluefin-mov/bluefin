@@ -47,10 +47,10 @@ pub fn available() -> bool {
 async fn send(request: Value) -> Result<Vec<u8>, String> {
     use wasm_bindgen::prelude::*;
     #[wasm_bindgen(inline_js = r#"
-        export async function applePage(text) {
+        export async function applePage(text, maxBytes) {
             if (location.protocol !== "bluefin-gpui:") throw Error();
             const data = await window.webkit.messageHandlers.bluefinPage.postMessage(text);
-            if (typeof data !== 'string' || data.length > 4194304) throw Error();
+            if (typeof data !== 'string' || data.length > maxBytes) throw Error();
             if (data.startsWith("image:")) {
                 const b = atob(data.slice(6)), out = new Uint8Array(b.length);
                 for(let i=0;i<b.length;i++) out[i]=b.charCodeAt(i);
@@ -61,9 +61,17 @@ async fn send(request: Value) -> Result<Vec<u8>, String> {
     "#)]
     extern "C" {
         #[wasm_bindgen(catch, js_name = applePage)]
-        async fn read(s: &str) -> Result<JsValue, JsValue>;
+        async fn read(s: &str, max_bytes: usize) -> Result<JsValue, JsValue>;
     }
-    let bytes = read(&request.to_string())
+    let limit = if request["op"] == "public"
+        && request["input"]["operation"] == "freeLibraryResource"
+        && request["input"]["action"] == "read"
+    {
+        bluefin_catalog::public_resources::MAX_RESPONSE_BYTES
+    } else {
+        4 * 1024 * 1024
+    };
+    let bytes = read(&request.to_string(), limit)
         .await
         .map_err(|_| "The app could not load this item.")?;
     Ok(js_sys::Uint8Array::new(&bytes).to_vec())
@@ -85,7 +93,9 @@ async fn send(request: Value) -> Result<Vec<u8>, String> {
         // The host resolves exactly once, including failure/cancellation. The
         // sender remains valid even if the user has left the requesting page.
         let tx = unsafe { Box::from_raw(context.cast::<Reply>()) };
-        if !bytes.is_null() && (1..=4_194_304).contains(&size) {
+        if !bytes.is_null()
+            && (1..=bluefin_catalog::public_resources::MAX_RESPONSE_BYTES).contains(&size)
+        {
             let _ = tx.send(unsafe { std::slice::from_raw_parts(bytes, size) }.to_vec());
         }
     }

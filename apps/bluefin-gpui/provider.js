@@ -1,14 +1,16 @@
 // Only Rust's audited catalog constructors choose the URL and maximum size.
 export async function providerBytes(url, limit, signal, prefix = false) {
   const target = new URL(url)
+  const edition = !prefix && location.origin === 'https://bluefin.mov' &&
+    /^https:\/\/bluefin\.mov\/catalog\/books\/[1-9][0-9]{0,4}$/.test(url)
   if (target.protocol !== 'https:' || target.username || target.password ||
-      target.origin === location.origin || !Number.isSafeInteger(limit) || limit < 1 || limit > 12 * 1024 * 1024) {
+      (!edition && target.origin === location.origin) || !Number.isSafeInteger(limit) || limit < 1 || limit > 12 * 1024 * 1024) {
     throw Error('Invalid provider request')
   }
   const response = await fetch(target, {
     credentials: 'omit', referrerPolicy: 'no-referrer', mode: 'cors',
     redirect: 'error', headers: prefix ? { Range: 'bytes=0-' + (limit - 1) } : undefined,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)])
+    signal: AbortSignal.any([signal, AbortSignal.timeout(edition ? 30000 : 15000)])
   })
   if (!response.ok || !response.body || (!prefix && Number(response.headers.get('content-length')) > limit)) {
     await response.body?.cancel()

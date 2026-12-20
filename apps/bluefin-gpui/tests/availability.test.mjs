@@ -58,3 +58,40 @@ test('artwork requests stay on the selected title and never forward viewer data'
     assert.equal(count, 1)
   }
 })
+test('the book transport accepts only catalog editions and keeps the profile private', async () => {
+  const calls = []
+  const read = (url, init) => {
+    calls.push(url)
+    assert.equal(init.redirect, 'manual')
+    assert.deepEqual(Object.keys(init.headers).sort(), ['Accept', 'User-Agent'])
+    return new Response('Chapter I', { headers: { 'Content-Type': 'text/plain; charset=UTF-8', 'Set-Cookie': 'test=1' } })
+  }
+  for (const path of ['books/011', 'books/11?x=1', 'books/11%2F42', 'books/11/other', 'books/100', 'books/12345']) {
+    assert.equal((await lookup(request(path), read)).status, 404)
+  }
+  const req = request('books/1342')
+  req.headers.set('Sec-Fetch-Site', 'cross-site')
+  assert.equal((await lookup(req, read)).status, 403)
+  assert.deepEqual(calls, [])
+  const r = await lookup(request('books/11'), read)
+  assert.equal(await r.text(), 'Chapter I')
+  assert.equal(r.headers.get('Set-Cookie'), null)
+  assert.equal(r.headers.get('Access-Control-Allow-Origin'), null)
+  assert.equal(r.headers.get('Cache-Control'), 'no-store')
+  req.headers.set('Origin', 'http://127.0.0.1:48327')
+  const desktop = await lookup(req, read)
+  assert.equal(desktop.headers.get('Access-Control-Allow-Origin'), 'http://127.0.0.1:48327')
+  assert.equal(await desktop.text(), 'Chapter I')
+  assert.deepEqual(calls, ['https://mirrors.xmission.com/gutenberg/1/11/11-0.txt',
+    'https://mirrors.xmission.com/gutenberg/1/3/4/1342/1342-0.txt'])
+})
+test('the book transport rejects redirects, partial responses, HTML and oversized text', async () => {
+  const load = (status, headers, body = 'abc') => lookup(request('books/11'), () =>
+    new Response(body, { status, headers: { 'Content-Type': 'text/plain', ...headers } }))
+  for (const args of [[206], [302], [200, {'Content-Range': 'bytes 0-2/4'}],
+    [200, {'Content-Type':'text/html'}], [200, {'Content-Length':'4194305'}]]) {
+    assert.equal((await load(...args)).status, 502)
+  }
+  const large = await load(200, {}, new Uint8Array(4194305))
+  await assert.rejects(large.arrayBuffer(), /reader limit/)
+})

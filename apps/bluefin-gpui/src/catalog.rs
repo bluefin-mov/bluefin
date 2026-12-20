@@ -305,12 +305,11 @@ fn fits_reader(id: &str) -> bool {
         "ebook-37683" => 2_231_277,
         _ => return true,
     };
-    let limit = if cfg!(target_family = "wasm") && super::pairing::native_handoff() {
-        if super::attached::available() {
-            3 * 1024 * 1024
-        } else {
-            2 * 1024 * 1024
-        }
+    let limit = if cfg!(target_family = "wasm")
+        && super::pairing::native_handoff()
+        && !super::attached::available()
+    {
+        2 * 1024 * 1024
     } else {
         public_resources::MAX_TEXT_BYTES
     };
@@ -950,6 +949,8 @@ fn reading_shelf(t: &Tile) -> &'static str {
             Some("37683" | "2680" | "62383" | "78027" | "1232") => "Ideas & reference",
             _ => "More to read",
         }
+    } else if t.shelf == Shelf::Books && t.action == Action::Read {
+        "Read in Bluefin"
     } else if t.source == "librivox" {
         "Unabridged classics"
     } else if t.shelf == Shelf::Audiobooks {
