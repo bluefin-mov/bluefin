@@ -74,22 +74,21 @@ impl Reader {
         let mut scene = div().absolute().inset_0();
         let Some(old) = from else {
             // The hard cover pivots as one rigid board.
-            let end = l.book_width() * (1. - t);
+            let k = (t * std::f32::consts::FRAC_PI_2).cos().clamp(0., 1.);
+            let hinge = (l.book_width() - px(3.)) * k;
+            let shadow = (l.book_width() * 0.12).min(px(84.)) * (1. - k);
             return scene
                 .child(self.open_book(l, to))
                 .child(
                     div()
                         .absolute()
-                        .inset_0()
-                        .bg(rgba(0x170f0800 | ((1. - t) * 90.) as u32)),
+                        .top(e)
+                        .bottom(e)
+                        .left(hinge)
+                        .w(shadow)
+                        .bg(wash(90., 0x14090066, 0x14090000)),
                 )
-                .child(clip(
-                    px(0.),
-                    end,
-                    self.cover(l)
-                        .left(-l.book_width() * t * 0.5)
-                        .w(l.book_width()),
-                ));
+                .when(hinge > px(1.), |d| d.child(self.cover(l, k)));
         };
         let spine = if facing { e + l.leaf } else { e };
         if facing {

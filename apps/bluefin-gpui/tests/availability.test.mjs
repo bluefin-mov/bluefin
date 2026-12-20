@@ -95,3 +95,28 @@ test('the book transport rejects redirects, partial responses, HTML and oversize
   const large = await load(200, {}, new Uint8Array(4194305))
   await assert.rejects(large.arrayBuffer(), /reader limit/)
 })
+
+test('book covers and thumbnails come from the selected edition with separate size limits', async () => {
+  const urls = []
+  const read = (url, init) => {
+    urls.push(url)
+    assert.equal(init.headers.Accept, 'image/jpeg')
+    assert.equal(init.redirect, 'manual')
+    assert.deepEqual(Object.keys(init.headers).sort(), ['Accept', 'User-Agent'])
+    return new Response(new Uint8Array([255,216,255,217]), {headers:{'Content-Type':'image/jpeg'}})
+  }
+  for (const kind of ['cover','thumbnail']) {
+    const get = fn => lookup(request('books/11/' + kind), fn)
+    const r = await get(read)
+    assert.equal(r.status, 200)
+    assert.equal(r.headers.get('Content-Type'), 'image/jpeg')
+    assert.equal(await r.arrayBuffer().then(b => b.byteLength), 4)
+    assert.equal((await get(() => new Response('<html>'))).status, 502)
+    const max = (kind === 'cover' ? 1024 : 256) * 1024
+    assert.equal((await get(() => new Response('x', {headers:{'Content-Type':'image/jpeg','Content-Length':String(max+1)}}))).status,502)
+  }
+  for (const path of ['books/1211/cover','books/11/cover/bad','books/11/cover?image=x']) {
+    assert.equal((await lookup(request(path),read)).status,404)
+  }
+  assert.deepEqual(urls,['https://www.gutenberg.org/files/11/11-h/images/cover.jpg','https://www.gutenberg.org/cache/epub/11/pg11.cover.medium.jpg'])
+})

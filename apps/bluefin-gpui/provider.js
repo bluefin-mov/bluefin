@@ -2,7 +2,7 @@
 export async function providerBytes(url, limit, signal, prefix = false) {
   const target = new URL(url)
   const edition = !prefix && location.origin === 'https://bluefin.mov' &&
-    /^https:\/\/bluefin\.mov\/catalog\/books\/[1-9][0-9]{0,4}$/.test(url)
+    /^https:\/\/bluefin\.mov\/catalog\/books\/[1-9][0-9]{0,4}(?:\/thumbnail)?$/.test(url)
   if (target.protocol !== 'https:' || target.username || target.password ||
       (!edition && target.origin === location.origin) || !Number.isSafeInteger(limit) || limit < 1 || limit > 12 * 1024 * 1024) {
     throw Error('Invalid provider request')

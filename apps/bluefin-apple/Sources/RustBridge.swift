@@ -107,6 +107,22 @@ enum RustBridge {
 
     /// Rust owns protocol validation, device profiles, playback planning, and API requests.
     /// A detached task keeps synchronous FFI off the main actor.
+    // Foundation JSONSerialization strips an initial U+FEFF from nested
+    // strings. Publisher digests cover those three UTF-8 bytes too.
+    private struct ResourceEnvelope<Value: Decodable>: Decodable {
+        let ok: Bool
+        let value: Value?
+        let error: String?
+    }
+    static func resourceValue<Value: Decodable>(_ data: Data, as: Value.Type) throws -> Value {
+        let reply = try JSONDecoder().decode(ResourceEnvelope<Value>.self, from: data)
+        guard reply.ok, let value = reply.value else {
+            if reply.error == "Client busy" { throw RustBridgeAdmissionError.busy }
+            throw BluefinError.message(reply.error ?? "The request failed.")
+        }
+        return value
+    }
+
     static func call<T: Decodable & Sendable>(_ operation: String, session: AccountSession? = nil, fields: [String: Any] = [:], as type: T.Type = T.self) async throws -> T {
         let cleanup = cleanupOperations.contains(operation)
         guard MeshOwnerOperation(rawValue: operation) == nil else {
@@ -205,6 +221,13 @@ enum RustBridge {
         let (response, decoded) = try await Task.detached(priority: .userInitiated) { () -> (Data, Result<T, Error>) in
             guard let json = String(data: data, encoding: .utf8) else { throw BluefinError.message("The request could not be encoded.") }
             return try json.withCString { input in
+                if operation == "freeLibraryResource" || operation == "externalSourceResource" {
+                    guard let output = bluefin_call(input) else { throw BluefinError.message("The media engine did not return a response.") }
+                    defer { bluefin_free(output) }
+                    let data = Data(bytes: output, count: strlen(output))
+                    let resource = try resourceValue(data, as: T.self)
+                    return (Data(), .success(resource))
+                }
                 let deadline = Date().addingTimeInterval(60)
                 while true {
                 func invoke() throws -> [String: Any] {

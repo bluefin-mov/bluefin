@@ -260,9 +260,9 @@ fn archive_jpeg(id: &str, item: &Value) -> Result<String, String> {
             let stem = lower
                 .strip_suffix(".jpg")
                 .or_else(|| lower.strip_suffix(".jpeg"))?;
-            if stem == "__ia_thumb" {
-                return None;
-            }
+            // Last resort for public books with only an Archive item image.
+            // Continue to prioritize the explicitly identified jacket.
+            let book_tile = meta["mediatype"] == "texts" && stem == "__ia_thumb";
             let thumbnail = stem.ends_with("_thumb");
             let base = stem.strip_suffix("_thumb").unwrap_or(stem);
             let explicit = file["format"] == "Item Image"
@@ -270,7 +270,10 @@ fn archive_jpeg(id: &str, item: &Value) -> Result<String, String> {
                 || matches!(base, "cover" | "front" | "frontcover" | "front_cover")
                 || base.ends_with("_cover")
                 || base.ends_with("-cover");
-            if !explicit && !jacket.is_some_and(|stem| stem.eq_ignore_ascii_case(base)) {
+            if !book_tile
+                && !explicit
+                && !jacket.is_some_and(|stem| stem.eq_ignore_ascii_case(base))
+            {
                 return None;
             }
             if let Some(size) = file.get("size") {
@@ -319,7 +322,16 @@ pub(crate) async fn public_read(input: &Value, signal: &AbortSignal) -> Result<V
         "freeLibraryCover" => {
             let id = archive_cover::work(input)?;
             let url = if input["sourceId"] == "gutenberg" {
-                format!("https://www.gutenberg.org/cache/epub/{id}/pg{id}.cover.medium.jpg")
+                if web_sys::window().is_some_and(|w| {
+                    matches!(
+                        w.location().origin().as_deref(),
+                        Ok("https://bluefin.mov" | "http://127.0.0.1:48327")
+                    )
+                }) {
+                    format!("https://bluefin.mov/catalog/books/{id}/thumbnail")
+                } else {
+                    format!("https://www.gutenberg.org/cache/epub/{id}/pg{id}.cover.medium.jpg")
+                }
             } else {
                 let meta = read_json(
                     &format!("https://archive.org/metadata/{id}"),

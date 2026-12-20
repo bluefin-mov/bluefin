@@ -117,6 +117,69 @@ async fn read(url: String) -> Result<Vec<u8>, String> {
     Ok(js_sys::Uint8Array::new(&bytes).to_vec())
 }
 
+// Only an opened book needs print-size art. Never trust a cover URL
+// supplied by a listing. Derive a publisher path from the validated work.
+pub(super) fn jacket(tile: &Tile, has_cover: bool) -> Option<Job<image::RgbaImage>> {
+    let work = tile.parent.as_ref().unwrap_or(&tile.id);
+    let gutenberg = tile.source == "gutenberg";
+    if !gutenberg && (tile.source != "internet-archive" || has_cover) {
+        return None;
+    }
+    let id = if gutenberg {
+        format!(
+            "ebook-{}",
+            work.strip_prefix("ebook-")
+                .or_else(|| work.strip_prefix("book-"))?
+        )
+    } else {
+        work.clone()
+    };
+    let input = serde_json::json!({"operation":"freeLibraryCover","sourceId":tile.source,
+        "itemId":id,"enabled":true,"freeLibrariesEnabled":true});
+    let slug = bluefin_catalog::archive_cover::work(&input)
+        .ok()?
+        .to_owned();
+    Some(instance::run(async move {
+        let bytes = if super::attached::available() {
+            super::attached::jacket(
+                if gutenberg {
+                    "gutenberg"
+                } else {
+                    "internet-archive"
+                },
+                &id,
+            )
+            .await
+        } else if gutenberg {
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            let url = format!("https://bluefin.mov/catalog/books/{slug}/cover");
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+            let url = format!("https://www.gutenberg.org/files/{slug}/{slug}-h/images/cover.jpg");
+            read(url).await
+        } else {
+            Err("No print jacket".into())
+        };
+        if let Ok(data) = bytes
+            && data.len() <= LIMIT
+            && let Ok(art) = instance::decode_artwork(data, (1200, 1600))
+        {
+            return Ok(art);
+        }
+        if has_cover {
+            return Err("Using the existing edition cover".into());
+        }
+        #[cfg(target_family = "wasm")]
+        let result = {
+            let control = web_sys::AbortController::new().map_err(|_| "Browser unavailable")?;
+            super::host::public_read(&input, &control.signal()).await?
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let result = bluefin_catalog::archive_cover::fetch(&input).await?;
+        let data = bluefin_catalog::archive_cover::decode(&input, &result)?;
+        instance::decode_artwork(data, (768, 1024))
+    }))
+}
+
 #[derive(Default)]
 pub struct Cache {
     // One entry per approved, bundled public title. Missing artwork is

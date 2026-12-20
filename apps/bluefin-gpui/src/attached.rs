@@ -119,6 +119,12 @@ async fn send(_: Value) -> Result<Vec<u8>, String> {
     Err("No attached library".into())
 }
 
+pub(super) async fn jacket(source: &str, id: &str) -> Result<Vec<u8>, String> {
+    send(json!({"op":"jacket","input":{"sourceId":source,"itemId":id,
+          "enabled":true,"freeLibrariesEnabled":true}}))
+    .await
+}
+
 pub async fn request(input: Value) -> Result<Value, String> {
     serde_json::from_slice(&send(input).await?).map_err(|_| "Invalid library response.".to_owned())
 }
