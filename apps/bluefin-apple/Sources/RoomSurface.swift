@@ -99,6 +99,7 @@ struct RoomSurface: UIViewRepresentable {
     let episode: Bool
     let ready: (Bool) -> Void
     let pan: (Float, Float, Float) -> Void
+    let menuOpen: Bool
     let pinch: (Float) -> Void
     let tap: () -> Void
     let press: (UIPress.PressType, Bool, Bool) -> Void
@@ -106,6 +107,7 @@ struct RoomSurface: UIViewRepresentable {
 
     func makeUIView(context: Context) -> Screen { Screen(self) }
     func updateUIView(_ screen: Screen, context: Context) {
+        if screen.owner.settings.kind != settings.kind { screen.resetScene() }
         if screen.owner.settings != settings { screen.dirty = true }
         let change = screen.owner.capture != capture
         screen.owner = self
@@ -148,6 +150,7 @@ struct RoomSurface: UIViewRepresentable {
             let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged))
             #if os(tvOS)
             drag.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
+            drag.allowedPressTypes = []
             drag.cancelsTouchesInView = false
             #else
             addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
@@ -171,7 +174,7 @@ struct RoomSurface: UIViewRepresentable {
         private func route(_ presses: Set<UIPress>, down: Bool, cancel: Bool = false) -> Set<UIPress> {
             presses.filter {
                 switch $0.type {
-                case .select, .menu, .playPause, .upArrow, .downArrow, .leftArrow, .rightArrow:
+                case .select, .playPause, .upArrow, .downArrow, .leftArrow, .rightArrow:
                     owner.press($0.type, down, cancel)
                     return false
                 default: return true
@@ -201,7 +204,29 @@ struct RoomSurface: UIViewRepresentable {
             input.scale = 1
         }
         #endif
+        #if os(tvOS)
+        private var menuGesture = false
+        private var menuPan = GPUIRemotePan()
+        #endif
         @objc private func dragged(_ input: UIPanGestureRecognizer) {
+            #if os(tvOS)
+            if input.state == .began { menuGesture = owner.menuOpen }
+            // Never hand the second half of a menu swipe to the camera.
+            guard owner.menuOpen == menuGesture else { return }
+            if menuGesture {
+                if let key = menuPan.update(input.state, translation: input.translation(in: self),
+                                             velocity: input.velocity(in: self)) {
+                    switch key {
+                    case .up: owner.press(.upArrow, true, false)
+                    case .down: owner.press(.downArrow, true, false)
+                    case .left: owner.press(.leftArrow, true, false)
+                    case .right: owner.press(.rightArrow, true, false)
+                    default: break
+                    }
+                }
+                return
+            }
+            #endif
             guard input.state == .began || input.state == .changed else { return }
             let d = input.translation(in: self)
             input.setTranslation(.zero, in: self)
@@ -210,6 +235,11 @@ struct RoomSurface: UIViewRepresentable {
             #else
             owner.pan(Float(d.x), Float(d.y), Float(min(bounds.width, bounds.height)))
             #endif
+        }
+        func resetScene() {
+            status = nil
+            failures = 0
+            currentKind = -1
         }
         private func report(_ ok: Bool) {
             if status != ok { status = ok; owner.ready(ok) }
@@ -282,6 +312,7 @@ struct RoomSurface: UIViewRepresentable {
             renderer.submit(f, buffer: buffer) { [weak self] success in
                 guard let self, clock != nil else { return }
                 busy = false
+                guard owner.settings.kind == options.kind, item === native else { dirty = true; return }
                 failures = success ? 0 : failures + 1
                 if success || failures > 2 { report(success) }
                 if !success && failures <= 2 { dirty = true }
@@ -290,9 +321,7 @@ struct RoomSurface: UIViewRepresentable {
     }
 }
 
-/// Present the website's fixed seat while compiling the first pipeline or
-/// when a protected decoder only permits an AVPlayerLayer. Same AVPlayer,
-/// same frame clock. The interactive scene replaces it after a real draw.
+/// Compatibility seat for decoders restricted to an AVPlayerLayer.
 struct RoomSeat: UIViewRepresentable {
     let player: AVPlayer
     let kind: Int

@@ -47,7 +47,7 @@ final class GPUIRemoteInputTests: XCTestCase {
         XCTAssertEqual(camera.zoom, 1, accuracy: 0.0001)
     }
 
-    func testEachSwipeMovesOnceEvenIfItContinuesOrReverses() {
+    func testShortDragsDoNotRepeatUnchangedSamples() {
         var pan = GPUIRemotePan()
         let motions: [(CGPoint, GPUIRemoteKey)] = [
             (CGPoint(x: 9, y: -64), .up), (CGPoint(x: -12, y: 54), .down),
@@ -57,9 +57,43 @@ final class GPUIRemoteInputTests: XCTestCase {
             XCTAssertNil(pan.update(.began, translation: .zero, velocity: .zero))
             XCTAssertEqual(pan.update(.changed, translation: motion, velocity: .zero), key)
             XCTAssertNil(pan.update(.changed, translation: motion, velocity: .zero))
-            let reversal = CGPoint(x: -motion.x, y: -motion.y)
-            XCTAssertNil(pan.update(.ended, translation: reversal, velocity: .zero))
+            XCTAssertNil(pan.update(.ended, translation: motion, velocity: .zero))
         }
+    }
+
+    func testTravelAndVelocityCoastThroughTilesAndRows() {
+        for across in [true, false] {
+            func stroke(_ speed: CGFloat) -> [GPUIRemoteKey] {
+                var pan = GPUIRemotePan()
+                let offset = CGPoint(x: across ? 48 : 3, y: across ? 3 : 48)
+                let velocity = CGPoint(x: across ? speed : 0, y: across ? 0 : speed)
+                XCTAssertNil(pan.update(.began, translation: .zero, velocity: .zero, time: 0))
+                var keys = [pan.update(.ended, translation: offset, velocity: velocity, time: 0.05)].compactMap { $0 }
+                for i in 1...120 {
+                    if let key = pan.advance(at: 0.05 + Double(i)/60) { keys.append(key) }
+                }
+                return keys
+            }
+            let slow = stroke(200), quick = stroke(1400), fast = stroke(2800)
+            XCTAssertEqual(slow, [across ? .right : .down])
+            XCTAssertGreaterThan(quick.count, slow.count)
+            XCTAssertGreaterThan(fast.count, quick.count)
+            XCTAssertTrue(fast.allSatisfy { $0 == slow[0] })
+        }
+    }
+
+    func testNewTouchInterruptsMomentumAndAllowsReversal() {
+        var pan = GPUIRemotePan()
+        let swipe = CGPoint(x: -60, y: 0)
+        _ = pan.update(.began, translation: .zero, velocity: .zero, time: 0)
+        XCTAssertEqual(pan.update(.ended, translation: swipe, velocity: CGPoint(x: -2400, y: 0), time: 0.1), .left)
+        XCTAssertEqual(pan.advance(at: 0.2), .left)
+        XCTAssertNil(pan.update(.began, translation: .zero, velocity: .zero, time: 0.21))
+        XCTAssertNil(pan.advance(at: 0.32))
+        XCTAssertEqual(pan.update(.changed, translation: CGPoint(x: 50, y: 1), velocity: .zero, time: 0.4), .right)
+        XCTAssertEqual(pan.update(.changed, translation: CGPoint(x: -90, y: 4), velocity: .zero, time: 0.56), .left)
+        XCTAssertNil(pan.update(.cancelled, translation: .zero, velocity: .zero, time: 0.6))
+        XCTAssertNil(pan.advance(at: 0.7))
     }
 
     func testShortFlicksAndConsecutiveSwipes() {

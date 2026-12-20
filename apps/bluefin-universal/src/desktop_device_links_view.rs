@@ -154,7 +154,7 @@ impl View {
                 }
             });
         }
-        ui.label("Link this Bluefin instance directly with another device.");
+        ui.label("Share a private, single-use link or code.");
         ui.small("Each connection identifies one device. Sharing media remains an explicit choice for that device.");
         if !snapshot.loaded {
             if snapshot.busy {
@@ -208,6 +208,16 @@ impl View {
                     "Expires in {remaining} seconds. The fin returns after the link is saved."
                 ));
                 ui.horizontal_wrapped(|ui| {
+                    if ui.button("Copy private link").clicked() {
+                        if let Some(link) = desktop_device_links::now_ms()
+                            .ok()
+                            .and_then(|now| crate::connect::private_device_link(invite, now))
+                        {
+                            ui.ctx().copy_text(link);
+                        } else {
+                            self.error = "This invitation is no longer available.".into();
+                        }
+                    }
                     if let Some(short) = &snapshot.short_code {
                         ui.monospace(short);
                         if ui.button("Copy code").clicked() {
@@ -278,7 +288,7 @@ impl View {
                                 .fit_to_exact_size(egui::vec2(side, side))
                                 .sense(egui::Sense::click()),
                         )
-                        .on_hover_text("Create a single-use Bluefin connection code")
+                        .on_hover_text("Invite a device")
                         .clicked();
                 });
             }
@@ -292,7 +302,7 @@ impl View {
             if snapshot.waiting_for_receipt {
                 ui.label("The linked device is being saved. Waiting for its final receipt…");
             } else if ui
-                .add_enabled(can_issue, egui::Button::new("Create connection code"))
+                .add_enabled(can_issue, egui::Button::new("Invite a device"))
                 .clicked()
             {
                 self.send(Command::Issue {
@@ -333,14 +343,14 @@ impl View {
             });
         }
         ui.separator();
-        ui.heading("Use another device's code");
+        ui.heading("Code or invitation link");
         let can_claim = ready && snapshot.invitation.is_none() && !snapshot.waiting_for_receipt;
         ui.add_enabled_ui(can_claim, |ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.code)
                     .password(true)
                     .char_limit(4096)
-                    .hint_text("Enter an 8-character code or paste a connection link")
+                    .hint_text("Enter a code or paste a private link")
                     .desired_width(f32::INFINITY),
             );
             ui.horizontal_wrapped(|ui| {

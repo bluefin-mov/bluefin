@@ -2,6 +2,33 @@
 import XCTest
 
 @MainActor final class GPUIRemoteTests: XCTestCase {
+    func testConnectFromHeaderAndSidebar() throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["--gpui-remote-test"]
+        let remote = XCUIRemote.shared
+        for header in [true, false] {
+            app.launch()
+            XCTAssertTrue(app.windows["bluefinGPUI"].waitForExistence(timeout: 15))
+            let input = app.descendants(matching: .any)["bluefinGPUIRemote"]
+            #if DEBUG
+            XCTAssertTrue(input.waitForExistence(timeout: 5))
+            #endif
+            if header {
+                remote.press(.up)
+            } else {
+                // More presses than rows must clamp to Connect.
+                for _ in 0..<12 { remote.press(.down) }
+            }
+            remote.press(.select)
+            let field = app.textFields["bluefinConnectEntry"]
+            XCTAssertTrue(field.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["bluefinConnectManage"].exists)
+            remote.press(.menu)
+            XCTAssertTrue(field.waitForNonExistence(timeout: 5))
+            app.terminate()
+        }
+    }
+
     func testRemote() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--gpui-remote-test"]

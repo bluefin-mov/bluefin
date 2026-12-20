@@ -334,7 +334,12 @@ mod tests {
         let decoded = bluefin_universal::desktop_device_links::image(&png).unwrap();
         let invitation = pairing.view.invitation.as_ref().unwrap();
         assert!(decoded == invitation.to_code().unwrap());
-        let link = format!("https://bluefin.mov/#bluefin-connect={decoded}");
+        let link = connect::private_device_link(&invitation, 0).unwrap();
+        assert_eq!(
+            link,
+            format!("https://bluefin.mov/#bluefin-connect={decoded}")
+        );
+        assert!(connect::private_device_link(&invitation, invitation.expires_at_unix_ms).is_none());
         let comparison = pairing.comparison.as_deref().unwrap();
         assert!(connect::compare_received(&link).as_deref() == Some(comparison));
         assert!(connect::device_code(comparison).is_err());

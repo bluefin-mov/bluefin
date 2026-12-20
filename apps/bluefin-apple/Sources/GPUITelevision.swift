@@ -1,7 +1,85 @@
-#if os(tvOS) && BLUEFIN_GPUI_TV
+#if os(tvOS) && (BLUEFIN_GPUI_TV || BLUEFIN_ROOMS)
 import SwiftUI
 import UIKit
 import AVKit
+
+// Keep these values in sync with bluefin_gpui_press in television.rs.
+enum GPUIRemoteKey: Int32 {
+    case up = 0, down = 1, left = 2, right = 3, select = 4, menu = 5, playPause = 6, details = 7
+}
+
+/// One signed travel budget per stroke. The display clock spends any
+/// remaining distance so a fast flick never delivers a burst of keys.
+struct GPUIRemotePan {
+    private var tracking = false
+    private var horizontal: Bool?
+    private var last: CGFloat = 0
+    private var distance: CGFloat = 0
+    private var coast: CGFloat = 0
+    private var previousTime: CFTimeInterval?
+    private var lastStep: CFTimeInterval?
+    private static let stride: CGFloat = 100
+
+    mutating func update(_ phase: UIGestureRecognizer.State, translation: CGPoint, velocity: CGPoint,
+                         time: CFTimeInterval = CACurrentMediaTime()) -> GPUIRemoteKey? {
+        switch phase {
+        case .began: self = Self(); tracking = true
+        case .changed, .ended: break
+        default: self = Self(); return nil
+        }
+        guard tracking else { return nil }
+        if phase == .ended { tracking = false }
+        let across = horizontal ?? (abs(translation.x) > abs(translation.y))
+        let travel = across ? translation.x : translation.y
+        let speed = across ? velocity.x : velocity.y
+        if horizontal == nil {
+            let drift = across ? translation.y : translation.x
+            guard abs(travel) >= 1.2 * abs(drift),
+                  abs(travel) >= 36 || (abs(travel) >= 12 && abs(speed) >= 450 && speed.sign == travel.sign)
+            else { return nil }
+            horizontal = across
+            distance = (travel < 0 ? -1 : 1) * max(0, abs(travel) - 36)
+            lastStep = time
+        } else {
+            let delta = travel - last
+            if abs(delta) > 8 && delta.sign != distance.sign { distance = 0 }
+            distance += delta
+        }
+        let first = previousTime == nil
+        previousTime = time
+        last = travel
+        if phase == .ended && abs(speed) > 480 && (distance == 0 || speed.sign == distance.sign) {
+            coast = min(3200, max(-3200, speed))
+        }
+        return first ? direction(travel) : advance(at: time)
+    }
+
+    private func direction(_ amount: CGFloat) -> GPUIRemoteKey {
+        if horizontal == true { return amount < 0 ? .left : .right }
+        return amount < 0 ? .up : .down
+    }
+
+    mutating func advance(at time: CFTimeInterval) -> GPUIRemoteKey? {
+        guard let previousTime, let lastStep else { return nil }
+        let elapsed = time - previousTime
+        guard elapsed >= 0 else { return nil }
+        if elapsed > 0.25 && !tracking { self = Self(); return nil }
+        self.previousTime = time
+        if coast != 0 {
+            let decay = CGFloat(exp(-elapsed / 0.19))
+            distance += coast * 0.19 * (1 - decay)
+            coast *= decay
+            if abs(coast) < 75 { coast = 0 }
+        }
+        guard time - lastStep >= 0.075, abs(distance) >= Self.stride else { return nil }
+        let key = direction(distance)
+        distance += distance < 0 ? Self.stride : -Self.stride
+        self.lastStep = time
+        return key
+    }
+}
+
+#if BLUEFIN_GPUI_TV
 
 // tvOS allows UserDefaults for persistent preferences. Keep this domain
 // independent of Apple sign-in, pairing and library credentials.
@@ -124,39 +202,6 @@ private struct GPUIKeyboard: View {
 @_silgen_name("bluefin_gpui_draw") private func drawFrame()
 @_silgen_name("bluefin_gpui_press") private func pressKey(_ key: Int32) -> Bool
 
-// Keep these values in sync with bluefin_gpui_press in television.rs.
-enum GPUIRemoteKey: Int32 {
-    case up = 0, down = 1, left = 2, right = 3, select = 4, menu = 5, playPause = 6, details = 7
-}
-
-struct GPUIRemotePan {
-    private var tracking = false
-
-    mutating func update(_ phase: UIGestureRecognizer.State, translation: CGPoint, velocity: CGPoint) -> GPUIRemoteKey? {
-        switch phase {
-        case .began: tracking = true
-        case .changed, .ended: break
-        default:
-            tracking = false
-            return nil
-        }
-        guard tracking else { return nil }
-        if phase == .ended { tracking = false }
-
-        // Wait for a clear axis. A quick flick can travel less than a slow drag.
-        let horizontal = abs(translation.x) > abs(translation.y)
-        let travel = horizontal ? translation.x : translation.y
-        let drift = horizontal ? translation.y : translation.x
-        let speed = horizontal ? velocity.x : velocity.y
-        guard abs(travel) >= 1.2 * abs(drift),
-              abs(travel) >= 36 || (abs(travel) >= 12 && abs(speed) >= 450 && speed.sign == travel.sign)
-        else { return nil }
-        tracking = false
-        if horizontal { return travel < 0 ? .left : .right }
-        return travel < 0 ? .up : .down
-    }
-}
-
 // GPUI draws its own focus ring. Give UIKit one actual focus target inside
 // the Metal view so the Siri Remote's indirect touches have a destination.
 @MainActor final class GPUIRemoteView: UIView {
@@ -166,6 +211,7 @@ struct GPUIRemotePan {
     private var handledBack = false
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        cancelMotion()
         if presses.contains(where: { $0.type == .menu }) {
             handledBack = onBack?() == true
         }
@@ -225,6 +271,11 @@ struct GPUIRemotePan {
         if active { window?.rootViewController?.setNeedsFocusUpdate() }
     }
 
+    func cancelMotion() { pan = GPUIRemotePan() }
+    func advance(at time: CFTimeInterval) {
+        if let key = pan.advance(at: time) { onKey?(key) }
+    }
+
     @objc private func moved(_ motion: UIPanGestureRecognizer) {
         if let key = pan.update(motion.state, translation: motion.translation(in: self),
                                 velocity: motion.velocity(in: self)) {
@@ -235,6 +286,7 @@ struct GPUIRemotePan {
     @objc private func pressed(_ input: UIGestureRecognizer) {
         guard input.state == (input is UILongPressGestureRecognizer ? .began : .ended),
               let key = buttons[input] else { return }
+        cancelMotion()
         onKey?(key)
     }
 }
@@ -457,8 +509,9 @@ struct GPUITelevisionRoot: View {
             _ = pressKey(GPUIRemoteKey.menu.rawValue)
         }
         if surface?.isKeyWindow == true && UIApplication.shared.applicationState == .active {
+            remote.advance(at: CACurrentMediaTime())
             drawFrame()
-        }
+        } else { remote.cancelMotion() }
     }
 
     @discardableResult
@@ -474,4 +527,5 @@ struct GPUITelevisionRoot: View {
         return pressKey(key.rawValue)
     }
 }
+#endif
 #endif

@@ -246,6 +246,8 @@ struct Bluefin {
     selected: usize,
     in_menu: bool,
     menu_slot: Option<usize>,
+    #[cfg(any(target_os = "tvos", test))]
+    home_tool: Option<Entry>,
     television: bool,
     error: String,
     settings: settings::Settings,
@@ -352,6 +354,8 @@ impl Bluefin {
             selected: 0,
             in_menu: false,
             menu_slot: None,
+            #[cfg(any(target_os = "tvos", test))]
+            home_tool: None,
             scroll: ScrollHandle::new(),
             rails: Default::default(),
             shelves: shelves::Layout::load(),
@@ -408,6 +412,10 @@ impl Bluefin {
         root
     }
     fn reset_scroll(&mut self) {
+        #[cfg(any(target_os = "tvos", test))]
+        {
+            self.home_tool = None;
+        }
         self.shuffle.focus = None;
         self.scroll = ScrollHandle::new();
         self.rails.clear();
@@ -890,8 +898,13 @@ impl Bluefin {
             {
                 self.menu_slot = Some(current);
             } else if delta != 0 {
-                self.menu_slot =
-                    Some((current as i32 + delta).rem_euclid(nav.entries.len() as i32) as usize);
+                let n = nav.entries.len() as i32;
+                let next = current as i32 + delta;
+                self.menu_slot = Some(if cfg!(target_os = "tvos") {
+                    next.clamp(0, n - 1)
+                } else {
+                    next.rem_euclid(n)
+                } as usize);
             }
         } else if self.shelf == Shelf::Sports {
             self.sports_key(key, cx);
@@ -2154,7 +2167,20 @@ impl Bluefin {
                 d.child(material::navigation(1000., ink))
             });
         let tool = |id| {
+            #[cfg(any(target_os = "tvos", test))]
+            let focused = matches!(
+                (self.home_tool, id),
+                (Some(Entry::Connect), "local-setup")
+                    | (Some(Entry::Page(Shelf::Search)), "search")
+            );
+            #[cfg(not(any(target_os = "tvos", test)))]
+            let focused = false;
             div()
+                .when(focused, |d| {
+                    d.bg(rgba((ink << 8) | 55))
+                        .border_2()
+                        .border_color(rgb(ink))
+                })
                 .id(id)
                 .relative()
                 .flex()

@@ -11,6 +11,13 @@ class DeviceLinkStateTest {
     private val first = DeviceLinkPeer("02".repeat(32), "03".repeat(32))
     private val invite = DeviceLinkInvite("MC1-LOCAL-SHAPE-FIXTURE", "bluefin://connect/MC1-LOCAL-SHAPE-FIXTURE",
         "04".repeat(32), 1_800_000_000_000L)
+    @Test fun privateLinkUsesTheCurrentCodeAndNeverChangesOrigin() {
+        assertEquals("https://bluefin.mov/#bluefin-connect=" + invite.code, invite.browserLink(invite.expiresAtUnixMs - 1))
+        assertNull(invite.browserLink(invite.expiresAtUnixMs))
+        for (text in listOf("MC1-A#Z", "MC1-X?A", "https://invalid.example", "MC1-%23")) {
+            assertNull(invite.copy(code = text, link = "bluefin://connect/" + text).browserLink(1))
+        }
+    }
     private class Store : MeshStore {
         var value = MeshRecord()
         var reject = false

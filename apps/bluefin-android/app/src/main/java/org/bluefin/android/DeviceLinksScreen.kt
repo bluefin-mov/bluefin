@@ -364,9 +364,24 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
             TextButton(onClick = done) { Text("Done") }
         }
         if (invite == null) {
-            Text("Scan the QR code on your other device or enter the code below it.")
+            Text("Share a private, single-use link or code.")
         } else {
             if (inlineCode) code()
+            if (invite.browserLink(now) != null) {
+                OutlinedButton(onClick = {
+                    val link = invite.browserLink(System.currentTimeMillis())
+                    if (link == null) {
+                        state.message("This code expired. Invite the device again.")
+                    } else {
+                        val share = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, link)
+                        }
+                        runCatching { context.startActivity(Intent.createChooser(share, "Share private link")) }
+                            .onFailure { state.message("Sharing is unavailable. Scan the QR code instead.") }
+                    }
+                }, enabled = !state.busy && !importing) { Text("Share private link") }
+            }
             val connectionCode = invite.manualCode ?: shortOffer?.takeIf { it.first == invite.handle }?.second
             if (connectionCode != null) {
                 Text(connectionCode, style = MaterialTheme.typography.titleLarge, fontFamily = FontFamily.Monospace)
@@ -403,7 +418,10 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
             if (view?.pending != true) {
                 Button(onClick = { scope.launch { state.showCode(codeLifetime) } },
                     enabled = view != null && !state.busy && !importing) {
-                    Text("Show my one-time code")
+                    Image(painterResource(R.drawable.bluefin_official_logo), null,
+                        Modifier.size(44.dp), contentScale = ContentScale.Fit)
+                    Spacer(Modifier.width(12.dp))
+                    Text("Invite a device")
                 }
                 DeviceLinkLifetimePicker(codeLifetime, { codeLifetime = it }, !state.busy && !importing)
             } else {
@@ -419,11 +437,11 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
             }
         }
         HorizontalDivider()
-        Text("Enter a code", style = MaterialTheme.typography.titleMedium)
-        TextEntry(memory.draft.code, { state.clearMessage(); memory.editCode(it) }, "Connection code or invitation link", television,
+        Text("Code or invitation link", style = MaterialTheme.typography.titleMedium)
+        TextEntry(memory.draft.code, { state.clearMessage(); memory.editCode(it) }, "XXXX-XXXX", television,
             Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
         Button(onClick = { scope.launch { receive(memory.draft.code) } },
-            enabled = !state.busy && !importing && memory.draft.code.isNotBlank()) { Text("Connect device") }
+            enabled = !state.busy && !importing && memory.draft.code.isNotBlank()) { Text("Connect") }
         if (memory.draft.code.isNotEmpty()) TextButton(onClick = { state.clearMessage(); memory.clearDraft() },
             enabled = !state.busy && !importing) { Text("Use another code") }
         if (canCapture) OutlinedButton(onClick = cameraClick@{
@@ -449,7 +467,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         }, enabled = !state.busy && !importing && captureName == null && !memory.imagePickerPending(pickerOwner)) { Text("Import QR image") }
         if (!canCapture && !canImport) Text("Enter a connection code or open a bluefin link on this device.")
         HorizontalDivider()
-        Text("Linked devices", style = MaterialTheme.typography.titleLarge)
+        Text("Devices & sharing", style = MaterialTheme.typography.titleLarge)
         if (view?.peers?.isEmpty() == true) Text("No linked devices yet.")
         view?.peers?.forEach { peer ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -528,7 +546,7 @@ internal fun DeviceLinkLifetimePicker(
     var expanded by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(onClick = { expanded = true }, enabled = enabled) {
-            Text("Codes expire after ${selected.label}")
+            Text("Expires in ${selected.label}")
         }
         DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
             DeviceLinkCodeLifetime.entries.forEach { lifetime ->

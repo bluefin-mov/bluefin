@@ -125,6 +125,25 @@ pub fn device_code(input: &str) -> Result<String> {
         .map_err(|_| "Invalid bluefin invitation.".into())
 }
 
+/// Both desktop presentations export the device invitation as an HTTPS
+/// fragment. The browser receives the same capability as the local scanner.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn private_device_link(invite: &ConnectInvite, now_ms: u64) -> Option<String> {
+    if now_ms >= invite.expires_at_unix_ms
+        || invite.account_hint.is_some()
+        || invite.authority_id != invite.endpoint_id
+    {
+        return None;
+    }
+    invite
+        .require_service(mesh_connect::device_link::SERVICE)
+        .ok()?;
+    mesh_connect::launch::WebLaunchBase::parse("https://bluefin.mov/")
+        .ok()?
+        .invitation_url(invite)
+        .ok()
+}
+
 /// Compare the exact same capsule on two screens, including after QR import.
 /// Six digits cannot be mistaken by the transport for a directory lookup.
 pub fn comparison_code(invite: &ConnectInvite) -> Option<String> {

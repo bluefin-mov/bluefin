@@ -3784,7 +3784,7 @@ test('the prominent Connect action links devices while library account choices r
  assert.equal(t.ui.state.phase,'browse');assert.equal(t.ui.state.sheet,'devices');
  assert.equal(t.ui.state.route,home);assert.equal(t.ui.state.session,null);assert.equal(t.requests.length,0);
  const issue=findElement(t.root,e=>e.id==='bluefin-device-fin');
- assert.equal(issue?.getAttribute('aria-label'),'Show my code');
+ assert.equal(issue?.getAttribute('aria-label'),'Invite a device');
  const logo=issue&&findElement(issue,e=>e.tagName==='PICTURE'&&e.className==='connect-logo');
  assert(logo,'standalone Connect shows the official tappable fin without a library account');
  assert.match(findElement(logo,e=>e.tagName==='SOURCE').srcset,/bluefin-connect-dark\.svg$/);

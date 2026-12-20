@@ -254,19 +254,19 @@ function create({engine,changed,logo,account,playPeer,stopPeer,beforeForgetPeer,
     if(codeWindows.some(([seconds])=>seconds===chosen))lifetimeSeconds=chosen;
    };
    group.append(label,duration);
-   const fin=button('',()=>act('issue',{lifetimeSeconds}),'connect-issue');fin.id='bluefin-device-fin';fin.setAttribute('aria-label','Show my code');fin.append(logo());
+   const fin=button('',()=>act('issue',{lifetimeSeconds}),'connect-issue');fin.id='bluefin-device-fin';fin.setAttribute('aria-label','Invite a device');fin.append(logo());
    if(server&&state?.pending)fin.disabled=true;
-   artwork.append(fin);artLabel.textContent=busy?'Preparing connection code':'Show my code';
+   artwork.append(fin);artLabel.textContent=busy?'Preparing connection code':'Invite a device';
   }
   result.append(group);
   if(state?.pending){const pending=node('section',undefined,'group');pending.append(node('h3','Saved device claim'),node('p','The same installation and request are retained until the outcome is known.','secondary'),button('Resume device link',()=>act('resume'),'primary'));
    if(server&&state.canCancelPending)pending.append(button('Cancel unconfirmed request',()=>act('cancelPending'),'plain'));
    if(state.pending.phase!=='acknowledging'&&Date.now()>=state.pending.expiresAtUnixMs)pending.append(button('Clear expired request',()=>act('clearExpired'),'plain'));result.append(pending);
   }else{
-   const receive=node('details',undefined,'group');receive.id='bluefin-device-receive';receive.open=receiveDisclosure?receiveDisclosure.open:!!code;receiveDisclosure=receive;
-   const summary=node('summary','Scan or enter code');summary.id='bluefin-device-receive-toggle';receive.append(summary);
-   const form=node('form'),label=node('label','Device connection code'),input=node('input');input.id='bluefin-device-code';input.type='password';input.autocomplete='off';input.spellcheck=false;input.maxLength=3072;input.value=code;label.htmlFor=input.id;input.oninput=()=>{code=input.value;};
-   const submit=node('button','Link devices','primary');submit.type='submit';submit.disabled=busy;form.append(label,input,submit);
+   const receive=node('details',undefined,'group');receive.id='bluefin-device-receive';receive.open=receiveDisclosure?receiveDisclosure.open:!state?.invitation||!!code;receiveDisclosure=receive;
+   const summary=node('summary','Code or invitation link');summary.id='bluefin-device-receive-toggle';receive.append(summary);
+   const form=node('form'),label=node('label','Code or invitation link'),input=node('input');input.id='bluefin-device-code';input.type='password';input.autocomplete='off';input.spellcheck=false;input.maxLength=3072;input.value=code;label.htmlFor=input.id;input.oninput=()=>{code=input.value;};
+   const submit=node('button','Connect','primary');submit.type='submit';submit.disabled=busy;form.append(label,input,submit);
    form.onsubmit=event=>{event.preventDefault();const value=input.value.trim();act('claim',{code:value});};receive.append(form);
    for(const [label,capture]of [['Open QR image or screenshot',false],['Scan with camera',true]]){
     const prompt=node('label',label),file=node('input');file.type='file';file.id=capture?'bluefin-device-camera':'bluefin-device-image';file.accept='image/png,image/jpeg';if(capture)file.setAttribute('capture','environment');file.disabled=busy;

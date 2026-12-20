@@ -252,9 +252,9 @@ test('browser connect discloses receive and management without creating a device
  const t=fixture();let view=t.owner.view();
  assert.equal(t.calls.length,0);
  const receive=input(view,'bluefin-device-receive'),management=input(view,'bluefin-device-management');
- assert.equal(receive.tagName,'DETAILS');assert.equal(receive.open,false);assert.equal(management.open,false);
+ assert.equal(receive.tagName,'DETAILS');assert.equal(receive.open,true);assert.equal(management.open,false);
  assert.equal(input(view,'bluefin-device-receive-toggle').tagName,'SUMMARY');
- assert.equal(input(view,'bluefin-device-fin').attributes['aria-label'],'Show my code');
+ assert.equal(input(view,'bluefin-device-fin').attributes['aria-label'],'Invite a device');
  assert(button(view,'Connect a library account'));
  const remember=input(view,'bluefin-device-remember');remember.checked=false;remember.onchange();
  receive.open=true;management.open=true;

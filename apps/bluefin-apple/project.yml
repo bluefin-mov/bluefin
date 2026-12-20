@@ -174,7 +174,8 @@ targets:
         CFBundleName: Bluefin
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        UIBackgroundModes: [audio]
+        UIBackgroundModes: [audio, processing]
+        BGTaskSchedulerPermittedIdentifiers: [mov.bluefin.app.connect-recovery]
         CFBundleURLTypes:
           - CFBundleURLName: Bluefin secure connection
             CFBundleURLSchemes: [bluefin]
