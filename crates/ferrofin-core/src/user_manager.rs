@@ -86,7 +86,7 @@ const DEFAULT_BOOTSTRAP_USERNAME: &str = "MyJellyfinUser";
 type LoginLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
 
 mod login_backoff;
-mod user_repository;
+pub(crate) mod user_repository;
 
 pub use login_backoff::LoginBackoffSettings;
 
@@ -1907,6 +1907,18 @@ impl UserManager for FerrofinUserManager {
         Ok(())
     }
 
+    async fn current_media_playback_allowed(
+        &self,
+        user: &UserEntity,
+    ) -> Result<bool, ServiceError> {
+        let permissions = user_repository::fresh_permissions(self.db.pool(), &user.id)
+            .await
+            .map_err(db_err)?;
+        Ok(permissions
+            .iter()
+            .any(|&(kind, value)| kind == i32::from(PermissionKind::EnableMediaPlayback) && value))
+    }
+
     async fn update_policy(&self, user_id: Uuid, policy: &UserPolicy) -> Result<(), ServiceError> {
         self.save_policy(user_id, policy, false).await.map(|_| ())
     }
@@ -2116,6 +2128,17 @@ fn guid_pref(map: &HashMap<i32, String>, kind: PreferenceKind) -> Vec<Uuid> {
         .iter()
         .filter_map(|v| ferrofin_util::guid_extensions::parse_dotnet_guid(v))
         .collect()
+}
+
+pub(crate) async fn current_user_policy(
+    db: &Database,
+    user: &UserEntity,
+) -> Result<UserPolicy, ServiceError> {
+    let id = Uuid::parse_str(&user.id)
+        .map_err(|_| ServiceError::unauthorized("invalid current account"))?;
+    let (permissions, preferences) =
+        load_permission_and_preference_maps(db.pool(), &user.id).await?;
+    build_user_policy(db.pool(), user, id, &permissions, &preferences).await
 }
 
 async fn build_user_policy(
