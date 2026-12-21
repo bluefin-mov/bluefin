@@ -351,7 +351,7 @@ async fn pair(
     base: &str,
     endpoint: &PqcEndpoint,
     device: &DeviceIdentity,
-    authenticator: &mut WebauthnAuthenticator<SoftPasskey>,
+    authenticator: &mut SoftPasskey,
     invite: &ConnectInvite,
     request_tag: u8,
 ) -> Pairing {
@@ -993,7 +993,7 @@ async fn sign_in_second_native(
     address: &ServerAddress,
     second_endpoint: &PqcEndpoint,
     second_device: &DeviceIdentity,
-    authenticator: &mut WebauthnAuthenticator<SoftPasskey>,
+    authenticator: &mut SoftPasskey,
     user: &str,
     session: &str,
 ) -> Pairing {
@@ -1249,7 +1249,7 @@ async fn actual_binary_restore_retires_old_mesh_authority() {
     };
     let invitation = issue(&client, &base, admin, "signup", None).await;
     let (address, device, mut endpoint) = restore_device_and_endpoint(&invitation, &relays).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let paired = pair(
         &client,
         &base,
@@ -1349,7 +1349,7 @@ fn native_options(start: &Value, id: u8, password: Option<&str>) -> Value {
 }
 
 fn native_credential(
-    authenticator: &mut WebauthnAuthenticator<SoftPasskey>,
+    authenticator: &mut SoftPasskey,
     options: &Value,
     address: &ServerAddress,
 ) -> Value {
@@ -1407,7 +1407,7 @@ async fn pair_native(
     endpoint: &PqcEndpoint,
     address: &ServerAddress,
     device: &DeviceIdentity,
-    authenticator: &mut WebauthnAuthenticator<SoftPasskey>,
+    authenticator: &mut SoftPasskey,
     invitation: ConnectInvite,
     request_tag: u8,
     enroll: bool,
@@ -1542,7 +1542,7 @@ async fn actual_binary_native_connect_enrolls_and_recovers_over_pq() {
     }
     let device = DeviceIdentity::generate().unwrap();
     let mut endpoint = native_endpoint(&device, &relays).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let enrolled = pair_native(
         &endpoint,
         &address,

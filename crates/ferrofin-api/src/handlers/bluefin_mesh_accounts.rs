@@ -1379,7 +1379,7 @@ impl Service {
                     .map_err(|_| failed())?;
                 verified.user = Some(*user);
                 verified.registration = Some((
-                    key.cred_id().as_ref().to_vec(),
+                    key.cred_id().as_slice().to_vec(),
                     serde_json::to_string(&key).map_err(storage)?,
                 ));
                 verified.enrollment_state = Some(*credential_state);
@@ -1406,7 +1406,7 @@ impl Service {
                     .finish_passkey_registration(&credential, ceremony)
                     .map_err(|_| failed())?;
                 verified.registration = Some((
-                    key.cred_id().as_ref().to_vec(),
+                    key.cred_id().as_slice().to_vec(),
                     serde_json::to_string(&key).map_err(storage)?,
                 ));
                 verified.username = Some(username.clone());
@@ -1441,7 +1441,7 @@ impl Service {
         let previous: String = sqlx::query_scalar(
             "SELECT Credential FROM BluefinPasskeys WHERE UserId=? AND CredentialId=? AND (RelyingPartyId=? OR (?=0 AND RelyingPartyId IS NULL)) AND NativeServerIdentity IS ? AND (NativeAccountBinding IS NOT NULL)=? AND NativeAccountBinding IS ?",
         )
-        .bind(guid_to_db(*user)).bind(result.cred_id().as_ref()).bind(relying_party)
+        .bind(guid_to_db(*user)).bind(result.cred_id().as_slice()).bind(relying_party)
         .bind(pending.native).bind(native_server_identity.as_deref()).bind(pending.native)
         .bind(native_account_binding.as_deref())
         .fetch_optional(self.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
@@ -1450,7 +1450,7 @@ impl Service {
             return Err(failed());
         }
         let updated = serde_json::to_string(&key).map_err(storage)?;
-        Ok((result.cred_id().as_ref().to_vec(), previous, updated))
+        Ok((result.cred_id().as_slice().to_vec(), previous, updated))
     }
 
     async fn commit_finish(

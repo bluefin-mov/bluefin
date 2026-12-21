@@ -446,7 +446,7 @@ impl Fixture {
             sessions,
         }
     }
-    async fn login_account(&self) -> (Uuid, WebauthnAuthenticator<SoftPasskey>) {
+    async fn login_account(&self) -> (Uuid, SoftPasskey) {
         let user = self
             .state
             .users
@@ -454,7 +454,7 @@ impl Fixture {
             .await
             .unwrap();
         let id = Uuid::parse_str(&user.id).unwrap();
-        let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        let mut authenticator = SoftPasskey::new(true);
         let (options, private) = self
             .service
             .ceremony_owner(false)
@@ -471,7 +471,7 @@ impl Fixture {
             .finish_passkey_registration(&proof, &private)
             .unwrap();
         sqlx::query("INSERT INTO BluefinPasskeys(CredentialId,UserId,Credential) VALUES(?,?,?)")
-            .bind(key.cred_id().as_ref())
+            .bind(key.cred_id().as_slice())
             .bind(guid_to_db(id))
             .bind(serde_json::to_string(&key).unwrap())
             .execute(self.db.writer())
@@ -537,7 +537,7 @@ fn finish_request(begin: &Value, device: &DeviceIdentity, id: u8, passkey: Value
             .unwrap(),
     })
 }
-fn assertion(authenticator: &mut WebauthnAuthenticator<SoftPasskey>, begin: &Value) -> Value {
+fn assertion(authenticator: &mut SoftPasskey, begin: &Value) -> Value {
     let options =
         serde_json::from_value(json!({"publicKey":begin["body"]["passkey_options"]["publicKey"]}))
             .unwrap();
@@ -548,7 +548,7 @@ fn assertion(authenticator: &mut WebauthnAuthenticator<SoftPasskey>, begin: &Val
     )
     .unwrap()
 }
-fn registration(authenticator: &mut WebauthnAuthenticator<SoftPasskey>, begin: &Value) -> Value {
+fn registration(authenticator: &mut SoftPasskey, begin: &Value) -> Value {
     let options =
         serde_json::from_value(json!({"publicKey":begin["body"]["passkey_options"]["publicKey"]}))
             .unwrap();
@@ -962,7 +962,7 @@ async fn mesh_signup_and_later_login_do_not_require_an_account_name() {
     let generated = key_user["name"].as_str().unwrap();
     assert!(Uuid::parse_str(generated.strip_prefix("bluefin-").unwrap()).is_ok());
     assert_eq!(key_user["displayName"], "Bluefin account");
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let proof = registration(&mut authenticator, &start);
     let finish = f
         .service
@@ -1002,7 +1002,7 @@ async fn mesh_signup_waits_for_owner_approval_and_the_original_device_resumes() 
     let device = DeviceIdentity::from_seed([7; 32]).unwrap();
     let invite = f.invite(InviteIntent::Signup, None).await;
     let start = begin(&f, invite.clone(), &device, 1, Some("newviewer")).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let proof = registration(&mut authenticator, &start);
     let request = finish_request(&start, &device, 2, proof);
     let finish = f
@@ -1081,7 +1081,7 @@ async fn mesh_autoapproval_is_server_policy_and_never_grants_administration() {
     let device = DeviceIdentity::from_seed([7; 32]).unwrap();
     let invite = f.invite(InviteIntent::Signup, None).await;
     let start = begin(&f, invite, &device, 1, Some("autoviewer")).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let request = finish_request(&start, &device, 2, registration(&mut authenticator, &start));
     let finish = f
         .service
@@ -1148,7 +1148,7 @@ async fn mesh_autoapproval_resumes_exact_receipt_after_postcommit_cancellation()
         Some("resumedviewer"),
     )
     .await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let request = finish_request(&start, &device, 2, registration(&mut authenticator, &start));
     let key = device.public_key();
     // This is the real settings-write gate. Finish may commit, but optional
@@ -1233,7 +1233,7 @@ async fn mesh_autoapproval_policy_read_failure_preserves_receipt_and_status_reco
         Some("policyrecovery"),
     )
     .await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let request = finish_request(&start, &device, 2, registration(&mut authenticator, &start));
     let key = device.public_key();
     let policy_gate = f.state.account_gate.lock().await;
@@ -1343,7 +1343,7 @@ async fn mesh_autoapproval_recovery_obeys_current_manual_disabled_and_denied_dec
             Some("reviewviewer"),
         )
         .await;
-        let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        let mut authenticator = SoftPasskey::new(true);
         let request = finish_request(&start, &device, 2, registration(&mut authenticator, &start));
         // Force the real account owner's transaction to fail after Finish commits.
         sqlx::query("CREATE TRIGGER FailMeshAutoApproval BEFORE UPDATE ON BluefinMeshSignups WHEN NEW.State='approved' BEGIN SELECT RAISE(ABORT,'fixture approval failure'); END")
@@ -1606,7 +1606,7 @@ async fn mesh_signup_uses_current_approval_policy_at_finish() {
         r#"{"allowSignups":true,"meshSignupApproval":"manual"}"#,
     )
     .unwrap();
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let request = finish_request(&start, &device, 2, registration(&mut authenticator, &start));
     let completed = f
         .service

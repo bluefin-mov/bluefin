@@ -239,7 +239,7 @@ async fn mesh_device_access_approval_survives_both_clients_closing_and_server_re
 
 #[tokio::test]
 async fn mesh_device_access_uses_real_pq_identity_and_rejects_a_copied_registration() {
-    let wire = Wire::with_native_profile(207, false).await;
+    let wire = Wire::with_native_profile(false).await;
     let user = account(&wire.f, "wire_access_owner").await;
     let device = DeviceIdentity::from_seed([208; 32]).unwrap();
     let other = DeviceIdentity::from_seed([209; 32]).unwrap();

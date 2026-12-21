@@ -197,7 +197,7 @@ async fn mesh_device_resolution_discards_untouched_expired_revoked_and_other_use
     }
 }
 
-async fn restart_wire(wire: Wire, seed: u8) -> Wire {
+async fn restart_wire(wire: Wire, identity: &DeviceIdentity) -> Wire {
     let Wire {
         mut f,
         address,
@@ -206,14 +206,9 @@ async fn restart_wire(wire: Wire, seed: u8) -> Wire {
     } = wire;
     stop.send(true).unwrap();
     task.await.unwrap();
-    let endpoint = PqcEndpoint::server(
-        &DeviceIdentity::from_seed([seed; 32]).unwrap(),
-        address.direct_addresses[0],
-        Vec::new(),
-        SERVICE,
-    )
-    .await
-    .unwrap();
+    let endpoint = PqcEndpoint::server(identity, address.direct_addresses[0], Vec::new(), SERVICE)
+        .await
+        .unwrap();
     let address = endpoint.server_address().unwrap();
     f.service = Service::new(
         f.db.clone(),
@@ -246,7 +241,8 @@ async fn restart_wire(wire: Wire, seed: u8) -> Wire {
 
 #[tokio::test]
 async fn mesh_device_resolution_recovers_a_lost_pq_grant_reply_after_issuer_restart() {
-    let wire = Wire::with_native_profile(241, false).await;
+    let authority = DeviceIdentity::generate().unwrap();
+    let wire = Wire::with_identity(&authority, false).await;
     let user = account(&wire.f, "resolve_restart").await;
     let device = DeviceIdentity::from_seed([242; 32]).unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
@@ -258,7 +254,7 @@ async fn mesh_device_resolution_recovers_a_lost_pq_grant_reply_after_issuer_rest
     lost.abort();
     let issued = stored_enrollment(&wire.f, &request).await;
     let inactive = wire.f.service.clone();
-    let wire = restart_wire(wire, 241).await;
+    let wire = restart_wire(wire, &authority).await;
     assert!(
         inactive
             .handle(&wire.f.state, &device.public_key(), resolution(&request))

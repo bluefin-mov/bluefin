@@ -63,7 +63,7 @@ async fn options(
         .clone()
 }
 fn credential(
-    authenticator: &mut WebauthnAuthenticator<SoftPasskey>,
+    authenticator: &mut SoftPasskey,
     options: &Value,
     server: &ServerAddress,
 ) -> Value {
@@ -406,7 +406,7 @@ async fn mesh_native_credentials_keep_legacy_web_rp_separate_and_authenticate_na
         "legacy web credentials must not be offered at the distribution RP"
     );
     let native = options(&f, &device, &start, Some("A long test password only")).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -494,7 +494,7 @@ async fn mesh_native_registration_and_receipt_roll_back_together_for_exact_retry
     )
     .await;
     let options = options(&f, &device, &start, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -542,7 +542,7 @@ async fn mesh_native_signup_keeps_its_rp_through_account_owner_approval() {
     .await;
     let options = options(&f, &device, &start, None).await;
     assert_eq!(options["kind"], "registration");
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -664,7 +664,7 @@ async fn mesh_native_passkey_flow_runs_entirely_over_real_pq_without_nas_https()
         start,
         "Begin remains immutable after native selection"
     );
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -716,7 +716,7 @@ async fn mesh_native_assertions_require_the_stored_nas_scoped_user_handle() {
     )
     .await;
     let registration = options(&f, &first, &start, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &first,

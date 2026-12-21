@@ -9,19 +9,19 @@ struct Wire {
     task: tokio::task::JoinHandle<()>,
 }
 impl Wire {
-    async fn new(seed: u8) -> Self {
-        Self::with_native_profile(seed, true).await
+    async fn new() -> Self {
+        Self::with_native_profile(true).await
     }
-    async fn with_native_profile(seed: u8, native: bool) -> Self {
+    async fn with_native_profile(native: bool) -> Self {
+        // The installation registry is process-wide. Concurrent Tokio tests must
+        // never share the same routing identity across their independent runtimes.
+        Self::with_identity(&DeviceIdentity::generate().unwrap(), native).await
+    }
+    async fn with_identity(identity: &DeviceIdentity, native: bool) -> Self {
         let mut f = fixture().await;
-        let server = PqcEndpoint::server(
-            &DeviceIdentity::from_seed([seed; 32]).unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            vec![],
-            SERVICE,
-        )
-        .await
-        .unwrap();
+        let server = PqcEndpoint::server(identity, "127.0.0.1:0".parse().unwrap(), vec![], SERVICE)
+            .await
+            .unwrap();
         let address = server.server_address().unwrap();
         let native_profile = profile();
         f.service = Service::new_with_native_passkeys(
@@ -154,13 +154,13 @@ async fn simulate_committed_attempt_before_memory_reset(
 #[tokio::test]
 async fn mesh_native_rejected_finish_survives_lost_pq_reply_and_restarts_password_verification() {
     const CHANGED: &str = "Changed native account password for recovery";
-    let wire = Wire::new(130).await;
+    let wire = Wire::new().await;
     let user = account(&wire.f, "changed_native").await;
     let device = DeviceIdentity::from_seed([131; 32]).unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
     let start = wire.begin(&client, &device, user, 1).await;
     let registration = wire.options(&client, &start, 2, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -255,7 +255,7 @@ async fn mesh_native_rejected_finish_survives_lost_pq_reply_and_restarts_passwor
 
 #[tokio::test]
 async fn mesh_native_concurrent_enrollment_rejection_continues_with_the_registered_key_over_pq() {
-    let wire = Wire::new(133).await;
+    let wire = Wire::new().await;
     let user = account(&wire.f, "concurrent_native").await;
     let first = DeviceIdentity::from_seed([134; 32]).unwrap();
     let first_client = PqcEndpoint::client(&first).await.unwrap();
@@ -269,8 +269,8 @@ async fn mesh_native_concurrent_enrollment_rejection_continues_with_the_register
     let second_options = wire
         .options(&second_client, &second_start, 4, Some(PASSWORD))
         .await;
-    let mut first_authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
-    let mut second_authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut first_authenticator = SoftPasskey::new(true);
+    let mut second_authenticator = SoftPasskey::new(true);
     let first_finish = finish_request(
         &first_start,
         &first,
@@ -330,7 +330,7 @@ async fn mesh_native_rejection_receipt_rolls_back_before_any_client_can_reset() 
     )
     .await;
     let registration = options(&f, &device, &start, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -394,13 +394,13 @@ async fn mesh_native_rejection_receipt_rolls_back_before_any_client_can_reset() 
 
 #[tokio::test]
 async fn mesh_native_account_unavailable_rejection_is_terminal_and_durable_over_pq() {
-    let wire = Wire::new(137).await;
+    let wire = Wire::new().await;
     let user = account(&wire.f, "disabled_native").await;
     let device = DeviceIdentity::from_seed([138; 32]).unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
     let start = wire.begin(&client, &device, user, 1).await;
     let registration = wire.options(&client, &start, 2, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -428,13 +428,13 @@ async fn mesh_native_account_unavailable_rejection_is_terminal_and_durable_over_
 async fn mesh_native_success_receipt_is_never_reclassified_after_revocation_expiry_or_policy_denial()
  {
     for (seed, condition) in [(139, "revoked"), (141, "expired"), (143, "forbidden")] {
-        let wire = Wire::new(seed).await;
+        let wire = Wire::new().await;
         let user = account(&wire.f, "issued_native").await;
         let device = DeviceIdentity::from_seed([seed + 1; 32]).unwrap();
         let client = PqcEndpoint::client(&device).await.unwrap();
         let start = wire.begin(&client, &device, user, 1).await;
         let registration = wire.options(&client, &start, 2, Some(PASSWORD)).await;
-        let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        let mut authenticator = SoftPasskey::new(true);
         let finish = finish_request(
             &start,
             &device,
@@ -480,10 +480,10 @@ mod expired_tests;
 
 #[tokio::test]
 async fn mesh_device_approval_binds_the_grant_to_one_key_over_pq() {
-    let wire = Wire::new(157).await;
+    let wire = Wire::new().await;
     let user = account(&wire.f, "device_approval").await;
-    let approved = DeviceIdentity::from_seed([158; 32]).unwrap();
-    let other = DeviceIdentity::from_seed([159; 32]).unwrap();
+    let approved = DeviceIdentity::generate().unwrap();
+    let other = DeviceIdentity::generate().unwrap();
     let approved_client = PqcEndpoint::client(&approved).await.unwrap();
     let other_client = PqcEndpoint::client(&other).await.unwrap();
     let issued = wire

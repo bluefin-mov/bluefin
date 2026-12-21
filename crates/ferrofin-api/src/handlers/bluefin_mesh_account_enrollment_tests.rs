@@ -104,7 +104,7 @@ async fn counts(f: &Fixture) -> (i64, i64, i64) {
     )
 }
 fn registration_options(
-    authenticator: &mut WebauthnAuthenticator<SoftPasskey>,
+    authenticator: &mut SoftPasskey,
     options: &Value,
 ) -> Value {
     let options = serde_json::from_value(json!({"publicKey":options["publicKey"]})).unwrap();
@@ -116,7 +116,7 @@ fn registration_options(
     .unwrap()
 }
 fn assertion_options(
-    authenticator: &mut WebauthnAuthenticator<SoftPasskey>,
+    authenticator: &mut SoftPasskey,
     options: &Value,
 ) -> Value {
     let options = serde_json::from_value(json!({"publicKey":options["publicKey"]})).unwrap();
@@ -131,7 +131,7 @@ async fn enrolled(f: &Fixture, http: &Http, start: &Value) {
     let (status, options) = http.options(start, Some(PASSWORD)).await;
     assert_eq!(status, 200, "{options}");
     assert_eq!(options["kind"], "registration");
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     assert_eq!(
         http.verify(start, registration_options(&mut authenticator, &options))
             .await,
@@ -139,9 +139,9 @@ async fn enrolled(f: &Fixture, http: &Http, start: &Value) {
     );
     assert_eq!(counts(f).await, (0, 0, 0));
 }
-async fn concurrent_key(f: &Fixture, user: Uuid) -> WebauthnAuthenticator<SoftPasskey> {
+async fn concurrent_key(f: &Fixture, user: Uuid) -> SoftPasskey {
     let account = f.state.users.get_user_by_id(user).await.unwrap().unwrap();
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let (options, private) = f
         .service
         .ceremony_owner(false)
@@ -158,7 +158,7 @@ async fn concurrent_key(f: &Fixture, user: Uuid) -> WebauthnAuthenticator<SoftPa
         .finish_passkey_registration(&proof, &private)
         .unwrap();
     sqlx::query("INSERT INTO BluefinPasskeys(CredentialId,UserId,Credential) VALUES(?,?,?)")
-        .bind(key.cred_id().as_ref())
+        .bind(key.cred_id().as_slice())
         .bind(guid_to_db(user))
         .bind(serde_json::to_string(&key).unwrap())
         .execute(f.db.writer())
