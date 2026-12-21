@@ -1230,11 +1230,16 @@ impl Bluefin {
             } else {
                 i == active && (!sliding || self.shelf == Shelf::More)
             };
-            let color = if selected && !self.preferences.glass {
-                NAVY
-            } else {
-                ink
-            };
+            // On Apple TV, reserve the solid fill for remote focus. A quieter
+            // tint identifies the current section while browsing its content.
+            let tv = cfg!(target_os = "tvos");
+            let solid = selected
+                && if tv {
+                    self.in_menu
+                } else {
+                    !self.preferences.glass
+                };
+            let color = if solid { NAVY } else { ink };
             let (icon, label) = match entry {
                 Entry::Page(shelf) => (
                     nav_icon(shelf)
@@ -1284,15 +1289,18 @@ impl Bluefin {
                     .font_weight(FontWeight::SEMIBOLD)
                     .relative()
                     .overflow_hidden()
-                    .when(selected && !self.preferences.glass, |d| {
+                    .when(solid, |d| {
                         d.bg(rgb(PERIWINKLE))
                             .text_color(rgb(NAVY))
-                            .child(texture::layer(&self.selection, 1000.))
+                            .when(!tv, |d| d.child(texture::layer(&self.selection, 1000.)))
                     })
-                    .when(selected && self.preferences.glass, |d| {
+                    .when(tv && selected && !self.in_menu, |d| {
+                        d.bg(rgba((PERIWINKLE << 8) | 42))
+                    })
+                    .when(!tv && selected && self.preferences.glass, |d| {
                         d.child(material::rim(1000., ink, true))
                     })
-                    .when(selected && self.in_menu, |d| {
+                    .when(!tv && selected && self.in_menu, |d| {
                         d.border_2().border_color(rgb(PERIWINKLE))
                     })
                     .when(!selected, |d| d.hover(|d| d.bg(rgba(0xffffff16))))

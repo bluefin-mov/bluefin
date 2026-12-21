@@ -663,7 +663,8 @@ impl Bluefin {
         } = frame;
         let first = surface::Target::from(t);
         let info = first.clone();
-        let focus = if self.in_menu
+        let focus = if cfg!(target_os = "tvos")
+            || self.in_menu
             || (!detail && (self.rail_focus.is_some() || self.shuffle.focus.is_some()))
         {
             None
@@ -1096,7 +1097,8 @@ impl Bluefin {
         page_ink: Option<u32>,
     ) -> gpui::Stateful<gpui::Div> {
         let bright = focused
-            || !self.television
+            || !cfg!(target_os = "tvos")
+                && !self.television
                 && action.is_some()
                 && (self.in_menu || self.rail_focus.is_some() && self.detail.is_none());
         let ink = if self.preferences.glass {

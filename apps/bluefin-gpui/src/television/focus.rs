@@ -1,7 +1,7 @@
 //! tvOS has one Metal surface. Use its painted button tree for both movement
 //! and Select, rather than maintaining a second list of actions per screen.
 use super::*;
-use crate::tv_direction::Direction;
+use crate::tv_direction::{Direction, reveal_axis};
 use gpui::{BorderStyle, ElementId, GlobalElementId, Pixels, TvControl};
 use std::rc::Rc;
 
@@ -79,45 +79,46 @@ fn card(c: &TvControl) -> bool {
     label(c).starts_with("card:")
 }
 
+fn card_button(c: &TvControl) -> bool {
+    matches!(label(c), "card-info" | "shelf-info" | "shelf-action")
+}
+
+fn feature(c: &TvControl) -> bool {
+    c.id.iter()
+        .any(|id| matches!(part(id).0, "hero" | "detail-stage"))
+}
+
 fn menu(c: &TvControl) -> bool {
     index(c, "nav").is_some()
 }
 
 // Scroll the innermost horizontal rail first, then its containing page. Frame
 // coordinates already include the previous offset. Never move sibling rails.
-fn reveal(c: &TvControl) -> bool {
+fn reveal(c: &TvControl, show_top: bool) -> bool {
     let mut bounds = c.bounds;
     let mut moved = false;
     for handle in c.scroll.iter().rev() {
         let view = handle.bounds();
         let old = handle.offset();
         let max = handle.max_offset();
-        let axis =
-            |lo: Pixels, hi: Pixels, start: Pixels, end: Pixels, pos: Pixels, limit: Pixels| {
-                let margin = px(8.);
-                let adjust = if hi - lo > end - start - margin * 2. || lo < start + margin {
-                    start + margin - lo
-                } else {
-                    (end - margin - hi).min(px(0.))
-                };
-                (pos + adjust).clamp(-limit, px(0.))
-            };
         let next = gpui::point(
-            axis(
+            reveal_axis(
                 bounds.left(),
                 bounds.right(),
                 view.left(),
                 view.right(),
                 old.x,
                 max.x,
+                false,
             ),
-            axis(
+            reveal_axis(
                 bounds.top(),
                 bounds.bottom(),
                 view.top(),
                 view.bottom(),
                 old.y,
                 max.y,
+                show_top,
             ),
         );
         if next != old {
@@ -202,9 +203,33 @@ impl Map {
             .or_else(|| body().next())
     }
 
+    fn reveal(&self, c: &TvControl) -> bool {
+        if c.scroll.is_empty() {
+            return false;
+        }
+        // Hero actions, including both carousel arrows, belong to the whole
+        // feature. The first row on pages without artwork includes its heading.
+        let header = feature(c)
+            || matches!(label(c), "discover-mode" | "all-titles-mode")
+            || !self
+                .controls
+                .iter()
+                .any(|other| !menu(other) && other.bounds.bottom() <= c.bounds.top());
+        reveal(c, header)
+    }
+
     fn step(&mut self, direction: Direction, scope: search::Scope) -> Option<TvControl> {
         let current = self.current()?;
-        let mut aim = self.aim.unwrap_or_else(|| current.bounds.center().x.into());
+        let mut aim = self.aim.unwrap_or_else(|| {
+            // The shelf heading stretches across several columns. After
+            // visiting its layout buttons, Down should start at the first
+            // poster under the label, not in the middle of the shelf.
+            if label(current) == "collapse" || index(current, "section").is_some() {
+                current.bounds.left().into()
+            } else {
+                current.bounds.center().x.into()
+            }
+        });
         // A full-width search box has no meaningful column. Enter the
         // selected filter, then keep its column going into the grid.
         if matches!(direction, Direction::Down)
@@ -214,21 +239,41 @@ impl Map {
         {
             aim = chip.bounds.center().x.into();
         }
-        // A list row opens details and has a separate trailing Play button.
-        // They are nested, so their rectangles overlap on both axes.
-        let child = |parent: &TvControl, button: &TvControl| {
-            label(parent) == "title"
-                && label(button) == "activate"
-                && button.id.starts_with(&parent.id)
+        // Nested actions overlap their parent on both axes. Use Right for a
+        // trailing button, and Down for the action beneath a poster, keeping
+        // a single horizontal step between neighboring posters.
+        let trailing = |parent: &TvControl, button: &TvControl| {
+            matches!(
+                (label(parent), label(button)),
+                ("title", "activate") | ("search-field", "clear-search")
+            ) && button.id.starts_with(&parent.id)
         };
+        let secondary = |parent: &TvControl, button: &TvControl| {
+            card(parent) && card_button(button) && button.id.starts_with(&parent.id)
+        };
+        // The carousel arrows and the action pills can sit at different
+        // heights when a feature switches between video and cover art.
+        let feature_row = feature(current) && !direction.vertical();
         let next = self
             .controls
             .iter()
             .filter(|c| !menu(c))
             .filter_map(|c| {
                 let score = match direction {
-                    Direction::Right if child(current, c) => -1.,
-                    Direction::Left if child(c, current) => -1.,
+                    Direction::Right if trailing(current, c) => -1.,
+                    Direction::Left if trailing(c, current) => -1.,
+                    Direction::Down if secondary(current, c) => -1.,
+                    Direction::Up if secondary(c, current) => -1.,
+                    _ if card_button(c) => return None,
+                    _ if feature_row && !feature(c) => return None,
+                    Direction::Right
+                        if feature_row && c.bounds.left() >= current.bounds.right() =>
+                    {
+                        (c.bounds.left() - current.bounds.right()).into()
+                    }
+                    Direction::Left if feature_row && c.bounds.right() <= current.bounds.left() => {
+                        (current.bounds.left() - c.bounds.right()).into()
+                    }
                     _ => direction.score(current.bounds, c.bounds, aim)?,
                 };
                 Some((score, c))
@@ -238,26 +283,21 @@ impl Map {
             .clone();
         self.aim = direction.vertical().then_some(aim);
         self.current = Some(next.id.clone());
-        self.visible = !reveal(&next);
+        self.visible = !self.reveal(&next);
         Some(next)
     }
 
     fn paint(&mut self, w: &mut Window, page: Page, slot: Option<usize>, selected: usize) {
         self.enter(page.clone());
-        // The floating bar disappears while browsing posters. Resolve
-        // the previous focus before replacing the controls it came from.
+        // Right from the active sidebar row returns to the saved control.
+        // Resolve it before replacing the previous frame's controls.
         if slot.is_none() && self.current().is_some_and(menu) {
             self.current = self.last_body.take();
         }
         self.controls.clear();
-        self.controls.extend(w.drain_tv_controls().filter(|c| {
-            // Long Select opens the same info action. A poster should take
-            // exactly one horizontal step, regardless of its badges.
-            !matches!(
-                label(c),
-                "card-info" | "shelf-info" | "shelf-action" | "station-name"
-            )
-        }));
+        // The stacked channel caption duplicates the channel button.
+        self.controls
+            .extend(w.drain_tv_controls().filter(|c| label(c) != "station-name"));
         let focus = match slot {
             Some(i) => self.controls.iter().find(|c| index(c, "nav") == Some(i)),
             None => self.pick(&page, selected),
@@ -276,7 +316,7 @@ impl Map {
             self.aim = None;
         }
         self.current = Some(focus.id.clone());
-        if reveal(&focus) {
+        if self.reveal(&focus) {
             w.request_animation_frame();
         }
         let bounds = focus.bounds;
@@ -284,23 +324,36 @@ impl Map {
             .scroll
             .iter()
             .fold(visible_area(w), |b, s| b.intersect(&s.bounds()));
-        let ring = bounds.intersect(&visible);
-        if ring.size.width < px(8.) || ring.size.height < px(8.) {
+        self.visible = visible.contains(&bounds.center());
+        // The sidebar paints its own solid selection. Never draw a second
+        // focus outline over that selection or over the glass button rims.
+        if menu(&focus) || !self.visible {
             return;
         }
-        self.visible = visible.contains(&bounds.center());
-        // Leave the lettering, poster and small buttons inside the outline.
-        let ring = ring.dilate(px(5.)).intersect(&visible_area(w));
-        let radius = (ring.size.height * 0.5).min(px(if menu(&focus) { 26. } else { 17. }));
-        for (inset, width, color) in [(0., 6., NAVY), (1.5, 3., 0xffffff)] {
+        let rect = bounds.intersect(&visible);
+        if card(&focus) {
             w.paint_quad(gpui::quad(
-                ring.inset(px(inset)),
-                radius,
+                rect.dilate(px(3.)).intersect(&visible_area(w)),
+                px(19.),
                 rgba(0),
-                px(width),
-                rgb(color),
+                px(3.),
+                rgb(PERIWINKLE),
                 BorderStyle::Solid,
             ));
+        } else {
+            let radius = (rect.size.height * 0.5).min(px(22.));
+            w.paint_quad(
+                gpui::fill(rect, rgba((PERIWINKLE << 8) | 95))
+                    .corner_radii(gpui::Corners::all(radius)),
+            );
+            let width = (rect.size.width * 0.65).min(px(96.));
+            let marker = Bounds::new(
+                gpui::point(rect.center().x - width * 0.5, rect.bottom() - px(4.)),
+                gpui::size(width, px(4.)),
+            );
+            w.paint_quad(
+                gpui::fill(marker, rgb(PERIWINKLE)).corner_radii(gpui::Corners::all(px(2.))),
+            );
         }
     }
 }
@@ -391,10 +444,10 @@ impl Bluefin {
                 }
                 return Dispatch::Handled;
             }
-            if key == "space" || nav.side && key == "left" {
+            if matches!(key, "space" | "left") {
                 return Dispatch::Handled;
             }
-            if key == "up" && nav.side && i == 0 && self.home_root() {
+            if key == "up" && i == 0 && self.home_root() {
                 let item = self
                     .tv_focus
                     .0
@@ -410,7 +463,7 @@ impl Bluefin {
                 }
                 return Dispatch::Handled;
             }
-            if key == "enter" || nav.side && key == "right" || nav.top && key == "down" {
+            if matches!(key, "enter" | "right") {
                 if nav.entries[i] == Entry::Connect {
                     if key == "enter" {
                         self.open_instance();
@@ -471,7 +524,7 @@ impl Bluefin {
             } else if self.detail.is_none()
                 && self.guide.edit_checks.is_none()
                 && !self.guide.expanded
-                && (nav.side && key == "left" || nav.top && key == "up")
+                && key == "left"
             {
                 self.in_menu = true;
                 self.menu_slot = None;
@@ -592,7 +645,7 @@ impl Focus {
             "empty".into()
         };
         format!(
-            "{:?} {} {} {}",
+            "{:?} {} {} {} {}",
             ui.shelf,
             if ui.detail.is_some() {
                 "detail"
@@ -608,6 +661,11 @@ impl Focus {
                 "page"
             },
             kind,
+            if ui.scroll.offset().y == px(0.) {
+                "top"
+            } else {
+                "scrolled"
+            },
             if map.visible { "visible" } else { "hidden" }
         )
     }

@@ -29,11 +29,11 @@ pub fn preferences() -> Result<Availability, String> {
         glass: p.gpui_glass.unwrap_or(true),
         rooms: RoomMode::parse(p.gpui_rooms.as_deref()),
         skip_holidays: p.gpui_skip_holidays.unwrap_or(false),
-        // The shared wide-screen layout is the default on Apple TV too.
-        // A saved choice of the horizontal layout still wins.
-        top_bar: p
-            .gpui_top_bar
-            .unwrap_or_else(|| std::env::args().any(|a| a == "--television")),
+        // Apple TV always uses the sidebar, including profiles that previously
+        // selected the top bar. Leave the stored desktop preference intact.
+        top_bar: !cfg!(target_os = "tvos")
+            && p.gpui_top_bar
+                .unwrap_or_else(|| std::env::args().any(|a| a == "--television")),
     })
 }
 pub fn save_sources(

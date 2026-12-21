@@ -53,22 +53,24 @@ public catalog. Home, Movies, Music, Books, Audiobooks, Live TV, Search and
 Sources use real catalog identities. Discover presents artwork-led shelves grouped
 by collection, artist or genre. Artist cards open the connected artist's albums. Audiobook
 cards open their complete chapter list. All titles keeps the sorted, filterable
-list available on every media page. Portrait layouts pin four sections. The landscape sidebar and TV top bar
-fit additional sections to the available space. The TV bar keeps Search and
-Connect on the right. Choose **More → Settings → Navigation** to switch
-landscape styles. Select a row in More and use Left or Right on a remote to
-move it, or use its arrow buttons. The order is saved on this device.
+list available on every media page. Portrait layouts pin four sections.
+Apple TV keeps More, Search and Connect in a fixed sidebar. Press Left
+from the start of a row or Back from a main page to reach it. Right
+returns to the previous control in the current section. To reorder
+sections, choose **More → Edit** and select an arrow. The order is saved
+on this device. Other landscape clients can switch between a sidebar
+and top bar in Settings.
 
 Search accepts platform text input, IME composition and paste. Results match
 titles, creators, categories, descriptions and sources, with category/source
 filters and featured, title or creator sorting. On discovery shelves, select the cover to play, read, or
 open a title. Use the information button for details, hold Select on a remote,
-or press I on a keyboard. Up from any card in the first row returns to the
-feature, then Up again reaches the top bar. Choose All titles beside Details
-on TV for the full list. Back returns to Discover.
+or press I on a keyboard. On Apple TV, Down from a poster reaches its
+information button when present. Up from the shelves returns to the full
+feature. Use the view selector above it to browse the full list.
 
 Movie shelves use portrait covers. Featured videos and Details put the title
-and controls directly over the full-width image. On a TV the top bar floats
+and controls directly over the full-width image. In top bar mode the bar floats
 above the image. Wide artwork keeps its original proportions in a 16:9 area.
 Other aspect ratios can leave space at the edges. The library's Logo image
 takes the place of the title when available, with plain text as a fallback.

@@ -6,9 +6,10 @@ import XCTest
     private let remote = XCUIRemote.shared
     private var input: XCUIElement { app.descendants(matching: .any)["bluefinGPUIRemote"] }
 
-    private func launch() {
+    private func launch(legacyTopBar: Bool = false) {
         continueAfterFailure = false
         app.launchArguments = ["--gpui-remote-test"]
+        if legacyTopBar { app.launchArguments.append("--gpui-legacy-top-bar") }
         app.launch()
         XCTAssertTrue(input.waitForExistence(timeout: 15))
         expect("Home page menu-0")
@@ -16,7 +17,7 @@ import XCTest
 
     // A page can be loading or scrolling for several frames. Check the painted
     // control and UIKit focus, independently of changes in artwork or video.
-    @discardableResult private func expect(_ prefix: String, file: StaticString = #filePath,
+    @discardableResult private func expect(_ prefix: String, atTop: Bool? = nil, file: StaticString = #filePath,
                                            line: UInt = #line) -> String {
         let element = input
         let deadline = Date().addingTimeInterval(6)
@@ -24,11 +25,14 @@ import XCTest
         repeat {
             if element.exists {
                 state = element.label
+                let top = state.hasSuffix(" top visible")
+                let suffix = top ? " top visible" : " scrolled visible"
+                let control = String(state.dropLast(suffix.count))
                 let match = prefix.hasSuffix(" ") || prefix.hasSuffix("-")
-                    ? state.hasPrefix(prefix) : state == prefix + " visible"
-                if match, state.hasSuffix(" visible"), element.hasFocus {
+                    ? control.hasPrefix(prefix) : control == prefix
+                if match, state.hasSuffix(suffix), atTop == nil || atTop == top, element.hasFocus {
                     print("Remote focus", state)
-                    return String(state.dropLast(" visible".count))
+                    return control
                 }
             }
             Thread.sleep(forTimeInterval: 0.08)
@@ -178,53 +182,113 @@ import XCTest
         expect("Home page ")
     }
 
-    func testTopMenuAndVerticalScroll() {
-        launch()
-        press(.down, 8)
-        press(.select)
-        press(.down, 14)
-        press(.select)
-        press(.down, 4)
-        expect("Settings page setting-4")
-        press(.playPause)
-        press(.select)
-        press(.menu)
-        expect("More page open-section-14")
-        press(.menu)
-        expect("More page menu-7")
-        press(.left, 9)
-        expect("More page menu-0")
+    func testLegacyLayoutUsesSidebarAndFeatureButtons() {
+        launch(legacyTopBar: true)
         press(.down)
+        expect("Home page menu-1")
+        press(.right)
+        expect("Movies page feature-start", atTop: true)
+        press(.right)
+        expect("Movies page feature-info", atTop: true)
+        press(.left)
+        expect("Movies page feature-start")
+        press(.left)
+        expect("Movies page menu-1")
+        press(.up)
+        press(.right)
         expect("Home page feature-start")
-        // Some Home sections arrive asynchronously. Walk to a real
-        // section and its first card, independent of the initial row count.
+        press(.right)
+        // A listing already opens its details, so it has no Details pill.
+        if expect("Home page ") == "Home page feature-info" { press(.right) }
+        expect("Home page previous-feature")
+        press(.right)
+        expect("Home page next-feature")
+        press(.select)
+        expect("Home page next-feature", atTop: true)
+        press(.left)
+        expect("Home page previous-feature")
+    }
+
+    func testSidebarFromDeepHomeAndFullReturnToTop() {
+        launch()
+        press(.right)
+        expect("Home page feature-start", atTop: true)
         var steps = 0
-        for section in 0...5 {
-            var found = false
-            for _ in 0..<5 {
-                press(.down)
-                steps += 1
-                let current = expect("Home page ")
-                if current == "Home page section-\(section)" {
-                    found = true
+        var deep = ""
+        // Home rows may change as the catalog arrives. Walk past the
+        // shortcuts and several shelves before checking the actual offset.
+        repeat {
+            press(.down)
+            steps += 1
+            if steps >= 10 {
+                let control = expect("Home page ")
+                if control.hasPrefix("Home page card-"), control.last?.isNumber == true {
+                    deep = control
                     break
                 }
             }
-            XCTAssertTrue(found, "Could not reach Home section \(section)")
-        }
-        press(.down)
-        steps += 1
-        let deep = expect("Home page card-")
+        } while steps < 24
+        XCTAssertFalse(deep.isEmpty, "Could not reach a poster deep in Home")
+        expect(deep, atTop: false)
         capture("Scrolled Home")
         press(.menu)
-        expect("Home page menu-0")
-        press(.down)
-        expect(deep)
-        for _ in 0..<(steps + 3) {
+        expect("Home page menu-0", atTop: false)
+        capture("Sidebar from deep Home")
+        press(.right)
+        expect(deep, atTop: false)
+        for _ in 0..<(steps + 6) {
             press(.up)
-            if expect("Home page ") == "Home page feature-start" { break }
+            if expect("Home page ").contains(" feature-") { break }
         }
-        expect("Home page feature-start")
+        expect("Home page feature-", atTop: true)
+        capture("Full Home after Up")
+        press(.up)
+        let header = expect("Home page ", atTop: true)
+        XCTAssertFalse(header.contains(" feature-"), header)
+    }
+
+    func testShelfButtonsAndLeftEdgeFromScrolledMovies() {
+        launch()
+        press(.down)
+        press(.right)
+        press(.down)
+        expect("Movies page collapse")
+        for name in ["one", "two", "all"] {
+            press(.right)
+            expect("Movies page " + name)
+        }
+        press(.left, 3)
+        expect("Movies page collapse")
+        press(.down)
+        expect("Movies page card-0", atTop: false)
+        press(.left)
+        expect("Movies page menu-1", atTop: false)
+        press(.right)
+        expect("Movies page card-0", atTop: false)
+        press(.up, 2)
+        expect("Movies page feature-start", atTop: true)
+        capture("Full Movies after Up")
+    }
+
+    func testPosterInfoCanBeSelectedWithoutAHold() {
+        launch()
+        press(.down)
+        press(.right)
+        press(.down, 2)
+        expect("Movies page card-0")
+        press(.right)
+        expect("Movies page card-1")
+        press(.down)
+        expect("Movies page card-info")
+        capture("Poster information button")
+        press(.select)
+        expect("Movies detail ")
+        press(.menu)
+        expect("Movies page card-info")
+        press(.up)
+        expect("Movies page card-1")
+        press(.left)
+        expect("Movies page card-0")
     }
 
     func testSearchKeyboardFiltersAndCategories() {

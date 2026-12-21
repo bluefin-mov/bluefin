@@ -1,11 +1,11 @@
 # Bluefin GPUI on Apple TV
 
 This development target shares the Rust view with the other GPUI builds.
-UIKit supplies a window, Metal surface and remote input. Build with `OTHER_SWIFT_FLAGS='$(inherited) -DBLUEFIN_GPUI_FIRST'` to open GPUI
-at launch. Pass `--native` to that build to open the Apple interface instead.
-The regular development target opens the Apple interface first.
-Choose **Settings → Experimental → Open Bluefin GPUI** or pass `--gpui` at
-launch. Back returns to the previous view or the navigation bar. From another tab, Back on the bar returns to Home. At the Home root, tvOS handles Back.
+UIKit supplies a window, Metal surface and remote input. The GPUI TV project
+opens the catalog with a fixed sidebar, even on devices that previously
+used the top bar. Back returns to the previous view or the sidebar. From
+another section, Back on the sidebar returns to Home. At the Home root,
+tvOS handles Back.
 
 The port uses the Apache-2.0 GPUI 0.3 UIKit backend from Zed. The build
 script checks the SHA-256 of each downloaded crate, then applies the patches
@@ -14,14 +14,17 @@ the event loop in the existing scene, remove unsupported mobile-only APIs,
 and scale logical layout units for a TV while keeping native drawable size.
 UIKit sends button and gesture events to a single focusable view. The
 tvOS-only GPUI patch records button bounds, actions and enclosing scroll
-handles during paint. The focus outline, directional movement and Select
+handles during paint. The focus highlight, directional movement and Select
 use the same set of controls. The Metal view ignores indirect touches.
 
 ## Build on an Apple silicon Mac
 
-Start with the Apple app prerequisites, including XcodeGen, the matching
-Bluefin Apple core, and the legal resources build tool. Use Python 3.12 or
-later. The Rust targets require building the standard library from source.
+Start with the [Apple app prerequisites](../../bluefin-apple/README.md),
+including XcodeGen, the matching Bluefin Apple core and legal resources
+build tool. Use the release room library from `tools/build-rooms.sh` even
+for Debug tests. Unoptimized shader validation can exhaust the simulator
+worker thread's stack on playback. Use Python 3.12 or later.
+The Rust targets require building the standard library from source.
 The script scopes the unstable build-std switch to its Cargo invocation.
 
 ```sh
@@ -35,6 +38,7 @@ xcodegen generate --spec project-gpui-tv.yml
 xcodebuild -project BluefinGPUITV.xcodeproj -scheme BluefinTV \
   -destination 'platform=tvOS Simulator,name=Apple TV' \
   BLUEFIN_TV_GPUI_LIB="$BLUEFIN_TV_GPUI_LIB" \
+  BLUEFIN_ROOM_LIB="$BLUEFIN_ROOM_LIB" \
   BLUEFIN_RUST_LIB_DIR="$BLUEFIN_RUST_LIB_DIR" \
   BLUEFIN_LEGAL_RESOURCES_TOOL="$BLUEFIN_LEGAL_RESOURCES_TOOL" \
   BLUEFIN_LEGAL_FILELIST_DIR="$BLUEFIN_LEGAL_FILELIST_DIR" \
@@ -65,15 +69,19 @@ preference defaults to off.
 
 ### Test navigation and playback
 
-Use Right to enter a section from the sidebar or Down from the top bar.
+Use Up and Down in the sidebar. Right or Select opens a section. From
+the first item in a row press Left for the sidebar. Right from the current
+section returns to the same item. Moving Up to the feature restores the
+top of the page. Left and Right reach its actions and carousel arrows.
 A short direction press takes one step. Hold to repeat and release to stop.
 Reduce Motion disables continued movement after lifting a finger. Select
-opens the outlined control. Hold Select on a poster for details. To move a
+opens the highlighted control. For details, hold Select on a poster or
+press Down and select its information button when present. To move a
 section, open More, choose Edit and select the arrows. Back leaves Edit.
 
 The Debug UI tests use XCUIRemote and check UIKit focus and the actual
 painted control on each page. They cover every section in More, returning
-to scrolled rows, the Guide toolbar, both navigation layouts, keyboard
+to scrolled rows, the page offset after Up, the Guide toolbar, keyboard
 dismissal, Connect and returning from the system Home Screen. The input
 tests also supply touch samples for swipes and cancellation. Enable the
 test scheme environment variable `BLUEFIN_LIVE_PLAYBACK=1` to check that
@@ -83,7 +91,7 @@ The Debug argument `--gpui-remote-test` keeps changes to public preferences
 in memory and reports control identifiers for the test session. An existing
 signed-in library can still be visible. Use a disposable profile for captures.
 
-TV navigation choices and source preferences are saved in UserDefaults with
+TV section order and source preferences are saved in UserDefaults with
 the same validation as the desktop profile. Private credentials stay separate.
 
 The port is experimental. AVKit accepts HTTPS streams validated by the public

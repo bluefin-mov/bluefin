@@ -16,17 +16,22 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(order: &[Shelf], width: f32, height: f32, top_bar: bool) -> Self {
+        Self::for_device(order, width, height, top_bar, cfg!(target_os = "tvos"))
+    }
+
+    fn for_device(order: &[Shelf], width: f32, height: f32, top_bar: bool, apple_tv: bool) -> Self {
         let compact = width < 940. || height < 540.;
-        let top = top_bar && width > height && width >= 650.;
+        let top = !apple_tv && top_bar && width > height && width >= 650.;
         // A phone keyboard can turn the visual viewport into a short, wide
         // rectangle. A sidebar must still leave room for the full content pane.
         // A coarse pointer keeps the same four touch targets in both
         // orientations. Wide desktop windows retain their vertical rail.
-        let side = !top
-            && width >= 600.
-            && width > height
-            && height >= 265.
-            && !search_input::touch_first();
+        let side = apple_tv
+            || (!top
+                && width >= 600.
+                && width > height
+                && height >= 265.
+                && !search_input::touch_first());
         let count = if side {
             // Reserve the wordmark, rail insets and the overflow button.
             let overhead = if compact { 98. } else { 126. };
@@ -41,7 +46,7 @@ impl Layout {
         };
         // Keep both destinations reachable away from the Home header
         // in the same wide rail without increasing its measured height.
-        let pin_tools = top || (cfg!(target_os = "tvos") && side && count >= 4);
+        let pin_tools = top || (apple_tv && count >= 4);
         let count = if pin_tools && side { count - 2 } else { count };
         let mut entries: Vec<_> = order
             .iter()
@@ -245,6 +250,26 @@ impl Bluefin {
 mod tests {
     use super::*;
     use crate::catalog::ordered;
+
+    #[test]
+    fn apple_tv_keeps_the_sidebar_on_resize_and_after_a_saved_layout_change() {
+        let order = ordered(&["Search".into(), "Music".into()]);
+        for (w, h) in [(1920., 1080.), (1422., 800.), (960., 540.), (575., 360.)] {
+            for saved in [false, true] {
+                let nav = Layout::for_device(&order, w, h, saved, true);
+                assert!(nav.side && !nav.top);
+                assert_eq!(nav.entries[0], Entry::Page(Shelf::Music));
+                assert!(nav.entries.ends_with(&[
+                    Entry::Page(Shelf::More),
+                    Entry::Page(Shelf::Search),
+                    Entry::Connect,
+                ]));
+                let more = nav.current(Shelf::Settings);
+                assert_eq!(nav.entries[more], Entry::Page(Shelf::More));
+                assert_eq!(nav.current(Shelf::Search), more + 1);
+            }
+        }
+    }
 
     #[test]
     fn tv_pins_search_and_connect_and_never_duplicates_reordered_pages() {

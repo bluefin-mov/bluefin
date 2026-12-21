@@ -200,7 +200,9 @@ struct View<'a, 'cx> {
 impl View<'_, '_> {
     fn button(&mut self, command: Command) -> gpui::Stateful<gpui::Div> {
         let focus = (self.rows.len(), self.current.len());
-        let selected = !self.app.in_menu && self.app.sports.page.focus == focus;
+        let selected = !cfg!(target_os = "tvos")
+            && !self.app.in_menu
+            && self.app.sports.page.focus == focus;
         let ink = self.ink;
         self.current.push(command.clone());
         div()
@@ -245,7 +247,9 @@ impl View<'_, '_> {
         self.commands.push(std::mem::take(&mut self.current));
     }
     fn read(&mut self, content: gpui::Div) {
-        let selected = !self.app.in_menu && self.app.sports.page.focus.0 == self.rows.len();
+        let selected = !cfg!(target_os = "tvos")
+            && !self.app.in_menu
+            && self.app.sports.page.focus.0 == self.rows.len();
         self.current.push(Command::Read);
         self.add(content.flex_none().border_l_2().border_color(if selected {
             rgb(self.ink)

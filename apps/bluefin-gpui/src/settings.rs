@@ -659,11 +659,13 @@ impl Settings {
                     rows.push(Row::action("Refresh library", "", Op::Refresh));
                 }
                 rows.push(Row::action("3D Rooms", rooms.label(), Op::Rooms));
-                rows.push(Row::action(
-                    "Top bar in landscape",
-                    if tv { "Top bar" } else { "Sidebar" },
-                    Op::ToggleNav,
-                ));
+                if !cfg!(target_os = "tvos") {
+                    rows.push(Row::action(
+                        "Top bar in landscape",
+                        if tv { "Top bar" } else { "Sidebar" },
+                        Op::ToggleNav,
+                    ));
+                }
                 rows.push(Row::action(
                     "Glass mode",
                     if glass { "On" } else { "Off" },
