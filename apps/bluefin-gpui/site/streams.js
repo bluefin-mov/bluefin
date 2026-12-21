@@ -30,6 +30,16 @@ export async function startStream(video, source) {
         const target = new URL(url)
         if (target.origin !== root.origin || target.username || target.password) throw Error('Unexpected playlist destination')
         xhr.withCredentials = false
+        const meter = video.__bluefinTransfer
+        if (meter && xhr.addEventListener) {
+          meter.measured = true
+          let loaded = 0
+          xhr.addEventListener('progress', event => {
+            if (players.get(video) !== owner || event.loaded <= loaded) return
+            meter.bytes += event.loaded - loaded
+            loaded = event.loaded
+          })
+        }
       }
     })
     let recovered = false

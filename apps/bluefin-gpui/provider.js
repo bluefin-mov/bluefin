@@ -1,11 +1,25 @@
+// A tab can switch between rounds even when HTTP caching is unavailable.
+// At most five public records, each within the reader's byte limit. Never
+// retain other media, requests, credentials or viewer-specific replies.
+const rounds = new Map()
+
 // Only Rust's audited catalog constructors choose the URL and maximum size.
 export async function providerBytes(url, limit, signal, prefix = false) {
   const target = new URL(url)
   const edition = !prefix && location.origin === 'https://bluefin.mov' &&
-    /^https:\/\/bluefin\.mov\/catalog\/books\/[1-9][0-9]{0,4}(?:\/thumbnail)?$/.test(url)
+    /^https:\/\/bluefin\.mov\/catalog\/(?:books\/[1-9][0-9]{0,4}|scores\/(?:pl|bl1|bl2|ffb1|del))$/.test(url)
   if (target.protocol !== 'https:' || target.username || target.password ||
       (!edition && target.origin === location.origin) || !Number.isSafeInteger(limit) || limit < 1 || limit > 12 * 1024 * 1024) {
     throw Error('Invalid provider request')
+  }
+  const scores = edition && target.pathname.startsWith('/catalog/scores/')
+  if (scores) {
+    signal.throwIfAborted()
+    const saved = rounds.get(url)
+    if (saved && saved.expires > Date.now() && saved.bytes.length <= limit) {
+      return [saved.bytes.slice(), 'application/json']
+    }
+    rounds.delete(url)
   }
   const response = await fetch(target, {
     credentials: 'omit', referrerPolicy: 'no-referrer', mode: 'cors',
@@ -43,7 +57,15 @@ export async function providerBytes(url, limit, signal, prefix = false) {
     data.set(chunk, offset)
     offset += chunk.length
   }
-  return [data, (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()]
+  const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
+  if (scores && mime === 'application/json' && size <= 192 * 1024) {
+    const max = /^public, max-age=(\d+)$/.exec(response.headers.get('cache-control'))?.[1]
+    const date = Date.parse(response.headers.get('date'))
+    const age = Math.max(0, Number(response.headers.get('age')), (Date.now() - date) / 1000)
+    const left = Math.min(21600, Number(max)) - age
+    if (left > 0) rounds.set(url, {bytes: data.slice(), expires: Date.now() + left * 1000})
+  }
+  return [data, mime]
 }
 
 export function jpegText(bytes) {
@@ -57,7 +79,7 @@ export function jpegText(bytes) {
 // The browser owns the file handle and backpressure. The destination, grant
 // and media identity are checked in Rust before the picker is shown.
 export function canSaveMedia() {
-  return window.top === window && typeof window.showSaveFilePicker === 'function'
+  return window.top === window && (window.bluefinLocalDownloads?.enabled() || typeof window.showSaveFilePicker === 'function')
 }
 export async function saveMedia(url, authorization, suggestedName) {
   try {
@@ -65,8 +87,12 @@ export async function saveMedia(url, authorization, suggestedName) {
     if (target.protocol !== 'https:' || target.username || target.password ||
         target.hash || (authorization && (target.search ||
         !/\/Items\/[0-9a-f-]{36}\/Download$/.test(target.pathname)))) throw Error()
-    const file = await window.showSaveFilePicker({ suggestedName })
-    const response = await fetch(target, {
+    const mesh = authorization.startsWith('bluefin-mesh-v1:')
+    if (mesh && !/^bluefin-mesh-v1:[a-f0-9]{64}$/.test(authorization)) throw Error()
+    const local = window.bluefinLocalDownloads?.enabled()
+    const file = local ? null : await window.showSaveFilePicker({ suggestedName })
+    // A mesh handle must never enter the browser's HTTP stack.
+    const response = mesh ? await window.bluefinMeshDownload(authorization, target.href) : await fetch(target, {
       credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer',
       headers: authorization ? { Authorization: authorization } : {}
     })
@@ -75,6 +101,7 @@ export async function saveMedia(url, authorization, suggestedName) {
       await response.body?.cancel()
       throw Error()
     }
+    if (local) return await window.bluefinLocalDownloads.save(response, suggestedName)
     let stream
     try { stream = await file.createWritable() }
     catch (error) { await response.body.cancel(); throw error }
@@ -84,13 +111,28 @@ export async function saveMedia(url, authorization, suggestedName) {
   }
 }
 
+// A coarse suggestion only. Never shared between visitors or saved to a profile.
+let pendingMarket
 export async function marketHint() {
   if (location.origin !== 'https://bluefin.mov') throw Error()
+  if (pendingMarket) return pendingMarket
+  pendingMarket = marketOnce().finally(() => { pendingMarket = undefined })
+  return pendingMarket
+}
+async function marketOnce() {
+  const key = 'bluefin-market-hint-v1'
+  try {
+    const [time, country] = JSON.parse(sessionStorage.getItem(key))
+    const age = Date.now() - time
+    if (age >= 0 && age < 30 * 60_000 && /^[A-Z]{2}$/.test(country)) return country
+  } catch {}
+
   const r = await fetch('/catalog/country', { credentials: 'omit', mode: 'same-origin',
     referrerPolicy: 'no-referrer', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3000) })
   if (!r.ok || r.headers.get('content-type') !== 'application/octet-stream') throw Error()
   const code = await r.text()
   if (!/^[A-Z]{2}$/.test(code)) throw Error()
+  try { sessionStorage.setItem(key, JSON.stringify([Date.now(), code])) } catch {}
   return code
 }
 

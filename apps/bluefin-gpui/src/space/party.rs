@@ -355,7 +355,8 @@ impl Party {
             let light = [5, 6, 7, 8].map(|i| b[i] as f32 / 255.);
             changed |= s.lamp.replace(light) != light;
             // Byte 2 is reserved for older peers. Each viewer sets their own brightness.
-            changed |= s.kind.replace(b[1] as usize) != b[1] as usize;
+            let selected = catalog::canonical(s.screen, b[1] as usize);
+            changed |= s.kind.replace(selected) != selected;
             if echo > 0. && echo < now {
                 let sample = ((now - echo) / 2000.).min(0.65);
                 let old = self.latency.get();

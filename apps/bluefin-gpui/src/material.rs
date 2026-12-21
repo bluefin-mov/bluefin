@@ -91,7 +91,8 @@ pub(super) fn navigation(radius: f32, ink: u32) -> gpui::Div {
 pub(super) fn displacement(width: u32, height: u32, radius: f32) -> Vec<u8> {
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     let half = (width as f32 * 0.5, height as f32 * 0.5);
-    let bevel = (radius * 0.68).min(6.);
+    // Keep the rounded shoulder in step with fs_glass in the navigation renderer.
+    let bevel = (radius * 0.45).min(7.5);
     for y in 0..height {
         for x in 0..width {
             let (x, y) = (x as f32 + 0.5 - half.0, y as f32 + 0.5 - half.1);

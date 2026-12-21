@@ -367,7 +367,8 @@ impl Bluefin {
                     .text_xs()
                     .text_center()
                     .text_color(rgb(0xc1cbda))
-                    .child(tile.credit.clone()),
+                    .when(tile.plan.get("creditLinks").is_some(), |d| d.h(px(44.)))
+                    .when(tile.plan.get("creditLinks").is_none(), |d| d.child(tile.credit.clone())),
             ),
         )
     }

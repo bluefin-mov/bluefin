@@ -1027,6 +1027,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "zeroize",
+ "zeno",
 ]
 
 [[package]]

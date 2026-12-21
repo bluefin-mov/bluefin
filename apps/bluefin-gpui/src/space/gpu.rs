@@ -9,8 +9,10 @@ use g::util::DeviceExt;
 use gpui_wgpu::{WgpuContext, overlay, wgpu as g};
 
 pub struct Pass {
+    #[cfg(target_family = "wasm")]
+    submitted: std::sync::Arc<std::sync::atomic::AtomicU32>,
     ctx: WgpuContext,
-    surface: g::Surface<'static>,
+    surface: Option<g::Surface<'static>>,
     config: g::SurfaceConfiguration,
     pipeline: g::RenderPipeline,
     #[cfg(target_family = "wasm")]
@@ -25,10 +27,14 @@ pub struct Pass {
     source: Option<g::BindGroup>,
     blend: Option<f32>,
     depth: Option<g::TextureView>,
+    #[cfg(target_family = "wasm")]
+    readable: Option<(String, bool)>,
+    bank: geometry::fixtures::Bank,
     mesh: Option<g::Buffer>,
     indices: Option<g::Buffer>,
     bounds: [u32; 3],
     mirror_start: u32,
+    plan: geometry::DrawPlan,
     feet: [f32; 4],
     plane: [f32; 5],
     strip: [f32; 4],
@@ -66,7 +72,10 @@ fn image_view(ctx: &WgpuContext, pixels: &image::RgbaImage) -> g::TextureView {
     );
     view
 }
-const UNIFORM_BYTES: usize = (136 + geometry::sky::WORDS) * 4;
+const BASE_WORDS: usize = 136 + geometry::sky::WORDS;
+const UNIFORM_BYTES: usize = (BASE_WORDS
+    + 4 * (geometry::fixtures::PROFILES + 4 + 2 * geometry::fixtures::GLOSS_LIGHTS))
+    * 4;
 impl Pass {
     #[cfg(target_family = "wasm")]
     pub async fn new(
@@ -186,7 +195,7 @@ impl Pass {
             mag_filter: g::FilterMode::Linear,
             ..Default::default()
         });
-        let mut maps = Vec::with_capacity(13);
+        let mut maps = Vec::with_capacity(14);
         for unit in 0..11 {
             #[cfg(target_family = "wasm")]
             let img = render::pixels(unit, kit, tv, album).ok()?;
@@ -196,6 +205,7 @@ impl Pass {
         }
         maps.push(allocate(&ctx, 12, 5, true));
         maps.push(allocate(&ctx, 96, 64, true));
+        maps.push(allocate(&ctx, 1, 1, false));
         let reduced = d.create_bind_group(&g::BindGroupDescriptor {
             label: Some("Screen radiance"),
             layout: &emitters.get_bind_group_layout(0),
@@ -226,7 +236,7 @@ impl Pass {
             .ok()?;
         Some(Self {
             ctx,
-            surface,
+            surface: Some(surface),
             config,
             pipeline,
             #[cfg(target_family = "wasm")]
@@ -241,10 +251,16 @@ impl Pass {
             source: None,
             blend: None,
             depth: None,
+            #[cfg(target_family = "wasm")]
+            readable: None,
+            bank: Default::default(),
+            #[cfg(target_family = "wasm")]
+            submitted: Default::default(),
             mesh: None,
             indices: None,
             bounds: [0; 3],
             mirror_start: 0,
+            plan: Default::default(),
             feet: [0.; 4],
             plane: [0.; 5],
             strip: [0.; 4],
@@ -252,6 +268,7 @@ impl Pass {
         })
     }
     pub fn geometry(&mut self, m: &geometry::Mesh) {
+        self.bank = m.bank.clone();
         self.mesh = Some(
             self.ctx
                 .device
@@ -261,12 +278,14 @@ impl Pass {
                     usage: g::BufferUsages::VERTEX,
                 }),
         );
-        self.indices = (!m.indices.is_empty()).then(|| {
+        let (plan, indices) = m.draw_plan();
+        self.plan = plan;
+        self.indices = (!indices.is_empty()).then(|| {
             self.ctx
                 .device
                 .create_buffer_init(&g::util::BufferInitDescriptor {
                     label: Some("Seated mesh indices"),
-                    contents: &m.indices,
+                    contents: &indices,
                     usage: g::BufferUsages::INDEX,
                 })
         });
@@ -282,15 +301,69 @@ impl Pass {
         self.group = None;
     }
     #[cfg(target_family = "wasm")]
-    pub fn can_sample(&self, v: &HtmlVideoElement) -> bool {
+    pub fn can_sample(&mut self, v: &HtmlVideoElement) -> bool {
         let lim = self.ctx.device.limits().max_texture_dimension_2d;
-        (v.current_src().starts_with("blob:") || v.cross_origin().is_some())
-            && v.video_width().max(v.video_height()) <= lim
+        if v.video_width().max(v.video_height()) > lim || v.ready_state() < 2 {
+            return false;
+        }
+        let src = v.current_src();
+        if let Some((key, yes)) = &self.readable
+            && *key == src
+        {
+            return *yes;
+        }
+        // currentSrc may name a same-origin URL which redirects. Check
+        // origin cleanliness on the decoded source once, even for streams
+        // without a URL. Never submit unreadable video to the GPU queue.
+        let keyed = js_sys::Reflect::get(v.as_ref(), &JsValue::from_str("mediaKeys"))
+            .is_ok_and(|k| !k.is_null() && !k.is_undefined());
+        let yes = !keyed
+            && (src.starts_with("blob:")
+                || v.cross_origin().is_some()
+                || Self::readable_frame(v).is_some());
+        self.readable = Some((src, yes));
+        yes
+    }
+    #[cfg(target_family = "wasm")]
+    fn readable_frame(v: &HtmlVideoElement) -> Option<()> {
+        let canvas = v
+            .owner_document()?
+            .create_element("canvas")
+            .ok()?
+            .dyn_into::<web_sys::HtmlCanvasElement>()
+            .ok()?;
+        canvas.set_width(1);
+        canvas.set_height(1);
+        let ctx = canvas
+            .get_context("2d")
+            .ok()??
+            .dyn_into::<web_sys::CanvasRenderingContext2d>()
+            .ok()?;
+        ctx.draw_image_with_html_video_element_and_dw_and_dh(v, 0., 0., 1., 1.)
+            .ok()?;
+        ctx.get_image_data(0., 0., 1., 1.).ok().map(|_| ())
     }
     #[cfg(target_family = "wasm")]
     pub fn upload(&mut self, v: &HtmlVideoElement, mix: f32) {
+        self.external(
+            g::ExternalImageSource::HTMLVideoElement(v.clone()),
+            v.video_width(),
+            v.video_height(),
+            mix,
+        );
+    }
+    #[cfg(target_family = "wasm")]
+    pub fn panel(&mut self, c: &HtmlCanvasElement) {
+        self.external(
+            g::ExternalImageSource::HTMLCanvasElement(c.clone()),
+            c.width(),
+            c.height(),
+            1.,
+        );
+    }
+    #[cfg(target_family = "wasm")]
+    fn external(&mut self, source: g::ExternalImageSource, w: u32, h: u32, mix: f32) {
         self.blend = Some(mix);
-        let (w, h) = (v.video_width(), v.video_height());
         if self.maps[4].texture().width() != w || self.maps[4].texture().height() != h {
             self.maps[4] = allocate(&self.ctx, w, h, true);
             self.source = None;
@@ -299,7 +372,7 @@ impl Pass {
         let movie = self.maps[4].texture();
         self.ctx.queue.copy_external_image_to_texture(
             &g::CopyExternalImageSourceInfo {
-                source: g::ExternalImageSource::HTMLVideoElement(v.clone()),
+                source,
                 origin: g::Origin2d::ZERO,
                 flip_y: false,
             },
@@ -322,24 +395,73 @@ impl Pass {
         self.group = None;
     }
 
+    // Keep expensive immutable resources, never the old presentation layer
+    // or a decoded picture. A new Metal layer always gets a fresh surface.
+    #[cfg(target_vendor = "apple")]
+    pub(super) fn park(&mut self) {
+        self.surface = None;
+        self.depth = None;
+        self.group = None;
+        self.source = None;
+        self.blend = None;
+        self.maps[4] = allocate(&self.ctx, 1, 1, false);
+        self.maps[11] = allocate(&self.ctx, 12, 5, true);
+        self.maps[12] = allocate(&self.ctx, 96, 64, true);
+        self.reduced = self.ctx.device.create_bind_group(&g::BindGroupDescriptor {
+            label: Some("Screen radiance"),
+            layout: &self.emitters.get_bind_group_layout(0),
+            entries: &[
+                g::BindGroupEntry {
+                    binding: 0,
+                    resource: g::BindingResource::TextureView(&self.maps[12]),
+                },
+                g::BindGroupEntry {
+                    binding: 1,
+                    resource: g::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+    }
+
+    #[cfg(target_vendor = "apple")]
+    pub(super) fn attach(&mut self, surface: g::Surface<'static>) -> bool {
+        if !surface
+            .get_capabilities(&self.ctx.adapter)
+            .formats
+            .contains(&self.config.format)
+        {
+            return false;
+        }
+        self.surface = Some(surface);
+        true
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn busy(&self) -> bool {
+        self.submitted.load(std::sync::atomic::Ordering::Relaxed) >= 2
+    }
     pub fn draw(
         &mut self,
         s: &Scene,
         [w, h]: [u32; 2],
         camera: &camera::Camera,
         picture: bool,
+        moving: bool,
         people: &[Option<[f32; 3]>; party::COUNT],
     ) -> bool {
+        let Some(surface) = self.surface.as_ref() else {
+            return false;
+        };
         let d = &self.ctx.device;
         let q = &self.ctx.queue;
         if self.depth.is_none() || self.config.width != w || self.config.height != h {
             s.controls_changed.set(true);
             self.config.width = w;
             self.config.height = h;
-            self.surface.configure(d, &self.config);
+            surface.configure(d, &self.config);
             self.depth = None;
         }
-        let frame = match self.surface.get_current_texture() {
+        let frame = match surface.get_current_texture() {
             g::CurrentSurfaceTexture::Success(f) | g::CurrentSurfaceTexture::Suboptimal(f) => f,
             _ => {
                 self.depth = None;
@@ -360,6 +482,10 @@ impl Pass {
                 },
             ];
             for (i, view) in self.maps.iter().enumerate() {
+                // Unit 6 was the fixed-view lightmap. Keep the later texture slots stable.
+                if i == 6 {
+                    continue;
+                }
                 entries.push(g::BindGroupEntry {
                     binding: i as u32 + 2,
                     resource: g::BindingResource::TextureView(view),
@@ -377,7 +503,22 @@ impl Pass {
         values[88..136].copy_from_slice(self.phosphor.as_flattened());
         let sky = s.sky_uniforms();
         values[76..80].copy_from_slice(&sky[..4]);
-        values[136..].copy_from_slice(&sky[4..]);
+        values[136..BASE_WORDS - 4].copy_from_slice(&sky[4..]);
+        let bulbs = self
+            .bank
+            .palette(s.lighting(), &s.bulbs.borrow()[s.room_id()]);
+        let (lights, receiver) = values[BASE_WORDS - 4..].split_at_mut(bulbs.as_flattened().len());
+        lights.copy_from_slice(bulbs.as_flattened());
+        receiver[..4].copy_from_slice(&s.instruments());
+        receiver[4..8].copy_from_slice(
+            &geometry::Receiver::for_room(s.room_id()).map_or([0.; 4], |r| r.pose()),
+        );
+        receiver[8..12].copy_from_slice(&s.transport_state());
+        let (lamps, power) =
+            geometry::fixtures::specular(s.room_id(), s.lighting(), &s.bulbs.borrow()[s.room_id()]);
+        let (discs, flux) = receiver[12..].split_at_mut(4 * geometry::fixtures::GLOSS_LIGHTS);
+        discs.copy_from_slice(lamps.as_flattened());
+        flux.copy_from_slice(power.as_flattened());
         values[..16].copy_from_slice(&camera.projection);
         values[16..32].copy_from_slice(&camera.view);
         values[32..35].copy_from_slice(&camera.eye);
@@ -397,8 +538,8 @@ impl Pass {
         let composite = s.root.has_attribute("data-composite");
         values[44..48].copy_from_slice(&[
             5. + s.room_id() as f32,
-            f32::from(picture),
-            f32::from(composite),
+            f32::from(picture && s.shutdown() < 1.),
+            f32::from(composite && s.shutdown() < 1.),
             f32::from(s.backlight()),
         ]);
         values[48..52].copy_from_slice(&[
@@ -419,7 +560,7 @@ impl Pass {
         let [u, v] = s.raster_scale();
         for (slot, v) in bytes
             .chunks_exact_mut(4)
-            .zip([u, v, 0., 0.].into_iter().chain(values))
+            .zip([u, v, s.shutdown(), 0.].into_iter().chain(values))
         {
             slot.copy_from_slice(&v.to_le_bytes());
         }
@@ -517,17 +658,32 @@ impl Pass {
                     .indices
                     .as_ref()
                     .is_some_and(|b| b.size() > u64::from(self.mirror_start) * 4)
-                && camera::sees_mirror(&camera.projection, &camera.view, camera.eye);
+                && (s.room_id() == 5
+                    || camera::sees_mirror(&camera.projection, &camera.view, camera.eye));
             if let Some(indices) = &self.indices {
-                if self.mirror_start != 0 {
-                    pass.set_index_buffer(indices.slice(..), g::IndexFormat::Uint32);
-                    pass.draw_indexed(0..self.mirror_start, 0, 0..1);
-                    if reflect {
-                        pass.draw_indexed(self.mirror_start..(indices.size() / 4) as u32, 0, 8..9);
-                    }
+                let format = if self.mirror_start != 0 {
+                    g::IndexFormat::Uint32
                 } else {
-                    pass.set_index_buffer(indices.slice(..), g::IndexFormat::Uint16);
-                    pass.draw_indexed(0..(indices.size() / 2) as u32, 0, 0..1);
+                    g::IndexFormat::Uint16
+                };
+                pass.set_index_buffer(indices.slice(..), format);
+                self.plan.visible(
+                    false,
+                    moving,
+                    &camera.projection,
+                    &camera.view,
+                    camera.eye,
+                    |range| pass.draw_indexed(range, 0, 0..1),
+                );
+                if reflect {
+                    self.plan.visible(
+                        true,
+                        moving,
+                        &camera.projection,
+                        &camera.view,
+                        camera.eye,
+                        |range| pass.draw_indexed(range, 0, 8..9),
+                    );
                 }
             } else {
                 pass.draw(0..split, 0..1);
@@ -536,7 +692,7 @@ impl Pass {
                 let instance = i as u32 + 2;
                 if values[55 + 4 * i] > 0. {
                     pass.draw(actor..count, instance..instance + 1);
-                    if reflect {
+                    if reflect && s.room_id() == 0 {
                         pass.draw(actor..count, instance + 8..instance + 9);
                     }
                 }
@@ -546,6 +702,15 @@ impl Pass {
         self.optics
             .composite(s, d, &self.sampler, &frame.texture, &color, &mut encoder);
         q.submit([encoder.finish()]);
+        #[cfg(target_family = "wasm")]
+        {
+            use std::sync::atomic::Ordering;
+            let pending = self.submitted.clone();
+            pending.fetch_add(1, Ordering::Relaxed);
+            q.on_submitted_work_done(move || {
+                pending.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
         frame.present();
         true
     }

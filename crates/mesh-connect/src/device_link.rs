@@ -94,6 +94,17 @@ pub(crate) enum Enrollment {
     SealedPeer(Reservation, Delivery),
 }
 
+/// A previously committed result, never a reservation for a new peer.
+/// Kept in the same protected journal until the original delivery window ends.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SavedReceipt {
+    pub(crate) invitation_id: [u8; 32],
+    pub(crate) secret: [u8; 32],
+    pub(crate) reservation: Reservation,
+    pub(crate) until: u64,
+}
+
 /// Exact protected issuer state. It contains the invitation secret and must be
 /// stored with the same custody as the pairing key, never in public diagnostics.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +116,8 @@ pub struct IssuerSnapshot {
     pub(crate) enrollment: Enrollment,
     pub(crate) peer_address: Option<crate::ServerAddress>,
     pub(crate) bind_address: Option<std::net::SocketAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) receipts: Vec<SavedReceipt>,
 }
 impl IssuerSnapshot {
     pub fn validate(&self) -> Result<()> {
@@ -116,6 +129,22 @@ impl IssuerSnapshot {
             || self.invitation.authority_id != self.invitation.endpoint_id
             || self.invitation.account_hint.is_some()
             || self.invitation.intent != crate::InviteIntent::Login
+        {
+            return Err(Error::InvalidFields);
+        }
+        if self.receipts.len() > 64
+            || self.receipts.iter().enumerate().any(|(index, r)| {
+                r.invitation_id == self.invitation.invitation_id
+                    || r.invitation_id == [0; 32]
+                    || r.secret == [0; 32]
+                    || r.reservation.request_id == [0; 16]
+                    || r.reservation.peer.endpoint_id == [0; 32]
+                    || r.reservation.peer.endpoint_id == self.invitation.endpoint_id
+                    || r.reservation.peer.certificate_sha256 == [0; 32]
+                    || self.receipts[..index]
+                        .iter()
+                        .any(|other| other.invitation_id == r.invitation_id)
+            })
         {
             return Err(Error::InvalidFields);
         }

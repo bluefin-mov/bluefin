@@ -61,6 +61,18 @@ struct BluefinQrCode: View {
         return URL(string: "https://bluefin.mov/#bluefin-connect=" + String(code))
     }
 
+    // A short locator alone needs a live comparison on both screens.
+    // The local clipboard can carry the same single-use invitation as the QR.
+    static func copyInvitation(_ text: String?, code: String?, compact: Bool = false) -> String? {
+        guard let text else { return nil }
+        if let code {
+            guard BluefinShortCode.locator(code)?.count == 6 else { return nil }
+        } else if !compact { return nil }
+        // A library can own the invitation while this screen is asleep.
+        // Its private link does not depend on a phone's public locator.
+        return browserInvitation(text)?.absoluteString
+    }
+
     #if !os(tvOS)
     @ViewBuilder private func shareInvitation(_ text: String) -> some View {
         if Self.browserInvitation(text) != nil {
@@ -72,7 +84,7 @@ struct BluefinQrCode: View {
 
     private var displayCode: String? {
         guard let connectionCode, BluefinShortCode.peer(connectionCode) != nil ||
-                BluefinShortCode.normalized(connectionCode) != nil else { return nil }
+                BluefinShortCode.locator(connectionCode) != nil else { return nil }
         return connectionCode
     }
 
@@ -88,9 +100,9 @@ struct BluefinQrCode: View {
     var body: some View {
         VStack(spacing: 12) {
             Group {
-                if text?.hasPrefix("bluefin://connect/") == true {
-                    BluefinVectorArtwork(qr: currentImage?.vector)
-                } else if let image = currentImage {
+                if let image = currentImage {
+                    // Show the same full-size, high contrast matrix we export.
+                    // A dense invitation cannot be shrunk into a logo on TV.
                     artwork(image)
                 } else {
                     BluefinVectorArtwork()
@@ -112,10 +124,22 @@ struct BluefinQrCode: View {
                     Text("Code expires at \(expiresAt, style: .time)")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                #if !os(tvOS)
-                Button("Copy connection code") { copyText(connectionCode, message: "Connection code copied.") }
-                #endif
+            } else if let expiresAt, text != nil {
+                Text("Invitation expires at \(expiresAt, style: .time)")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
+            #if !os(tvOS)
+            if let invitation = Self.copyInvitation(text, code: displayCode, compact: compactControls) {
+                Button("Copy for Bluefin") {
+                    copyText(invitation, message: "Private invitation copied. Paste in Bluefin and tap Connect.")
+                }
+                .accessibilityIdentifier("bluefinCopyInvitation")
+                Text("Copies a private, single-use link on this device. Only paste it into Bluefin.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if let connectionCode = displayCode {
+                Button("Copy connection code") { copyText(connectionCode, message: "Connection code copied.") }
+            }
+            #endif
             if let image = currentImage, let text {
                 if compactControls { Text("Scan with bluefin Connect").font(.headline) }
                 else { wordmark }
@@ -123,6 +147,9 @@ struct BluefinQrCode: View {
                     #if !os(tvOS)
                     Menu {
                         shareInvitation(text)
+                        if let code = displayCode, Self.copyInvitation(text, code: code) != nil {
+                            Button("Copy six characters only") { copyText(code, message: "Code copied. Compare both screens.") }
+                        }
                         Button("Enlarge QR code") { enlarged = true }
                         Button("Share QR image") { share = .image }
                         Button("Copy QR image") { copyImage(image.png) }
@@ -256,9 +283,11 @@ struct BluefinQrCode: View {
 
     #if !os(tvOS)
     @MainActor private func copyText(_ value: String, message: String) {
-        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+        // Only the public locator may travel via Universal Clipboard.
+        let local = BluefinShortCode.locator(value)?.count != 6
+        var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: local]
         if let expiresAt { options[.expirationDate] = expiresAt }
-        UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: value]], options: options)
+        UIPasteboard.general.setItems([["public.utf8-plain-text": value]], options: options)
         copyMessage = message
     }
     @MainActor private func copyImage(_ png: Data) {

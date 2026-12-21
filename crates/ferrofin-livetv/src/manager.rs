@@ -488,6 +488,7 @@ pub struct FerrofinLiveTvManager {
     /// The recordings being captured right now, keyed by the FIRING TIMER's id
     /// (C# `RecordingsManager._activeRecordings`, whose key is `timer.Id`).
     active_recordings: Arc<Mutex<HashMap<String, ActiveRecording>>>,
+    recording_targets: Arc<Mutex<Vec<ActiveRecording>>>,
     /// The timers armed to fire, keyed by timer id (C# `TimerManager._timers`,
     /// a `System.Threading.Timer` each). The value is the flag that cancels a
     /// *pending* fire — see [`FerrofinLiveTvManager::arm_timer`] for why the
@@ -1351,6 +1352,7 @@ impl FerrofinLiveTvManager {
             local_network,
             live_streams: Arc::new(Mutex::new(HashMap::new())),
             active_recordings: Arc::new(Mutex::new(HashMap::new())),
+            recording_targets: Arc::default(),
             armed_timers: Arc::new(Mutex::new(HashMap::new())),
             retry_counts: Arc::new(Mutex::new(HashMap::new())),
             read_retry_counts: Arc::new(Mutex::new(HashMap::new())),
@@ -5439,6 +5441,22 @@ fn radio_or_tv_media_type(channel_type: &str) -> &'static str {
     }
 }
 
+// A channel can take seconds to open. Keep the output name reserved from
+// selection through cleanup, including the interval before start_capture.
+struct RecordingTarget<'a> {
+    claims: &'a Mutex<Vec<ActiveRecording>>,
+    path: std::path::PathBuf,
+}
+
+impl Drop for RecordingTarget<'_> {
+    fn drop(&mut self) {
+        self.claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|r| r.path != self.path);
+    }
+}
+
 impl FerrofinLiveTvManager {
     /// Runs the guide's program query, returning the typed rows the DTO path
     /// consumes. Shared by `get_programs`, `get_program` and the channel
@@ -7092,6 +7110,21 @@ impl FerrofinLiveTvManager {
 
     /// Captures one programme.
     ///
+    fn reserve_recording_target(&self, path: &std::path::Path, id: &str) -> RecordingTarget<'_> {
+        let mut claims = self
+            .recording_targets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut active: Vec<_> = self.active_recordings_lock().values().cloned().collect();
+        active.extend(claims.iter().cloned());
+        let path = crate::dvr::ensure_file_unique(path, id, &active);
+        claims.push(ActiveRecording::new(id.to_owned(), path.clone()));
+        RecordingTarget {
+            claims: &self.recording_targets,
+            path,
+        }
+    }
+
     /// Port of `RecordingsManager.RecordStream`: open the channel, choose the
     /// recorder, register the capture and write the row, copy until the
     /// programme ends or the timer is cancelled, then close the live stream and
@@ -7110,11 +7143,8 @@ impl FerrofinLiveTvManager {
         let options = self.live_tv_options().await;
         let (target, series_path) =
             crate::dvr::recording_path(&info, &options, &self.paths.data_dir);
-        let target = {
-            let active: Vec<ActiveRecording> =
-                self.active_recordings_lock().values().cloned().collect();
-            crate::dvr::ensure_file_unique(&target, &info.id, &active)
-        };
+        let reserved = self.reserve_recording_target(&target, &info.id);
+        let target = reserved.path.clone();
         // `ReportFileSystemChangeBeginning(recordingPath)`, completed once the
         // empty-file cleanup and the refresh are done (`RecordingsManager.cs:342,400`).
         let write = SelfWrite::begin(self.self_writes.as_ref(), target.to_string_lossy());
@@ -13584,6 +13614,20 @@ mod tests {
                 .await
                 .expect("cancel");
         }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_channels_reserve_distinct_recordings_before_tuner_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mgr = manager_with_dvr(dir.path()).await;
+        let other = mgr.clone();
+        let target = dir.path().join("Same game.ts");
+        let first = mgr.reserve_recording_target(&target, "first");
+        let second = other.reserve_recording_target(&target, "second");
+        assert_ne!(first.path, second.path);
+        drop(first);
+        let retry = other.reserve_recording_target(&target, "retry");
+        assert_eq!(retry.path, target);
     }
 
     /// Port of `GetActiveRecordingInfo`'s two exclusions: a capture whose

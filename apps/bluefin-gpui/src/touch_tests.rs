@@ -1149,3 +1149,53 @@ fn collections_open_a_franchise_and_return_to_its_rail() {
         assert!(r.results().iter().all(|tile| r.library_member(tile)));
     });
 }
+
+/// Time actual Home selection and grouping with a full playback history.
+/// Run alone with --ignored --nocapture, keeping the same optimization level.
+#[test]
+#[ignore = "local performance comparison"]
+fn home_library_runtime() {
+    use std::{hint::black_box, time::Instant};
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |ui, _, _| {
+            let mut film = ui
+                .items
+                .iter()
+                .find(|t| t.id == "sample-bunny")
+                .unwrap()
+                .clone();
+            film.source = instance::LIBRARY.into();
+            film.source_title = "Your library".into();
+            ui.library.rows = (0..10_000)
+                .map(|i| {
+                    let mut t = film.clone();
+                    t.id = format!("movie-{i}");
+                    t
+                })
+                .collect();
+            for t in ui.library.rows.iter().step_by(77).take(128) {
+                progress::Key::new(t).save(15, 90);
+            }
+            let mut samples = Vec::new();
+            for _ in 0..21 {
+                let start = Instant::now();
+                let rows = black_box(ui.results());
+                let groups = black_box(ui.display_groups(&rows));
+                samples.push(start.elapsed());
+                assert_eq!(rows[0].id, "movie-9779");
+                assert_eq!(groups[0].0, "Continue Watching");
+                assert_eq!(groups[0].1.len(), 127);
+                assert_eq!(groups[1].1.len(), 9872);
+            }
+            samples.sort_unstable();
+            eprintln!(
+                "Home selection + groups, 10k titles, 128 positions, median {:?}, p90 {:?}",
+                samples[10], samples[18]
+            );
+            for t in ui.library.rows.iter().step_by(77).take(128) {
+                progress::Key::new(t).save(0, 90);
+            }
+        })
+        .unwrap();
+}

@@ -29,10 +29,23 @@ esac
 cargo +nightly build "${features[@]}" --profile web-release --locked --lib --target wasm32-unknown-unknown
 wasm-bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$stage" \
     "$target/wasm32-unknown-unknown/web-release/bluefin_gpui.wasm"
-cp site/room-mic.js assets/cabinets/*.webp assets/cabinets/heritage.bin assets/cabinets/furnishings.bin assets/cabinets/lunar.bin "$stage/"
+node --input-type=module - "$stage/bluefin_gpui.js" <<'JS'
+import {readFileSync,writeFileSync} from 'node:fs'
+import {adaptRelaySockets} from './site/relay-socket.mjs'
+import {adaptWebGPU} from './site/webgpu.mjs'
+const file = process.argv[2]
+writeFileSync(file, adaptRelaySockets(adaptWebGPU(readFileSync(file,'utf8')),JSON.parse(process.env.BLUEFIN_MESH_POLICY_JSON)))
+JS
+cp site/room-mic.js assets/cabinets/*.webp assets/cabinets/heritage.bin assets/cabinets/furnishings.bin assets/cabinets/fixtures.bin assets/cabinets/lunar.bin "$stage/"
 cp index.html README.md ../../LICENSE ../bluefin-universal/{mesh-policy.json,media-worker.js} "$stage/"
 cat > "$stage/font-notices.txt" <<'CREDITS'
 Bluefin room assets
+Den fibre materials from ambientCG, Carpet013 and Carpet016 (CC0), https://ambientcg.com/
+
+Vintage Stereo Hi-Fi Stack w/ Speakers by Glowbox 3D
+https://sketchfab.com/3d-models/vintage-stereo-hi-fi-stack-w-speakers-31f5862ac47b436f8db70f8aa47d2b07
+Separated, mirrored, rescaled, quantized and retextured for the Den.
+CC BY 4.0 https://creativecommons.org/licenses/by/4.0/
 
 Statue of Liberty 3D Scan by gomeasure3d, via Objaverse and Sketchfab
 https://doi.org/10.5281/zenodo.10307962

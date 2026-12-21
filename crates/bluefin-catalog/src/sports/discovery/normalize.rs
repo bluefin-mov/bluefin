@@ -369,8 +369,13 @@ fn coverage(raw: &Value, url: Option<&str>, now: u64) -> Result<Value> {
                 "stream" | "streaming" | "online" => "online",
                 _ => "unknown",
             };
-            let country = text(&row["market"]["country"], 2)
-                .filter(|v| v.bytes().all(|b| b.is_ascii_uppercase()));
+            // The scoreboard also reports the market as a lowercase region.
+            // Never truncate a longer region label into a country code.
+            let country = [&row["market"]["country"], &row["region"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .find(|v| v.len() == 2 && v.bytes().all(|b| b.is_ascii_alphabetic()))
+                .map(str::to_ascii_uppercase);
             add(
                 name,
                 medium,

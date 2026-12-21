@@ -627,6 +627,12 @@ struct MeshWarmConnectionResult: Decodable, Sendable {
     }
     private let api: API
     private var monitor: NWPathMonitor?
+    var playbackNetworkClass: String? {
+        guard let path = monitor?.currentPath, path.status == .satisfied else { return nil }
+        if path.isConstrained { return "constrained" }
+        if path.isExpensive || path.usesInterfaceType(.cellular) { return "cellular" }
+        return nil
+    }
     private var worker: Task<Void, Never>?
     private var notification: Task<Void, Never>?
     private var notificationPending = false

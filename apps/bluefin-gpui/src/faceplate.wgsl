@@ -19,22 +19,16 @@ struct Out {
     @location(4) world: vec3<f32>,
 }
 @vertex fn vs(@location(0) p: vec4<i32>, @location(1) st: vec2<f32>, @location(2) n: vec4<f32>) -> Out {
-    let original = vec3<f32>(p.xyz) / 10000.;
-    let rel = original.xz-vec2(-.065402,.030781);
-    let glass = p.w==1;
-    // Vertices are split at the joints on each rigid end cap. The
-    // side-mounted dials and nameplates never inherit the screen's scale.
-    let stretch = select(clamp(vec2(rel.x/.18,(original.z+.057)/.026),vec2(-.5),vec2(.5)),rel/vec2(.36,.27),glass);
-    let delta = stretch*scene.field.xy;
-    let m=original+vec3(delta.x,0.,delta.y);
+    let m = vec3<f32>(p.xyz) / 10000.;
+    let rel = m.xz-vec2(-.065402,.030781);
     let cs = scene.optics.xy;
     let x = dot(cs,m.xy);
     let d = m.y*cs.x - m.x*cs.y;
     var o: Out;
-    o.coord = vec4(scene.view.xy + vec2(x,m.z)*scene.view.zw, 0.5+d/(1.+scene.field.x), 1.);
+    o.coord = vec4(scene.view.xy + vec2(x,m.z)*scene.view.zw, 0.5+d, 1.);
     o.uv=st;
     o.glass=p.w;
-    o.local=original;
+    o.local=m;
     o.world=vec3(x,d,m.z);
     if p.w==1 {
         let flat_uv=rel/vec2(.36,-.27)+.5;
@@ -54,23 +48,7 @@ struct Out {
     let cycles=abs(dpdy(phase))+abs(dpdx(phase));
     var rgb: vec3<f32>;
     if in.glass==0 {
-        // Mirror-repeat the undisturbed band of material between the
-        // two fixed end caps. In particular, speaker holes stay circular.
-        var st=t;
-        let v=(in.local.z+.07)/.026;
-        if v>0. && v<1. && scene.field.y>.01 {
-            let copies=1.+2.*round(scene.field.y/.052);
-            let repeated=1.-abs(fract(v*copies*.5)*2.-1.);
-            let h=select(786.,1262.,t.y<.61621);
-            st.y+=(v-repeated)*.026/.467*h/2048.;
-        }
-        let u=(in.local.x+.1554)/.18;
-        if u>0. && u<1. && scene.field.x>.15 && (t.y<.61621 || t.x>.64454) {
-            let copies=1.+2.*round(scene.field.x/.36);
-            let repeated=1.-abs(fract(u*copies*.5)*2.-1.);
-            st.x+=(repeated-u)*.18/.61*select(-728.,1648.,t.y<.61621)/2048.;
-        }
-        let c=textureSampleLevel(surface,linear_sampler,st,0.);
+        let c=textureSampleLevel(surface,linear_sampler,t,0.);
         // An overhead lamp stays fixed in world space as the cabinet turns.
         // Work in approximate linear light. The atlas includes baked occlusion.
         let albedo=mix(vec3(.025),c.rgb,c.a);
@@ -87,7 +65,9 @@ struct Out {
         // Sample the decoder's texture only on the original faceplate.
         let edge=abs(in.local.xz-vec2(-.065402,.030781))/vec2(.18,.135);
         if max(edge.x,edge.y)>1.003 {discard;}
-        let uv=t;
+        // Fit the programme into the 4:3 phosphor, independently of
+        // curvature, cabinet dimensions and reflections on the glass.
+        let uv=(t-.5)*scene.field.xy+.5;
         let sig=textureSampleLevel(program,linear_sampler,clamp(uv,vec2(0.),vec2(1.)),0.).rgb;
         let inside=all(uv>=vec2(0.)) && all(uv<=vec2(1.));
         let n=normalize(in.normal);

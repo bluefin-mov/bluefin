@@ -48,7 +48,7 @@ pub(super) fn viewer(auth: &AuthorizationInfo) -> Result<Viewer, ApiError> {
         .as_deref()
         .is_some_and(|id| id.starts_with("bluefin-mesh:"))
     {
-        return Ok(viewer);
+        return Ok(Viewer::linked(auth.user_id(), policy.is_administrator));
     }
     Ok(match &auth.token {
         Some(token) => viewer.with_session_token(token.expose()),

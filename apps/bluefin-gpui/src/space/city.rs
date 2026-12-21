@@ -145,17 +145,23 @@ impl Mesh {
         if id == 5 {
             self.harbor(land)?;
             self.liberty(statue)?;
-            self.bank(-1., roofs, facades)?;
+            self.bank(-1., roofs, facades, 1.78)?;
             self.beacons(lights);
             self.fleet();
         }
-        self.bank(1., roofs, facades)?;
+        // The loft has deeper side walls than the apartment. The
+        // compressed waterfront tracks the eye, so keep its first row
+        // beyond even the furthest seat-to-window distance.
+        self.bank(1., roofs, facades, if id == 2 { 6.25 } else { 1.78 })?;
+        if id == 2 {
+            self.loft_block();
+        }
         Some(())
     }
     // View-dependent detail set from NYC Open Data building footprints.
     // Quarter-metre centres and roof heights, metre spans and a quarter-turn
     // bearing in 256 steps, then a facade and crown profile. World depth and height use the same scale.
-    fn bank(&mut self, side: f32, mut roofs: &[u8], facades: &[u8]) -> Option<()> {
+    fn bank(&mut self, side: f32, mut roofs: &[u8], facades: &[u8], setback: f32) -> Option<()> {
         let sea = SEA;
         let scale = SCALE;
         self.exterior(
@@ -168,7 +174,7 @@ impl Mesh {
             [0., 0., 1000., 118.],
             [-side, 0., 0.],
         );
-        self.river(side);
+        self.river(side, setback);
         // Indexed LoD2 roof sections for the principal waterfront towers.
         // Skip planes facing away from the entire walkable room, including
         // both ends of the wider loft window. No per-frame occlusion pass.
@@ -583,7 +589,91 @@ impl Mesh {
             }
         }
     }
-    fn river(&mut self, side: f32) {
+    // Brick buildings opposite the steel corner window. These are
+    // neighbouring loft blocks, separate from the surveyed harbour.
+    // Keep the same facade units (metres), sky, time and occupancy shader.
+    fn loft_block(&mut self) {
+        self.exterior(
+            [
+                [-90., 100., -51.],
+                [90., 100., -51.],
+                [90., -90., -51.],
+                [-90., -90., -51.],
+            ],
+            [0., 0., 1000., 118.],
+            [0., 0., 1.],
+        );
+        for row in 0..2 {
+            let mut x = -8.;
+            for lot in 0..17 {
+                let phase = (lot * 31 + row * 19) as f32;
+                let width = 1.57 + 0.61 * (phase * 2.41).sin();
+                let z = -7.51 - row as f32 * 4.81 + 0.57 * phase.cos();
+                let roof = 1.61 + 1.24 * (phase * 1.63).cos() + row as f32 * 2.03;
+                let finish = 0xf10000
+                    | ((if row == 0 { 18 + 26 * 2 } else { 6 + 26 * 4 }) << 8)
+                    | ((lot * 67 + row * 23) % 256);
+                // Each setback has its own return and roof, avoiding
+                // silhouettes painted into a flat background.
+                for (l, r, lo, hi, front, depth) in [
+                    (x, x + width, -5., roof, z, 1.6),
+                    (
+                        x + 0.08,
+                        x + width - 0.08,
+                        roof,
+                        roof + 0.08,
+                        z - 0.07,
+                        1.49,
+                    ),
+                    (
+                        x + width * 0.24,
+                        x + width * 0.61,
+                        roof + 0.08,
+                        roof + 0.46,
+                        z - 0.36,
+                        0.67,
+                    ),
+                ] {
+                    let start = self.count();
+                    let origin = [l, lo, front];
+                    for (a, b, c, n) in [
+                        (origin, [r - l, 0., 0.], [0., hi - lo, 0.], [0., 0., 1.]),
+                        (origin, [0., 0., -depth], [0., hi - lo, 0.], [-1., 0., 0.]),
+                        (
+                            [r, lo, front],
+                            [0., 0., -depth],
+                            [0., hi - lo, 0.],
+                            [1., 0., 0.],
+                        ),
+                        (
+                            [l, hi, front],
+                            [r - l, 0., 0.],
+                            [0., 0., -depth],
+                            [0., 1., 0.],
+                        ),
+                    ] {
+                        let base = self.count() as u32;
+                        for (u, v) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+                            self.point(
+                                at(a, at(scale(b, u), scale(c, v))),
+                                n,
+                                [u * (b[0] - b[2]) * 18., v * (c[1] - c[2]) * 18.],
+                                53.,
+                                finish,
+                            );
+                        }
+                        for i in [0, 1, 2, 0, 2, 3] {
+                            self.indices.extend_from_slice(&(base + i).to_le_bytes());
+                        }
+                    }
+                    self.skyline_exposure(start, (hi - SEA) / SCALE, &[0; 18]);
+                }
+                x += width + 0.13;
+            }
+        }
+    }
+
+    fn river(&mut self, side: f32, setback: f32) {
         // A flared grid with a higher density near the windows. The long
         // swells displace its vertices; the shorter ripples perturb normals.
         let first = self.count() as u32;
@@ -594,7 +684,7 @@ impl Mesh {
                 14 => 54.,
                 15 => 93.,
                 16 => 167.,
-                _ => 1.78 + 29.22 * (j as f32 / 13.).powi(2),
+                _ => setback + (31. - setback) * (j as f32 / 13.).powi(2),
             };
             for i in 0..=18 {
                 let z = (i as f32 - 9.) * 0.245 * x;

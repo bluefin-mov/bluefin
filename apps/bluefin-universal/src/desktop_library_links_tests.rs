@@ -84,6 +84,7 @@ fn fixture(registered: bool) -> (Memory, Fake, Context) {
     };
     let journal = Journal {
         version: 1,
+        automatic_scope: None,
         receivers: vec![receiver],
         approvals: vec![],
         manual_approvals: vec![],
@@ -730,4 +731,63 @@ fn desktop_library_fresh_receiver_keeps_both_sources_after_first_adoption_and_re
             .iter()
             .any(|event| event == "meshDeviceAccessRegister")
     );
+}
+
+#[test]
+fn existing_link_can_be_shared_once_or_automatically_for_one_account() {
+    let (mut store, _, context) = fixture(false);
+    let installation = context.seed;
+    let peer = context.peers[0];
+    let route = saved(&store).unwrap().receivers[0].route.clone();
+    let owner = |scope: &str| Authority {
+        scope: scope.to_string(),
+        route: route.clone(),
+        credential: Value::Null,
+    };
+    let capture = |store: &mut Memory, scope: &str| {
+        local(
+            store,
+            LocalAction::CaptureMany {
+                operation: crate::library_handoff::operation(*uuid::Uuid::new_v4().as_bytes()),
+                installation,
+                primary: Some(owner(scope)),
+                source_ids: vec![],
+            },
+        )
+        .unwrap();
+        saved(store)
+            .unwrap()
+            .handoffs
+            .intents
+            .last()
+            .unwrap()
+            .consent
+            .is_some()
+    };
+    assert!(!capture(&mut store, "library"));
+    for automatic in [None, Some(true), Some(true)] {
+        local(
+            &mut store,
+            LocalAction::Sharing {
+                owner: owner("library"),
+                installation,
+                peers: vec![peer],
+                automatic,
+            },
+        )
+        .unwrap();
+        let journal = saved(&store).unwrap();
+        assert_eq!(journal.automatic_scope.is_some(), automatic.is_some());
+        assert_eq!(
+            journal
+                .handoffs
+                .intents
+                .iter()
+                .filter(|i| i.peer == Some(peer))
+                .count(),
+            1
+        );
+    }
+    assert!(capture(&mut store, "library"));
+    assert!(!capture(&mut store, "different"));
 }

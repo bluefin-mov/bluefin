@@ -970,6 +970,24 @@ async function http(path,method='GET',body,query=[],session=state.session,keepal
 async function retireLateAccount(session,base){
  await http('Sessions/Logout','POST',undefined,[],session,true,true,base).catch(()=>{});
 }
+// Artwork and discovery share a limited set of device connections. Only
+// retry reads refused before dispatch, while the same view is still active.
+async function meshRead(request,current,signal){
+ for(let attempt=0;;attempt++){
+  current();
+  if(signal?.aborted)throw aborted();
+  try{return await request();}
+  catch(error){
+   if(attempt>=16||String(error?.message||error)!=='The device connection is busy or closing.')throw error;
+   await new Promise((resolve,reject)=>{
+    const done=()=>{signal?.removeEventListener('abort',cancel);resolve();};
+    const timer=setTimeout(done,Math.min(80*(attempt+1),800));
+    const cancel=()=>{clearTimeout(timer);reject(aborted());};
+    if(signal?.aborted)cancel();else signal?.addEventListener('abort',cancel,{once:true});
+   });
+  }
+ }
+}
 async function api(path,method='GET',body,query=[],signal){
  const epoch=state.epoch,session=state.session,mode=state.mode,base=state.base;assertLive(epoch,session);if(signal?.aborted)throw aborted();
  query=query.filter(([,value])=>value!==null&&value!==undefined).map(([key,value])=>[String(key),String(value)]);
@@ -977,7 +995,8 @@ async function api(path,method='GET',body,query=[],signal){
  if(mode==='mesh'){
   if(!session?.handle)throw Error('Resume the encrypted device connection.');
   const engine=await runtime().engine();assertLive(epoch,session);
-  value=JSON.parse(await engine.webMeshRequest(session.handle,method,path,JSON.stringify(query.map(([key,value])=>[key,String(value)])),body===undefined?undefined:JSON.stringify(body)));
+  const request=()=>engine.webMeshRequest(session.handle,method,path,JSON.stringify(query),body===undefined?undefined:JSON.stringify(body));
+  value=JSON.parse(await (method==='GET'&&signal?meshRead(request,()=>assertLive(epoch,session),signal):request()));
  }else value=await http(path,method,body,query,session,false,false,base,signal);
  assertLive(epoch,session);if(signal?.aborted)throw aborted();return value;
 }
@@ -1421,7 +1440,7 @@ function searchCall(lane,route,start=0){
  }else if(lane==='artists'){path='Artists';query.push(['Recursive',true]);}
  else if(lane==='people'){path='Persons';query.push(['PersonTypes','Actor,Director,Writer,GuestStar']);}
  else if(lane==='programmes'){
-  path='LiveTv/Programs';query.push(['MinEndDate',route.liveAfter]);
+  path='LiveTv/Programs';query.push(['MinEndDate',route.liveAfter],['Fields','ChannelInfo,Overview,Genres']);
   if(filters.scope==='sports')query.push(['IsSports',true]);
  }
  else path='LiveTv/Channels';
@@ -2127,7 +2146,18 @@ async function loadRoute(onUsable){
    const results=await Promise.allSettled(tasks);current();
    if(results[2].status==='rejected')throw Error('This library could not load. Try again.');
   }else if(route.kind==='genres'){state.rows=items(await get('MusicGenres',[['UserId',user],['Recursive',true],['Limit',200]]));current();}
-  else if(route.kind==='live'){await Promise.all([loadPublicLive(route,controller.signal,current),loadLiveGuide(route,get,current,controller.signal,user)]);}
+  else if(route.kind==='programme')await loadProgramme(route,get,current,controller.signal,user);
+  else if(route.kind==='dvr')await loadDvr(route,get,current,controller.signal,user);
+  else if(route.kind==='live'){
+   route.canRecord=false;route.directorySlots=[];
+   await Promise.all([loadPublicLive(route,controller.signal,current),loadLiveGuide(route,get,current,controller.signal,user),
+    sportsRecordingAccess(get,user).then(async allowed=>{
+     current();route.canRecord=allowed;
+     if(allowed&&freeTVEnabled()){
+      const slots=await directorySlots(get,user).catch(()=>[]);current();route.directorySlots=slots;
+     }
+    })]);
+  }
   else if(route.kind==='sports'){await loadSports(route,get,current,controller.signal);
   }else if(route.kind==='sports_detail'){await loadSportsDetail(route,get,current,controller.signal);
  }else if(route.kind==='sports_discovery'){await loadSportsDiscovery(route,controller,current);
@@ -2584,7 +2614,13 @@ async function loadLiveGuide(route,get,current,signal,user){
  route.window=BluefinBrowse.createWindow(async(start,size)=>{
   const value=await get('LiveTv/Channels',[['UserId',user],['StartIndex',start],['Limit',size],['Fields','CurrentProgram'],['AddCurrentProgram',true],['EnableUserData',true],
    ['SearchTerm',route.directoryQuery||undefined],['IsFavorite',route.favorites||undefined]]);current();
-  const channels=items(value);if(!channels.length)return value;
+  const channels=items(value);
+  // Directory tuners are scheduling resources, not additional broadcasters.
+  if(start+channels.length===value.TotalRecordCount){
+   while(channels.length&&directorySlot(channels.at(-1)))channels.pop();
+   value.TotalRecordCount=start+channels.length;
+  }
+  if(!channels.length)return {...value,Items:[]};
   const programs=[],ids=channels.map(channel=>id(channel.Id)).join(',');
   let offset=0,total=1;
   while(offset<total&&offset<2048){
@@ -2656,6 +2692,12 @@ function liveGuideView(main,route){
    action(station.id?.startsWith('public-live-rp-')?'Listen':'Watch live',()=>station.id?playPublicLive(station.id):openItem({...station,Type:'TvChannel'}),'primary','play'),
    action(favorite(station)?'Remove from favorites':'Add to favorites',()=>toggle(station)),
    button('Done',()=>{route.station=null;render();}));
+  if(canRecordStation(route,station)){
+   const listing=route.directoryProgramme;
+   if(listing)menu.append(action('Record '+listing.title,()=>openDirectoryRecording(station,listing),'plain'));
+   menu.append(action('Record by time',()=>openDirectoryRecording(station),'plain'));
+  }
+  if(!station.id&&route.canRecord&&uuid(station.Id)&&!directorySlot(station))menu.append(action('Record by time',()=>openDvr('manual',id(station.Id)),'plain'));
   if(station.id)menu.append(node('small',station.credit),freeLink('Broadcaster',station.sourceUrl),freeLink('Terms',station.licenseUrl));
   main.append(menu);
  }
@@ -2674,7 +2716,10 @@ function liveGuideView(main,route){
  const makeRow=channel=>{
   const line=node('div',undefined,'guide-channel-row');line.style.width=width+'px';
   let held=false,hold;
-  const choose=()=>{route.station=channel;render();};
+  const choose=()=>{
+   if(directorySlot(channel))return perform(()=>openDvr());
+   route.station=channel;route.directoryProgramme=null;render();
+  };
   const tune=button('',()=>{if(!held)choose();held=false;},'guide-channel');
   tune.addEventListener('pointerdown',e=>{if(e.button!==0)return;held=false;
    hold=setTimeout(()=>{held=true;perform(()=>toggle(channel));},600);});
@@ -2698,8 +2743,8 @@ function liveGuideView(main,route){
    const cell=button('',()=>perform(()=>selectGuideResult(item)),'guide-program');
    cell.style.left=((from-start)/60000*scale)+'px';cell.style.width=Math.max(1,(to-from)/60000*scale)+'px';
    cell.dataset.guideStart=String(from);cell.dataset.guideEnd=String(to);
-   cell.dataset.focusKey='guide-program|'+id(item.Id);cell.append(node('strong',mediaTitle(item)));if(subtitle(item))cell.append(node('small',subtitle(item)));
-   cell.setAttribute('aria-label',[mediaTitle(item),subtitle(item),new Date(item.StartDate).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'}),channel.Name].filter(Boolean).join(', '));
+   cell.dataset.focusKey='guide-program|'+id(item.Id);cell.append(node('strong',(uuid(item.TimerId)?'● ':'')+mediaTitle(item)));if(subtitle(item))cell.append(node('small',subtitle(item)));
+   cell.setAttribute('aria-label',[uuid(item.TimerId)?'Recording scheduled':'',mediaTitle(item),subtitle(item),new Date(item.StartDate).toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'}),channel.Name].filter(Boolean).join(', '));
    advance(cell,to===end||item===channel._guide.at(-1));track.append(cell);visible++;
   }
   if(!visible){const cell=button('Watch '+channel.Name,choose,'guide-program');cell.style.width='100%';
@@ -2731,6 +2776,13 @@ function programmeTime(item){
  const date=new Date(item.StartDate||'');
  return Number.isFinite(date.valueOf())?date.toLocaleString():'';
 }
+function sportsResult(item){
+ const episode=String(item.EpisodeTitle||'').trim();
+ const name=episode&&!String(item.Name).includes(episode)?item.Name+' · '+episode:item.Name;
+ const detail=[Date.parse(item.StartDate)>Date.now()?'Upcoming':'On now',programmeTime(item),item.ChannelName];
+ const entry=row({...item,Name:name},()=>selectGuideResult(item),detail.filter(Boolean).join(' · '));
+ entry.dataset.focusKey='guide-result|'+id(item.Id);return entry;
+}
 function selectGuideResult(item){
  rememberBrowsePosition();
  if(!['Program','LiveTvProgram'].includes(item.Type))return openItem(item);
@@ -2738,27 +2790,575 @@ function selectGuideResult(item){
  routeController?.abort();
  state.back.push({...state.route});
  state.route={kind:'programme',title:item.Name,item};
+ return loadRoute();
+}
+// Match the viewer's guide by event and time. A network name is not a
+// channel entitlement, and different games can share the same network.
+function sportsAiring(game,item,now=Date.now()){
+ if(!game||game.status?.state==='post'||!['Program','LiveTvProgram'].includes(item?.Type)||
+    item.IsSports===false||!uuid(item.Id)||!uuid(item.ChannelId)||id(item.Id)===id(item.ChannelId))return false;
+ const at=Date.parse(game.date),start=Date.parse(item.StartDate),end=Date.parse(item.EndDate);
+ if(!(start<=at&&at<end&&at-start<=3600000&&end>now))return false;
+ const words=value=>searchableWords(value).join(' ');
+ const title=' '+words([item.Name,item.EpisodeTitle].join(' '))+' ';
+ const people=game.participants||[game.home,game.away];
+ if((game.participantCount??people.length)!==2){
+  const name=words(game.name);
+  return name.split(' ').length>=3&&title.includes(' '+name+' ');
+ }
+ const [a,b]=people.map(p=>words(p?.name));
+ return !!a&&!!b&&a!==b&&title.includes(' '+a+' ')&&title.includes(' '+b+' ');
+}
+async function sportsRecordingAccess(get,user){
+ try{
+  const account=await get('Users/'+user);
+  return uuid(account?.Id)&&id(account.Id)===id(user)&&account.Policy?.EnableLiveTvManagement===true;
+ }catch{return false;}
+}
+async function loadSportsAirings(route,game,get,current){
+ route.airings=[];route.canRecord=false;route.guideError=false;
+ const session=state.session,at=Date.parse(game?.date);
+ if(!session||game?.status?.state==='post'||!Number.isFinite(at))return;
+ const user=session.user;
+ // Games on the same board often start together. Reuse only a recent
+ // future guide window from this account, never a playback decision.
+ const board=state.back?.at(-1),saved=board?.guideWindow;
+ if(at>Date.now()+60000&&saved?.session===session&&saved.at===at&&saved.until>Date.now()){
+  route.airings=saved.rows.filter(row=>sportsAiring(game,row));route.canRecord=saved.allowed;return;
+ }
+ const rights=sportsRecordingAccess(get,user);
+ const listings=new Map();
+ try{
+  for(let offset=0;offset<800;offset+=100){
+   const value=await get('LiveTv/Programs',[['UserId',user],['IsSports',true],['Fields','ChannelInfo,Overview,Genres'],
+    ['MinEndDate',new Date(Math.max(at,Date.now())).toISOString()],['MaxStartDate',new Date(at).toISOString()],
+    ['SortBy','StartDate'],['SortOrder','Ascending'],['StartIndex',offset],['Limit',100]]);
+   current();
+   const rows=items(value);
+   for(const item of rows)listings.set(id(item.Id),item);
+   if(!rows.length||offset+rows.length>=Number(value.TotalRecordCount)||rows.length<100)break;
+  }
+ }catch(error){current();route.guideError=true;return;}
+ const allowed=await rights;current();
+ if(session!==state.session||state.route!==route)return;
+ const rows=[...listings.values()];
+ if(board?.kind==='sports'&&at>Date.now()+60000)board.guideWindow={session,rows,allowed,at,until:Date.now()+30000};
+ route.airings=rows.filter(row=>sportsAiring(game,row));route.canRecord=allowed;
+}
+// Guide updates are independent of score updates. Keep checking a game
+// opened days in advance without reloading its full scoreboard or standings.
+function watchSportsAirings(route,game,get,current,signal){
+ if(!state.session||!Number.isFinite(Date.parse(game?.date))||game.status?.state==='post'||signal.aborted)return;
+ let timer,busy=false;
+ const schedule=()=>{clearTimeout(timer);if(!signal.aborted)timer=setTimeout(refresh,60000);};
+ const refresh=async()=>{
+  if(signal.aborted||state.route!==route||busy)return;
+  if(document.hidden||state.busy||route.loading){schedule();return;}
+  busy=true;
+  try{
+   current();
+   if(Date.parse(game.date)<=Date.now()+3600000){
+    // Resume score updates and refresh a changed kickoff near the event.
+    await loadRoute();
+   }else await loadSportsAirings(route,game,get,current);
+   if(state.route===route)render();
+  }catch(error){
+   if(!signal.aborted&&state.route===route&&error.name!=='AbortError'){route.guideError=true;render();}
+  }finally{busy=false;schedule();}
+ };
+ const visible=()=>{if(!document.hidden)refresh();};
+ document.addEventListener('visibilitychange',visible);
+ signal.addEventListener('abort',()=>{clearTimeout(timer);document.removeEventListener?.('visibilitychange',visible);},{once:true});
+ schedule();
+}
+function sportsWatchOptions(main,route,game){
+ if(!state.session)return;
+ const matches=(route.airings||[]).filter(item=>sportsAiring(game,item));
+ if(!matches.length){
+  if(route.guideError)main.append(node('p','Couldn’t check your guide. Retrying automatically.','secondary'));
+  else if(Array.isArray(route.airings)&&!route.guidePending&&Date.parse(game?.date)>Date.now()&&game.status?.state!=='post')
+   main.append(node('p','No matching channel yet. Bluefin checks for new listings automatically.','secondary'));
+  return;
+ }
+ const box=node('section',undefined,'sports-detail-card');
+ box.append(node('h2','Where to watch'));
+ for(const item of matches){
+  const row=node('article',undefined,'sports-discovery-row'),future=Date.parse(item.StartDate)>Date.now();
+  row.append(node('strong',item.ChannelName||item.Name),node('p',[future?'Upcoming':null,programmeTime(item),item.Name].filter(Boolean).join(' · '),'secondary'));
+  if(item.Overview)row.append(node('small',item.Overview));
+  programmeActions(row,item,route.canRecord,true);
+  box.append(row);
+ }
+ main.append(box);
+}
+// A recording is owned by the connected library. Always re-read its guide
+// and timers before a write, including after returning from another screen.
+// Optional tuner capability. Only these reserved channel identities carry a
+// directory ID. The recording device resolves it at airtime, without receiving
+// a stream URL, account credential or a copy of the directory.
+function directoryStation(id){return /^public-live-(?:iptv-[0-9a-f]{24}|ebs(?:plus)?)$/.test(id||'');}
+function directorySlot(channel){
+ return !!channel&&['TvChannel','LiveTvChannel'].includes(channel.Type)&&uuid(channel.Id)&&/^Bluefin Directory DVR [1-9][0-9]?$/.test(channel.Name);
+}
+async function directorySlots(get,user){
+ const page=await get('LiveTv/Channels',[['UserId',user],['SearchTerm','Bluefin Directory DVR'],['Limit',100]]);
+ return items(page).filter(directorySlot);
+}
+function directoryKey(timer){
+ const marker='Bluefin directory v1 ',value=String(timer?.Overview||'');
+ const key=value.startsWith(marker)?value.slice(marker.length):'';
+ return directoryStation(key)?key:'';
+}
+function overlapsDvr(a,b){
+ const start=t=>Date.parse(t.StartDate)-1000*(t.PrePaddingSeconds||0);
+ const end=t=>Date.parse(t.EndDate)+1000*(t.PostPaddingSeconds||0);
+ return start(a)<end(b)&&start(b)<end(a);
+}
+function pickDirectorySlot(slots,timers,body){
+ const busy=timers.filter(t=>overlapsDvr(t,body));
+ if(busy.some(t=>directoryKey(t)===directoryKey(body)))throw Error('This station is already scheduled at that time. Check DVR.');
+ const slot=slots.find(ch=>!busy.some(t=>sameDvrId(t.ChannelId,ch.Id)));
+ if(!slot)throw Error('No free directory tuner at this time. Check the DVR schedule.');
+ return slot;
+}
+function canRecordStation(route,station){
+ return route.canRecord&&route.directorySlots?.length&&directoryStation(station?.id)&&freeTVEnabled();
+}
+async function openDirectoryRecording(station,programme){
+ if(!canRecordStation(state.route,station))throw Error('This station cannot be scheduled here.');
+ const selected={id:station.id,name:station.name};
+ if(programme)selected.programme={title:programme.title,start:programme.start,end:programme.end};
+ await openDvr('directory',selected);
+}
+async function directoryProgrammes(station,signal){
+ const listings=await publicDirectory.guide([station.id],signal);
+ return (listings[station.id]||[]).filter(p=>p.end>Date.now()&&p.start<p.end);
+}
+function sameListing(a,b){return a.start===b.start&&a.end===b.end&&a.title===b.title;}
+async function loadDirectoryRecording(route,current,signal){
+ const station=route.selected;
+ if(!directoryStation(station?.id)||!freeTVEnabled()||!publicDirectory)throw Error('Select a channel from Live TV.');
+ route.programmes=await directoryProgrammes(station,signal).catch(()=>[]);current();
+ route.draft={duration:60,name:station.name};
+ route.selectedIndex=station.programme?route.programmes.findIndex(p=>sameListing(p,station.programme)):-1;
+ route.listingChanged=station.programme&&route.selectedIndex<0;
+}
+async function recordDirectory(route){
+ const station=route.selected,request=dvrRequest(),signal=routeController.signal;
+ await request.authorize();
+ if(!freeTVEnabled()||!directoryStation(station?.id))throw Error('Reopen the channel from Live TV.');
+ if(station.id.startsWith('public-live-iptv-')){
+  const fresh=await publicDirectory.plan(station.id,signal);
+  if(fresh?.id!==station.id)throw Error('Station changed. Refresh Live TV.');
+ }
+ const selected=route.programmes[route.selectedIndex];
+ if(selected){
+  const current=await directoryProgrammes(station,signal);
+  if(!current.some(p=>sameListing(p,selected)))throw Error('The schedule changed. Refresh the guide.');
+ }
+ const slots=await directorySlots(request.get,request.user);
+ const timers=dvrRows(await request.get(dvrPath(false)));
+ const window=selected?{Name:(selected.title+' · '+station.name).slice(0,240),
+  StartDate:new Date(selected.start).toISOString(),EndDate:new Date(selected.end).toISOString()}:
+  manualTimes(route.draft,station.name);
+ const body={Type:'Timer',...window,Overview:'Bluefin directory v1 '+station.id,KeepUntil:'UntilDeleted',...dvrSettings(route.draft,false)};
+ const slot=pickDirectorySlot(slots,timers,body);
+ body.ChannelId=id(slot.Id);
+ await saveNewTimer(request,body,false);
+ return openDvr();
+}
+function directoryRecordingView(main,route){
+ const {selected,programmes,draft}=route;
+ if(!draft||!programmes)return;
+ main.append(node('h2',selected.name),node('p','Public channel · Recording depends on the broadcast being available at airtime.','secondary'));
+ const label=node('label','Programme'),choose=node('select');choose.id=label.htmlFor='directory-programme';
+ choose.style.maxWidth='100%';
+ const option=(text,value)=>{const el=node('option',text);el.value=String(value);choose.append(el);};
+ option('Record by time',-1);
+ programmes.forEach((p,i)=>option((p.start<=Date.now()?'Now':new Date(p.start).toLocaleString())+' · '+p.title,i));
+ choose.value=String(route.selectedIndex);
+ choose.onchange=()=>{route.selectedIndex=Number(choose.value);route.listingChanged=false;render();};
+ main.append(label,choose);
+ if(route.listingChanged){
+  main.append(node('p','This listing changed. Check the guide or choose a time.'),
+   button('Choose time',()=>{route.listingChanged=false;render();},'plain'));return;
+ }
+ const p=programmes[route.selectedIndex];
+ if(p)main.append(node('p',new Date(p.start).toLocaleString()+' – '+new Date(p.end).toLocaleString()));
+ else{
+  main.append(node('p','Times use '+Intl.DateTimeFormat().resolvedOptions().timeZone+'. Leave the start blank to record now.','secondary'));
+  const fields=node('div',undefined,'guide-controls');
+  dvrField(fields,draft,'start','Start','datetime-local');dvrField(fields,draft,'duration','Duration (minutes)');
+  dvrField(fields,draft,'name','Recording name','text');
+  main.append(fields);
+ }
+ paddingFields(main,draft);
+ main.append(action(p?'Record programme':'Record channel',()=>recordDirectory(route),'primary'));
+}
+function sameDvrId(a,b){return uuid(a)&&uuid(b)&&id(a)===id(b);}
+function sameAiring(a,b){
+ return sameDvrId(a?.ChannelId,b?.ChannelId)&&Date.parse(a.StartDate)===Date.parse(b.StartDate)&&Date.parse(a.EndDate)===Date.parse(b.EndDate);
+}
+function dvrClock(signal,refresh,delay=30000){
+ let timer,running=false;
+ const check=async()=>{
+  if(running)return;
+  clearTimeout(timer);
+  if(signal.aborted)return;
+  if(!document.hidden&&!state.busy&&!state.route.loading){
+   running=true;
+   try{await refresh();}catch(error){if(!signal.aborted){state.error=String(error.message||error);render();}}finally{running=false;}
+  }
+  if(!signal.aborted)timer=setTimeout(check,delay);
+ };
+ timer=setTimeout(check,delay);
+ document.addEventListener('visibilitychange',check);
+ signal.addEventListener('abort',()=>{clearTimeout(timer);document.removeEventListener?.('visibilitychange',check);},{once:true});
+}
+async function loadProgramme(route,get,current,signal,user){
+ const item=route.item;
+ route.canRecord=false;route.changed=false;route.draft??={};
+ const read=async()=>{
+  const [allowed,latest]=await Promise.all([
+   sportsRecordingAccess(get,user),get('LiveTv/Programs/'+id(item.Id),[['UserId',user]]).catch(()=>null)]);
+  current();
+  route.changed=!sameDvrId(latest?.Id,item.Id)||!sameAiring(latest,item);
+  route.canRecord=allowed&&!route.changed;
+  if(!route.changed)route.item={...item,...latest,TimerId:latest.TimerId,SeriesTimerId:latest.SeriesTimerId};
+ };
+ await read();
+ if(Date.parse(item.EndDate)>Date.now())dvrClock(signal,async()=>{
+  const old=route.item,changed=route.changed,allowed=route.canRecord;
+  await read();
+  const next=route.item;
+  if(old.TimerId!==next.TimerId||old.SeriesTimerId!==next.SeriesTimerId||old.IsRecording!==next.IsRecording||
+   changed!==route.changed||allowed!==route.canRecord||[item.StartDate,item.EndDate].some(date=>Math.abs(Date.parse(date)-Date.now())<35000))render();
+ });
+}
+function dvrRequest(){
+ const session=state.session,route=state.route,signal=routeController?.signal;
+ const current=()=>{if(!session||state.session!==session||state.route!==route||signal?.aborted)throw aborted();};
+ const send=async(path,method='GET',body,query=[])=>{
+  current();const value=await api(path,method,body,query,signal);current();return value;
+ };
+ const get=(path,query)=>send(path,'GET',undefined,query);
+ const authorize=async()=>{
+  if(!await sportsRecordingAccess(get,session.user))throw Error('This account cannot manage recordings.');
+  current();
+ };
+ return {get,send,authorize,user:session.user};
+}
+function dvrMinutes(value,min,max){
+ if(value===''||!Number.isInteger(Number(value))||Number(value)<min||Number(value)>max)
+  throw Error('Enter a whole number of minutes from '+min+' to '+max+'.');
+ return Number(value);
+}
+function dvrSettings(draft,series){
+ const settings={};
+ for(const key of ['Pre','Post']){
+  const name=key+'PaddingSeconds';
+  if(draft[name]!==undefined){
+   settings[name]=60*dvrMinutes(draft[name],0,1440);
+   settings['Is'+key+'PaddingRequired']=settings[name]>0;
+  }
+ }
+ if(series)for(const name of ['RecordNewOnly','RecordAnyChannel','SkipEpisodesInLibrary'])settings[name]=draft[name]??(name!=='RecordAnyChannel');
+ return settings;
+}
+function timerBody(value,series,settings){
+ // Only copy writable fields. Embedded guide data can exceed transport limits.
+ const body={Type:series?'SeriesTimer':'Timer'};
+ for(const k of ['ProgramId','ChannelId','Name','ChannelName','StartDate','EndDate','PrePaddingSeconds','PostPaddingSeconds',
+  'IsPrePaddingRequired','IsPostPaddingRequired','Priority','KeepUntil','Days','RecordAnyTime','KeepUpTo','RecordAnyChannel','SkipEpisodesInLibrary','RecordNewOnly'])
+  if(value[k]!=null)body[k]=value[k];
+ return {...body,...settings};
+}
+function dvrRows(response){
+ if(!Array.isArray(response?.Items))throw Error('Couldn’t read the DVR schedule.');
+ return response.Items.filter(item=>uuid(item?.Id)&&!['Cancelled','Completed'].includes(item.Status));
+}
+function dvrPath(rule){return 'LiveTv/'+(rule?'SeriesTimers':'Timers');}
+function recordingChanged(){
+ // Do not reuse guide badges from before this write on the way back.
+ for(const entry of state.back||[])delete entry.guideWindow;
+}
+async function saveNewTimer(request,body,series){
+ const path=dvrPath(series),matching=row=>body.ProgramId?sameDvrId(row.ProgramId,body.ProgramId):
+  sameAiring(row,body);
+ const before=dvrRows(await request.get(path));
+ if(directoryKey(body)){
+  if(before.some(t=>overlapsDvr(t,body)&&(sameDvrId(t.ChannelId,body.ChannelId)||directoryKey(t)===directoryKey(body))))
+   throw Error('Directory recording conflict. Check the schedule and try again.');
+ }
+ if(before.some(matching))throw Error('Already scheduled. Check DVR for details.');
+ await request.send(path,'POST',body);
+ recordingChanged();
+ const confirmed=dvrRows(await request.get(path));
+ const timer=confirmed.find(row=>matching(row)&&(!directoryKey(body)||directoryKey(row)===directoryKey(body)));
+ if(directoryKey(body)&&timer&&confirmed.some(t=>t.Id!==timer.Id&&sameDvrId(t.ChannelId,timer.ChannelId)&&overlapsDvr(t,timer)))
+  throw Error('Two reservations overlap. Resolve the conflict in DVR before recording.');
+ if(!timer)throw Error('Recording sent. Check the DVR schedule before trying again.');
+ state.notice=series?'Series scheduled.':'Recording scheduled.';
+ return timer;
+}
+async function recordProgramme(item,draft,series){
+ const request=dvrRequest();
+ await request.authorize();
+ const defaults=await request.get('LiveTv/Timers/Defaults',[['programId',id(item.Id)]]);
+ if(!sameDvrId(defaults?.ProgramId,item.Id)||!sameAiring(defaults,item)||
+   !(Date.parse(item.StartDate)<Date.parse(item.EndDate))||Date.parse(item.EndDate)<=Date.now())throw Error('The schedule changed. Refresh the guide.');
+ const timer=await saveNewTimer(request,timerBody(defaults,series,dvrSettings(draft,series)),series);
+ if(series){
+  item.SeriesTimerId=timer.Id;
+  const scheduled=dvrRows(await request.get(dvrPath(false))).find(row=>sameDvrId(row.ProgramId,item.Id));
+  if(scheduled)item.TimerId=scheduled.Id;
+ }else item.TimerId=timer.Id;
+}
+async function openDvr(view='schedule',selected=null,offset=0){
+ if(!state.session)return;
+ if(state.route.kind!=='dvr'){rememberBrowsePosition();state.back.push({...state.route});}
+ state.route={kind:'dvr',title:'DVR',view,selected,offset};
+ await loadRoute();
+}
+async function dvrChannels(get,current,user){
+ const channels=new Map();
+ for(let offset=0;;){
+  const page=await get('LiveTv/Channels',[['UserId',user],['StartIndex',offset],['Limit',200]]);
+  current();
+  const size=channels.size;
+  for(const channel of items(page))if(['TvChannel','LiveTvChannel'].includes(channel.Type))channels.set(id(channel.Id),channel);
+  offset+=page.Items.length;
+  if(!page.Items.length||offset>=Number(page.TotalRecordCount)||(!page.TotalRecordCount&&page.Items.length<200))break;
+  if(size===channels.size)throw Error('Couldn’t load more channels.');
+ }
+ return [...channels.values()].filter(ch=>!directorySlot(ch));
+}
+function recordingsPage(get,user,offset){
+ return get('LiveTv/Recordings',[['UserId',user],['StartIndex',offset],['Limit',40],['IsInProgress',false],['EnableTotalRecordCount',true]]);
+}
+async function loadDvr(route,get,current,signal,user){
+ route.entry=null;route.list=null;route.confirm=null;route.channels=null;
+ route.canRecord=await sportsRecordingAccess(get,user);current();
+ if(!route.canRecord)route.view='recordings';
+ const {view,selected}=route;
+ if(view==='directory'){
+  await loadDirectoryRecording(route,current,signal);
+ }else if(view==='manual'){
+  route.channels=await dvrChannels(get,current,user);current();
+  route.draft={channel:selected||'',duration:60};
+ }else if(view==='recordings'){
+  const read=async()=>{
+   const page=await recordingsPage(get,user,route.offset);current();
+   const list=items(page),total=Number(page.TotalRecordCount)||list.length;
+   const changed=route.total!==total||route.list?.length!==list.length||list.some((r,i)=>route.list?.[i]?.Id!==r.Id);
+   route.list=list;route.total=total;return changed;
+  };
+  await read();
+  dvrClock(signal,async()=>{if(await read()){route.confirm=null;render();}});
+ }else if(view==='rule'||view==='timer'){
+  const value=await get(dvrPath(view==='rule')+'/'+id(selected));current();
+  if(!sameDvrId(value?.Id,selected)||['Cancelled','Completed'].includes(value.Status))throw Error('This recording is no longer scheduled.');
+  route.entry=value;
+  route.draft={PrePaddingSeconds:(value.PrePaddingSeconds??0)/60,PostPaddingSeconds:(value.PostPaddingSeconds??0)/60,
+   RecordNewOnly:value.RecordNewOnly,RecordAnyChannel:value.RecordAnyChannel,SkipEpisodesInLibrary:value.SkipEpisodesInLibrary};
+ }else{
+  const read=async()=>{
+   const list=dvrRows(await get(dvrPath(view==='rules')));current();
+   route.list=list.sort((a,b)=>view==='rules'?String(a.Name).localeCompare(b.Name):Date.parse(a.StartDate)-Date.parse(b.StartDate));
+  };
+  await read();
+  if(view==='schedule')dvrClock(signal,async()=>{
+   const previous=route.list;await read();
+   if(route.list.length!==previous.length||route.list.some((item,i)=>item.Id!==previous[i].Id||item.Status!==previous[i].Status||!sameAiring(item,previous[i])))render();
+  });
+ }
+}
+function manualTimes(draft,name,now=Date.now()){
+ const start=draft.start?new Date(draft.start):new Date(Math.floor(now/1000)*1000);
+ const minutes=dvrMinutes(draft.duration,1,1440);
+ if(draft.start&&(!Number.isFinite(start.valueOf())||start.valueOf()<now-1000))throw Error('Select a future start or clear it to record now.');
+ return {Name:draft.name?.trim()||name,
+  StartDate:start.toISOString(),EndDate:new Date(start.valueOf()+minutes*60000).toISOString(),KeepUntil:'UntilDeleted'};
+}
+function manualBody(draft,channel,now=Date.now()){
+ return {Type:'Timer',ChannelId:id(channel.Id),ChannelName:channel.Name,...manualTimes(draft,channel.Name,now)};
+}
+async function recordManual(route){
+ const draft=route.draft,channel=route.channels.find(row=>sameDvrId(row.Id,draft.channel));
+ if(!channel)throw Error('Choose a channel.');
+ const request=dvrRequest();
+ await request.authorize();
+ const fresh=await request.get('Users/'+request.user+'/Items/'+id(channel.Id));
+ if(!sameDvrId(fresh?.Id,channel.Id)||!['TvChannel','LiveTvChannel'].includes(fresh.Type))throw Error('Channel unavailable.');
+ const defaults=await request.get('LiveTv/Timers/Defaults');
+ const body=timerBody(defaults,false,manualBody(draft,channel));
+ delete body.ProgramId;
+ await saveNewTimer(request,body,false);
+ return openDvr();
+}
+async function editTimer(route,cancel){
+ const entry=route.entry,rule=route.view==='rule',request=dvrRequest(),path=dvrPath(rule)+'/'+id(entry.Id);
+ await request.authorize();
+ const latest=await request.get(path);
+ if(!sameDvrId(latest?.Id,entry.Id)||latest.Status!==entry.Status||!sameAiring(entry,latest))throw Error('Recording changed. Refresh the DVR.');
+ if(cancel){
+  await request.send(path,'DELETE');recordingChanged();
+  state.notice=rule?'Series cancelled.':'Recording cancelled.';
+  return openDvr(rule?'rules':'schedule');
+ }
+ const settings=dvrSettings(route.draft,rule);
+ if(directoryKey(latest)){
+  const others=dvrRows(await request.get(dvrPath(false))).filter(t=>t.Id!==latest.Id);
+  if(others.some(t=>sameDvrId(t.ChannelId,latest.ChannelId)&&overlapsDvr(t,{...latest,...settings})))throw Error('This padding overlaps another directory recording.');
+ }
+ await request.send(path,'POST',timerBody(latest,rule,{...settings,Id:latest.Id}));
+ const saved=await request.get(path);
+ if(!sameDvrId(saved.Id,entry.Id)||Object.entries(settings).some(([k,v])=>saved[k]!==v))throw Error('Settings changed. Check the DVR schedule.');
+ route.entry=saved;state.notice='Recording settings saved.';
+}
+function dvrField(container,draft,key,label,type='number'){
+ const [wrap,input]=field(label,type,draft[key]??'','dvr-'+key);
+ if(type==='number'){
+  input.min=key==='duration'?'1':'0';input.max='1440';input.step='1';input.placeholder='Default';
+ }
+ if(type==='text')input.maxLength=160;
+ input.oninput=()=>{if(input.value===''&&type==='number'&&key!=='duration')delete draft[key];else draft[key]=input.value;};
+ container.append(wrap);
+}
+function paddingFields(main,draft){
+ const fields=node('div',undefined,'guide-controls');
+ dvrField(fields,draft,'PrePaddingSeconds','Start early (minutes)');
+ dvrField(fields,draft,'PostPaddingSeconds','End late (minutes)');
+ main.append(fields);
+}
+function seriesFields(main,draft){
+ const fields=node('div',undefined,'guide-controls');
+ for(const [key,label] of [['RecordNewOnly','New episodes only'],['RecordAnyChannel','Any channel'],['SkipEpisodesInLibrary','Skip episodes in library']]){
+  const wrap=node('label'),input=node('input');input.type='checkbox';input.checked=draft[key]??(key!=='RecordAnyChannel');
+  input.onchange=()=>{draft[key]=input.checked;};wrap.append(input,node('span',label));fields.append(wrap);
+ }
+ main.append(fields);
+}
+function dvrConfirm(parent,route,key,label,message,task){
+ if(route.confirm===key){
+  parent.append(node('p',message),action('Confirm '+label.toLowerCase(),task,'plain'),
+   button('Keep',()=>{route.confirm=null;render();},'plain'));
+ }else parent.append(button(label,()=>{route.confirm=key;render();},'plain'));
+}
+function manualRecordingView(main,route){
+ const {draft,channels}=route;
+ if(!channels.length){main.append(node('p','No connected channels available.'));return;}
+ main.append(node('h2','Record a channel'),node('p','Times use '+Intl.DateTimeFormat().resolvedOptions().timeZone+'. Leave the start blank to record now.','secondary'));
+ const label=node('label','Channel'),select=node('select');label.htmlFor=select.id='dvr-channel';
+ select.style.maxWidth='100%';
+ const option=(text,value)=>{const choice=node('option',text);choice.value=value;select.append(choice);};
+ option('Choose a channel','');
+ for(const ch of channels)option([ch.ChannelNumber,ch.Name].filter(Boolean).join(' · '),id(ch.Id));
+ select.value=draft.channel;select.onchange=()=>{draft.channel=select.value;};main.append(label,select);
+ const fields=node('div',undefined,'guide-controls');
+ dvrField(fields,draft,'start','Start','datetime-local');
+ dvrField(fields,draft,'duration','Duration (minutes)');
+ dvrField(fields,draft,'name','Recording name (optional)','text');
+ main.append(fields,action('Record channel',()=>recordManual(route),'primary'));
+}
+function dvrEntryInfo(item,rule){
+ return (rule?[item.RecordAnyChannel?'Any channel':item.ChannelName,item.RecordNewOnly?'New episodes':'All episodes',
+  item.SkipEpisodesInLibrary?'Skip saved episodes':'']:[item.Status==='New'?'Scheduled':item.Status==='InProgress'?'Recording now':item.Status,
+  programmeTime(item),new Date(item.EndDate).toLocaleTimeString(),item.ChannelName,item.ProgramInfo?.EpisodeTitle])
+  .filter(Boolean).join(' · ');
+}
+function dvrEditor(main,route){
+ const entry=route.entry,rule=route.view==='rule',active=entry.Status==='InProgress';
+ main.append(node('h2',entry.Name),node('p',dvrEntryInfo(entry,rule),'secondary'));
+ if(!active){
+  paddingFields(main,route.draft);
+  if(rule)seriesFields(main,route.draft);
+  main.append(action('Save changes',()=>editTimer(route,false),'primary'));
+ }
+ if(!rule&&uuid(entry.SeriesTimerId))main.append(action('Manage series',()=>openDvr('rule',entry.SeriesTimerId),'plain'));
+ dvrConfirm(main,route,entry.Id,rule?'Cancel series':active?'Stop recording':'Cancel recording',
+  rule?'Cancel this series and its scheduled episodes?':active?'Stop this recording now?':'Cancel just this recording?',()=>editTimer(route,true));
+}
+async function playDvrItem(item){
+ const request=dvrRequest(),media=await request.get('Users/'+request.user+'/Items/'+id(item.Id));
+ if(!sameDvrId(media?.Id,item.Id)||media.MediaType!=='Video')throw Error('Recording unavailable.');
+ return play(media);
+}
+async function deleteDvrItem(route,item){
+ const request=dvrRequest();
+ await request.authorize();
+ const fresh=items(await recordingsPage(request.get,request.user,route.offset));
+ if(!fresh.some(row=>sameDvrId(row.Id,item.Id)&&row.Name===item.Name))throw Error('Recordings changed. Refresh and try again.');
+ await request.send('LiveTv/Recordings/'+id(item.Id),'DELETE');
+ state.notice='Recording deleted.';
+ return openDvr('recordings',null,fresh.length===1?Math.max(0,route.offset-40):route.offset);
+}
+function dvrView(main,route){
+ const {view,list,offset}=route,controls=node('div',undefined,'guide-controls');
+ for(const [key,label] of [['schedule','Schedule'],['rules','Series'],['recordings','Recordings'],['manual','Record by time']]){
+  if(!route.canRecord&&key!=='recordings')continue;
+  const tab=action(label,()=>openDvr(key),key===view?'primary':'plain');
+  tab.setAttribute('aria-pressed',String(key===view));controls.append(tab);
+ }
+ controls.append(action('Refresh',()=>loadRoute(),'plain'));main.append(controls);
+ if(route.loading){main.append(node('p','Checking DVR…','loading'));return;}
+ if(!route.canRecord)main.append(node('p','This account can watch saved recordings. Scheduling requires Live TV management access.','secondary'));
+ if(view==='directory')return directoryRecordingView(main,route);
+ if(route.entry)return dvrEditor(main,route);
+ if(view==='manual'&&route.channels)return manualRecordingView(main,route);
+ if(!list)return;
+ const saved=view==='recordings',rule=view==='rules';
+ main.append(node('h2',saved?'Saved recordings':rule?'Series rules':'Recording schedule'));
+ if(!list.length)main.append(node('p',saved?'No saved recordings.':rule?'No series scheduled.':'No recordings scheduled.','secondary'));
+ for(const item of list){
+  const card=node('article',undefined,'sports-discovery-row');
+  card.append(node('strong',saved?mediaTitle(item):item.Name),node('p',saved?subtitle(item):dvrEntryInfo(item,rule),'secondary'));
+  if(saved){
+   card.append(action('Play',()=>playDvrItem(item),'primary','play'));
+   if(route.canRecord)dvrConfirm(card,route,item.Id,'Delete recording','Permanently delete this recording from the library?',()=>deleteDvrItem(route,item));
+  }else card.append(action(rule?'Edit series':'Manage recording',()=>openDvr(rule?'rule':'timer',item.Id),'plain'));
+  for(const control of card.querySelectorAll?.('button')||[])control.dataset.focusKey+='|'+id(item.Id);
+  main.append(card);
+ }
+ if(saved){
+  if(offset>0)main.append(action('Previous',()=>openDvr(view,null,Math.max(0,offset-40))));
+  if(offset+list.length<route.total&&list.length)main.append(action('Next',()=>openDvr(view,null,offset+40)));
+ }
 }
 function programmeView(main,item){
  main.append(node('p',[programmeTime(item),item.ChannelName].filter(Boolean).join(' · '),'secondary'));
  if(item.Overview)main.append(node('p',item.Overview));
+ if(item.EpisodeTitle)main.append(node('p',item.EpisodeTitle));
+ if(state.route.changed){main.append(node('p','This listing changed. Reopen it from the guide.'));return;}
+ programmeActions(main,item,state.route.canRecord===true,false);
+}
+function programmeActions(main,item,canRecord,brief){
  const now=Date.now(),start=Date.parse(item.StartDate),end=Date.parse(item.EndDate);
- if(state.session&&uuid(item.ChannelId)&&uuid(item.Id)&&end>now){
-  if(item.TimerId||item.scheduled)main.append(node('p','Recording scheduled'));
-  else main.append(action('Record',async()=>{
-   const session=state.session,route=state.route;
-   const timer=await api('LiveTv/Timers/Defaults','GET',undefined,[['programId',id(item.Id)]]);
-   if(state.route!==route||session!==state.session||id(timer?.ProgramId)!==id(item.Id)||id(timer?.ChannelId)!==id(item.ChannelId)||
-      !(Date.parse(timer.StartDate)<Date.parse(timer.EndDate))||Date.parse(timer.EndDate)<=Date.now())throw Error('The schedule changed. Refresh the guide.');
-   const {Id,SeriesTimerId,...fields}=timer;
-   await api('LiveTv/Timers','POST',{...fields,Type:'Timer'});item.scheduled=true;
-  },'plain'));
+ if(canRecord&&state.session&&uuid(item.ChannelId)&&uuid(item.Id)&&start<end&&end>now){
+  const scheduled=uuid(item.TimerId);
+  if(scheduled){
+   main.append(node('p',item.IsRecording?'Recording now':'Recording scheduled'),
+    action('Manage recording',()=>openDvr('timer',item.TimerId),'plain'));
+  }else{
+   if(brief)main.append(action('Recording options',()=>selectGuideResult(item),'plain'));
+   else paddingFields(main,state.route.draft);
+   main.append(action('Record',()=>recordProgramme(item,brief?{}:state.route.draft,false),'plain'));
+  }
+  if(!brief){
+   if(uuid(item.SeriesTimerId))main.append(action('Manage series',()=>openDvr('rule',item.SeriesTimerId),'plain'));
+   else if(item.IsSeries){
+    seriesFields(main,state.route.draft);
+    main.append(action('Record series',()=>recordProgramme(item,state.route.draft,true),'plain'));
+   }
+   main.append(action('DVR',()=>openDvr(),'plain'));
+  }
  }
  if(state.mode==='mesh'&&uuid(item.ChannelId)&&start<=now&&now<end){
-  main.append(action('Watch live channel',async()=>{
+  main.append(action(brief?'Watch now':'Watch live channel',async()=>{
    if(Date.now()>=end)throw Error('This programme has ended.');
-   const channel=await api('Users/'+state.session.user+'/Items/'+id(item.ChannelId));
-   if(!uuid(channel?.Id)||id(channel.Id)!==id(item.ChannelId)||!['TvChannel','LiveTvChannel'].includes(channel.Type))throw Error('This channel is no longer available.');
+   const route=state.route,session=state.session;
+   const channel=await api('Users/'+session.user+'/Items/'+id(item.ChannelId));
+   if(route!==state.route||session!==state.session||Date.now()>=end||!uuid(channel?.Id)||id(channel.Id)!==id(item.ChannelId)||!['TvChannel','LiveTvChannel'].includes(channel.Type))throw Error('This channel is no longer available.');
    return play({...channel,Type:'TvChannel'});
   },'primary','play'));
  }
@@ -2924,10 +3524,11 @@ function watchPublicGuide(section,route,start,end,advance){
    cell.dataset.publicGuideStamp=stamp;cell.replaceChildren();
    const station=cell.guideStation,range=end-start;
    const entries=(row?.programs||[]).filter(p=>p.start<end&&p.end>start);
+   const hasListing=entries.length>0;
    if(!entries.length)entries.push({title:(id.startsWith('public-live-rp-')?'Listen to ':'Watch ')+station.name,start,end});
    for(const p of entries){
     const from=Math.max(p.start,start),to=Math.min(p.end,end);
-    const slot=button('',()=>{route.station=station;render();},'guide-program');
+    const slot=button('',()=>{route.station=station;route.directoryProgramme=hasListing&&p.end>Date.now()?p:null;render();},'guide-program');
     slot.style.left=(from-start)/range*100+'%';slot.style.width=(to-from)/range*100+'%';
     slot.dataset.guideStart=String(from);slot.dataset.guideEnd=String(to);slot.dataset.focusKey='guide-public|'+id+'|'+from;
     slot.append(node('strong',p.title));
@@ -4375,7 +4976,14 @@ function combinedResults(main,search){
   }
   return ids;
  };
+ // Guide results are separate airings. Title-based grouping otherwise
+ // folds different channels and dates into a single poster.
+ const broadcasts=[];
  for(const page of search.pages)for(const media of page.loaded.values()){
+  if(scope==='all'&&!route.resultYear&&page.lane==='programmes'&&media.IsSports===true&&
+     uuid(media.ChannelId)&&Date.parse(media.EndDate)>Date.now()&&broadcasts.length<8){
+   broadcasts.push(media);continue;
+  }
   const key='library|'+id(media.Id),type=({MusicArtist:'artist',MusicAlbum:'album',Audio:'recording'})[media.Type]||String(media.Type).toLowerCase();
   const open=()=>isLibraryVideo(media)?play(media):openItem(media),guide=['programmes','channels'].includes(page.lane);
   add({key,type,title:media.Name,year:String(media.ProductionYear||''),libraryItem:media,source:page.title,priority:0,ids:providers(media),open:guide?()=>selectGuideResult(media):open,
@@ -4424,6 +5032,12 @@ function combinedResults(main,search){
   if(snapshot?.preferences.enabled)for(const item of freeLibraries.items({query:route.titleQuery||route.query,types:kinds})){
    includeFree(item,snapshot.directory.sources.find(source=>source.id===item.sourceId)?.name||item.sourceId);
   }
+ }
+ if(broadcasts.length){
+  const section=node('section',undefined,'search-results');
+  section.append(node('h2','Sports broadcasts'));
+  for(const item of broadcasts)section.append(sportsResult(item));
+  main.append(section);
  }
  const sort=route.resultSort||(route.kind==='library'?'titleAsc':'relevance');
  const ranked=BluefinBrowse.rankedWorks(entries,route.titleQuery||route.query,sort);
@@ -4499,7 +5113,7 @@ function combinedResults(main,search){
  }
  if(more.length)main.append(button('Load more results',async()=>{await Promise.allSettled(more.map(([,load])=>load()));if(state.search===search)render();}));
  if(search.catalogs.length||search.feedPages?.some(feed=>feed.error)||search.pages.some(page=>page.window.errors.size))main.append(status);
- if(!works.length&&!pending&&!family){
+ if(!works.length&&!broadcasts.length&&!pending&&!family){
   if(!search.pages.length&&!search.catalogs.length&&route.query.length<2)main.append(empty('Keep typing to search','Enter at least two characters to search public catalogs.'));
   else if(unavailable)main.append(empty('Search could not finish','Some sources are unavailable. Open Search sources to retry, or try again later.'));
   else if(more.length)main.append(empty('No matching titles loaded','Load more results or change your filters.'));
@@ -4600,6 +5214,7 @@ function searchView(main){
   const guide=['channels','programmes'].includes(page.lane);
   const makeRow=item=>{
    if(!guide)return searchPoster(item);
+   if(item.IsSports&&page.lane==='programmes')return sportsResult(item);
    const result=row(item,()=>selectGuideResult(item),[subtitle(item),programmeTime(item),item.ChannelName].filter(Boolean).join(' · '));
    result.dataset.focusKey='guide-result|'+id(item.Id);return result;
   };
@@ -4616,6 +5231,11 @@ function searchView(main){
   else if(!search?.problems.length&&!search?.catalogs?.some(group=>group.items.length)&&!search?.sports?.length)main.append(empty('No matches in connected resources','Try a different title or clear your filters.'));
  }
 }
+function openSportsAiring(game){
+ if(!uuid(game.item_id)||!uuid(game.channel_id)||!(Date.parse(game.native_end||game.end)>Date.now()))throw Error('Refresh the guide to check this airing.');
+ return selectGuideResult({Type:'Program',IsSports:true,Id:game.item_id,Name:sportsTitle(game),
+  ChannelId:game.channel_id,ChannelName:game.channel_name,StartDate:game.native_start||game.start,EndDate:game.native_end||game.end});
+}
 function appendSportsCards(main,games){
  if(games.length){
   const grid=node('div',undefined,'sports-grid');
@@ -4629,8 +5249,9 @@ function appendSportsCards(main,games){
    }
    const start=new Date(game.native_start||game.start||event.date),time=Number.isNaN(start.valueOf())?'':start.toLocaleString();
    if(event.detail||time)card.append(node('p',String(event.detail||time).slice(0,256),'secondary'));
-   if(uuid(game.channel_id))card.append(action(game.channel_name?'Open '+String(game.channel_name).slice(0,128):'Open channel',
-    ()=>openItem({Id:game.channel_id,Name:game.channel_name||'Live TV',Type:'TvChannel'}),'','live'));
+   if(uuid(game.channel_id)&&uuid(game.item_id))card.append(action(
+    (start.valueOf()>Date.now()?'Upcoming · ':'On now · ')+String(game.channel_name||'Live TV').slice(0,128),
+    ()=>openSportsAiring(game),'','live'));
    grid.append(card);
   }
   main.append(grid);
@@ -4674,6 +5295,12 @@ async function loadSportsDiscovery(route,controller,current){
   }catch(error){current();route.followError='Following could not refresh. Select Follow to retry.';render();}
  })();
  await Promise.all([model.requestPage(start),preferences]);current();
+ if(model.latest?.contest||model.latest?.event){
+  const game=model.latest.contest||model.latest.event,get=(path,query)=>api(path,'GET',undefined,query,controller.signal);
+  await loadSportsAirings(route,game,get,current);current();
+  watchSportsAirings(route,game,get,current,controller.signal);
+  current();render();
+ }
  if(model.latest?.contest?.status?.state==='in'&&model.latest.contest.detailCapabilities?.summary&&!model.detailLoading){
   await model.loadDetail();current();
  }
@@ -4765,9 +5392,12 @@ function discoveryFollowingView(route){
 
 function discoveryVisual(input,envelope,saved=false){
  const visual=window.BluefinSportsDiscovery.visualState(input,envelope);if(!visual)return null;
+ return sportsVisual(input,envelope,saved,visual);
+}
+function sportsVisual(input,envelope,saved,visual){
  const route=state.route,epoch=state.epoch,session=state.session,changes=[];
  const key=JSON.stringify([input.competitionId,input.date,input.eventId,input.contestId,input.participantIds||null,input.detail===true]);
- const history=route.kind==='sports_discovery'?(route.discoveryVisualHistory??=new Map()):null;
+ const history=['sports_discovery','sports_detail'].includes(route.kind)?(route.discoveryVisualHistory??=new Map()):null;
  const previous=history?.get(key),observed=Date.parse(envelope.fetchedAt);
  const animate=!saved&&previous?.epoch===epoch&&previous?.session===session&&previous.observed<=observed;
  const changed=(element,frames)=>{if(animate)changes.push({element,frames});};
@@ -4834,7 +5464,7 @@ function discoveryParticipantDetails(participant,route){
 }
 function discoveryCoverage(value,input,event){
  const module=window.BluefinSportsDiscovery,report=module.coverage(value,input,event);
- if(!report)return null;
+ if(!report?.offers.length)return null;
  const box=node('section',undefined,'sports-detail-card');box.append(node('h2','Reported event coverage'));
  box.append(node('p','These are listings for the parent event. They do not establish which sessions are carried or access in your region.','secondary'));
  for(const offer of report.offers){
@@ -4844,7 +5474,6 @@ function discoveryCoverage(value,input,event){
   const labels=[offer.market,offer.reportedCountry?'Reported region: '+offer.reportedCountry:null,offer.language,'Access and territory unverified'].filter(Boolean);
   entry.append(node('p',labels.join(' · '),'secondary'),link);box.append(entry);
  }
- if(!report.offers.length)box.append(node('p','No broadcast listings were reported for this event.'));
  box.append(node('small','Observed '+new Date(report.observedAt).toLocaleString()));return box;
 }
 
@@ -4887,8 +5516,6 @@ function discoverySummaryView(route,model){
   for(const [key,label]of [['onFirst','First base'],['onSecond','Second base'],['onThird','Third base']])if(typeof ball[key]==='boolean')reported.push(label+': '+(ball[key]?'occupied':'empty'));
  }
  if(reported.length)box.append(node('p',reported.join(' · '),'sports-status-detail'));
- table('Reported state',report?.metrics);table('Statistics',game.stats);
- if(!game.stats.length)box.append(node('p','Statistics have not been reported in this summary.','secondary'));
  if(game.latestPlay)box.append(node('h3','Latest play'),node('p',game.latestPlay.text));
  const filters=node('div',undefined,'sports-controls');
  if(game.drives.length){
@@ -4922,10 +5549,13 @@ function discoverySummaryView(route,model){
   const selected=game.plays.find(play=>play.id===route.discoveryPlayId);
   if(selected){const detail=node('section',undefined,'sports-detail-card');detail.append(node('h3','Selected play'),node('p',selected.text),button('Close selected play',()=>{route.discoveryPlayId=null;render();}));box.append(detail);}
  }else box.append(node('p',game.plays.length?'No retained plays match the selected drive.':'Play-by-play has not been reported in this summary.','secondary'));
+ table('Reported state',report?.metrics);table('Statistics',game.stats);
+ if(!game.stats.length)box.append(node('p','Statistics have not been reported in this summary.','secondary'));
  return box;
 }
 
 function sportsDiscoveryView(main){
+ main.append(sportsSearchButton());
  const module=window.BluefinSportsDiscovery,route=state.route,model=route.window,input=route.discoveryInput;
  if(!module||!model){main.append(node('p','Loading sports discovery…','loading'));return;}
  const value=model.latest;
@@ -4967,6 +5597,8 @@ function sportsDiscoveryView(main){
    if(details.length)main.append(node('p',details.join(' · '),'sports-status-detail'));
   }
  }
+ sportsWatchOptions(main,route,value?.contest||value?.event);
+ if(value?.coverage){const box=discoveryCoverage(value.coverage,input,value.event);if(box)main.append(box);}
  if(value?.contest){const visual=discoveryVisual(input,value,model.paused||model.stale);if(visual)main.append(visual);}
  if(model.paused||model.stale)main.append(node('p','Saved results. Refresh to check the current provider response.','notice'));
  const availability=value?.availability;
@@ -4995,7 +5627,6 @@ function sportsDiscoveryView(main){
   if(selected)main.append(discoveryParticipantDetails(selected,route),button('Close participant details',()=>{route.participantId=null;render();}));
   else main.append(node('p','Return to this participant in the list to view its current details.','secondary'));
  }
- if(value?.coverage){const box=discoveryCoverage(value.coverage,input,value.event);if(box)main.append(box);}
  if(value)main.append(node('p','ESPN · Updated '+new Date(value.fetchedAt).toLocaleString(),'sports-attribution'));
 }
 
@@ -5039,6 +5670,12 @@ async function sportsProviderFallback(path,query,input,get,signal,current,key){
  return publicSportsRead(input,signal,current);
 }
 async function loadSports(route,get,current,signal){
+ if(route.resumeBoard){
+  route.resumeBoard=false;
+  if(route.board&&Date.now()-route.boardUpdated<30000){
+   current();scheduleSportsRefresh(route);return;
+  }
+ }
  const first=sportsOrder()[0];
  if(!route.league&&first[0].startsWith('espn:')){
   Object.assign(route,{kind:'sports_discovery',title:first[1],discoveryInput:{operation:'publicSportsCompetition',competitionId:first[0],date:route.date||sportsDay()}});
@@ -5048,13 +5685,18 @@ async function loadSports(route,get,current,signal){
  route.boardLoading=true;route.boardError='';route.guideError='';route.sports=[];
  const board=sportsProviderFallback('sports/api/v1/scoreboard',[['league',route.league],['date',route.date]],
   {operation:'publicSportsScoreboard',league:route.league,date:route.date},get,signal,current,'events').then(value=>{
-  current();route.board=sportsEnvelope(value,'events',route.league);route.boardLoading=false;render();
+  current();route.board=sportsEnvelope(value,'events',route.league);route.boardUpdated=Date.now();route.boardLoading=false;render();
  },error=>{current();route.boardLoading=false;route.boardError=String(error.message||error);render();});
  const preferences=state.session?get('sports/api/v1/preferences').then(value=>{current();state.sportsPreferences=validSportsPreferences(value);render();},()=>{current();}):Promise.resolve().then(()=>{current();state.sportsPreferences=localSportsPreferences();});
  const guide=state.session?get('sports/api/v1/home').then(feed=>{
   current();if(feed?.schema===1&&Array.isArray(feed.local_broadcasts)&&feed.local_broadcasts.length<=400)route.sports=feed.local_broadcasts;
  },error=>{current();if(![403,404].includes(error.status))route.guideError='Your local broadcasts could not refresh.';}):Promise.resolve();
- await Promise.all([board,preferences,guide]);current();
+ // A slow library guide must not lock the league selector or game cards.
+ // Each of these supplemental requests checks the current route on arrival.
+ Promise.allSettled([preferences,guide]).then(()=>{
+  if(!pageRetired&&!signal.aborted&&state.route===route)render();
+ });
+ await board;current();
  if(route.date===sportsDay()||route.board?.events.some(event=>event.status?.state==='in'))scheduleSportsRefresh(route);
 }
 function scheduleSportsRefresh(route){
@@ -5066,7 +5708,7 @@ function scheduleSportsRefresh(route){
    if(state.route===route&&route.kind!=='sports_discovery')render();
   },error=>{
    if(state.route!==route||error.name==='AbortError')return;
-   state.error=String(error.message||error);render();
+   state.error=String(error.message||error);render();scheduleSportsRefresh(route);
   });
  },30000);
 }
@@ -5074,6 +5716,7 @@ async function loadSportsDetail(route,get,current,signal){
  const event=route.event,selection={id:event.id,league:route.league,name:event.name,shortName:event.shortName??null,date:event.date??null,
   homeId:String(event.home?.id||''),awayId:String(event.away?.id||''),venue:event.venue??null,broadcasts:event.broadcasts||[]};
  const tasks=[
+  loadSportsAirings(route,event,get,current).then(()=>{current();route.guidePending=false;render();}),
   sportsProviderFallback('sports/api/v1/events/'+route.league+'/'+event.id,[],{operation:'publicSportsEvent',league:route.league,event:selection},get,signal,current,'event')
    .then(value=>{current();const detail=sportsEnvelope(value,'event',route.league);
     if(detail.event.id!==event.id||detail.event.league!==route.league||String(detail.event.home?.id)!==selection.homeId||String(detail.event.away?.id)!==selection.awayId)throw Error('The provider returned a different game.');
@@ -5082,9 +5725,20 @@ async function loadSportsDetail(route,get,current,signal){
   sportsProviderFallback('sports/api/v1/standings/'+route.league,[],{operation:'publicSportsStandings',league:route.league},get,signal,current,'groups')
    .then(value=>{current();route.standings=sportsEnvelope(value,'groups',route.league);render();},error=>{current();route.standingsError=String(error.message||error);})
  ];
- await Promise.all(tasks);current();if(route.event.status?.state==='in')scheduleSportsRefresh(route);
+ await Promise.all(tasks);current();
+ if(route.event.date!==event.date){await loadSportsAirings(route,route.event,get,current);current();}
+ watchSportsAirings(route,route.event,get,current,signal);
+ if(route.event.status?.state==='in'||route.event.status?.state==='pre'&&Date.parse(route.event.date)<=Date.now()+3600000)scheduleSportsRefresh(route);
 }
-async function openSportsEvent(event,league){if(!/^[0-9]{1,20}$/.test(event?.id)||!sportsLeagues.some(([key])=>key===league))throw Error('Invalid game.');rememberBrowsePosition();state.back.push({...state.route});state.route={kind:'sports_detail',title:'Game',league,event,detailTab:event.status?.state==='in'?'plays':'stats',keyPlays:event.status?.state!=='in',playLimit:60};render();await loadRoute();}
+async function openSportsEvent(event,league){if(!/^[0-9]{1,20}$/.test(event?.id)||!sportsLeagues.some(([key])=>key===league))throw Error('Invalid game.');rememberBrowsePosition();
+ state.back.push({...state.route,resumeBoard:state.route.kind==='sports'});
+ const route=state.route={kind:'sports_detail',title:'Game',league,event,detailTab:'plays',keyPlays:false,playLimit:60,guidePending:true};
+ // Score, guide and stats settle independently. Navigation must remain
+ // available even when a standings provider is slow.
+ const pending=loadRoute();render();
+ pending.catch(error=>{if(state.route===route&&error.name!=='AbortError')route.detailError=String(error.message||error);})
+  .finally(()=>{if(!pageRetired&&state.route===route)render();});
+}
 function sportsTeamName(team){return String(team?.shortName||team?.name||team?.abbreviation||'Team').slice(0,128);}
 function sportsTeamKey(team,league){return 'espn:'+league+':'+team.id;}
 function sportsFollowed(team,league){const module=window.BluefinSportsDiscovery;if(module){const target=module.legacyFollowTarget(sportsTeamKey(team,league));if(target)return module.followed(state.sportsPreferences?.preferences,target);}const teams=state.sportsPreferences?.preferences?.teams||[];return teams.includes(sportsTeamKey(team,league))||teams.includes(String(team.id));}
@@ -5256,7 +5910,15 @@ function competitionBar(main,route,active){
  }
  main.append(controls);
 }
+function sportsSearchButton(){
+ return button('Search sports',()=>{
+  rememberBrowsePosition();state.back.push({...state.route});
+  startSearch('',{scope:'sports'},false,false);
+  document.getElementById('bluefin-search')?.focus();
+ },'plain','search');
+}
 function sportsView(main){
+ main.append(sportsSearchButton());
  const route=state.route,league=route.league||'nhl';
  competitionBar(main,route,league);
  const panel=node('section',undefined,'sports-board'),tabs=node('div',undefined,'sports-segmented');tabs.setAttribute('aria-label','Game day');
@@ -5277,7 +5939,7 @@ function sportsView(main){
  main.append(panel);
  if(route.sports?.length){
   const guide=node('section',undefined,'sports-local');guide.append(node('h2','From Your Live TV'));
-  for(const game of route.sports.slice(0,12)){const entry=action(String(game.native_title||'Sports broadcast').slice(0,256),()=>openItem({Id:game.channel_id,Name:game.channel_name||'Live TV',Type:'TvChannel'}),'local-broadcast','live');entry.append(node('small',[game.channel_name,game.native_start?new Date(game.native_start).toLocaleString():null].filter(Boolean).join(' · ')));guide.append(entry);}main.append(guide);
+  for(const game of route.sports.slice(0,12)){const entry=action(String(game.native_title||'Sports broadcast').slice(0,256),()=>openSportsAiring(game),'local-broadcast','live');entry.append(node('small',[game.channel_name,game.native_start?new Date(game.native_start).toLocaleString():null].filter(Boolean).join(' · ')));guide.append(entry);}main.append(guide);
  }
  if(route.guideError)main.append(node('p',route.guideError,'secondary'));
 }
@@ -5393,6 +6055,7 @@ function sportsReportedDetail(route){
 function sportsDetailView(main){
  const route=state.route,event=route.event,league=route.league,home=event.home||{},away=event.away||{};
  const header=node('section',undefined,'sports-game-detail');
+ header.setAttribute('aria-busy',String(!!route.guidePending));
  header.style.setProperty('--away-color','#8088A5');header.style.setProperty('--home-color','#8088A5');
  header.append(node('p',league.toUpperCase(),'sports-league-label'));
  const score=node('div',undefined,'sports-detail-score');
@@ -5405,11 +6068,22 @@ function sportsDetailView(main){
  const middle=node('div',undefined,'sports-game-state');middle.append(node('strong',String(event.status?.detail||'')));if(event.status?.state==='pre'&&event.date){const date=new Date(event.date);middle.append(node('span',date.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})),node('small',date.toLocaleDateString()));}else if(event.status?.clock)middle.append(node('small',event.status.clock));score.append(middle);header.append(score);
  if(event.broadcasts?.length)header.append(node('p','Coverage: '+event.broadcasts.join(' · '),'sports-broadcasts'));
  main.append(header);
+ if(route.guidePending&&state.session)main.append(node('p','Checking your guide…','loading'));
+ else sportsWatchOptions(main,route,event);
+ const detail=route.sportsDetail;
+ if(route.sportsPresentation&&event.status?.state==='in'&&detail?.event?.id===event.id){
+  const field=detail.progression?.football,ball=detail.progression?.state?.baseball;
+  const visual={status:event.status.detail||'In progress'};
+  if(Number.isInteger(field?.yardsToEndzone))visual.field={...field,firstDown:field.firstDown?.yardsToEndzone};
+  if(ball)visual.baseball={...ball,bases:[ball.onFirst??null,ball.onSecond??null,ball.onThird??null]};
+  if(visual.field||visual.baseball)main.append(sportsVisual({competitionId:league,eventId:event.id},detail,!!detail.stale,visual));
+ }
  main.append(sportsReportedDetail(route));
  const tabs=node('div',undefined,'sports-detail-tabs');tabs.setAttribute('aria-label','Game information');
- for(const [key,label]of[['stats','Stats'],['plays','Play-by-Play'],['players','Players'],['standings','Standings']]){if(key==='players'&&!route.players?.length&&route.detailTab!==key)continue;const tab=button(label,()=>{route.detailTab=key;render();});tab.setAttribute('aria-pressed',String(route.detailTab===key));tabs.append(tab);}main.append(tabs);
+ for(const [key,label]of[['plays','Play-by-Play'],['stats','Stats'],['players','Players'],['standings','Standings']]){if(key==='players'&&!route.players?.length&&route.detailTab!==key)continue;const tab=button(label,()=>{route.detailTab=key;render();});tab.setAttribute('aria-pressed',String(route.detailTab===key));tabs.append(tab);}main.append(tabs);
  if(route.detailError)main.append(node('p',route.detailError,'error'));
- main.append(route.detailTab==='plays'?sportsPlays(route):route.detailTab==='standings'?sportsStandings(route):route.detailTab==='players'?sportsPlayers(route):sportsStats(event));
+ if(route.detailTab==='plays')main.append(sportsPlays(route),sportsStats(event));
+ else main.append(route.detailTab==='standings'?sportsStandings(route):route.detailTab==='players'?sportsPlayers(route):sportsStats(event));
  const info=node('section',undefined,'sports-game-info');info.append(node('h2','Game Information'));if(event.date)info.append(node('p',new Date(event.date).toLocaleString()));if(event.venue)info.append(node('p',event.venue));if(event.broadcasts?.length)info.append(node('p',event.broadcasts.join(' · ')));info.append(node('small','Scores and game information · ESPN'));main.append(info);
 }
 function featureView(item,eyebrow){
@@ -5528,6 +6202,7 @@ function libraryView(){
  else if(route.kind==='search')searchView(main);
  else if(route.kind==='public-detail')publicTitleDetail(main,route);
  else if(route.kind==='programme')programmeView(main,route.item);
+ else if(route.kind==='dvr')dvrView(main,route);
  else if(route.kind==='collection'){
    collectionView(main,route);
    if(route.relationship==='franchise'&&route.franchiseCatalog?.length){
@@ -5536,6 +6211,7 @@ function libraryView(){
     main.append(section);
    }
   }else if(route.kind==='live'){
+   if(state.session)main.append(action('DVR',()=>openDvr(),'primary'));
    publicLiveView(main,route);
    if(state.mode!=='mesh')main.append(node('p','Browse your channels. Use the paired Bluefin app to play live TV.','secondary'));
   }else if(route.kind==='detail'){

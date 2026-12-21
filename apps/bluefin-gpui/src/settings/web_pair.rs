@@ -8,7 +8,7 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(module = "/site/connect.js")]
 extern "C" {
-    fn installConnect(handler: &JsValue);
+    fn installConnect(handler: &JsValue, format: &JsValue);
     fn updateConnect(json: &str);
     fn showInvitation(
         locator: &str,
@@ -56,7 +56,10 @@ impl Bluefin {
             Closure::<dyn FnMut(String, JsValue)>::new(move |kind: String, data: JsValue| {
                 let _ = tx.try_send((kind, data));
             });
-        installConnect(&action.into_js_value());
+        let format = Closure::<dyn Fn(String) -> String>::new(|input: String| {
+            web_match::pasted_locator(&input).unwrap_or_default()
+        });
+        installConnect(&action.into_js_value(), &format.into_js_value());
         cx.spawn(async move |this, cx| {
             while let Some((kind, data)) = rx.next().await {
                 if this
@@ -82,6 +85,11 @@ impl Bluefin {
         if kind == "cancelLookup" {
             self.settings.web_pair.lookup = None;
             self.settings.note.clear();
+            return;
+        }
+        if kind == "refresh" && self.settings.pairing.view.pending {
+            connect::check_connection();
+            self.settings.pairing.action(connect::Action::Status);
             return;
         }
         if self.settings.job.is_some() || self.settings.web_pair.lookup.is_some() {
@@ -143,7 +151,27 @@ impl Bluefin {
                 pairing.action(action);
             }
             "scope" if ready => {
-                pairing.device_only = data.as_bool().unwrap_or(true);
+                pairing.device_only = data.as_bool();
+            }
+            "autoShare" if ready => {
+                let Some(enabled) = data.as_bool() else {
+                    return;
+                };
+                let Some(route) = pairing.view.preferred_library().map(str::to_owned) else {
+                    return;
+                };
+                pairing.device_only = None;
+                self.settings.note.clear();
+                pairing.action(connect::Action::AutomaticSharing(route, enabled));
+            }
+            "findLibrary" if ready => {
+                connect::wake();
+                self.settings.note.clear();
+                if let Err(error) = host::find_library() {
+                    self.error = error;
+                }
+                mesh::library_return::find();
+                pairing.action(connect::Action::Status);
             }
             "show" if ready => {
                 let Some(seconds) = data
@@ -159,7 +187,15 @@ impl Bluefin {
                 self.settings_op(Op::Issue);
             }
             "refresh" => self.settings_op(Op::Retry),
-            "clear" if pairing.view.expired => self.settings_op(Op::ClearExpired),
+            "clear" if pairing.view.can_cancel || pairing.view.expired => {
+                self.settings.note.clear();
+                pairing.code = Zeroizing::default();
+                pairing.action(if pairing.view.can_cancel {
+                    connect::Action::CancelPending
+                } else {
+                    connect::Action::ClearExpired
+                });
+            }
             "library" => {
                 if let Some(index) = data.as_f64()
                     && let Some((id, _)) = pairing.view.libraries.get(index as usize)
@@ -193,9 +229,7 @@ impl Bluefin {
                     pairing.code = Zeroizing::new(text.trim().to_string());
                 }
                 let input = &pairing.code;
-                if let Ok(locator) = connect::device_code(input)
-                    && locator.len() == 8
-                {
+                if let Ok(locator) = web_match::normalize_locator(input) {
                     self.settings.note.clear();
                     pairing.error.clear();
                     self.settings.web_pair.lookup = Some(instance::run(async move {
@@ -208,7 +242,7 @@ impl Bluefin {
                 } else {
                     pairing.code = Zeroizing::default();
                     self.settings.note =
-                        "Enter all 8 characters or paste the full invitation link.".into();
+                        "Enter all six letters or numbers, or paste a private link.".into();
                 }
             }
             _ => {}
@@ -286,12 +320,18 @@ impl Bluefin {
             .map_or("", String::as_str);
         let preview = connect::compare_received(&p.code);
         let packet = json!({
-            "pending": v.pending, "issuing":v.issuing, "expired":v.expired,
+            "canCancel": v.can_cancel,
+            "pending": v.pending, "resolving":v.resolving, "issuing":v.issuing, "expired":v.expired,
             "preparing":p.preparing, "busy":v.busy || self.settings.job.is_some(),
             "lookup":panel.lookup.is_some(), "inactive":panel.failed,
+            "checks":connect::completed_checks(),
             "error": !p.error.is_empty() || !self.settings.note.is_empty(),
             "message":message, "peers":v.peers.len(),
-            "devices":v.devices, "phase":v.phase, "deviceOnly":p.device_only,
+            "devices":v.devices, "phase":v.phase, "deviceOnly":p.device_only.unwrap_or(v.automatic.is_none()),
+            "libraryPath":self.library.session.as_ref().and_then(|s|mesh::library_path(&s.token)),
+            "recent":v.recent, "known":v.known, "reachable":v.reachable, "passkey":mesh::library_return::status(),
+            "automatic":v.automatic.is_some(),
+            "selectedLibrary":v.libraries.iter().find(|(key,_)| Some(key.as_str()) == v.automatic.as_deref().or(v.preferred_library())).map(|(_,label)|label),
             "retrying": self.settings.restore_waiting, "verifying": self.settings.restoring.is_some(),
             "enrolling": v.enrolling,
             "libraries":v.libraries.iter().map(|(_,label)|label).collect::<Vec<_>>(),

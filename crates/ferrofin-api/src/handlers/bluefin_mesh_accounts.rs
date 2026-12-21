@@ -110,6 +110,36 @@ pub struct MeshAuthorization {
     /// Authenticated mesh device identity supplied to the server router.
     pub device_id: String,
 }
+impl Service {
+    /// Scope the authenticated session by the owner's persisted handoff, never
+    /// by the transport hop. Independent logins keep their own account policy.
+    /// Called once per new HTTP operation, not for every response chunk.
+    pub(crate) async fn library_read_only(&self, session: &str) -> Result<bool, ApiError> {
+        let row = sqlx::query(
+            "SELECT json_extract(h.value,'$.removed') AS removed,
+                    json_extract(h.value,'$.withdrawn') AS withdrawn,
+                    json_extract(h.value,'$.introducedBy') IS NOT NULL AS introduced,
+                    COALESCE(json_extract(h.value,'$.resources'),
+                             json_extract(d.Peers,'$.direct_resources'),0) AS resources,
+                    json_extract(d.Peers,'$.mesh_paused') AS paused,
+                    EXISTS (SELECT 1 FROM json_each(d.Peers,'$.peers') p
+                      WHERE p.value=COALESCE(json_extract(h.value,'$.introducedBy'),
+                                             json_extract(h.value,'$.peer'))) AS linked
+             FROM BluefinDeviceAccess a JOIN BluefinDeviceLinkState d ON d.Id=1
+             JOIN json_each(d.Peers,'$.library_handoffs') h
+               ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
+             WHERE a.SessionId=?1 AND a.State='consumed'
+             UNION ALL SELECT 0,0,1,0,0,1 FROM BluefinDeviceAccess
+             WHERE SessionId=?1 AND State='consumed' AND ParentSessionId IS NOT NULL"
+        ).bind(session).fetch_optional(self.db.pool()).await.map_err(storage)?;
+        let Some(row) = row else { return Ok(false) };
+        if row.get::<bool,_>("removed") || row.get::<bool,_>("withdrawn")
+            || row.get::<Option<bool>,_>("paused").unwrap_or(false) || !row.get::<bool,_>("linked") {
+            return Err(failed());
+        }
+        Ok(row.get::<bool,_>("introduced") || !row.get::<bool,_>("resources"))
+    }
+}
 enum Ceremony {
     VerifyAccount {
         user: Uuid,
@@ -228,6 +258,7 @@ pub struct Service {
     pending: Mutex<HashMap<String, Pending>>,
     gate: Mutex<()>,
     operations: Semaphore,
+    library_returns: tokio::sync::Notify,
     approval_return_identity: bluefin_mesh_connect::native::DeviceIdentity,
     // Test-only observation of the completed pre-store checks; no release hook.
     #[cfg(test)]
@@ -365,6 +396,7 @@ impl Service {
             pending: Mutex::new(HashMap::new()),
             gate: Mutex::new(()),
             operations: Semaphore::new(16),
+            library_returns: tokio::sync::Notify::new(),
             approval_return_identity,
             #[cfg(test)]
             relay_precheck: std::sync::Mutex::new(None),
@@ -1935,7 +1967,12 @@ impl Service {
         if peer.len() != 1952 || !id_valid(session_id) {
             return Err(failed());
         }
-        let row=sqlx::query("SELECT UserId,DeviceId,DeviceLabel FROM BluefinMeshSessions WHERE Id=? AND DevicePublicKey=? AND Revoked=0 AND Expires>?")
+        let row=sqlx::query("SELECT UserId,DeviceId,DeviceLabel FROM BluefinMeshSessions s
+            WHERE s.Id=?1 AND s.DevicePublicKey=?2 AND s.Revoked=0 AND s.Expires>?3
+            AND NOT EXISTS (SELECT 1 FROM BluefinDeviceAccess a
+                WHERE a.SessionId=s.Id AND a.ParentSessionId IS NOT NULL AND NOT EXISTS (
+                  SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=a.ParentSessionId
+                    AND p.UserId=s.UserId AND p.Revoked=0 AND p.Expires>?3))")
             .bind(session_id).bind(peer).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
         let user = Uuid::parse_str(&row.get::<String, _>("UserId")).map_err(|_| failed())?;
         self.account_allowed(state, user).await?;
@@ -2264,3 +2301,8 @@ mod device_access;
 
 #[path = "bluefin_connect_offers.rs"]
 mod connect_offers;
+
+#[path = "bluefin_managed_storage.rs"]
+pub(crate) mod managed_storage;
+#[path = "bluefin_passkey_library.rs"]
+pub(crate) mod passkey_library;

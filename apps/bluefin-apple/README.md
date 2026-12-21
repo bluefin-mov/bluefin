@@ -82,10 +82,38 @@ click handling, and bounds.
 
 To reopen GPUI, choose **Settings → Experimental → Open Bluefin GPUI**. In a release
 with the **Bluefin Connect** action, tap it to open the native Connect sheet
-for the current account. Choose **Show my code** there to create an invitation,
-or scan or enter another device’s code. Scanning requires an iPhone or iPad.
-Dismiss Connect to resume GPUI. Use **Done** in GPUI to return to the Apple
-interface.
+for the current account. Choose **Invite a device**. Enter the six letters
+and numbers on the other device. The dash appears automatically. Choose
+**Connect**, then confirm the comparison on both devices when the
+characters match. **QR options → Copy six characters only** copies the
+public locator for this flow.
+
+To connect a browser on the same phone, choose **Copy for Bluefin** in
+the app, then **Paste** and **Connect** in the browser. Copy puts the
+private invitation on the local clipboard until expiry. The browser
+derives the device’s six-character label locally. Keep the invitation
+private. A QR or private link also skips the live comparison. The request
+is saved locally and resumes when both devices are reachable.
+
+For library access while this app is closed, choose **Invite through
+selected library** from a connected account. This gives the recipient
+access to the selected library account. The library handles the
+single-use invitation and must stay reachable. Use **Copy for Bluefin**
+or scan the QR code. To pair with this device and offer its library
+instead, enable **Share selected library** before inviting. For a NAS approval
+code choose **More ways to connect**, enter it and choose **Use as a
+library approval code**.
+
+For Bluetooth discovery, choose **Share nearby** on an inviting iPhone or
+iPad, then **Find nearby** on the receiving device. The one-minute session
+exposes only the public locator. Apple TV can receive a locator. Both
+devices still need network access for the authenticated exchange.
+
+Test in both directions with disposable profiles. After linking, relaunch
+the TV app and reopen the browser with its original passkey. Check the
+device count and remove the test peer. A physical remote is needed to
+judge finger travel. The simulator remote supplies button events. Replay
+the short strokes and fast flicks in `GPUIRemoteInputTests` as well.
 
 The shared client can detect this host with
 `window.location.protocol === 'bluefin-gpui:'`. During the tap, dispatch

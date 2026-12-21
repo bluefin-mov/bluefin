@@ -278,8 +278,17 @@ impl Layout {
         if h.gain == 0 && side_tap.gain == 0 && reflect.gain == 0 {
             return None;
         }
-        let tint = rgb
-            .map(|c| (255. * (albedo * 0.78 + 0.22 * (c as f32 / 112.).min(1.4))).min(255.) as u8);
+        // In the fixed Den view the cabinet blocks direct light. Only a
+        // soft return around the housing reaches the wall and console.
+        // Apply this to the cached mask for both decoder paths.
+        let spill = if self.scene == Cabinet::Den && !self.fixture.panel {
+            0.24 * smooth(0., 0.065, distance / size)
+        } else {
+            1.
+        };
+        let tint = rgb.map(|c| {
+            (255. * spill * (albedo * 0.78 + 0.22 * (c as f32 / 112.).min(1.4))).min(255.) as u8
+        });
         // The GPUI image uses source-over. Estimate the lit plate behind
         // the wash so a saturated LED does not remove the other pigments.
         // These are the same shade and lamp strengths as Environment::wall.
@@ -440,6 +449,21 @@ mod tests {
             lamp: [1.; 4],
             textured: false,
         }
+    }
+
+    #[test]
+    fn den_case_blocks_the_glow_and_the_wall_return_has_a_soft_edge() {
+        let mut layout = panel();
+        layout.scene = Cabinet::Den;
+        layout.fixture.panel = false;
+        assert!(layout.receiver(749., 480., None).is_none());
+        let spill = |x| {
+            let r = layout.receiver(x, 480., None).unwrap();
+            f32::from(r.vertical.gain) * f32::from(r.tint[0]) / 255.
+        };
+        assert_eq!(spill(770.), 0.);
+        assert!(spill(774.) < spill(796.));
+        assert!(spill(796.) > spill(884.));
     }
 
     #[test]

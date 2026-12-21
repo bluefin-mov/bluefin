@@ -307,3 +307,159 @@ struct MeshNearbyServer: Decodable, Identifiable, Sendable {
         }
     }
 }
+
+// Bluetooth transports only the public, expiring device locator.
+// Pairing and access decisions still require the same live two-screen review.
+#if os(iOS) || os(tvOS)
+import CoreBluetooth
+
+@MainActor final class BluefinNearbyCode: NSObject, ObservableObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
+    static let service = CBUUID(string: "3f651383-d533-4de7-9fe2-8047ea85866f")
+    static let field = CBUUID(string: "7fbbbbbd-957e-4136-950c-cd3fea359972")
+    @Published private(set) var active = false
+    @Published private(set) var status: String?
+    @Published private(set) var codes = [String]()
+    private var timer: Task<Void, Never>?
+    private var central: CBCentralManager?
+    private var devices = [UUID: CBPeripheral]()
+    #if os(iOS)
+    private var advertiser: CBPeripheralManager?
+    private var code: String?
+    #endif
+
+    static func locator(_ data: Data) -> String? {
+        guard [6, 8].contains(data.count), let value = String(data: data, encoding: .ascii),
+              BluefinShortCode.locator(value) == value else { return nil }
+        return value
+    }
+
+    func stop(_ reason: String? = nil) {
+        timer?.cancel()
+        timer = nil
+        if let central, central.state == .poweredOn {
+            central.stopScan()
+            for device in devices.values {
+                device.delegate = nil
+                central.cancelPeripheralConnection(device)
+            }
+        }
+        central = nil
+        devices.removeAll()
+        #if os(iOS)
+        if let advertiser, advertiser.state == .poweredOn {
+            advertiser.stopAdvertising()
+            advertiser.removeAllServices()
+        }
+        advertiser = nil
+        code = nil
+        #endif
+        active = false
+        codes = []
+        status = reason
+    }
+
+    private func start() {
+        stop()
+        active = true
+        status = "Starting Bluetooth…"
+        timer = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }
+            self?.stop("Nearby session finished. Try again or enter the code.")
+        }
+    }
+
+    func scan() {
+        start()
+        central = CBCentralManager(delegate: self, queue: .main)
+    }
+
+    private func ready(_ state: CBManagerState) -> Bool {
+        switch state {
+        case .poweredOn: return true
+        case .unknown, .resetting: break
+        case .unauthorized: stop("Allow Bluetooth in Settings or enter the code.")
+        default: stop("Bluetooth is unavailable. Enter the code instead.")
+        }
+        return false
+    }
+
+    func centralManagerDidUpdateState(_ manager: CBCentralManager) {
+        guard manager === central, ready(manager.state) else { return }
+        status = "On the nearby iPhone or iPad, choose Invite a device, then Share nearby."
+        manager.scanForPeripherals(withServices: [Self.service])
+    }
+
+    func centralManager(_ manager: CBCentralManager, didDiscover device: CBPeripheral,
+                        advertisementData: [String: Any], rssi RSSI: NSNumber) {
+        guard manager === central, devices.count < 6, devices[device.identifier] == nil else { return }
+        devices[device.identifier] = device
+        device.delegate = self
+        manager.connect(device)
+    }
+
+    func centralManager(_ manager: CBCentralManager, didConnect device: CBPeripheral) {
+        guard manager === central, devices[device.identifier] === device else { return }
+        device.discoverServices([Self.service])
+    }
+
+    func peripheral(_ device: CBPeripheral, didDiscoverServices error: Error?) {
+        guard devices[device.identifier] === device else { return }
+        guard error == nil, let service = device.services?.first(where: { $0.uuid == Self.service }) else {
+            central?.cancelPeripheralConnection(device)
+            return
+        }
+        device.discoverCharacteristics([Self.field], for: service)
+    }
+
+    func peripheral(_ device: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard devices[device.identifier] === device else { return }
+        guard error == nil, service.uuid == Self.service,
+              let field = service.characteristics?.first(where: { $0.uuid == Self.field && $0.properties.contains(.read) }) else {
+            central?.cancelPeripheralConnection(device)
+            return
+        }
+        device.readValue(for: field)
+    }
+
+    func peripheral(_ device: CBPeripheral, didUpdateValueFor field: CBCharacteristic, error: Error?) {
+        guard devices[device.identifier] === device else { return }
+        defer { central?.cancelPeripheralConnection(device) }
+        guard error == nil, field.uuid == Self.field, let data = field.value,
+              let code = Self.locator(data), !codes.contains(code) else { return }
+        status = "Choose the code on the other screen."
+        codes.append(code)
+    }
+}
+
+#if os(iOS)
+// tvOS can discover services but cannot advertise a peripheral.
+extension BluefinNearbyCode: @preconcurrency CBPeripheralManagerDelegate {
+    func share(_ locator: String) {
+        guard Self.locator(Data(locator.utf8)) != nil else { return }
+        start()
+        code = locator
+        advertiser = CBPeripheralManager(delegate: self, queue: .main)
+    }
+
+    func peripheralManagerDidUpdateState(_ manager: CBPeripheralManager) {
+        guard manager === advertiser, ready(manager.state), let code else { return }
+        let service = CBMutableService(type: Self.service, primary: true)
+        service.characteristics = [CBMutableCharacteristic(type: Self.field, properties: .read,
+            value: Data(code.utf8), permissions: .readable)]
+        manager.add(service)
+    }
+
+    func peripheralManager(_ manager: CBPeripheralManager, didAdd service: CBService, error: Error?) {
+        guard manager === advertiser else { return }
+        guard error == nil else { stop("Can’t share nearby. Use the code instead."); return }
+        manager.startAdvertising([CBAdvertisementDataServiceUUIDsKey: [Self.service]])
+    }
+
+    func peripheralManagerDidStartAdvertising(_ manager: CBPeripheralManager, error: Error?) {
+        guard manager === advertiser else { return }
+        guard error == nil else { stop("Can’t share nearby. Use the code instead."); return }
+        status = "Sharing for one minute. Choose Find nearby on the other device."
+    }
+}
+#endif
+#endif

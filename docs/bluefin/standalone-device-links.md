@@ -129,3 +129,80 @@ strict peer and protocol snapshots, permission denial, account replacement,
 late file reads, panel closure and page retirement. Live NAS administration and
 physical device exchanges require the separately qualified server transport
 and installed application; the UI tests do not establish deployment.
+
+## Sharing after pairing
+
+In Connect, choose an already linked device and share the selected library.
+**Share library automatically** is off by default and applies to the library
+you enable it for. A Wi-Fi connection or an unsigned discovery result never
+authorizes a grant. Existing sessions keep their own expiration and revocation
+rules. Disabling the preference stops new automatic grants.
+
+For an unattended installation, select a non-administrator media account with
+remote access in `BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT`. The installation owner
+can send one JSON command to `BLUEFIN_LOCAL_CONNECT_SOCKET` and half-close
+the write side. Use `{"action":"autoShareLibrary","enabled":true}` to include
+existing pins and new links, or set `enabled` to false to stop. The status
+reply includes `autoShareLibrary`. For one saved link, use `grantLibrary`
+with its original `endpoint` byte array. The legacy `shareLibrary` command
+still creates an invitation for older integrations.
+
+With network sharing enabled, a direct peer may introduce a device it is
+paired with. Both endpoints must first verify the new contact over the mesh.
+An introduced peer can receive a grant but cannot introduce further peers.
+Removing the introducing link withdraws grants issued through it. Discovery
+may need the introducing peer to be reachable once. Once enrolled, recipients
+connect directly to the library and can reopen it without that peer.
+
+## Browser storage and permissions
+
+On the website, choose **Settings → Sources → Storage** to see estimated site
+usage and the persistence decision. The encrypted destination keeps media
+in this browser profile. A file picker, when available, exports an unencrypted
+copy instead. A .bf recovery file contains profile settings and settled
+connections. Back up original media separately. Clearing site data removes
+the browser copies. Access to another library never grants permission to
+write into this browser.
+
+**Settings → Sources → Request website** accepts a personal HTTPS base URL.
+Only an explicit click opens the corresponding movie or show by TMDB ID.
+Sign in on that service. In-app requests use the linked library's integration
+and account permissions. Requests and recordings run on that installation
+and follow its configured storage paths and limits.
+
+## Resource policy for an unattended installation
+
+The local OS owner can send the following JSON commands through the same
+private control socket as automatic sharing. These commands apply to
+library handoffs from that installation. Independent account logins keep
+their own permissions.
+
+| Command | Effect |
+| --- | --- |
+| `{"action":"status"}` | Check the global `directResources` setting. The default is off. |
+| `{"action":"directResources","enabled":true}` | Allow existing and future direct recipients to use the selected non-admin account's permitted operations. Automatic sharing must already be enabled for that account. |
+| `{"action":"directResources","enabled":false}` | Make linked grants read-only and clear individual overrides. |
+
+For an individual direct grant, include the original 32-byte `endpoint`
+array with `directResources`. The override remains subject to that account's
+policy. Do not publish the status response, which can contain invitation
+data. The setting cannot grant shell access, arbitrary file writes or an
+unrestricted compute service.
+
+In an A–B–C chain, A and C may each offer B different rights. A library
+introduced through B allows browsing and direct playback of permitted
+files. It does not let the recipient issue requests, manage recordings,
+transcode media or extend those privileges again. Direct transport to
+the library leaves those restrictions in force.
+
+Removing the original link withdraws its dependent grants. When B removes
+C, A needs a fresh authenticated roster from B or a withdrawal to learn
+about the change. A missing report, an expired roster or a roster at the
+protocol limit is inconclusive. Approval through a linked account session
+records that parent on new grants. Revoking the parent also revokes those
+grants. Files already downloaded outside Bluefin cannot be recalled.
+
+Passkey recovery restores an existing, sealed library session when available.
+Device names, relay addresses and referral paths do not prove common ownership.
+Forwarding protects the payload. A transport peer may observe network
+addresses, packet sizes and timing.

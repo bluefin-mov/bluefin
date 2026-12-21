@@ -34,12 +34,13 @@ impl Mesh {
             let age = (j as f32 + 0.5) / count as f32;
             let reach = radius * (0.23 + 0.78 * age.sqrt()) * (0.95 + 0.14 * (4.72 * angle).sin());
             let rise = radius * (0.79 + 0.16 * (angle * 5.31).cos());
-            let droop = radius * (0.21 + age * 1.54 + 0.276 * (angle * 3.31).sin());
+            let overhang = if base[1] > 2.3 { 2.37 } else { 1.54 };
+            let droop = radius * (0.21 + age * overhang + 0.276 * (angle * 3.31).sin());
             let curl = radius * 0.066 * (3.73 * angle).sin();
             self.grid(2, 9, 252, |u, t| {
                 let a = 2. * u - 1.;
                 let arc = (PI * t).sin().max(0.);
-                let wide = radius * (0.009 + 0.133 * arc.sqrt()) * (1.22 - 0.52 * t);
+                let wide = radius * (0.009 + 0.105 * arc.sqrt()) * (1.22 - 0.52 * t);
                 let side = a * wide + curl * arc + 0.058 * radius * t * (7. * t + angle).sin();
                 let r = reach * (1.61 * t - 0.61 * t * t);
                 let h = rise * t * (2.25 - 1.25 * t) - droop * t * t + wide * 0.35 * a.abs();

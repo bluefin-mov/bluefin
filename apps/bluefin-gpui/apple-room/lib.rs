@@ -17,6 +17,8 @@ mod catalog;
 mod geometry;
 #[path = "../src/space/gpu.rs"]
 mod gpu;
+#[path = "../src/receiver/instruments.rs"]
+mod instruments;
 mod layout;
 #[path = "../src/space/lounge.rs"]
 mod lounge;
@@ -60,7 +62,6 @@ fn pixels(unit: usize, kit: &geometry::Kit, tv: &[u8]) -> Option<image::RgbaImag
     decode(match unit {
         0 => kit.texture,
         1 => kit.weave,
-        6 => kit.irradiance,
         7 => kit.timber,
         8 => kit.hardware,
         2 if !tv.is_empty() => {
@@ -99,8 +100,20 @@ pub struct Frame {
     rate: f32,
     eye: Eye,
     hue: u32,
+    fixtures: [u32; 30],
+    display_aspect: f32,
+}
+impl Frame {
+    fn picture_aspect(&self) -> f32 {
+        if self.display_aspect.is_finite() && self.display_aspect > 0. {
+            self.display_aspect
+        } else {
+            self.video_w as f32 / self.video_h.max(1) as f32
+        }
+    }
 }
 struct Scene {
+    bulbs: std::cell::RefCell<[geometry::fixtures::Settings; 6]>,
     frame: Frame,
     controls_changed: Cell<bool>,
     spin: Cell<f32>,
@@ -121,8 +134,28 @@ impl Scene {
     fn theater(&self) -> bool {
         self.frame.kind == 2
     }
+    fn shutdown(&self) -> f32 {
+        ((self.frame.flags >> 16) & 255) as f32 / 255.
+    }
     fn backlight(&self) -> bool {
-        true
+        self.shutdown() < 1.
+    }
+    fn transport_state(&self) -> [f32; 4] {
+        [
+            0.,
+            geometry::Receiver::for_room(self.room_id()).is_some() as u8 as f32,
+            (self.frame.rate > 0.) as u8 as f32,
+            0.,
+        ]
+    }
+    fn instruments(&self) -> [f32; 4] {
+        // AVPlayer video output does not expose the radio's audio taps.
+        let [l, r] = if self.frame.rate > 0. && !self.reduced() {
+            instruments::simulated(self.frame.time * 1000., 1.)
+        } else {
+            [0.; 2]
+        };
+        [l, r, 0.5, 0.5]
     }
     fn meter(&self) -> f32 {
         self.frame.gain * 2.
@@ -173,7 +206,7 @@ impl Scene {
         [channel(16), channel(8), channel(0), level]
     }
     fn raster_scale(&self) -> [f32; 2] {
-        if self.frame.kind != 0 {
+        if !matches!(self.room_id(), 0 | 1) {
             return [1.; 2];
         }
         use geometry::PictureFit::*;
@@ -182,7 +215,7 @@ impl Scene {
             2 => Stretch,
             _ => Original,
         };
-        fit.scale(self.frame.video_w, self.frame.video_h)
+        fit.scale_aspect(self.frame.picture_aspect())
     }
     fn sky_uniforms(&self) -> geometry::sky::Uniforms {
         let f = self.frame;
@@ -211,6 +244,9 @@ impl Scene {
 }
 
 pub struct Player {
+    #[cfg(target_vendor = "apple")]
+    instance: g::Instance,
+    resumed: bool,
     ctx: WgpuContext,
     pass: gpu::Pass,
     scene: Scene,
@@ -218,6 +254,8 @@ pub struct Player {
     source: Vec<u8>,
     current: Option<(u32, u32)>,
     plane: [f32; 5],
+    budget: camera::FrameBudget,
+    last_camera: Option<camera::Camera>,
     last: f64,
     surface_frame: Option<g::Texture>,
     #[cfg(target_vendor = "apple")]
@@ -226,14 +264,23 @@ pub struct Player {
 
 impl Player {
     fn select(&mut self, f: Frame) -> Option<()> {
-        let ratio = f.video_w as f32 / f.video_h as f32;
+        let ratio = f.picture_aspect();
         let key = (f.kind, if f.kind == 0 { 0 } else { ratio.to_bits() });
+        if std::mem::take(&mut self.resumed) {
+            self.scene.start = f.time - if f.flags & 2048 != 0 { 2.2 } else { 0. };
+            self.scene.curtains = show::Curtains {
+                at: self.scene.start * 1000.,
+                ..Default::default()
+            };
+        }
         if self.current == Some(key) {
             return Some(());
         }
         let id = catalog::television_room(f.kind as usize);
         let read = |name: &str| std::fs::read(self.path.join(name)).ok();
-        let kit = geometry::Kit::read(&self.source)?;
+        let mut kit = geometry::Kit::read(&self.source)?;
+        let profiles = read("fixtures.bin");
+        kit.fixtures = profiles.as_deref();
         let tv = if id == 0 {
             read("heritage.bin")?
         } else {
@@ -257,6 +304,11 @@ impl Player {
                 self.pass.replace(2, &pixels(2, &kit, &tv)?);
             }
             self.pass.replace(5, &decode(&read(catalog::PLATES[id])?)?);
+            let probe = read(catalog::RADIANCE[id])
+                .and_then(|data| decode(&data))
+                .filter(|img| img.dimensions() == (976, 820))
+                .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+            self.pass.replace(13, &probe);
             if matches!(id, 0 | 2 | 5) {
                 let mut sky = decode(&read(if id == 0 {
                     "coast.webp"
@@ -268,16 +320,14 @@ impl Player {
                 }
                 self.pass.replace(9, &sky);
             }
-            if matches!(id, 0 | 5) {
-                self.pass.replace(
-                    10,
-                    &decode(&read(if id == 0 {
-                        "textiles.webp"
-                    } else {
-                        "still-life.webp"
-                    })?)?,
-                );
-            }
+            let surface = match id {
+                0 => decode(&read("textiles.webp")?)?,
+                5 => read("still-life.webp")
+                    .and_then(|bytes| decode(&bytes))
+                    .unwrap_or_else(|| image::RgbaImage::new(1, 1)),
+                _ => image::RgbaImage::new(1, 1),
+            };
+            self.pass.replace(10, &surface);
             // Recreating the surface after docked playback must not relight
             // a dark room or replay the curtain opening.
             self.scene.start = f.time - if f.flags & 2048 != 0 { 2.2 } else { 0. };
@@ -298,6 +348,14 @@ impl Player {
         }
         let s = &mut self.scene;
         s.frame = f;
+        s.bulbs.get_mut()[catalog::television_room(f.kind as usize)] = f.fixtures.map(|bits| {
+            let rgb = bits & 0x8000_0000 != 0;
+            geometry::fixtures::Bulb {
+                dimmed: ((bits >> 24) as u8 & 127).min(100),
+                kelvin: if rgb { 0 } else { bits as u16 },
+                color: rgb.then_some(bits & 0x00ff_ffff),
+            }
+        });
         s.curve.set(f.flags & 1 != 0);
         s.lines.set(f.flags & 2 != 0);
         s.spin.set(if f.flags & 1024 != 0 && !s.theater() {
@@ -323,7 +381,27 @@ impl Player {
             seated,
             self.plane,
         );
-        if f.flags & 8 != 0 {
+        if f.flags & 8192 != 0 {
+            // Preserve the TV's aspect while keeping the remote below it.
+            let extent = [f.width as f32, f.height as f32];
+            let fraction = if aspect > 1. { 0.51 } else { 0.48 };
+            camera.focus(self.plane, aspect / fraction, 1., 0.8);
+            camera.viewport(
+                extent,
+                [0., extent[1] * 0.065, extent[0], extent[1] * fraction],
+            );
+        } else if seated
+            && f.flags & 4096 != 0
+            && let Some(seat) = camera::Camera::at_receiver(
+                s.room_id(),
+                [f.yaw, f.pitch],
+                aspect,
+                f.zoom,
+                self.plane,
+            )
+        {
+            camera = seat;
+        } else if f.flags & 8 != 0 {
             camera.focus(
                 self.plane,
                 aspect,
@@ -331,8 +409,23 @@ impl Player {
                 if f.kind == 0 { 0.92 } else { 0.985 },
             );
         }
-        self.pass
-            .draw(s, [f.width, f.height], &camera, true, &[None; party::COUNT])
+        let extent = self.budget.extent(
+            f.time * 1000.,
+            [f.width, f.height],
+            camera.eye,
+            [f.yaw, f.pitch],
+            f.zoom,
+            f.rate > 0.,
+        );
+        self.last_camera = Some(camera.clone());
+        self.pass.draw(
+            s,
+            extent,
+            &camera,
+            true,
+            self.budget.moving,
+            &[None; party::COUNT],
+        )
     }
 }
 
@@ -364,7 +457,44 @@ mod metal {
         }
     }
 
+    // One idle room across the app. No playback session, view, layer, or
+    // decoder survives teardown. A different room still runs select().
+    static WARM: std::sync::Mutex<Option<Box<Player>>> = std::sync::Mutex::new(None);
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn bluefin_room_trim() {
+        let old = WARM.lock().ok().and_then(|mut slot| slot.take());
+        drop(old);
+    }
+
+    fn new_scene(zone: &str) -> Scene {
+        Scene {
+            bulbs: Default::default(),
+            frame: Frame::default(),
+            controls_changed: Cell::new(true),
+            spin: Cell::new(0.),
+            curve: Cell::new(true),
+            lines: Cell::new(true),
+            manhattan: Cell::new((i64::MIN, [0.; geometry::sky::WORDS])),
+            site: geometry::zone(zone),
+            start: 0.,
+            curtains: Default::default(),
+        }
+    }
+
     async unsafe fn create(layer: *mut c_void, path: &Path, zone: &str) -> Option<Player> {
+        let cached = WARM.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(mut player) = cached.filter(|p| p.path == path && !p.ctx.device_lost()) {
+            // SAFETY: create's caller retains the new layer until destroy.
+            let target = g::SurfaceTargetUnsafe::CoreAnimationLayer(layer);
+            if let Ok(surface) = unsafe { player.instance.create_surface_unsafe(target) }
+                && player.pass.attach(surface)
+            {
+                player.scene = new_scene(zone);
+                player.resumed = true;
+                return Some(*player);
+            }
+        }
         let source = std::fs::read(path.join("furnishings.bin")).ok()?;
         let kit = geometry::Kit::read(&source)?;
         let instance = g::Instance::new(g::InstanceDescriptor::new_without_display_handle());
@@ -401,18 +531,10 @@ mod metal {
             lost,
         };
         let pass = gpu::Pass::build(ctx.clone(), surface, &kit, &[]).await?;
-        let scene = Scene {
-            frame: Frame::default(),
-            controls_changed: Cell::new(true),
-            spin: Cell::new(0.),
-            curve: Cell::new(true),
-            lines: Cell::new(true),
-            manhattan: Cell::new((i64::MIN, [0.; geometry::sky::WORDS])),
-            site: geometry::zone(zone),
-            start: 0.,
-            curtains: Default::default(),
-        };
+        let scene = new_scene(zone);
         Some(Player {
+            instance,
+            resumed: false,
             ctx,
             pass,
             scene,
@@ -420,6 +542,8 @@ mod metal {
             source,
             current: None,
             plane: [0.; 5],
+            budget: Default::default(),
+            last_camera: None,
             last: -1.,
             surface_frame: None,
             lease: None,
@@ -441,6 +565,25 @@ mod metal {
         let zone = unsafe { CStr::from_ptr(zone) }.to_string_lossy();
         pollster::block_on(unsafe { create(layer, Path::new(path.as_ref()), &zone) })
             .map_or(std::ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
+    }
+
+    /// # Safety
+    /// Called on the serial render queue with a live player.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bluefin_room_seat_hit(player: *const Player, u: f32, v: f32) -> bool {
+        let Some(player) = (unsafe { player.as_ref() }) else {
+            return false;
+        };
+        let Some(camera) = player.last_camera.as_ref() else {
+            return false;
+        };
+        let s = &player.scene;
+        let close = s.frame.flags & 4096 != 0;
+        let hit = camera.device(s.room_id(), [u, v], player.plane, s.spin.get(), close);
+        matches!(
+            (close, hit),
+            (false, Some(camera::Target::Receiver(_))) | (true, Some(camera::Target::Television))
+        )
     }
 
     /// # Safety
@@ -522,6 +665,15 @@ mod metal {
                 p.ctx.queue.on_submitted_work_done(move || drop(last));
             }
             let _ = p.ctx.device.poll(g::PollType::wait_indefinitely());
+            if !p.ctx.device_lost() && p.current.is_some() {
+                p.surface_frame = None;
+                p.last_camera = None;
+                p.last = -1.;
+                p.pass.park();
+                if let Ok(mut slot) = WARM.lock() {
+                    *slot = Some(p);
+                }
+            }
         }
     }
 }
@@ -612,6 +764,30 @@ pub extern "C" fn bluefin_room_label(kind: u32) -> Label {
 mod tests {
     use super::*;
     #[test]
+    fn sd_transfers_use_presentation_aspect_without_resizing_the_metal_texture() {
+        use geometry::PictureFit::Original;
+        assert_eq!(std::mem::offset_of!(Frame, display_aspect), 220);
+        assert_eq!(std::mem::size_of::<Frame>(), 224);
+        for (height, sar) in [(480, 8. / 9.), (576, 16. / 15.)] {
+            let mut f = Frame {
+                video_w: 720,
+                video_h: height,
+                display_aspect: 720. * sar / height as f32,
+                ..Frame::default()
+            };
+            assert_eq!(Original.scale_aspect(f.picture_aspect()), [1., 1.]);
+            f.display_aspect = 16. / 9.;
+            let [u, v] = Original.scale_aspect(f.picture_aspect());
+            assert_eq!(u, 1.);
+            assert!((v - 4. / 3.).abs() < 1e-6);
+            for missing in [0., f32::NAN, -1.] {
+                f.display_aspect = missing;
+                assert_eq!(f.picture_aspect(), 720. / height as f32);
+            }
+            assert_eq!((f.video_w, f.video_h), (720, height));
+        }
+    }
+    #[test]
     fn every_selection_has_an_in_bounds_screen_and_shared_name() {
         for kind in 0..catalog::TELEVISIONS.len() as u32 {
             assert!(bluefin_room_label(kind).len > 0);
@@ -629,6 +805,42 @@ mod tests {
         }
     }
     #[test]
+    fn moving_to_the_tv_seat_keeps_the_receiver_powered() {
+        let mut scene = Scene {
+            bulbs: Default::default(),
+            frame: Frame {
+                time: 4.2,
+                rate: 1.,
+                ..Frame::default()
+            },
+            controls_changed: Cell::new(true),
+            spin: Cell::new(0.),
+            curve: Cell::new(true),
+            lines: Cell::new(true),
+            manhattan: Cell::new((i64::MIN, [0.; geometry::sky::WORDS])),
+            site: None,
+            start: 0.,
+            curtains: Default::default(),
+        };
+        for kind in catalog::TV_ORDER {
+            scene.frame.kind = kind as u32;
+            scene.frame.flags = 4096;
+            let power = scene.transport_state()[1];
+            let levels = scene.instruments();
+            assert_eq!(power, if kind == 2 { 0. } else { 1. });
+            scene.frame.flags = 0;
+            assert_eq!(scene.transport_state()[1], power);
+            assert_eq!(scene.instruments(), levels);
+            if !scene.theater() {
+                assert!(levels[0] + levels[1] > 0.);
+            }
+            scene.frame.rate = 0.;
+            assert_eq!(scene.transport_state()[1], power);
+            assert_eq!(&scene.instruments()[..2], &[0., 0.]);
+            scene.frame.rate = 1.;
+        }
+    }
+    #[test]
     fn room_shader_fits_apple_family_limits() {
         let shader = include_str!("../src/space/interior.wgsl");
         let outputs = shader
@@ -642,5 +854,46 @@ mod tests {
         for var in outputs.split("@location(").skip(1) {
             assert!(var.split(')').next().unwrap().parse::<u32>().unwrap() < limit);
         }
+    }
+}
+
+/// Produce only the device triangles, in the same local frame as the GPU pass.
+/// The live listener, world and reflection indices belong to different draws.
+#[cfg(test)]
+#[test]
+#[ignore = "exports offline lighting assets to BLUEFIN_DEVICES"]
+fn export_room_devices() {
+    let folder = PathBuf::from(std::env::var_os("BLUEFIN_DEVICES").unwrap());
+    std::fs::create_dir_all(&folder).unwrap();
+    let kit = geometry::Kit::read(include_bytes!("../assets/cabinets/furnishings.bin")).unwrap();
+    let tv = include_bytes!("../assets/cabinets/heritage.bin");
+    let mesh_len = u32::from_le_bytes(tv[4..8].try_into().unwrap()) as usize;
+    std::fs::write(folder.join("Heritage.webp"), &tv[8 + mesh_len..]).unwrap();
+    std::fs::write(folder.join("Atlas.webp"), kit.texture).unwrap();
+    std::fs::write(folder.join("Hardware.webp"), kit.hardware).unwrap();
+    // Export one assembled rig per interior, including the resident hi-fi.
+    for (screen, kind) in catalog::TV_ORDER
+        .iter()
+        .map(|&k| (true, k))
+        .chain([(false, 1)])
+    {
+        let id = geometry::era(screen, kind);
+        let ratio = match id {
+            0 | 1 => 4. / 3.,
+            4 => 4.50 / 2.28,
+            _ => 16. / 9.,
+        };
+        let mesh = geometry::Mesh::build(&kit, kind, screen, ratio, false, tv, id).unwrap();
+        let offset = |v: i32| usize::try_from(v).unwrap() * geometry::STRIDE;
+        let data = &mesh.data[offset(mesh.split)..offset(mesh.actor)];
+        assert!(!data.is_empty() && data.len() % (geometry::STRIDE * 3) == 0);
+        std::fs::write(
+            folder.join(format!(
+                "{id}-{}_{kind:02}.bfv",
+                if screen { "TV" } else { "Radio" }
+            )),
+            data,
+        )
+        .unwrap();
     }
 }

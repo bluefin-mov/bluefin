@@ -8,7 +8,21 @@ function sequential(operation) {
   return next;
 }
 const media = () => document.querySelector('#media');
-const status = text => {document.querySelector('#media-status').textContent=text;};
+// The static player owns one dismissible notice. Other hosts have a plain
+// status label. Never send retirement diagnostics to either surface.
+function feedback(kind, text = '') {
+  const transfer = media()?.__bluefinTransfer;
+  if (transfer?.feedback) transfer.feedback(kind);
+  else {
+    const label = document.querySelector('#media-status');
+    if (label) label.textContent = text;
+  }
+}
+export function mediaRevision() { return revision; }
+export function preparationFailed(mine) {
+  if (mine === revision && !media()?.__bluefinOutputOwner)
+    feedback('failed', 'Could not start playback. Try again.');
+}
 const owns = state => !!state && media().__bluefinOutputOwner === state.owner;
 async function mediaWorker() {
   const container = navigator.serviceWorker;
@@ -51,11 +65,13 @@ function stopLocal() {
   const video=media(),owned=owns(old);let failed=false;
   clearInterval(old.renew);
   if(owned){
+    video.onloadedmetadata=video.onended=video.onerror=video.onplaying=null;
     // Source removal cannot depend on a decoder's destructor succeeding.
     try {video.pause();} catch (_) {failed=true;}
     try {video.removeAttribute('src');} catch (_) {failed=true;}
     try {video.load();} catch (_) {failed=true;}
     try {old.hls?.destroy();} catch (_) {failed=true;}
+    if (old.remotePlayback !== undefined) video.disableRemotePlayback=old.remotePlayback;
     for(const track of [...video.querySelectorAll('track')]){try {track.remove();} catch (_) {failed=true;}}
     if(video.__bluefinOutputOwner===old.owner)delete video.__bluefinOutputOwner;
   }else{
@@ -63,29 +79,27 @@ function stopLocal() {
     // source buffers or sample its position on behalf of the previous owner.
     try {old.hls?.stopLoad();} catch (_) {failed=true;}
   }
-  if(failed&&owned)status('Local decoder cleanup reported an error; connection retirement is continuing.');
+  if(failed&&owned)console.warn('Local decoder cleanup was incomplete.');
   return old;
 }
 export function stopMedia(owner) {
   if(owner!==undefined&&owner!==null&&current?.owner!==owner){
     return retirements.get(owner)||Promise.reject(Error('The media retirement owner is unknown.'));
   }
-  const mine=++revision,old=stopLocal(),expectedOwner=media()?.__bluefinOutputOwner;
-  const result=sequential(async()=>{
-    await workerMessage({op:'clear'});
-    if(mine===revision&&expectedOwner===undefined&&media()?.__bluefinOutputOwner===undefined)
-      status('Playback stopped; media-worker cleanup acknowledged');
-  });
+  ++revision;
+  const old=stopLocal();
+  const result=sequential(()=>workerMessage({op:'clear'}));
   if(old)retirements.set(old.owner,result);
   return result;
 }
 export function startMedia(base,authorization,serialized,fixture,meshHandle) {
   const retirement=stopMedia(),mine=revision,expectedOwner=media().__bluefinOutputOwner;
   return sequential(async()=>{
-    const active=()=>{if(mine!==revision||media().__bluefinOutputOwner!==expectedOwner)throw Error('Media preparation was canceled');};
-    await retirement;
-    let registration=false,state=null;
+    let registration=false,retired=false,state=null;
+    const active=()=>{if(mine!==revision||media().__bluefinOutputOwner!==(state?.owner??expectedOwner))throw Error('Media preparation was canceled');};
     try{
+      await retirement;
+      retired=true;
       active();
       const plan=JSON.parse(serialized);
       registration=true;
@@ -93,20 +107,43 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
       active();
       state={owner:Object.freeze({revision:mine}),meshHandle,generation:ack.generation,loaded:false,eof:false,failed:false,error:null,hls:null,renew:null};
       const video=media();current=state;video.__bluefinOutputOwner=state.owner;
+      feedback('starting');
+      function fail(message) {
+        if(current!==state||!owns(state)||state.failed)return;
+        state.failed=true;state.error=message;feedback('failed',message);
+      }
+      if (meshHandle && video.__bluefinTransfer) video.__bluefinTransfer.generation=ack.generation;
       video.onloadedmetadata=()=>{if(current!==state||!owns(state))return;state.loaded=true;const start=Math.max(0,plan.selection.position-plan.offset);if(start&&Number.isFinite(video.duration))video.currentTime=start;};
       video.onended=()=>{if(current===state&&owns(state))state.eof=true;};
-      video.onerror=()=>{if(current===state&&owns(state)){state.failed=true;state.error='Media decoder failed or account access was denied';status(state.error);}};
+      video.onplaying=()=>{if(current===state&&owns(state))feedback('playing');};
+      video.onerror=()=>fail('Media decoder failed or account access was denied');
       state.renew=setInterval(()=>{workerMessage({op:'renew',generation:state.generation}).catch(()=>{
-        if(current!==state||!owns(state))return;state.failed=true;state.error='Media bridge lease expired';video.pause();
+        if(current!==state||!owns(state))return;fail('Media bridge lease expired');video.pause();
       });},15000);
-      if(plan.hls&&(!video.canPlayType('application/vnd.apple.mpegurl') || globalThis.bluefinUseHls?.(video))){
-        if (!globalThis.Hls && globalThis.bluefinLoadHls) {
-          await globalThis.bluefinLoadHls();
-          active();
-          if (current !== state || !owns(state)) return;
-        }
-        if(!globalThis.Hls?.isSupported())throw Error('This browser needs native HLS or MediaSource support');
-        state.hls=new Hls({enableWorker:false,maxBufferLength:20,maxMaxBufferLength:40,backBufferLength:10,maxBufferSize:32*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:10000,fragLoadingMaxRetry:1,manifestLoadingMaxRetry:1});
+      // Private segment requests need the controlled page's client ID. Keep
+      // them in the page on Safari too when MSE or Managed Media Source is
+      // available. Retain native HLS if the browser can't attach hls.js.
+      const nativeHls = plan.hls && video.canPlayType('application/vnd.apple.mpegurl');
+      const pairedVod = plan.hls && meshHandle && !plan.live && (
+        globalThis.bluefinCanLoadHls?.() ||
+        globalThis.ManagedMediaSource?.isTypeSupported?.('video/mp4; codecs="avc1.42E01E,mp4a.40.2"'));
+      let useHls = plan.hls && (!nativeHls || pairedVod || globalThis.bluefinUseHls?.(video));
+      if (useHls && !globalThis.Hls && globalThis.bluefinLoadHls) {
+        try { await globalThis.bluefinLoadHls(); }
+        catch (error) { if (!nativeHls) throw error; }
+        active();
+      }
+      if (useHls && !globalThis.Hls?.isSupported()) {
+        if (!nativeHls) throw Error('This browser needs native HLS or MediaSource support');
+        useHls = false;
+      }
+      if (useHls) {
+        // hls.js disables remote playback when attaching ManagedMediaSource.
+        state.remotePlayback = video.disableRemotePlayback;
+        // Ask for the resume fragment first. Waiting for fragment zero before
+        // seeking costs a full extra download on a paired library.
+        const startPosition = plan.live ? -1 : Math.max(0, plan.selection.position - plan.offset);
+        state.hls=new Hls({startPosition,enableWorker:false,maxBufferLength:20,maxMaxBufferLength:40,backBufferLength:10,maxBufferSize:32*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:90000,fragLoadingMaxRetry:1,manifestLoadingMaxRetry:1});
         // The playing fragment can lag several downloads behind the ABR
         // decision. Use its bytes and media duration, never network speed.
         state.hls.on(Hls.Events.FRAG_CHANGED,(_, {frag})=>{
@@ -123,22 +160,26 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
             bitrate:Number.isFinite(rate)&&rate>0?Math.round(rate):undefined
           };
         });
-        state.hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal&&current===state&&owns(state)){state.failed=true;state.error='HLS playback failed';status(state.error);}});
+        state.hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal)fail('HLS playback failed');});
         state.hls.loadSource(ack.route);state.hls.attachMedia(video);
       }else{video.src=ack.route;video.load();}
       if(!plan.selection.startPaused){
-        status('Prepared. Press Play if your browser blocks autoplay.');
-        video.play().catch(()=>{if(current===state&&owns(state))status('Prepared. Press Play to begin.');});
+        video.play().catch(error=>{
+          if(current!==state||!owns(state)||state.failed||!video.paused)return;
+          if(error.name==='NotAllowedError')feedback('blocked','Press Play to begin.');
+          else if(error.name!=='AbortError')fail('Playback could not start.');
+        });
       }
       return state.owner;
     }catch(error){
       if(state&&current===state)stopLocal();
+      preparationFailed(mine);
       // This operation still owns the serial lane, so clear the registration
       // before another source can be admitted. Never await a task queued behind it.
       if(registration){
         const cleared=workerMessage({op:'clear'});if(state)retirements.set(state.owner,cleared);
         try{await cleared;error.retired=true;}catch(_){/* Keep retirement unknown. */}
-      }else error.retired=true; // The initial retirement already acknowledged.
+      }else if(retired) error.retired=true;
       throw error;
     }
   });
@@ -152,17 +193,16 @@ export function sampleMedia(owner) {
 export function controlMedia(owner,kind,value) {
   if(current?.owner!==owner||!owns(current))throw Error('This media source no longer owns playback.');
   const video=media();
-  if(kind==='pause'){if(value)video.pause();else video.play().catch(()=>{if(current?.owner===owner)status('Press Play to resume');});}
+  if(kind==='pause'){if(value)video.pause();else video.play().catch(()=>{if(current?.owner===owner&&owns(current))feedback('blocked','Press Play to resume');});}
   if(kind==='seek'){if(!Number.isFinite(value)||value<0)throw Error('Invalid seek');video.currentTime=value;}
   if(kind==='volume')video.volume=Math.max(0,Math.min(1,value/100));
 }
 export function delay(ms){return new Promise(resolve=>setTimeout(resolve,ms));}
 addEventListener('pagehide',()=>{stopMedia().catch(()=>{});});
 export function interruptMedia() {
-  const retirement=stopMedia(),mine=revision;
-  retirement.catch(()=>{if(mine===revision&&media()?.__bluefinOutputOwner===undefined)status('Immediate media cancellation was not acknowledged; retirement is still pending');});
+  stopMedia().catch(()=>{});
 }
-addEventListener('bluefin-mesh-retired',event=>{if(current?.meshHandle===event.detail)stopMedia(current.owner).catch(()=>status('Device sign-out cleanup is still pending'));});
+addEventListener('bluefin-mesh-retired',event=>{if(current?.meshHandle===event.detail)stopMedia(current.owner).catch(()=>{});});
 
 // Standalone peer audio is already authorized by the Rust owner. The worker
 // receives only an opaque local handle, never a peer offer, URL or account.

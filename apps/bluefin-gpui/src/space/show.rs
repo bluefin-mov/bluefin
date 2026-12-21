@@ -121,6 +121,13 @@ impl Curtains {
     }
 }
 
+// With a pending video frame callback, currentTime can advance for many
+// display frames without the decoder presenting a different picture. Keep
+// the texture and its lighting in sync. Poll time only on fallback hosts.
+pub(super) fn picture_due(last: f64, now: f64, refresh: bool, waiting: bool) -> bool {
+    last < 0. || refresh || (!waiting && last != now)
+}
+
 // Weight a new decoded picture by elapsed playback time. Keep the same
 // light response at different refresh rates and discard history on seeks.
 pub(super) fn light_mix(last: f64, now: f64, paused: bool, rate: f64) -> f32 {
@@ -135,6 +142,17 @@ pub(super) fn light_mix(last: f64, now: f64, paused: bool, rate: f64) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn camera_motion_reuses_the_picture_until_the_decoder_advances() {
+        assert!(picture_due(-1., 0., false, true));
+        assert!(!picture_due(1., 1.016, false, true));
+        // A callback or paused seek can supply a picture at the same timestamp.
+        assert!(picture_due(1., 1., true, true));
+        assert!(picture_due(1., 1., true, false));
+        assert!(picture_due(1., 1.016, false, false));
+        assert!(!picture_due(1., 1., false, false));
+    }
+
     #[test]
     fn markers_override_estimates_and_seeking_reverses_the_cue() {
         for (t, cue) in [

@@ -5,7 +5,7 @@ use super::{RESPONSE_MAX, Result, err, text};
 use crate::native::{DeviceIdentity, RelayPolicy};
 use crate::{
     Error as MeshError, ServerAddress,
-    protocol::{Envelope, FinishRejectionReason, Request, Response},
+    protocol::{Envelope, FinishRejectionReason, Request, Response, ResponsePart},
 };
 use base64_022::{
     Engine as _,
@@ -1035,22 +1035,14 @@ async fn fetch_attempt_with_reuse(
         .map(|(_, v)| v.clone());
     let mut bytes = Vec::new();
     loop {
-        let frame: Value = connection.receive().await?;
-        if frame["version"] != 1 {
-            return Err(MeshError::InvalidMessage.into());
+        let frame: Envelope<ResponsePart> = connection.receive().await?;
+        let Some(chunk) = frame.into_chunk()? else {
+            break;
+        };
+        if bytes.len().saturating_add(chunk.len()) > response_limit {
+            return Err(MeshError::TooLarge.into());
         }
-        match frame["body"]["type"].as_str() {
-            Some("response_end") => break,
-            Some("response_chunk") => {
-                let chunk: Vec<u8> = serde_json::from_value(frame["body"]["bytes"].clone())
-                    .map_err(|_| MeshError::InvalidMessage)?;
-                if chunk.len() > 8192 || bytes.len().saturating_add(chunk.len()) > response_limit {
-                    return Err(MeshError::TooLarge.into());
-                }
-                bytes.extend(chunk);
-            }
-            _ => return Err(MeshError::InvalidMessage.into()),
-        }
+        bytes.extend(chunk);
     }
     lease.release();
     Ok(HttpResponse {

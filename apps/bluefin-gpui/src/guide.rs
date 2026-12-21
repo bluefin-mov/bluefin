@@ -72,9 +72,30 @@ fn projected_program(v: &Value) -> Option<Programme> {
 }
 
 impl Schedule {
+    /// Channel pages already carry the current broadcast. A wider window
+    /// replaces this preview as soon as that channel's listings arrive.
+    pub(super) fn seed_channel(&mut self, channel: &mut Item) {
+        if channel.kind == "TvChannel"
+            && let Some(raw) = channel.current_program.take()
+            && let Ok(item) = serde_json::from_value::<Item>(raw)
+            && item.channel_id == Some(channel.id)
+            && item.name.len() <= 4096
+            && item.overview.len() <= 65536
+            && let Some(program) = convert(&item)
+        {
+            self.rows
+                .entry(program.channel_id.clone())
+                .or_insert_with(|| vec![program]);
+        }
+    }
+
+    pub(super) fn page_loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn add_program(&mut self, input: &Value) {
         if let Some(program) = projected_program(input) {
-            if input["scheduled"] == true
+            if (input["scheduled"] == true || input["scheduled"] == "true")
                 && let Some(id) = program.id
             {
                 self.recorded.insert(id);
@@ -144,7 +165,9 @@ type Rows = HashMap<String, Vec<Programme>>;
 async fn window(s: Session, channels: Vec<Uuid>, start: i64, end: i64) -> Result<Rows, String> {
     let mut rows = Rows::new();
     let mut seen = HashSet::new();
-    for chunk in channels.chunks(60) {
+    // Keep the encoded request and the response inside the protocol bounds.
+    const PAGE: usize = 180;
+    for chunk in channels.chunks(18) {
         let names = chunk
             .iter()
             .map(Uuid::to_string)
@@ -160,7 +183,7 @@ async fn window(s: Session, channels: Vec<Uuid>, start: i64, end: i64) -> Result
                 ("MinEndDate", utc(start)),
                 ("MaxStartDate", utc(end)),
                 ("Fields", "Overview".into()),
-                ("Limit", "250".into()),
+                ("Limit", PAGE.to_string()),
                 ("StartIndex", next.to_string()),
             ];
             let value =
@@ -183,7 +206,7 @@ async fn window(s: Session, channels: Vec<Uuid>, start: i64, end: i64) -> Result
             next += count;
             if seen.len() == previous
                 || count == 0
-                || total.map_or(count < 250, |n| n <= next as u64)
+                || total.map_or(count < PAGE, |n| n <= next as u64)
             {
                 break;
             }
@@ -198,6 +221,8 @@ async fn window(s: Session, channels: Vec<Uuid>, start: i64, end: i64) -> Result
 #[derive(Default)]
 pub(super) struct Schedule {
     channels: Vec<Uuid>,
+    requested: usize,
+    completed: usize,
     range: Range<i64>,
     rows: Rows,
     pending: Option<Job<(Rows, HashSet<Uuid>)>>,
@@ -214,6 +239,8 @@ impl Schedule {
     pub fn clear_rows(&mut self) {
         self.pending = None;
         self.channels.clear();
+        self.requested = 0;
+        self.completed = 0;
         self.rows.clear();
         self.error.clear();
         // A submitted recording or favorite mutation belongs to the session,
@@ -229,70 +256,82 @@ impl Schedule {
         if channels.is_empty() {
             return;
         }
-        if self.channels != channels
-            || start < self.range.start
+        let reset = start < self.range.start
             || start + 4 * STEP > self.range.end
-        {
-            self.channels = channels;
-            if let Some(session) = s {
-                self.range = (start - 2 * STEP)..(start + 8 * STEP);
-                let load = window(
-                    session.clone(),
-                    self.channels.clone(),
-                    self.range.start,
-                    self.range.end,
-                );
-                self.pending = Some(instance::run(
-                    async move { Ok((load.await?, HashSet::new())) },
-                ));
-            } else {
-                self.range = (start - STEP)..(start + 5 * STEP);
-                let keys = self.channels.clone();
-                let beginning = self.range.start;
-                self.pending = Some(instance::run(async move {
-                    let mut rows = Rows::new();
-                    let mut scheduled = HashSet::new();
-                    for group in keys.chunks(48) {
-                        let ids: Vec<_> = group.iter().map(Uuid::to_string).collect();
-                        let reply = attached::request(
-                            serde_json::json!({"op":"guide","channels":ids,"start":beginning}),
-                        )
-                        .await?;
-                        for value in reply["programs"].as_array().ok_or("No schedule")? {
-                            if let Some(row) = projected_program(value)
-                                && ids.contains(&row.channel_id)
+            || !channels.starts_with(&self.channels);
+        if !self.channels.is_empty() && (reset || (s.is_none() && self.channels != channels)) {
+            self.clear_rows();
+        }
+        self.channels = channels;
+        if s.is_some() && self.requested == 0 {
+            // At most four half-hour slots fit, even on a television.
+            self.range = (start - STEP)..(start + 5 * STEP);
+        }
+        if s.is_none() && self.requested == 0 {
+            self.requested = self.channels.len();
+            self.range = (start - STEP)..(start + 5 * STEP);
+            let keys = self.channels.clone();
+            let beginning = self.range.start;
+            self.pending = Some(instance::run(async move {
+                let mut rows = Rows::new();
+                let mut scheduled = HashSet::new();
+                for group in keys.chunks(48) {
+                    let ids: Vec<_> = group.iter().map(Uuid::to_string).collect();
+                    let reply = attached::request(
+                        serde_json::json!({"op":"guide","channels":ids,"start":beginning}),
+                    )
+                    .await?;
+                    for value in reply["programs"].as_array().ok_or("No schedule")? {
+                        if let Some(row) = projected_program(value)
+                            && ids.contains(&row.channel_id)
+                        {
+                            if value["scheduled"] == true
+                                && let Some(id) = row.id
                             {
-                                if value["scheduled"] == true
-                                    && let Some(id) = row.id
-                                {
-                                    scheduled.insert(id);
-                                }
-                                rows.entry(row.channel_id.clone()).or_default().push(row);
+                                scheduled.insert(id);
                             }
+                            rows.entry(row.channel_id.clone()).or_default().push(row);
                         }
                     }
-                    for group in rows.values_mut() {
-                        group.sort_by_key(|p| stamp(&p.start));
-                    }
-                    Ok((rows, scheduled))
-                }));
-            }
-            self.error.clear();
+                }
+                for group in rows.values_mut() {
+                    group.sort_by_key(|p| stamp(&p.start));
+                }
+                Ok((rows, scheduled))
+            }));
         }
         if let Some(job) = &mut self.pending {
             job.notify_on_completion(cx);
             if let Some(reply) = job.poll() {
                 self.pending = None;
+                self.completed = self.requested;
                 match reply {
                     Ok((rows, scheduled)) => {
-                        self.rows = rows;
+                        self.rows.extend(rows);
                         self.recorded.extend(scheduled);
                     }
-                    Err(_) => {
-                        self.error = "Couldn’t load this schedule. Select Refresh to retry.".into()
-                    }
+                    Err(_) => self.error = "Some listings unavailable. Refresh to retry.".into(),
                 }
             }
+        }
+        // Publish the first screen independently. Paged channel appends
+        // keep completed rows and never restart a request in flight.
+        if let Some(session) = s
+            && self.pending.is_none()
+            && self.requested < self.channels.len()
+        {
+            let count = if self.requested == 0 { 10 } else { 18 };
+            let end = (self.requested + count).min(self.channels.len());
+            let load = window(
+                session.clone(),
+                self.channels[self.requested..end].to_vec(),
+                self.range.start,
+                self.range.end,
+            );
+            self.requested = end;
+            let mut job = instance::run(async move { Ok((load.await?, HashSet::new())) });
+            job.notify_on_completion(cx);
+            self.pending = Some(job);
         }
     }
 }
@@ -313,6 +352,7 @@ impl Library {
         self.schedule.action = None;
         self.schedule.message = match result {
             Ok(Change::Favorite(id, on)) => {
+                self.invalidate_channels();
                 if let Some(item) = self.objects.get_mut(&id) {
                     item.user_data.get_or_insert_default().is_favorite = on;
                 }
@@ -609,6 +649,12 @@ impl Bluefin {
         }
     }
     fn channels(&self) -> impl Iterator<Item = &Tile> {
+        // Do not put public stations under the pointer and then replace
+        // them with a different lineup while the first owned page arrives.
+        let awaiting_owned = self.guide.genre.is_none()
+            && [&self.library, &self.on_device]
+                .iter()
+                .any(|lib| lib.session.is_some() && lib.busy() && lib.rows.is_empty());
         // Leave owned stations first. The optional directory has a curated
         // lineup, while the two built-in EC feeds often run only during events.
         self.live_channels()
@@ -618,6 +664,9 @@ impl Bluefin {
                     .iter()
                     .filter(|t| t.source == "public-live" && t.category == "Television"),
             )
+            .filter(move |t| {
+                !awaiting_owned || matches!(t.source.as_str(), DEVICE | LIBRARY | attached::SOURCE)
+            })
             .filter(|t| {
                 t.source == "iptv-org"
                     || (self.guide.genre.is_none() && catalog::matches(t, Shelf::Live, &self.query)
@@ -702,9 +751,25 @@ impl Bluefin {
                 .and_then(|p| stamp(&p.start))
                 .is_some_and(|a| a > Utc::now().timestamp())
     }
+    pub(super) fn recording_allowed(&self, t: &Tile) -> bool {
+        t.shelf != Shelf::Sports
+            || (t.source == attached::SOURCE && t.plan["canRecord"] == true)
+            || self
+                .owner(&t.source)
+                .is_some_and(|lib| lib.recording == Some(true))
+    }
+    pub(super) fn recording_scheduled(&self, t: &Tile) -> bool {
+        let schedule = if t.source == attached::SOURCE {
+            Some(&self.attached.schedule)
+        } else {
+            self.owner(&t.source).map(|lib| &lib.schedule)
+        };
+        schedule.is_some_and(|s| Uuid::parse_str(&t.id).is_ok_and(|id| s.recorded.contains(&id)))
+    }
     pub(super) fn record_detail(&mut self) {
         if let Some(t) = self.detail.clone()
             && self.future_show(&t)
+            && self.recording_allowed(&t)
         {
             if t.source == attached::SOURCE {
                 self.attached.record(&t.id);
@@ -734,6 +799,9 @@ impl Bluefin {
             return bar.child(
                 "This listing is no longer upcoming. Check Live TV for the current schedule.",
             );
+        }
+        if !self.recording_allowed(t) {
+            return bar.child("Check this channel again when coverage begins.");
         }
         if schedule.action.is_none() {
             bar = bar.child(
@@ -948,6 +1016,91 @@ mod tests {
             defaults[key] = old;
         }
     }
+    #[test]
+    fn current_broadcast_previews_are_scoped_and_do_not_replace_a_full_window() {
+        let id = Uuid::new_v4();
+        let station = |owner, title| {
+            serde_json::from_value::<Item>(json!({
+                "Id": id, "Type":"TvChannel", "CurrentProgram":{
+                    "Id":Uuid::new_v4(), "Name":title, "Type":"Program", "ChannelId":owner,
+                    "StartDate":utc(3600), "EndDate":utc(5400)
+                }
+            }))
+            .unwrap()
+        };
+        let mut schedule = Schedule::default();
+        schedule.seed_channel(&mut station(Uuid::new_v4(), "Unrelated"));
+        assert!(schedule.rows.is_empty());
+        let mut channel = station(id, "Live now");
+        assert!(
+            serde_json::to_value(&channel)
+                .unwrap()
+                .get("CurrentProgram")
+                .is_none()
+        );
+        schedule.seed_channel(&mut channel);
+        schedule.seed_channel(&mut station(id, "Older preview"));
+        assert_eq!(schedule.rows[&id.to_string()][0].title, "Live now");
+        schedule.clear_rows();
+        assert!(schedule.rows.is_empty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn guide_reads_large_windows_through_the_bounded_protocol() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let session = Session {
+            base: url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap(),
+            user: Uuid::new_v4(),
+            token: "guide-fixture".into(),
+        };
+        let channel = Uuid::new_v4();
+        let server = std::thread::spawn(move || {
+            // A provider may enforce a smaller page size than we request.
+            for first in [0, 125, 250] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert!(request.starts_with("GET /LiveTv/Programs?"));
+                assert!(request.contains("Limit=180"));
+                assert!(
+                    request.contains(&format!("StartIndex={first}&"))
+                        || request.contains(&format!("StartIndex={first} "))
+                );
+                while request != "\r\n" {
+                    request.clear();
+                    assert!(reader.read_line(&mut request).unwrap() > 0);
+                }
+                let page: Vec<_> = (first..(first + 125).min(251))
+                    .map(|n| {
+                        json!({
+                            "Id": Uuid::new_v4(), "ChannelId": channel,
+                            "Name": format!("Programme {n}"), "Type": "Program",
+                            "StartDate": utc(n * 60), "EndDate": utc(n * 60 + 60)
+                        })
+                    })
+                    .collect();
+                let body = json!({"Items":page,"TotalRecordCount":251}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+        let job = instance::run(window(session, vec![channel], 0, 5 * 3600));
+        for _ in 0..500 {
+            if let Some(result) = job.poll() {
+                let rows = result.unwrap();
+                let row = &rows[&channel.to_string()];
+                assert_eq!(row.len(), 251);
+                assert_eq!(row.last().unwrap().title, "Programme 250");
+                server.join().unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("Timed out waiting for the schedule");
+    }
+
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn guide_uses_authenticated_windows_and_submits_one_confirmed_timer() {

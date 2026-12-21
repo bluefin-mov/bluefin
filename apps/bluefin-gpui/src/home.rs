@@ -10,6 +10,8 @@ pub(super) struct Home {
     pub opened: Vec<Tile>,
     pub online: requests::HomePicks,
     pub shortcuts: ScrollHandle,
+    #[cfg(all(target_family = "wasm", feature = "static-site", not(test)))]
+    pub waiting_for_library: Option<bool>,
 }
 
 impl Home {
@@ -156,6 +158,31 @@ fn mix<'a>(rows: Vec<&'a Tile>, turn: usize, prefix: usize, out: &mut Vec<&'a Ti
 }
 
 impl Bluefin {
+    // Give saved peers the first use of a slow connection. Bound this
+    // wait so a sleeping library never blocks automatic public discovery.
+    #[cfg(all(target_family = "wasm", feature = "static-site", not(test)))]
+    pub(super) fn defer_discovery(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.home.waiting_for_library.is_none() {
+            let saved = host::restore_connect() && self.library.rows.is_empty();
+            self.home.waiting_for_library = Some(saved);
+            if saved {
+                let deadline = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(8));
+                cx.spawn(async move |this, cx| {
+                    deadline.await;
+                    let _ = this.update(cx, |ui, cx| {
+                        ui.home.waiting_for_library = Some(false);
+                        ui.changed(cx);
+                    });
+                })
+                .detach();
+            }
+        }
+        self.home.waiting_for_library == Some(true) && self.library.rows.is_empty()
+    }
+
+
     pub(super) fn home_root(&self) -> bool {
         self.shelf == Shelf::Home
             && self.parent.is_none()
@@ -226,7 +253,9 @@ impl Bluefin {
                 links.push(t);
             }
         }
-        recent.sort_by_key(|(rank, _)| *rank);
+        // A saved position on a sample film should not displace the
+        // connected library's Resume shelf when it arrives from a peer.
+        recent.sort_by_key(|(rank, t)| (!self.library_member(t), *rank));
         rows.extend(recent.into_iter().map(|(_, t)| t));
         mix(owned, self.feature_index, usize::MAX, rows);
         // Bring new public picks into the spotlight without moving a saved
@@ -298,6 +327,9 @@ impl Bluefin {
             };
             (section, kind)
         });
+        // A large library can have thousands of items but only a few
+        // distinct shelf names. Allocate a title only when a group is born.
+        let mut mine: Vec<(Shelf, usize)> = Vec::new();
         for (owned, list) in [(true, personal), (false, public)] {
             for t in list {
                 if owned
@@ -306,8 +338,9 @@ impl Bluefin {
                 {
                     continue;
                 }
+                let generated;
                 let title = if !owned {
-                    public_group(t).to_owned()
+                    public_group(t)
                 } else if matches!(
                     t.source.as_str(),
                     instance::LIBRARY | instance::DEVICE | attached::SOURCE
@@ -317,16 +350,26 @@ impl Bluefin {
                         "" | "Your library" | "Library" | "My Library"
                     )
                 {
-                    t.source_title.clone()
+                    t.source_title.as_str()
                 } else if t.shelf == Shelf::Podcasts {
-                    "Following".into()
+                    "Following"
                 } else {
-                    format!("My {}", t.shelf.title())
+                    if let Some((_, i)) = mine.iter().find(|(s, _)| *s == t.shelf) {
+                        groups[*i].1.push(t);
+                        continue;
+                    }
+                    generated = format!("My {}", t.shelf.title());
+                    let index = groups
+                        .iter()
+                        .position(|(s, _)| s == &generated)
+                        .unwrap_or(groups.len());
+                    mine.push((t.shelf, index));
+                    &generated
                 };
-                if let Some((_, row)) = groups.iter_mut().find(|(name, _)| name == &title) {
+                if let Some((_, row)) = groups.iter_mut().find(|(name, _)| name == title) {
                     row.push(t);
                 } else {
-                    groups.push((title, vec![t]));
+                    groups.push((title.to_owned(), vec![t]));
                 }
             }
         }

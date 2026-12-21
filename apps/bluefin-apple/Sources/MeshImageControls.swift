@@ -31,7 +31,7 @@ struct MeshDocumentPicker: UIViewControllerRepresentable {
     let selected: (Result<Data, Error>) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(selected: selected) }
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.png, .jpeg], asCopy: false)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.png, .jpeg, .heic, .heif], asCopy: false)
         picker.allowsMultipleSelection = false
         picker.delegate = context.coordinator
         return picker
@@ -203,10 +203,10 @@ struct MeshPhotoPicker: UIViewControllerRepresentable {
             guard let provider = results.first?.itemProvider else {
                 selected(.failure(CancellationError())); return
             }
-            let type = provider.hasItemConformingToTypeIdentifier(UTType.png.identifier)
-                ? UTType.png.identifier : UTType.jpeg.identifier
-            guard provider.hasItemConformingToTypeIdentifier(type) else {
-                selected(.failure(BluefinError.message("Choose a PNG or JPEG invitation image."))); return
+            guard let type = [UTType.png, .jpeg, .heic, .heif].map(\.identifier).first(where: {
+                provider.hasItemConformingToTypeIdentifier($0)
+            }) else {
+                selected(.failure(BluefinError.message("Choose a QR photo or screenshot."))); return
             }
             provider.loadFileRepresentation(forTypeIdentifier: type) { [selected] url, error in
                 let result: Result<Data, Error>

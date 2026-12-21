@@ -26,6 +26,23 @@ class DeviceLibraryHandoffsTest {
             return MeshRecord(expectedRevision + 1, journal, session).also { value = it }
         }
     }
+    @Test fun automaticSharingIsAccountScopedAndDoesNotRegrantWithdrawnLinks() {
+        val store = Store()
+        val handoffs = DeviceLibraryHandoffs(store)
+        val existing = listOf(peer)
+        assertFalse(handoffs.sharing(scope, existing).first)
+        handoffs.share(scope, existing, true)
+        val saved = DeviceLibraryHandoffs(store)
+        assertEquals(true to setOf(peer), saved.sharing(scope, existing))
+        assertFalse(saved.sharing("other", existing).first)
+        saved.cancelPeer(peer)
+        saved.share(scope, existing, true)
+        assertTrue(saved.sharing(scope, existing).second.isEmpty())
+        saved.share(scope, existing, null)
+        saved.share(scope, existing, false)
+        assertEquals(false to setOf(peer), saved.sharing(scope, existing))
+    }
+
     @Test fun restartPreservesOriginalScopeAndNeverGrantsTheNewCurrentAccount() {
         val store = Store()
         val first = DeviceLibraryHandoffs(store)

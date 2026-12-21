@@ -37,6 +37,10 @@ import WebKit
         XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.sports.v1", "[]"))
         XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.navigation.v1", #"["https://example.com"]"#))
         XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.topBar", "yes"))
+        for mode in ["auto", "on", "off"] {
+            XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.rooms", mode))
+        }
+        XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.rooms", "invalid"))
         XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.captions.v1", "on"))
         XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.captions.v1", "off"))
         XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.captions.v1", "[]"))
@@ -70,6 +74,10 @@ import WebKit
 
     func testAvailabilityLinksAreLimitedToTitlePagesAndExplicitSearches() throws {
         for address in [
+            "https://www.nfl.com/ways-to-watch",
+            "https://www.espn.com/nfl/game/_/gameId/123/teams",
+            "https://www.espn.com/golf/leaderboard?tournamentId=123",
+            "https://www.foxsports.com/live",
             "https://www.themoviedb.org/movie/603/watch?locale=GB",
             "https://www.themoviedb.org/tv/42/watch",
             "https://tv.apple.com/movie/umc.cmc.af8k9kcq9r1s1qmmdxpq4itn",
@@ -92,6 +100,9 @@ import WebKit
             XCTAssertFalse(GPUIWebSession.permitsPublisher(try XCTUnwrap(URL(string: address + "&token=abc"))))
         }
         for address in [
+            "https://www.espn.com.example.org/nfl/game/_/gameId/123",
+            "https://www.espn.com/nfl/game/_/gameId/123?token=abc",
+            "https://www.nfl.com/ways-to-watch?zip=12345",
             "https://www.themoviedb.org/movie/0/watch",
             "https://www.themoviedb.org/tv/42/watch?locale=uk",
             "https://tv.apple.com/search?term=Test&next=abc",
@@ -268,6 +279,41 @@ import WebKit
         }
     }
 
+    func testEmbeddedMenuAfterKeyboardDismissalUsesTheRestoredCanvas() async throws {
+        try XCTSkipUnless(GPUIWebSession.isBundled, "Stage GPUI to exercise touch input")
+        try await withBundledApp(session()) { view in
+            let result = try await view.callAsyncJavaScript("""
+                const canvas = document.querySelector('canvas')
+                const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+                await frame()
+                const bounds = canvas.getBoundingClientRect()
+                // Reproduce the stale home indicator deduction measured in iOS WebKit.
+                // SwiftUI already restored the canvas and the layout viewport.
+                const stale = document.documentElement.clientHeight - 34
+                Object.defineProperty(visualViewport, 'height', {value:stale, configurable:true})
+                visualViewport.dispatchEvent(new Event('resize'))
+                await frame()
+                await frame()
+                if (visualViewport.height !== stale) throw Error('Viewport override failed')
+                for (const type of ['pointerdown','pointerup']) {
+                    canvas.dispatchEvent(new PointerEvent(type, {
+                        pointerType:'touch', isPrimary:true, pointerId:22, bubbles:true, cancelable:true,
+                        clientX:bounds.right-46, clientY:bounds.bottom-24,
+                        button:0, buttons:type === 'pointerup' ? 0 : 1
+                    }))
+                }
+                await frame()
+                // A hit on the bottom of More enables reordering. A stale viewport
+                // would place this point outside the visible application entirely.
+                document.querySelector('textarea').dispatchEvent(new KeyboardEvent('keydown', {
+                    key:'ArrowDown', code:'ArrowDown', altKey:true, bubbles:true, cancelable:true
+                }))
+                return JSON.parse(localStorage.getItem('bluefin.gpui.navigation.v1'))?.slice(0,2) ?? []
+                """, arguments: [:], in: nil, contentWorld: .page)
+            XCTAssertEqual(result as? [String], ["Movies", "Home"])
+        }
+    }
+
     private func withBundledApp(_ session: GPUIWebSession, check: (WKWebView) async throws -> Void) async throws {
         let view = session.makeView()
         let window = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -308,14 +354,19 @@ extension GPUIWebHostTests {
         try await withBundledApp(host) { view in
             for _ in 0..<40 where library.projectedItemCount == 0 { try await Task.sleep(nanoseconds:50_000_000) }
             XCTAssertEqual(library.projectedItemCount,1,"The Rust renderer never requested native Home")
+            // WebKit can treat native script evaluation as activation. Model a
+            // passive page in the same isolated world as the input check.
+            _ = try await view.callAsyncJavaScript("""
+                Object.defineProperty(navigator, 'userActivation', { value: { isActive: false } })
+                """, arguments: [:], in: nil, contentWorld: .defaultClient)
             let result = try await view.callAsyncJavaScript("""
                 let reply = await window.webkit.messageHandlers.bluefinPage.postMessage(JSON.stringify({op:'page',shelf:'Home',start:0,query:''}))
                 let card = JSON.parse(reply).items[0]
-                if (card.title !== 'Library story' || reply.includes('private')) return false
-                try { await window.webkit.messageHandlers.bluefinPage.postMessage(JSON.stringify({op:'play',key:card.key})); return false }
-                catch { return true }
+                const denied = JSON.parse(await window.webkit.messageHandlers.bluefinPage.postMessage(
+                    JSON.stringify({op:'play',key:card.key})))
+                return [card.title, String(reply.includes('private')), String(denied.playing), denied.reason || 'none']
                 """,arguments:[:],in:nil,contentWorld:.page)
-            XCTAssertEqual(result as? Bool,true)
+            XCTAssertEqual(result as? [String],["Library story","false","false","input"])
         }
     }
     #endif

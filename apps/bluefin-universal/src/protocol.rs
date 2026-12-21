@@ -504,8 +504,16 @@ pub struct Item {
     pub end_date: Option<String>,
     #[serde(default)]
     pub channel_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_sports: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_title: Option<String>,
     #[serde(default)]
     pub channel_id: Option<Uuid>,
+    // Optional guide metadata must not invalidate a whole channel page.
+    // The guide validates this independently and never saves it in Home.
+    #[serde(default, skip_serializing)]
+    pub current_program: Option<Value>,
     #[serde(default)]
     pub run_time_ticks: Option<u64>,
     #[serde(default)]
@@ -821,10 +829,35 @@ pub async fn artwork(session: &Session, id: Uuid, backdrop: bool) -> Result<Vec<
         .await
         .map_err(|error| error.to_string())
 }
+/// Thumbnail requests should not compete with the library for full-size backdrops.
+pub async fn card_artwork(
+    session: &Session,
+    id: Uuid,
+    wide: bool,
+    poster: bool,
+) -> Result<Vec<u8>> {
+    if !cfg!(target_arch = "wasm32") || !crate::mesh::is_mesh(&session.token) {
+        return artwork(session, id, wide).await;
+    }
+    let kind = if wide {
+        ImageKind::CardWide
+    } else if poster {
+        ImageKind::Poster
+    } else {
+        ImageKind::Card
+    };
+    image_bytes(session, id, kind)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 // A closed set of same-library image paths, shared by native and web
 // transports. Title artwork must preserve transparency end to end.
 #[derive(Clone, Copy)]
 pub(crate) enum ImageKind {
+    Poster,
+    Card,
+    CardWide,
     Primary,
     Backdrop,
     Feature,
@@ -834,18 +867,25 @@ pub(crate) enum ImageKind {
 impl ImageKind {
     pub(crate) fn url(self, base: &Url, id: Uuid) -> Result<Url> {
         let (name, width, format) = match self {
+            Self::Poster => ("Primary", "256", "jpg"),
+            Self::Card => ("Primary", "384", "jpg"),
+            Self::CardWide => ("Backdrop", "480", "jpg"),
             Self::Primary => ("Primary", "400", "jpg"),
             Self::Backdrop => ("Backdrop", "1200", "jpg"),
             Self::Feature => ("Backdrop", "1920", "jpg"),
             Self::Thumb => ("Thumb", "1920", "jpg"),
             Self::Logo => ("Logo", "800", "png"),
         };
+        let quality = match self {
+            Self::Poster | Self::Card | Self::CardWide => "74",
+            _ => "85",
+        };
         api_url(
             base,
             &format!("Items/{}/Images/{name}", id.simple()),
             &[
                 ("maxWidth", width.into()),
-                ("quality", "85".into()),
+                ("quality", quality.into()),
                 ("format", format.into()),
             ],
         )

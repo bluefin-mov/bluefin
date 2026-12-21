@@ -2,6 +2,7 @@ use super::*;
 use web_sys::{WebGl2RenderingContext as Gl, WebGlProgram, WebGlTexture, WebGlUniformLocation};
 
 struct GlPass {
+    bank: geometry::fixtures::Bank,
     gl: Gl,
     program: WebGlProgram,
     integrator: WebGlProgram,
@@ -13,6 +14,8 @@ struct GlPass {
     elements: web_sys::WebGlBuffer,
     indices: i32,
     mirror_start: i32,
+    plan: geometry::DrawPlan,
+    pending: std::collections::VecDeque<web_sys::WebGlSync>,
 }
 enum Driver {
     Gl(GlPass),
@@ -145,6 +148,7 @@ impl Layout {
 
 pub struct Renderer {
     driver: Driver,
+    budget: camera::FrameBudget,
     set: Option<(usize, u32, bool)>,
     split: i32,
     count: i32,
@@ -206,7 +210,6 @@ pub(super) fn pixels(
 ) -> Result<image::RgbaImage, JsValue> {
     Ok(match unit {
         0 => webp(kit.texture)?,
-        6 => webp(kit.irradiance)?,
         7 => webp(kit.timber)?,
         8 => webp(kit.hardware)?,
         1 => webp(kit.weave)?,
@@ -312,6 +315,10 @@ impl GlPass {
             "view",
             "eye",
             "lamp",
+            "bulbs[0]",
+            "sourceDiscs[0]",
+            "sourcePower[0]",
+            "pendantLight",
             "spin",
             "feet",
             "aperture",
@@ -319,6 +326,9 @@ impl GlPass {
             "stripBox",
             "phosphor[0]",
             "amplitude",
+            "receiver",
+            "rack",
+            "deckState",
             "daylight",
             "solar",
             "luna",
@@ -346,6 +356,7 @@ impl GlPass {
             "curved",
             "finishId",
             "rasterScale",
+            "shutdown",
             "auditorium",
         ]
         .into_iter()
@@ -436,6 +447,12 @@ impl GlPass {
         };
         let lights = light_target(11, "zones", 12, 5)?;
         let radiance = light_target(12, "screenMap", 96, 64)?;
+        let probe = gl.create_texture().ok_or("radiance atlas")?;
+        gl.active_texture(Gl::TEXTURE0 + 13);
+        gl.bind_texture(Gl::TEXTURE_2D, Some(&probe));
+        gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
+        gl.uniform1i(gl.get_uniform_location(&program, "roomProbe").as_ref(), 13);
+        textures.push(probe);
         gl.active_texture(Gl::TEXTURE4);
         let elements = gl.create_buffer().ok_or("index buffer")?;
         gl.bind_buffer(Gl::ELEMENT_ARRAY_BUFFER, Some(&elements));
@@ -469,6 +486,7 @@ impl GlPass {
         gl.enable(Gl::DEPTH_TEST);
         gl.depth_func(Gl::LEQUAL);
         Ok(Self {
+            bank: Default::default(),
             gl,
             program,
             integrator,
@@ -480,6 +498,8 @@ impl GlPass {
             elements,
             indices: 0,
             mirror_start: 0,
+            plan: Default::default(),
+            pending: Default::default(),
         })
     }
 }
@@ -509,6 +529,7 @@ impl Renderer {
     fn create(driver: Driver, source: Vec<u8>, tv: Vec<u8>) -> Self {
         Self {
             driver,
+            budget: Default::default(),
             set: None,
             split: 0,
             count: 0,
@@ -553,9 +574,17 @@ impl Renderer {
             }
             self.tv = model;
         }
-        if !self.replace_texture(5, &assets.plate)
-            || assets.still.is_some_and(|b| !self.replace_texture(10, &b))
-        {
+        if !self.replace_texture(5, &assets.plate) {
+            return false;
+        }
+        // Texture unit 10 alternates between cloth and close-up optics. Never
+        // retain a previous room's texture on a missing or corrupt download.
+        let surface = assets
+            .still
+            .as_deref()
+            .and_then(|bytes| webp(bytes).ok())
+            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+        if !self.upload_pixels(10, &surface) {
             return false;
         }
         if let Some(bytes) = assets.sky {
@@ -568,6 +597,16 @@ impl Renderer {
             if !self.upload_pixels(9, &pixels) {
                 return false;
             }
+        }
+        // Never show the previous room's illumination while offline.
+        let probe = assets
+            .radiance
+            .as_deref()
+            .and_then(|bytes| webp(bytes).ok())
+            .filter(|img| img.dimensions() == (976, 820))
+            .unwrap_or_else(|| image::RgbaImage::new(1, 1));
+        if !self.upload_pixels(13, &probe) {
+            return false;
         }
         self.wall = Some(id);
         true
@@ -601,7 +640,7 @@ impl Renderer {
                 Some(img.as_raw()),
             )
             .is_ok();
-        if ok {
+        if ok && unit != 13 {
             gl.generate_mipmap(Gl::TEXTURE_2D);
         }
         gl.active_texture(Gl::TEXTURE4);
@@ -611,6 +650,33 @@ impl Renderer {
     // already changed. Keep the picture and the light field in lockstep.
     pub(super) fn refresh_picture(&mut self) {
         self.refresh_picture = true;
+    }
+    pub fn busy(&mut self) -> bool {
+        let busy = match &mut self.driver {
+            Driver::Gpu(gpu) => gpu.busy(),
+            Driver::Gl(p) => {
+                // Poll at most two fences, without waiting on the UI thread.
+                // Discard failed fences too, e.g. following context loss.
+                while let Some(sync) = p.pending.front() {
+                    if p.gl.client_wait_sync_with_u32(sync, 0, 0) == Gl::TIMEOUT_EXPIRED {
+                        break;
+                    }
+                    p.gl.delete_sync(Some(sync));
+                    p.pending.pop_front();
+                }
+                p.pending.len() >= 2
+            }
+        };
+        if busy {
+            self.budget.saturated(motion::now());
+        }
+        busy
+    }
+    pub fn needs_refine(&self) -> bool {
+        self.budget.needs_refine(motion::now())
+    }
+    pub fn settling(&self) -> bool {
+        self.budget.moving
     }
     pub fn needs_frame(&self, s: &Scene) -> bool {
         if self.moving {
@@ -683,6 +749,8 @@ impl Renderer {
             && let Some(mut kit) = geometry::Kit::read(&self.source)
         {
             kit.bay = self.bay.as_deref();
+            let profiles = s.profiles.borrow();
+            kit.fixtures = profiles.as_deref();
             let Some(mesh) =
                 geometry::Mesh::build(&kit, k, s.screen, ratio, s.record, &self.tv, s.room_id())
             else {
@@ -698,6 +766,7 @@ impl Renderer {
             self.actor = mesh.actor;
             match &mut self.driver {
                 Driver::Gl(p) => {
+                    p.bank = mesh.bank.clone();
                     p.gl.uniform4fv_with_f32_array(p.uniforms.get("feet"), &mesh.feet);
                     p.gl.uniform4fv_with_f32_array(
                         p.uniforms.get("phosphor[0]"),
@@ -706,10 +775,12 @@ impl Renderer {
                     p.mirror_start = mesh.mirror_start as i32;
                     p.indices =
                         (mesh.indices.len() / if p.mirror_start > 0 { 4 } else { 2 }) as i32;
+                    let (plan, indices) = mesh.draw_plan();
+                    p.plan = plan;
                     if p.indices > 0 {
                         p.gl.buffer_data_with_u8_array(
                             Gl::ELEMENT_ARRAY_BUFFER,
-                            &mesh.indices,
+                            &indices,
                             Gl::STATIC_DRAW,
                         );
                     }
@@ -727,23 +798,52 @@ impl Renderer {
         );
         // Drop an old programme only when the Den tube is idle. Buffering,
         // seeking and pausing keep the last complete frame behind the glass.
-        let blank = k == 0 && s.screen && s.song.is_none() && (v.ended() || v.ready_state() == 0);
+        let browsing = s.remote.browse.get();
+        let panel = s.remote.take_panel();
+        let blank = !browsing
+            && k == 0
+            && s.screen
+            && s.song.is_none()
+            && (v.ended() || v.ready_state() == 0);
         if blank {
             self.last = -1.;
         }
         let stamp = v.current_time();
-        let upload = s.screen
+        let upload = !browsing
+            && s.screen
             && !blank
             && !v.seeking()
             && v.ready_state() >= 2
             && v.video_width() > 0
             && v.video_height() > 0
-            && (self.refresh_picture || self.last != stamp);
+            && super::show::picture_due(
+                self.last,
+                stamp,
+                self.refresh_picture,
+                s.decoded.get().is_some() && !v.paused(),
+            );
         let captions = s.song.is_some() || v.has_attribute("data-cc-active");
         let Driver::Gl(driver) = &mut self.driver else {
             if let Driver::Gpu(gpu) = &mut self.driver {
-                let display_only = s.screen && !gpu.can_sample(v);
-                let composite = !blank && (display_only || s.screen && captions);
+                if let Some(panel) = &panel {
+                    gpu.panel(panel);
+                    self.last = stamp;
+                }
+                let display_only = !browsing
+                    && s.screen
+                    && !blank
+                    && if upload {
+                        !gpu.can_sample(v)
+                    } else {
+                        s.root.has_attribute("data-display-only")
+                    };
+                if display_only {
+                    self.last = -1.;
+                }
+                let composite = !browsing
+                    && s.shutdown() < 1.
+                    && !blank
+                    && (display_only || s.screen && captions);
                 flag(&s.root, "data-display-only", display_only);
                 flag(v, "data-edge-filter", display_only);
                 if upload && !display_only {
@@ -760,7 +860,22 @@ impl Renderer {
             return;
         };
         let gl = &driver.gl;
-        if upload && !self.blocked {
+        if let Some(panel) = &panel {
+            if gl
+                .tex_image_2d_with_u32_and_u32_and_html_canvas_element(
+                    Gl::TEXTURE_2D,
+                    0,
+                    Gl::RGBA as i32,
+                    Gl::RGBA,
+                    Gl::UNSIGNED_BYTE,
+                    panel,
+                )
+                .is_ok()
+            {
+                driver.sample_lights(&[1., 1.], 1.);
+                self.last = stamp;
+            }
+        } else if upload && !self.blocked {
             if gl
                 .tex_image_2d_with_u32_and_u32_and_html_video_element(
                     Gl::TEXTURE_2D,
@@ -783,19 +898,30 @@ impl Renderer {
             }
         }
         let u = &driver.uniforms;
+        gl.uniform1f(u.get("shutdown"), s.shutdown());
         gl.uniform2fv_with_f32_array(u.get("rasterScale"), &s.raster_scale());
         gl.uniform1i(u.get("finishId"), 5 + s.room_id() as i32);
-        let composite = !blank && s.screen && (self.blocked || captions);
-        flag(&s.root, "data-display-only", self.blocked);
+        let composite =
+            !browsing && s.shutdown() < 1. && !blank && s.screen && (self.blocked || captions);
+        flag(&s.root, "data-display-only", !browsing && self.blocked);
         flag(v, "data-edge-filter", self.blocked);
         flag(&s.video, "data-room-plane", composite && s.song.is_none());
         flag(&s.root, "data-composite", composite);
         gl.uniform1i(u.get("composite"), composite as i32);
         gl.uniform1i(
             u.get("hasPicture"),
-            (!self.blocked && self.last >= 0.) as i32,
+            ((!self.blocked || browsing) && self.last >= 0. && s.shutdown() < 1.) as i32,
         );
         gl.uniform4fv_with_f32_array(u.get("lamp"), &s.lighting());
+        let bulbs = driver
+            .bank
+            .palette(s.lighting(), &s.bulbs.borrow()[s.room_id()]);
+        let (lamps, power) =
+            geometry::fixtures::specular(s.room_id(), s.lighting(), &s.bulbs.borrow()[s.room_id()]);
+        gl.uniform4fv_with_f32_array(u.get("sourceDiscs[0]"), lamps.as_flattened());
+        gl.uniform4fv_with_f32_array(u.get("sourcePower[0]"), power.as_flattened());
+        gl.uniform4fv_with_f32_array(u.get("pendantLight"), &bulbs[4]);
+        gl.uniform4fv_with_f32_array(u.get("bulbs[0]"), bulbs.as_flattened());
         gl.uniform4fv_with_f32_array(u.get("panelBox"), &self.plane[..4]);
         gl.uniform4fv_with_f32_array(u.get("stripBox"), &self.strip);
         gl.uniform4fv_with_f32_array(
@@ -837,6 +963,12 @@ impl Renderer {
         gl.uniform4fv_with_f32_array(u.get("fleet[0]"), fleet);
         gl.uniform4fv_with_f32_array(u.get("navigation[0]"), lamps);
         gl.uniform1f(u.get("amplitude"), s.meter());
+        gl.uniform4fv_with_f32_array(u.get("receiver"), &s.instruments());
+        gl.uniform4fv_with_f32_array(
+            u.get("rack"),
+            &geometry::Receiver::for_room(s.room_id()).map_or([0.; 4], |r| r.pose()),
+        );
+        gl.uniform4fv_with_f32_array(u.get("deckState"), &s.transport_state());
         if s.theater() {
             gl.uniform4fv_with_f32_array(u.get("feet"), &s.show_cues());
         }
@@ -860,22 +992,37 @@ impl Renderer {
         let reflect = !ar
             && driver.mirror_start > 0
             && driver.mirror_start < driver.indices
-            && camera::sees_mirror(projection, view, eye);
+            && (self.wall == Some(5) || camera::sees_mirror(projection, view, eye));
         if !ar {
-            if driver.mirror_start > 0 {
-                gl.draw_elements_with_i32(Gl::TRIANGLES, driver.mirror_start, Gl::UNSIGNED_INT, 0);
+            if driver.indices > 0 {
+                let (format, width) = if driver.mirror_start > 0 {
+                    (Gl::UNSIGNED_INT, 4)
+                } else {
+                    (Gl::UNSIGNED_SHORT, 2)
+                };
+                let draw = |reflected| {
+                    driver.plan.visible(
+                        reflected,
+                        self.budget.moving,
+                        projection,
+                        view,
+                        eye,
+                        |range| {
+                            gl.draw_elements_with_i32(
+                                Gl::TRIANGLES,
+                                range.len() as i32,
+                                format,
+                                range.start as i32 * width,
+                            );
+                        },
+                    )
+                };
+                draw(false);
                 if reflect {
                     gl.uniform1i(u.get("lookingGlass"), 1);
-                    gl.draw_elements_with_i32(
-                        Gl::TRIANGLES,
-                        driver.indices - driver.mirror_start,
-                        Gl::UNSIGNED_INT,
-                        driver.mirror_start * 4,
-                    );
+                    draw(true);
                     gl.uniform1i(u.get("lookingGlass"), 0);
                 }
-            } else if driver.indices > 0 {
-                gl.draw_elements_with_i32(Gl::TRIANGLES, driver.indices, Gl::UNSIGNED_SHORT, 0);
             } else {
                 gl.draw_arrays(Gl::TRIANGLES, 0, self.split);
             }
@@ -895,7 +1042,7 @@ impl Renderer {
             gl.uniform3fv_with_f32_array(u.get("fabric"), &c);
             gl.uniform4f(u.get("visitor"), x, z, yaw, 1.);
             gl.draw_arrays(Gl::TRIANGLES, self.actor, self.count - self.actor);
-            if reflect {
+            if reflect && self.wall == Some(0) {
                 gl.uniform1i(u.get("lookingGlass"), 1);
                 gl.draw_arrays(Gl::TRIANGLES, self.actor, self.count - self.actor);
                 gl.uniform1i(u.get("lookingGlass"), 0);
@@ -927,10 +1074,15 @@ impl Renderer {
             });
             [w, h] = layout.extent;
         }
-        let density = web_sys::window()
-            .map_or(1., |w| w.device_pixel_ratio() as f32)
-            .min((4200000. / (w * h)).sqrt());
-        let (cw, ch) = ((w * density) as u32, (h * density) as u32);
+        let density = web_sys::window().map_or(1., |w| w.device_pixel_ratio() as f32);
+        let [cw, ch] = self.budget.extent(
+            motion::now(),
+            [(w * density) as u32, (h * density) as u32],
+            s.eye.get(),
+            s.look.get(),
+            s.zoom.get(),
+            !s.video.paused(),
+        );
         if c.width() != cw {
             c.set_width(cw);
         }
@@ -957,7 +1109,20 @@ impl Renderer {
             s.seated(),
             self.plane,
         );
+        if s.receiver.get()
+            && s.seated()
+            && let Some(seat) = camera::Camera::at_receiver(
+                s.room_id(),
+                s.look.get(),
+                aspect,
+                s.zoom.get(),
+                self.plane,
+            )
+        {
+            camera = seat;
+        }
         if s.screen
+            && !s.receiver.get()
             && s.seated()
             && s.root.has_attribute("data-fill-tv")
             && television::expanded(&s.video)
@@ -969,7 +1134,21 @@ impl Renderer {
                 if s.tube() { 0.92 } else { 0.985 },
             );
         }
-        camera.viewport(layout.extent, layout.picture);
+        if s.root.has_attribute("data-remote") {
+            // Keep the physical screen clear of the remote, including on
+            // short landscape displays. Reuse this frustum for the decoder.
+            let [x, y, w, h] = layout.picture;
+            let frame = if w > h {
+                [x, y + 46., (w - 234.).max(w * 0.46), (h - 52.).max(1.)]
+            } else {
+                [x, y + 56., w, (h - 454.).max(h * 0.26)]
+            };
+            camera.focus(self.plane, frame[2] / frame[3], 1., 0.82);
+            camera.viewport(layout.extent, frame);
+        } else {
+            camera.viewport(layout.extent, layout.picture);
+        }
+        s.last_view.set(Some((camera.clone(), self.plane)));
         s.wick_visible.set(
             s.room_id() == 5 && {
                 let [x, y, z] = camera.project([0.363, 0.788, -0.762], 1., 1.);
@@ -986,6 +1165,7 @@ impl Renderer {
                     [cw, ch],
                     &camera,
                     self.last >= 0. && !s.root.has_attribute("data-display-only"),
+                    self.budget.moving,
                     &self.visitors,
                 );
             }
@@ -994,6 +1174,11 @@ impl Renderer {
                 p.gl.viewport(0, 0, cw as i32, ch as i32);
                 self.clear(false);
                 self.draw(&camera.projection, &camera.view, camera.eye, false);
+                if let Driver::Gl(p) = &mut self.driver
+                    && let Some(sync) = p.gl.fence_sync(Gl::SYNC_GPU_COMMANDS_COMPLETE, 0)
+                {
+                    p.pending.push_back(sync);
+                }
             }
         }
     }

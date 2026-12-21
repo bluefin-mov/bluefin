@@ -20,6 +20,7 @@ bundled-connect-policy = []
 tv-web-host = []
 
 [dependencies]
+chrono = "0.4"
 bluefin-catalog = { path = "../../crates/bluefin-catalog", features = ["feeds"] }
 bluefin-contract = { path = "../../crates/bluefin-contract" }
 bluefin-sync-play = { path = "../../crates/bluefin-sync-play", features = ["requests"] }
@@ -36,7 +37,6 @@ image = { version = "=0.25.10", optional = true, default-features = false, featu
 eframe = { version = "=0.33.3", optional = true, default-features = false, features = ["default_fonts", "wgpu"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-chrono = "0.4"
 mesh-connect = { path = "../../crates/mesh-connect", default-features = false, features = ["images", "native-account", "lan-discovery"] }
 bluefin-catalog = { path = "../../crates/bluefin-catalog", features = ["http"] }
 eframe = { version = "=0.33.3", optional = true, default-features = false, features = ["glow", "x11", "wayland"] }

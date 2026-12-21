@@ -138,8 +138,12 @@ thread_local! {
     // the committed, public recipient view while the network owns the journal.
     static CLAIM_VIEW:RefCell<Option<(bool, Value)>>=const {RefCell::new(None)};
     static RETIRED:Cell<bool>=const {Cell::new(false)};
+    static CLEARING_REQUEST: Cell<bool> = const {Cell::new(false)};
+    static CHECKS: Cell<u32> = const {Cell::new(0)};
+    static CHECK_AGAIN: Cell<bool> = const {Cell::new(false)};
     static RETRYING:Cell<bool>=const {Cell::new(false)};
     static WAIT: RefCell<Option<futures_util::future::AbortHandle>> = const { RefCell::new(None) };
+    static INTERRUPTIBLE: RefCell<Option<futures_util::future::AbortHandle>> = const { RefCell::new(None) };
     static PUMP_RUNNING:Cell<bool>=const {Cell::new(false)};
 }
 pub(crate) fn ensure_current() -> Result<()> {
@@ -149,6 +153,15 @@ pub(crate) fn ensure_current() -> Result<()> {
         Ok(())
     }
 }
+// A cancelled request releases the owner asynchronously. Reserve the next
+// turn so a queued Check connection cannot immediately reclaim it.
+struct ClearingRequest;
+impl Drop for ClearingRequest {
+    fn drop(&mut self) {
+        CLEARING_REQUEST.with(|flag| flag.set(false));
+    }
+}
+
 struct Operation;
 impl Operation {
     fn enter() -> Result<Self> {
@@ -343,7 +356,9 @@ impl Owner {
             }
         }
         if RETRYING.with(Cell::get)
-            && (self.profile.pending.is_some() || self.profile.issue.is_some())
+            && (self.profile.pending.is_some()
+                || self.profile.manual_lookup.is_some()
+                || self.profile.issue.is_some())
         {
             value["retrying"] = true.into();
         }
@@ -392,7 +407,7 @@ impl Owner {
         if self.profile.issue.is_some() {
             return Err("Close the saved invitation before creating another code.".into());
         }
-        if self.profile.pending.is_some() {
+        if self.profile.pending.is_some() || self.profile.manual_lookup.is_some() {
             return Err("Finish the saved claim before creating another code.".into());
         }
         if self.profile.peers.len() >= MAX_PEERS {
@@ -477,17 +492,33 @@ impl Owner {
                 "Close this device's displayed code before scanning another device.".into(),
             );
         }
-        let code = if let Ok(key) = normalize_manual_code(&code) {
-            let device = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
-            let policy = RelayPolicy::allowlist(relays().await?).map_err(failure)?;
-            resolve_manual_code(&key, &device, policy)
-                .await
-                .map_err(|_| {
-                    "Could not reach the other device. Check the code and try again.".to_owned()
-                })?
-                .to_code()
-                .map_err(failure)?
-        } else if mesh_connect::library_link::normalize_short_code(&code).is_ok() {
+        if self.profile.manual_lookup.is_some() {
+            return Err("Finish or cancel the saved pairing code first.".into());
+        }
+        if let Ok(key) = normalize_manual_code(&code) {
+            if self.profile.pending.is_some() || self.profile.peers.len() >= MAX_PEERS {
+                return Err("Finish the saved request or remove an old device first.".into());
+            }
+            let operation = *uuid::Uuid::new_v4().as_bytes();
+            let mut next = self.profile.clone();
+            // Save the exact user action before dialing. The invitation's own
+            // expiry is checked on resolution and is never extended by this cap.
+            next.manual_lookup = Some(crate::device_link_journal::ManualLookup {
+                code: key,
+                request_id: operation,
+                deadline: now_ms().map_err(failure)?.saturating_add(86_400_000),
+            });
+            crate::mesh::library_links::capture(
+                &next,
+                operation,
+                self.remember,
+                consent_epoch,
+                device_only,
+            )
+            .await?;
+            return self.commit(next).await;
+        }
+        let code = if mesh_connect::library_link::normalize_short_code(&code).is_ok() {
             crate::mesh::library_links::resolve_short_code(&code, self.remember).await?
         } else {
             code
@@ -526,6 +557,45 @@ impl Owner {
         // page-owned pump continues even if the user leaves the Connect view.
         Ok(())
     }
+    async fn resolve_saved_code(&mut self) -> Result<()> {
+        let Some(lookup) = self.profile.manual_lookup.as_ref() else {
+            return Ok(());
+        };
+        if now_ms().map_err(failure)? >= lookup.deadline || self.protocols_suspended {
+            return Ok(());
+        }
+        let view = self.view()?;
+        CLAIM_VIEW.with(|slot| *slot.borrow_mut() = Some((self.remember, view)));
+        let identity = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
+        let policy = RelayPolicy::allowlist(relays().await?).map_err(failure)?;
+        let (handle, registration) = futures_util::future::AbortHandle::new_pair();
+        INTERRUPTIBLE.with(|slot| slot.replace(Some(handle)));
+        let result = futures_util::future::Abortable::new(
+            resolve_manual_code(&lookup.code, &identity, policy.clone()),
+            registration,
+        )
+        .await;
+        INTERRUPTIBLE.with(|slot| slot.take());
+        let Ok(result) = result else { return Ok(()) };
+        let invitation = result.map_err(failure)?;
+        ensure_current()?;
+        if now_ms().map_err(failure)? >= lookup.deadline
+            || identity.listener_endpoint_id().map_err(failure)? == invitation.endpoint_id
+        {
+            return Err("Check the code on your other device.".into());
+        }
+        policy
+            .permits(&invitation.server_address())
+            .map_err(failure)?;
+        let mut next = self.profile.clone();
+        next.manual_lookup = None;
+        next.pending = Some(Pending {
+            invitation,
+            request_id: lookup.request_id,
+            phase: Phase::Preparing,
+        });
+        self.commit(next).await
+    }
     async fn advance(&mut self) -> Result<()> {
         let Some(pending) = self.profile.pending.clone() else {
             return Ok(());
@@ -561,14 +631,26 @@ impl Owner {
         {
             CLAIM_VIEW.with(|current| *current.borrow_mut() = Some((self.remember, view)));
         }
-        let receipt = claim(
+        let exchange = claim(
             &pending.invitation,
             &identity,
             policy,
             pending.request_id,
             action,
-        )
-        .await;
+        );
+        // Prepare can reserve an invitation but cannot confirm a link. A
+        // cancel must not sit behind both network timeouts. Do not interrupt
+        // a confirmation, an acknowledgement, or an encrypted journal save.
+        let receipt = if pending.phase == Phase::Preparing {
+            let (handle, registration) = futures_util::future::AbortHandle::new_pair();
+            INTERRUPTIBLE.with(|slot| slot.replace(Some(handle)));
+            let result = futures_util::future::Abortable::new(exchange, registration).await;
+            INTERRUPTIBLE.with(|slot| slot.take());
+            let Ok(receipt) = result else { return Ok(()) };
+            receipt
+        } else {
+            exchange.await
+        };
         CLAIM_VIEW.with(|view| view.borrow_mut().take());
         let (state, peer) = receipt.map_err(failure)?;
         if peer != pending.peer() {
@@ -650,6 +732,30 @@ impl Owner {
             Command::Retire => self.retire().await?,
             Command::Claim { code, device_only } => self.begin(code, device_only).await?,
             Command::Resume => self.advance().await?,
+            Command::CancelPending => {
+                // Recheck under the journal lock. An old tap must not erase
+                // a receipt that advanced while the screen was updating.
+                let mut next = self.profile.clone();
+                if next.manual_lookup.take().is_none() {
+                    if !next
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.phase == Phase::Preparing)
+                    {
+                        return Err("The request changed. Check the connection again.".into());
+                    }
+                    next.pending = None;
+                }
+                self.commit(next).await?;
+                RETRYING.with(|flag| flag.set(false));
+            }
+            Command::ClearExpired if self.profile.manual_lookup.is_some() => {
+                // No prepare or confirmation was sent. Later phases retain the
+                // normal receipt/expiry checks, including during a cancel race.
+                let mut next = self.profile.clone();
+                next.manual_lookup = None;
+                self.commit(next).await?;
+            }
             Command::ClearExpired => {
                 let pending = self
                     .profile
@@ -717,10 +823,26 @@ impl Owner {
                     false,
                 );
             }
+            Command::AutomaticSharing { ref route, enabled } => {
+                if self.profile.pending.is_some()
+                    || self.profile.manual_lookup.is_some()
+                    || self.profile.issue.is_some()
+                    || self.host.is_some()
+                    || self.profile.mesh_paused
+                {
+                    return Err(
+                        "Finish the active device operation before changing automatic sharing."
+                            .into(),
+                    );
+                }
+                crate::mesh::library_links::automatic_sharing(&self.profile, route, enabled)
+                    .await?;
+            }
             Command::LibraryAccess { ref id, .. }
             | Command::StopSharing { ref id }
             | Command::Forget { ref id } => {
                 if self.profile.pending.is_some()
+                    || self.profile.manual_lookup.is_some()
                     || self.profile.issue.is_some()
                     || self.host.is_some()
                 {
@@ -782,7 +904,12 @@ enum Command {
         code: String,
     },
     Resume,
+    CancelPending,
     ClearExpired,
+    AutomaticSharing {
+        route: String,
+        enabled: bool,
+    },
     LibraryAccess {
         id: String,
         route: String,
@@ -816,6 +943,18 @@ pub fn wake() {
     }
     crate::mesh::library_links::wake();
 }
+/// An explicit check wakes the single journal owner. An in-flight exchange
+/// keeps its receipt and operation ID. If it fails, skip the next backoff.
+pub fn check_connection() {
+    CHECK_AGAIN.with(|flag| flag.set(true));
+    wake();
+    start_pump();
+}
+
+pub fn completed_checks() -> u32 {
+    CHECKS.with(Cell::get)
+}
+
 fn start_pump() {
     if PUMP_RUNNING.with(|value| value.replace(true)) {
         return;
@@ -824,19 +963,30 @@ fn start_pump() {
         let mut failures = 0u32;
         while ensure_current().is_ok() {
             let mut delay = 250;
-            if !BUSY.with(Cell::get) {
+            if !BUSY.with(Cell::get) && !CLEARING_REQUEST.with(Cell::get) {
                 if let Ok(_operation) = Operation::enter() {
                     if let Some(mut owner) = OWNER.with(|value| value.borrow_mut().take()) {
+                        CHECK_AGAIN.with(|flag| flag.set(false));
+                        let checking = owner.profile.manual_lookup.is_some()
+                            || owner.profile.pending.is_some();
                         let mut failed = owner.listen().await.is_err();
                         failed |= owner.reconcile().await.is_err();
+                        if owner.profile.manual_lookup.is_some() {
+                            failed |= owner.resolve_saved_code().await.is_err();
+                        }
                         if owner.profile.pending.is_some() {
                             failed |= owner.advance().await.is_err();
+                        }
+                        if checking {
+                            CHECKS.with(|n| n.set(n.get().wrapping_add(1)));
                         }
                         // Successful receipts advance promptly. A sleeping peer should
                         // not trigger four new connection attempts every second.
                         failures = if failed { (failures + 1).min(5) } else { 0 };
                         RETRYING.with(|v| v.set(failed));
-                        delay = if failed {
+                        delay = if CHECK_AGAIN.with(Cell::get) {
+                            0
+                        } else if failed {
                             500u64 << failures
                         } else if owner.profile.pending.is_some() {
                             100
@@ -845,7 +995,10 @@ fn start_pump() {
                         } else {
                             1200
                         };
-                        if owner.profile.pending.is_none() && owner.profile.issue.is_none() {
+                        if owner.profile.pending.is_none()
+                            && owner.profile.issue.is_none()
+                            && owner.profile.manual_lookup.is_none()
+                        {
                             if let Ok(Some(code)) =
                                 crate::mesh::library_links::pending_lookup_claim(&owner.profile)
                                     .await
@@ -883,6 +1036,34 @@ pub(crate) async fn dispatch_for_screen(
     // A passive status refresh must not replace a valid pending claim with
     // a transient busy error or stop future reconciliation. No retries of
     // mutations; they retain the existing single-owner guard.
+    let _clearing = if matches!(command, Command::CancelPending | Command::ClearExpired) {
+        if CLEARING_REQUEST.with(|flag| flag.replace(true)) {
+            return Err("This request is already being cleared.".into());
+        }
+        let guard = ClearingRequest;
+        CHECK_AGAIN.with(|flag| flag.set(false));
+        // Only a lookup or an unconfirmed Prepare can publish this handle.
+        // Expiry cleanup alone must never stop a live Prepare.
+        for _ in 0..100 {
+            if !BUSY.with(Cell::get) {
+                break;
+            }
+            let permitted = CLAIM_VIEW.with(|current| {
+                current.borrow().as_ref().is_some_and(|(stored, view)| {
+                    *stored == remember
+                        && (matches!(command, Command::CancelPending)
+                            || view["pending"]["resolving"] == true)
+                })
+            });
+            if permitted && let Some(handle) = INTERRUPTIBLE.with(|slot| slot.take()) {
+                handle.abort();
+            }
+            n0_future::time::sleep(Duration::from_millis(25)).await;
+        }
+        Some(guard)
+    } else {
+        None
+    };
     if matches!(command, Command::Status) {
         for _ in 0..400 {
             ensure_current()?;
@@ -958,6 +1139,9 @@ pub async fn close_media(handle: &str) -> Result<()> {
         return Err("Invalid shared song handle.".into());
     }
     crate::web_peer_audio::cancel_pending();
+    if let Some(handle) = INTERRUPTIBLE.with(|slot| slot.take()) {
+        handle.abort();
+    }
     while BUSY.with(|value| value.replace(true)) {
         n0_future::time::sleep(Duration::from_millis(25)).await;
     }
@@ -995,6 +1179,9 @@ pub async fn page_exit() {
     crate::mesh::library_links::stop();
     RETIRED.with(|value| value.set(true));
     crate::web_peer_audio::cancel_pending();
+    if let Some(handle) = INTERRUPTIBLE.with(|slot| slot.take()) {
+        handle.abort();
+    }
     // Keep the exclusive storage/endpoint lease until every in-flight phase
     // has returned and closed its transport. No timed takeover of a live key.
     while BUSY.with(Cell::get) {

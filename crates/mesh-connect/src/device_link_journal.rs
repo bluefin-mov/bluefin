@@ -89,6 +89,9 @@ impl Pending {
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub version: u8,
+    /// Local, protected pre-claim. Never included in public status or discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_lookup: Option<ManualLookup>,
     pub seed: [u8; 32],
     pub peers: Vec<Peer>,
     pub pending: Option<Pending>,
@@ -102,6 +105,19 @@ pub struct Profile {
     #[serde(default)]
     pub peer_routes: Vec<PeerRoute>,
 }
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManualLookup {
+    pub code: String,
+    pub request_id: [u8; 16],
+    pub deadline: u64,
+}
+impl Drop for ManualLookup {
+    fn drop(&mut self) {
+        self.code.zeroize();
+    }
+}
+
 impl Drop for Profile {
     fn drop(&mut self) {
         self.seed.zeroize();
@@ -114,6 +130,7 @@ impl Profile {
             seed,
             peers: Vec::new(),
             pending: None,
+            manual_lookup: None,
             issue: None,
             issuer_state: None,
             notification_groups: Vec::new(),
@@ -131,6 +148,17 @@ impl Profile {
             return Err(
                 "The saved device-link identity is invalid. It has not been replaced.".into(),
             );
+        }
+        if let Some(lookup) = &self.manual_lookup {
+            if self.issue.is_some() || self.pending.is_some() || lookup.request_id == [0; 16]
+                || lookup.deadline == 0 || lookup.code.len() != 30
+                || !lookup.code.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 5 | 11 | 17 | 23) { b == b'-' }
+                    else { b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b) }
+                })
+            {
+                return Err("Invalid saved pairing code.".into());
+            }
         }
         if let Some(snapshot)=&self.issuer_state {
             if self.issue.is_none() || self.pending.is_some() {return Err("The saved issuer has no operation owner.".into());}
@@ -285,7 +313,10 @@ impl Profile {
             "id":hex(&peer.endpoint_id),"certificate":hex(&peer.certificate_sha256),
             "label":format!("Bluefin {}",&hex(&peer.endpoint_id)[..8])})).collect::<Vec<_>>(),
             "pending":self.pending.as_ref().map(|p| json!({"phase":p.phase,
-                "expiresAtUnixMs":p.invitation.expires_at_unix_ms})),"issuing":self.issue.is_some()})
+                "expiresAtUnixMs":p.invitation.expires_at_unix_ms}))
+                .or_else(|| self.manual_lookup.as_ref().map(|lookup| json!({
+                    "phase":"preparing","resolving":true,"expiresAtUnixMs":lookup.deadline
+                }))),"issuing":self.issue.is_some()})
     }
 }
 pub fn hex(bytes: &[u8]) -> String {
@@ -295,6 +326,20 @@ pub fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_lookup_survives_reload_without_exposing_code_or_claiming_a_peer() {
+        let mut saved = Profile::new([1; 32]);
+        let code = "01234-56789-ABCDE-FGHJK-MNPQRS";
+        saved.manual_lookup = Some(ManualLookup { code: code.into(), request_id: [2;16], deadline: 123 });
+        let mut restored = Profile::decode(&saved.encode().unwrap()).unwrap();
+        assert_eq!(restored.manual_lookup.as_ref().unwrap().code, code);
+        assert_eq!(restored.public()["pending"]["resolving"], true);
+        assert!(!restored.public().to_string().contains(code));
+        assert!(restored.peers.is_empty());
+        restored.issue = Some([3;16]);
+        assert!(restored.validate().is_err());
+    }
+
     fn peer(n: u8) -> Peer {
         Peer {
             endpoint_id: [n; 32],

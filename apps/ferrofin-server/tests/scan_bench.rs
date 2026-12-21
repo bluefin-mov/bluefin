@@ -162,8 +162,13 @@ async fn scan_bench() {
         tmp.path().join("imagecache").to_string_lossy().into_owned(),
     )))
     .with_metadata_dir(tmp.path().join("metadata"))
-    .with_probe_concurrency(env_usize("FERROFIN_SCAN_PROBE_CONCURRENCY", 4))
     .with_progress_every(0);
+    // Use the same core-aware default as the server unless measuring a specific window.
+    let concurrency = env_usize("FERROFIN_SCAN_PROBE_CONCURRENCY", 0);
+    if concurrency > 0 {
+        let max = *ferrofin_server::config::SCAN_PROBE_CONCURRENCY_RANGE.end() as usize;
+        scanner = scanner.with_probe_concurrency(concurrency.min(max));
+    }
     if std::env::var("FERROFIN_SCAN_BENCH_PROBE").is_ok() {
         scanner = scanner.with_probe(
             Arc::new(ferrofin_mediaencoding::MediaEncoderImpl::new(

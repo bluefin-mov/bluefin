@@ -127,6 +127,20 @@ pub(super) fn public_title(tile: &Tile) -> Option<&str> {
     .then_some(title)
 }
 
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+pub(super) fn request_site(kind: &str, id: u64) -> Option<Link> {
+    let raw = host::store().ok()?.get_item("bluefin.gpui.requestSite").ok()??;
+    let mut site = Url::parse(&raw).ok()?;
+    if !matches!(kind, "movie" | "tv") || id == 0 || site.scheme() != "https"
+        || !site.username().is_empty() || site.password().is_some()
+        || site.query().is_some() || site.fragment().is_some()
+    {
+        return None;
+    }
+    site.path_segments_mut().ok()?.pop_if_empty().push(kind).push(&id.to_string());
+    Some(Link::listing(site.host_str()?, "Open request website", site.to_string()))
+}
+
 pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
     let mut links = Vec::new();
     if youtube::is_release(tile) {
@@ -137,9 +151,13 @@ pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
     // comparison page. A provider listing alone is no evidence of an offer.
     match (tile.shelf, requests::catalog::identity(tile)) {
         (Shelf::Movies, Some(CatalogId::TmdbMovie(id))) if id > 0 => {
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            links.extend(request_site("movie", id));
             links.push(watch_page("movie", id, country));
         }
         (Shelf::Series, Some(CatalogId::TmdbSeries(id))) if id > 0 => {
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            links.extend(request_site("tv", id));
             links.push(watch_page("tv", id, country));
         }
         (Shelf::Music, Some(identity)) if tile.source != requests::SOURCE => {
@@ -249,8 +267,8 @@ pub(crate) fn library_download(
     device: &instance::Library,
     tile: &Tile,
 ) -> Option<Link> {
-    let (session, _) = download_session(library, device, tile)?;
-    (!bluefin_universal::mesh::is_mesh(&session.token) && host::can_save_media()).then(|| Link {
+    download_session(library, device, tile)?;
+    host::can_save_media().then(|| Link {
         kind: Kind::Download,
         ..Link::listing("Download", "Save file", String::new())
     })
@@ -304,7 +322,11 @@ impl Bluefin {
                     .map_err(|_| DENIED)?;
                 (
                     url.to_string(),
-                    protocol::authorization(&session.token).map_err(|_| DENIED)?,
+                    if bluefin_universal::mesh::is_mesh(&session.token) {
+                        session.token.clone()
+                    } else {
+                        protocol::authorization(&session.token).map_err(|_| DENIED)?
+                    },
                     "",
                 )
             } else {

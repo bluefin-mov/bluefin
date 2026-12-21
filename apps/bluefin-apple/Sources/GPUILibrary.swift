@@ -7,7 +7,22 @@ import UIKit
 @MainActor final class GPUILibrary {
     // These are external handoffs only. Match the entire destination so a
     // title search cannot append credentials or a second query parameter.
+    private static let sportsDestinations: Set<String> = [
+        "https://www.nfl.com/ways-to-watch",
+        "https://www.nfl.com/network/watch/how-to-watch",
+        "https://www.foxsports.com/live",
+        "https://www.paramountplus.com/shows/nfl-on-cbs/",
+        "https://www.nbcsports.com/watch",
+        "https://www.espn.com/watch/",
+        "https://www.netflix.com/",
+        "https://www.primevideo.com/",
+        "https://www.peacocktv.com/sports",
+        "https://www.paramountplus.com/live-tv/",
+        "https://tv.apple.com/",
+    ]
     private static let availabilityLinks = [
+        #"\Ahttps://www\.espn\.com/[A-Za-z0-9._/-]+/(?:gameId|eventId|id)/[0-9]{1,20}(?:/[A-Za-z0-9._/-]*)?\z"#,
+        #"\Ahttps://www\.espn\.com/golf/leaderboard\?tournamentId=[0-9]{1,20}\z"#,
         #"\Ahttps://www\.themoviedb\.org/(?:movie|tv)/[1-9][0-9]{0,11}/watch(?:\?locale=[A-Z]{2})?\z"#,
         #"\Ahttps://tv\.apple\.com/(?:[a-z]{2}/)?(?:movie|show)/umc\.cmc\.[a-z0-9]{22,25}\z"#,
         #"\Ahttps://itunes\.apple\.com/[a-z]{2}/movie/id[1-9][0-9]{0,15}\z"#,
@@ -27,6 +42,7 @@ import UIKit
         guard url.absoluteString.utf8.count <= 2048, url.scheme == "https", url.user == nil,
               url.password == nil, url.port == nil, url.fragment == nil,
               !url.path.contains(".."), !url.path.contains("\\") else { return false }
+        if sportsDestinations.contains(url.absoluteString) { return true }
         if availabilityLinks.contains(where: { url.absoluteString.range(of: $0, options: .regularExpression) != nil }) {
             return true
         }
@@ -152,6 +168,37 @@ import UIKit
                 }
             }
         }
+        func addBroadcasts(_ term: String) async throws {
+            var fields: [String:Any] = ["minEndDate":Date().ISO8601Format(), "limit":200, "isSports":true]
+            if shelf == "Sports", let seconds = input["sportsAt"] as? Int {
+                guard (0...4_102_444_800).contains(seconds) else { throw CancellationError() }
+                let kickoff = Date(timeIntervalSince1970: Double(seconds))
+                fields["minStartDate"] = kickoff.addingTimeInterval(-3600).ISO8601Format()
+                fields["maxStartDate"] = kickoff.addingTimeInterval(1).ISO8601Format()
+                fields["minEndDate"] = max(Date(), kickoff).ISO8601Format()
+            }
+            if !term.isEmpty { fields["searchTerm"] = String(term.prefix(64)) }
+            for offset in [0, 200] {
+                fields["startIndex"] = offset
+                let page: Listings = try await store.authenticated("livePrograms", fields:fields)
+                guard current, !Task.isCancelled else { throw CancellationError() }
+                for row in page.Items where items.count < (shelf == "Sports" ? 400 : 160) {
+                    guard row.IsSports == true, let channel = row.ChannelId, !channel.isEmpty,
+                          let from = row.StartDate, let until = row.EndDate,
+                          let start = row.start, let end = row.end, start < end, end > Date(),
+                          seen.insert(row.Id).inserted else { continue }
+                    let episode = row.EpisodeTitle?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+                    let title = episode.isEmpty || row.title.contains(episode) ? row.title : row.title + " · " + episode
+                    let handle = programKey(row)
+                    items.append(["key":handle,"title":String(title.prefix(512)),"kind":"Program",
+                                  "summary":String((row.Overview ?? "").prefix(512)),
+                                  "scheduled":UUID(uuidString:handle).map { scheduled.contains($0) } == true ? "true" : "false",
+                                  "section":"Sports broadcasts","subtitle":row.ChannelName ?? "Live TV",
+                                  "start":from,"end":until,"canRecord":page.canRecord == true ? "true" : "false"])
+                }
+                if page.Items.count < 200 || offset + page.Items.count >= (page.TotalRecordCount ?? Int.max) { break }
+            }
+        }
         if ["Live TV","Explore live"].contains(shelf) && parent == nil {
             var fields: [String:Any] = ["startIndex":start, "limit":48]
             if !query.isEmpty { fields["searchTerm"] = String(query.prefix(64)) }
@@ -166,18 +213,24 @@ import UIKit
                 }
             }
         } else if shelf == "Sports" && parent == nil {
-            let feed: SportsFeed = try await store.authenticated("sportsHome")
-            guard current else { throw CancellationError() }
-            for sport in (feed.games + feed.local_broadcasts).prefix(100) where sport.canOpenChannel {
-                guard let channel = sport.channel_id, seen.insert(sport.item_id).inserted,
-                      let start = sport.native_start ?? sport.start, let end = sport.native_end ?? sport.end,
-                      let a = LiveProgram.date(start), let b = LiveProgram.date(end), b > Date(), a < b else { continue }
-                let program = LiveProgram(Id:sport.item_id,Name:sport.displayTitle,ChannelId:channel,
-                                          StartDate:start,EndDate:end,IsSports:true)
-                let key = programKey(program)
-                items.append(["key":key, "title":sport.displayTitle, "kind":"Program",
-                              "section":"Sports broadcasts","subtitle":sport.channel_name ?? "Live TV",
-                              "start":start,"end":end])
+            do {
+                try await addBroadcasts("")
+            } catch {
+                guard current, !Task.isCancelled else { throw CancellationError() }
+                // Older libraries may only expose the sports home feed.
+                let feed: SportsFeed = try await store.authenticated("sportsHome")
+                guard current else { throw CancellationError() }
+                for sport in (feed.games + feed.local_broadcasts).prefix(400) where sport.canOpenChannel {
+                    guard let channel = sport.channel_id, seen.insert(sport.item_id).inserted,
+                          let start = sport.native_start ?? sport.start, let end = sport.native_end ?? sport.end,
+                          let a = LiveProgram.date(start), let b = LiveProgram.date(end), b > Date(), a < b else { continue }
+                    let program = LiveProgram(Id:sport.item_id,Name:sport.displayTitle,ChannelId:channel,
+                                              StartDate:start,EndDate:end,IsSports:true)
+                    let key = programKey(program)
+                    items.append(["key":key, "title":sport.displayTitle, "kind":"Program",
+                                  "section":"Sports broadcasts","subtitle":sport.channel_name ?? "Live TV",
+                                  "start":start,"end":end])
+                }
             }
         } else if shelf == "Home" && parent == nil {
             // The five Home requests finish independently. Show the first
@@ -277,6 +330,10 @@ import UIKit
                 for kind in ["BoxSet","Series","MusicArtist","MusicAlbum","Movie","MusicVideo","Episode","Audio"] {
                     add(rows.filter { $0.Type == kind }, label:"In your library")
                 }
+                if start == 0, !term.isEmpty {
+                    try? await addBroadcasts(term)
+                    guard current, !Task.isCancelled else { throw CancellationError() }
+                }
             } else {
                 add(page.Items, label:folder?.displayTitle)
             }
@@ -365,7 +422,7 @@ import UIKit
         return handle.uuidString.lowercased()
     }
 
-    private struct Listings: Decodable, Sendable { let Items: [LiveProgram]; let TotalRecordCount: Int? }
+    private struct Listings: Decodable, Sendable { let Items: [LiveProgram]; let TotalRecordCount: Int?; let canRecord: Bool? }
     private struct TimerReply: Decodable, Sendable { let scheduled: Bool }
 
     private func schedule(_ input: [String:Any], _ store: LibraryStore) async throws -> Data {
@@ -532,7 +589,13 @@ import UIKit
             response = bytes
         case "play":
             let media: MediaItem
-            if let raw = input["key"] as? String, let id = UUID(uuidString:raw), let p = programs[id],
+            if input["tuneChannel"] as? Bool == true {
+                guard input.count == 3, let raw = input["key"] as? String, let id = UUID(uuidString:raw),
+                      let p = programs[id], let channel = p.ChannelId, !channel.isEmpty,
+                      !MediaItem.matchesID(channel, p.Id), let a = p.start, let b = p.end,
+                      Date() < a, a < b else { throw CancellationError() }
+                media = MediaItem(Id:channel,Name:p.ChannelName ?? "Live TV",Type:"TvChannel")
+            } else if let raw = input["key"] as? String, let id = UUID(uuidString:raw), let p = programs[id],
                let channel = p.ChannelId, let a = p.start, let b = p.end, a <= Date(), Date() < b {
                 media = MediaItem(Id:channel,Name:p.title,Type:"TvChannel")
             } else { media = try item(input) }

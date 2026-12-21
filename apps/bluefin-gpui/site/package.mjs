@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { gzipSync, gunzipSync } from 'node:zlib'
 
@@ -26,16 +26,19 @@ if (!gunzipSync(compressed).equals(wasm)) throw Error('Compressed module mismatc
 mkdirSync(build, { recursive: true })
 writeFileSync(join(build, 'bluefin.wasm.bin'), compressed)
 rmSync(join(stage, 'README.md'))
-const interiors = [...Array.from({length:11}, (_,i) => ['seat-'+i+'.webp','upright-'+i+'.webp']).flat(), 'walnut.webp', 'amplifier.webp', 'heritage.webp', 'den-360.webp', 'moon-print.webp', 'parlor-360.webp', 'loft-360.webp', 'cinema-360.webp', 'auditorium-360.webp', 'oled-360.webp', 'waterfront.webp', 'bay.bin', 'lunar.bin', 'still-life.webp', 'textiles.webp', 'coast.webp', 'den.webp', 'parlor.webp', 'loft.webp', 'cinema.webp', 'nocturne.webp', 'furnishings.bin', 'heritage.bin']
+const interiors = [...Array.from({length:6}, (_,i) => 'radiance-'+i+'.webp'), ...Array.from({length:11}, (_,i) => ['seat-'+i+'.webp','upright-'+i+'.webp']).flat(), 'walnut.webp', 'amplifier.webp', 'heritage.webp', 'den-360.webp', 'moon-print.webp', 'parlor-360.webp', 'loft-360.webp', 'cinema-360.webp', 'auditorium-360.webp', 'oled-360.webp', 'waterfront.webp', 'bay.bin', 'lunar.bin', 'still-life.webp', 'textiles.webp', 'coast.webp', 'den.webp', 'parlor.webp', 'loft.webp', 'cinema.webp', 'nocturne.webp', 'furnishings.bin', 'fixtures.bin', 'heritage.bin']
 for (const name of interiors) renameSync(join(stage, name), join(build, name))
 for (const name of ['snippets', 'bluefin_gpui.js', 'room-mic.js']) renameSync(join(stage, name), join(build, name))
-for (const name of ['vault.js', 'recovery.js', 'startup.js', 'style.css', 'streams.js', 'install.js', 'playback.js', 'release.js']) copyFileSync(join('site', name), join(build, name))
+for (const name of ['vault.js', 'recovery.js', 'startup.js', 'style.css', 'streams.js', 'library-cards.js', 'library-access.js', 'library-reader.js', 'libraries-us.json', 'install.js', 'playback.js', 'release.js']) copyFileSync(join('site', name), join(build, name))
 for (const name of ['navy', 'silver', 'periwinkle']) {
   copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
 }
 copyFileSync('assets/inter/inter-latin.woff2', join(build, 'inter-latin.woff2'))
 writeFileSync(join(build, 'favicon.svg'), favicon)
 writeFileSync(join(stage, 'favicon.svg'), favicon)
+// Common crawler and touch-icon requests should never start the catalog Worker.
+writeFileSync(join(stage, 'robots.txt'), 'User-agent: *\nDisallow: /catalog/\n')
+copyFileSync('../bluefin-universal/assets/bluefin-connect-dark.png', join(stage, 'apple-touch-icon-precomposed.png'))
 for (const mode of ['dark', 'light']) {
   copyFileSync('../bluefin-universal/assets/bluefin-connect-' + mode + '.png', join(build, 'bluefin-' + mode + '.png'))
 }
@@ -48,30 +51,55 @@ const digest = sha(compressed)
 const resources = Object.fromEntries(interiors.map(name => [name, sha(readFileSync(join(build,name)))]))
 // An optional, untrusted speedup for returning browsers. The complete
 // signed-in experience must work with only the full download available.
-let delta = null
-if (process.env.BLUEFIN_PREVIOUS_WASM) {
-  const previous = readFileSync(process.env.BLUEFIN_PREVIOUS_WASM)
-  const base = gunzipSync(previous, {maxOutputLength:64 * 1024 * 1024})
-  if (!base.equals(wasm)) {
-    const work = mkdtempSync(join(tmpdir(), 'bluefin-delta-'))
-    try {
-      const old = join(work,'previous')
-      const tool = join(work,'delta')
+const patches = []
+const recovery = new Map()
+const blockSize = 384 * 1024
+function blocks(file, bytes) {
+  const hashes = []
+  for (let offset = 0; offset < bytes.length; offset += blockSize) {
+    const block = bytes.subarray(offset,offset + blockSize)
+    recovery.set(file + '.' + hashes.length + '.bin',block)
+    hashes.push(sha(block))
+  }
+  return {file, blockSize, hashes}
+}
+const parts = blocks('player',compressed)
+const bases = [process.env.BLUEFIN_PREVIOUS_WASM,
+  ...(process.env.BLUEFIN_EARLIER_WASM || '').split(delimiter)].filter(Boolean)
+if (bases.length) {
+  const work = mkdtempSync(join(tmpdir(), 'bluefin-delta-'))
+  try {
+    const old = join(work,'previous')
+    const tool = join(work,'delta')
+    execFileSync('rustc',['--edition=2024','-O','site/delta.rs','-o',tool])
+    for (const path of [...new Set(bases)].slice(0,8)) {
+      const previous = readFileSync(path)
+      const base = gunzipSync(previous, {maxOutputLength:64 * 1024 * 1024})
+      const rawHash = sha(base)
+      if (base.equals(wasm) || patches.some(p => p.base.raw === rawHash)) continue
       writeFileSync(old,base)
-      execFileSync('rustc',['--edition=2024','-O','site/delta.rs','-o',tool])
       const edits = execFileSync(tool,[old,raw],{maxBuffer:wasm.length * 2})
       const patch = gzipSync(edits,{level:9})
       if (patch.length < compressed.length * 0.85) {
-        writeFileSync(join(build,'update.bin'),patch)
-        delta = {size:patch.length, digest:sha(patch), unpacked:edits.length,
-          base:{size:previous.length, digest:sha(previous), unpacked:base.length, raw:sha(base)}}
+        const name = patches.length ? 'update-' + patches.length : 'update'
+        // Supplemental patches and recovery blocks are for online upgrades.
+        // Derive the build ID from their digests in boot.js, then emit them
+        // after packaging so they never inflate the portable download.
+        if (!patches.length) writeFileSync(join(build,'update.bin'),patch)
+        else recovery.set(name+'.bin',patch)
+        patches.push({size:patch.length, digest:sha(patch), unpacked:edits.length,
+          parts:blocks(name,patch),
+          base:{size:previous.length, digest:sha(previous), unpacked:base.length, raw:rawHash}})
       }
-    } finally { rmSync(work,{recursive:true,force:true}) }
-  }
+    }
+  } finally { rmSync(work,{recursive:true,force:true}) }
 }
 rmSync(raw)
+const mesh = readdirSync(join(build,'snippets')).find(name => name.startsWith('bluefin-universal-'))
+if (!mesh || !statSync(join(build,'snippets',mesh,'mesh-platform.js')).isFile()) throw Error('Missing Connect bindings')
 writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8').replace('MODULE_DIGEST', digest)
-  .replace('MODULE_RAW', sha(wasm)).replace('MODULE_PATCH', JSON.stringify(delta))
+  .replace('MODULE_RAW', sha(wasm)).replace('MODULE_PATCHES', JSON.stringify(patches))
+  .replace('MODULE_PARTS', JSON.stringify(parts))
   .replace('ROOM_HASHES', JSON.stringify(resources)).replace('MODULE_BYTES', String(compressed.length)).replace('MODULE_UNPACKED', String(wasm.length)))
 execFileSync('python3', ['site/source.py', join(build, 'source.tar.gz')])
 const hash = createHash('sha256')
@@ -116,6 +144,7 @@ writeFileSync(join(stage, '404.html'), `<!doctype html>
 <body><main id="arrival">${mark}
 <a href="/">Open Bluefin</a></main></body></html>`)
 if (desktop) execFileSync('python3', ['desktop/package.py', stage, desktop, join(stage, 'assets', id, 'desktop.bin')], {stdio:'inherit'})
+for (const [name,bytes] of recovery) writeFileSync(join(stage,'assets',id,name),bytes)
 for (const file of readdirSync(stage, { recursive: true })) {
   if (statSync(join(stage, file)).size > 25 * 1024 * 1024) throw Error('Cloudflare file limit exceeded by ' + file)
 }

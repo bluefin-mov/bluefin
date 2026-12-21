@@ -155,10 +155,11 @@ pub struct Library {
     pub connected: bool,
     settling: bool,
     pub error: String,
-    view: Option<(Shelf, String, Option<String>)>,
+    view: Option<(Shelf, String, Option<String>, Option<i64>)>,
     loading: Option<instance::Job<Value>>,
     playing: Option<instance::Job<Value>>,
     play_keys: Vec<String>,
+    tuning_channel: bool,
     next: Option<usize>,
     start: usize,
 }
@@ -196,6 +197,9 @@ pub(super) fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
         parent: parent.clone(),
         plan: {
             let mut plan = Value::Null;
+            if kind == "Program" {
+                plan["canRecord"] = json!(row["canRecord"] == "true");
+            }
             if kind == "Audio" {
                 plan["album"] = json!(field("album"));
                 plan["genres"] = json!(field("genres").split('|').collect::<Vec<_>>());
@@ -259,10 +263,16 @@ impl Library {
         }
         key.starts_with(ART) && self.rows.iter().any(|t| t.preview.as_deref() == Some(key))
     }
+    pub fn loading_page(&self) -> bool {
+        self.loading.is_some()
+    }
     pub fn starting(&self) -> bool {
         self.playing.is_some()
     }
     pub fn play(&mut self, item: &Tile) {
+        self.start_playback(item, false);
+    }
+    pub fn start_playback(&mut self, item: &Tile, tune_channel: bool) {
         if self.playing.is_none()
             && self
                 .rows
@@ -271,7 +281,11 @@ impl Library {
         {
             self.error.clear();
             self.play_keys = vec![item.id.clone()];
-            let input = json!({"op":"play","key":item.id});
+            self.tuning_channel = tune_channel;
+            let mut input = json!({"op":"play","key":item.id});
+            if tune_channel {
+                input["tuneChannel"] = json!(true);
+            }
             self.playing = Some(instance::run(request(input)));
         }
     }
@@ -307,7 +321,7 @@ impl Library {
             if keys.len() > 1 {
                 self.shuffle(keys);
             } else if let Some(item) = self.rows.iter().find(|t| t.id == keys[0]).cloned() {
-                self.play(&item);
+                self.start_playback(&item, self.tuning_channel);
             }
             if self.playing.is_some() {
                 return;
@@ -329,11 +343,14 @@ impl Library {
         self.load_page(start, false)
     }
     fn load_page(&mut self, start: usize, settled: bool) {
-        let Some((shelf, term, parent)) = &self.view else {
+        let Some((shelf, term, parent, sports_at)) = &self.view else {
             return;
         };
         let mut input =
             json!({"op":"page","shelf":shelf.title(),"query":term,"parent":parent,"start":start});
+        if let Some(at) = sports_at {
+            input["sportsAt"] = json!(at);
+        }
         if settled {
             input["settled"] = Value::Bool(true);
         }
@@ -355,6 +372,7 @@ impl Library {
         shelf: Shelf,
         query: &str,
         parent: Option<&Tile>,
+        sports_at: Option<i64>,
         cx: &mut Context<Bluefin>,
     ) {
         if !available() {
@@ -373,8 +391,14 @@ impl Library {
                 | Shelf::Sports
         ) && (shelf != Shelf::Search || !query.trim().is_empty())
             && parent.is_none_or(|t| t.source == SOURCE);
-        let view =
-            supported.then(|| (shelf, query.trim().to_owned(), parent.map(|p| p.id.clone())));
+        let view = supported.then(|| {
+            (
+                shelf,
+                query.trim().to_owned(),
+                parent.map(|p| p.id.clone()),
+                sports_at,
+            )
+        });
         if view != self.view {
             self.play_keys.clear();
             self.loading = None;
@@ -426,7 +450,7 @@ impl Library {
                     self.rows.extend(
                         items
                             .iter()
-                            .take(160)
+                            .take(if shelf == Shelf::Sports { 400 } else { 160 })
                             .filter_map(|r| decode(r, &parent))
                             .filter(|t| known.insert(t.id.clone())),
                     );

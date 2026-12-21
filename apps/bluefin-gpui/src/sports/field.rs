@@ -139,7 +139,7 @@ fn dot(x: f32, y: f32, on: bool) -> gpui::Div {
         .bg(rgb(if on { 0xffab31 } else { NAVY }))
 }
 
-pub(super) fn render(sport: &str, c: &Value) -> Option<gpui::Div> {
+pub(super) fn render(sport: &str, c: &Value, reduced: bool) -> Option<gpui::Div> {
     let Field {
         lines,
         grass,
@@ -200,11 +200,15 @@ pub(super) fn render(sport: &str, c: &Value) -> Option<gpui::Div> {
         }
     }
     // Highlight a new observation once. Never interpolate a ball between two recorded shots.
-    surface = surface.child(marker.with_animation(
-        key,
-        Animation::new(Duration::from_millis(450)),
-        |m, t| m.opacity(0.35 + 0.65 * t),
-    ));
+    surface = if reduced {
+        surface.child(marker)
+    } else {
+        surface.child(marker.with_animation(
+            key,
+            Animation::new(Duration::from_millis(450)),
+            |m, t| m.opacity(0.35 + 0.65 * t),
+        ))
+    };
     Some(
         div()
             .flex()

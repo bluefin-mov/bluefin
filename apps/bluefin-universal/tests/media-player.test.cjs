@@ -39,7 +39,7 @@ function setup({holdReady=false,holdStart=false,foreignWorker=false}={}){
   const start=()=>context.binding.startMedia('https://server.example/', 'MediaBrowser Client="Synthetic"',
     JSON.stringify({selection:{position:0},offset:0,hls:false}),false);
   const ready=()=>{serviceWorker.controller=worker;for(const listener of listeners)listener();};
-  return {binding:context.binding,start,ready,pending,messages,plays,video,listeners,foreignMessages,context};
+  return {binding:context.binding,start,ready,pending,messages,plays,video,listeners,foreignMessages,context,label};
 }
 async function until(check){for(let n=0;n<100;n++){if(check())return;await new Promise(setImmediate);}assert.fail('controlled worker operation was not reached');}
 function outcome(promise){return promise.then(()=>({ok:true}),error=>({ok:false,error}));}
@@ -71,8 +71,43 @@ test('a different controller never receives authorization and activation times o
 });
 test('allowed media starts and acknowledged stop clears local output',async()=>{
   const s=setup();await s.start();
+  assert.equal(s.label.textContent,'');
   assert.equal(s.plays.length,1);assert(s.video.src.startsWith('/media/'));assert.equal(s.video.paused,false);
   await s.binding.stopMedia();assert.equal(s.video.src,'');assert.equal(s.video.paused,true);
+  assert.equal(s.label.textContent,'');
+});
+test('cold HLS import keeps its claimed owner and requests the resume segment first',async()=>{
+  const s=setup(), loaded=[];
+  s.video.canPlayType=()=>'';
+  s.context.bluefinLoadHls=async()=>{
+    s.context.Hls=class {
+      static isSupported(){return true;}
+      static Events={FRAG_CHANGED:'changed',ERROR:'error'};
+      constructor(settings){assert.equal(settings.startPosition,34);}
+      on(){} loadSource(src){loaded.push(src);} attachMedia(v){assert.equal(v,s.video);} destroy(){}
+    };
+  };
+  const plan=JSON.stringify({hls:true,selection:{position:34},offset:0});
+  const owner=await s.binding.startMedia('https://server.example/','',plan,false);
+  assert.equal(loaded.length,1);assert.equal(s.plays.length,1);
+  assert.equal(s.video.__bluefinOutputOwner,owner);
+  await s.binding.stopMedia(owner);
+});
+test('closing during a lazy import never starts playback or reports a stale failure',async()=>{
+  const s=setup(), feedback=[];
+  s.video.__bluefinTransfer={feedback:kind=>feedback.push(kind)};
+  s.video.canPlayType=()=>'';
+  let release;
+  s.context.bluefinLoadHls=()=>new Promise(resolve=>{release=resolve;});
+  const attempt=outcome(s.binding.startMedia('https://server.example/','',JSON.stringify({hls:true,selection:{position:0},offset:0}),false));
+  await until(()=>release);
+  const stopped=s.binding.stopMedia();
+  release();
+  assert.equal((await attempt).ok,false);
+  await stopped;
+  assert.deepEqual(s.plays,[]);
+  assert(!feedback.includes('failed'));
+  assert.equal(s.label.textContent,'');
 });
 test('quality follows the playing HLS fragment, not the next download or an old owner',async()=>{
   const s=setup(),events={};
@@ -136,4 +171,27 @@ test('global cancellation with no mesh owner leaves an unrelated output source i
  const s=setup();s.video.__bluefinOutputOwner={generation:8};s.video.src='blob:ordinary-player';s.video.paused=false;
  s.binding.interruptMedia();await s.binding.stopMedia();
  assert.equal(s.video.src,'blob:ordinary-player');assert.equal(s.video.paused,false);
+});
+
+test('paired VOD uses page-owned HLS with Managed Media Source and retains native fallback',async()=>{
+  const s=setup(), attached=[];
+  s.context.ManagedMediaSource={isTypeSupported:()=>true};
+  s.video.disableRemotePlayback=false;
+  s.context.Hls=class {
+    static isSupported(){return true;}
+    static Events={FRAG_CHANGED:'changed',ERROR:'error'};
+    on(){} loadSource(){} destroy(){}
+    attachMedia(v){attached.push(v);v.disableRemotePlayback=true;}
+  };
+  const start=()=>s.binding.startMedia('https://server.example/','',
+    JSON.stringify({hls:true,live:false,selection:{position:0},offset:0}),false,'bluefin-mesh-v1:'+'a'.repeat(64));
+  const first=await start();
+  assert.deepEqual(attached,[s.video]);
+  await s.binding.stopMedia(first);
+  assert.equal(s.video.disableRemotePlayback,false);
+  delete s.context.Hls;
+  s.context.bluefinLoadHls=async()=>{throw Error('unavailable')};
+  const next=await start();
+  assert.match(s.video.src,/^\/media\//);
+  await s.binding.stopMedia(next);
 });

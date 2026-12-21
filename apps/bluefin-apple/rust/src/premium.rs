@@ -280,7 +280,14 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                     count(v, "startIndex", 0, 1000000)?.to_string(),
                 ),
                 ("limit", count(v, "limit", 50, 200)?.to_string()),
-                ("fields", FIELDS.into()),
+                (
+                    "fields",
+                    if op == "livePrograms" && v["isSports"] == true {
+                        "ChannelInfo,Overview,Genres".into()
+                    } else {
+                        FIELDS.into()
+                    },
+                ),
                 ("enableUserData", "true".into()),
             ]);
             boolean(v, &mut q, "isFavorite", "isFavorite")?;
@@ -394,9 +401,20 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                     ],
                 )?;
                 boolean(v, &mut q, "isAiring", "isAiring")?;
+                boolean(v, &mut q, "isSports", "isSports")?;
                 api.get(&["LiveTv", "Programs"], q)?
             };
-            page(result)
+            let mut listings = page(result)?;
+            if op == "livePrograms" && v["isSports"] == true {
+                let allowed = api.get(&["Users", user], vec![]).is_ok_and(|account| {
+                    account["Id"].as_str().is_some_and(|id| {
+                        id.replace('-', "")
+                            .eq_ignore_ascii_case(&user.replace('-', ""))
+                    }) && account["Policy"]["EnableLiveTvManagement"] == true
+                });
+                listings["canRecord"] = json!(allowed);
+            }
+            Ok(listings)
         }
         "lyrics" => {
             let r = api.get(&["Audio", text(v, "itemId")?, "Lyrics"], vec![])?;
@@ -460,6 +478,53 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
 #[cfg(test)]
 mod integration_regressions {
     use super::*;
+    #[test]
+    fn sports_guide_returns_dvr_rights_only_for_the_selected_viewer() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+        for (account, allowed) in [("viewer", true), ("different", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let worker = thread::spawn(move || {
+                let mut paths = Vec::new();
+                for value in [
+                    json!({"TotalRecordCount":1,"Items":[{"Id":"game","EpisodeTitle":"Red at Blue","ChannelName":"Sport","IsSports":true}]}),
+                    json!({"Id":account,"Policy":{"EnableLiveTvManagement":true}}),
+                ] {
+                    let (mut conn, _) = listener.accept().unwrap();
+                    let mut request = [0u8; 8192];
+                    let n = conn.read(&mut request).unwrap();
+                    paths.push(
+                        String::from_utf8_lossy(&request[..n])
+                            .lines()
+                            .next()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                    let body = value.to_string();
+                    write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                }
+                paths
+            });
+            let request = json!({"operation":"livePrograms","server":server,"allowLocalHttp":true,"token":"sample","userId":"viewer","isSports":true});
+            let result = call(&Api::new(&request).unwrap(), "livePrograms").unwrap();
+            assert_eq!(result["canRecord"], allowed);
+            assert_eq!(result["Items"][0]["EpisodeTitle"], "Red at Blue");
+            let paths = worker.join().unwrap();
+            assert!(paths[0].contains("isSports=true") && paths[0].contains("userId=viewer"));
+            assert!(paths[1].starts_with("GET /Users/viewer "));
+        }
+    }
+
     #[test]
     fn preserves_native_gain_and_exact_public_provider_links() {
         let value = project(&json!({

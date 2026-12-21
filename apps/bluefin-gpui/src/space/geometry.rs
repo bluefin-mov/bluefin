@@ -2,48 +2,51 @@
 //! are separate batches, sharing the atlas and the same depth buffer.
 #[path = "detail.rs"]
 mod detail;
+#[path = "emitters.rs"]
+mod emitters;
+#[path = "fixtures.rs"]
+pub mod fixtures;
 #[path = "interiors.rs"]
 mod interiors;
 #[path = "marine.rs"]
 pub mod marine;
+#[path = "parlor.rs"]
+mod parlor;
 #[path = "sky.rs"]
 pub mod sky;
+#[path = "stereo.rs"]
+mod stereo;
+pub use stereo::Receiver;
 #[path = "tube.rs"]
 mod tube;
-pub use tube::cabinet_z;
+pub use tube::{ASPECT as TUNR_ASPECT, cabinet_z};
 #[path = "wick.rs"]
 pub mod wick;
 type V = [f32; 3];
 pub const STRIDE: usize = 64;
 const WHITE: u32 = 0xffffff;
 const SOLID: f32 = 16.;
-const WOOD: f32 = 17.;
 
 const SCREEN: f32 = 20.;
-const ALBUM: f32 = 21.;
 const METAL: f32 = 22.;
 
-const GRILLE: f32 = 24.;
-
 const TUBE: f32 = 26.;
-const SCALE: f32 = 27.;
 
 const PLASTIC: f32 = 29.;
 const HERITAGE: f32 = 30.;
-const RECORD: f32 = 31.;
-
-const METER: f32 = 33.;
-const PRINT: f32 = 34.;
 
 #[derive(Default)]
 pub struct Mesh {
     chair: Option<(V, f32, V)>,
     pub data: Vec<u8>,
+    pub bank: fixtures::Bank,
     // Only the room batch reuses vertices. Other batches are lists.
     pub indices: Vec<u8>,
     pub receivers: usize,
     // Detailed rooms use 32-bit indices followed by a reduced reflection batch.
     pub mirror_start: u32,
+    curved: std::ops::Range<u32>,
+    cage: Vec<u8>,
     detail: Option<detail::Detail>,
     // Local foot centres, half-width and half-depth for contact shadows.
     pub feet: [f32; 4],
@@ -62,23 +65,32 @@ pub struct Kit<'a> {
     forms: interiors::Forms<'a>,
     pub texture: &'a [u8],
     pub hardware: &'a [u8],
+    components: [&'a [u8]; 2],
     pub weave: &'a [u8],
-    pub irradiance: &'a [u8],
     pub timber: &'a [u8],
     pub bay: Option<&'a [u8]>,
+    pub fixtures: Option<&'a [u8]>,
     pub lights: [&'a [u8]; 6],
 }
 impl<'a> Kit<'a> {
     pub fn read(data: &'a [u8]) -> Option<Self> {
-        let (_, texture, timber, hardware, irradiance, weave, forms, lights) =
+        let (_, texture, timber, hardware, _legacy_lightmap, weave, forms, lights) =
             crate::cabinets::room_pack(data)?;
+        // Keep compressed components in the lazy hardware field. Only the
+        // RIFF payload is passed to WebP, on every backend.
+        let size = u32::from_le_bytes(hardware.get(4..8)?.try_into().ok()?) as usize;
+        let (hardware, parts) = hardware.split_at_checked(size.checked_add(8)?)?;
+        let parts = parts.strip_prefix(b"HIF2")?;
+        let len = u32::from_le_bytes(parts.get(..4)?.try_into().ok()?) as usize;
+        let (speaker, deck) = parts.get(4..)?.split_at_checked(len)?;
         Some(Self {
+            components: [speaker, deck],
             forms: interiors::Forms::read(forms)?,
             bay: None,
+            fixtures: None,
             texture,
             weave,
             hardware,
-            irradiance,
             timber,
             lights,
         })
@@ -112,7 +124,18 @@ impl PictureFit {
         if width == 0 || height == 0 {
             return [1.; 2];
         }
-        let ratio = width as f32 * 0.75 / height as f32;
+        self.scale_aspect(width as f32 / height as f32)
+    }
+    pub fn scale_aspect(self, display_aspect: f32) -> [f32; 2] {
+        if !display_aspect.is_finite() || display_aspect <= 0. {
+            return [1.; 2];
+        }
+        let ratio = display_aspect / TUNR_ASPECT;
+        // Pixel-aspect metadata can round to a fractional scanline. Keep
+        // an SD raster within half a line of 4:3 exactly edge to edge.
+        if (ratio - 1.).abs() <= 0.5 / 480. {
+            return [1.; 2];
+        }
         match self {
             Self::Original => [(1. / ratio).max(1.), ratio.max(1.)],
             Self::Zoom => [(1. / ratio).min(1.), ratio.min(1.)],
@@ -200,9 +223,9 @@ fn illumination(elevation: f32, east: f32, north: f32) -> [f32; 8] {
 
 pub fn era(screen: bool, kind: usize) -> usize {
     if screen {
-        [0, 3, 4, 3, 2, 1, 0, 1, 2, 3, 3][kind]
+        [0, 3, 4, 3, 2, 0, 0, 0, 2, 3, 5][kind]
     } else {
-        [0, 1, 2, 2, 0, 2, 0, 1, 2, 3][kind]
+        [0, 1, 2, 5, 0, 2, 0, 1, 2, 3][kind]
     }
 }
 fn at(a: V, b: V) -> V {
@@ -324,7 +347,7 @@ impl Mesh {
             );
         }
     }
-    fn dial(&mut self, c: V, r: f32, d: f32, color: u32) {
+    fn dial(&mut self, c: V, r: f32, d: f32, material: f32, color: u32) {
         let n = 44;
         for i in 0..n {
             let sample = |j: i32| {
@@ -337,7 +360,7 @@ impl Mesh {
                     at(at(c, scale(q, r)), [0., 0., z]),
                     q,
                     [0., 0.],
-                    METAL,
+                    material,
                     color,
                 );
             }
@@ -346,7 +369,7 @@ impl Mesh {
                     at(at(c, scale(q, r)), [0., 0., d]),
                     [0., 0., 1.],
                     [q[0] * 0.5 + 0.5, q[1] * 0.5 + 0.5],
-                    METAL,
+                    material,
                     color,
                 );
             }
@@ -407,490 +430,43 @@ impl Mesh {
             -0.065402 * unit,
             (0.030781 + crate::room::FOOT) * unit,
             0.1924 * unit,
-            0.36 * unit,
-            0.27 * unit,
+            tube::WIDTH * unit,
+            tube::HEIGHT * unit,
         ];
         self.feet = [0.240, -0.036, 0.032, 0.148].map(|n| n * unit);
         for v in model.get(8..8 + len)?.chunks_exact(16) {
-            let (p, n, uv, glass) = tube::vertex(v, 0., 0., unit, crate::room::FOOT);
+            let (p, n, uv, glass) = tube::vertex(v, unit, crate::room::FOOT);
             self.point(p, n, uv, if glass { TUBE } else { HERITAGE }, WHITE);
         }
         Some(())
     }
 
-    fn faceplate(&mut self, tube: bool) {
-        let [x, y, z, w, h] = self.plane;
-        if !tube {
-            self.front([x, y, z], w, h, SCREEN, WHITE);
-            return;
-        }
-        // A pressed faceplate returns to the casting on all four sides.
-        // Derivatives of the same surface supply the optical normals.
-        let depth = w.min(h) * 0.077;
-        self.plane[2] = z + depth;
-        for row in 0..18 {
-            for col in 0..24 {
-                for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 0), (0, 1), (1, 1)] {
-                    let u = (col + i) as f32 / 24.;
-                    let v = (row + j) as f32 / 18.;
-                    let a = 2. * u - 1.;
-                    let b = 1. - 2. * v;
-                    let ax = 1. - a * a;
-                    let ay = 1. - b * b;
-                    let point = [x + w * a * 0.5, y + h * b * 0.5, z + depth * ax * ay];
-                    let n = [4. * depth * a * ay / w, 4. * depth * b * ax / h, 1.];
-                    self.point(point, n, [u, v], TUBE, 0);
-                }
-            }
+    // Thin screen-printed ink, in device metres. The bezel turns with the TV,
+    // while hi-fi components stay attached to their own cabinet transform.
+    fn imprint(&mut self, [x, y, face]: V, width: f32, finish: f32, substrate: u32) {
+        // The base colour is the actual finish under partially covered
+        // pixels. Both inks share the same artwork and periwinkle waves.
+        let [r, g, b] = tint(substrate);
+        let origin = if 0.213 * r + 0.715 * g + 0.072 * b > 0.5 {
+            780.
+        } else {
+            12.
+        };
+        for [u, v] in [[0., 0.], [1., 0.], [1., 1.], [0., 0.], [1., 1.], [0., 1.]] {
+            self.point(
+                [
+                    x + (u - 0.5) * width,
+                    y + (0.5 - v) * width * (96. / 360.),
+                    face + 0.00012,
+                ],
+                [0., 0., 1.],
+                [(origin + u * 360.) / 1152., (144. + v * 96.) / 384.],
+                finish,
+                substrate,
+            );
         }
     }
 
-    // Physical frames share the exact screen aperture, including after a
-    // rendition switch. Rail widths, dials and grille spacing are in metres.
-    fn fascia(&mut self, kind: usize, [width, height, depth]: V) {
-        let deluxe = kind >= 6;
-        let crt = matches!(kind, 0 | 5..=8);
-        let (w, h, offset) = if deluxe {
-            (width - 0.164, height - 0.34, 0.077)
-        } else {
-            (width - 0.08, height - 0.11, 0.015)
-        };
-        let y = height * 0.5 + 0.035 + offset;
-        let z = depth * 0.5;
-        let trim = match kind {
-            4 | 8 => 0xb3b5b3,
-            5 | 7 => 0xc2985e,
-            6 => 0x928576,
-            9 => 0x958066,
-            _ => 0x454953,
-        };
-        self.plane = [0., y, z + 0.013, w, h];
-        self.faceplate(crt);
-        // Stepped brass or anodized rails enclose the black glazing gasket.
-        for (edge, thick, d, material, colour) in [
-            (0., 0.012, 0.012, PLASTIC, 0x0b0d12),
-            (0.012, if crt { 0.009 } else { 0.003 }, 0.016, METAL, trim),
-        ] {
-            for k in [-1., 1.] {
-                let gap = edge + thick * 0.5;
-                self.block(
-                    [k * (w * 0.5 + gap), y, z + d * 0.5],
-                    [thick, h + edge * 2., d],
-                    material,
-                    colour,
-                );
-                self.block(
-                    [0., y + k * (h * 0.5 + gap), z + d * 0.5],
-                    [w + (edge + thick) * 2., thick, d],
-                    material,
-                    colour,
-                );
-            }
-        }
-        let badge_y = if deluxe { 0.078 } else { 0.063 };
-        if matches!(kind, 6..=8) {
-            let veneer = match kind {
-                6 => 0x59321d,
-                7 => 0x472313,
-                _ => 0xd94a20,
-            };
-            let material = if kind == 8 { PLASTIC } else { WOOD };
-            self.block(
-                [0., 0.156, z + 0.008],
-                [width - 0.034, 0.193, 0.016],
-                material,
-                veneer,
-            );
-            let grille = w * 0.63;
-            self.block(
-                [0., 0.174, z + 0.018],
-                [grille, 0.101, 0.01],
-                GRILLE,
-                0x32281f,
-            );
-            let count = (grille / 0.024) as usize;
-            for i in 0..count {
-                let x = grille * ((i as f32 + 0.5) / count as f32 - 0.5);
-                self.block(
-                    [x, 0.174, z + 0.026],
-                    [0.008, 0.103, 0.012],
-                    if kind == 7 { WOOD } else { METAL },
-                    trim,
-                );
-            }
-            for side in [-1., 1.] {
-                let x = side * width * 0.401;
-                for (r, d, col) in [
-                    (0.067, 0.017, 0x201b17),
-                    (0.055, 0.024, trim),
-                    (0.043, 0.046, 0x32302b),
-                    (0.038, 0.048, trim),
-                ] {
-                    self.dial([x, 0.166, z + 0.016], r, d, col);
-                }
-                self.block(
-                    [x, 0.189, z + 0.065],
-                    [0.004, 0.018, 0.002],
-                    SOLID,
-                    0x181616,
-                );
-                if kind == 7 {
-                    for j in 0..4 {
-                        self.block(
-                            [side * (w * 0.5 + 0.031 + 0.012 * j as f32), y, z + 0.004],
-                            [0.006, h + 0.115, 0.018],
-                            WOOD,
-                            0x99522a,
-                        );
-                    }
-                }
-            }
-            if kind == 8 {
-                self.block(
-                    [0., height + 0.085, 0.],
-                    [width * 0.45, 0.019, 0.04],
-                    PLASTIC,
-                    0x261d1d,
-                );
-                for s in [-1., 1.] {
-                    self.block(
-                        [s * width * 0.214, height + 0.058, 0.],
-                        [0.018, 0.056, 0.042],
-                        METAL,
-                        trim,
-                    );
-                }
-            }
-        } else if kind == 9 {
-            // Full-width fabric soundbar with vertical grille ribs and
-            // inset end caps on the late-model hi-fi console.
-            self.block(
-                [0., 0.175, z + 0.014],
-                [width - 0.05, 0.133, 0.03],
-                GRILLE,
-                0x262831,
-            );
-            for k in [-1., 1.] {
-                self.block(
-                    [k * (width * 0.5 - 0.049), 0.175, z + 0.033],
-                    [0.048, 0.133, 0.009],
-                    METAL,
-                    trim,
-                );
-                self.block(
-                    [k * (width * 0.5 - 0.025), y, z + 0.008],
-                    [0.026, h + 0.136, 0.02],
-                    METAL,
-                    trim,
-                );
-            }
-        } else {
-            for k in [-1., 1.] {
-                if kind == 5 {
-                    self.dial([k * width * 0.427, 0.061, z], 0.021, 0.021, trim);
-                }
-                if matches!(kind, 3 | 5) {
-                    self.block(
-                        [k * width * 0.246, 0.062, z + 0.006],
-                        [width * 0.294, 0.033, 0.013],
-                        GRILLE,
-                        0x17181a,
-                    );
-                }
-                if kind == 4 {
-                    self.block(
-                        [k * (width * 0.5 - 0.012), y, z + 0.008],
-                        [0.018, h + 0.056, 0.019],
-                        METAL,
-                        trim,
-                    );
-                }
-                if !crt {
-                    self.block(
-                        [k * width * 0.348, 0.008, 0.],
-                        [0.138, 0.016, 0.213],
-                        METAL,
-                        trim,
-                    );
-                }
-            }
-            if kind == 4 {
-                self.block(
-                    [0., 0.062, z + 0.004],
-                    [width, 0.054, 0.01],
-                    METAL,
-                    0x939599,
-                );
-            }
-        }
-        let badge = 0.098_f32.min(width * 0.22);
-        self.front([0., badge_y, z + 0.019], badge, badge * 0.258, 12., WHITE);
-        self.front([0.069, badge_y, z + 0.019], 0.006, 0.006, 39., 0xff9251);
-    }
-
-    fn cabinet(&mut self, kind: usize, screen: bool, ratio: f32, record: bool) {
-        let edition = kind.checked_sub(6);
-        let kind = edition.map_or(kind, |i| [0, 1, 2, 3][i]);
-        let wood = [0x7d4931, 0x74442e, 0x323238, 0x3d251d, 0x87482b, 0x33221b][kind];
-        let face = [0xc8a772, 0x9b7149, 0xa3a09a, 0xad8e74, 0xb5986f, 0xcaaf86][kind];
-        let (width, height, depth) = if screen {
-            let w = (ratio * 0.85).min(1.55);
-            (
-                w + 0.08,
-                w / ratio + 0.11,
-                if kind == 5 { 0.54 } else { 0.115 },
-            )
-        } else {
-            [
-                (0.53, 0.64, 0.30),
-                (0.91, 0.54, 0.36),
-                (1.21, 0.394, 0.39),
-                (1.26, 0.41, 0.42),
-                (0.56, 0.692, 0.31),
-                (1.24, 0.408, 0.41),
-            ][kind]
-        };
-        let (width, height, depth) = match edition {
-            Some(i) if screen => {
-                // Resize the picture opening only. Fixed bottom rail and
-                // moulding dimensions keep the controls round at any ratio.
-                let h = (1.37 / ratio).min(0.762);
-                (h * ratio + 0.164, h + 0.34, [0.51, 0.46, 0.38, 0.094][i])
-            }
-            Some(i) => [
-                (0.658, 0.688, 0.326),
-                (0.775, 0.561, 0.286),
-                (1.03, 0.609, 0.301),
-                (1.132, 0.628, 0.196),
-            ][i],
-            None => (width, height, depth),
-        };
-        let height = if edition.is_none() && !screen && (kind == 0 || kind == 4) {
-            height * 0.87
-        } else {
-            height
-        };
-        let z = depth * 0.5;
-        let y = height * 0.5 + 0.035;
-        if screen {
-            self.strip = [y, -z - 0.009, width * 0.92, height * 0.85];
-        }
-        self.feet = [width * 0.348, 0., 0.037, depth * 0.455];
-        let shell = edition.map_or(if screen && kind != 5 { 0x22252b } else { wood }, |i| {
-            [0x744421, 0x54261b, 0xba3914, 0x141f2c][i]
-        });
-        for k in [-1., 1.] {
-            self.block(
-                [k * self.feet[0], 0.021, 0.],
-                [2. * self.feet[2], 0.042, 2. * self.feet[3]],
-                PLASTIC,
-                0x18181b,
-            );
-        }
-        let finish = match (screen, edition, kind) {
-            (true, Some(2), _) => PLASTIC,
-            (true, Some(3), _) | (true, None, 1 | 3 | 4) => METAL,
-            _ => WOOD,
-        };
-        self.block([0., y, 0.], [width, height, depth], finish, shell);
-        self.block(
-            [0., y, -z],
-            [width * 0.942, height * 0.87, 0.012],
-            PLASTIC,
-            0x232226,
-        );
-        let plate = 0.17_f32.min(width * 0.29);
-        self.quad(
-            [width * 0.24, y + height * 0.199, -z - 0.007],
-            [-plate, 0., 0.],
-            [0., plate * 0.446, 0.],
-            [0., 0., -1.],
-            13.,
-            WHITE,
-        );
-        for i in 0..12 {
-            self.block(
-                [
-                    -width * 0.187,
-                    y - height * 0.23 + height * 0.042 * i as f32,
-                    -z - 0.007,
-                ],
-                [width * 0.4, 0.008, 0.008],
-                SOLID,
-                0x09090a,
-            );
-        }
-        for k in [-1., 1.] {
-            for j in [-1., 1.] {
-                self.block(
-                    [k * width * 0.442, y + j * height * 0.388, -z - 0.007],
-                    [0.014, 0.014, 0.004],
-                    METAL,
-                    0x85817a,
-                );
-            }
-        }
-        if screen {
-            self.fascia(edition.map_or(kind, |i| i + 6), [width, height, depth]);
-            return;
-        }
-        if let Some(i) = edition {
-            let mat = 44. + i as f32;
-            self.front([0., y, z + 0.001], width, height, mat, WHITE);
-            self.front(
-                [0., y - height * 0.11, z + 0.003],
-                width * 0.825,
-                height * 0.136,
-                SCALE,
-                WHITE,
-            );
-            self.front(
-                [0., y - height * 0.262, z + 0.003],
-                width * 0.399,
-                height * 0.092,
-                METER,
-                WHITE,
-            );
-            for sign in [-1., 1.] {
-                self.dial(
-                    [sign * width * 0.332, y - height * 0.322, z + 0.004],
-                    height * 0.063,
-                    0.017,
-                    if i == 0 { 0xc49255 } else { 0xc0c2c7 },
-                );
-            }
-            if record {
-                let x = -0.29 - width * 0.5;
-                self.block([x, 0.226, 0.], [0.452, 0.452, 0.015], PRINT, 0x393428);
-                self.front([x, 0.226, 0.009], 0.45, 0.45, ALBUM, WHITE);
-                self.front([x - 0.08, 0.226, -0.009], 0.44, 0.44, RECORD, WHITE);
-            }
-            return;
-        }
-        let badge = 0.110;
-        {
-            let upright = kind == 0 || kind == 4;
-            let wide = kind == 2 || kind == 3 || kind == 5;
-            if upright {
-                self.block(
-                    [0., height + 0.112, 0.],
-                    [width * 0.7, 0.035, 0.05],
-                    METAL,
-                    face,
-                );
-                self.block(
-                    [0., height + 0.112, 0.],
-                    [width * 0.59, 0.041, 0.058],
-                    WOOD,
-                    wood,
-                );
-                for k in [-1., 1.] {
-                    self.block(
-                        [width * k * 0.33, height + 0.073, 0.],
-                        [0.021, 0.073, 0.04],
-                        METAL,
-                        0xafa398,
-                    );
-                    self.block(
-                        [width * k * 0.33, height + 0.037, 0.],
-                        [0.044, 0.017, 0.066],
-                        METAL,
-                        face,
-                    );
-                }
-            }
-            if upright || kind == 5 {
-                self.front(
-                    [0., y, z + 0.001],
-                    width,
-                    height,
-                    if upright { 14. } else { 15. },
-                    WHITE,
-                );
-            } else {
-                self.block(
-                    [0., y, z],
-                    [width * 0.967, height * 0.91, 0.018],
-                    METAL,
-                    face,
-                );
-                self.front(
-                    [0., y + height * 0.17, z + 0.01],
-                    width * 0.87,
-                    height * 0.405,
-                    GRILLE,
-                    0x33251a,
-                );
-            }
-            let dial_y = y + if wide {
-                0.128
-            } else if upright {
-                -0.109
-            } else {
-                -0.071
-            };
-            self.front([0., dial_y, z + 0.023], width * 0.85, 0.055, SCALE, WHITE);
-            self.front(
-                [
-                    0.,
-                    y + if wide {
-                        -0.024
-                    } else if upright {
-                        0.071
-                    } else {
-                        0.092
-                    },
-                    z + 0.024,
-                ],
-                width * if upright { 0.567 } else { 0.49 },
-                width * if upright { 0.236 } else { 0.135 },
-                METER,
-                WHITE,
-            );
-            for k in [-1., 1.] {
-                let x = k * width * if upright { 0.293 } else { 0.364 };
-                let ny = if wide { y - 0.034 } else { y - height * 0.326 };
-                let r = if wide { 0.09 } else { 0.061 };
-                self.dial([x, ny, z + 0.017], r, 0.037, face);
-                self.dial([x, ny, z + 0.054], r * 0.83, 0.005, 0xb4a589);
-                self.block(
-                    [x + 0.014, ny + r * 0.591, z + 0.06],
-                    [0.006, 0.019, 0.004],
-                    SOLID,
-                    0x411f1a,
-                );
-            }
-            if record {
-                // Stand the LP alongside a portable, or on the receiver's top.
-                let (x, bottom, z) = if upright {
-                    (-0.595, 0., 0.)
-                } else {
-                    (-0.213, height + 0.035, -0.05)
-                };
-                self.block(
-                    [x + 0.065, bottom + 0.014, z],
-                    [0.492, 0.028, 0.127],
-                    WOOD,
-                    0x4a3026,
-                );
-                self.block(
-                    [x, bottom + 0.245, z],
-                    [0.439, 0.439, 0.014],
-                    PRINT,
-                    0x382a20,
-                );
-                self.front([x, bottom + 0.245, z + 0.008], 0.438, 0.438, ALBUM, WHITE);
-                self.front(
-                    [x + 0.10, bottom + 0.245, z - 0.011],
-                    0.423,
-                    0.423,
-                    RECORD,
-                    WHITE,
-                );
-            }
-        }
-        self.front([0., 0.07, z + 0.024], badge, badge * 0.258, 12., WHITE);
-    }
     fn oled(&mut self, ratio: f32) {
         let h = (1.67 / ratio).min(0.97);
         let w = ratio * h;
@@ -900,7 +476,7 @@ impl Mesh {
             METAL,
             0x292932,
         );
-        self.front([0., 0.556, 0.017], w + 0.013, h + 0.013, SOLID, 0x040506);
+        self.front([0., 0.5535, 0.017], w + 0.013, h + 0.018, SOLID, 0x040506);
         self.plane = [0., 0.556, 0.018, w, h];
         self.strip = [0.556, -0.020, w - 0.032, h - 0.032];
         self.front([0., 0.556, 0.018], w, h, SCREEN, WHITE);
@@ -912,14 +488,8 @@ impl Mesh {
             56.,
             WHITE,
         );
-        self.front(
-            [0., 0.556 - h * 0.5 - 0.006, 0.019],
-            0.042,
-            0.010,
-            12.,
-            WHITE,
-        );
-        self.front([0., 0.56, -0.017], -0.235, 0.14, 14., WHITE);
+        self.imprint([0., 0.556 - h * 0.5 - 0.00575, 0.017], 0.038, 12., 0x040506);
+        self.rear([0., 0.556, -0.016], w, h);
     }
     pub fn build(
         kit: &Kit,
@@ -963,25 +533,60 @@ impl Mesh {
             v[4..11].copy_from_slice(&profile[..7]);
             v[12..15].copy_from_slice(&profile[7..]);
         }
+        if let Some(bytes) = kit.fixtures {
+            mesh.bank = fixtures::Bank::read(bytes, id, &mut lights).unwrap_or_default();
+        }
         mesh.light_mesh(&lights)?;
         if matches!(id, 2 | 5) {
-            // Widen the compact interior once. No second pass is needed
-            // for these rooms, so the reflection range is empty.
+            // Widen the compact interior once before adding city geometry.
             mesh.indices = mesh
                 .indices
                 .chunks_exact(2)
                 .flat_map(|p| [p[0], p[1], 0, 0])
                 .collect();
+            if id == 5 {
+                mesh.table_detail();
+            }
+            let interior = mesh.indices.len();
             mesh.waterfront(id, kit.bay)?;
             mesh.mirror_start = (mesh.indices.len() / 4) as u32;
+            if id == 5 {
+                // Reproject the actual bouquet, vessels, books and flame.
+                // Skip the two reflecting surfaces themselves and the city.
+                for offset in (0..interior).step_by(12) {
+                    let index =
+                        u32::from_le_bytes(mesh.indices[offset..offset + 4].try_into().ok()?);
+                    let vertex = &mesh.data[index as usize * STRIDE..];
+                    let finish =
+                        (f32::from_le_bytes(vertex[44..48].try_into().ok()?) * 255.).round() as u8;
+                    if f32::from_le_bytes(vertex[32..36].try_into().ok()?) == 52.
+                        && matches!(finish, 151..=158 | 161..=167 | 169..=170)
+                    {
+                        mesh.indices.extend_from_within(offset..offset + 12);
+                    }
+                }
+            }
         }
         mesh.split = mesh.count();
-        if screen && kind == 2 {
-            mesh.projection(ratio);
-        } else if screen && kind == 10 {
-            mesh.oled(ratio);
-        } else if !screen || kind != 0 || mesh.vintage(model).is_none() {
-            mesh.cabinet(kind, screen, ratio, record);
+        if era(screen, kind) != id {
+            return None;
+        }
+        // A room owns one physical rig. Moving to the hi-fi does not swap
+        // cabinets, textures, transport or lighting.
+        match id {
+            0 => mesh.vintage(model)?,
+            1 => mesh.parlor(record),
+            4 => mesh.projection(ratio),
+            5 => mesh.oled(ratio),
+            _ => mesh.display(id, ratio),
+        }
+        if let Some(receiver) = Receiver::for_room(id).filter(|_| id != 1) {
+            mesh.stereo(kit, id, receiver, record)?;
+        }
+        if let Some(pack) = kit.fixtures {
+            // A legacy light map or a topology change can use the analytic fallback.
+            let _ =
+                fixtures::Bank::equipment(pack, id, &mut mesh.data[mesh.split as usize * STRIDE..]);
         }
         mesh.actor = mesh.count();
         mesh.listener();
@@ -1017,6 +622,167 @@ impl Mesh {
                 22.,
                 0x26232b,
             );
+        }
+    }
+}
+
+// Retain the authored table topology alongside its subdivided close-up mesh.
+// Each triangle references the original, fully lit vertex buffer. The same
+// topology is used for the object and its reflection throughout a gesture.
+#[derive(Default)]
+pub struct DrawPlan {
+    main: Vec<Chunk>,
+    reflection: Vec<Chunk>,
+}
+struct Chunk {
+    range: std::ops::Range<u32>,
+    // Some batches move in the shader (ships, stars, drapes). Never reject
+    // them using their undeformed positions.
+    bounds: Option<[V; 2]>,
+    detail: Option<bool>,
+}
+impl Mesh {
+    pub fn draw_plan(&self) -> (DrawPlan, std::borrow::Cow<'_, [u8]>) {
+        let mut plan = DrawPlan::default();
+        let mut bytes = std::borrow::Cow::Borrowed(self.indices.as_slice());
+        let width = if self.mirror_start == 0 { 2 } else { 4 };
+        let end = (bytes.len() / width) as u32;
+        let split = if width == 4 { self.mirror_start } else { end };
+        let append = |chunks: &mut Vec<Chunk>,
+                      region: std::ops::Range<u32>,
+                      detail: Option<bool>,
+                      reflected: bool| {
+            for (number, part) in self.indices
+                [region.start as usize * width..region.end as usize * width]
+                .chunks(3 * 1024 * width)
+                .enumerate()
+            {
+                let start = region.start + (number as u32) * 3 * 1024;
+                let mut bounds = [[f32::INFINITY; 3], [f32::NEG_INFINITY; 3]];
+                let fixed = part.chunks_exact(width).all(|idx| {
+                    let id = if width == 4 {
+                        u32::from_le_bytes(idx.try_into().unwrap()) as usize
+                    } else {
+                        u16::from_le_bytes(idx.try_into().unwrap()) as usize
+                    };
+                    let vertex = &self.data[id * STRIDE..][..STRIDE];
+                    let value = |k: usize| f32::from_le_bytes(vertex[k..k + 4].try_into().unwrap());
+                    if value(32) != 52. {
+                        return false;
+                    }
+                    for axis in 0..3 {
+                        let v = value(axis * 4);
+                        bounds[0][axis] = bounds[0][axis].min(v);
+                        bounds[1][axis] = bounds[1][axis].max(v);
+                    }
+                    true
+                });
+                chunks.push(Chunk {
+                    range: start..start + (part.len() / width) as u32,
+                    // The shader reflects these positions before projection.
+                    bounds: (fixed && !reflected).then_some(bounds),
+                    detail,
+                });
+            }
+        };
+        if self.cage.is_empty() {
+            append(&mut plan.main, 0..split, None, false);
+            append(&mut plan.reflection, split..end, None, true);
+        } else {
+            let fine = self.curved.clone();
+            // table_detail writes the refined pieces last, all reflective.
+            let reflected = end - (fine.end - fine.start);
+            debug_assert_eq!(
+                &self.indices[fine.start as usize * 4..fine.end as usize * 4],
+                &self.indices[reflected as usize * 4..]
+            );
+            append(&mut plan.main, 0..fine.start, None, false);
+            append(&mut plan.main, fine.clone(), Some(true), false);
+            append(&mut plan.reflection, split..reflected, None, true);
+            append(&mut plan.reflection, reflected..end, Some(true), true);
+            bytes.to_mut().extend_from_slice(&self.cage);
+            for list in [&mut plan.main, &mut plan.reflection] {
+                list.push(Chunk {
+                    range: end..(bytes.len() / 4) as u32,
+                    bounds: None,
+                    detail: Some(false),
+                });
+            }
+            append(&mut plan.main, fine.end..split, None, false);
+        }
+        (plan, bytes)
+    }
+}
+
+impl DrawPlan {
+    /// Reject a fixed batch only when all eight corners are beyond the same
+    /// clip plane. Merging consecutive ranges keeps draw-call counts small.
+    pub fn visible(
+        &self,
+        reflected: bool,
+        moving: bool,
+        projection: &[f32],
+        view: &[f32],
+        eye: V,
+        mut draw: impl FnMut(std::ops::Range<u32>),
+    ) {
+        let chunks = if reflected {
+            &self.reflection
+        } else {
+            &self.main
+        };
+        let mut run = 0..0;
+        for chunk in chunks {
+            if chunk.detail == Some(moving) {
+                continue;
+            }
+            if let Some([lo, hi]) = chunk.bounds {
+                let mut mask = 31u8;
+                for j in 0..8 {
+                    let p: V = std::array::from_fn(|k| {
+                        if j & (1 << k) == 0 {
+                            lo[k] - 0.04
+                        } else {
+                            hi[k] + 0.04
+                        }
+                    });
+                    let coord = |i: usize| {
+                        (p[0] - eye[0]) * view[i]
+                            + (p[1] - eye[1]) * view[i + 4]
+                            + (p[2] - eye[2]) * view[i + 8]
+                            + view[i + 12]
+                    };
+                    let (x, y, z) = (coord(0), coord(1), coord(2));
+                    let clip = |i: usize| {
+                        projection[i] * x
+                            + projection[i + 4] * y
+                            + projection[i + 8] * z
+                            + projection[i + 12]
+                    };
+                    let (x, y, w) = (clip(0), clip(1), clip(3));
+                    mask &= (x < -w) as u8
+                        | ((x > w) as u8) << 1
+                        | ((y < -w) as u8) << 2
+                        | ((y > w) as u8) << 3
+                        | ((w <= 0.) as u8) << 4;
+                    if mask == 0 {
+                        break;
+                    }
+                }
+                if mask != 0 {
+                    continue;
+                }
+            }
+            if run.end != chunk.range.start {
+                if !run.is_empty() {
+                    draw(run.clone());
+                }
+                run.start = chunk.range.start;
+            }
+            run.end = chunk.range.end;
+        }
+        if !run.is_empty() {
+            draw(run.clone());
         }
     }
 }

@@ -126,7 +126,9 @@ function feedback(t) {
   t.mock.timers.enable({apis:['setTimeout']})
   const message = {textContent:''}
   const close = new EventTarget()
-  const notice = {hidden:true, querySelector:key => key === 'button' ? close : message}
+  const details = {}, stats = {}, progress = {removeAttribute(key){ delete this[key] }}
+  const parts = {button:close,'[role=status]':message,'#buffer-details':details,'#buffer-stats':stats,progress}
+  const notice = {hidden:true, querySelector:key => parts[key]}
   const browser = {navigator:{}, document:{getElementById:key => key === 'playback-notice' && notice}}
   const api = controls(browser)
   const attach = () => {
@@ -138,8 +140,82 @@ function feedback(t) {
     api.attach(v,'Title','',false)
     return v
   }
-  return {api, attach, message, notice, close, tick:ms=>t.mock.timers.tick(ms)}
+  return {api, attach, message, notice, close, details, stats, progress, tick:ms=>t.mock.timers.tick(ms)}
 }
+
+test('switching apps keeps loading video and room output inline while preserving intentional PiP', () => {
+  const browser = Object.assign(new EventTarget(), {navigator:{},document:new EventTarget()})
+  const decoder = () => Object.assign(new EventTarget(), {
+    autoPictureInPicture:true, disablePictureInPicture:false,
+    hasAttribute(name) { return name === 'data-bluefin-pip' && !!this.ticket },
+    setAttribute() {}, webkitSetPresentationMode(mode) { this.webkitPresentationMode = mode }
+  })
+  const media = decoder(), canvas = decoder()
+  browser.document.getElementById = id => id === 'bf-room-output' ? canvas : null
+  const api = controls(browser)
+  api.attach(media, 'Movie', '', false)
+  for (const event of ['visibilitychange','pagehide','pageshow']) {
+    for (const video of [media, canvas]) video.webkitPresentationMode = 'picture-in-picture'
+    const target = event === 'visibilitychange' ? browser.document : browser
+    target.dispatchEvent(new Event(event))
+    for (const video of [media, canvas]) {
+      assert.equal(video.webkitPresentationMode, 'inline')
+      assert(video.disablePictureInPicture && !video.autoPictureInPicture)
+    }
+  }
+  media.ticket = 'active'
+  media.webkitPresentationMode = canvas.webkitPresentationMode = 'picture-in-picture'
+  browser.document.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(media.webkitPresentationMode, 'picture-in-picture')
+  assert.equal(canvas.webkitPresentationMode, 'inline')
+  api.clear(media)
+})
+
+test('a library failure replaces loading, dismissal retires feedback, and retry gets a clean transport', t => {
+  const {api,attach,message,notice,stats,close,tick} = feedback(t)
+  const v = attach()
+  v.id = 'media'
+  tick(900)
+  assert(!notice.hidden)
+  const retired = v.__bluefinTransfer
+  retired.feedback('failed')
+  v.emit('emptied')
+  tick(2000)
+  assert.match(message.textContent,/failed/i)
+  assert.equal(stats.textContent,'')
+  assert.equal(api.dock(true),true)
+  v.emit('waiting')
+  tick(30000)
+  assert(notice.hidden)
+  api.clear(v)
+  const next = attach()
+  next.emit('playing')
+  retired.feedback('failed')
+  tick(30000)
+  assert(notice.hidden)
+  next.__bluefinTransfer.feedback('blocked')
+  assert(!close.hidden && /Press Play/.test(message.textContent))
+  next.emit('playing')
+  assert(notice.hidden)
+  api.clear(next)
+})
+
+test('minimizing during loading suppresses late events without pausing playback', t => {
+  const {api,attach,notice,tick} = feedback(t)
+  const v = attach()
+  assert.equal(api.dock(true),false)
+  v.emit('loadstart')
+  v.emit('waiting')
+  tick(5000)
+  assert(notice.hidden && !v.paused)
+  api.dock(false)
+  tick(900)
+  assert(!notice.hidden)
+  api.clear(v)
+  v.emit('waiting')
+  tick(5000)
+  assert(notice.hidden)
+})
 
 test('a decoder retry and an arbitrarily slow stream never become a terminal error', t => {
   const {attach,message,notice,tick} = feedback(t)
@@ -204,4 +280,27 @@ test('HLS recovery, terminal errors, dismissal and ownership are independent of 
   api.clear(next)
   tick(1000)
   assert(notice.hidden)
+})
+
+test('slow media counts only playable seconds and the current transfer, and stops sampling on detach', t => {
+  const {api,attach,notice,tick,progress,stats,details} = feedback(t)
+  const clip = attach()
+  clip.currentTime = 10
+  clip.buffered = {length:2,start:i=>[0,50][i],end:i=>[11.5,65][i]}
+  Object.assign(clip.__bluefinTransfer,{measured:true,bytes:3000})
+  tick(799)
+  assert(notice.hidden)
+  tick(1)
+  assert.equal(progress.max,3)
+  assert.equal(progress.value,1.5)
+  assert.match(stats.textContent,/1.5 of 3 s buffered.*elapsed.*B\/s/)
+  clip.currentTime = 25
+  tick(1000)
+  assert.equal(progress.value,undefined)
+  assert.match(stats.textContent,/0 B\/s/)
+  api.clear(clip)
+  tick(3000)
+  assert(notice.hidden && details.hidden)
+  assert.equal(clip.__bluefinTransfer,undefined)
+  assert.equal(stats.textContent,'')
 })

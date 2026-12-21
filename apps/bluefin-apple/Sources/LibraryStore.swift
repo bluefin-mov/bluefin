@@ -44,6 +44,7 @@ struct PublicPlaybackProgress {
     @Published private(set) var clearingHomeHistory = false
     var searchHistoryAvailable: Bool { searchHistoryGeneration != nil && !preview && session != nil }
     private var homeRevision = UUID()
+    private var lastLoadedHome: (account: UUID, time: TimeInterval)?
     private var recommendationRequest: UUID?
     private var lastHomeSearch: (key: String, date: Date)?
     private var artworkPrefetch: Task<Void, Never>?
@@ -116,6 +117,11 @@ struct PublicPlaybackProgress {
         warm: { try await RustBridge.call("meshWarmConnection", session: $0) },
         refresh: { [weak self] context in
             guard let self, self.accountContext == context, !self.signingOut else { return }
+            // A brief switch to Safari can produce multiple path changes.
+            // The transport has already reauthenticated. Keep the recent page.
+            if let last = self.lastLoadedHome, last.account == context,
+               self.initialHomeLoaded, !self.homeLibraryUnavailable,
+               ProcessInfo.processInfo.systemUptime - last.time < 45 { return }
             await self.refresh()
         },
         isCurrent: { [weak self] context in
@@ -548,6 +554,9 @@ struct PublicPlaybackProgress {
             libraryResponded = true
         }
         if current() {
+            if libraryResponded && !libraryFailed && !shelfFailed {
+                lastLoadedHome = (generation, ProcessInfo.processInfo.systemUptime)
+            }
             homeLibraryUnavailable = libraryFailed && !libraryResponded
             libraryProblem = homeLibraryUnavailable ? "Your library is unavailable."
                 : libraryFailed ? "Some library sections couldn’t refresh." : nil
@@ -559,6 +568,7 @@ struct PublicPlaybackProgress {
         searchHistoryGeneration = nil; homeHistoryProblem = nil; clearingHomeHistory = false
         homeLibraryUnavailable = false
         libraryProblem = nil
+        lastLoadedHome = nil
         homeRevision = UUID(); recommendationRequest = nil; lastHomeSearch = nil
         home = .init(resume: [], latest: [], nextUp: [])
         artworkPrefetch?.cancel(); artworkPrefetch = nil
@@ -962,6 +972,9 @@ struct PublicPlaybackProgress {
                     // VOD seeks in the native item timeline. A served manifest's query
                     // string alone cannot prove that its media begins at that position.
                     fields["fullVideoTimeline"] = item.Type != "TvChannel"
+                    if let path = meshRecovery.playbackNetworkClass {
+                        fields["networkClass"] = path
+                    }
                     fields.merge((videoOptions ?? .init()).plannerFields) { _, new in new }
                     fields["videoCapabilities"] = try VideoDeviceCapabilities.current().jsonDictionary()
                 }
@@ -999,7 +1012,8 @@ struct PublicPlaybackProgress {
                 try Task.checkCancellation()
                 guard accountGeneration == generation, playbackRevision == revision else { throw CancellationError() }
                 let controller = try PlaybackController(item: item, url: url, plan: plan, session: session,
-                                                        nativeAsset: admittedAsset)
+                                                        nativeAsset: admittedAsset,
+                                                        limitedNetwork: fields["networkClass"] != nil && (videoOptions?.quality ?? .automatic) == .automatic)
                 try pending.transfer()
                 publish(controller)
                 controller.loadSkipSegments(for: session)

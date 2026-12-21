@@ -189,8 +189,15 @@ private final class BluefinPlaybackIdentity: NSObject, AVPlayerPlaybackCoordinat
 @MainActor struct NativeSharePlayControls: View {
     @ObservedObject private var sharing = NativeIntegrations.shared.sharing
     var body: some View {
-        if sharing.pending != nil { Button("Join SharePlay with this library account") { sharing.acceptPending() } }
-        if sharing.joined || sharing.activating { Button("Leave SharePlay") { sharing.leave() } }
+        // Reserve space only while there is an actual SharePlay action.
+        if sharing.pending != nil || sharing.joined || sharing.activating {
+            VStack(spacing: 12) {
+                if sharing.pending != nil { Button("Join SharePlay with this library account") { sharing.acceptPending() } }
+                if sharing.joined || sharing.activating { Button("Leave SharePlay") { sharing.leave() } }
+            }
+            .padding()
+            .padding(.top, 12)
+        }
     }
 }
 #endif

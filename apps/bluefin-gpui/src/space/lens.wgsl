@@ -9,8 +9,8 @@ const BLOCK: f32 = 6.0;
 struct Varying {
     @builtin(position) position: vec4f,
     @location(0) uv: vec2f,
-    @location(2) @interpolate(flat) strength: f32,
-    @location(1) @interpolate(flat) scale: f32,
+    @location(2) @interpolate(flat, either) strength: f32,
+    @location(1) @interpolate(flat, either) scale: f32,
 }
 
 @vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) density: u32) -> Varying {

@@ -156,7 +156,8 @@ impl Bluefin {
         let cols = columns(width);
         let h = (width / cols as f32 * 0.54).clamp(88., 132.);
         let art_height = h - 40.;
-        let highlight = !self.in_menu && !self.searching && self.finder.cursor.is_none();
+        let highlight = !cfg!(target_os = "tvos")
+            && !self.in_menu && !self.searching && self.finder.cursor.is_none();
         list = list.child(
             div()
                 .flex_none()

@@ -20,6 +20,8 @@ use zeroize::Zeroize;
 #[derive(Clone, Default)]
 pub(crate) struct View {
     pub reachable: usize,
+    pub automatic_scope: Option<[u8; 32]>,
+    pub grants: Vec<([u8; 32], Peer)>,
     pub message: String,
     pub codes: Vec<(String, String)>,
     pub libraries: Vec<(String, String)>,
@@ -88,6 +90,8 @@ struct Journal {
     provisional: Option<Provisional>,
     #[serde(default)]
     available: Vec<Available>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_scope: Option<[u8; 32]>,
     #[serde(default)]
     authorities: Vec<Authority>,
 }
@@ -116,6 +120,7 @@ impl Default for Journal {
             provisional: None,
             available: vec![],
             authorities: vec![],
+            automatic_scope: None,
         }
     }
 }
@@ -365,9 +370,20 @@ fn retain_manual<S: Store>(store: &mut S, approval: ManualApproval) -> Result<()
 fn commit<S: Store>(store: &mut S, journal: &Journal) -> Result<()> {
     store.commit(serde_json::to_value(journal).map_err(|_| invalid())?)
 }
+pub(crate) fn scope_id(value: &str) -> [u8; 32] {
+    Sha256::digest(value.as_bytes()).into()
+}
 fn view(journal: &Journal, message: &str) -> View {
     View {
         reachable: 0,
+        automatic_scope: journal.automatic_scope,
+        grants: journal
+            .handoffs
+            .intents
+            .iter()
+            .filter(|i| !i.cancelled)
+            .filter_map(|i| Some((scope_id(&i.consent.as_ref()?.scope), i.peer?)))
+            .collect(),
         message: message.into(),
         libraries: journal
             .receivers
@@ -394,6 +410,12 @@ fn view(journal: &Journal, message: &str) -> View {
     }
 }
 enum LocalAction {
+    Sharing {
+        owner: Authority,
+        installation: [u8; 32],
+        peers: Vec<Peer>,
+        automatic: Option<bool>,
+    },
     CancelScope {
         scope: String,
     },
@@ -429,6 +451,37 @@ enum LocalAction {
 fn local<S: Store>(store: &mut S, action: LocalAction) -> Result<bool> {
     let mut journal = saved(store)?;
     match action {
+        LocalAction::Sharing {
+            owner,
+            installation,
+            peers,
+            automatic,
+        } => {
+            if let Some(enabled) = automatic {
+                journal.automatic_scope = enabled.then(|| scope_id(&owner.scope));
+            }
+            if automatic != Some(false) {
+                for peer in peers {
+                    if journal.handoffs.intents.iter().any(|i| {
+                        i.peer == Some(peer)
+                            && (!i.cancelled || automatic.is_some())
+                            && i.consent.as_ref().is_some_and(|c| c.scope == owner.scope)
+                    }) {
+                        continue;
+                    }
+                    let op = crate::library_handoff::operation(*uuid::Uuid::new_v4().as_bytes());
+                    journal.handoffs.capture(
+                        op.clone(),
+                        installation,
+                        Some((owner.scope.clone(), owner.route.clone())),
+                    )?;
+                    journal.handoffs.bind(&op, installation, peer)?;
+                }
+                if !journal.authorities.iter().any(|a| a.scope == owner.scope) {
+                    journal.authorities.push(owner);
+                }
+            }
+        }
         LocalAction::CancelScope { scope } => journal.handoffs.cancel_pending_scope(&scope),
         LocalAction::CaptureMany {
             operation,
@@ -452,6 +505,8 @@ fn local<S: Store>(store: &mut S, action: LocalAction) -> Result<bool> {
                     }
                 }
             }
+            // Only the specifically enabled account can share automatically.
+            authorities.retain(|a| journal.automatic_scope == Some(scope_id(&a.scope)));
             journal.handoffs.capture_many(
                 operation,
                 installation,
@@ -1509,6 +1564,46 @@ impl Manager {
         })
         .await
         .map_err(|_| "The library consent worker stopped.".to_owned())?
+    }
+    pub(crate) async fn sharing(
+        &mut self,
+        profile: &Profile,
+        expected: [u8; 32],
+        target: Option<Peer>,
+        enabled: bool,
+    ) -> Result<()> {
+        if profile.mesh_paused || profile.pending.is_some() || profile.issue.is_some() {
+            return Err("Finish the current device operation before changing sharing.".into());
+        }
+        let current = crate::mesh::library_authorizer().ok_or("Select a library first.")?;
+        let owner = Authority {
+            scope: current.scope(),
+            route: current.route()?,
+            credential: current.credential()?,
+        };
+        if scope_id(&owner.scope) != expected {
+            return Err("The library changed. Review access again.".into());
+        }
+        let peers = match target {
+            Some(peer) if profile.peers.contains(&peer) && enabled => vec![peer],
+            Some(_) => return Err("This link is unavailable.".into()),
+            None => profile.peers.clone(),
+        };
+        let installation = mesh_connect::native::DeviceIdentity::from_seed(profile.seed)
+            .map_err(|_| invalid())?
+            .listener_endpoint_id()
+            .map_err(|_| invalid())?;
+        self.submit(
+            profile,
+            LocalAction::Sharing {
+                owner,
+                installation,
+                peers,
+                automatic: target.is_none().then_some(enabled),
+            },
+        )
+        .await?;
+        Ok(())
     }
     pub(crate) async fn capture(
         &mut self,

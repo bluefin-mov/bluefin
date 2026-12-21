@@ -2,6 +2,21 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
+import { browserRelayUrl, adaptRelaySockets } from '../site/relay-socket.mjs'
+const relayPolicy = JSON.parse(readFileSync(new URL('../../bluefin-universal/mesh-policy.json',import.meta.url)))
+const relayHosts = new Set(relayPolicy.relays.map(relay=>new URL(relay).hostname))
+for (const region of ['use1-1','usw1-1']) {
+  const host = region+'.relay.n0.iroh.link'
+  assert.equal(browserRelayUrl('https://'+host+'./ping',relayHosts),'https://'+host+'/ping')
+  assert.equal(browserRelayUrl('https://'+host+'./relay',relayHosts),'https://'+host+'./relay')
+  for (const suffix of ['/relay',':443/relay?test=1']) {
+    assert.equal(browserRelayUrl('wss://'+host+'.'+suffix,relayHosts), 'wss://'+host+suffix)
+  }
+}
+for (const url of ['wss://example.org./relay','wss://example.org./other','wss://example.org/relay','https://example.org./relay','ws://example.org./relay']) {
+  assert.equal(browserRelayUrl(url,relayHosts), url)
+}
+assert.throws(()=>adaptRelaySockets('no matching socket',relayPolicy))
 const engines = createRequire(import.meta.url)('playwright')
 const origin = 'https://bluefin.mov'
 const resources = {
@@ -20,10 +35,56 @@ try {
   await page.goto(origin)
   await page.evaluate(async () => {
     window.ui = await import('/connect.js')
-    ui.installConnect(action => { if (action === 'close') ui.closeConnect() })
+    window.claims = []
+    window.sample = 'https://bluefin.mov/#bluefin-connect=MC1-TEST'
+    ui.installConnect((action, value) => {
+      if (action === 'close') ui.closeConnect()
+      if (action === 'claim') claims.push(value)
+      if (action === 'clear') window.cleared = (window.cleared || 0) + 1
+    }, input => input === sample ? 'ABC123' : '')
     window.update = data => ui.updateConnect(JSON.stringify({libraries:[],peers:0,...data}))
   })
   await page.evaluate(() => update({}))
+  // Test WebKit touch dispatch independently of the system paste permission.
+  const entry = page.locator('#pair-entry')
+  const paste = () => page.evaluate(() => {
+    const event = new Event('paste',{bubbles:true,cancelable:true})
+    Object.defineProperty(event,'clipboardData',{value:{files:[],getData:()=>sample}})
+    document.querySelector('#pair-entry').dispatchEvent(event)
+  })
+  await entry.focus()
+  await paste()
+  assert.equal(await entry.inputValue(),'ABC-123')
+  assert.equal(await page.evaluate(()=>claims.length),0)
+  await page.tap('#pair-submit')
+  await page.waitForTimeout(350)
+  assert(await page.evaluate(()=>claims.length===1 && claims[0]===sample))
+  await page.evaluate(() => update({}))
+  await entry.focus()
+  await paste()
+  await entry.press('End')
+  await entry.press('Backspace')
+  await page.keyboard.type('3')
+  assert.equal(await entry.inputValue(),'ABC-123')
+  await page.tap('#pair-submit')
+  assert(await page.evaluate(()=>claims.length===2 && claims[1]==='ABC-123'))
+  await page.tap('#pair-close')
+  await page.evaluate(() => update({}))
+  assert.equal(await entry.inputValue(),'')
+  console.log('One touch submits a pasted invitation. Edits discard its private payload.')
+  await page.evaluate(() => update({pending:true,canCancel:true,phase:'No reply yet.'}))
+  await page.tap('#pair-refresh')
+  await page.tap('#pair-clear')
+  assert.equal(await page.evaluate(()=>window.cleared),1)
+  await page.evaluate(() => update({}))
+  assert.equal(await entry.inputValue(),'')
+  assert.equal(await page.locator('#pair-check-result').textContent(),'')
+  await page.evaluate(() => update({pending:true,canCancel:false,phase:'Saving confirmation…'}))
+  assert(await page.locator('#pair-clear').isHidden())
+  await page.tap('#pair-close')
+  assert(await page.locator('#connect-dialog').isHidden())
+  await page.evaluate(() => update({}))
+  console.log('A waiting request can be cancelled during Check. Closing preserves a confirmation.')
   for (const colorScheme of ['light','dark']) {
     await page.emulateMedia({colorScheme})
     for (const opaque of [true,false]) {
@@ -90,7 +151,7 @@ try {
     }
     await check()
     await page.selectOption('#pair-expiry','custom')
-    await page.fill('#pair-entry','ABCD-EFGH')
+    await page.fill('#pair-entry','ABC-123')
     await page.setViewportSize({width,height:Math.min(height,260)})
     await check()
     const box = await page.locator('#pair-body').boundingBox()

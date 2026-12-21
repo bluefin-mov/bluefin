@@ -1,5 +1,53 @@
 use super::*;
 
+impl View<'_, '_> {
+    fn round_view(&mut self) {
+        let mut actions = div().flex().flex_none().flex_wrap().gap_2()
+            .child(self.pill(Command::Search, "Search sports"));
+        for &(name, url) in rounds::OFFICIAL {
+            actions = actions.child(self.pill(Command::Publisher(url), name));
+        }
+        self.heading("Scores and plays from the leagues");
+        self.add(actions);
+        if self.app.preferences.source_enabled("open-scores") {
+            let s = &self.app.sports;
+            let board = &s.page.base;
+            let mut tabs = div().flex().flex_none().flex_wrap().gap_2();
+            for &(code, name) in ROUNDS {
+                let label = if s.page.request["league"] == code { format!("✓ {name}") } else { name.into() };
+                tabs = tabs.child(self.pill(Command::Round(code), label));
+            }
+            tabs = tabs.child(self.pill(Command::Refresh, "Refresh"));
+            self.heading("Matchday");
+            self.add(tabs);
+            let credit = self.pill(Command::Publisher("https://www.openligadb.de/en/license"),
+                "Data from OpenLigaDB · ODbL 1.0 ↗");
+            self.add(credit);
+            if s.failed || board["stale"] == true {
+                self.message(if board.is_null() { "Scores unavailable. Use the league links above." }
+                    else { "Update unavailable. Scores may be out of date." });
+            } else if board.is_null() {
+                self.message("Checking scores…");
+            }
+            if let Some(time) = local_time(text(board, "fetchedAt"), "%b %-d · %-I:%M %p") {
+                self.message(format!("Last checked {time}"));
+            }
+            for game in list(board, "matches") {
+                let date = local_time(text(game, "matchDateTimeUTC"), "%a, %b %-d · %-I:%M %p").unwrap_or_default();
+                let (score, goals) = rounds::result(game);
+                let mut card = div().flex().flex_col().gap_1().pl_2().py_2()
+                    .child(div().text_sm().child(date))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(score));
+                for play in goals {
+                    card = card.child(div().text_sm().child(play));
+                }
+                self.read(card);
+            }
+        }
+        self.broadcasts();
+    }
+}
+
 fn local_time(stamp: &str, fmt: &str) -> Option<String> {
     DateTime::parse_from_rfc3339(stamp)
         .ok()
@@ -45,6 +93,9 @@ fn status(row: &Value) -> String {
 // Broadcast networks schedule multiple games on the same day. Never use
 // a network name alone to tune or present a recording action.
 fn covers_game(c: &Value, title: &str, (start, end): (i64, i64)) -> bool {
+    if c["status"]["state"] == "post" {
+        return false;
+    }
     let Ok(at) = chrono::DateTime::parse_from_rfc3339(text(c, "date")) else {
         return false;
     };
@@ -59,7 +110,16 @@ fn covers_game(c: &Value, title: &str, (start, end): (i64, i64)) -> bool {
             .collect::<Vec<_>>()
     };
     let title = words(title);
-    let [first, second] = list(c, "participants") else {
+    let people = list(c, "participants");
+    if c["participantCount"]
+        .as_u64()
+        .unwrap_or(people.len() as u64)
+        != 2
+    {
+        let name = words(text(c, "name"));
+        return name.len() >= 3 && title.windows(name.len()).any(|part| part == name);
+    }
+    let [first, second] = people else {
         return false;
     };
     let names = [first, second].map(|p| words(text(p, "name")));
@@ -229,8 +289,9 @@ impl View<'_, '_> {
                     });
                 tabs = tabs.child(tab);
             }
+            let search = self.pill(Command::Search, "Search");
             let more = self.pill(Command::More, "More…");
-            self.add(bar.child(tabs).child(more));
+            self.add(bar.child(tabs).child(search).child(more));
             let today = s.day().format("%a, %b %-d").to_string();
             let date = div()
                 .flex()
@@ -695,13 +756,14 @@ impl View<'_, '_> {
             return;
         }
         let sport = text(&value["competition"], "sport");
-        let mapped = field::render(sport, c).or_else(|| {
+        let reduced = crate::motion::reduced(self.cx);
+        let mapped = field::render(sport, c, reduced).or_else(|| {
             // A team summary may omit the live scoreboard's situation.
             // Only show that separate observation alongside its own time.
             if c["status"]["state"] != "in" || !matches!(sport, "football" | "baseball") {
                 return None;
             }
-            let field = field::render(sport, &p.base["contest"])?;
+            let field = field::render(sport, &p.base["contest"], reduced)?;
             let at = local_time(text(&p.base, "fetchedAt"), "%-I:%M:%S %p")?;
             Some(field.child(div().text_sm().child(format!("Scoreboard at {at}"))))
         });
@@ -711,22 +773,10 @@ impl View<'_, '_> {
             .rounded_lg()
             .bg(rgba((self.ink << 8) | 18))
             .child(self.score(c, true));
+        self.read(score);
+        self.watch_options(c, &p.base);
         if let Some(mapped) = mapped {
-            if self.wide {
-                self.read(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(score.flex_1().min_w_0())
-                        .child(mapped.flex_1().min_w_0()),
-                );
-            } else {
-                self.read(score);
-                self.read(mapped);
-            }
-        } else {
-            self.read(score);
+            self.read(mapped);
         }
         let away = team(c, "away");
         let home = team(c, "home");
@@ -827,49 +877,117 @@ impl View<'_, '_> {
             }
             self.read(row);
         }
-        let offers = list(&p.base["coverage"], "offers");
-        self.heading("Where to watch");
-        if !offers.is_empty() {
-            let mut names = Vec::new();
-            for offer in offers {
-                let name = text(offer, "broadcaster");
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            if !names.is_empty() {
-                self.message(names.join("  ·  "));
-            }
+    }
+    fn watch_options(&mut self, c: &Value, base: &Value) {
+        if c["status"]["state"] == "post" {
+            return;
         }
+        let app = self.app;
+        let region = app.market_hint.country(&app.preferences.country);
+        let providers = watch::links(base, region.as_ref().map(|code| code.as_str()));
+        let connected = app.attached.connected
+            || app.library.session.is_some()
+            || app.on_device.session.is_some();
         let mut matched = false;
-        for t in self
-            .app
-            .results()
-            .into_iter()
-            .filter(|t| t.shelf == Shelf::Sports)
-        {
-            if !self
-                .app
-                .programme_time(t)
-                .is_some_and(|time| covers_game(c, &t.title, time))
-            {
+        for t in app.sports_programs() {
+            let Some(time) = app.programme_time(t) else {
+                continue;
+            };
+            if !covers_game(c, &t.title, time) {
                 continue;
             }
-            let action = if self.app.airing_now(t) {
-                "Tune in"
-            } else if self.app.future_show(t) {
-                "View recording options"
+            let live = app.airing_now(t);
+            let action = if live {
+                "Watch now"
+            } else if app.future_show(t) {
+                if app.recording_scheduled(t) {
+                    "Recording scheduled"
+                } else if app.recording_allowed(t) {
+                    "Recording options"
+                } else {
+                    "Program details"
+                }
             } else {
                 continue;
             };
+            if !matched {
+                self.heading("Where to watch");
+                matched = true;
+            }
+            let name = match t.subtitle.trim() {
+                "" | "Program" | "LiveTvProgram" => t.title.as_str(),
+                name => name,
+            };
+            let state = if live { "Scheduled now" } else { "Upcoming" };
             let button = self
                 .button(Command::Broadcast(t.source.clone(), t.id.clone()))
-                .child(format!("{action} · {}", t.title));
+                .flex_none()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().child(format!("In Bluefin · {state}")))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(name.to_owned()),
+                        ),
+                )
+                .child(div().text_sm().child(action));
             self.add(button);
-            matched = true;
+            if !live {
+                let button = self
+                    .button(Command::Tune(t.source.clone(), t.id.clone()))
+                    .flex_none()
+                    .child(format!("Tune {name} now"));
+                self.add(button);
+            }
+            if name != t.title && t.title.contains(name) {
+                self.message(t.title.clone());
+            }
+            if !t.description.is_empty() {
+                self.message(t.description.chars().take(220).collect::<String>());
+            }
         }
-        if !matched && offers.is_empty() {
-            self.message("No broadcast confirmed for this game.");
+        if !matched && (connected || !providers.is_empty()) {
+            self.heading("Where to watch");
+        }
+        if connected && !matched {
+            self.message(
+                if app.attached.loading_page() || app.library.busy() || app.on_device.busy() {
+                    "Checking your connected guide…"
+                } else if !app.attached.error.is_empty()
+                    || !app.library.error.is_empty()
+                    || !app.on_device.error.is_empty()
+                {
+                    "Couldn’t check every connected guide. Bluefin will retry."
+                } else {
+                    "No matching channel yet. Bluefin checks for new listings automatically."
+                },
+            );
+        }
+        if !app.error.is_empty() {
+            self.message(app.error.clone());
+        }
+        if matched && !app.attached.error.is_empty() {
+            self.message(app.attached.error.clone());
+        }
+        if !providers.is_empty() {
+            self.heading(region.map_or_else(
+                || "TV & streaming".to_string(),
+                |c| format!("TV & streaming · {c}"),
+            ));
+            self.message("Local coverage and blackouts are unconfirmed. Providers may require a subscription.");
+            for link in providers {
+                let button = self
+                    .button(Command::Provider(link.clone()))
+                    .flex_none()
+                    .child(div().flex_1().min_w_0().child(link.name))
+                    .child(div().text_sm().child(format!("{} ↗", link.action)));
+                self.add(button);
+            }
         }
     }
     fn broadcasts(&mut self) {
@@ -921,6 +1039,10 @@ impl View<'_, '_> {
         }
     }
     fn render(&mut self) {
+        if HOSTED {
+            self.round_view();
+            return;
+        }
         let s = &self.app.sports;
         let page = &s.page;
         let v = page.displayed();
@@ -1034,6 +1156,7 @@ impl Bluefin {
         };
         view.render();
         let View { rows, commands, .. } = view;
+        let progress = self.page_progress(ink, cx);
         let s = &mut self.sports;
         // Keep remote focus on the same game when an update changes ordering
         // or a resize changes the number of cards in a row.
@@ -1042,6 +1165,8 @@ impl Bluefin {
             target @ (Command::Event(_)
             | Command::Contest(_)
             | Command::Broadcast(_, _)
+            | Command::Tune(_, _)
+            | Command::Provider(_)
             | Command::Sport(_)),
         ) = s.commands.get(old_row).and_then(|row| row.get(old_col))
             && commands.get(old_row).and_then(|row| row.get(old_col)) != Some(target)
@@ -1075,6 +1200,7 @@ impl Bluefin {
             .restrict_scroll_to_axis()
             .when_some(insets, |d, (start, end)| d.pt(start).pb(end))
             .track_scroll(&s.page.scroll)
+            .children(progress)
             .children(rows)
     }
 }

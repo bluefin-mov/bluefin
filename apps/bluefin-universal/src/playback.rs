@@ -219,7 +219,15 @@ fn browser_profile() -> Value {
             direct.push(json!({"Container":container,"Type":"Audio","AudioCodec":codec}));
         }
     }
+    // The static site downloads hls.js only after it has a playlist. Probe
+    // the same MSE codecs before negotiation, including on a cold first play.
     let hls = supports("application/vnd.apple.mpegurl")
+        || js_sys::Reflect::get(&js_sys::global(), &"bluefinCanLoadHls".into())
+            .ok()
+            .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+            .and_then(|f| f.call0(&js_sys::global()).ok())
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
         || js_sys::Reflect::get(&js_sys::global(), &"Hls".into())
             .ok()
             .and_then(|h| {
@@ -241,6 +249,51 @@ fn browser_profile() -> Value {
     json!({"Name":"Bluefin Browser","MaxStreamingBitrate":40000000,"DirectPlayProfiles":direct,"TranscodingProfiles":transcode,
         "SubtitleProfiles":[{"Format":"srt","Method":"Encode"},{"Format":"ass","Method":"Encode"},{"Format":"subrip","Method":"Encode"},{"Format":"pgssub","Method":"Encode"}]})
 }
+// Payload throughput of this library connection, including relay throttling.
+// Leave room for transport-stream packets, keyframe peaks and library traffic.
+// A browser's Wi-Fi/downlink estimate says nothing about the paired route.
+fn relay_budget(sample_bps: Option<u64>) -> u64 {
+    (sample_bps.unwrap_or(250_000).saturating_mul(3) / 5).clamp(135_000, 40_000_000)
+}
+
+fn relay_profile(profile: &mut Value, audio: bool, budget: u64) {
+    profile["MaxStreamingBitrate"] = json!(budget);
+    if audio {
+        // A seekable progressive audio transcode avoids an entire album's
+        // worth of playlist entries and doesn't require an MSE video decoder.
+        profile["TranscodingProfiles"] = json!([{
+            "Type":"Audio","Protocol":"http","Context":"Streaming",
+            "Container":"mp3","AudioCodec":"mp3","MaxAudioChannels":"2"
+        }]);
+        return;
+    }
+    if let Some(profiles) = profile["TranscodingProfiles"].as_array_mut() {
+        for entry in profiles.iter_mut().filter(|p| p["Type"] == "Video") {
+            entry["SegmentLength"] = json!(2);
+            entry["MaxAudioChannels"] = json!("2");
+        }
+    }
+    // Allocate audio before the server divides the remaining bitrate between
+    // video frames. Its default 128 kb/s track can consume the entire budget.
+    let (audio, width) = match budget {
+        ..=249_999 => (48_000, 384),
+        ..=499_999 => (64_000, 512),
+        ..=999_999 => (96_000, 720),
+        ..=1_999_999 => (128_000, 960),
+        ..=3_999_999 => (160_000, 1280),
+        ..=7_999_999 => (192_000, 1920),
+        _ => return,
+    };
+    profile["CodecProfiles"] = json!([
+        {"Type":"VideoAudio","Codec":"aac","Conditions":[
+            {"Condition":"LessThanEqual","Property":"AudioBitrate","Value":audio.to_string(),"IsRequired":true}
+        ]},
+        {"Type":"Video","Codec":"h264","Conditions":[
+            {"Condition":"LessThanEqual","Property":"Width","Value":width.to_string(),"IsRequired":true}
+        ]}
+    ]);
+}
+
 pub async fn negotiate(
     session: &Session,
     item: Item,
@@ -258,9 +311,42 @@ pub async fn negotiate(
         return Err("Invalid stream selection".into());
     }
     let force = selection.audio.is_some() || selection.subtitle.is_some_and(|s| s >= 0);
-    let info = protocol::request(&session.base, &session.token, "POST", &format!("Items/{}/PlaybackInfo",item.id), &[], Some(json!({"UserId":session.user,"IsPlayback":true,"AutoOpenLiveStream":true,
-        "EnableDirectPlay":!force,"EnableDirectStream":false,"EnableTranscoding":true,"AudioStreamIndex":selection.audio,"SubtitleStreamIndex":selection.subtitle,
-        "StartTimeTicks":ticks(selection.position),"MaxStreamingBitrate":40000000,"DeviceProfile":profile(platform)}))).await?;
+    let mut device = profile(platform);
+    let relay = cfg!(target_arch = "wasm32")
+        && matches!(platform, Platform::Browser)
+        && item.kind != "TvChannel"
+        && crate::mesh::is_mesh(&session.token)
+        && (item.kind == "Audio"
+            || device["TranscodingProfiles"]
+                .as_array()
+                .is_some_and(|p| !p.is_empty()));
+    if relay {
+        #[cfg(target_arch = "wasm32")]
+        let rate = crate::mesh::payload_rate(&session.token);
+        #[cfg(not(target_arch = "wasm32"))]
+        let rate = None;
+        relay_profile(&mut device, item.kind == "Audio", relay_budget(rate));
+    }
+    let budget = device["MaxStreamingBitrate"].as_u64().unwrap_or(40_000_000);
+    let mut request = json!({
+        "UserId":session.user, "IsPlayback":true, "AutoOpenLiveStream":true,
+        "EnableDirectPlay":!force, "EnableDirectStream":false, "EnableTranscoding":true,
+        "AudioStreamIndex":selection.audio, "SubtitleStreamIndex":selection.subtitle,
+        "StartTimeTicks":ticks(selection.position), "MaxStreamingBitrate":budget, "DeviceProfile":device
+    });
+    if relay && item.kind != "Audio" {
+        request["AllowVideoStreamCopy"] = json!(false);
+        request["AllowAudioStreamCopy"] = json!(false);
+    }
+    let info = protocol::request(
+        &session.base,
+        &session.token,
+        "POST",
+        &format!("Items/{}/PlaybackInfo", item.id),
+        &[],
+        Some(request),
+    )
+    .await?;
     match plan(session, item, selection, &info) {
         Ok(plan) => {
             // AutoOpenLiveStream may prepare more than one source. Release only
@@ -309,18 +395,20 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         .find(|s| s["SupportsDirectPlay"] == true || s["TranscodingUrl"].is_string())
         .ok_or("No negotiated playable source")?;
     let media_source = id(source, "Id")?;
+    let mut item = item;
+    // A tile can omit duration or refer to a different edition. The selected
+    // source is authoritative for the fixed-segment VOD timeline.
+    if let Some(ticks) = source["RunTimeTicks"].as_u64().filter(|n| *n > 0) {
+        item.run_time_ticks = Some(ticks);
+    }
     let live_stream = source["LiveStreamId"].as_str().map(str::to_owned);
     let live = item.kind == "TvChannel" || live_stream.is_some();
-    let prefix = format!(
-        "{}{}/{}/",
-        session.base.path(),
-        if item.kind == "Audio" {
-            "Audio"
-        } else {
-            "Videos"
-        },
-        item.id.simple()
-    );
+    let family = if item.kind == "Audio" {
+        "Audio"
+    } else {
+        "Videos"
+    };
+    let mut prefix = format!("{}{family}/{}/", session.base.path(), item.id.simple());
     let force = selection.audio.is_some() || selection.subtitle.is_some_and(|s| s >= 0);
     let (url, method) = if !live && !force && source["SupportsDirectPlay"] == true {
         let mut url = session
@@ -344,7 +432,14 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         let raw = source["TranscodingUrl"]
             .as_str()
             .ok_or("Server did not provide a stream for this track/live selection")?;
-        (pinned_url(&session.base, &prefix, raw)?, "Transcode")
+        // Bluefin's StreamInfo emits a hyphenated UUID. Other compatible
+        // servers emit compact UUIDs. Pin the exact negotiated directory
+        // throughout the playlist, deriving both candidates from this item.
+        let url = pinned_url(&session.base, &prefix, raw).or_else(|_| {
+            prefix = format!("{}{family}/{}/", session.base.path(), item.id);
+            pinned_url(&session.base, &prefix, raw)
+        })?;
+        (url, "Transcode")
     };
     let hls = url.path().ends_with(".m3u8");
     let offset = timeline_offset(&url, hls, method, item.kind == "Audio")?;
@@ -661,6 +756,59 @@ impl QueueRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn negotiated_transcodes_pin_both_server_uuid_spellings_to_one_item() {
+        let id = uuid::Uuid::from_u128(42);
+        let session = Session {
+            base: Url::parse("https://example.test/root/").unwrap(),
+            token: String::new(),
+            user: uuid::Uuid::nil(),
+        };
+        for (kind, path) in [("Episode", "videos"), ("Audio", "audio")] {
+            let prepare = |raw: &str| {
+                let info = json!({"PlaySessionId":"play","MediaSources":[{
+                    "Id":"test","SupportsDirectPlay":false,"TranscodingUrl":raw
+                }]});
+                plan(
+                    &session,
+                    Item {
+                        id,
+                        kind: kind.into(),
+                        ..Default::default()
+                    },
+                    Selection {
+                        position: 213.,
+                        ..Default::default()
+                    },
+                    &info,
+                )
+            };
+            for spelling in [id.to_string(), id.simple().to_string()] {
+                let url = format!(
+                    "/root/{path}/{spelling}/master.m3u8?api_key=discard&StartTimeTicks=2130000000"
+                );
+                let p = prepare(&url).unwrap();
+                assert!(
+                    p.hls
+                        && p.url
+                            .path()
+                            .to_lowercase()
+                            .starts_with(&p.prefix.to_lowercase())
+                );
+                assert_eq!(p.url.query(), Some("StartTimeTicks=2130000000"));
+                assert_eq!(p.selection.position - p.offset, 213.);
+            }
+            for url in [
+                format!("/root/{path}/{}/master.m3u8", uuid::Uuid::from_u128(43)),
+                format!("https://elsewhere.test/root/{path}/{id}/master.m3u8"),
+                format!("/root/{path}/{id}1/master.m3u8"),
+                format!("/root/{path}/{id}/../other/stream"),
+                format!("/root/{path}/{id}/%2fother"),
+            ] {
+                assert!(prepare(&url).is_err());
+            }
+        }
+    }
     #[test]
     fn full_hls_and_progressive_audio_have_distinct_timelines() {
         let hls =

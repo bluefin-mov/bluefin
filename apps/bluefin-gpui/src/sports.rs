@@ -9,6 +9,10 @@ use std::collections::{HashMap, VecDeque};
 mod feed;
 mod field;
 mod view;
+mod rounds;
+pub(crate) use rounds::ROUNDS;
+const HOSTED: bool = cfg!(all(target_family = "wasm", feature = "static-site"));
+mod watch;
 use feed::*;
 
 const STARTERS: &[(&str, &str)] = &[
@@ -50,8 +54,11 @@ fn order(saved: Option<Vec<String>>) -> Vec<String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Command {
+    Publisher(&'static str),
+    Round(&'static str),
     League(String),
     More,
+    Search,
     Edit,
     Sport(String),
     Favorite(String),
@@ -64,6 +71,8 @@ enum Command {
     Page(isize),
     Plays(isize),
     Broadcast(String, String),
+    Provider(availability::Link),
+    Tune(String, String),
     Read,
 }
 
@@ -179,6 +188,7 @@ pub(super) struct Sports {
     commands: Vec<Vec<Command>>,
     pending: Option<(bool, host::Pending)>,
     timer: Option<instance::Job<()>>,
+    guide_timer: Option<instance::Job<()>>,
     active: bool,
     load: bool,
     failed: bool,
@@ -186,6 +196,10 @@ pub(super) struct Sports {
 }
 
 impl Sports {
+    pub(super) fn page_loading(&self) -> bool {
+        self.load || self.pending.is_some()
+    }
+
     fn start(&mut self, saved: Result<Option<Vec<String>>, String>) {
         self.favorites = order(saved.unwrap_or_else(|e| {
             self.notice = e;
@@ -233,6 +247,10 @@ impl Sports {
     fn push(&mut self, input: Value) {
         self.history.push(std::mem::take(&mut self.page));
         self.switch(Page::new(input));
+    }
+    #[cfg(target_os = "tvos")]
+    pub(super) fn depth(&self) -> usize {
+        self.history.len()
     }
     fn back(&mut self) -> bool {
         let Some(mut page) = self.history.pop() else {
@@ -443,13 +461,75 @@ impl Sports {
         self.resolving.clear();
         self.resolve.clear();
         self.active = false;
+        self.guide_timer = None;
     }
 }
 
 impl Bluefin {
+    pub(super) fn sports_start(&self) -> Option<DateTime<chrono::Utc>> {
+        let page = &self.sports.page;
+        let contest = &page.displayed()["contest"];
+        if self.shelf != Shelf::Sports
+            || page.operation() != CONTEST
+            || contest["status"]["state"] == "post"
+        {
+            return None;
+        }
+        DateTime::parse_from_rfc3339(text(contest, "date"))
+            .ok()
+            .map(|t| t.to_utc())
+    }
+
+    // A browse filter must not hide an exact guide match in the selected game.
+    fn sports_programs(&self) -> impl Iterator<Item = &Tile> {
+        self.attached
+            .rows
+            .iter()
+            .chain(&self.library.rows)
+            .chain(&self.on_device.rows)
+            .filter(|t| t.shelf == Shelf::Sports)
+    }
+
     pub(super) fn sports_tick(&mut self, cx: &mut Context<Self>) {
         if self.shelf == Shelf::Sports && self.player.is_none() && self.detail.is_none() {
-            self.sports.tick(cx);
+            if HOSTED {
+                if self.preferences.source_enabled("open-scores") {
+                    self.sports.round_tick(cx);
+                } else {
+                    self.sports.pause();
+                    self.sports.load = false;
+                    self.sports.page = Page::default();
+                }
+            } else {
+                self.sports.tick(cx);
+            }
+            if self.library.session.is_some()
+                || self.on_device.session.is_some()
+                || self.attached.connected
+            {
+                if self
+                    .sports
+                    .guide_timer
+                    .as_ref()
+                    .is_some_and(|job| job.poll().is_some())
+                {
+                    self.sports.guide_timer = None;
+                    self.library.refresh();
+                    self.on_device.refresh();
+                    self.attached.retry();
+                }
+                if self.sports.guide_timer.is_none() {
+                    let mut timer = instance::run(async move {
+                        #[cfg(not(target_family = "wasm"))]
+                        tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                        #[cfg(target_family = "wasm")]
+                        host::delay(90_000).await;
+                        Ok(())
+                    });
+                    timer.notify_on_completion(cx);
+                    self.sports.guide_timer = Some(timer);
+                }
+            }
         } else if self.sports.active {
             self.sports.pause();
         }
@@ -458,8 +538,16 @@ impl Bluefin {
         let s = &mut self.sports;
         s.notice.clear();
         match action {
+            Command::Publisher(url) => cx.open_url(url),
+            Command::Round(code) => s.open_round(code),
+            Command::Refresh if HOSTED => s.load = true,
             Command::League(id) => s.select(&id),
             Command::More => s.push(directory(None)),
+            Command::Search => {
+                self.browse(Shelf::Search);
+                self.finder.scope = search::Scope::Media(Shelf::Sports);
+                self.searching = true;
+            }
             Command::Edit => s.page.editing = !s.page.editing,
             Command::Sport(id) => s.push(directory(Some(&id))),
             Command::Favorite(_) | Command::Move(_, _) => s.save(&action, host::save_sports_order),
@@ -484,7 +572,12 @@ impl Bluefin {
                     self.in_menu = true;
                 }
             }
-            Command::Refresh => s.load = true,
+            Command::Refresh => {
+                s.load = true;
+                self.library.refresh();
+                self.on_device.refresh();
+                self.attached.retry();
+            }
             Command::Page(delta) => {
                 if s.page.page(delta) {
                     s.pending = None;
@@ -501,13 +594,46 @@ impl Bluefin {
                 s.page.focus = (0, 0);
                 s.page.scroll.scroll_to_item(0);
             }
-            Command::Broadcast(source, id) => {
-                if let Some(tile) = self
-                    .results()
-                    .into_iter()
-                    .find(|t| t.source == source && t.id == id)
-                    .cloned()
+            Command::Tune(source, id) => {
+                let selected = self
+                    .sports_programs()
+                    .find(|t| t.source == source && t.id == id && self.future_show(t))
+                    .cloned();
+                if let Some(mut t) = selected {
+                    self.error.clear();
+                    if source == attached::SOURCE {
+                        self.attached.start_playback(&t, true);
+                    } else {
+                        let owner = if source == instance::DEVICE {
+                            &self.on_device
+                        } else {
+                            &self.library
+                        };
+                        t.title = t.subtitle.clone();
+                        match owner.start_playback(&t, true) {
+                            Ok(player) => {
+                                self.player = Some(player);
+                                self.playing = Some(t);
+                            }
+                            Err(e) => self.error = e,
+                        }
+                    }
+                }
+            }
+            Command::Provider(link) => {
+                let region = self.market_hint.country(&self.preferences.country);
+                if watch::links(&s.page.base, region.as_ref().map(|c| c.as_str())).contains(&link)
+                    && let Err(error) = link.open(cx)
                 {
+                    s.notice = error.into();
+                }
+            }
+            Command::Broadcast(source, id) => {
+                let selected = self
+                    .sports_programs()
+                    .find(|t| t.source == source && t.id == id)
+                    .cloned();
+                if let Some(tile) = selected {
                     self.activate(tile, cx);
                 }
             }

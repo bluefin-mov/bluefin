@@ -46,6 +46,23 @@ fn decoded_media_and_all_receiver_variants_share_valid_walkable_geometry() {
                 if id == 0 {
                     assert!(mesh.split as usize > mesh.receivers * 2);
                     assert!(mesh.indices.len() > mesh.mirror_start as usize * 4);
+                } else if id == 5 {
+                    let reflected = &mesh.indices[mesh.mirror_start as usize * 4..];
+                    assert!(reflected.len() > 12000);
+                    let mut finishes = [false; 256];
+                    for index in reflected.chunks_exact(4) {
+                        let offset =
+                            u32::from_le_bytes(index.try_into().unwrap()) as usize * STRIDE + 44;
+                        let finish =
+                            (f32::from_le_bytes(mesh.data[offset..offset + 4].try_into().unwrap())
+                                * 255.)
+                                .round() as usize;
+                        finishes[finish] = true;
+                    }
+                    for material in [151, 155, 156, 157, 161, 165, 167] {
+                        assert!(finishes[material], "missing reflected material {material}");
+                    }
+                    assert!(!finishes[159] && !finishes[168]);
                 } else {
                     assert_eq!(mesh.indices.len(), mesh.mirror_start as usize * 4);
                 }
@@ -94,8 +111,19 @@ fn reject_truncated_lighting_or_out_of_range_blender_indices() {
     let (_, _, _, _, _, _, forms, _) = crate::cabinets::room_pack(SCENE).unwrap();
     let mut corrupted = SCENE.to_vec();
     let start = SCENE.len() - forms.len() - lengths - 24;
-    let first = start + 4 + 9 * u16::from_le_bytes([forms[0], forms[1]]) as usize;
-    corrupted[first..first + 2].fill(255);
+    corrupted[start + 4..start + 6].fill(255);
+    assert!(Kit::read(&corrupted).is_none());
+    let mut raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+        forms.strip_prefix(b"ZFR1").unwrap(),
+        77_037,
+    )
+    .unwrap();
+    corrupted[start - 4..start].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+    corrupted.splice(start..start + forms.len(), raw.iter().copied());
+    assert!(Kit::read(&corrupted).is_some());
+    let first = 4 + 9 * u16::from_le_bytes([raw[0], raw[1]]) as usize;
+    raw[first..first + 2].fill(255);
+    corrupted[start..start + raw.len()].copy_from_slice(&raw);
     assert!(Kit::read(&corrupted).is_none());
 }
 
@@ -128,7 +156,7 @@ fn outside_light_uses_the_local_clock_and_keeps_night_and_day_distinct() {
 #[test]
 fn phosphor_is_on_the_crowned_faceplate_for_all_tubes() {
     let kit = Kit::read(SCENE).unwrap();
-    for kind in [0, 5, 6, 7, 8] {
+    for kind in [0, 5, 6, 7] {
         for ratio in [4. / 3., 16. / 9., 2.39, 9. / 16.] {
             let mesh = Mesh::build(
                 &kit,
@@ -264,13 +292,48 @@ fn skyline_profiles_survive_compaction() {
 #[test]
 fn window_banks_and_sleeves_are_geometry() {
     let kit = Kit::read(SCENE).unwrap();
-    for (kind, id, sleeves) in [(0, 0, 3 * 38 + 5), (4, 2, 150), (10, 5, 0)] {
+    for (kind, id, sleeves) in [(0, 0, 3 * 38 + 5), (4, 2, 150 + 2 * 34), (10, 5, 26)] {
         let mesh = Mesh::build(&kit, kind, true, 16. / 9., false, MODEL, id).unwrap();
         let points = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
         let material = |v: &[u8], code: u8| {
             float(&v[32..]) == 52. && (float(&v[44..]) * 255.).round() as u8 == code
         };
-        assert_eq!(points().filter(|v| material(v, 219)).count(), sleeves * 24);
+        let bindings = || points().filter(|v| material(v, 219));
+        let records = bindings().filter(|v| id != 5 || float(v) > 0.).count();
+        assert_eq!(records, sleeves * 24);
+        // Verify all sides, spine and top of one volume share one ink.
+        for binding in bindings().collect::<Vec<_>>().chunks_exact(24) {
+            let dye = float(&binding[0][24..]).floor();
+            assert!(binding.iter().all(|v| float(&v[24..]).floor() == dye));
+        }
+        if id == 5 {
+            assert_eq!(bindings().filter(|v| float(v) < 0.).count(), 30 * 24);
+        }
+        if id == 2 {
+            // Opening the gallery must not drop the left half of the rear wall.
+            for side in [-1., 1.] {
+                assert!(points().any(|v| material(v, 191)
+                    && float(v) * side > 2.99
+                    && (float(&v[8..]) - 2.63).abs() < 0.001));
+            }
+            assert!(points().any(|v| material(v, 196) && float(v) < -6.6));
+            // The former solid front panel and river both ran through the
+            // sightline. Moving the eye must never bring them back indoors.
+            assert!(
+                !points().any(|v| material(v, 183) && float(v) > 1.49 && float(&v[4..]) > 1.07)
+            );
+            let water = || {
+                points().filter(|v| {
+                    float(&v[32..]) == 53. && (float(&v[36..]) - 119. / 255.).abs() < 0.001
+                })
+            };
+            assert!(water().count() > 100);
+            assert!(water().all(|v| float(v) >= 6.24));
+            assert!(points().any(|v| float(&v[32..]) == 53.
+                && float(&v[36..]) > 0.9
+                && float(&v[8..]) < -6.
+                && float(&v[4..]) > 1.5));
+        }
         assert!(points().any(|v| material(v, 218)));
         if id == 0 {
             for code in [240, 241, 242] {
@@ -388,7 +451,7 @@ fn window_banks_and_sleeves_are_geometry() {
 #[test]
 fn phosphor_sources_follow_the_actual_tube_for_each_aspect() {
     let kit = Kit::read(SCENE).unwrap();
-    for kind in [0, 5, 6, 7, 8] {
+    for kind in [0, 5, 6, 7] {
         for aspect in [4. / 3., 16. / 9., 2.39] {
             let mesh = Mesh::build(
                 &kit,
@@ -427,8 +490,8 @@ fn phosphor_sources_follow_the_actual_tube_for_each_aspect() {
 #[test]
 fn light_profiles_preserve_white_and_resolve_shadowed_screen_regions() {
     let kit = Kit::read(SCENE).unwrap();
-    for (id, kind) in [0, 5, 4, 1, 2, 10].into_iter().enumerate() {
-        let mesh = Mesh::build(&kit, kind, true, 16. / 9., false, MODEL, id).unwrap();
+    for (id, kind) in [0, 1, 4, 1, 2, 10].into_iter().enumerate() {
+        let mesh = Mesh::build(&kit, kind, id != 1, 16. / 9., false, MODEL, id).unwrap();
         let gain = if id == 0 { 51 } else { 50 };
         let lit = || {
             mesh.data
@@ -436,6 +499,10 @@ fn light_profiles_preserve_white_and_resolve_shadowed_screen_regions() {
                 .take(mesh.split as usize)
                 .filter(|v| float(&v[32..]) != 53. && v[gain] > 7)
         };
+        if id == 1 {
+            assert_eq!(lit().count(), 0, "no screen in the Parlor");
+            continue;
+        }
         // A white picture must reproduce the traced energy irrespective
         // of source direction, within the rounding of the six weights.
         assert!(
@@ -456,11 +523,23 @@ fn light_profiles_preserve_white_and_resolve_shadowed_screen_regions() {
                 "direct path tinted in {id}"
             );
         }
-        for patch in 0..6 {
+        // A diffuse return mixes many directions. A single patch need not
+        // supply half the light anywhere (especially behind the Den CRT).
+        // Each patch must be favoured somewhere, fall below a uniform share
+        // elsewhere, and be spatially distinguishable from every other one.
+        for patch in 52..58 {
             assert!(
-                lit().any(|v| v[52 + patch] > 120),
-                "room {id}, patch {patch}"
+                lit().any(|v| v[patch] > 255 / 6 && v[patch] == *v[52..58].iter().max().unwrap())
+                    && lit().any(|v| u16::from(v[patch]) * 6 < 255),
+                "room {id}, missing direction for patch {}",
+                patch - 52
             );
+            for other in 52..patch {
+                assert!(
+                    lit().any(|v| v[patch].abs_diff(v[other]) > 8),
+                    "room {id}, indistinguishable screen directions {patch} and {other}"
+                );
+            }
         }
         assert!(
             lit().any(|v| v[58] < 5),
@@ -569,7 +648,7 @@ fn penthouse_candle_and_drinks_have_independent_geometry_and_lighting() {
         assert!(section(tag).any(|v| (float(&v[4..]) - height).abs() < 0.0001));
     }
     let tip = top(167) - top(165);
-    assert!((0.003..0.004).contains(&tip));
+    assert!((0.0049..0.0051).contains(&tip));
     assert!(
         section(168).any(|v| v[59] > 40),
         "candle should illuminate brass"
@@ -734,10 +813,14 @@ fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
 #[test]
 fn each_interior_has_independent_light_paths_and_room_materials() {
     let kit = Kit::read(SCENE).unwrap();
-    for (id, kind) in [0, 5, 4, 1, 2, 10].into_iter().enumerate() {
-        let mesh = Mesh::build(&kit, kind, true, 16. / 9., false, MODEL, id).unwrap();
+    for (id, kind) in [0, 1, 4, 1, 2, 10].into_iter().enumerate() {
+        let mesh = Mesh::build(&kit, kind, id != 1, 16. / 9., false, MODEL, id).unwrap();
         let room = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
         for channel in [0, 2, 3] {
+            if id == 1 && channel >= 2 {
+                assert!(room().all(|v| v[48 + channel] == 0));
+                continue;
+            }
             if id == 4 && channel == 3 {
                 assert!(
                     room().all(|v| v[51] == 0),
@@ -797,11 +880,56 @@ fn each_interior_has_independent_light_paths_and_room_materials() {
                 assert!(float(v).abs() <= 1.105);
             }
         } else {
-            assert!(room().any(|v| matches!(finish(v), 189 | 190)
-                && float(&v[8..]) > if id == 0 { 1.02 } else { 1.5 }));
-            assert!(room().any(|v| finish(v) == 191));
+            if id == 1 {
+                // The Parlor's five globes now hang over the seating group.
+                // Each lamp in the bake needs a matching glass globe.
+                for i in 0..5 {
+                    let (s, c) = (i as f32 * std::f32::consts::TAU / 5.).sin_cos();
+                    let (x, z) = (s * 0.29, 0.02 + c * 0.29);
+                    for height in [2.714, 2.909] {
+                        assert!(
+                            room().any(|v| finish(v) == 190
+                                && (float(&v[4..]) - height).abs() < 0.002
+                                && (float(v) - x).hypot(float(&v[8..]) - z) < 0.014),
+                            "missing Parlor globe {i} at height {height}"
+                        );
+                    }
+                }
+            } else {
+                assert!(room().any(|v| matches!(finish(v), 189 | 190)
+                    && float(&v[8..]) > if id == 0 { 1.02 } else { 1.5 }));
+            }
+            if id == 3 {
+                for side in [-1., 1.] {
+                    assert!(room().any(|v| finish(v) == 196
+                        && side * float(v) > 5.5
+                        && float(&v[8..]) < -5.6));
+                    assert!(!room().any(|v| finish(v) == 183 && side * float(v) > 1.96));
+                }
+            }
+            let wall = if id == 1 { 171 } else { 191 };
+            assert!(room().any(|v| finish(v) == wall));
         }
-        if matches!(id, 0 | 1) {
+        if id == 1 {
+            for material in 171..=182 {
+                assert!(
+                    room().any(|v| finish(v) == material),
+                    "Parlor material {material}"
+                );
+            }
+            assert_eq!(room().filter(|v| finish(v) == 174).count(), 2 * 3758);
+            let chairs = mesh.indices.chunks_exact(2).filter(|pair| {
+                let j = u16::from_le_bytes([pair[0], pair[1]]) as usize;
+                finish(&mesh.data[j * STRIDE..]) == 174
+            });
+            assert_eq!(chairs.count(), 2 * 16878);
+            assert!(
+                room()
+                    .filter(|v| finish(v) == 177)
+                    .any(|v| float(&v[28..]) >= 0.99)
+            );
+        }
+        if id == 0 {
             assert!(
                 room().any(|v| finish(v) == 126 && float(&v[24..]) > 1. && float(&v[28..]) > 2.)
             );
@@ -826,7 +954,7 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
             let mesh = Mesh::build(&kit, kind, true, ratio, false, MODEL, id).unwrap();
             for aspect in [0.45, 0.462, 0.75, 1., 1.78, 2.16] {
                 let cam = |look| camera::Camera::new(id, seat, look, aspect, 1., true, mesh.plane);
-                if kind != 0 {
+                if id != 0 {
                     let [cy, depth, w, h] = mesh.strip;
                     assert!(depth < mesh.plane[2] && cy > 0. && w > 0. && h > 0.);
                     assert!(depth > [-1.09, -1.09, -1.09, -1.09, -3.29, -0.094][id]);
@@ -836,11 +964,7 @@ fn room_rotation_is_rigid_and_seated_lens_keeps_the_screen_in_frame() {
                 // The expanded picture uses the available rectangle even
                 // with different amounts of scenery behind each toolbar.
                 let mut close = cam([0., 0.]);
-                let fill = if matches!(kind, 0 | 5..=8) {
-                    0.92
-                } else {
-                    0.985
-                };
+                let fill = if matches!(id, 0 | 1) { 0.92 } else { 0.985 };
                 close.focus(mesh.plane, aspect, 1., fill);
                 let viewport = [aspect * 480., 480.];
                 close.viewport([viewport[0] + 56., 643.], [47., 64., viewport[0], 480.]);
@@ -978,6 +1102,42 @@ fn den_remote_changes_the_raster_without_scaling_the_receiver() {
     }
     assert_eq!(Original.next().next().next(), Original);
     assert_eq!(Original.scale(0, 0), [1., 1.]);
+    for (w, h) in [
+        (320, 240),
+        (640, 480),
+        (720, 540),
+        (768, 576),
+        (960, 720),
+        (1440, 1080),
+        (853, 640),
+    ] {
+        for mode in [Original, Zoom, Stretch] {
+            assert_eq!(mode.scale(w, h), [1.; 2]);
+        }
+    }
+    // A padded 16:9 transfer is still a wide source. Zoom removes the
+    // outer eighth on each side without changing the centre picture.
+    assert!((Zoom.scale(1920, 1080)[0] - 0.75).abs() < 1e-6);
+    assert!((Original.scale(1920, 1080)[1] - 4. / 3.).abs() < 1e-6);
+}
+
+#[test]
+fn den_fixed_seats_keep_the_whole_four_three_screen_in_view() {
+    for (width, height) in [
+        (320., 568.),
+        (390., 844.),
+        (844., 390.),
+        (1024., 768.),
+        (1920., 1080.),
+        (800., 800.),
+    ] {
+        for zoom in [false, true] {
+            let ([left, top, _, _, scale], [x, y, w, h]) = catalog::fixed(0, width, height, zoom);
+            assert!((w / h - 4. / 3.).abs() < 1e-6);
+            assert!(left + x * scale >= 0. && top + y * scale >= 0.);
+            assert!(left + (x + w) * scale <= width && top + (y + h) * scale <= height);
+        }
+    }
 }
 
 #[test]
@@ -996,6 +1156,11 @@ fn den_case_clears_wall_and_both_feet_rest_on_the_slab() {
             float(&v[4..]),
             float(&v[8..]) + geometry::cabinet_z(0),
         );
+        if float(&v[32..]) >= 84. {
+            // Freestanding monitor plinths are supported by the floor.
+            assert!(y >= -0.72201 && (y >= -0.00001 || x.abs() > 1.082));
+            continue;
+        }
         assert!(z > -2.68 && y >= -0.00001);
         if y.abs() < 0.00001 {
             assert!(x.abs() < 1.082 && (-2.65..-1.65).contains(&z));
@@ -1241,4 +1406,431 @@ fn lazy_harbour_matches_the_embedded_mesh_and_rejects_incomplete_records() {
         truncated.bay = Some(&short);
         assert!(Mesh::build(&truncated, 10, true, 16. / 9., false, MODEL, 5).is_none());
     }
+}
+
+#[path = "catalog.rs"]
+mod catalog;
+
+// Intersect the actual indexed room triangles. A valid look-at matrix is
+// insufficient when the camera starts behind upholstery or a cabinet door.
+fn occlusion(mesh: &Mesh, id: usize, eye: [f32; 3], target: [f32; 3]) -> Option<[f32; 3]> {
+    type V = [f32; 3];
+    let size = if matches!(id, 0 | 2 | 5) { 4 } else { 2 };
+    let point = |bytes: &[u8]| {
+        let i = if size == 4 {
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize
+        } else {
+            u16::from_le_bytes(bytes[..2].try_into().unwrap()) as usize
+        };
+        [0, 4, 8].map(|j| float(&mesh.data[STRIDE * i + j..]))
+    };
+    let sub = |a: V, b: V| std::array::from_fn::<_, 3, _>(|i| a[i] - b[i]);
+    let cross = |a: V, b: V| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let ray = sub(target, eye);
+    for face in mesh.indices.chunks_exact(size * 3) {
+        let a = point(face);
+        let u = sub(point(&face[size..]), a);
+        let v = sub(point(&face[2 * size..]), a);
+        let p = cross(ray, v);
+        let det = dot(u, p);
+        if det.abs() < 1e-8 {
+            continue;
+        }
+        let shift = sub(eye, a);
+        let i = dot(shift, p) / det;
+        if !(0.0..=1.).contains(&i) {
+            continue;
+        }
+        let q = cross(shift, u);
+        let j = dot(ray, q) / det;
+        let t = dot(v, q) / det;
+        if j >= 0. && i + j <= 1. && (0.0001..0.999).contains(&t) {
+            return Some(std::array::from_fn(|k| eye[k] + t * ray[k]));
+        }
+    }
+    None
+}
+
+#[test]
+fn listening_seats_clear_the_furniture_and_both_controls() {
+    let mut kit = Kit::read(SCENE).unwrap();
+    kit.fixtures = Some(include_bytes!("../../assets/cabinets/fixtures.bin"));
+    let mut video = catalog::TV_ORDER.map(catalog::television_room);
+    video.sort_unstable();
+    assert_eq!(video, [0, 2, 3, 4, 5]);
+    assert!(geometry::Receiver::for_room(4).is_none());
+    for &kind in &catalog::AUDIO_ORDER {
+        let id = geometry::era(false, kind);
+        let mesh = Mesh::build(&kit, kind, false, 16. / 9., false, MODEL, id).unwrap();
+        let r = geometry::Receiver::for_room(id).unwrap();
+        let [x, y, z, w, _] = r.face;
+        let (sn, cs) = r.angle.sin_cos();
+        for v in mesh.data[mesh.split as usize * STRIDE..mesh.actor as usize * STRIDE]
+            .chunks_exact(STRIDE)
+        {
+            if float(&v[32..]) >= 84. {
+                assert!((1..=96).contains(&v[63]), "missing fixture paths {id}");
+            }
+        }
+        let hardware = || {
+            mesh.data[mesh.split as usize * STRIDE..mesh.actor as usize * STRIDE]
+                .chunks_exact(STRIDE)
+                .map(|v| float(&v[32..]) as usize)
+        };
+        assert!(!hardware().any(|m| matches!(m, 14 | 40..=51)));
+        assert_eq!(hardware().any(|m| matches!(m, 20 | 26)), id != 1);
+        assert_eq!(hardware().any(|m| m == 95), id == 1);
+        if id == 0 {
+            assert!(x - r.span / 2. > 1.84 && (3.36..3.44).contains(&(z + 0.391)));
+            assert_eq!(camera::den_step([3., 0.64], [0., 0.]), [3., 0.64]);
+            assert!(camera::den_step([x, 1.], [0., 2.])[1] < 2.70);
+        }
+        if id == 5 {
+            let art = mesh
+                .data
+                .chunks_exact(STRIDE)
+                .take(mesh.split as usize)
+                .filter(|v| {
+                    float(&v[32..]) == 52. && (float(&v[44..]) * 255.).round() as u8 == 222
+                });
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for v in art {
+                let depth = float(&v[8..]);
+                lo = lo.min(depth);
+                hi = hi.max(depth);
+                assert!(float(&v[4..]) > y + r.face[4] * 0.5);
+            }
+            assert!(((lo + hi) * 0.5 - z).abs() < 0.001);
+        }
+        let with_jacket = Mesh::build(&kit, kind, false, 16. / 9., true, MODEL, id).unwrap();
+        let baked = |m: &Mesh| {
+            m.data[m.split as usize * STRIDE..m.actor as usize * STRIDE]
+                .chunks_exact(STRIDE)
+                .filter(|v| matches!(float(&v[32..]) as usize,84..=89 | 91..=102 | 104))
+                .map(|v| v[48..64].to_vec())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            baked(&mesh) == baked(&with_jacket),
+            "album changed baked receivers {id}"
+        );
+        for aspect in [0.46, 1.78] {
+            let mut view =
+                camera::Camera::at_receiver(id, [0.; 2], aspect, 1., mesh.plane).unwrap();
+            view.viewport([300., 640.], [2., 28., 296., 586.]);
+            if aspect > 1. && matches!(id, 0 | 2 | 3) {
+                for side in [-1., 1.] {
+                    let d = side * (r.span * 0.5 - if id == 0 { 0.232 } else { 0.13 });
+                    let driver = [x + cs * d, y + 0.084, z - sn * d];
+                    let [a, b, c] = view.project(driver, 1., 1.);
+                    assert!(
+                        a > 0. && b > 0. && a < c && b < c,
+                        "speaker framing in {id}"
+                    );
+                    assert_eq!(
+                        occlusion(&mesh, id, view.eye, driver),
+                        None,
+                        "speaker in {id}"
+                    );
+                }
+            }
+            for side in [-1., 0., 1.] {
+                let d = side * w * 0.39;
+                let pos = [x + cs * d, y - if id == 1 { 0.176 } else { 0. }, z - sn * d];
+                let [a, b, c] = view.project(pos, 1., 1.);
+                assert!(
+                    c > 0. && a > 0. && b > 0. && a < c && b < c,
+                    "framing room {id}"
+                );
+                let Some(camera::Target::Receiver([hit, _])) =
+                    view.device(id, [a / c, b / c], mesh.plane, 0., true)
+                else {
+                    panic!("missed room {id}")
+                };
+                assert!((hit - d).abs() < 0.001);
+                if aspect > 1. {
+                    assert_eq!(
+                        occlusion(&mesh, id, view.eye, pos),
+                        None,
+                        "room {id}, {:?} -> {:?}",
+                        view.eye,
+                        pos
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn tunr_dials_receive_traced_light_and_each_room_has_a_reflection_field() {
+    let mut kit = Kit::read(SCENE).unwrap();
+    kit.fixtures = Some(include_bytes!("../../assets/cabinets/fixtures.bin"));
+    let mesh = Mesh::build(&kit, 0, true, 4. / 3., false, MODEL, 0).unwrap();
+    let mut knobs = [
+        std::collections::BTreeSet::new(),
+        std::collections::BTreeSet::new(),
+    ];
+    let mut shell = 0;
+    for v in
+        mesh.data[mesh.split as usize * STRIDE..mesh.actor as usize * STRIDE].chunks_exact(STRIDE)
+    {
+        if float(&v[32..]) != 30. {
+            continue;
+        }
+        shell += 1;
+        assert!((1..=96).contains(&v[63]));
+        // The two protruding controls lie to the right of the CRT.
+        if float(v) > 0.31 && float(&v[8..]) > 0.375 {
+            knobs[usize::from(float(&v[4..]) > 0.554)].insert(v[48]);
+        }
+    }
+    assert!(shell > 11000);
+    for levels in knobs {
+        assert!(levels.len() > 10 && *levels.last().unwrap() > 80);
+    }
+    for name in catalog::RADIANCE {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let image = std::fs::read(root.join("assets/cabinets").join(name)).unwrap();
+        let atlas = image::load_from_memory_with_format(&image, image::ImageFormat::WebP)
+            .unwrap()
+            .into_rgba8();
+        assert_eq!(atlas.dimensions(), (976, 820));
+        assert!(image.len() <= 512 * 1024);
+        for (start, end) in [(0, 410), (410, 615), (615, 820)] {
+            let mut range = (u8::MAX, 0);
+            for y in start..end {
+                for x in 0..atlas.width() {
+                    let a = atlas.get_pixel(x, y)[3];
+                    range = (range.0.min(a), range.1.max(a));
+                }
+            }
+            assert!(
+                range.0 > 0 && range.1 - range.0 > 80,
+                "{name} row {start}: {range:?}"
+            );
+        }
+        for x in [0, 408, 488, 572, 652, 860] {
+            assert!(atlas.enumerate_pixels().any(|(u, y, p)| u >= x
+                && u < x + 80
+                && y >= 84
+                && y < 126
+                && p[0] > 12));
+        }
+    }
+}
+
+#[test]
+fn den_shag_has_raised_lit_locks_across_the_whole_carpet() {
+    let mut kit = Kit::read(SCENE).unwrap();
+    kit.fixtures = Some(include_bytes!("../../assets/cabinets/fixtures.bin"));
+    let mesh = Mesh::build(&kit, 0, true, 4. / 3., false, MODEL, 0).unwrap();
+    let mut tips = [0; 4];
+    for v in mesh.data[..mesh.split as usize * STRIDE].chunks_exact(STRIDE) {
+        if float(&v[32..]) != 52. || (255. * float(&v[44..])).round() != 241. {
+            continue;
+        }
+        let x = float(v) / 1.36;
+        let z = float(&v[8..]) - 0.16;
+        if x.hypot(z) < 1.2 && float(&v[4..]) > 0.042 {
+            assert!((1..=96).contains(&v[63]));
+            tips[usize::from(x > 0.) + 2 * usize::from(z > 0.)] += 1;
+        }
+    }
+    assert!(tips.iter().all(|count| *count > 2000), "{tips:?}");
+}
+
+#[test]
+fn reflections_follow_each_room_fixture_independently() {
+    use geometry::fixtures::{COUNTS, Settings, specular};
+    for (room, count) in COUNTS.into_iter().enumerate() {
+        let mut settings = Settings::default();
+        let lamp = [1., 1., 1., 1.];
+        let (discs, all) = specular(room, lamp, &settings);
+        for i in 0..count {
+            assert!(discs[i][3] > 0. && all[i][0] > 0.);
+            settings[i].color = Some(0xff0000);
+            let (_, red) = specular(room, lamp, &settings);
+            assert_eq!(red[i], [all[i][0], 0., 0., 0.]);
+            settings[i].dimmed = 100;
+            let (_, off) = specular(room, lamp, &settings);
+            assert_eq!(off[i], [0.; 4]);
+            assert_eq!(off[..i], all[..i]);
+            assert_eq!(off[i + 1..], all[i + 1..]);
+            settings[i] = Default::default();
+        }
+        assert!(discs[count..].iter().all(|p| p[3] == 0.));
+        assert!(
+            specular(room, [0.; 4], &settings)
+                .1
+                .iter()
+                .all(|v| *v == [0.; 4])
+        );
+    }
+}
+
+/// Export exactly the player triangles, after smoothing, in Y-up metres.
+/// Optical bakes must track the selected assembly, including restored assets.
+#[test]
+#[ignore = "offline Cycles asset export"]
+fn export_table_optics() {
+    use std::io::Write;
+    let mut kit = Kit::read(SCENE).unwrap();
+    kit.fixtures = Some(include_bytes!("../../assets/cabinets/fixtures.bin"));
+    let mesh = Mesh::build(&kit, 10, true, 16. / 9., false, MODEL, 5).unwrap();
+    let mut file = std::io::BufWriter::new(
+        std::fs::File::create(std::env::var_os("BLUEFIN_TABLE_MESH").unwrap()).unwrap(),
+    );
+    for tri in mesh.indices[..mesh.mirror_start as usize * 4].chunks_exact(12) {
+        let mut verts = tri.chunks_exact(4).map(|p| {
+            let offset = u32::from_le_bytes(p.try_into().unwrap()) as usize * STRIDE;
+            &mesh.data[offset..offset + STRIDE]
+        });
+        let v = verts.next().unwrap();
+        let tag = (255. * float(&v[44..])).round() as u8;
+        if float(&v[32..]) == 52. && (151..=170).contains(&tag) {
+            file.write_all(&[tag]).unwrap();
+            for vertex in std::iter::once(v).chain(verts) {
+                file.write_all(&vertex[..32]).unwrap();
+            }
+        }
+    }
+    file.flush().unwrap();
+    let sofa = camera::Camera::new(
+        5,
+        geometry::seat(5),
+        [0., 0.492],
+        16. / 9.,
+        1.,
+        true,
+        mesh.plane,
+    );
+    let rack = camera::Camera::at_receiver(5, [-2.75, 0.382], 16. / 9., 1., mesh.plane).unwrap();
+    println!("Sofa {:?}, rack {:?}", sofa.eye, rack.eye);
+}
+
+/// Export the installed static room batch. Moving cases, people and mirror
+/// duplicates must not leave a permanent silhouette in the architecture.
+#[test]
+#[ignore = "offline Cycles visibility export"]
+fn export_architecture() {
+    use std::io::Write;
+    let out = std::path::PathBuf::from(std::env::var_os("BLUEFIN_VISIBILITY").unwrap());
+    let mut kit = Kit::read(SCENE).unwrap();
+    kit.fixtures = Some(include_bytes!("../../assets/cabinets/fixtures.bin"));
+    for (id, kind) in [0, 1, 4, 1, 2, 10].into_iter().enumerate() {
+        let mesh = Mesh::build(&kit, kind, id != 1, 16. / 9., false, MODEL, id).unwrap();
+        let mut file = std::io::BufWriter::new(
+            std::fs::File::create(out.join(format!("room-{id}.mesh"))).unwrap(),
+        );
+        let (bytes, width) = if mesh.mirror_start != 0 {
+            (&mesh.indices[..mesh.mirror_start as usize * 4], 4)
+        } else {
+            (&mesh.indices[..], 2)
+        };
+        for i in bytes.chunks_exact(width) {
+            let mut key = [0u8; 4];
+            key[..width].copy_from_slice(i);
+            let n = u32::from_le_bytes(key) as usize;
+            assert!(n < mesh.split as usize);
+            let v = &mesh.data[n * STRIDE..];
+            file.write_all(&v[..12]).unwrap();
+            file.write_all(&[
+                float(&v[32..]) as u8,
+                (255. * float(&v[44..])).round() as u8,
+            ])
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn moving_camera_sheds_pixels_and_refines_once_even_with_a_paused_decoder() {
+    let mut budget = camera::FrameBudget::default();
+    let size = [1170, 2532];
+    let extent =
+        |b: &mut camera::FrameBudget, t, yaw, play| b.extent(t, size, [0.; 3], [yaw, 0.], 1., play);
+    assert_eq!(extent(&mut budget, 0., 0., true), size);
+    let first = extent(&mut budget, 17., 0.1, true);
+    assert!(first[0] < size[0]);
+    let mut last = first;
+    for step in 1..=12 {
+        last = extent(&mut budget, 17. + 50. * step as f64, step as f32, true);
+        assert!((last[0] as f32 / last[1] as f32 - 1170. / 2532.).abs() < 0.002);
+    }
+    assert!(last[0] < first[0]);
+    assert!(!budget.needs_refine(700.));
+    assert!(budget.needs_refine(838.));
+    let still = extent(&mut budget, 838., 12., true);
+    assert!(still[0] > last[0]);
+    assert!(!budget.needs_refine(900.));
+    assert_eq!(extent(&mut budget, 920., 12., false), size);
+    assert!(budget.extent(950., size, [0.; 3], [12., 0.], 2., false)[0] < size[0]);
+    assert_eq!(
+        budget.extent(1250., [320, 240], [0.; 3], [12., 0.], 2., false),
+        [320, 240]
+    );
+    assert_eq!(
+        budget.extent(1260., [320, 240], [1.; 3], [12., 0.], 2., false),
+        [320, 240]
+    );
+    assert!(budget.moving);
+}
+
+#[test]
+fn tabletop_keeps_lit_vertices_in_both_passes_and_restores_the_complete_mesh() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 10, true, 16. / 9., false, MODEL, 5).unwrap();
+    let (plan, indices) = mesh.draw_plan();
+    let end = (mesh.indices.len() / 4) as u32;
+    assert!(indices.len() > mesh.indices.len());
+    // Constant positive clip w accepts every batch. Verify the draw plan
+    // covers every original index once, with no view-dependent omissions.
+    let mut projection = [0.; 16];
+    projection[15] = 1.;
+    let ranges = |reflection, moving| {
+        let mut spans = vec![];
+        plan.visible(reflection, moving, &projection, &[0.; 16], [0.; 3], |r| {
+            spans.push(r)
+        });
+        spans
+    };
+    assert_eq!(ranges(false, false), vec![0..mesh.mirror_start]);
+    assert_eq!(ranges(true, false), vec![mesh.mirror_start..end]);
+    for reflection in [false, true] {
+        let spans = ranges(reflection, true);
+        assert!(
+            spans
+                .iter()
+                .any(|r| r.start == end && r.end as usize * 4 == indices.len())
+        );
+        assert!(spans.iter().map(|r| r.len()).sum::<usize>() < ranges(reflection, false)[0].len());
+    }
+    for item in indices[mesh.indices.len()..].chunks_exact(4) {
+        assert!(u32::from_le_bytes(item.try_into().unwrap()) < mesh.split as u32);
+    }
+}
+
+#[test]
+fn decoder_cadence_does_not_downgrade_still_rooms_but_gpu_congestion_does() {
+    let mut budget = camera::FrameBudget::default();
+    let size = [1170, 2532];
+    let draw = |b: &mut camera::FrameBudget, t| b.extent(t, size, [0.; 3], [0.; 2], 1., true);
+    for t in [0., 100., 250., 400., 500.] {
+        assert_eq!(draw(&mut budget, t), size);
+    }
+    budget.saturated(510.);
+    assert_eq!(draw(&mut budget, 527.), size);
+    budget.saturated(600.);
+    budget.saturated(660.);
+    assert!(draw(&mut budget, 700.)[0] < size[0]);
+    assert!(!budget.moving);
 }

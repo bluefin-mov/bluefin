@@ -276,6 +276,11 @@ impl Owner {
 pub(super) async fn watch(id: Id, country: CountryCode) -> Result<Vec<Link>, String> {
     use bluefin_catalog::{CatalogIdentity, LookupRequest, MediaKind};
     let (kind, key, ..) = path(id).ok_or("Invalid title")?;
+    #[cfg(all(target_family="wasm",feature="static-site"))]
+    if let Id::TmdbMovie(number) | Id::TmdbSeries(number) = id {
+        let route = if kind=="movie" {"movie"} else {"tv"};
+        return Ok(vec![super::availability::watch_page(route,number,Some(&country))]);
+    }
     let media = match id {
         Id::TmdbMovie(_) => MediaKind::Movie,
         Id::TmdbSeries(_) => MediaKind::Series,
@@ -725,6 +730,8 @@ mod tests {
             assert_eq!(dir.rows.len(), 2);
             assert!(dir.allows_preview(preview));
             assert_eq!(dir.rows[0].plan["ticket"], json!(ticket));
+            assert_eq!(ticket_for(&dir.rows, &meta), Some(ticket));
+            assert_eq!(ticket_for(&dir.rows, &dir.rows[1]), None);
             assert!(dir.rows[1].plan["ticket"].is_null());
             assert!(!dir.allows_preview("https://image.tmdb.org/t/p/w342/other.jpg"));
             assert!(dir.rows.iter().all(|r| r.action == Action::Browse));

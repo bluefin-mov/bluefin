@@ -55,6 +55,9 @@ enum Request {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum LibraryCommand {
     ShareLibrary { endpoint: [u8; 32] },
+    GrantLibrary { endpoint: [u8; 32] },
+    AutoShareLibrary { enabled: bool },
+    DirectResources { enabled: bool, endpoint: Option<[u8; 32]> },
 }
 
 impl LocalControl {
@@ -151,6 +154,18 @@ impl LocalControl {
                     .map(Reply::View),
                 (_, command) => operate(Arc::clone(service), command).await.map(Reply::View),
             },
+            Request::Library(LibraryCommand::DirectResources { enabled, endpoint }) => service
+                .set_direct_resources(state, self.media_account, enabled, endpoint)
+                .await
+                .map(Reply::View),
+            Request::Library(LibraryCommand::AutoShareLibrary { enabled }) => service
+                .set_library_sharing(state, self.media_account, enabled, None)
+                .await
+                .map(Reply::View),
+            Request::Library(LibraryCommand::GrantLibrary { endpoint }) => service
+                .set_library_sharing(state, self.media_account, true, Some(endpoint))
+                .await
+                .map(Reply::View),
             Request::Library(LibraryCommand::ShareLibrary { endpoint }) => {
                 self.share_library(service, state, endpoint).await
             }

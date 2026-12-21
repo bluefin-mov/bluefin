@@ -88,6 +88,7 @@ targets:
         BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
+        NSBluetoothAlwaysUsageDescription: Find nearby Bluefin devices to compare connection codes.
         NSLocalNetworkUsageDescription: Connect to the media server you choose on your home network.
         NSBonjourServices: ["_bluefin-mesh._udp."]
         BluefinMeshRelayAllowlist:
@@ -153,7 +154,7 @@ targets:
       - TopShelf/TopShelfSnapshot.swift
       - path: GPUIWeb/dist
         optional: true
-        includes: ["furnishings.bin", "heritage.bin", "lunar.bin", "moon-print.webp", "parlor-360.webp", "loft-360.webp", "cinema-360.webp", "auditorium-360.webp", "oled-360.webp", "coast.webp", "waterfront.webp", "textiles.webp", "still-life.webp", "seat-*.webp", "upright-*.webp"]
+        includes: ["furnishings.bin", "fixtures.bin", "radiance-*.webp", "heritage.bin", "lunar.bin", "moon-print.webp", "parlor-360.webp", "loft-360.webp", "cinema-360.webp", "auditorium-360.webp", "oled-360.webp", "coast.webp", "waterfront.webp", "textiles.webp", "still-life.webp", "seat-*.webp", "upright-*.webp"]
         buildPhase: resources
       - path: Sources
         excludes: ["Integrations/Templates/**"]
@@ -184,6 +185,7 @@ targets:
         BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
+        NSBluetoothAlwaysUsageDescription: Find nearby Bluefin devices to compare connection codes.
         NSLocalNetworkUsageDescription: Connect to the media server you choose on your home network.
         NSBonjourServices: ["_bluefin-mesh._udp."]
         BluefinMeshRelayAllowlist:

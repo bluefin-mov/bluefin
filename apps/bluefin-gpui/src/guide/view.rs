@@ -352,7 +352,9 @@ impl Bluefin {
                 p.description.clone(),
             )
         } else {
-            let status = if self.listings_pending(channel) {
+            let status = if channel.action == crate::Action::Open {
+                "Open broadcaster ↗"
+            } else if self.listings_pending(channel) {
                 "Loading listings…"
             } else if self.guide.cursor.is_some() {
                 "No listing for this time"
@@ -417,7 +419,7 @@ impl Bluefin {
             feature = feature.child(
                 self.button(
                     "guide-action",
-                    if watching { "Watch live" } else { "Details" },
+                    if tile.action == crate::Action::Open { "Open broadcaster ↗" } else if watching { "Watch live" } else { "Details" },
                     grid.ink,
                 )
                 .bg(rgb(SILVER))
@@ -440,9 +442,12 @@ impl Bluefin {
             "iptv-org" => self.guide.directory.listing_pending(&channel.id),
             attached::SOURCE => self.attached.schedule.pending.is_some(),
             "public-live" => self.guide.pending.is_some(),
-            _ => self
-                .owner(&channel.source)
-                .is_some_and(|lib| lib.schedule.pending.is_some()),
+            _ => self.owner(&channel.source).is_some_and(|lib| {
+                let schedule = &lib.schedule;
+                schedule.pending.is_some()
+                    && Uuid::parse_str(&channel.id)
+                        .is_ok_and(|id| schedule.channels[schedule.completed..].contains(&id))
+            }),
         }
     }
 
@@ -691,7 +696,9 @@ impl Bluefin {
                         div()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(if live {
+                            .child(if tile.action == crate::Action::Open {
+                                "Open broadcaster ↗"
+                            } else if live {
                                 "Watch live"
                             } else if pending {
                                 "Loading listings…"
@@ -707,10 +714,12 @@ impl Bluefin {
                                     .text_size(px(grid.caption()))
                                     .text_color(grid.tint(208))
                                     .truncate()
-                                    .child(if pending {
-                                        "Loading listings…"
+                                    .child(if tile.source == "broadcasters" {
+                                        tile.description.clone()
+                                    } else if pending {
+                                        "Loading listings…".to_string()
                                     } else {
-                                        "Schedule unavailable"
+                                        "Schedule unavailable".to_string()
                                     }),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -854,6 +863,9 @@ impl Bluefin {
             }
             page = page.child(genres);
         }
+        // Report progress inside the ruler. Inserting a transfer meter
+        // above it moved the grid and covered the first row while loading.
+        page = page.pt(px(top));
         let channels: Vec<_> = self.channels().collect();
         let selected = self.selected.min(channels.len().saturating_sub(1));
         if !grid.small
@@ -900,8 +912,15 @@ impl Bluefin {
         let more_owned =
             self.library.has_more() || self.on_device.has_more() || self.attached.has_more();
         let more = dir.more() || more_owned;
-        let status = if loading {
-            "Loading…".to_string()
+        let getting_schedule = self.library.schedule.page_loading()
+            || self.on_device.schedule.page_loading()
+            || self.attached.schedule.page_loading();
+        let status = if loading || getting_schedule {
+            if count == 0 {
+                "Loading…".to_string()
+            } else {
+                format!("{count} live…")
+            }
         } else if checking {
             format!("{} ready…", count)
         } else if more {
@@ -910,24 +929,11 @@ impl Bluefin {
             format!("{} live", count)
         };
         let offset = (-f32::from(self.guide.scroll.offset().y)).max(0.);
-        let toolbar = if grid.width < 535. { 102. } else { 52. };
-        let genres = if self.preferences.directory && stage.height > 420. && !self.searching {
-            46.
-        } else {
-            0.
-        };
-        let notices = if messages.is_empty() { 0. } else { 28. };
-        let head = if overlay.is_some() {
-            top + toolbar + genres + 38. + notices
-        } else {
-            0.
-        };
         let mut timeline = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .when(overlay.is_some(), |d| d.px_2())
             .on_scroll_wheel(cx.listener(move |ui, e: &gpui::ScrollWheelEvent, w, cx| {
                 let delta = e.delta.pixel_delta(w.line_height());
                 let dx = if e.modifiers.shift && delta.x == px(0.) {
@@ -972,15 +978,14 @@ impl Bluefin {
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.guide.scroll)
-            .pt(px(head))
             .pb(px(
                 bottom + if self.guide.cursor.is_some() { 68. } else { 0. }
             ));
         let pitch = grid.row + 4.;
         self.guide.pitch.set(pitch);
-        self.guide.insets.set(head + bottom);
+        self.guide.insets.set(bottom);
         let height = f32::from(self.guide.scroll.bounds().size.height);
-        let first = (offset - head).max(0.);
+        let first = offset;
         let window = visible_rows(
             count,
             first,
@@ -994,7 +999,8 @@ impl Bluefin {
         for i in window.clone() {
             let channel = channels[i];
             let active =
-                i == selected && !self.in_menu && self.guide.toolbar.is_none() && !self.searching;
+                !cfg!(target_os = "tvos") && i == selected && !self.in_menu
+                    && self.guide.toolbar.is_none() && !self.searching;
             list = list.child(
                 div()
                     .id(("guide-channel", i))
@@ -1081,29 +1087,9 @@ impl Bluefin {
             );
         }
         timeline = timeline.child(list);
-        page = if overlay.is_some() {
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .child(timeline)
-                .when(!self.preferences.glass, |d| {
-                    d.child(material::veil(head, ink, offset))
-                })
-                .child(
-                    page.absolute()
-                        .top(px(top))
-                        .left_0()
-                        .right_0()
-                        .flex_none()
-                        .block_mouse_except_scroll(),
-                )
-        } else {
-            page.relative().child(timeline)
-        };
+        // Flex layout measures the actual wrapped controls and errors.
+        // Only the channel list scrolls. Its origin is always below the ruler.
+        page = page.relative().child(timeline);
         if self.guide.cursor.is_some() {
             page = page.child(
                 div()

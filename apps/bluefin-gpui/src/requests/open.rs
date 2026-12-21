@@ -47,7 +47,7 @@ fn wiki() -> Url {
 pub(super) fn pages() -> Url {
     let mut url = wiki();
     url.query_pairs_mut().extend_pairs([
-        ("prop", "pageimages|pageprops|description"),
+        ("prop", if cfg!(all(target_family="wasm",feature="static-site")) { "pageprops|description" } else { "pageimages|pageprops|description" }),
         ("ppprop", "wikibase_item"),
         ("pithumbsize", "330"),
         ("pilimit", "50"),
@@ -63,6 +63,8 @@ pub(super) fn number(id: &str) -> Option<u64> {
     s.parse().ok()
 }
 pub(super) fn image(raw: &str) -> Option<String> {
+    // Encyclopedia article licenses do not cover arbitrary third-party posters.
+    if cfg!(all(target_family="wasm",feature="static-site")) { return None; }
     let mut url = Url::parse(raw).ok()?;
     if url.scheme() != "https"
         || !url.username().is_empty()

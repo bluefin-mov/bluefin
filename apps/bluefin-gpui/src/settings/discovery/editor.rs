@@ -625,7 +625,7 @@ mod tests {
         draw(&mut app);
         window
             .update(&mut app, |ui, _, _| {
-                let count = ui.settings.rows(true, false, false).len();
+                let count = ui.settings.rows(true, false, false, Default::default()).len();
                 for _ in 1..count {
                     ui.settings_key("down");
                 }
@@ -665,7 +665,7 @@ mod tests {
         assert_eq!(settings.discovery.value(Input::Key), "");
         assert!(
             !settings
-                .rows(true, false, false)
+                .rows(true, false, false, Default::default())
                 .iter()
                 .any(|r| r.label.contains(&key) || r.value.contains(&key))
         );
@@ -686,13 +686,13 @@ mod tests {
         assert!(editor.act(Command::Clients).is_err());
         assert!(
             settings
-                .rows(true, false, false)
+                .rows(true, false, false, Default::default())
                 .iter()
                 .any(|r| matches!(r.op, Some(Op::Connection(Action::Manage(Command::Confirm)))))
         );
         assert!(
             !settings
-                .rows(true, false, false)
+                .rows(true, false, false, Default::default())
                 .iter()
                 .any(|r| r.label.contains(&key) || r.value.contains(&key))
         );

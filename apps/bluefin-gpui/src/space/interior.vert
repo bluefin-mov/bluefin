@@ -10,6 +10,8 @@ layout(location=6) in vec4 distribution;
 layout(location=7) in vec4 remaining;
 layout(location=8) in vec4 pathTint;
 out vec4 transport;
+uniform vec4 bulbs[97];
+out vec4 bulbFlux;
 out vec4 screenFlux;
 uniform mat4 projection, view;
 uniform vec3 eye;
@@ -81,10 +83,21 @@ mat2x3 ledBank(vec3 point,vec3 normal,bool spread){
         vec2 l=(edge-.5)*size*vec2(1.,-1.);
         vec3 delta=vec3(l,0.)-d;
         float r2=dot(delta,delta)+.32*width*width;
-        float weight=width*max(0.,dot(receive,delta))*delta.z/(r2*r2);
         float row=j>=24?float(2+(j-24)/8):float(j/12);
         vec3 power=zone(row,j>=24?v:u);
-        incident+=power*max(0.,weight);
+        // Resolve individual dies close to the wall. Farther away the
+        // opal extrusion is subpixel and the integral collapses to one tap.
+        int count=1;
+        if(r2<9.*width*width){count=6;}
+        vec3 pitch=vec3(width,0.,0.);
+        if(j>=24){pitch=vec3(0.,width,0.);}
+        float stepWidth=width/float(count);
+        for(int k=0;k<count;k++){
+            vec3 ray=delta+pitch*((float(k)+.5)/float(count)-.5);
+            float range2=dot(ray,ray)+.32*stepWidth*stepWidth;
+            float weight=stepWidth*max(0.,dot(receive,ray))*ray.z/(range2*range2);
+            incident+=power*max(0.,weight);
+        }
         // Integrate overlapping footprints of the reflected strip in
         // linear light. The footprint widens naturally with distance.
         float footprint=r2+.028;
@@ -103,8 +116,10 @@ vec3 ledColor(vec3 c) {
 }
 void main(){
     transport=paths;
+    vec4 bulb=bulbs[min(int(pathTint.w*255.+.5),96)];
+    bulbFlux=vec4(bulb.rgb*bulb.rgb*bulb.a,bulb.a);
     bool guest=visitor.w>0.;
-    float angle=guest?-visitor.z:(material==56.?0.:spin);
+    float angle=guest?-visitor.z:((material==56.||material>=84.)?0.:spin);
     float c=cos(angle),s=sin(angle);
     mat3 turn=mat3(c,0.,-s, 0.,1.,0., s,0.,c);
     p=cabinet?turn*position+vec3(0.,.722,cabinetZ()):position;
@@ -116,7 +131,7 @@ void main(){
     if(material==52. && finishId==10 && abs(albedo.b*255.-167.)<.5){
         // Keep the base pinned to the wick. The tip follows the draught.
         float t=texcoord.y;
-        p+=vec3(wick.x*t*t,.0155*t*(wick.z-1.),wick.y*t*t);
+        p+=vec3(wick.x*t*t,.018*t*(wick.z-1.),wick.y*t*t);
     }
     if(material==54.){
         float travel=feet.x*(panelBox.w*.5+.012);
@@ -202,8 +217,17 @@ void main(){
         p=eye+30.*(star+.004*(texcoord.x*right+texcoord.y*cross(right,star)));
     }
     vec3 imaged=p;
-    if(lookingGlass)imaged.x=2.*(-7.621)-p.x;
-    gl_Position=projection*view*vec4(imaged-eye,1.);
+    float projectiveScale=1.;
+    if(lookingGlass){
+        if(finishId==10){
+            float plane=.731+.004*step(.133,p.x);
+            float height=max(0.,p.y-plane);
+            float above=max(.005,eye.y-plane);
+            imaged.y=plane-height;
+            projectiveScale=(above+height)/(above-.00083+.0023*height);
+        }else{imaged.x=2.*(-7.621)-p.x;}
+    }
+    gl_Position=projection*view*vec4(imaged-eye,projectiveScale);
     if((material==62. || material==63. || material==53. || material==59.) && gl_Position.w>30.){
         gl_Position.z=gl_Position.w-.03003*(1.-(gl_Position.w-30.)/160.);
     }
@@ -223,6 +247,12 @@ void main(){
         float coeff=finishId==5?paths.w:paths.z;
         float e=coeff*coeff;
         screenFlux=vec4(source*(e/max(.02,1.-e))*pathTint.rgb*(255./96.),remaining.z);
+    }
+    // Rigid TV and stereo surfaces carry their own transfer. Interpolate
+    // energy, preserving the independent dimmer colour at each vertex.
+    if((material>=84. || material==30. || material==29. || material==22. || (material>=12. && material<=16.)) && pathTint.w>0.){
+        ledFlux=vec3(1.,remaining.w*remaining.w/128.,0.);
+        screenFlux=paths*paths*vec4(2.,1.,.125,.03125);
     }
     uv=texcoord;
     m=int(material+.5);

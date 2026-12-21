@@ -78,8 +78,8 @@ internal class DeviceLinkUi(private val coordinator: DeviceLinkCoordinator) {
     suspend fun resume() = change { coordinator.resume() }
     suspend fun closeCode() = change { coordinator.closeCode() }
     suspend fun receive(code: String) = change { coordinator.receive(code) }
-    suspend fun receiveManualCode(code: String, stillCurrent: () -> Boolean) = change {
-        coordinator.receiveManualCode(code) { attached && stillCurrent() }
+    suspend fun receiveManualCode(code: String, review: suspend (String) -> Boolean = { false }, stillCurrent: () -> Boolean) = change {
+        coordinator.receiveManualCode(code, review) { attached && stillCurrent() }
     }
     suspend fun forget(peer: DeviceLinkPeer) = change { coordinator.forget(peer) }
     suspend fun clearExpiredClaim() = change { coordinator.clearExpiredClaim() }
@@ -169,7 +169,20 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
 @Composable internal fun DeviceLinksScreen(core: CoreClient, television: Boolean, issueRequest: Long,
     inbox: MeshIntentInbox?, issueHandled: (Long) -> Unit, account: () -> Unit, done: () -> Unit) {
     val libraryProgress by core.libraryLinks.progress.collectAsState()
-    val shortOffer by core.libraryLinks.offerCode.collectAsState()
+    var comparison by remember(core) { mutableStateOf<Pair<String, kotlinx.coroutines.CompletableDeferred<Boolean>>?>(null) }
+    suspend fun review(value: String): Boolean {
+        val answer = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        comparison = value to answer
+        return try { kotlinx.coroutines.withTimeoutOrNull(20_000L) { answer.await() } == true }
+        finally { if (comparison?.second === answer) comparison = null }
+    }
+    comparison?.let { (digits, answer) ->
+        AlertDialog(onDismissRequest = { answer.complete(false) },
+            title = { Text("Do the characters match?") },
+            text = { Text("$digits\nOnly confirm if both devices show these characters.") },
+            confirmButton = { TextButton(onClick = { answer.complete(true) }) { Text("Codes match") } },
+            dismissButton = { TextButton(onClick = { answer.complete(false) }) { Text("Decline") } })
+    }
     var connectedLibrary by remember(core) { mutableStateOf(false) }
     if (connectedLibrary) {
         ConnectedLibraryDevicesScreen(core, television) { connectedLibrary = false }
@@ -230,10 +243,10 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         val draft = memory.draft
         state.clearMessage()
         try {
-            if (normalizeDeviceLinkManualCode(raw) != null) {
+            if (normalizeDeviceLocator(raw) != null || normalizeDeviceLinkManualCode(raw) != null) {
                 val owner = core.account
                 memory.clearNotice()
-                state.receiveManualCode(raw) { memory.draft.revision == draft.revision && core.account == owner }
+                state.receiveManualCode(raw, ::review) { memory.draft.revision == draft.revision && core.account == owner }
                 if (state.isAttached && state.problem == null) memory.clearDraft(draft.revision)
                 return
             }
@@ -352,7 +365,39 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
     }
 
     val view = state.view
+    val libraryScope = core.account?.takeIf { it.meshSessionId != null }?.scope
+    var settings by remember(libraryScope) { mutableStateOf<Pair<Boolean, Set<DeviceLinkPeer>>?>(null) }
+    var sharing by remember(libraryScope) { mutableStateOf(false) }
+    LaunchedEffect(libraryScope, view?.peers, libraryProgress) {
+        if (libraryScope != null) {
+            try { settings = core.sharingSettings(libraryScope) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { settings = null }
+        }
+    }
+    fun changeSharing(peer: DeviceLinkPeer?, automatic: Boolean?) {
+        val owner = libraryScope ?: return
+        if (sharing) return
+        sharing = true
+        scope.launch {
+            try {
+                core.shareLibrary(owner, peer, automatic)
+                settings = core.sharingSettings(owner)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { state.message("Could not update library access. Check the selected library and try again.") }
+            finally { sharing = false }
+        }
+    }
     val invite = view?.invitation?.takeIf { it.expiresAtUnixMs > now }
+    var locator by remember(invite?.handle) { mutableStateOf<String?>(null) }
+    LaunchedEffect(invite?.handle) {
+        if (invite != null) {
+            try { coordinator.offerLocator(invite.handle, { locator = it.chunked(3).joinToString("-") }, ::review) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { state.message("Code unavailable. Use the QR or private link.") }
+            finally { locator = null }
+        }
+    }
     val scroll = rememberScrollState()
     LaunchedEffect(invite?.handle) { if (invite != null) scroll.scrollTo(0) }
     val code: @Composable () -> Unit = {
@@ -382,18 +427,23 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
                     }
                 }, enabled = !state.busy && !importing) { Text("Share private link") }
             }
-            val connectionCode = invite.manualCode ?: shortOffer?.takeIf { it.first == invite.handle }?.second
+            val connectionCode = locator
             if (connectionCode != null) {
                 Text(connectionCode, style = MaterialTheme.typography.titleLarge, fontFamily = FontFamily.Monospace)
                 TextButton(onClick = {
-                    val clip = ClipData.newPlainText("bluefin connection code", connectionCode)
+                    val link = invite.browserLink(System.currentTimeMillis())
+                    if (link == null) {
+                        state.message("This code expired. Invite the device again.")
+                        return@TextButton
+                    }
+                    val clip = ClipData.newPlainText("bluefin private invitation", link)
                     clip.description.extras = PersistableBundle().apply {
                         putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
                     }
                     (context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager)
                         .setPrimaryClip(clip)
-                }) { Text("Copy connection code") }
-                Text("On your other device, scan the QR code or enter this code in bluefin Connect.")
+                }) { Text("Copy private invitation") }
+                Text("Paste in Bluefin to connect. If you type the code, compare both screens.")
             } else {
                 Text("Scan this QR code with your other device to connect.")
             }
@@ -438,7 +488,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         }
         HorizontalDivider()
         Text("Code or invitation link", style = MaterialTheme.typography.titleMedium)
-        TextEntry(memory.draft.code, { state.clearMessage(); memory.editCode(it) }, "XXXX-XXXX", television,
+        TextEntry(memory.draft.code, { state.clearMessage(); memory.editCode(deviceCodeEntry(it, memory.draft.code)) }, "XXX-XXX", television,
             Modifier.fillMaxWidth(), keyboardType = KeyboardType.Uri)
         Button(onClick = { scope.launch { receive(memory.draft.code) } },
             enabled = !state.busy && !importing && memory.draft.code.isNotBlank()) { Text("Connect") }
@@ -468,10 +518,22 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         if (!canCapture && !canImport) Text("Enter a connection code or open a bluefin link on this device.")
         HorizontalDivider()
         Text("Devices & sharing", style = MaterialTheme.typography.titleLarge)
+        settings?.let { (automatic, _) ->
+            TextButton(onClick = { changeSharing(null, !automatic) },
+                enabled = !sharing && !state.busy && view?.pending != true) {
+                Text(if (automatic) "Share library automatically · On" else "Share library automatically · Off")
+            }
+            Text("Enable for existing and future linked devices. Turning this off keeps existing grants.")
+        }
         if (view?.peers?.isEmpty() == true) Text("No linked devices yet.")
         view?.peers?.forEach { peer ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(peer.label, Modifier.weight(1f))
+                settings?.let { (_, grants) ->
+                    if (peer in grants) Text("Sharing enabled")
+                    else TextButton(onClick = { changeSharing(peer, null) },
+                        enabled = !sharing && !state.busy && view?.pending != true) { Text("Share library") }
+                }
                 TextButton(onClick = { peerToForget = peer }, enabled = !state.busy && view?.pending != true) { Text("Remove") }
             }
         }

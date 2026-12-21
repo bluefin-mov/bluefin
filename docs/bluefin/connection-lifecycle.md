@@ -6,8 +6,8 @@ not part of this contract.
 
 ## User journey
 
-1. Choose **Connect a device** once, using a QR code, an invitation link or a short
-   manual code.
+1. Choose **Connect a device** once, using a QR code, a private invitation link or a
+   private connection code.
 2. Confirm the intended device and the access being granted. A confirmed pairing
    creates reciprocal device records.
 3. A device already authorized for a library automatically offers that library's
@@ -75,29 +75,45 @@ percentage. Transient errors have a useful description and automatic retry;
 terminal errors have a specific next action. Status changes from stale workers
 must not overwrite a replacement account or a newer connection attempt.
 
-## Short manual codes
+## Private codes and nearby discovery
 
-The ordinary manual code is eight unambiguous Crockford Base32 symbols,
-formatted as two groups of four. Entry is case-insensitive and tolerates spaces,
-hyphens and common transcription aliases. Provide paste and copy actions.
+A device invitation shows six letters and numbers in two groups of three.
+The dash is automatic. This code is a public address for a temporary iroh
+listener. Both people check the same live comparison before the invitation
+is released. Bluetooth uses this public address. Older eight-character
+locators are accepted for compatibility. Library approval remains separate.
 
-A short code is a lookup reference, not a compressed cryptographic invitation
-or authorization proof. A trusted, pinned directory or library host retains the
-full request. Code resolution must enforce expiry, lookup limits, the exact
-recipient key and the same account authorization checks as QR enrollment.
-Never truncate an MC1/BR2 payload or trust a returned server pin merely because
-a code lookup supplied it.
+On Apple devices, **Copy for Bluefin** puts the private invitation on the
+local clipboard. The private value travels in the URL fragment. The
+receiving browser clears launch fragments and asks the user to connect.
+After paste, the browser displays only the six-character locator derived
+from the invitation. Editing that field discards the private payload.
+The protected journal saves the request before network contact. After
+confirmation the peer record survives disconnection and app restart.
+A QR or private link also works between devices. Keep these private.
+The standard build has no shared device directory or central pairing records.
 
-A completely new installation needs a trusted directory bootstrap to resolve a
-global short code. That bootstrap must be supplied by general deployment
-configuration, not a developer's device name or private NAS address in source.
-A release must not claim universal short-code support until publication,
-resolution, lifecycle persistence and platform entry are implemented and
-qualified. Existing paired-library short codes alone do not satisfy that gate.
+**Invite through selected library** authorizes a new enrollment at the
+connected library. After issuance, the library can complete it without
+the phone. This creates an independent library session using the receiving
+device’s key. It does not grant the recipient access to every device in
+the network. Mutual contacts can introduce peers. Each participant still
+verifies the introduction and each shared library checks its own grant.
 
-QR and deep-link payloads may retain full protocol data internally. The enormous
-encoded payload must not be presented as the normal code people are expected
-to type.
+An existing private 26-character invitation code can still be pasted. Keep
+the code and its request identifier in protected local storage. Never
+include it in public status, Bluetooth advertisements, logs or analytics.
+A recipient can cancel a lookup or a request still in preparation, even
+after reloading the browser. Cancel stops the current lookup or prepare
+exchange and removes that pending entry from the encrypted journal.
+Closing the dialog keeps the request. Check connection wakes the existing
+request without sending a second claim. Once confirmation has started,
+retain the receipt and its original delivery window.
+
+After accepting a private invitation the Connect screens can close. The
+devices need a period of shared network reachability before expiry. A
+suspended app resumes when the OS permits it or the user reopens it. A
+closed browser resumes when the same profile is unlocked.
 
 ## Protocol and durable ownership
 

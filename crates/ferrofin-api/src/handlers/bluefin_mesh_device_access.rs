@@ -421,6 +421,7 @@ impl Service {
         self.approve_access(
             state,
             user,
+            None,
             ApproveInput {
                 registration_id: notice.registration_id.clone(),
                 request_id: approval_request.to_owned(),
@@ -618,6 +619,7 @@ impl Service {
         &self,
         state: &AppState,
         user: Uuid,
+        parent: Option<&str>,
         input: ApproveInput,
     ) -> Result<Value, ApiError> {
         let registration = id(&input.registration_id)?;
@@ -672,14 +674,25 @@ impl Service {
         if reused {
             return Err(failed());
         }
-        let approved_expires = now().checked_add(SESSION_MS).ok_or_else(failed)?;
+        let mut approved_expires = now().checked_add(SESSION_MS).ok_or_else(failed)?;
+        if let Some(session) = parent {
+            // A network approval grants one level of reading. Never delegate
+            // the parent's resource rights or let a child issue another grant.
+            let end: i64 = sqlx::query_scalar(
+                "SELECT Expires FROM BluefinMeshSessions p WHERE p.Id=? AND p.UserId=?
+                 AND p.Revoked=0 AND p.Expires>? AND NOT EXISTS (
+                    SELECT 1 FROM BluefinDeviceAccess a WHERE a.SessionId=p.Id AND a.ParentSessionId IS NOT NULL)")
+                .bind(session).bind(&own).bind(now())
+                .fetch_optional(&mut *tx).await.map_err(storage)?.ok_or_else(failed)?;
+            approved_expires = approved_expires.min(end);
+        }
         let changed = sqlx::query(
-            "UPDATE BluefinDeviceAccess SET State='approved',UserId=?,ApprovalRequestId=?,ApprovedExpires=?
+            "UPDATE BluefinDeviceAccess SET State='approved',UserId=?,ApprovalRequestId=?,ApprovedExpires=?,ParentSessionId=?
              WHERE Id=? AND State='pending' AND Expires>?
                AND NOT EXISTS(SELECT 1 FROM Permissions WHERE UserId=? AND Kind=? AND Value!=0)
                AND EXISTS(SELECT 1 FROM Permissions WHERE UserId=? AND Kind=? AND Value!=0)",
         )
-        .bind(&own).bind(operation.to_vec()).bind(approved_expires).bind(registration.to_vec()).bind(now())
+        .bind(&own).bind(operation.to_vec()).bind(approved_expires).bind(parent).bind(registration.to_vec()).bind(now())
         .bind(&own).bind(i32::from(PermissionKind::IsDisabled))
         .bind(&own).bind(i32::from(PermissionKind::EnableRemoteAccess))
         .execute(&mut *tx).await.map_err(storage)?.rows_affected();
@@ -736,12 +749,13 @@ async fn preview(
 
 async fn approve(
     State(state): State<AppState>,
+    parent: Option<axum::Extension<crate::mesh_transport::GrantParent>>,
     RequireAuth(auth): RequireAuth,
     Json(input): Json<ApproveInput>,
 ) -> Result<Json<Value>, ApiError> {
     let user = own_account(&auth)?;
     Ok(Json(
-        owner(&state)?.approve_access(&state, user, input).await?,
+        owner(&state)?.approve_access(&state, user, parent.as_ref().map(|p| p.0.0.as_str()), input).await?,
     ))
 }
 

@@ -1,11 +1,12 @@
 //! Scrolling and interaction state owned by a single browse page.
-use crate::{Bluefin, Tile};
+use crate::{Bluefin, Tile, decode};
 use gpui::{Bounds, Context, Pixels, ScrollHandle, Styled, div, px};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ops::Range,
     rc::Rc,
+    sync::Arc,
 };
 
 #[derive(Clone, Default)]
@@ -147,6 +148,15 @@ impl From<&Tile> for Target {
     }
 }
 impl Target {
+    #[cfg(any(target_os = "tvos", test))]
+    pub(super) fn from_element_id(id: &str) -> Option<Self> {
+        let (size, rest) = id.strip_prefix("card:")?.split_once(':')?;
+        let (source, rest) = rest.split_at_checked(size.parse().ok()?)?;
+        Some(Self {
+            source: source.into(),
+            id: rest.strip_prefix(':')?.into(),
+        })
+    }
     pub fn element_id(&self) -> String {
         format!("card:{}:{}:{}", self.source.len(), self.source, self.id)
     }
@@ -281,9 +291,13 @@ impl Bluefin {
             return true;
         }
         if matches!(key, "escape" | "back" | "tab") {
-            self.rail_focus = None;
+            // Keep the TV viewport so the previous control stays available
+            // when returning to a virtualized row from the menu.
+            if !cfg!(target_os = "tvos") {
+                self.rail_focus = None;
+                self.scroll.set_offset(Default::default());
+            }
             self.in_menu = true;
-            self.scroll.set_offset(Default::default());
             return true;
         }
         if !matches!(
@@ -438,17 +452,123 @@ impl Target {
     }
 }
 
-// The aspect ratio is determined by the catalog, never by the first
-// thumbnail to finish. Continue Watching can mix episodes and films.
+// These opaque posters have a fixed layout slot. Building a shelf to measure
+// its height should never decode every WebP on that shelf. Detail views and
+// the first visible paint share the same pixels for the life of this window.
+#[derive(Clone)]
+pub(super) struct Poster {
+    webp: &'static [u8],
+    #[cfg(target_family = "wasm")]
+    preparing: Rc<Cell<bool>>,
+    decoded: Rc<std::cell::OnceCell<Arc<gpui::RenderImage>>>,
+}
+
+pub(super) fn posters() -> [Poster; 4] {
+    let art: [&[u8]; 4] = [
+        include_bytes!("../assets/bunny-poster.webp"),
+        include_bytes!("../assets/sintel-poster.webp"),
+        include_bytes!("../assets/spring-poster.webp"),
+        #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+        include_bytes!("../assets/hitch-hiker-poster.webp"),
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        &[], // No US-only poster in the worldwide bundle. Index 3 is disabled below.
+    ];
+    art.map(|webp| Poster {
+        webp,
+        #[cfg(target_family = "wasm")]
+        preparing: Default::default(),
+        decoded: Default::default(),
+    })
+}
+
+impl Poster {
+    pub fn image(&self) -> Arc<gpui::RenderImage> {
+        self.decoded.get_or_init(|| decode(self.webp)).clone()
+    }
+
+    // Start after the first paint, only for bundled art actually requested
+    // by this page. A fast swipe or a missing API can still decode inline.
+    #[cfg(target_family = "wasm")]
+    fn prepare(&self) {
+        if self.decoded.get().is_some() || self.preparing.replace(true) {
+            return;
+        }
+        let poster = self.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            use wasm_bindgen::prelude::*;
+            #[wasm_bindgen(inline_js = r#"
+                export async function bundledPoster(bytes) {
+                    if (typeof OffscreenCanvas !== 'function' || typeof createImageBitmap !== 'function') return
+                    const bitmap = await createImageBitmap(new Blob([bytes], {type:'image/webp'}))
+                    try {
+                        const {width, height} = bitmap
+                        const ctx = new OffscreenCanvas(width, height).getContext('2d', {willReadFrequently:true})
+                        ctx.drawImage(bitmap, 0, 0)
+                        return new Uint8Array(ctx.getImageData(0, 0, width, height).data.buffer)
+                    } finally { bitmap.close() }
+                }
+            "#)]
+            extern "C" {
+                #[wasm_bindgen(catch, js_name = bundledPoster)]
+                async fn bundled_poster(
+                    bytes: &[u8],
+                ) -> Result<Option<js_sys::Uint8Array>, JsValue>;
+            }
+            if poster.decoded.get().is_none()
+                && let Ok(Some(data)) = bundled_poster(poster.webp).await
+                && poster.decoded.get().is_none()
+                && let Ok((w, h)) = image::ImageReader::with_format(
+                    std::io::Cursor::new(poster.webp),
+                    image::ImageFormat::WebP,
+                )
+                .into_dimensions()
+                && let Some(rgba) = image::RgbaImage::from_raw(w, h, data.to_vec())
+            {
+                let _ = poster.decoded.set(crate::image_for(rgba));
+            }
+        });
+    }
+
+    pub fn card(&self, radius: f32) -> impl gpui::IntoElement + use<> {
+        let poster = self.clone();
+        gpui::canvas(
+            |_, _, _| (),
+            move |slot, _, window, _| {
+                if slot.intersect(&window.content_mask().bounds).is_empty() {
+                    #[cfg(target_family = "wasm")]
+                    poster.prepare();
+                    return;
+                }
+                let image = poster.image();
+                let bounds = gpui::ObjectFit::Contain.get_bounds(slot, image.size(0));
+                let _ = window.paint_image(
+                    bounds,
+                    bounds,
+                    gpui::Corners::all(px(radius)),
+                    image,
+                    0,
+                    false,
+                );
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
 pub(super) fn bundled_film(tile: &Tile) -> Option<usize> {
     match (tile.source.as_str(), tile.id.as_str()) {
         ("blender", "sample-bunny") => Some(0),
         ("blender", "sintel") => Some(1),
         ("commons", "commons-spring") => Some(2),
+        #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
         ("loc", "film-2023602025") => Some(3),
         _ => None,
     }
 }
+
+// The aspect ratio is determined by the catalog, never by the first
+// thumbnail to finish. Continue Watching can mix episodes and films.
 pub(super) fn poster_title(tile: &Tile) -> bool {
     (tile.shelf.cinema() && tile.source == crate::requests::SOURCE)
         || (tile.shelf == crate::Shelf::Series
@@ -500,5 +620,20 @@ pub(super) fn card_width(book: bool, compact: bool, portrait: bool) -> f32 {
         (false, true, _) => 202.,
         (false, false, true) => 214.,
         _ => 252.,
+    }
+}
+
+#[test]
+fn remote_card_identity_preserves_unicode_and_embedded_delimiters() {
+    let tile = Target {
+        source: "a:ç".into(),
+        id: "b:23:other".into(),
+    };
+    let key = tile.element_id();
+    let parsed = Target::from_element_id(&key).unwrap();
+    assert_eq!(parsed.source, tile.source);
+    assert_eq!(parsed.id, tile.id);
+    for bad in ["title", "card:1:ç:id", "card:22:x:id", "card:1:xy"] {
+        assert!(Target::from_element_id(bad).is_none());
     }
 }

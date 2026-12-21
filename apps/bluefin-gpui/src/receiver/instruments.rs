@@ -3,7 +3,7 @@
 //! The drive is average rectified voltage. In this receiver a -18 dBFS peak
 //! sine is 0 VU. The right-hand mechanical stop is +3 VU.
 #[derive(Default)]
-pub(super) struct Movement {
+pub(crate) struct Movement {
     last: Option<f64>,
     position: [f32; 2],
     velocity: [f32; 2],
@@ -46,7 +46,7 @@ pub(crate) fn simulated(millis: f64, volume: f32) -> [f32; 2] {
 }
 
 impl Movement {
-    pub(super) fn update(&mut self, now: f64, signal: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn update(&mut self, now: f64, signal: [f32; 2]) -> [f32; 2] {
         // Exact damped oscillator with a held input. These poles solve
         // y(0.300) = 0.99 and exp(-decay * PI / frequency) = 0.0125.
         let dt = ((now - self.last.replace(now).unwrap_or(now)) * 0.001).clamp(0., 2.) as f32;

@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) struct Pose {
     atlas: image::RgbaImage,
-    key: Option<(u32, u32, u32, [u32; 4])>,
+    key: Option<(u32, u32, [u32; 4])>,
     image: Option<Arc<RenderImage>>,
 }
 
@@ -25,25 +25,18 @@ impl Pose {
         &mut self,
         vertices: &[u8],
         angle: f32,
-        ratio: f32,
         rect: Bounds<Pixels>,
         lamp: [f32; 4],
         w: &mut Window,
     ) {
-        let (dw, dh) = room::extension(ratio);
         let (sin, cos) = angle.sin_cos();
-        let span = (0.61 + dw) * cos.abs() + 0.53 * sin.abs();
-        let extent = 0.467 + dh;
-        let scale = f32::from(rect.size.width) / (0.61 + dw);
+        let span = 0.61 * cos.abs() + 0.53 * sin.abs();
+        let extent = 0.467;
+        let scale = f32::from(rect.size.width) / 0.61;
         let density = (w.scale_factor() * scale).min(896. / span.max(extent));
         let width = (span * density).ceil().max(1.) as u32;
         let height = (extent * density).ceil().max(1.) as u32;
-        let key = (
-            angle.to_bits(),
-            ratio.to_bits(),
-            width,
-            lamp.map(f32::to_bits),
-        );
+        let key = (angle.to_bits(), width, lamp.map(f32::to_bits));
         if self.key != Some(key) {
             let mut output = image::RgbaImage::new(width, height);
             let mut depth = vec![f32::INFINITY; (width * height) as usize];
@@ -51,8 +44,6 @@ impl Pose {
                 let coord = |i: usize| i16::from_le_bytes([v[i], v[i + 1]]) as f32 / 10000.;
                 let uv = |i: usize| u16::from_le_bytes([v[i], v[i + 1]]) as f32 * (2047. / 65535.);
                 let (x, y, z) = (coord(0), coord(2), coord(4));
-                let x = x + dw * ((x + 0.065402) / 0.18).clamp(-0.5, 0.5);
-                let z = z + dh * ((z + 0.057) / 0.026).clamp(-0.5, 0.5);
                 [
                     (x * cos + y * sin + span * 0.5) * density,
                     (extent * 0.5 - z) * density,

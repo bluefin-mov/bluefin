@@ -8,9 +8,13 @@ use super::{
 };
 use serde_json::{Value, json};
 type Show<'a> = (&'a str, &'a str, &'a str, Vec<(&'a str, &'a str, &'a str)>);
+#[cfg(not(all(target_family = "wasm", feature = "static-site")))]
 macro_rules! covers {
     ($($i:literal),*) => { &[$(include_bytes!(concat!("../assets/series/", $i, ".jpg")).as_slice()),*] };
 }
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+const COVERS: &[&[u8]] = &[];
+#[cfg(not(all(target_family = "wasm", feature = "static-site")))]
 const COVERS: &[&[u8]] = covers!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
 pub(super) fn cover(url: &str) -> Option<&'static [u8]> {
     let index = url.strip_prefix("bluefin-series:")?.parse::<usize>().ok()?;
@@ -21,7 +25,7 @@ pub(super) fn cover(url: &str) -> Option<&'static [u8]> {
 // the owning provider to resolve seasons and authorize individual episodes.
 pub(super) fn direct(tile: &Tile) -> bool {
     tile.shelf == Shelf::Series
-        && tile.source == ARCHIVE
+        && matches!(tile.source.as_str(), ARCHIVE | "open-shows")
         && tile.action == Action::Browse
         && tile.parent.is_none()
 }

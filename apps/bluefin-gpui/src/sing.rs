@@ -212,7 +212,7 @@ impl Panel {
             return actions;
         }
         #[cfg(target_family = "wasm")]
-        if self.lyrics.timed() {
+        if self.lyrics.timed() && super::host::room_mode() != crate::catalog::RoomMode::Off {
             actions.push((Control::Room, "Karaoke room".into()));
         }
         if self.lyrics.browsing && self.lyrics.timed() {

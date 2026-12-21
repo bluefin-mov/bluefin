@@ -52,12 +52,13 @@ async function cached(manifest) {
     if (!(record?.bytes instanceof Uint8Array)) return
   }
   const digest = entry ? entry.headers.get('X-Bluefin-Digest') : record.digest
-  const source = [manifest, manifest.delta?.base].find(m => m && (digest === m.digest || digest === m.raw))
+  const patch = manifest.patches.find(p => digest === p.base.digest || digest === p.base.raw)
+  const source = digest === manifest.digest || digest === manifest.raw ? manifest : patch?.base
   if (!source) return
   const raw = digest === source.raw
   const size = raw ? source.unpacked : source.size
   const bytes = entry ? await receive(entry, size) : record.bytes
-  if (await trusted(bytes, {size,digest})) return {bytes, raw, source}
+  if (await trusted(bytes, {size,digest})) return {bytes, raw, source, patch}
 }
 
 async function remember(bytes, digest) {
@@ -80,35 +81,67 @@ function inflate(bytes, size) {
 // Patch into a separate, bounded buffer. Never write partial data over the
 // last working version. The resulting Wasm must match this release exactly.
 async function upgrade(hit, manifest, signal, progress) {
-  const patch = manifest.delta
-  const response = await timed(fetch(new URL('update.bin',file), {
-    credentials:'omit', mode:'same-origin', redirect:'error', signal
-  }), 12000)
-  const data = await receive(response,patch.size,progress)
-  if (!await trusted(data,patch)) throw Error('Invalid update')
+  const patch = hit.patch
+  const data = await download(new URL(patch.parts.file+'.bin',file), patch, signal, progress, false)
   const base = hit.raw ? hit.bytes : await inflate(hit.bytes,hit.source.unpacked)
   const edits = await inflate(data,patch.unpacked)
-  const view = new DataView(edits.buffer)
-  const bytes = new Uint8Array(manifest.unpacked)
+  const bytes = applyUpdate(base,edits,manifest.unpacked)
+  if (!await trusted(bytes,{size:manifest.unpacked,digest:manifest.raw})) throw Error('Incomplete update')
+  return {bytes,raw:true}
+}
+
+// Must mirror delta.rs. This works on bytes only, before WebAssembly sees
+// the result. A short read, malformed edit or digest mismatch falls back to
+// the full verified download.
+export function applyUpdate(base, edits, size) {
+  const view = new DataView(edits.buffer,edits.byteOffset,edits.byteLength)
+  const bytes = new Uint8Array(size)
   let pos = 0, end = 0
   const word = () => { const n = view.getUint32(pos,true); pos += 4; return n }
-  while (pos < edits.length) {
-    const size = word()
-    bytes.set(edits.subarray(pos,pos+size),end)
-    pos += size
-    end += size
-    const start = word(), count = word()
-    if (start+count > base.length) throw Error('Invalid copy')
-    bytes.set(base.subarray(start,start+count),end)
-    end += count
+  while (end < size) {
+    const start = word(), n = word(), count = word()
+    if (n+count === 0 || start+n > base.length || end+n+count > size || pos+count > edits.length)
+      throw Error('Invalid update span')
+    bytes.set(base.subarray(start,start+n),end)
+    bytes.set(edits.subarray(pos,pos+count),end+n)
+    pos += count
+    end += n+count
   }
-  if (end !== bytes.length || !await trusted(bytes,{size:end,digest:manifest.raw})) throw Error('Incomplete update')
-  return {bytes,raw:true}
+  const table = pos
+  pos += 65536*4
+  const count = word(), stop = edits.length-count
+  if (stop-pos < count) throw Error('Missing corrections')
+  // Predict calls to renumbered functions of the same encoded width.
+  for (let i = 0; i+3 < size; i++) {
+    if (bytes[i] !== 16 || bytes[i+1] < 128) continue
+    const wide = bytes[i+2] >= 128
+    if (wide && bytes[i+3] >= 4) continue
+    const id = (bytes[i+1]&127) + ((bytes[i+2]&127)<<7) + (wide ? bytes[i+3]<<14 : 0)
+    const next = id + view.getInt32(table+4*id,true)
+    bytes[i+1] = 128 | (next&127)
+    bytes[i+2] = (next>>7) | (wide ? 128 : 0)
+    if (wide) bytes[i+3] = next>>14
+    i += wide ? 3 : 2
+  }
+  let offset = 0
+  for (let k = stop; k < edits.length; k++) {
+    let shift = 0, b
+    do {
+      if (pos >= stop || shift > 28) throw Error('Invalid correction')
+      b = edits[pos++]
+      offset += (b&127) * 2**shift
+      shift += 7
+    } while (b&128)
+    if (offset >= size) throw Error('Invalid offset')
+    bytes[offset++] += edits[k]
+  }
+  if (pos !== stop) throw Error('Unused corrections')
+  return bytes
 }
 
 // Size comes from the build, never from the response. A slow, advancing
 // transfer gets more time than a socket that stopped delivering data.
-async function receive(response, size, progress) {
+async function receive(response, size, progress, checkpoint) {
   if (!response.ok || !response.body) throw Error('Missing binary')
   const reader = response.body.getReader()
   const data = new Uint8Array(size)
@@ -120,7 +153,8 @@ async function receive(response, size, progress) {
       if (used + value.byteLength > size) throw Error('Oversized binary')
       data.set(value, used)
       used += value.byteLength
-      progress?.(used, size)
+      checkpoint?.(data, used)
+      progress?.(used, size, undefined, value.byteLength)
     }
     if (used !== size) throw Error('Incomplete binary')
     return data
@@ -132,9 +166,102 @@ async function receive(response, size, progress) {
   }
 }
 
-async function binary(manifest, signal, progress, retry) {
+// Most visits need a single streaming GET. The static host may answer a
+// Range request with the *entire* module. Checkpoint complete, verified
+// public blocks and only use the smaller URLs to resume after interruption.
+// One bounded set of slots is shared across builds; a stale or corrupt block
+// cannot pass either the per-block hash or the final whole-file check.
+const transferCache = 'bluefin-resume-v1'
+const missingBlocks = new Set()
+async function download(url, meta, signal, progress, reload) {
+  const {parts:{blockSize, file:base, hashes}, size} = meta
+  if (meta.base) progress(0,size)
+  const slot = i => new URL('/.bluefin/download/' + i,file).href
+  const block = i => ({digest:hashes[i],size:Math.min(blockSize,size-i*blockSize)})
+  let cache
+  try { cache = await timed(caches.open(transferCache),600) } catch {}
+  const save = async (i,bytes) => {
+    if (cache && await trusted(bytes,block(i))) {
+      await cache.put(slot(i),new Response(bytes,{headers:{'X-Bluefin-Digest':hashes[i]}}))
+    }
+  }
+  async function saved(i) {
+    if (!cache) return
+    const hit = await cache.match(slot(i))
+    if (hit?.headers.get('X-Bluefin-Digest') !== hashes[i]) return
+    const bytes = await receive(hit,block(i).size)
+    if (await trusted(bytes,block(i))) return bytes
+  }
+  const request = path => timed(fetch(path,{
+    credentials:'omit',mode:'same-origin',redirect:'error',signal,cache:reload?'reload':'default'
+  }), 18000)
+  const first = cache && !missingBlocks.has(meta.digest) && await timed(saved(0),750).catch(() => {})
+  signal.throwIfAborted()
+  let data
+  if (first) {
+    data = new Uint8Array(size)
+    data.set(first)
+    let index = 1, used = first.length
+    progress(used,size)
+    const resume = async () => {
+      while (index < hashes.length) {
+        const i = index++
+        signal.throwIfAborted()
+        let bytes = await timed(saved(i),750).catch(() => {})
+        if (!bytes) {
+          const response = await request(new URL(base+'.'+i+'.bin',file))
+          // An older static mirror may have the whole asset only. Let
+          // the retry use it instead of requesting the same bad block.
+          if (!response.ok) missingBlocks.add(meta.digest)
+          bytes = await receive(response,block(i).size,(_, __, ___, delta) => {
+            progress(used,size,undefined,delta)
+          })
+          if (!await trusted(bytes,block(i))) {
+            missingBlocks.add(meta.digest)
+            throw Error('Damaged download block')
+          }
+          void save(i,bytes).catch(() => {})
+        }
+        data.set(bytes,i*blockSize)
+        progress(used+=bytes.length,size)
+      }
+    }
+    await Promise.all([resume(),resume()])
+  } else {
+    let index = 0
+    const checkpoint = cache && ((bytes,used) => {
+      while (index < hashes.length && used >= Math.min((index+1)*blockSize,size)) {
+        const i = index++
+        // Copy only the completed block. Never persist a partial response
+        // as the working player, or save a final block before verification.
+        if (i+1 < hashes.length) void save(i,bytes.slice(i*blockSize,(i+1)*blockSize)).catch(() => {})
+      }
+    })
+    try {
+      data = await receive(await request(url),size,progress,checkpoint)
+    } catch (error) {
+      // Interrupted patch downloads can also resume. Invalid deltas
+      // and unavailable storage still fall back to the full player.
+      if (meta.base && !reload && index && !signal.aborted &&
+          await timed(saved(0),750).catch(() => {})) {
+        return download(url,meta,signal,progress,true)
+      }
+      throw error
+    }
+  }
+  if (!await timed(trusted(data,meta),5000)) throw Error('Invalid binary')
+  if (cache) void Promise.all(hashes.map((_,i)=>cache.delete(slot(i)))).catch(()=>{})
+  return data
+}
+
+function readPlayer(manifest) {
   // Storage is optional. A broken cache must never prevent a network start.
-  const hit = await timed(cached(manifest), 2500).catch(() => null)
+  return timed(cached(manifest), 2500).catch(() => null)
+}
+
+async function binary(manifest, signal, progress, retry, local) {
+  const hit = await (local ?? readPlayer(manifest))
+  signal.throwIfAborted()
   if (hit?.source === manifest) return hit
   if (hit && !retry) {
     try {
@@ -151,12 +278,7 @@ async function binary(manifest, signal, progress, retry) {
     signal.addEventListener('abort', abort, {once:true})
     try {
       progress(0, manifest.size, attempt)
-      const response = await timed(fetch(file, {
-        credentials:'omit', mode:'same-origin', redirect:'error',
-        signal:request.signal, cache:attempt || retry ? 'reload' : 'default'
-      }), 12000)
-      const bytes = await receive(response, manifest.size, progress)
-      if (!await timed(trusted(bytes, manifest), 5000)) throw Error('Invalid binary')
+      const bytes = await download(file,manifest,request.signal,progress,attempt || retry)
       signal.throwIfAborted()
       void remember(bytes, manifest.digest).catch(() => {})
       return {bytes,raw:false}
@@ -188,6 +310,40 @@ async function compile({bytes,raw:unpacked}, size) {
   return await timed(WebAssembly.compile(raw), 18000)
 }
 
+// This same, immutable module doubles as a short-lived compiler worker.
+// No bindings, account state, network access or Wasm execution in the worker.
+if (typeof DedicatedWorkerGlobalScope !== 'undefined' && self instanceof DedicatedWorkerGlobalScope) {
+  self.onmessage = async ({data}) => {
+    try { self.postMessage(await compile(data, data.size)) }
+    catch { self.postMessage(null) }
+  }
+}
+
+// Overlap a returning user's time on the sign-in screen with preparation
+// of the verified local player. A miss (including an older release) waits
+// for the gesture before requesting any player bytes or patches.
+export async function warmPlayer(manifest) {
+  const hit = await readPlayer(manifest)
+  if (hit?.source !== manifest) return hit
+  // Loading the glue does not instantiate Wasm. prepare joins this import.
+  void import('./bluefin_gpui.js').catch(() => {})
+  let worker
+  try {
+    worker = new Worker(import.meta.url, {type:'module', credentials:'omit'})
+    const module = await timed(new Promise(resolve => {
+      worker.onmessage = event => resolve(event.data)
+      worker.onmessageerror = () => resolve(null)
+      worker.onerror = event => { event.preventDefault(); resolve(null) }
+      // Keep the verified copy for browsers without module cloning support.
+      worker.postMessage({bytes:hit.bytes, raw:hit.raw, size:manifest.unpacked})
+    }), 1500)
+    if (module instanceof WebAssembly.Module) return {source:manifest, module}
+  } catch {
+    // Missing workers, timeouts and policy restrictions use the usual compiler.
+  } finally { worker?.terminate() }
+  return hit
+}
+
 // Like GPUIWebHost on Apple, wait for the input bridge and drawing surface.
 // A temporary canvas also exists on a failed graphics adapter request.
 async function windowReady() {
@@ -206,22 +362,40 @@ async function windowReady() {
 
 // Only public code is prepared while the passkey prompt is up. Importing the
 // bindings does not instantiate Wasm. The profile owner alone calls launch.
-export function prepare(manifest, retry = false) {
+export function prepare(manifest, retry = false, local) {
   const session = new AbortController()
   let stage = 'download'
   let transfer, report
-  const update = (bytes, total, attempt) => {
+  // Count only network chunks. Restored blocks advance completion but
+  // add no bytes to the rate. The existing status clock covers stalls.
+  let received = 0, sampled = 0, at, last
+  const rate = () => {
+    const now = performance.now()
+    if (at === undefined) return -1
+    if (now - at >= 750 || (last === undefined && now - at >= 200)) {
+      last = (received - sampled) * 1000 / (now - at)
+      sampled = received
+      at = now
+    }
+    return last ?? -1
+  }
+  const update = (bytes, total, attempt, delta = 0) => {
+    at ??= performance.now()
+    received += delta
     const percent = Math.floor(100 * bytes / total)
     if (transfer?.percent === percent && transfer.total === total && bytes) return
-    transfer = {bytes, total, percent, attempt}
+    transfer = {bytes, total, percent, attempt, rate}
     report?.(stage, transfer)
   }
-  const bindings = timed(import('./bluefin_gpui.js'), 20000).catch(error => {
+  const bindings = timed(import('./bluefin_gpui.js'), 60000).catch(error => {
     stage = 'interface'
     throw error
   })
-  const player = timed(binary(manifest, session.signal, update, retry), 120000).then(bytes => {
+  // Each fetch and body read has an inactivity timeout. A progressing
+  // transfer on a slow link must not be discarded at a fixed wall time.
+  const player = binary(manifest, session.signal, update, retry, local).then(bytes => {
     session.signal.throwIfAborted()
+    if (bytes.module) return bytes.module
     stage = 'compile'
     transfer = undefined
     report?.(stage)

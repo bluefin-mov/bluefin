@@ -367,6 +367,10 @@ pub struct Library {
 }
 
 impl Library {
+    pub(super) fn page_loading(&self) -> bool {
+        self.refreshing.is_some() || self.results.job.is_some()
+    }
+
     pub fn allows_preview(&self, url: &str) -> bool {
         self.rows.iter().any(|item| {
             item.preview.as_deref() == Some(url)

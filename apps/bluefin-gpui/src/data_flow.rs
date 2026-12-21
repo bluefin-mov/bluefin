@@ -2,6 +2,18 @@
 //! Scroll, hover, momentum and player frames reuse the last committed data.
 use super::{Bluefin, Context, Shelf, Sort, Tile, catalog, editions, host, instance, plex_source};
 
+#[derive(Default)]
+pub(super) struct LoadClock {
+    active: Option<(Shelf, &'static str, f64)>,
+    pending: bool,
+}
+
+impl LoadClock {
+    pub(super) fn elapsed(&self) -> f64 {
+        self.active.map_or(0., |(_,_,at)| (super::motion::now() - at).max(0.) / 1000.)
+    }
+}
+
 impl Shelf {
     pub(crate) fn has_library(self) -> bool {
         matches!(
@@ -18,6 +30,115 @@ impl Shelf {
 }
 
 impl Bluefin {
+    // A loading indicator belongs only to the visible request. Background
+    // work for other tabs and individual images never marks the page busy.
+    fn page_load_label(&self) -> Option<&'static str> {
+        if self.attached.starting() { return Some("Starting playback"); }
+        if let Some(reader) = &self.reader {
+            return reader.pending.is_some().then_some("Loading book");
+        }
+        if let Some(detail) = &self.detail {
+            return (detail.source == super::requests::SOURCE && self.requests.loading_title())
+                .then_some("Loading details");
+        }
+        if self.library.busy() || self.on_device.busy() || self.attached.loading_page()
+            || self.plex.page_loading()
+        {
+            return Some(if self.parent.is_some() { "Loading titles" } else {
+                match self.shelf {
+                    Shelf::Home => "Loading your library",
+                    Shelf::Guide | Shelf::Live => "Loading channels",
+                    Shelf::Search => "Searching your library",
+                    Shelf::Sports => "Checking broadcasts",
+                    _ => "Loading titles",
+                }
+            });
+        }
+        if self.requests.busy() || self.public_search.page_loading() {
+            return Some("Finding titles");
+        }
+        if self.requests.reading_topics() {
+            return Some("Loading Explore");
+        }
+        match self.shelf {
+            Shelf::Guide if self.guide.pending.is_some() || self.guide.directory.loading()
+                || self.library.schedule.page_loading() || self.on_device.schedule.page_loading()
+                || self.attached.schedule.page_loading() => Some("Loading guide"),
+            Shelf::Live if self.guide.directory.loading() => Some("Loading channels"),
+            Shelf::Sports if self.sports.page_loading() => Some("Loading sports"),
+            Shelf::YouTube if self.youtube.page_loading() => Some("Loading videos"),
+            Shelf::Podcasts if self.podcasts.page_loading() => Some("Loading episodes"),
+            Shelf::Settings | Shelf::Sources if self.settings.page_loading() => Some("Connecting"),
+            shelf if editions::index(shelf).is_some_and(|i| self.editions[i].loading()) => Some("Loading books"),
+            _ => None,
+        }
+    }
+
+    // Share the Home speed tick across all foreground pages. Do not
+    // schedule display-rate animation frames or poll any source for stats.
+    pub(super) fn track_loading(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.page_load_label() else {
+            self.loading.active = None;
+            return;
+        };
+        if self.loading.active.is_none_or(|(s, label, _)| s != self.shelf || label != text) {
+            self.loading.active = Some((self.shelf, text, super::motion::now()));
+        }
+        if self.loading.pending { return; }
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        self.library.sample_speed();
+        self.loading.pending = true;
+        let tick = cx.background_executor().timer(std::time::Duration::from_secs(1));
+        cx.spawn(async move |this, cx| {
+            tick.await;
+            let _ = this.update(cx, |ui, cx| {
+                ui.loading.pending = false;
+                if ui.loading.active.is_some() { cx.notify(); }
+            });
+        }).detach();
+    }
+
+    pub(super) fn page_progress(&self, ink: u32, cx: &Context<Self>) -> Option<gpui::Div> {
+        use gpui::{ParentElement, Styled, div, px, relative, rgb, rgba};
+        let (_,text,_) = self.loading.active?;
+        let elapsed = self.loading.elapsed();
+        if elapsed < 0.4 && self.shelf != Shelf::Home { return None; }
+        let (done, total, rate) = if self.library.busy() {
+            self.library.load_progress()
+        } else { (0, 0, -1.) };
+        let mut label = if total > 0 {
+            format!("Library · {done} of {total} sections")
+        } else {
+            format!("{text}…")
+        };
+        label.push_str(&format!(" · {}s", elapsed as u64));
+        if rate >= 0. {
+            label.push_str(&if rate >= 1e6 {
+                format!(" · {:.1} MB/s", rate / 1e6)
+            } else if rate >= 1000. {
+                format!(" · {:.1} KB/s", rate / 1000.)
+            } else {
+                format!(" · {rate:.0} B/s")
+            });
+        }
+        let bar = div().relative().w_full().h(px(4.)).rounded_full().bg(rgba((ink << 8) | 44));
+        let fill = div().h_full().rounded_full().bg(rgb(if self.attached.starting() {
+            ink
+        } else {
+            super::PERIWINKLE
+        }));
+        // A single page has no reliable response length. Never fabricate
+        // percentages. With reduced motion the marker stays stationary.
+        let bar = if total > 0 {
+            bar.child(fill.w(relative(done as f32 / total as f32)))
+        } else {
+            let step = (elapsed as u64 % 6) as f32;
+            let offset = if super::motion::reduced(cx) { 0.34 } else { (3. - (step-3.).abs()) * 0.22 };
+            bar.child(fill.absolute().left(relative(offset)).w(relative(0.32)))
+        };
+        Some(div().flex().flex_col().flex_none().gap_1().w_full().text_sm().child(label).child(bar))
+    }
+
     pub(crate) fn my_library(&self) -> bool {
         self.shelf.has_library() && self.all_titles && self.parent.is_none()
     }
@@ -30,7 +151,8 @@ impl Bluefin {
                 | instance::DEVICE
                 | super::attached::SOURCE
                 | plex_source::SOURCE
-                | "browser-files" => true,
+                | "browser-files"
+                | "library-card" => true,
                 super::podcasts::SOURCE => self.preferences.podcast_follows.contains(&t.id),
                 _ => false,
             }
@@ -38,14 +160,17 @@ impl Bluefin {
 
     // Filter selectors and displayed rows use the same ownership predicate.
     pub(crate) fn filter_choices(&self) -> impl Iterator<Item = &Tile> {
-        self.items
+        let choices = self.items
             .iter()
             .chain(&self.podcasts.rows)
             .chain(&self.requests.rows)
             .chain(&self.library.rows)
             .chain(&self.attached.rows)
             .chain(&self.on_device.rows)
-            .chain(&self.plex.rows)
+            .chain(&self.plex.rows);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let choices = choices.chain(&self.files.loans);
+        choices
             .filter(|t| t.shelf != Shelf::Live || self.guide.directory.ready(t))
             .filter(|t| !self.my_library() || self.library_member(t))
     }
@@ -64,14 +189,20 @@ impl Bluefin {
         {
             self.data_passes += 1;
         }
+        self.sports_tick(cx);
+        let sports_at = self.sports_start();
         let term = self.library_term();
-        self.attached
-            .update(self.shelf, &term, self.parent.as_ref(), cx);
+        self.attached.update(
+            self.shelf,
+            &term,
+            self.parent.as_ref(),
+            sports_at.map(|at| at.timestamp()),
+            cx,
+        );
         self.previews.update(cx);
         self.youtube_tick(cx);
         self.podcasts_tick(cx);
         self.public_search_tick(cx);
-        self.sports_tick(cx);
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         self.files_tick(cx);
         self.settings_tick(cx);
@@ -127,7 +258,7 @@ impl Bluefin {
             (instance::DEVICE, &mut self.on_device),
         ] {
             if self.parent.as_ref().is_none_or(|t| t.source == source)
-                && library.update(self.shelf, &term, self.parent.as_ref())
+                && library.update(self.shelf, &term, self.parent.as_ref(), sports_at)
             {
                 library.notify_on_completion(cx);
             }
@@ -208,11 +339,10 @@ impl Bluefin {
                     && row.parent.as_ref() == self.parent.as_ref().map(|p| &p.id)
             }))
             .chain(
-                self.guide
-                    .directory
-                    .rows
-                    .iter()
-                    .filter(|_| self.shelf == Shelf::Live || self.search_live()),
+                (self.shelf == Shelf::Live || self.search_live())
+                    .then_some(&self.guide.directory.rows)
+                    .into_iter()
+                    .flatten(),
             )
             .filter(|t| {
                 (self.category.is_empty() || self.category == t.category)
@@ -224,6 +354,7 @@ impl Bluefin {
             .files
             .rows
             .iter()
+            .chain(self.files.loans.iter().filter(|_| self.shelf != Shelf::Home))
             .filter(|t| {
                 self.parent.is_none()
                     && catalog::matches(t, self.shelf, &self.query)

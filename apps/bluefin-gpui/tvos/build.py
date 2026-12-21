@@ -33,7 +33,7 @@ def sources(work):
             raise ValueError(f'Unexpected contents of {filename}')
         with tarfile.open(archive) as crate:
             crate.extractall(work, filter='data')
-    for patch in ('platform.patch', 'display.patch'):
+    for patch in ('platform.patch', 'display.patch', 'focus.patch'):
         subprocess.run(['patch', '-p1', '-i', str(HERE / patch)], cwd=work, check=True)
     (work / 'gpui-0.3.0').rename(work / 'gpui-tvos')
     (work / 'gpui').symlink_to('gpui-tvos')

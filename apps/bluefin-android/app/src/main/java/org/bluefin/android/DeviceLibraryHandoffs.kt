@@ -21,6 +21,36 @@ internal class DeviceLibraryHandoffs(private val store: MeshStore, private val s
         store.compareAndSet(record.revision, journal.toString(), null)
         savedWork()
     }
+    fun sharing(scope: String, peers: List<DeviceLinkPeer>): Pair<Boolean, Set<DeviceLinkPeer>> = synchronized(lock) {
+        val journal = load().second
+        val existing = items(journal)
+        (journal.optString("automaticScope") == scope) to peers.filter { peer ->
+            existing.any { matches(it, peer, scope) }
+        }.toSet()
+    }
+
+    /** A single protected commit for saved peers. Explicit withdrawals stay withdrawn. */
+    fun share(scope: String, peers: List<DeviceLinkPeer>, automatic: Boolean?) = synchronized(lock) {
+        require(scope.isNotBlank())
+        val (record, journal) = load()
+        val entries = journal.getJSONArray("items")
+        val before = entries.length()
+        val wasEnabled = journal.optString("automaticScope") == scope
+        if (automatic == true) journal.put("automaticScope", scope)
+        else if (automatic == false && wasEnabled) journal.remove("automaticScope")
+        if (automatic != false) for (peer in peers.distinct()) {
+            if (items(journal).any { value ->
+                value.optString("issuerScope") == scope && !value.isNull("peer") &&
+                    DeviceLinkPeer.parse(value.getJSONObject("peer")) == peer &&
+                    (automatic == true || !value.optBoolean("cancelled"))
+            }) continue
+            check(entries.length() < 256) { "Too many library grants." }
+            entries.put(JSONObject().put("requestId", java.util.UUID.randomUUID().toString().replace("-", ""))
+                .put("issuerScope", scope).put("peer", peer.json()).put("cancelled", false))
+        }
+        if (entries.length() != before || (automatic != null && automatic != wasEnabled)) save(record, journal)
+    }
+
     fun begin(requestId: String, issuerScope: String?) = beginScopes(requestId, listOfNotNull(issuerScope))
     fun beginScopes(requestId: String, issuerScopes: List<String>) = synchronized(lock) {
         require(deviceLinkRequestId(requestId))

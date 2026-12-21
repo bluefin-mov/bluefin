@@ -5,12 +5,12 @@
 pub mod approval_return;
 #[path = "device_link_runtime.rs"]
 pub mod device_link;
-#[path = "library_link_runtime.rs"]
-pub mod library_link;
 #[path = "native/identity.rs"]
 mod identity;
 #[path = "native/installation.rs"]
 mod installation;
+#[path = "library_link_runtime.rs"]
+pub mod library_link;
 #[cfg(feature = "mesh-protocols")]
 #[path = "native/mesh_blobs.rs"]
 pub mod mesh_blobs;
@@ -346,7 +346,7 @@ impl PqcEndpoint {
                 )
                 .map_err(|_| Error::Authentication)?;
             Ok(PqcConnection {
-                stream: TlsStream::Client(stream),
+                stream: library_link::forward::Wire::Direct(TlsStream::Client(stream)),
                 outer,
                 _endpoint: self.endpoint.clone(),
                 _owner: owner,
@@ -457,7 +457,7 @@ impl PendingConnection {
                 connection_binding: binding,
             });
             Ok(PqcConnection {
-                stream: TlsStream::Server(stream),
+                stream: library_link::forward::Wire::Direct(TlsStream::Server(stream)),
                 outer,
                 _endpoint: endpoint,
                 _owner: owner,
@@ -483,7 +483,7 @@ impl CancelHandle {
 }
 
 pub struct PqcConnection {
-    stream: TlsStream<QuicIo>,
+    stream: library_link::forward::Wire,
     outer: iroh::endpoint::Connection,
     _endpoint: Endpoint,
     _owner: installation::ChannelOwner,
@@ -525,14 +525,16 @@ impl PqcConnection {
         }
         let result = timeout(FRAME_TIMEOUT, async {
             self.stream
+                .io()
                 .write_u32(bytes.len() as u32)
                 .await
                 .map_err(handshake_error)?;
             self.stream
+                .io()
                 .write_all(bytes)
                 .await
                 .map_err(handshake_error)?;
-            self.stream.flush().await.map_err(handshake_error)
+            self.stream.io().flush().await.map_err(handshake_error)
         })
         .await
         .map_err(|_| Error::Timeout)
@@ -555,12 +557,13 @@ impl PqcConnection {
             return Err(Error::Closed);
         }
         let result = timeout(FRAME_TIMEOUT, async {
-            let length = self.stream.read_u32().await.map_err(handshake_error)? as usize;
+            let length = self.stream.io().read_u32().await.map_err(handshake_error)? as usize;
             if length == 0 || length > protocol::MAX_FRAME_BYTES {
                 return Err(Error::TooLarge);
             }
             let mut bytes = vec![0; length];
             self.stream
+                .io()
                 .read_exact(&mut bytes)
                 .await
                 .map_err(handshake_error)?;
@@ -586,8 +589,8 @@ impl PqcConnection {
         // channel. Browser and native peers use the same bounded drain.
         if !self.failed {
             let _ = timeout(Duration::from_secs(2), async {
-                if self.stream.shutdown().await.is_ok() {
-                    let _ = self.stream.get_ref().0.writer().stopped().await;
+                if self.stream.io().shutdown().await.is_ok() {
+                    let _ = self.stream.quic().writer().stopped().await;
                 }
             })
             .await;

@@ -38,8 +38,13 @@ try {
     const path = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
     if (url.origin !== origin || !existsSync(join(site,path))) return route.abort()
     if (path.endsWith('bluefin.wasm.bin')) full++
-    if (path.endsWith('den-360.webp')) assets++
-    if (path.endsWith('update.bin')) {
+    if (path.endsWith('den-360.webp')) {
+      assets++
+      if (process.env.BLUEFIN_TEST_SLOW_ROOM === '1') {
+        await new Promise(resolve => setTimeout(resolve,150+readFileSync(join(site,path)).length*8/1000))
+      }
+    }
+    if (/update(-[0-9]+)?[.]bin$/.test(path)) {
       patches++
       if (broken) {
         const bytes = readFileSync(join(site,path))
@@ -69,7 +74,29 @@ try {
   assert.equal(full,1)
   assert.equal(patches,1)
   const room = () => page.evaluate(() => bluefinRoomAsset('den-360.webp').then(bytes => bytes.byteLength))
-  assert(await room() > 1000)
+  const sample = () => page.evaluate(async () => {
+    const start = performance.now()
+    const bytes = await bluefinRoomAsset('den-360.webp')
+    const duration = performance.now()-start
+    const first = new Uint8Array(bytes)[0]
+    structuredClone(bytes,{transfer:[bytes]})
+    return {duration, first}
+  })
+  const firstRead = sample()
+  const meter = page.locator('#room-notice')
+  if (process.env.BLUEFIN_TEST_SLOW_ROOM === '1') {
+    await meter.waitFor({state:'visible',timeout:4000})
+    assert.match(await meter.textContent(), /0 of 1 files.*elapsed/)
+  }
+  const initial = await firstRead, times = []
+  assert.equal(await meter.isVisible(), false)
+  for (let i=0;i<15;i++) {
+    const trial = await sample()
+    assert.equal(trial.first,initial.first)
+    times.push(trial.duration)
+  }
+  console.log('Room resource first and repeat median ms', initial.duration, times.sort((a,b)=>a-b)[7])
+  assert.equal(assets,1)
   await open(current)
   assert(await room() > 1000)
   assert.deepEqual([full,patches,assets],[1,1,1])

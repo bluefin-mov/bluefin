@@ -24,6 +24,8 @@ pub struct Preferences {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpui_glass: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpui_rooms: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gpui_skip_holidays: Option<bool>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub gpui_podcast_follows: BTreeSet<String>,
@@ -50,6 +52,7 @@ impl Default for Preferences {
             gpui_shelves: vec![],
             gpui_top_bar: None,
             gpui_glass: None,
+            gpui_rooms: None,
             gpui_skip_holidays: None,
             gpui_podcast_follows: Default::default(),
             gpui_sports_order: None,

@@ -2,8 +2,81 @@ import AVKit
 import Combine
 import MediaPlayer
 import SwiftUI
+#if os(iOS) || os(tvOS)
+import Network
+
+/// Keep the latest path and the last measured media transfer available to
+/// both the local web view and AVKit. No network request on the Play path.
+@MainActor final class RoomPolicy: ObservableObject {
+    static let shared = RoomPolicy()
+    private let monitor = NWPathMonitor()
+    private var subscriptions = Set<AnyCancellable>()
+    private var lowData = false
+    private var slowUntil: TimeInterval = 0
+    @Published private(set) var constrained = false
+
+    private init() {
+        refresh()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let limited = path.isConstrained
+            Task { @MainActor in
+                self?.lowData = limited
+                self?.slowUntil = 0
+                self?.refresh()
+            }
+        }
+        monitor.start(queue: .main)
+        NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refresh() }.store(in: &subscriptions)
+        NotificationCenter.default.publisher(for: .AVPlayerItemNewAccessLogEntry)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                guard let self, let item = note.object as? AVPlayerItem,
+                      let event = item.accessLog()?.events.last,
+                      event.numberOfBytesTransferred >= 131072, event.observedBitrate > 0 else { return }
+                self.slowUntil = event.observedBitrate < 5_000_000 ? ProcessInfo.processInfo.systemUptime + 120 : 0
+                self.refresh()
+                if self.slowUntil > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in self?.refresh() }
+                }
+            }.store(in: &subscriptions)
+    }
+
+    private func refresh() {
+        let info = ProcessInfo.processInfo
+        let limited = lowData || info.systemUptime < slowUntil ||
+            info.processorCount <= 2 || info.physicalMemory < 2_300_000_000 ||
+            info.thermalState == .serious || info.thermalState == .critical
+        if limited != constrained { constrained = limited }
+    }
+
+    static func useRooms(in defaults: UserDefaults, constrained: Bool) -> Bool {
+        #if os(tvOS)
+        struct Preferences: Decodable { let gpui_rooms: String? }
+        let mode = defaults.data(forKey: "bluefin.gpui.publicPreferences.v1")
+            .flatMap { try? JSONDecoder().decode(Preferences.self, from: $0) }?.gpui_rooms
+        #else
+        let mode = defaults.string(forKey: "bluefin.sharedUI.bluefin.gpui.rooms")
+        #endif
+        switch mode {
+        case "on": return true
+        case "off": return false
+        default: return !constrained
+        }
+    }
+
+    var useRooms: Bool { Self.useRooms(in: .standard, constrained: constrained) }
+}
+#endif
 
 @MainActor final class PlaybackController: ObservableObject, Identifiable, NativeRoomPlayer {
+    #if (os(iOS) || os(tvOS)) && (BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS)
+    // The same AVPlayer must keep its presentation through network changes.
+    let useRooms = RoomPolicy.shared.useRooms
+    #else
+    let useRooms = false
+    #endif
     let id = UUID()
     @Published private(set) var item: MediaItem
     let player: AVPlayer
@@ -199,7 +272,8 @@ import SwiftUI
     private var lastReport: TimeInterval = 0
 
     init(item: MediaItem, url: URL, plan: PlaybackPlan?, session: AccountSession?,
-         nativeAsset: AVURLAsset? = nil, isSharedSong: Bool = false, localStartTicks: Int64 = 0) throws {
+         nativeAsset: AVURLAsset? = nil, isSharedSong: Bool = false, localStartTicks: Int64 = 0,
+         limitedNetwork: Bool = false) throws {
         try NativeRoomLoadScope.claim?.validate(item)
         self.item = item
         if session == nil { skipSegments = MediaSkipSegment.chapterMarkers(for: item) }
@@ -219,6 +293,10 @@ import SwiftUI
         // No custom AVFoundation keys or third-party software decoder are used.
         let native = nativeAsset.map { AVPlayerItem(asset: $0) } ?? AVPlayerItem(url: url)
         if isSharedSong { native.preferredForwardBufferDuration = 6 }
+        if limitedNetwork && item.Type != "Audio" {
+            native.preferredForwardBufferDuration = 5
+            native.preferredPeakBitRate = 900_000
+        }
         native.externalMetadata = Self.displayMetadata(for: item)
         currentNativeItem = native
         player = item.Type == "Audio" ? AVQueuePlayer(items: [native]) : AVPlayer(playerItem: native)

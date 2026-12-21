@@ -15,6 +15,8 @@ pub struct WgpuContext {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
     backend: WgpuBackend,
+    #[cfg(target_family = "wasm")]
+    texture_instances: bool,
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
     errors: Arc<DeviceErrorState>,
@@ -448,20 +450,28 @@ impl WgpuContext {
             }
         };
 
+        let mut texture_instances = backend == WgpuBackend::Gl
+            || adapter.limits().max_storage_buffers_per_shader_stage == 0
+            || adapter.limits().max_storage_buffer_binding_size == 0;
         let (device, queue, dual_source_blending, color_texture_format) =
-            match Self::create_device(&adapter).await {
+            match Self::request_device(&adapter, true, texture_instances).await {
                 Err(_) if adapter_info.backend == wgpu::Backend::BrowserWebGpu => {
                     // An adapter is single-use. Retry a rejected device with a
                     // fresh adapter and no above-default resolution requirements.
                     adapter = instance.request_adapter(&options).await?;
-                    Self::request_device(&adapter, false).await?
+                    texture_instances = true;
+                    Self::request_device(&adapter, false, texture_instances).await?
                 }
                 result => result?,
             };
+        // Compatibility devices can grant fewer vertex storage slots
+        // than their adapter advertises. Inspect the granted limits too.
+        texture_instances |= device.limits().max_storage_buffers_per_shader_stage == 0;
         let errors = DeviceErrorState::install(&device);
         log::debug!("Browser graphics device created: {backend:?}");
 
         let context = Self {
+            texture_instances,
             instance,
             adapter,
             device: Arc::new(device),
@@ -474,15 +484,17 @@ impl WgpuContext {
         Ok(PreparedWebGraphics { context, surface })
     }
 
+    #[cfg(not(target_family = "wasm"))]
     async fn create_device(
         adapter: &wgpu::Adapter,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
-        Self::request_device(adapter, true).await
+        Self::request_device(adapter, true, false).await
     }
 
     async fn request_device(
         adapter: &wgpu::Adapter,
         _full_resolution: bool,
+        _texture_instances: bool,
     ) -> anyhow::Result<(wgpu::Device, wgpu::Queue, bool, TextureFormat)> {
         let dual_source_blending = cfg!(not(target_family = "wasm"))
             && adapter
@@ -503,8 +515,8 @@ impl WgpuContext {
         #[cfg(target_family = "wasm")]
         let required_limits = {
             // Only the 2D canvas and atlas need the adapter's full resolution.
-            // The WebGPU vertex stage reads one storage buffer. WebGL2 uses
-            // a texture instead. Neither shader path dispatches compute work.
+            // Core WebGPU reads one vertex storage buffer. Restricted
+            // WebGPU and WebGL2 can both fetch instance data from a texture.
             let supported = adapter.limits();
             let mut limits =
                 wgpu::Limits::downlevel_webgl2_defaults().using_alignment(supported.clone());
@@ -515,7 +527,7 @@ impl WgpuContext {
                     .max_texture_dimension_2d
                     .min(wgpu::Limits::default().max_texture_dimension_2d)
             };
-            if adapter.get_info().backend == wgpu::Backend::BrowserWebGpu {
+            if !_texture_instances {
                 limits.max_storage_buffers_per_shader_stage = 1;
                 limits.max_storage_buffer_binding_size = supported
                     .max_storage_buffer_binding_size
@@ -551,7 +563,10 @@ impl WgpuContext {
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
+            backends: wgpu::Backends::VULKAN
+                | wgpu::Backends::METAL
+                | wgpu::Backends::DX12
+                | wgpu::Backends::GL,
             flags: wgpu::InstanceFlags::default(),
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
@@ -666,10 +681,9 @@ impl WgpuContext {
     /// Sort adapters into a single priority order. Tiers (from highest to lowest):
     ///
     /// 1. ZED_DEVICE_ID match — explicit user override
-    /// 2. Compositor GPU match — the GPU the display server is rendering on
-    /// 3. Device type (Discrete > Integrated > Other > Virtual > Cpu).
-    ///    "Other" ranks above "Virtual" because OpenGL seems to count as "Other".
-    /// 4. Backend — prefer Vulkan/Metal/Dx12 over GL/etc.
+    /// 2. Hardware before software, then Vulkan / Metal / DX12 before GL.
+    /// 3. Prefer the compositor GPU within the selected backend tier.
+    /// 4. Discrete > Integrated > Other > Virtual > Cpu.
     #[cfg(not(target_family = "wasm"))]
     fn sort_adapters(
         adapters: &mut [wgpu::Adapter],
@@ -709,9 +723,10 @@ impl WgpuContext {
 
             (
                 user_override,
+                info.device_type == wgpu::DeviceType::Cpu,
+                backend_priority,
                 compositor_match,
                 type_priority,
-                backend_priority,
             )
         });
     }
@@ -804,7 +819,23 @@ impl WgpuContext {
     }
 
     pub fn uses_webgl_instance_data(&self) -> bool {
-        matches!(self.backend, WgpuBackend::Gl) && cfg!(target_family = "wasm")
+        #[cfg(target_family = "wasm")]
+        {
+            self.texture_instances
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub fn try_texture_instances(&mut self) -> bool {
+        if self.texture_instances || self.device_lost() {
+            return false;
+        }
+        self.texture_instances = true;
+        true
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {

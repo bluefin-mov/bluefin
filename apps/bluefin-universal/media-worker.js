@@ -27,6 +27,49 @@ function rewrite(session, text, base) {
   if (!text.startsWith('#EXTM3U')) throw Error('Invalid HLS playlist');
   return text.split(/\r?\n/).map(line => line.startsWith('#') ? line.replace(/URI="([^"]*)"/g, (_, uri) => `URI="${resource(session, uri, base)}"`) : line.trim() ? resource(session, line.trim(), base) : '').join('\n');
 }
+// Bluefin's fixed-keyframe VOD encoder cuts equal segments and one short
+// tail (ferrofin-hls compute_equal_length_segments). A 2 h film at 2 s per
+// segment would repeat the same query 3,600 times, overflowing both the
+// manifest byte limit and the route cache. Use the authenticated master's
+// main variant as a template, keeping only its private URL in this session.
+// Live playlists, remuxes, external servers and variable keyframes continue
+// through the normal manifest reader.
+function fixedPlaylist(session, upstream, path, method) {
+  const ticks = session.vodTicks;
+  if (!ticks || path === session.root || path.endsWith('.ts')) return;
+  const main = new URL(upstream), q = main.searchParams;
+  if (main.pathname.toLowerCase() !== session.prefix.toLowerCase()+'main.m3u8' ||
+      q.get('AllowVideoStreamCopy') !== 'false' || q.get('VideoCodec') !== 'h264' ||
+      q.get('SegmentLength') !== '2' || q.get('SegmentContainer') !== 'ts') return;
+  const step = 20_000_000, count = Math.ceil(ticks / step);
+  if (count > 16_384) return;
+  const prefix = path + '/';
+  session.timeline = {main, prefix, ticks, step, count};
+  const lines = ['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-TARGETDURATION:2','#EXT-X-MEDIA-SEQUENCE:0'];
+  if (method !== 'HEAD') {
+    for (let i = 0; i < count; ++i) {
+      const duration = Math.min(step, ticks - i * step) / 10_000_000;
+      lines.push('#EXTINF:'+duration.toFixed(6)+',', prefix+i+'.ts');
+    }
+    lines.push('#EXT-X-ENDLIST','');
+  }
+  return new Response(method === 'HEAD' ? null : lines.join('\n'), {headers:{
+    'Cache-Control':'no-store', 'Content-Type':'application/vnd.apple.mpegurl',
+    'X-Content-Type-Options':'nosniff'}});
+}
+function fixedSegment(session, path) {
+  const t = session.timeline;
+  if (!t || !path.startsWith(t.prefix)) return;
+  const match = /^(0|[1-9][0-9]{0,4})\.ts$/.exec(path.slice(t.prefix.length));
+  if (!match || Number(match[1]) >= t.count) return;
+  const index = Number(match[1]), start = index * t.step;
+  const url = new URL('hls1/main/'+index+'.ts', t.main);
+  url.search = t.main.search;
+  url.searchParams.set('runtimeTicks', String(start));
+  url.searchParams.set('actualSegmentLengthTicks', String(Math.min(t.step, t.ticks - start)));
+  return pinned(session, url.href, t.main);
+}
 async function retire(id) {
   const session = sessions.get(id);
   sessions.delete(id);
@@ -91,6 +134,9 @@ self.addEventListener('message', event => {
       const session = {clientId:id, meshHandle:mesh ? message.meshHandle : null, origin:base.origin, prefix:plan.prefix, auth:message.authorization, resources:new Map(), active:new Map(), next:0, generation, route:`${scope}${generation}`};
       const route = resource(session, plan.url, base);
       session.root=route;
+      const ticks = plan.item?.RunTimeTicks;
+      if (mesh && plan.hls && !plan.live && plan.prefix.toLowerCase().includes('/videos/') &&
+          Number.isSafeInteger(ticks) && ticks > 0) session.vodTicks = ticks;
       if(sessions.size>=64)await retire(sessions.keys().next().value);
       sessions.set(id,session); lease(id,session);
       port.postMessage({ok:true, generation, route});
@@ -170,7 +216,7 @@ async function meshFetch(session, upstream, method, range, signal) {
     };
     const request=session.peerHandle
       ? {op:'bluefin-peer-read',handle:session.peerHandle,method,range:range||''}
-      : {op:'bluefin-mesh-read',handle:session.meshHandle,url:upstream,method,range:range||''};
+      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||''};
     client.postMessage(request,[channel.port2]);
   });
 }
@@ -210,12 +256,77 @@ async function media(event, session, upstream) {
     return new Response(body,{status:response.status,headers:safe});
   } catch (_) {controller.abort();await active.reader?.cancel().catch(()=>{});finish();return new Response(null,{status:502,headers:{'Cache-Control':'no-store'}});}
 }
+
+// The unlocking page owns the key. Never fall through to HTTP, cache media,
+// or look up another page when a requester has no active handle.
+async function localMedia(event, token) {
+  const deny = status => new Response(null,{status, headers:{'Cache-Control':'no-store'}})
+  try {
+    const {request} = event
+    if (!event.clientId || !/^[0-9a-f-]{36}$/.test(token) ||
+        !['GET','HEAD'].includes(request.method)) return deny(403)
+    const client = await self.clients.get(event.clientId)
+    if (!client) return deny(403)
+    function read(part) {
+      return new Promise((resolve,reject) => {
+        const channel = new MessageChannel()
+        const finish = data => {
+          clearTimeout(timer)
+          channel.port1.close()
+          if (data) resolve(data)
+          else reject(Error('Closed media'))
+        }
+        const timer = setTimeout(() => finish(null),15000)
+        channel.port1.onmessage = e => finish(e.data)
+        client.postMessage({op:'bluefin-local-read',token,part},[channel.port2])
+      })
+    }
+    const {size,mime,chunkSize} = await read(-1)
+    if (!Number.isSafeInteger(size) || size <= 0 || chunkSize !== 1048576 ||
+        !/^(audio|video)\/[a-z0-9-]+$/.test(mime)) return deny(403)
+    const range = request.headers.get('Range')
+    let start = 0, end = size - 1
+    if (range !== null) {
+      const parsed = /^bytes=(\d{0,16})-(\d{0,16})$/.exec(range)
+      if (!parsed || !(parsed[1] || parsed[2])) return deny(416)
+      if (!parsed[1]) start = Math.max(0,size - Number(parsed[2]))
+      else {
+        start = Number(parsed[1])
+        if (parsed[2]) end = Math.min(end,Number(parsed[2]))
+      }
+      if (start > end) return new Response(null,{status:416,headers:{
+        'Content-Range':'bytes */' + size,'Cache-Control':'no-store'}})
+    }
+    const headers = {'Accept-Ranges':'bytes','Content-Type':mime,'Content-Length':String(end-start+1),
+      'Cache-Control':'no-store','Cross-Origin-Resource-Policy':'same-origin','X-Content-Type-Options':'nosniff'}
+    if (range) headers['Content-Range'] = 'bytes ' + start + '-' + end + '/' + size
+    let cursor = start
+    const body = request.method === 'HEAD' ? null : new ReadableStream({
+      async pull(controller) {
+        const part = Math.floor(cursor/chunkSize)
+        const {data} = await read(part)
+        const base = part * chunkSize
+        if (!(data instanceof ArrayBuffer) || data.byteLength !== Math.min(chunkSize,size-base)) throw Error('Incomplete media')
+        const count = Math.min(end + 1, base + data.byteLength) - cursor
+        controller.enqueue(new Uint8Array(data, cursor - base, count))
+        cursor += count
+        if (cursor > end) controller.close()
+      }
+    }, {highWaterMark:0})
+    return new Response(body,{status:range ? 206 : 200, headers})
+  } catch { return deny(403) }
+}
 self.addEventListener('fetch', event => {
   const url=new URL(event.request.url),scope=new URL('./bluefin-media/',self.location.href).pathname;
   if(url.origin!==self.location.origin || !url.pathname.startsWith(scope))return;
+  if (url.pathname.startsWith(scope+'local/')) {
+    event.respondWith(localMedia(event, url.href.slice((url.origin + scope + 'local/').length)))
+    return
+  }
   event.respondWith((async()=>{
-    const session=sessions.get(event.clientId),upstream=session?.resources.get(url.pathname);
+    const session=sessions.get(event.clientId);
+    const upstream=session && (session.resources.get(url.pathname) || fixedSegment(session,url.pathname));
     if(!session || !upstream || url.search || !['GET','HEAD'].includes(event.request.method) || session.active.size>=4)return new Response(null,{status:403,headers:{'Cache-Control':'no-store'}});
-    return media(event,session,upstream);
+    return fixedPlaylist(session,upstream,url.pathname,event.request.method) || media(event,session,upstream);
   })());
 });

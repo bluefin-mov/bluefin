@@ -235,7 +235,9 @@ impl Bluefin {
         let _ = (paused, finished);
         let note =
             if message.is_empty() || cfg!(all(feature = "static-site", target_family = "wasm")) {
-                if tile.shelf == Shelf::Live {
+                if tile.plan.get("creditLinks").is_some() {
+                    String::new() // The web player owns the expandable credits here.
+                } else if tile.shelf == Shelf::Live {
                     format!("LIVE   {}", tile.credit)
                 } else {
                     tile.credit.clone()

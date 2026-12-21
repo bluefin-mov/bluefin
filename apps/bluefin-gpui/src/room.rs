@@ -108,13 +108,11 @@ impl Raster {
     }
 }
 
-// Lengthen only the uninterrupted rail sections. Keep the 4:3 bezel,
-// controls and 360 x 270 mm minimum screen in their original proportions.
-pub(super) fn extension(ratio: f32) -> (f32, f32) {
-    ((0.27 * ratio - 0.36).max(0.), (0.36 / ratio - 0.27).max(0.))
-}
-// The mesh and front render have a 467 mm frame. The feet are
-// 228.4 mm below its centre, before extending the vertical rails.
+// The TUNR front asset is an orthographic rendering at 2 pixels/mm.
+// Both the aperture and cabinet stay rigid when the decoder changes size.
+const TUNR_FRAME: (f32, f32) = (1220., 934.);
+const TUNR_SCREEN: (f32, f32) = (720., 540.);
+const TUNR_ORIGIN: (f32, f32) = (119.197, 135.438);
 #[cfg(any(target_family = "wasm", test))]
 #[path = "space/foot.rs"]
 mod foot;
@@ -135,18 +133,16 @@ pub(super) struct Stand {
 #[cfg(any(target_family = "wasm", test))]
 fn stand(
     [width, height]: [f32; 2],
-    ratio: f32,
     cabinet_width: f32,
     angle: f32,
     zoom: f32,
     offset: [f32; 2],
 ) -> Stand {
-    let (dw, dh) = extension(ratio);
     let (sin, cos) = angle.sin_cos();
-    let frame = 0.61 + dw;
+    let frame = TUNR_FRAME.0 / 2000.;
     let projected = cos.abs() + 0.52 / frame * sin.abs();
     let fit = (width / projected.max(1.)).min(cabinet_width);
-    let foot = (FOOT + dh * 0.5) / frame;
+    let foot = FOOT / frame;
     let rest = cabinet_width * foot;
     let size = (fit * (1. + zoom))
         .min((height * 0.5 + rest) / (2. * foot))
@@ -165,7 +161,7 @@ fn stand(
         size,
         // Feet span -112 to +183 mm on the depth axis.
         shadow_x: unit * 0.0355 * sin,
-        span: unit * ((0.544 + dw) * cos.abs() + 0.295 * sin.abs()),
+        span: unit * (0.544 * cos.abs() + 0.295 * sin.abs()),
         bottom,
         rest,
     }
@@ -656,7 +652,8 @@ impl Bluefin {
     pub(super) fn tv_only(&self, w: &Window) -> bool {
         let _ = w;
         self.video_element().is_some_and(|v| {
-            v.get_attribute("data-native-player").as_deref() != Some("inline")
+            !host::direct(&v)
+                && v.get_attribute("data-native-player").as_deref() != Some("inline")
                 && !host::playback_failed(&v)
         })
     }
@@ -813,16 +810,14 @@ impl Bluefin {
                 (height - 126. - if show_controls { 44. } else { 0. } - extra - rim * 2.).max(1.),
             )
         };
-        let (dx, dy) = extension(ratio);
-        let (dw, dh) = (dx * 2000., dy * 2000.);
-        let (cab_w, cab_h) = fit(max_w, max_h, (1220. + dw) / (934. + dh));
+        let (cab_w, cab_h) = fit(max_w, max_h, TUNR_FRAME.0 / TUNR_FRAME.1);
         if !web_set {
             self.room
                 .environment
                 .desk
                 .set(0.5 + (cab_h * 0.49 - 54.) / height.max(1.));
         }
-        let unit = cab_w / (1220. + dw);
+        let unit = cab_w / TUNR_FRAME.0;
         let has_cabinet = heritage.is_some();
         let stage = if web_set {
             width.min(height * 1.80)
@@ -830,7 +825,9 @@ impl Bluefin {
             max_w.min(max_h * 1.65)
         };
         let (sw, sh) = if has_cabinet {
-            ((720. + dw) * unit, (540. + dh) * unit)
+            (TUNR_SCREEN.0 * unit, TUNR_SCREEN.1 * unit)
+        } else if view == Display::Heritage {
+            fit(max_w, max_h, TUNR_SCREEN.0 / TUNR_SCREEN.1)
         } else if view == Display::Studio {
             fit(max_w.min(820.), max_h, ratio)
         } else if theater {
@@ -915,58 +912,15 @@ impl Bluefin {
                     .cursor_pointer()
                     .absolute()
                     .top(px(top * unit))
-                    .left(px((950. + dw) * unit))
+                    .left(px(950. * unit))
                     .size(px(165. * unit))
                     .rounded_full()
                     .hover(|d| d.bg(self.room.light(42)))
             };
-            // The native decoder fallback uses the same fixed end caps as
-            // the mesh. Repeat just a strip of rail or speaker grille.
-            let mut frame = div().absolute().inset_0();
-            let horizontal = dw >= dh;
-            let (length, start, span, addition): (f32, f32, f32, f32) = if horizontal {
-                (1220., 300., 360., dw)
-            } else {
-                (934., 555., 52., dh)
-            };
-            let section = |from: f32, to: f32, dest: f32| {
-                let (x, y, w, h, tx, ty) = if horizontal {
-                    (dest, 0., to - from, 934., -from, 0.)
-                } else {
-                    (0., dest, 1220., to - from, 0., -from)
-                };
-                div()
-                    .absolute()
-                    .left(px(x * unit))
-                    .top(px(y * unit))
-                    .w(px(w * unit))
-                    .h(px(h * unit))
-                    .overflow_hidden()
-                    .child(
-                        img(art.clone())
-                            .absolute()
-                            .left(px(tx * unit))
-                            .top(px(ty * unit))
-                            .w(px(1220. * unit))
-                            .h(px(934. * unit))
-                            .object_fit(ObjectFit::Fill),
-                    )
-            };
-            if addition < 0.01 {
-                frame = frame.child(section(0., length, 0.));
-            } else {
-                frame = frame.child(section(0., start, 0.));
-                let mut remaining = addition;
-                for _ in 0..64 {
-                    if remaining <= 0. {
-                        break;
-                    }
-                    let n = span.min(remaining);
-                    frame = frame.child(section(start, start + n, start + addition - remaining));
-                    remaining -= n;
-                }
-                frame = frame.child(section(start, length, start + addition));
-            }
+            let frame = div()
+                .absolute()
+                .inset_0()
+                .child(img(art).size_full().object_fit(ObjectFit::Fill));
             div()
                 .w(px(cab_w))
                 .h(px(cab_h))
@@ -975,8 +929,8 @@ impl Bluefin {
                 .child(
                     div()
                         .absolute()
-                        .top(px(135.438 * unit))
-                        .left(px(119.197 * unit))
+                        .top(px(TUNR_ORIGIN.1 * unit))
+                        .left(px(TUNR_ORIGIN.0 * unit))
                         .child(screen),
                 )
                 .child(frame.child(self.room.spill()))
@@ -1014,13 +968,13 @@ impl Bluefin {
                 })
                 .child(screen);
             if rim >= 5. && view != Display::Plain {
-                let mark = (rim * 0.87).min(17.);
+                let mark = (rim * 0.87).min(17.) * 360. / 96.;
                 set = set.relative().child(
                     div()
                         .absolute()
                         .bottom(px(0.))
                         .left(px((sw + rim * 2. - mark) * 0.5))
-                        .child(fin(mark, SILVER)),
+                        .child(cabinets::badge(mark)),
                 );
             }
             if tube {
@@ -1193,7 +1147,7 @@ impl Bluefin {
             } else {
                 (0., 0., [0.; 2])
             };
-            stand([width, height], ratio, cab_w, angle, zoom, offset)
+            stand([width, height], cab_w, angle, zoom, offset)
         };
         #[cfg(target_family = "wasm")]
         if can_project
@@ -1237,10 +1191,10 @@ impl Bluefin {
             #[cfg(target_family = "wasm")]
             if can_project {
                 let (sin, cos) = self.room.studio.angle.sin_cos();
-                let unit = pose.size / (0.61 + dx);
+                let unit = pose.size / 0.61;
                 fixture.size = [
                     pose.size * cos.abs() + 0.49 * unit * sin.abs(),
-                    (0.467 + dy) * unit,
+                    0.467 * unit,
                 ];
                 fixture.offset = [pose.x, pose.y];
             }
@@ -1616,27 +1570,23 @@ mod tests {
     #[test]
     fn rotating_or_zooming_does_not_lift_the_set_off_the_counter() {
         for [width, height] in [[390., 844.], [844., 390.], [320., 568.], [1024., 768.]] {
-            for ratio in [4. / 3., 16. / 9., 9. / 16., 2.39] {
-                let (dw, dh) = extension(ratio);
-                let (cabinet, _) = fit(width, height * 0.92 - 2., (0.61 + dw) / (0.467 + dh));
-                let expected = (FOOT + dh * 0.5) * cabinet / (0.61 + dw);
-                for i in 0..36 {
-                    for zoom in [-0.52, 0., 0.32, 1.24] {
-                        let pose = stand(
-                            [width, height],
-                            ratio,
-                            cabinet,
-                            (i as f32 * 10.).to_radians(),
-                            zoom,
-                            [0.; 2],
-                        );
-                        let feet = pose.y + pose.size * (FOOT + dh * 0.5) / (0.61 + dw);
-                        assert!((feet - expected).abs() < 0.001);
-                        assert!((pose.rest - expected).abs() < 0.001);
-                        assert!((pose.bottom - feet).abs() < 0.001);
-                        assert!(pose.x == 0. && pose.span > 2. * pose.shadow_x.abs());
-                        assert!(feet < height * 0.5);
-                    }
+            let (cabinet, _) = fit(width, height * 0.92 - 2., TUNR_FRAME.0 / TUNR_FRAME.1);
+            let expected = FOOT * cabinet / 0.61;
+            for i in 0..36 {
+                for zoom in [-0.52, 0., 0.32, 1.24] {
+                    let pose = stand(
+                        [width, height],
+                        cabinet,
+                        (i as f32 * 10.).to_radians(),
+                        zoom,
+                        [0.; 2],
+                    );
+                    let feet = pose.y + pose.size * FOOT / 0.61;
+                    assert!((feet - expected).abs() < 0.001);
+                    assert!((pose.rest - expected).abs() < 0.001);
+                    assert!((pose.bottom - feet).abs() < 0.001);
+                    assert!(pose.x == 0. && pose.span > 2. * pose.shadow_x.abs());
+                    assert!(feet < height * 0.5);
                 }
             }
         }
@@ -1657,7 +1607,7 @@ mod tests {
         assert!(Raster::new(576, 480., 2.).pitch < ntsc.pitch);
     }
     #[test]
-    fn cabinet_fits_the_source_without_distorting_badges_or_knobs() {
+    fn original_fit_preserves_the_source_inside_the_fixed_tunr() {
         let mut room = Room::default();
         for (i, (w, h, view)) in [
             (640., 480., Display::Heritage),
@@ -1669,9 +1619,13 @@ mod tests {
         .enumerate()
         {
             let aspect = aspect(w, h);
-            let (dw, dh) = extension(aspect);
-            assert!(((0.36 + dw) / (0.27 + dh) - aspect).abs() < 1e-5);
-            assert!(dw.abs() < 1e-5 || dh.abs() < 1e-5);
+            let (sw, sh) = fit(TUNR_SCREEN.0, TUNR_SCREEN.1, aspect);
+            assert_eq!(TUNR_SCREEN.0 / TUNR_SCREEN.1, 4. / 3.);
+            if i == 0 {
+                assert_eq!((sw, sh), TUNR_SCREEN);
+            } else {
+                assert!(sw < TUNR_SCREEN.0 || sh < TUNR_SCREEN.1);
+            }
             room.select(&i.to_string(), aspect);
             assert_eq!(room.view, view);
             for (width, height) in [(315., 420.), (760., 167.), (1900., 920.)] {

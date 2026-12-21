@@ -431,7 +431,11 @@ fn playback_bitrate(v: &Value) -> Result<u64> {
             .ok_or_else(|| err("Invalid playback quality"))?,
     };
     match quality {
-        "automatic" => Ok(80_000_000),
+        "automatic" => match v["networkClass"].as_str() {
+            Some("constrained") => Ok(640_000),
+            Some("cellular") => Ok(900_000),
+            _ => Ok(80_000_000),
+        },
         "original" => Ok(200_000_000),
         "balanced" => Ok(12_000_000),
         "dataSaver" => Ok(3_000_000),
@@ -589,8 +593,7 @@ fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
             && source["Bitrate"]
                 .as_u64()
                 .is_none_or(|value| value <= bitrate)
-            && (!matches!(v["quality"].as_str(), Some("balanced" | "dataSaver"))
-                || source["Bitrate"].is_u64())
+            && (bitrate >= 80_000_000 || source["Bitrate"].as_u64().is_some_and(|rate| rate > 0))
             && matches!(source["Container"].as_str(), Some("mp4" | "m4v"))
             && streams.is_some_and(|s| {
                 s.iter().any(|s| capabilities.accepts(s))
@@ -937,6 +940,9 @@ pub fn call(v: &Value) -> Result<Value> {
         op,
         "meshDeviceLinkPublicIdentity"
             | "meshDeviceLinkResolveManual"
+            | "meshDeviceLinkMatchStart"
+            | "meshDeviceLinkMatchPoll"
+            | "meshDeviceLinkMatchStop"
             | "meshDeviceLinkIssue"
             | "meshDeviceLinkStatus"
             | "meshDeviceLinkPersisted"
@@ -1466,6 +1472,33 @@ impl Drop for Lease {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
+// Swift dispatch workers can exhaust their stack restoring a Connect identity
+// before the first frame. Library pairing uses its own seed, even when there
+// is no active account. Session requests can carry the device seed under mesh.
+#[cfg(any(target_vendor = "apple", test))]
+fn needs_connect_stack(v: &Value) -> bool {
+    v.get("deviceSeed").is_some()
+        || v.get("pairingSeed").is_some()
+        || v["mesh"].get("deviceSeed").is_some()
+        || v["operation"] == "meshIdentityCreate"
+}
+
+fn admitted_call(v: &Value) -> Result<Value> {
+    #[cfg(any(target_vendor = "apple", test))]
+    if needs_connect_stack(v) {
+        return std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("bluefin-connect".into())
+                .stack_size(4 * 1024 * 1024)
+                .spawn_scoped(scope, || call(v))
+                .map_err(|_| err("Client busy"))?
+                .join()
+                .map_err(|_| err("Connect operation failed"))?
+        });
+    }
+    call(v)
+}
+
 #[allow(deprecated)] // fetch_update supports Apple stable and NAS toolchains.
 fn envelope(input: &[u8]) -> Value {
     let r = (|| {
@@ -1504,7 +1537,7 @@ fn envelope(input: &[u8]) -> Value {
                     | "musicLibraryClear"
             )
         ) {
-            return call(&v);
+            return admitted_call(&v);
         }
         // Local lifecycle operations remain bounded and can retire or notify the
         // existing owners even when ordinary network-call admission is full.
@@ -1536,7 +1569,7 @@ fn envelope(input: &[u8]) -> Value {
                     | "meshLocalSignOut"
             )
         ) {
-            return call(&v);
+            return admitted_call(&v);
         }
         // Match Swift's bounded presentation queue. A pending network lookup
         // must leave room to create, persist and render a local invitation.
@@ -1559,7 +1592,7 @@ fn envelope(input: &[u8]) -> Value {
             return Err(err("Client busy"));
         }
         let _lease = Lease(active);
-        call(&v)
+        admitted_call(&v)
     })();
     match r {
         Ok(value) => json!({"ok":true,"value":value}),

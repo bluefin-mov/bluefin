@@ -20,6 +20,21 @@ static HOSTS: OnceLock<Mutex<BTreeMap<[u8; 32], Host>>> = OnceLock::new();
 fn hosts() -> &'static Mutex<BTreeMap<[u8; 32], Host>> {
     HOSTS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
+pub(super) fn network_for(
+    target: &ServerAddress,
+) -> Option<crate::native::library_link::LibraryNetwork> {
+    if target.service != "bluefin/connect/1" {
+        return None;
+    }
+    let hosts = hosts().lock().ok()?;
+    let mut networks = hosts
+        .values()
+        .map(|entry| entry.host.network())
+        .filter(|n| n.knows(target));
+    let first = networks.next()?;
+    // Never mix independent signed-in profiles on a shared process.
+    networks.next().is_none().then_some(first)
+}
 fn invalid() -> String {
     err("The paired library connection is invalid.")
 }
@@ -106,6 +121,7 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
             let peers: Vec<Peer> = list(v, "peers")?;
             let confirmed: Vec<Peer> = list(v, "confirmedPeers")?;
             let routes: Vec<LibraryRoute> = list(v, "routes")?;
+            let transit: Vec<LibraryRoute> = list(v, "routingLibraries")?;
             let offers: Option<Vec<PeerLibraryRoutes>> =
                 v.get("offers").map(|_| list(v, "offers")).transpose()?;
             if offers.is_some() && !routes.is_empty() {
@@ -127,6 +143,9 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                     None => host.host.configure(peers, routes),
                 }
                 .map_err(|error| error.to_string())?;
+                host.host
+                    .routing_libraries(transit)
+                    .map_err(|_| invalid())?;
                 host.host
                     .confirmed_devices(&confirmed)
                     .map_err(|e| e.to_string())?;
@@ -156,6 +175,7 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                     }
                 })
                 .map_err(|error| error.to_string())?;
+            host.routing_libraries(transit).map_err(|_| invalid())?;
             host.confirmed_devices(&confirmed)
                 .map_err(|e| e.to_string())?;
             let response = json!({"listening":true,"address":host.address()});
@@ -171,10 +191,17 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                 Some(host) => host.host.available().map_err(|error| error.to_string())?,
                 None => vec![],
             };
-            let reachable = hosts
-                .get(&endpoint_id)
-                .map_or(0, |h| h.host.reachable_neighbors());
-            Ok(json!({"notices":notices,"available":available,"reachable":reachable}))
+            let host = hosts.get(&endpoint_id);
+            let contacts: Vec<_> = host
+                .into_iter()
+                .flat_map(|h| h.host.verified_neighbors())
+                .map(|(peer, via)| json!({"peer":peer,"via":via}))
+                .collect();
+            let recent = host.map_or(0, |h| h.host.recent_direct_contacts());
+            Ok(
+                json!({"notices":notices,"available":available,"reachable":contacts.len(),
+                      "recent":recent,"contacts":contacts}),
+            )
         }
         "meshLibraryLinkAcknowledge" => {
             let ids: Vec<String> = list(v, "registrationIds")?;

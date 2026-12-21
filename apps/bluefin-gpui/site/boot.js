@@ -1,19 +1,65 @@
 import './install.js'
 import { installRelease } from './release.js'
-import { prepare } from './startup.js'
+import { prepare, warmPlayer } from './startup.js'
 import { openProfile, profileState, profileChanged, readBackup } from './vault.js'
 import { startStream, stopStream } from './streams.js'
 
 import { controls } from './playback.js'
+import { libraryCards } from './library-cards.js'
+const libraries = libraryCards()
+globalThis.bluefinOpenLibraries = libraries.open
+globalThis.bluefinLibraryRows = libraries.poll
+globalThis.bluefinLibrarySummary = libraries.summary
 const transport = controls(globalThis, async file => (await import('./bluefin_gpui.js')).localQuality(file))
 globalThis.bluefinPlaying = transport.attach
-globalThis.bluefinStopped = transport.clear
+// Licensing information travels with the selected work. No remote artwork,
+// tracking pixel, iframe or additional request is needed to display it.
+let activeCredit
+globalThis.bluefinCredits = (media, record) => {
+  activeCredit?.panel.remove()
+  const {title, text, url, license, links} = JSON.parse(record)
+  const panel = document.createElement('details')
+  panel.id = 'work-credit'
+  const label = document.createElement('summary')
+  label.textContent = text.split(' · ')[0].split('\n')[0].slice(0,32) + ' · Credits'
+  const body = document.createElement('div')
+  const heading = document.createElement('strong')
+  heading.textContent = title
+  const copy = document.createElement('p')
+  copy.textContent = text
+  body.append(heading,copy)
+  function link(href,label) {
+    if (!/^https?:\/\//.test(href)) return
+    const a = document.createElement('a')
+    a.textContent = label
+    a.href = href
+    a.target = '_blank'
+    a.rel = 'noopener noreferrer'
+    body.append(a)
+  }
+  link(url,'Publisher')
+  if (license !== url) link(license, 'License')
+  for (const href of links || []) link(href, new URL(href).hostname)
+  panel.append(label,body)
+  document.body.append(panel)
+  activeCredit = {media,panel}
+}
+globalThis.bluefinStopped = media => {
+  if (activeCredit?.media === media) {
+    activeCredit.panel.remove()
+    activeCredit = undefined
+  }
+  transport.clear(media)
+}
+globalThis.bluefinDocked = transport.dock
 globalThis.bluefinCanRoute = transport.canRoute
 globalThis.bluefinRoute = transport.route
 globalThis.bluefinCanShare = transport.canShare
 globalThis.bluefinShare = transport.share
 globalThis.bluefinFileOpened = transport.fileOpened
 globalThis.bluefinFileClosed = transport.fileClosed
+globalThis.bluefinCanLoadHls = () => !!globalThis.MediaSource?.isTypeSupported(
+  'video/mp4; codecs="avc1.42E01E,mp4a.40.2"')
 globalThis.bluefinUseHls = video => !('webkitShowPlaybackTargetPicker' in video) &&
   video.canPlayType('application/vnd.apple.mpegurl') === 'maybe' &&
   !!globalThis.MediaSource?.isTypeSupported('video/mp4; codecs="avc1.42E01E"')
@@ -69,11 +115,29 @@ function ready() {
 const meter = document.querySelector('#load-progress')
 const restart = document.querySelector('#restart')
 const gate = document.querySelector('#gate')
-const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DIGEST', raw:'MODULE_RAW', delta:MODULE_PATCH}
+const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DIGEST', raw:'MODULE_RAW', parts:MODULE_PARTS, patches:MODULE_PATCHES}
 let reload = false
 let closing = false
 
 let pending
+let localPlayer
+// Keep the same passkey surface until the first real Home frame is
+// painted. No additional vault reads, title lists or network requests.
+let finishHome
+let homeProgress
+globalThis.bluefinHomeProgress = (waiting, done, total, rate) => {
+  if (!finishHome) return false
+  if (waiting) homeProgress = {done, total, rate}
+  else finishHome()
+  return waiting
+}
+const browse = document.querySelector('#browse-now')
+browse.onclick = () => finishHome?.()
+
+function speed(bytes) {
+  return bytes >= 1e6 ? (bytes / 1e6).toFixed(1) + ' MB/s' :
+    bytes >= 1000 ? (bytes / 1000).toFixed(1) + ' KB/s' : Math.round(bytes) + ' B/s'
+}
 
 async function start(retry) {
   button.disabled = true
@@ -83,20 +147,31 @@ async function start(retry) {
   restart.hidden = true
   const task = pending || prepare(manifest, retry)
   pending = undefined
+  const saved = vault.preferences.getItem('bluefin.gpui.rememberLinks') === 'true'
+  const returning = !invitation && (saved || vault.preferences.getItem('bluefin.gpui.findLibrary') === 'true')
+  const home = returning && new Promise(resolve => { finishHome = resolve })
+  homeProgress = undefined
   const began = performance.now()
-  let phase, transfer, clock
+  let phase, transfer, clock, waitingAt
   function show() {
     const elapsed = (performance.now() - began) / 1000
-    const text = transfer ? transfer.attempt && !transfer.bytes ? 'Reconnecting…' :
+    const library = waitingAt === undefined ? undefined : homeProgress
+    const text = library?.total ? 'Loading your library' : waitingAt !== undefined ? 'Connecting to your library' :
+      transfer ? transfer.attempt && !transfer.bytes ? 'Reconnecting…' :
       transfer.total === manifest.size ? 'Downloading the player' : 'Updating the player' :
       phase === 'graphics' ? 'Opening your library' :
       phase === 'compile' ? 'Preparing the player' : 'Checking this device'
     if (hint.textContent !== text) hint.textContent = text
-    meter.hidden = !transfer
+    meter.hidden = !transfer && !library?.total
     if (transfer) meter.value = transfer.percent
+    else if (library?.total) meter.value = Math.floor(100 * library.done / library.total)
     const amount = transfer ? (transfer.bytes / 1e6).toFixed(1) + ' of ' +
-      (transfer.total / 1e6).toFixed(1) + ' MB' : ''
-    const status = [amount, elapsed.toFixed(elapsed < 1 ? 1 : 0) + 's elapsed'].filter(Boolean).join(' · ')
+      (transfer.total / 1e6).toFixed(1) + ' MB' :
+      library?.total ? library.done + ' of ' + library.total + ' sections' : ''
+    const rate = transfer ? transfer.rate() : library?.rate
+    const status = [amount, rate >= 0 ? speed(rate) : '', Math.floor(elapsed) + 's elapsed']
+      .filter(Boolean).join(' · ')
+    browse.hidden = waitingAt === undefined || (saved && performance.now() - waitingAt < 3500)
     if (label.textContent !== status) label.textContent = status
     restart.hidden = elapsed < 6
   }
@@ -112,6 +187,24 @@ async function start(retry) {
     transfer = progress
     if (clock) show()
   })
+  if (result.ready && home && !closing) {
+    waitingAt = performance.now()
+    if (clock) show()
+    // A lost peer must never trap someone behind the launch surface.
+    // Browse now leaves the normal, cancellable reconnect running.
+    // A slow active transfer must never time out into the sample catalog.
+    // With no saved link, bound the first search for a passkey backup.
+    const fallback = setTimeout(() => {
+      if (!saved && !homeProgress?.total && vault.preferences.getItem('bluefin.gpui.rememberLinks') !== 'true') finishHome()
+    }, 12000)
+    await home
+    clearTimeout(fallback)
+    if (!document.hidden && !closing) {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }
+  }
+  finishHome = undefined
+  homeProgress = undefined
   clearTimeout(feedback)
   clearInterval(clock)
   if (closing) return
@@ -138,6 +231,8 @@ async function start(retry) {
 async function lock() {
   if (closing) return
   closing = true
+  window.dispatchEvent(new Event("bluefin-retire-media"))
+  finishHome?.()
   document.documentElement.setAttribute('data-arriving', '')
   await vault?.flush()
   location.reload()
@@ -151,6 +246,7 @@ window.addEventListener('storage', event => {
   else if (!vault && !button.disabled && profileChanged(event.key)) location.reload()
 })
 window.addEventListener('pagehide', () => {
+  finishHome?.()
   document.documentElement.setAttribute('data-arriving', '')
 })
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
@@ -188,7 +284,8 @@ async function enter(discover) {
     }, discover, backup)
     // Keep WebAuthn in the original gesture. Enrollment and confirmation
     // share one preparation, even if the user needs a second tap.
-    pending ??= prepare(manifest)
+    pending ??= prepare(manifest, false, localPlayer)
+    localPlayer = undefined
     const profile = await request
     if (profile.pending) return ready()
     if (profile.temporary && !accepted) {
@@ -237,6 +334,9 @@ try {
     notice.textContent = 'Use a current browser with passkeys and WebAssembly enabled.'
   } else {
     ready()
+    if (profileState() === 'passkey' && !document.hidden) {
+      localPlayer = warmPlayer(manifest)
+    }
   }
 } catch {
   label.textContent = 'Storage unavailable'

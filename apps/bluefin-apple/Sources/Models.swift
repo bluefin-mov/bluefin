@@ -198,6 +198,7 @@ struct LiveProgram: Codable, Hashable, Identifiable {
     var EndDate: String?
     var IsSports: Bool?
     var EpisodeTitle: String?
+    var ChannelName: String?
     var ImageTags: [String: String]?
     var id: String { Id }
     var artwork: MediaItem? {

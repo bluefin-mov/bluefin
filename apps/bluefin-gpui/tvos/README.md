@@ -5,14 +5,17 @@ UIKit supplies a window, Metal surface and remote input. Build with `OTHER_SWIFT
 at launch. Pass `--native` to that build to open the Apple interface instead.
 The regular development target opens the Apple interface first.
 Choose **Settings → Experimental → Open Bluefin GPUI** or pass `--gpui` at
-launch. Back from the navigation bar returns to the Apple interface.
+launch. Back returns to the previous view or the navigation bar. From another tab, Back on the bar returns to Home. At the Home root, tvOS handles Back.
 
 The port uses the Apache-2.0 GPUI 0.3 UIKit backend from Zed. The build
 script checks the SHA-256 of each downloaded crate, then applies the patches
 in an isolated directory. The changes adapt the Apple target guards, embed
 the event loop in the existing scene, remove unsupported mobile-only APIs,
 and scale logical layout units for a TV while keeping native drawable size.
-Remote gestures are translated once. The Metal view ignores indirect touches.
+UIKit sends button and gesture events to a single focusable view. The
+tvOS-only GPUI patch records button bounds, actions and enclosing scroll
+handles during paint. The focus outline, directional movement and Select
+use the same set of controls. The Metal view ignores indirect touches.
 
 ## Build on an Apple silicon Mac
 
@@ -35,7 +38,8 @@ xcodebuild -project BluefinGPUITV.xcodeproj -scheme BluefinTV \
   BLUEFIN_RUST_LIB_DIR="$BLUEFIN_RUST_LIB_DIR" \
   BLUEFIN_LEGAL_RESOURCES_TOOL="$BLUEFIN_LEGAL_RESOURCES_TOOL" \
   BLUEFIN_LEGAL_FILELIST_DIR="$BLUEFIN_LEGAL_FILELIST_DIR" \
-  test -only-testing:BluefinTVUITests/GPUIRemoteTests
+  test -only-testing:BluefinTVTests/GPUIRemoteInputTests \
+       -only-testing:BluefinTVUITests/GPUIRemoteTests
 ```
 
 Choose an installed simulator name. For hardware pass `--target aarch64-apple-tvos --release` to the build script to optimize image decoding and rendering. Use
@@ -61,10 +65,24 @@ preference defaults to off.
 
 ### Test navigation and playback
 
-The remote tests check that focus and page changes are visible, long-press
-opens details, and Back returns to the existing Apple interface. Enable the
-test scheme environment variable `BLUEFIN_LIVE_PLAYBACK=1` to exercise playback
-from details using a public video. This optional check uses the network.
+Use Right to enter a section from the sidebar or Down from the top bar.
+A short direction press takes one step. Hold to repeat and release to stop.
+Reduce Motion disables continued movement after lifting a finger. Select
+opens the outlined control. Hold Select on a poster for details. To move a
+section, open More, choose Edit and select the arrows. Back leaves Edit.
+
+The Debug UI tests use XCUIRemote and check UIKit focus and the actual
+painted control on each page. They cover every section in More, returning
+to scrolled rows, the Guide toolbar, both navigation layouts, keyboard
+dismissal, Connect and returning from the system Home Screen. The input
+tests also supply touch samples for swipes and cancellation. Enable the
+test scheme environment variable `BLUEFIN_LIVE_PLAYBACK=1` to check that
+a public video plays, pauses, resumes and returns to the original button.
+
+The Debug argument `--gpui-remote-test` keeps changes to public preferences
+in memory and reports control identifiers for the test session. An existing
+signed-in library can still be visible. Use a disposable profile for captures.
+
 TV navigation choices and source preferences are saved in UserDefaults with
 the same validation as the desktop profile. Private credentials stay separate.
 

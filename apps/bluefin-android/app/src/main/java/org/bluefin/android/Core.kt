@@ -100,25 +100,43 @@ class CoreClient private constructor(private val context: Context?, store: Clean
         val app = checkNotNull(context) { "Protected library handoff storage is unavailable." }
         DeviceLibraryHandoffs(MeshVault.libraryHandoffs(app)) { ConnectBackgroundWork.schedule(app) }
     }
+    private fun selectedLibraryScope() = account?.takeIf {
+        it.meshSessionId != null && !signOutInProgress && !cleanup.cleanupPending && !legacyAccountRetained
+    }?.scope
+
+    private fun enabledLibraryScope() = selectedLibraryScope()?.takeIf {
+        libraryHandoffs.sharing(it, emptyList()).first
+    }
+
+    internal suspend fun sharingSettings(owner: String) = withContext(Dispatchers.IO) {
+        val peers = deviceLinks.libraryLinkSnapshot()?.peers.orEmpty()
+        check(selectedLibraryScope() == owner) { "The selected library changed." }
+        libraryHandoffs.sharing(owner, peers)
+    }
+
+    internal suspend fun shareLibrary(owner: String, target: DeviceLinkPeer?, automatic: Boolean?) {
+        withContext(Dispatchers.IO) {
+            val peers = checkNotNull(deviceLinks.libraryLinkSnapshot()) { "Resume device connections first." }.peers
+            check(selectedLibraryScope() == owner) { "The selected library changed." }
+            check(if (target == null) automatic != null else automatic == null && target in peers)
+            libraryHandoffs.share(owner, target?.let { listOf(it) } ?: peers, automatic)
+        }
+        libraryLinks.advance()
+    }
+
     internal val deviceLinks: DeviceLinkCoordinator by lazy {
         val app = checkNotNull(context) { "Protected device link storage is unavailable." }
         DeviceLinkCoordinator(DeviceLinkLedger(MeshVault.deviceLinks(app)), NativeDeviceLinkPort(::deviceLinkRequest),
             music = DevicePeerMusicResources(NativeDevicePeerMusicPort(::devicePeerMusicRequest), System::currentTimeMillis),
             protocols = DeviceMeshProtocols(DeviceMeshPort(::deviceMeshProtocolRequest)),
             savedWork = { ConnectBackgroundWork.schedule(app) },
-            libraryConsentScope = { account?.takeIf {
-                it.meshSessionId != null && !signOutInProgress && !cleanup.cleanupPending
-            }?.scope },
+            libraryConsentScope = { enabledLibraryScope() },
             pairingStarted = libraryHandoffs::begin,
             pairingPeerSaved = libraryHandoffs::peerSaved,
             libraryHandoffPending = { libraryHandoffs.pending(it) },
             cancelLibraryHandoff = libraryHandoffs::cancelRequest,
             removeLibraryHandoffs = libraryHandoffs::cancelPeer,
-            libraryConsentScopes = {
-                if (signOutInProgress || cleanup.cleanupPending || legacyAccountRetained) emptyList()
-                else (listOfNotNull(account) + savedLibrarySessions?.choices().orEmpty().map { it.account })
-                    .filter { it.meshSessionId != null }.map { it.scope }.distinct()
-            },
+            libraryConsentScopes = { listOfNotNull(enabledLibraryScope()) },
             pairingStartedScopes = libraryHandoffs::beginScopes)
     }
     internal val libraryLinks: DeviceLibraryLinks by lazy {

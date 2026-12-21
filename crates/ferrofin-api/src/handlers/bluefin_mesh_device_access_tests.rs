@@ -1319,3 +1319,35 @@ async fn mesh_device_access_closing_unconfirmed_nas_code_clears_unbound_library_
     worker.await.unwrap();
     assert_eq!(counts(&f).await, (0, 0, 0));
 }
+
+#[tokio::test]
+async fn mesh_device_access_onward_grant_is_read_only_and_revoked_with_parent() {
+    let f = Fixture::new().await;
+    let user = account(&f, "delegated_access_owner").await;
+    let phone = DeviceIdentity::from_seed([21;32]).unwrap();
+    let registration = registered(&f, &phone, 22).await;
+    approved_access(&f, &phone, user, &registration, 23).await;
+    let parent = f.service.handle(&f.state, &phone.public_key(),
+        resolve_request(&registration, 22)).await.unwrap();
+    let parent_id = parent["body"]["session"]["id"].as_str().unwrap();
+    let browser = DeviceIdentity::from_seed([24;32]).unwrap();
+    let request = registered(&f, &browser, 25).await;
+    let app = router(&f, Some(auth(&f, user, false).await))
+        .layer(axum::Extension(crate::mesh_transport::GrantParent(parent_id.into())));
+    let grant = post_json(app, APPROVE, approval_input(&request, &browser, 26)).await;
+    assert_eq!(grant.0, StatusCode::OK);
+    let child = f.service.handle(&f.state, &browser.public_key(),
+        resolve_request(&request, 25)).await.unwrap();
+    let child_id = child["body"]["session"]["id"].as_str().unwrap();
+    assert!(f.service.library_read_only(child_id).await.unwrap());
+    assert!(!f.service.library_read_only(parent_id).await.unwrap());
+    let other = DeviceIdentity::from_seed([27;32]).unwrap();
+    let next = registered(&f, &other, 28).await;
+    let second = router(&f, Some(auth(&f, user, false).await))
+        .layer(axum::Extension(crate::mesh_transport::GrantParent(child_id.into())));
+    assert!(!post_json(second, APPROVE, approval_input(&next, &other, 29)).await.0.is_success());
+    sqlx::query("UPDATE BluefinMeshSessions SET Revoked=1 WHERE Id=?")
+        .bind(parent_id).execute(f.db.writer()).await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>("SELECT Revoked FROM BluefinMeshSessions WHERE Id=?")
+        .bind(child_id).fetch_one(f.db.pool()).await.unwrap());
+}

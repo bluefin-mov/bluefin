@@ -34,6 +34,8 @@ mod room;
 mod search;
 mod search_categories;
 mod series;
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+mod starter;
 mod shuffle;
 mod sing;
 #[cfg(target_family = "wasm")]
@@ -58,6 +60,8 @@ mod markets;
 mod material;
 mod motion;
 mod navigation;
+#[cfg(any(target_os = "tvos", test))]
+mod tv_direction;
 #[cfg(all(test, feature = "render-tests"))]
 mod navigation_audit;
 mod shelves;
@@ -101,6 +105,7 @@ fn decode(bytes: &[u8]) -> Arc<RenderImage> {
 fn visible_area(w: &Window) -> Bounds<gpui::Pixels> {
     #[cfg(target_family = "wasm")]
     {
+        if let Some(size)=space::panel_size() {return Bounds::new(Default::default(),size);}
         let frame = w.fully_visible_bounds();
         if frame.size.width > px(0.) && frame.size.height > px(0.) {
             return frame;
@@ -245,10 +250,10 @@ struct Bluefin {
     editions: [editions::Page; 2],
     previews: previews::Cache,
     selected: usize,
+    #[cfg(target_os = "tvos")]
+    tv_focus: television::Focus,
     in_menu: bool,
     menu_slot: Option<usize>,
-    #[cfg(any(target_os = "tvos", test))]
-    home_tool: Option<Entry>,
     television: bool,
     error: String,
     settings: settings::Settings,
@@ -263,6 +268,7 @@ struct Bluefin {
     podcasts: podcasts::Library,
     market_hint: markets::Hint,
     requests: requests::Directory,
+    loading: data_flow::LoadClock,
     finder: search::Finder,
     public_search: public_search::Directory,
     sing: sing::Panel,
@@ -272,13 +278,15 @@ struct Bluefin {
     shuffle: shuffle::Queue,
     frame: Option<Arc<RenderImage>>,
     release_art: std::cell::OnceCell<Option<Arc<RenderImage>>>,
-    film_posters: [std::cell::OnceCell<Arc<RenderImage>>; 4],
+    film_posters: [surface::Poster; 4],
     bunny: std::cell::LazyCell<Arc<RenderImage>>,
     sintel: std::cell::LazyCell<Arc<RenderImage>>,
     spring: std::cell::LazyCell<Arc<RenderImage>>,
+    #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
     pride: std::cell::LazyCell<Arc<RenderImage>>,
+    #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
     pride_solo: std::cell::LazyCell<Arc<RenderImage>>,
-    selection: Arc<RenderImage>,
+    selection: std::cell::LazyCell<Arc<RenderImage>>,
     materials: [std::sync::OnceLock<Arc<RenderImage>>; 2],
     appearance: Option<WindowAppearance>,
 }
@@ -353,10 +361,10 @@ impl Bluefin {
             previews: Default::default(),
             guide: Guide::default(),
             selected: 0,
+            #[cfg(target_os = "tvos")]
+            tv_focus: Default::default(),
             in_menu: false,
             menu_slot: None,
-            #[cfg(any(target_os = "tvos", test))]
-            home_tool: None,
             scroll: ScrollHandle::new(),
             rails: Default::default(),
             shelves: shelves::Layout::load(),
@@ -366,7 +374,11 @@ impl Bluefin {
             preferred_column: 0,
             feature_choice: 0,
             home: home::Home {
-                discoveries: requests::first_page(),
+                discoveries: if cfg!(all(target_family = "wasm", feature = "static-site")) {
+                    Vec::new()
+                } else {
+                    requests::first_page()
+                },
                 ..Default::default()
             },
             feature_index,
@@ -384,6 +396,7 @@ impl Bluefin {
             podcasts: Default::default(),
             market_hint: Default::default(),
             requests: Default::default(),
+            loading: Default::default(),
             finder: Default::default(),
             public_search: Default::default(),
             sing: Default::default(),
@@ -393,17 +406,19 @@ impl Bluefin {
             shuffle: Default::default(),
             frame: None,
             release_art: Default::default(),
-            film_posters: Default::default(),
+            film_posters: surface::posters(),
             bunny: std::cell::LazyCell::new(|| decode(include_bytes!("../assets/bunny.webp"))),
             sintel: std::cell::LazyCell::new(|| decode(include_bytes!("../assets/sintel.jpg"))),
             spring: std::cell::LazyCell::new(|| decode(include_bytes!("../assets/spring.jpg"))),
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
             pride: std::cell::LazyCell::new(|| {
                 decode(include_bytes!("../assets/pride-audiobook.jpg"))
             }),
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
             pride_solo: std::cell::LazyCell::new(|| {
                 decode(include_bytes!("../assets/pride-audiobook-solo.jpg"))
             }),
-            selection: decode(texture::ACCENT),
+            selection: std::cell::LazyCell::new(|| decode(texture::ACCENT)),
             materials: Default::default(),
             appearance: None,
         };
@@ -413,10 +428,6 @@ impl Bluefin {
         root
     }
     fn reset_scroll(&mut self) {
-        #[cfg(any(target_os = "tvos", test))]
-        {
-            self.home_tool = None;
-        }
         self.shuffle.focus = None;
         self.scroll = ScrollHandle::new();
         self.rails.clear();
@@ -474,7 +485,9 @@ impl Bluefin {
         self.marked = None;
         // On a touch screen, opening Search is also how people browse.
         // Enter editing only for a field tap or an explicit typing shortcut.
-        self.searching = shelf == Shelf::Search && !search_input::touch_first();
+        self.searching = shelf == Shelf::Search
+            && !cfg!(target_os = "tvos")
+            && !search_input::touch_first();
         self.reset_scroll();
     }
     fn up_folder(&mut self) {
@@ -494,6 +507,13 @@ impl Bluefin {
     }
 
     fn activate(&mut self, tile: Tile, cx: &mut Context<Self>) {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if tile.source == browser_files::CARD {
+            self.close_detail();
+            self.library_cards(&tile.id);
+            self.changed(cx);
+            return;
+        }
         if self.attached.starting() {
             return;
         }
@@ -511,7 +531,7 @@ impl Bluefin {
             .cloned()
             .unwrap_or(tile);
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
-        if tile.source == browser_files::SOURCE {
+        if tile.source == browser_files::SOURCE && tile.action != Action::Read {
             match host::Player::new(&tile) {
                 Ok(player) => {
                     self.player = Some(instance::Player::Public(player));
@@ -686,6 +706,9 @@ impl Bluefin {
             Err(e) => self.error = e,
         }
     }
+    // The browser has a library card entry before the public source toggles.
+    const FIRST_TOGGLE: usize = cfg!(all(target_family = "wasm", feature = "static-site")) as usize;
+
     fn save_sources(&mut self, next: Availability) {
         match host::save_sources(next.enabled, next.live, &next.country, &next.sources) {
             Ok(()) => self.reload(),
@@ -702,6 +725,8 @@ impl Bluefin {
             Ok(()) => {
                 self.order = order;
                 self.selected = to;
+                #[cfg(target_os = "tvos")]
+                self.tv_focus.follow_section(to);
                 self.error.clear();
             }
             Err(e) => self.error = e,
@@ -738,6 +763,7 @@ impl Bluefin {
         #[cfg(target_family = "wasm")]
         if matches!(key, "escape" | "back")
             && self.player.is_some()
+            && !self.browsing_tv()
             && self.expanded_tv()
             && let Some(v) = self.video_element()
         {
@@ -746,7 +772,11 @@ impl Bluefin {
             cx.stop_propagation();
             return;
         }
-        if let Some(p) = &self.player {
+        #[cfg(target_family="wasm")]
+        let player=self.player.as_ref().filter(|_| !self.browsing_tv());
+        #[cfg(not(target_family="wasm"))]
+        let player=self.player.as_ref();
+        if let Some(p) = player {
             match key {
                 "escape" | "back" => self.stop(w),
                 "space" | "enter" => p.toggle(),
@@ -931,6 +961,7 @@ impl Bluefin {
             self.scroll.scroll_to_item(self.selected + 1);
         } else if self.shelf == Shelf::Sources {
             let sources = markets::choices(&self.preferences.country);
+            let first = Self::FIRST_TOGGLE;
             match key {
                 "escape" | "back" | "left" if self.settings.public_from_settings => {
                     self.return_to_sources();
@@ -938,11 +969,17 @@ impl Bluefin {
                 "tab" | "escape" | "back" | "left" => self.in_menu = true,
                 "up" if self.selected == 0 => self.in_menu = true,
                 "up" => self.selected = self.selected.saturating_sub(1),
-                "down" => self.selected = (self.selected + 1).min(sources.len() + 4),
-                "right" if self.selected == 3 => self.next_market(),
+                "down" => self.selected = (self.selected + 1).min(first + sources.len() + 4),
+                "right" if self.selected == first + 3 => self.next_market(),
                 "enter" | "space" => {
                     let mut p = self.preferences.clone();
-                    match self.selected {
+                    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                    if self.selected == 0 {
+                        self.library_cards("");
+                        self.changed(cx);
+                        return;
+                    }
+                    match self.selected - first {
                         0 => p.enabled = !p.enabled,
                         1 => p.live = !p.live,
                         2 => p.country = "unselected".into(),
@@ -1072,15 +1109,17 @@ impl Bluefin {
         div()
             .id(id)
             .when(
-                self.shelf == Shelf::Sources
+                !cfg!(target_os = "tvos")
+                    && self.shelf == Shelf::Sources
                     && !self.in_menu
                     && match id {
-                        "libraries-enabled" => self.selected == 0,
-                        "live-enabled" => self.selected == 1,
-                        "country-none" => self.selected == 2,
-                        "country-us" => self.selected == 3,
+                        "library-cards" => self.selected == 0,
+                        "libraries-enabled" => self.selected == Self::FIRST_TOGGLE,
+                        "live-enabled" => self.selected == Self::FIRST_TOGGLE + 1,
+                        "country-none" => self.selected == Self::FIRST_TOGGLE + 2,
+                        "country-us" => self.selected == Self::FIRST_TOGGLE + 3,
                         "reload" => {
-                            self.selected == markets::choices(&self.preferences.country).len() + 4
+                            self.selected == Self::FIRST_TOGGLE + markets::choices(&self.preferences.country).len() + 4
                         }
                         _ => false,
                     },
@@ -1272,17 +1311,7 @@ impl Bluefin {
     }
     fn poster(&self, t: &Tile) -> Option<Arc<RenderImage>> {
         let index = surface::bundled_film(t)?;
-        let data: [&[u8]; 4] = [
-            include_bytes!("../assets/bunny-poster.webp"),
-            include_bytes!("../assets/sintel-poster.webp"),
-            include_bytes!("../assets/spring-poster.webp"),
-            include_bytes!("../assets/hitch-hiker-poster.webp"),
-        ];
-        Some(
-            self.film_posters[index]
-                .get_or_init(|| decode(data[index]))
-                .clone(),
-        )
+        Some(self.film_posters[index].image())
     }
     fn artwork(&self, t: &Tile) -> Option<Arc<RenderImage>> {
         match (t.source.as_str(), t.parent.as_deref().unwrap_or(&t.id)) {
@@ -1300,7 +1329,9 @@ impl Bluefin {
             ("blender", "sample-bunny") => Some(self.bunny.clone()),
             ("blender", "sintel") => Some(self.sintel.clone()),
             ("commons", "commons-spring") => Some(self.spring.clone()),
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
             ("librivox", "book-253") => Some(self.pride.clone()),
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
             ("librivox", "book-254") => Some(self.pride_solo.clone()),
             _ => self.previews.image(t),
         }
@@ -1400,7 +1431,7 @@ impl Bluefin {
             }))
     }
     fn more(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
-        let editing = self.editing_menu || self.television;
+        let editing = self.editing_menu || self.television && !cfg!(target_os = "tvos");
         let mut page = div().flex().flex_col().gap_2().child(
             div()
                 .flex()
@@ -1409,7 +1440,13 @@ impl Bluefin {
                 .h(px(44.))
                 .flex_none()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(
-                    if self.television {
+                    if cfg!(target_os = "tvos") {
+                        if editing {
+                            "Select an arrow to move a section"
+                        } else {
+                            "Choose a section"
+                        }
+                    } else if self.television {
                         "Use Left and Right to reorder"
                     } else if editing {
                         "Drag or use the arrows"
@@ -1417,7 +1454,7 @@ impl Bluefin {
                         "Hold and drag a tab"
                     },
                 ))
-                .when(!self.television, |d| {
+                .when(!self.television || cfg!(target_os = "tvos"), |d| {
                     d.child(
                         self.button("edit-menu", if editing { "Done" } else { "Edit" }, ink)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1502,7 +1539,8 @@ impl Bluefin {
     }
     fn sources(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.preferences;
-        let mut page = div()
+        let first = Self::FIRST_TOGGLE;
+        let page = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -1510,9 +1548,19 @@ impl Bluefin {
                 div()
                     .text_sm()
                     .child("Choose what appears in this device’s library and search."),
-            )
+            );
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let page = page.child(
+            self.button("library-cards", "Library cards", ink)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.library_cards("");
+                    this.changed(cx);
+                })),
+        );
+        let free = if first == 0 { "Public libraries" } else { "Free collections" };
+        let mut page = page
             .child(
-                self.button("libraries-enabled", "Public libraries", ink)
+                self.button("libraries-enabled", free, ink)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let mut p = this.preferences.clone();
                         p.enabled = !p.enabled;
@@ -1521,7 +1569,7 @@ impl Bluefin {
                     })),
             )
             .child(
-                self.button("live-enabled", "Free live TV & radio", ink)
+                self.button("live-enabled", if p.live { "✓ Free live TV & radio" } else { "Free live TV & radio" }, ink)
                     .on_click(cx.listener(|this, _, _, cx| {
                         let mut p = this.preferences.clone();
                         p.live = !p.live;
@@ -1598,7 +1646,7 @@ impl Bluefin {
             page = page.child(
                 div()
                     .id(("source-row", i))
-                    .when(self.selected == i + 4 && !self.in_menu, |d| {
+                    .when(!cfg!(target_os = "tvos") && self.selected == first + i + 4 && !self.in_menu, |d| {
                         d.border_2().border_color(rgb(PERIWINKLE))
                     })
                     .flex()
@@ -1693,7 +1741,7 @@ impl Bluefin {
         // The section list always has one child per Home group. Measure the
         // placeholders too so a jump in either direction uses current bounds,
         // even when the rail itself has not been painted for many frames.
-        let single_column = home && !columns;
+        let single_column = home && !columns && !cfg!(target_os = "tvos");
         let sections = self.rails.home_sections.clone();
         if single_column {
             page = page.on_children_prepainted(move |bounds, _, _| {
@@ -1801,7 +1849,7 @@ impl Bluefin {
             } else if distant {
                 row = row.h(rail.bounds().size.height);
                 0..0
-            } else if home {
+            } else if home && !cfg!(target_os = "tvos") {
                 surface::card_range(&rail, slots, ideal, stage_width, 0)
             } else {
                 surface::visible_range(&rail, slots, ideal)
@@ -1854,18 +1902,25 @@ impl Bluefin {
                         .text_color(rgb(NAVY));
                     let wide = (!book && surface::poster_title(t) && t.source == attached::SOURCE)
                         .then(|| format!("{}{}", attached::WIDE, t.id));
-                    let artwork = if let Some(key) = wide.as_ref() {
+                    let poster = surface::bundled_film(t)
+                        .filter(|_| print || t.source == "loc")
+                        .map(|index| &self.film_posters[index]);
+                    let artwork = if poster.is_some() {
+                        None
+                    } else if let Some(key) = wide.as_ref() {
                         cover = cover
                             .when_some(self.previews.visible_url(key.clone(), cx), |d, layer| {
                                 d.child(layer)
                             });
                         self.previews.image_url(key).or_else(|| self.artwork(t))
-                    } else if print {
-                        self.poster(t).or_else(|| self.artwork(t))
                     } else {
                         self.artwork(t)
                     };
-                    if let Some(art) = artwork {
+                    if let Some(poster) = poster {
+                        cover = cover
+                            .bg(rgba((PERIWINKLE << 8) | 28))
+                            .child(poster.card(17.));
+                    } else if let Some(art) = artwork {
                         cover = cover.bg(rgba((PERIWINKLE << 8) | 28));
                         if artist {
                             cover = cover
@@ -1904,7 +1959,7 @@ impl Bluefin {
                     let direct = matches!(
                         t.action,
                         Action::Play | Action::Browse | Action::Chapters | Action::Read
-                    );
+                    ) || t.source == "library-card";
                     let control = if direct {
                         div()
                             .id("shelf-info")
@@ -1947,7 +2002,8 @@ impl Bluefin {
                         );
                     }
                     let focused =
-                        !self.in_menu && self.rail_focus.as_ref().is_some_and(|f| f.matches(t));
+                        !cfg!(target_os = "tvos") && !self.in_menu
+                            && self.rail_focus.as_ref().is_some_and(|f| f.matches(t));
                     if focused {
                         cover = cover.child(
                             div()
@@ -2049,7 +2105,9 @@ impl Bluefin {
                 row = row.child(surface::spacer(remaining, ideal));
             }
             let footer = self.topic_footer(&title, near_end, ink, cx);
-            if topic && slots == 0 && !(self.in_franchise() && footer.is_none()) {
+            if topic && slots == 0 && !self.topic_failed(&title)
+                && !(self.in_franchise() && footer.is_none())
+            {
                 let h = ideal
                     * if self.shelf.cinema() || self.shelf == Shelf::Books {
                         1.46
@@ -2139,6 +2197,97 @@ impl Bluefin {
         self.attached.next();
         self.changed(cx);
     }
+    fn browse_tools(&self, label_connect: bool, ink: u32, cx: &mut Context<Self>) -> gpui::Div {
+        let mut tools = div()
+            .relative()
+            .flex_none()
+            .flex()
+            .items_center()
+            .rounded_full()
+            .p(px(3.))
+            .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 15)))
+            .when(self.preferences.glass, |d| {
+                d.child(material::navigation(1000., ink))
+            });
+        let tool = |id| {
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .min_w(px(44.))
+                .h(px(44.))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba((ink << 8) | 34)))
+                .active(|d| d.opacity(0.72))
+        };
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        {
+            tools = tools.child(tool("choose-files")
+                .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" stroke="black" stroke-width="2.5" stroke-linecap="round"/></svg>"#)
+                    .size(px(23.)).text_color(rgb(ink)))
+                .on_click(cx.listener(|this,event: &gpui::ClickEvent,_,cx|{this.add_files_at(event.position());this.changed(cx);})));
+        }
+        tools = tools
+            .child(
+                tool("search")
+                    .child(nav_icon(Shelf::Search).size(px(23.)).text_color(rgb(ink)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let scope = if this.shelf == Shelf::Sports {
+                            Some(Shelf::Sports)
+                        } else if this.shelf == Shelf::Home || this.shelf == Shelf::Search {
+                            None
+                        } else {
+                            this.world_shelf()
+                        };
+                        if this.shelf != Shelf::Search {
+                            this.browse(Shelf::Search);
+                            if let Some(shelf) = scope {
+                                this.finder.scope = search::Scope::Media(shelf);
+                            }
+                        } else {
+                            this.searching = true;
+                        }
+                        this.changed(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(22.))
+                    .mx(px(4.))
+                    .bg(rgba((ink << 8) | 61)),
+            )
+            .child(
+                tool("local-setup")
+                    .gap_2()
+                    .child(connect_icon().size(px(24.)).text_color(rgb(ink)))
+                    .when(label_connect, |d| {
+                        d.px_3().child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(15.))
+                                .child("Connect"),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_instance();
+                        this.changed(cx);
+                    })),
+            );
+        tools
+    }
+
+    fn browse_header(&self) -> bool {
+        cfg!(all(target_family = "wasm", feature = "static-site"))
+            && !self.television
+            && self.parent.is_none()
+            && self.detail.is_none()
+            && self.shelf != Shelf::Home
+    }
+
     fn home_bar(
         &self,
         stage: cinema::Stage,
@@ -2157,83 +2306,7 @@ impl Bluefin {
             0.
         };
         let mark = (1. - offset / 52.).clamp(0., 1.);
-        let mut tools = div()
-            .relative()
-            .flex()
-            .items_center()
-            .rounded_full()
-            .p(px(3.))
-            .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 15)))
-            .when(self.preferences.glass, |d| {
-                d.child(material::navigation(1000., ink))
-            });
-        let tool = |id| {
-            #[cfg(any(target_os = "tvos", test))]
-            let focused = matches!(
-                (self.home_tool, id),
-                (Some(Entry::Connect), "local-setup")
-                    | (Some(Entry::Page(Shelf::Search)), "search")
-            );
-            #[cfg(not(any(target_os = "tvos", test)))]
-            let focused = false;
-            div()
-                .when(focused, |d| {
-                    d.bg(rgba((ink << 8) | 55))
-                        .border_2()
-                        .border_color(rgb(ink))
-                })
-                .id(id)
-                .relative()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .min_w(px(44.))
-                .h(px(44.))
-                .cursor_pointer()
-                .hover(|d| d.bg(rgba((ink << 8) | 34)))
-                .active(|d| d.opacity(0.72))
-        };
-        #[cfg(all(target_family = "wasm", feature = "static-site"))]
-        {
-            tools = tools.child(tool("choose-files")
-                .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" stroke="black" stroke-width="2.5" stroke-linecap="round"/></svg>"#)
-                    .size(px(23.)).text_color(rgb(ink)))
-                .on_click(cx.listener(|this,_,_,cx|{this.add_files();this.changed(cx);})));
-        }
-        tools = tools
-            .child(
-                tool("search")
-                    .child(nav_icon(Shelf::Search).size(px(23.)).text_color(rgb(ink)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.browse(Shelf::Search);
-                        this.changed(cx);
-                    })),
-            )
-            .child(
-                div()
-                    .w(px(1.))
-                    .h(px(22.))
-                    .mx(px(4.))
-                    .bg(rgba((ink << 8) | 61)),
-            )
-            .child(
-                tool("local-setup")
-                    .gap_2()
-                    .child(connect_icon().size(px(24.)).text_color(rgb(ink)))
-                    .when(wide || stage.width >= 346. && portrait, |d| {
-                        d.px_3().child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(15.))
-                                .child("Connect"),
-                        )
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_instance();
-                        this.changed(cx);
-                    })),
-            );
+        let tools = self.browse_tools(wide || stage.width >= 346. && portrait, ink, cx);
         div()
             .flex()
             .relative()
@@ -2358,7 +2431,7 @@ impl Bluefin {
                         ),
                     );
                 }
-                let search = !top
+                let search = !top && !self.browse_header()
                     && !matches!(
                         self.shelf,
                         Shelf::Search
@@ -2398,6 +2471,7 @@ impl Bluefin {
                 } else {
                     title_row
                 };
+                if !self.browse_header() || matches!(self.shelf, Shelf::More | Shelf::Settings | Shelf::Sources) {
                 header = header.child(
                     title_row
                         .when(
@@ -2415,7 +2489,11 @@ impl Bluefin {
                         .when(search, |d| {
                             d.child(self.button("search", "", ink).on_click(cx.listener(
                                 |this, _, _, cx| {
-                                    let scope = this.world_shelf();
+                                    let scope = if this.shelf == Shelf::Sports {
+                                        Some(Shelf::Sports)
+                                    } else {
+                                        this.world_shelf()
+                                    };
                                     this.browse(Shelf::Search);
                                     if let Some(shelf) = scope {
                                         this.finder.scope = search::Scope::Media(shelf);
@@ -2425,7 +2503,11 @@ impl Bluefin {
                             )))
                         }),
                 );
+                }
             }
+        }
+        if matches!(self.shelf, Shelf::Settings | Shelf::Sources) {
+            header = header.children(self.page_progress(ink, cx));
         }
         if self.shelf == Shelf::Settings {
             if self.settings.overview() {
@@ -2519,6 +2601,22 @@ impl Bluefin {
         if self.shelf == Shelf::Podcasts && !self.my_library() && !self.podcasts.status.is_empty() {
             header = header.child(div().text_sm().child(self.podcasts.status.clone()));
         }
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if self.shelf == Shelf::Podcasts && self.parent.is_none() && self.preferences.source_enabled("podcasts")
+            && !self.my_library() && !self.query.trim().is_empty()
+        {
+            let mut directories = div().flex().flex_wrap().gap_2();
+            for (id, name, root, param) in [
+                ("pod-index", "Podcast Index ↗", "https://podcastindex.org/search", "q"),
+                ("pod-apple", "Apple Podcasts ↗", "https://podcasts.apple.com/us/search", "term"),
+            ] {
+                let mut link = url::Url::parse(root).unwrap();
+                link.query_pairs_mut().append_pair(param, self.query.trim());
+                directories = directories.child(self.button(id, name, ink)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(link.as_str()))));
+            }
+            header = header.child(directories);
+        }
         if self.shelf == Shelf::YouTube && !self.youtube.status.is_empty() {
             header = header.child(div().text_sm().child(self.youtube.status.clone()));
         }
@@ -2573,9 +2671,6 @@ impl Bluefin {
         }
         if !self.plex.error.is_empty() {
             header = header.child(div().text_sm().child(format!("Plex · {}", self.plex.error)));
-        }
-        if self.library.busy() || self.on_device.busy() {
-            header = header.child(div().text_sm().child("Loading your library…"));
         }
         if !self.on_device.error.is_empty() {
             header = header.child(self.on_device.error.clone());
@@ -2842,6 +2937,9 @@ impl Bluefin {
                     ),
             );
         }
+        if !self.attached.starting() {
+            header = header.children(self.page_progress(ink, cx));
+        }
         if !self.error.is_empty() {
             header = header.child(div().rounded_xl().p_3().bg(wash).child(self.error.clone()));
         }
@@ -2893,7 +2991,7 @@ impl Bluefin {
         // the hero, shortcuts and any messages. A data or viewport change
         // invalidates the measurement before the placeholder can be used.
         let skipped_header = viewport
-            .filter(|_| self.home_root() && !self.television)
+            .filter(|_| self.home_root() && !self.television && !cfg!(target_os = "tvos"))
             .and_then(|page| {
                 self.scroll
                     .bounds_for_item(0)
@@ -2903,11 +3001,14 @@ impl Bluefin {
             header = div().flex_none().h(bounds.size.height);
         } else {
             if let Some(first) = self.feature(&filtered) {
-                header =
-                    header.child(self.feature_card(first, stage, false, filtered.len() > 1, cx));
+                header = header.child(self.feature_card(first, stage, false, filtered.len() > 1, cx));
             }
             if self.home_root() && !self.television {
-                header = header.child(self.home_shortcuts(ink, viewport.is_some(), cx));
+                header = header.child(self.home_shortcuts(
+                    ink,
+                    viewport.is_some() && !cfg!(target_os = "tvos"),
+                    cx,
+                ));
             }
         }
         if self.shelf == Shelf::Radio && self.world_shelf().is_some() {
@@ -2933,11 +3034,12 @@ impl Bluefin {
             return self.search_shortcuts(list.child(header), stage.width, ink, cx);
         }
         if filtered.is_empty() && self.my_library() {
+            if self.library.busy() || self.on_device.busy() {
+                return list.child(header);
+            }
             let message =
                 if !self.source.is_empty() || !self.category.is_empty() || !self.query.is_empty() {
                     "No matches in your library. Try another filter."
-                } else if self.library.busy() || self.on_device.busy() {
-                    "Loading your library…"
                 } else if self.shelf == Shelf::Podcasts {
                     "Follow a show in Explore to see it here."
                 } else {
@@ -3017,7 +3119,8 @@ impl Bluefin {
         }
         let mut previous = None;
         for (index, item) in filtered.iter().enumerate() {
-            let selected = index == self.selected
+            let selected = !cfg!(target_os = "tvos")
+                && index == self.selected
                 && !self.in_menu
                 && !self.searching
                 && self.shuffle.focus.is_none()
@@ -3227,6 +3330,8 @@ impl Bluefin {
         self.guide.programs.clear();
         self.guide.error.clear();
         self.guide.loaded = true;
+        // The web station list has no right to use the directory’s EPG.
+        if cfg!(all(target_family = "wasm", feature = "static-site")) { return; }
         match host::guide() {
             Ok(p) => self.guide.pending = Some(p),
             Err(e) => self.guide.error = e,
@@ -3249,8 +3354,34 @@ impl Bluefin {
         self.detail_choice = 0;
         self.detail_scroll = ScrollHandle::new();
     }
+    fn direct_playback(&self) -> bool {
+        if !self
+            .playing
+            .as_ref()
+            .is_some_and(|t| t.screen_media() || t.shelf == Shelf::Radio)
+        {
+            return false;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            // Library playback registers the element before its first render.
+            self.video_element().as_ref().is_some_and(host::direct)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            !self.preferences.rooms.use_rooms(|| {
+                static READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *READY.get_or_init(|| {
+                    std::thread::available_parallelism().map_or(true, |n| n.get() > 2)
+                })
+            })
+        }
+    }
+
     fn playback(&mut self, w: &mut Window, moving: bool, cx: &mut Context<Self>) -> gpui::Div {
-        self.room.refresh_light(cx);
+        if !self.direct_playback() {
+            self.room.refresh_light(cx);
+        }
         #[cfg(target_family = "wasm")]
         if let Some(gallery) = &self.room.gallery {
             if gallery.open(self.room.lamp(), self.room.leds, self.room.auto_white) {
@@ -3279,7 +3410,10 @@ impl Bluefin {
             p.observe_video(cx);
         } else {
             if self.library_video.is_none()
-                && let Some(tile) = self.playing.as_ref().filter(|t| t.screen_media())
+                && let Some(tile) = self
+                    .playing
+                    .as_ref()
+                    .filter(|t| t.screen_media() || t.shelf == Shelf::Radio)
             {
                 self.library_video = host::LibraryVideo::attach(tile, cx);
             }
@@ -3291,13 +3425,27 @@ impl Bluefin {
         if !finished && !paused {
             w.request_animation_frame();
         }
+        if self.direct_playback() {
+            return self.video_stage(
+                self.playing.as_ref().unwrap(),
+                paused,
+                finished,
+                message,
+                cx,
+            );
+        }
         #[cfg(target_family = "wasm")]
         if !moving && !self.television && self.playing.as_ref().is_some_and(Tile::screen_media) {
             self.open_video_room(cx);
         }
         let tile = self.playing.as_ref().unwrap();
         if tile.shelf == Shelf::Radio {
-            return self.receiver(w, cx);
+            let fallback = self.receiver(w, cx);
+            #[cfg(target_family = "wasm")]
+            if !moving && !finished {
+                self.open_radio_room(cx);
+            }
+            return fallback;
         }
         let mut view = if tile.screen_media() && !self.television {
             let aspect = self.picture_aspect();
@@ -3413,6 +3561,8 @@ impl Render for Bluefin {
         }
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         self.browser_navigation(w, cx);
+        #[cfg(target_family="wasm")]
+        if let Some(page)=self.tv_page(w,cx){return page;}
         #[cfg(not(test))]
         // The web app only starts after passkey verification. Hydrate Home
         // from enabled Explore sources without waiting for a tap or scroll.
@@ -3422,10 +3572,19 @@ impl Render for Bluefin {
             && !self.home.online.browsing()
             && self.home.online.available(&self.preferences)
         {
-            self.more_home_picks(cx);
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            let defer = self.defer_discovery(cx);
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+            let defer = false;
+            if !defer {
+                self.more_home_picks(cx);
+            }
         }
         self.synchronize(cx);
         self.pairing_tick(w, cx);
+        self.track_loading(cx);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        self.hand_off_home();
         self.music_tick(w, cx);
         #[cfg(target_family = "wasm")]
         {
@@ -3446,7 +3605,10 @@ impl Render for Bluefin {
         if let Some(layer) = self.moving_player(w, cx) {
             return layer;
         }
-        self.scene(w, cx, Layer::Resting)
+        let scene = self.scene(w, cx, Layer::Resting);
+        #[cfg(target_os = "tvos")]
+        let scene = scene.child(self.focus_overlay(w));
+        scene
     }
 }
 
@@ -3470,6 +3632,8 @@ impl Bluefin {
     fn scene(&mut self, w: &mut Window, cx: &mut Context<Self>, layer: Layer) -> gpui::Div {
         let behind = layer == Layer::Backdrop;
         let playing = self.player.is_some() && !behind;
+        #[cfg(target_family="wasm")]
+        let playing = playing && !self.browsing_tv();
         let dark = matches!(
             self.appearance.unwrap_or_else(|| w.appearance()),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -3481,7 +3645,10 @@ impl Bluefin {
         };
         let area = visible_area(w);
         let size = area.size;
-        let bottom = w.viewport_size().height - area.bottom();
+        let viewport = w.viewport_size();
+        #[cfg(target_family="wasm")]
+        let viewport = space::panel_size().unwrap_or(viewport);
+        let bottom = viewport.height - area.bottom();
         let mut nav = Layout::new(
             &self.order,
             size.width.into(),
@@ -3540,7 +3707,7 @@ impl Bluefin {
             .text_color(rgb(ink))
             .gap_3()
             .pl(padding + area.origin.x)
-            .pr(padding + w.viewport_size().width - area.right())
+            .pr(padding + viewport.width - area.right())
             .when(!floating, |d| {
                 d.pt(padding + area.origin.y).pb(padding + bottom)
             })
@@ -3556,6 +3723,9 @@ impl Bluefin {
         };
         if playing {
             let playback = self.playback(w, layer == Layer::Card, cx);
+            if self.direct_playback() {
+                return root.relative().bg(rgb(0x020609)).child(playback);
+            }
             #[cfg(target_family = "wasm")]
             if self.playing.as_ref().is_some_and(Tile::screen_media)
                 && !self.television
@@ -3632,7 +3802,13 @@ impl Bluefin {
             && size.height < px(540.)
             && search_input::touch_first();
         let tabs = !expanded_guide && !keyboard;
-        let mini_bottom = bottom + padding + px(if tabs { player_layout::NAV_CLEARANCE } else { 0. });
+        let mini_bottom = bottom
+            + padding
+            + px(if tabs {
+                player_layout::NAV_CLEARANCE
+            } else {
+                0.
+            });
         let mini_inset = floating.then_some((if bleed { padding } else { px(0.) }, mini_bottom));
         let trailing = mini_bottom
             + px(if self.music.docked() || (behind && !self.television) {
@@ -3642,9 +3818,11 @@ impl Bluefin {
             } else {
                 0.
             });
-        let scroll_insets = floating.then_some((padding + area.origin.y, trailing));
+        let toolbar = self.browse_header();
+        let top_inset = if floating { padding + area.origin.y } else { px(0.) };
+        let scroll_insets = floating.then_some((if toolbar { px(0.) } else { top_inset }, trailing));
         if floating && floating_guide {
-            stage.guide_insets = Some(((padding + area.origin.y).into(), trailing.into()));
+            stage.guide_insets = Some((if toolbar && !expanded_guide { 0. } else { top_inset.into() }, trailing.into()));
         }
         if expanded_guide {
             let guide = self.guide_view(stage, ink, cx).into_any_element();
@@ -3681,7 +3859,26 @@ impl Bluefin {
             )
             .into_any_element()
         };
-        let page = if floating
+        // One stationary action group across all main sections, outside
+        // the scroll viewport and below any safe-area or browser inset.
+        let page = if toolbar {
+            let x = if bleed { padding + px(8.) } else { px(8.) };
+            let title = match self.shelf {
+                Shelf::Guide => "Live TV",
+                Shelf::Live => "Explore",
+                Shelf::More | Shelf::Settings | Shelf::Sources => "",
+                _ => self.shelf.title(),
+            };
+            div().flex().flex_col().flex_1().min_h_0().min_w_0()
+                .pt(top_inset)
+                .child(div().flex().flex_none().items_center().gap_2().mx(x).mb_2()
+                    .child(div().flex_1().min_w_0().truncate()
+                        .text_size(px(if compact { 24. } else { 30. }))
+                        .font_weight(FontWeight::BOLD).child(title))
+                    .child(self.browse_tools(stage.width >= 710., ink, cx)))
+                .child(page)
+                .into_any_element()
+        } else if floating
             && self.shelf == Shelf::Home
             && self.detail.is_none()
             && self.parent.is_none()
@@ -3727,6 +3924,14 @@ impl Bluefin {
         } else {
             self.with_mini_player(page, mini_inset, w, cx)
         };
+        self.library.load_visible_art(cx);
+        self.on_device.load_visible_art(cx);
+        if self.player.is_none() && self.detail.is_none() && self.parent.is_none()
+            && !self.searching && !self.attached.loading_page()
+        {
+            self.library.prepare_tabs(self.preferences.live || cfg!(all(target_family = "wasm", feature = "static-site")), cx);
+            self.on_device.prepare_tabs(self.preferences.live || cfg!(all(target_family = "wasm", feature = "static-site")), cx);
+        }
         let change = (
             self.shelf,
             self.settings.title(),
@@ -3785,7 +3990,7 @@ impl Bluefin {
         root.when(shade > 0, |d| {
             d.child(div().absolute().inset_0().bg(rgba((canvas << 8) | shade)))
         })
-        .when(self.attached.starting(), |d| {
+        .when(self.attached.starting() && self.loading.elapsed() >= 0.8, |d| {
             d.child(
                 div()
                     .absolute()
@@ -3802,7 +4007,8 @@ impl Bluefin {
                             .px_5()
                             .py_3()
                             .font_weight(FontWeight::BOLD)
-                            .child("Starting playback…"),
+                            .w(px(262.))
+                            .children(self.page_progress(NAVY, cx)),
                     ),
             )
         })

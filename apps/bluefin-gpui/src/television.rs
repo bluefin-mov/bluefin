@@ -1,4 +1,7 @@
 use super::*;
+mod focus;
+use focus::Dispatch;
+pub(crate) use focus::Focus;
 use gpui::{Application, ApplicationHandle, Keystroke, WindowHandle};
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -56,58 +59,74 @@ pub extern "C" fn bluefin_gpui_press(code: i32) -> bool {
             return false;
         };
         app.update(|cx| {
-            window
-                .update(cx, |bluefin, w, cx| {
-                    if bluefin.remote_home_tool(key) {
-                        bluefin.changed(cx);
-                        return true;
+            cx.update_window(window.into(), |root, w, cx| {
+                let Ok(root) = root.downcast::<Bluefin>() else {
+                    return false;
+                };
+                let dispatch = root.update(cx, |ui, cx| ui.remote(key, w, cx));
+                match dispatch {
+                    Dispatch::Exit => return false,
+                    Dispatch::Activate(control) => control.activate(w, cx),
+                    Dispatch::Key => {
+                        let Ok(keystroke) = Keystroke::parse(key) else {
+                            return false;
+                        };
+                        root.update(cx, |ui, cx| {
+                            ui.key(
+                                &KeyDownEvent {
+                                    keystroke,
+                                    is_held: false,
+                                    prefer_character_input: false,
+                                },
+                                w,
+                                cx,
+                            )
+                        });
                     }
-                    if code == 5
-                        && bluefin.in_menu
-                        && !bluefin.searching
-                        && bluefin.reader.is_none()
-                        && bluefin.detail.is_none()
-                        && bluefin.player.is_none()
-                    {
-                        return false;
-                    }
-                    let Ok(keystroke) = Keystroke::parse(key) else {
-                        return false;
-                    };
-                    let event = KeyDownEvent {
-                        keystroke,
-                        is_held: false,
-                        prefer_character_input: false,
-                    };
-                    let editing = bluefin.searching;
-                    let old = bluefin.shelf;
-                    if code == 6
-                        && matches!(
-                            old,
-                            Shelf::Search
-                                | Shelf::YouTube
-                                | Shelf::Podcasts
-                                | Shelf::Books
-                                | Shelf::Audiobooks
-                        )
-                        && !bluefin.in_menu
-                        && bluefin.player.is_none()
-                        && bluefin.detail.is_none()
-                    {
-                        bluefin.searching = true;
-                    } else {
-                        bluefin.key(&event, w, cx);
-                    }
-                    if !editing && bluefin.searching && !present_input(bluefin) {
-                        if bluefin.shelf == Shelf::Settings {
-                            bluefin.finish_field(false);
+                    Dispatch::Handled => {}
+                }
+                root.update(cx, |ui, cx| {
+                    if ui.searching && !present_input(ui) {
+                        if ui.shelf == Shelf::Settings {
+                            ui.finish_field(false);
                         }
-                        bluefin.searching = false;
+                        ui.searching = false;
                     }
-                    cx.notify();
-                    true
+                    if matches!(key, "i" | "space" | "enter") {
+                        ui.changed(cx);
+                    } else {
+                        cx.notify();
+                    }
+                });
+                true
+            })
+            .unwrap_or(false)
+        })
+    })
+}
+
+// Only requested by the debug UI test host. Never export media or field text.
+#[unsafe(no_mangle)]
+pub extern "C" fn bluefin_gpui_focus(buffer: *mut u8, capacity: usize) -> usize {
+    APPLICATION.with_borrow(|app| {
+        let Some(app) = app else { return 0 };
+        let Some(window) = WINDOW.with_borrow(|w| *w) else {
+            return 0;
+        };
+        app.update(|cx| {
+            window
+                .update(cx, |ui, _, _| {
+                    let value = ui.tv_focus.description(ui);
+                    if value.len() > capacity || buffer.is_null() {
+                        return 0;
+                    }
+                    // The Swift caller lends a writable buffer of capacity bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(value.as_ptr(), buffer, value.len());
+                    }
+                    value.len()
                 })
-                .unwrap_or(false)
+                .unwrap_or(0)
         })
     })
 }
@@ -197,6 +216,7 @@ pub extern "C" fn bluefin_gpui_refresh(reset: bool) {
                 if reset {
                     ui.attached = Default::default();
                     ui.previews = Default::default();
+                    ui.tv_focus = Default::default();
                     ui.browse(Shelf::Home);
                     ui.in_menu = true;
                 } else {
@@ -245,6 +265,9 @@ pub unsafe extern "C" fn bluefin_gpui_input(raw: *const std::ffi::c_char) {
                 } else {
                     ui.searching = false;
                     ui.marked = None;
+                    if text.is_some() && ui.parent.is_none() {
+                        ui.submit_search(cx);
+                    }
                 }
                 ui.changed(cx);
             });

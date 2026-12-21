@@ -389,6 +389,14 @@ impl Bluefin {
         self.slide = Default::default();
         if let (Some(player), Some(tile)) = (self.player.take(), self.playing.take()) {
             self.sing.monitor.stop();
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            if crate::host::docked(true) {
+                // There is no usable decoder to keep in the mini player.
+                self.library_video = None;
+                self.music = Default::default();
+                self.shuffle = Default::default();
+                return;
+            }
             self.music.info = false;
             self.music.focus = None;
             #[cfg(not(target_os = "tvos"))]
@@ -443,6 +451,8 @@ impl Bluefin {
     }
     fn expand_music(&mut self) {
         if let Some(dock) = self.music.dock.take() {
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            crate::host::docked(false);
             self.player = Some(dock.player);
             self.playing = Some(dock.tile);
             self.shuffle = dock.shuffle;

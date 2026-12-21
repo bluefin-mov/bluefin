@@ -218,7 +218,7 @@ impl Panel {
             rows.push(Row::text("Connected catalog", "Sign in to check access"));
             rows.push(Row::text(
                 "Requests",
-                "Connect a library with Seerr enabled",
+                if cfg!(all(target_family = "wasm", feature = "static-site")) { "Link a library with a request service" } else { "Connect a library with Seerr enabled" },
             ));
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             rows.push(Row::action(
@@ -254,7 +254,7 @@ impl Panel {
             "",
         ));
         rows.push(Row::text(
-            "Your library handles approvals. Configure optional Radarr and Sonarr services in Seerr.",
+            if cfg!(all(target_family = "wasm", feature = "static-site")) { "The connected library handles approvals and downloads." } else { "Your library handles approvals. Configure optional Radarr and Sonarr services in Seerr." },
             "",
         ));
         #[cfg(any(
@@ -284,7 +284,7 @@ impl Panel {
                 Op::Connection(Action::Dashboard),
             ));
         } else {
-            rows.push(Row::text("Set up Seerr on Bluefin desktop or the library’s web dashboard. Sign in as an administrator and open Search & requests.", ""));
+            rows.push(Row::text(if cfg!(all(target_family = "wasm", feature = "static-site")) { "Manage the service on your linked library, or add a request website in Sources." } else { "Set up Seerr on Bluefin desktop or the library’s web dashboard. Sign in as an administrator and open Search & requests." }, ""));
         }
     }
 }

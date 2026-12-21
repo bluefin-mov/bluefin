@@ -368,6 +368,42 @@ fn best(w: f32, h: f32) -> usize {
 }
 impl Bluefin {
     #[cfg(target_family = "wasm")]
+    pub(super) fn receiver_dials(&self) -> [f32; 2] {
+        let position = self.playing.as_ref().map_or(0.5, |tile| {
+            let preset = self.tuner.position(&tile.id) as f32
+                / self.tuner.bank.len().saturating_sub(1).max(1) as f32;
+            match tuning_value(&tile.title, &tile.category) {
+                Some((n, "FM")) if n >= 88. => (n - 88.) / 20.,
+                Some((n, "AM")) => {
+                    let points = [530., 600., 700., 850., 1000., 1200., 1400., 1700.];
+                    let i = points.partition_point(|&p| p < n).clamp(1, 7);
+                    (165.
+                        + 117. * (i - 1) as f32
+                        + 117. * ((n - points[i - 1]) / (points[i] - points[i - 1])).clamp(0., 1.)
+                        - 36.)
+                        / 1080.
+                }
+                _ => preset,
+            }
+        });
+        [position.clamp(0., 1.), self.tuner.volume.unwrap_or(1.)]
+    }
+    #[cfg(target_family = "wasm")]
+    pub(super) fn step_station(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(tile) = self.playing.as_ref().filter(|t| t.shelf == Shelf::Radio) else {
+            return;
+        };
+        let mut bank = self.tuner.bank.clone();
+        if !bank.iter().any(|t| t.id == tile.id) {
+            bank = self.radio_presets(&tile.category);
+        }
+        let Some(i) = bank.iter().position(|t| t.id == tile.id) else {
+            return;
+        };
+        let next = (i as isize + step).rem_euclid(bank.len() as isize) as usize;
+        self.tune(bank[next].clone(), cx);
+    }
+    #[cfg(target_family = "wasm")]
     pub(super) fn room_volume(&mut self, delta: f32) {
         self.radio_volume(self.tuner.volume.unwrap_or(1.) + delta);
     }
@@ -844,22 +880,13 @@ impl Bluefin {
         }
         if geometry(style) != 3 || !self.room.meters {
             let center = (face.knobs[0].0 + face.knobs[1].0) / 2.;
+            let width = 72. * scale;
             body = body.child(
                 div()
                     .absolute()
-                    .text_center()
-                    .text_size(px((16. * scale).clamp(10., 26.)))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(0xffe9c6))
-                    .left(px((center - 54.) * scale))
-                    .w(px(108. * scale))
-                    .top(px((face.knobs[0].1 - 12.) * scale))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(fin((12. * scale).clamp(8., 21.), SILVER))
-                    .child("bluefin"),
+                    .left(px(center * scale - width * 0.5))
+                    .top(px((face.knobs[0].1 - 9.6) * scale))
+                    .child(cabinets::badge(width)),
             );
         }
         body.child(

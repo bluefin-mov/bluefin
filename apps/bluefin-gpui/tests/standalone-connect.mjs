@@ -12,17 +12,20 @@ const reader = require('zxing-wasm/reader')
 reader.prepareZXingModule({overrides:{wasmBinary:readFileSync(require.resolve('zxing-wasm/reader/zxing_reader.wasm'))}})
 const origin = 'https://bluefin.mov'
 const live = process.argv[2] === '--live'
-const site = live ? null : resolve(process.argv[2])
-const short = process.argv.includes('--short')
-const upload = process.argv.includes('--image')
+let site = live ? null : resolve(process.argv[2])
+const nearby = process.argv.includes('--nearby')
+const short = nearby || process.argv.includes('--short')
+const photo = process.argv.includes('--photo')
+const upload = photo || process.argv.includes('--image')
 const textFile = process.argv.includes('--file')
 const typing = process.argv.includes('--type')
 const paste = process.argv.includes('--paste')
 const manual = process.argv.includes('--manual')
-// A manual code first has to resolve the invitation at the issuer. The
-// full QR can be saved even if the issuing page has already gone away.
-const resume = process.argv.includes('--resume')
-assert(!(resume && manual), 'Run --resume with the self-contained QR')
+// The recipient can save a private code or a QR while the issuer is away.
+const replaceSaved = process.argv.includes('--replace-saved')
+const restartRecipient = replaceSaved || process.argv.includes('--restart-recipient')
+const resume = restartRecipient || process.argv.includes('--resume')
+
 const headers = {}
 if (site) for (const rule of readFileSync(join(site,'_headers'),'utf8').split('\n').slice(1)) {
   if (!rule.startsWith('  ')) break
@@ -46,8 +49,8 @@ const browser = await chromium.launch({headless:true,env:isolated,args:[
   ...(live && process.env.BLUEFIN_EDGE_IP ? ['--host-resolver-rules=MAP bluefin.mov '+process.env.BLUEFIN_EDGE_IP] : [])
 ]})
 let failures = 0
-const relay = new Set(['use1-1.relay.n0.iroh.link.', 'usw1-1.relay.n0.iroh.link.'])
-async function fresh(link = '') {
+const relay = new Set(['use1-1.relay.n0.iroh.link', 'usw1-1.relay.n0.iroh.link'])
+async function fresh(link = '', nearbyCode) {
   const ctx = await browser.newContext({serviceWorkers:'block',viewport:{width:390,height:844},isMobile:true,hasTouch:true,colorScheme:'dark'})
   if (clipboard) await ctx.grantPermissions(['clipboard-read','clipboard-write'],{origin})
   await ctx.route('**/*', async route=>{
@@ -63,6 +66,24 @@ async function fresh(link = '') {
     if (!existsSync(join(site,file))) return route.abort()
     return route.fulfill({path:join(site,file),headers,contentType:mime[extname(file)] || 'application/octet-stream'})
   })
+  if (nearbyCode) await ctx.addInitScript(code=>{
+    // Only the OS picker and GATT read are substituted. The locator and
+    // matching connection come from the live peer.
+    Object.defineProperty(navigator,'bluetooth',{value:{async requestDevice({filters}) {
+      const gatt={
+        async connect(){return gatt},
+        async getPrimaryService(id){
+          if(id!==filters[0].services[0] || id!=='3f651383-d533-4de7-9fe2-8047ea85866f') throw Error()
+          return {async getCharacteristic(uuid){
+            if(uuid!=='7fbbbbbd-957e-4136-950c-cd3fea359972') throw Error()
+            return {async readValue(){return new DataView(new TextEncoder().encode(code.replace('-','')).buffer)}}
+          }}
+        },
+        disconnect(){window.disconnected=true}
+      }
+      return {gatt}
+    }}})
+  },nearbyCode)
   const page = await ctx.newPage()
   const cdp = await ctx.newCDPSession(page)
   await cdp.send('WebAuthn.enable')
@@ -182,11 +203,12 @@ async function run() {
     return
   }
   const code = await a.locator('#pair-code').inputValue()
-  assert(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code),'Missing short code')
+  assert(/^[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(code),'Missing short code')
   if (process.env.BLUEFIN_QA_CAPTURE) {
     // Paint opaque placeholders over secret pixels before exporting a QA image.
-    await a.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'share-redacted.png'),mask:[a.locator('#pair-qr'),a.locator('#pair-code')],maskColor:'#8189a4'})
+    await a.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'share-redacted.png'),mask:[a.locator('#pair-qr'),a.locator('#pair-code'),a.locator('#pair-long'),a.locator('#pair-link')],maskColor:'#8189a4'})
   }
+  assert(await a.locator('#pair-code').isVisible() && !(await a.locator('#pair-long').isVisible()))
   await a.locator('#pair-code').tap()
   assert(await a.locator('#pair-code').evaluate(e=>e.selectionStart===0 && e.selectionEnd===e.value.length),'Code cannot be selected')
   if (clipboard) await a.evaluate(()=>navigator.clipboard.writeText('disposable-test'))
@@ -202,8 +224,9 @@ async function run() {
     await a.waitForFunction(()=>!!globalThis.copyForTest,null,{timeout:3000})
     return a.evaluate(()=>{const x=globalThis.copyForTest;delete globalThis.copyForTest;return x})
   }
-  assert(await copy('copy') === code, 'Copy short code differs')
-  assert(await copy('copy-link') === link, 'Copy link differs from decoded image')
+  assert(await copy('copy-code') === code, 'Copy short code differs')
+  const handoff = await copy('copy')
+  assert(handoff === link, 'Copy for Bluefin differs from decoded image')
   console.log('Selected and copied short code and full link')
   let copied
   if (manual) {
@@ -221,6 +244,22 @@ async function run() {
     const parsed=await reader.readBarcodes(new Uint8Array(buffer),{tryHarder:true})
     assert(parsed.some(r=>r.text===link),'Saved PNG has a different code')
     console.log('Saved image decoded and matched the on-screen invitation')
+    if (photo) {
+      // A phone photo exceeds the raw decoder's pixel budget, even as a
+      // small JPEG. Include rotation and margins around the complete symbol.
+      buffer=Buffer.from(await a.locator('#pair-qr').evaluate(img=>{
+        const canvas=document.createElement('canvas')
+        canvas.width=4032
+        canvas.height=3024
+        const ctx=canvas.getContext('2d')
+        ctx.fillStyle='#243343'
+        ctx.fillRect(0,0,4032,3024)
+        ctx.translate(2016,1512)
+        ctx.rotate(.065)
+        ctx.drawImage(img,-980,-980,1960,1960)
+        return canvas.toDataURL('image/jpeg',.95).split(',')[1]
+      }),'base64')
+    }
     if (process.argv.includes('--screenshot')) {
       // Pass the complete screen through the same local chooser, in memory.
       buffer = await a.screenshot()
@@ -237,12 +276,16 @@ async function run() {
     assert(buffer.toString()===link,'Saved file differs from QR')
   }
   if (resume) await a.goto('about:blank')
-  const b = await fresh(short || manual || upload || textFile || paste ? '' : link.slice(origin.length+1))
+  const b = await fresh(short || manual || upload || textFile || paste ? '' : link.slice(origin.length+1),nearby ? code : undefined)
   if (short || manual || upload || textFile || paste) {
     await b.touchscreen.tap(307,29)
     const entry=b.locator('#pair-entry')
     await entry.waitFor({timeout:6000})
+    assert.equal(await entry.getAttribute('placeholder'),'XXX-XXX')
     await entry.tap()
+    await b.keyboard.type('a!b-c--12_345')
+    assert.equal(await entry.inputValue(),'ABC-123')
+    await entry.fill('')
     await b.keyboard.type('000')
     await b.keyboard.press('Enter')
     await b.locator('#pair-message.problem').waitFor({timeout:3000})
@@ -250,7 +293,7 @@ async function run() {
     if (textFile) {
       await b.locator('#pair-image').setInputFiles({name:'invitation.txt',mimeType:'text/plain',buffer})
       await b.waitForFunction(()=>!!document.querySelector('#pair-entry').value)
-      assert((await entry.inputValue())===link && !(await state(b)).pending,'File import needs explicit consent')
+      assert((await entry.inputValue())===code && !(await state(b)).pending,'File import needs explicit consent')
       await b.locator('#pair-submit').tap()
     } else if (upload) {
       const open=async bytes=>{
@@ -260,17 +303,31 @@ async function run() {
       }
       await open(Buffer.from('invalid'))
       await b.waitForFunction(()=>document.querySelector('#pair-message')?.textContent.includes('No current'))
-      await open(buffer)
+      if (photo) {
+        assert.equal(await b.locator('#pair-photo').getAttribute('capture'),'environment')
+        await b.locator('#pair-photo').setInputFiles({name:'photo.jpg',mimeType:'image/jpeg',buffer})
+      } else await open(buffer)
       await b.locator('#pair-accept').waitFor({timeout:4500})
       assert(!(await state(b)).pending,'Import must not connect automatically')
       console.log('Invalid image rejected, valid file opened locally, explicit Connect required')
       await b.locator('#pair-accept').tap()
     } else {
-      const value=short?code:manual?copied:link
-      if (typing || manual) {
+      const value=short?code:manual?copied:handoff
+      if (nearby) {
+        await b.locator('#pair-nearby').tap()
+        await b.waitForFunction(()=>window.disconnected)
+        assert((await entry.inputValue())===code && !(await state(b)).pending,'Discovery must not grant access')
+        await b.locator('#pair-submit').tap()
+      } else if (typing || manual) {
         await entry.tap()
-        await b.keyboard.type(value.toLowerCase(),{delay:36})
-        await b.keyboard.press('Enter')
+        if (manual) {
+          await b.evaluate(v => Object.defineProperty(navigator,'clipboard',{value:{async readText(){return v}}}),value)
+          await b.locator('#pair-paste').tap()
+        } else {
+          await b.keyboard.type(value.replace('-','').toLowerCase(),{delay:36})
+          assert.equal(await entry.inputValue(),value)
+        }
+        await b.locator('#pair-submit').tap()
       } else {
         if (clipboard) {
           await b.evaluate(v=>navigator.clipboard.writeText(v),value)
@@ -282,10 +339,12 @@ async function run() {
         } else await b.locator('#pair-paste').tap()
         await b.waitForFunction(()=>!!document.querySelector('#pair-entry').value || !!document.querySelector('#pair-note').textContent,null,{timeout:3500})
         assert(!!(await entry.inputValue()),'Clipboard paste did not provide a value')
-        assert(await entry.inputValue()===value,'Paste differs')
+        assert(await entry.inputValue()===code,'Pasted invitation must display only its six-character code')
+        if (!short) assert(await b.locator('#pair-note').textContent().then(s=>s.includes('Private invitation')))
+        await entry.focus()
         await b.locator('#pair-submit').tap()
       }
-      console.log(typing||manual?'Typed using keyboard':shortcut?'Pasted using keyboard':'Pasted using Paste',short?'short code':manual?'long code':'link')
+      console.log(nearby?'Read mock GATT':typing||manual?'Typed using keyboard':shortcut?'Pasted using keyboard':'Pasted using Paste',short?'short code':manual?'long code':'link')
       if(short) {
         const both=async()=>Promise.all([a,b].map(p=>p.locator('#pair-digits').innerText({timeout:32000})))
         await Promise.all([a,b].map(p=>p.locator('#pair-yes').waitFor({timeout:28000})))
@@ -312,6 +371,67 @@ async function run() {
     const saved = await Promise.race([state(b), wait(1500).then(()=>null)])
     assert(saved?.pending && !saved.paired && !saved.libraries, 'Cannot read the saved request while issuer is closed')
     console.log('Pending request readable while issuer is closed')
+    await b.locator('#pair-refresh').tap()
+    await b.waitForFunction(()=>document.querySelector('#pair-check-result').textContent.length>0,null,{timeout:3000})
+    if (process.argv.includes('--cancel-saved')) {
+      await b.locator('#pair-clear').tap()
+      await b.locator('#pair-show').waitFor({timeout:7000})
+      assert(!(await state(b)).pending)
+      console.log('Check connection acknowledged, saved lookup cancelled')
+      return
+    }
+    if (restartRecipient) {
+      await b.goto('about:blank')
+      // Keep the recipient's real encrypted vault through a web release.
+      if (!live && process.env.BLUEFIN_UPGRADE_SITE) site = resolve(process.env.BLUEFIN_UPGRADE_SITE)
+      await b.goto(origin+'/')
+      await unlock(b)
+      const restored = await state(b)
+      assert(restored.pending && !restored.paired, 'Receiver lost the saved code on restart')
+      console.log('Recipient recovered the request at Home without re-entering it')
+    }
+    if (replaceSaved) {
+      const openPending = async (fromSettings = false) => {
+        // The X returns to Settings. Its first row reopens Connect.
+        if (fromSettings) await b.touchscreen.tap(114,104)
+        else await b.touchscreen.tap(307,29)
+        await b.locator('#pair-refresh').waitFor({timeout:7000})
+        await b.locator('#pair-clear').waitFor({timeout:3500})
+      }
+      await openPending()
+      await b.locator('#pair-close').tap()
+      await b.locator('#connect-dialog').waitFor({state:'hidden',timeout:3000})
+      assert((await state(b)).pending, 'Close must not discard an invitation')
+      await openPending(true)
+      await b.locator('#pair-refresh').tap()
+      const start = Date.now()
+      await b.locator('#pair-clear').tap()
+      await b.locator('#pair-entry').waitFor({timeout:5000})
+      assert(!(await state(b)).pending && !(await b.locator('#pair-entry').inputValue()))
+      console.log('Cancelled the restored attempt during a connection check in',Date.now()-start,'ms')
+      await b.reload()
+      await unlock(b)
+      assert(!(await state(b)).pending, 'Cancelled request returned on reload')
+      const c = await fresh()
+      await c.touchscreen.tap(307,29)
+      await c.locator('#pair-show').tap()
+      await c.locator('#pair-qr[src]').waitFor({timeout:5000})
+      const nextLink = await c.locator('#pair-link').inputValue()
+      assert(nextLink && nextLink !== link)
+      await b.touchscreen.tap(307,29)
+      await b.evaluate(value=>navigator.clipboard.writeText(value),nextLink)
+      await b.locator('#pair-paste').tap()
+      await b.waitForFunction(()=>document.querySelector('#pair-entry').value.length === 7)
+      await b.locator('#pair-submit').tap()
+      for (const p of [b,c]) {
+        await p.locator('#pair-done').waitFor({timeout:35000})
+        const linked = await state(p)
+        assert(linked.paired === 1 && !linked.pending && !linked.issuing)
+      }
+      assert.equal(failures,0)
+      console.log('Cancelled request stayed gone. A different invitation paired both profiles.')
+      return
+    }
     await a.goto(origin+'/')
     await unlock(a)
     console.log('Reopened the issuing profile to Home without revisiting Connect')
@@ -321,14 +441,14 @@ async function run() {
     const rows = await Promise.all([state(a),state(b)]).catch(()=>[])
     if (rows.length===2 && rows.every(r=>r.paired===1 && !r.pending && !r.issuing && !r.libraries)) {
       assert.equal(failures,0)
-      for (const page of (resume ? [b] : [a,b])) {
+      for (const page of (restartRecipient ? [] : resume ? [b] : [a,b])) {
         await page.locator('#pair-done').waitFor({timeout:5500})
         assert.equal(await page.locator('#pair-message').innerText(),'Device linked.')
         if (process.env.BLUEFIN_QA_CAPTURE && page === b) await page.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'linked.png')})
         await page.locator('#pair-done').tap()
         await page.locator('#connect-dialog').waitFor({state:'hidden'})
       }
-      console.log('Link confirmation and Done verified')
+      if (!restartRecipient) console.log('Link confirmation and Done verified')
       if (process.argv.includes('--manage')) {
         await b.reload()
         await unlock(b)

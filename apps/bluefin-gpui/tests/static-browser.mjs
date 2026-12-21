@@ -21,8 +21,11 @@ assert.match(headers['Cache-Control'], /\bno-transform\b/)
 assert.match(headers['Content-Security-Policy'], /script-src 'self' 'wasm-unsafe-eval';/)
 const origin = 'https://bluefin.mov'
 const mime = { '.woff2': 'font/woff2', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.js': 'text/javascript', '.html': 'text/html', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' }
+// The optional upload test needs a hardware-backed queue and a playing clip.
+const roomFrames = process.env.BLUEFIN_TEST_ROOM_FRAMES === '1'
+if (roomFrames) assert(process.env.BLUEFIN_TEST_WEBM, 'Set BLUEFIN_TEST_WEBM to a long, low-fps clip')
 const browser = await chromium.launch({ args: [
-  '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader','--enable-webgl',
+  '--enable-unsafe-swiftshader','--use-gl=angle',roomFrames ? '--use-angle=vulkan' : '--use-angle=swiftshader','--enable-webgl',
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
 ] })
 try {
@@ -36,10 +39,21 @@ try {
     hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true, hasPrf: true, hasHmacSecret: true
   } })
   const invalid = [], received = [], external = new Set(), errors = [], topics = new Set()
+  const policy = JSON.parse(readFileSync(join(root,'mesh-policy.json'),'utf8'))
+  const permitted = new Set(policy.relays.flatMap(value => {
+    const url = new URL(value)
+    return [url.origin, url.origin.replace(/\.$/,'')]
+  }))
+  let recoveringLibrary = false
   await ctx.route('**/*', async route => {
     const request = route.request()
     const url = new URL(request.url())
     if (url.origin !== origin) {
+      // Discovery may use only configured relay probes after an explicit
+      // existing-passkey login. Reject credentials, query strings or bodies.
+      if (recoveringLibrary && permitted.has(url.origin) && url.pathname === '/ping' &&
+          !url.search && !request.headers().authorization && !request.headers().cookie &&
+          request.method() === 'GET' && !request.postData()) return route.abort()
       const kind = await homeRead(request)
       if (kind) topics.add(kind)
       else external.add(url.hostname)
@@ -129,7 +143,11 @@ try {
     assert(await page.locator('#privacy').isVisible())
     await page.keyboard.press('Escape')
     const file = process.env.BLUEFIN_TEST_WEBM
-    const localPlayback = async (trigger) => {
+    const localPlayback = async (trigger, direct) => {
+      // Exercise both explicit routes on the same hardware, including
+      // machines where the automatic policy detects software rendering.
+      await page.evaluate(mode => bluefinPreferences.setItem('bluefin.gpui.rooms', mode), direct ? 'off' : 'on')
+      const mark = received.length
       const choice = page.waitForEvent('filechooser', {timeout:5000})
       await trigger()
       await (await choice).setFiles(file)
@@ -139,8 +157,112 @@ try {
       const clip = page.locator('video[src^="blob:"]').first()
       await page.waitForFunction(() => [...document.querySelectorAll('video')].some(v =>
         v.src.startsWith('blob:') && v.videoWidth && v.currentTime > 0.1))
+      if (direct) {
+        if (await page.evaluate(() => !!document.fullscreenElement)) await page.evaluate(() => document.exitFullscreen())
+        await page.waitForFunction(() => document.querySelector('video[data-bluefin-direct]')?.currentTime > 0.4)
+        assert(await clip.evaluate(v => v.controls))
+        assert.equal(await page.locator('#bf-room').count(), 0)
+        assert(!received.slice(mark).some(path => /(?:furnishings|fixtures|lunar|heritage|bay)\.bin$/.test(path)))
+        await page.touchscreen.tap(36, 32)
+        await page.waitForFunction(() => !document.querySelector('video[src^="blob:"]'))
+        await page.waitForTimeout(450)
+        return
+      }
       await page.waitForSelector('#bf-room[data-ready]', {timeout:45000})
       const decoder = await clip.elementHandle()
+      if (roomFrames) {
+        const counts = await decoder.evaluate(async video => {
+          const canvas = document.querySelector('#bf-room canvas')
+          const queue = GPUQueue.prototype
+          const copy = queue.copyExternalImageToTexture
+          let uploads = 0, pictures = 0, draws = 0
+          let smallest = Infinity
+          const picture = () => {
+            pictures++
+            id = video.requestVideoFrameCallback(picture)
+          }
+          let id = video.requestVideoFrameCallback(picture)
+          queue.copyExternalImageToTexture = function(source, ...args) {
+            if (source.source === video) uploads++
+            return copy.call(this, source, ...args)
+          }
+          try {
+            const start = performance.now()
+            while (performance.now() - start < 5600) {
+              canvas.dispatchEvent(new WheelEvent('wheel', {
+                deltaY: draws++ % 20 < 10 ? -4 : 4, bubbles: true, cancelable: true
+              }))
+              await new Promise(resolve => requestAnimationFrame(resolve))
+              smallest = Math.min(smallest, canvas.width * canvas.height)
+            }
+            return {pictures, uploads, cameraSteps: draws, smallest}
+          } finally {
+            video.cancelVideoFrameCallback(id)
+            queue.copyExternalImageToTexture = copy
+          }
+        })
+        console.log('Room video while zooming', counts)
+        assert(counts.pictures >= 8 && counts.cameraSteps > counts.pictures,
+          'Use a clip slower than the display that stays playing through the test')
+        // The first or last decoder callback can straddle the measurement window.
+        assert(counts.uploads > 0 && counts.uploads <= counts.pictures + 2,
+          'Camera motion uploaded the same video picture repeatedly')
+        // The room can yield pixels while zooming. It must refine after
+        // the final camera event without another gesture or a new video.
+        assert(counts.smallest > 0 && counts.smallest < 700000)
+        await page.waitForFunction(min => {
+          const c = document.querySelector('#bf-room canvas')
+          return c.width * c.height > min && Math.abs(c.width / c.height - c.clientWidth / c.clientHeight) < 0.005
+        }, counts.smallest, {timeout: 5000})
+        const hit = key => page.locator('#bf-room [data-key="'+key+'"]').evaluate(b => b.click())
+        const set = (id, value) => page.locator('#bulb-'+id).evaluate((el, v) => {
+          el.value = v
+          el.dispatchEvent(new Event('input', {bubbles:true}))
+        }, value)
+        await hit('lighting')
+        const fixtures = page.locator('#bf-fixtures')
+        assert(await fixtures.locator('option').count() >= 2)
+        // Reset restores the room even if automatic dimming already
+        // faded every lamp by the end of the decoder measurement.
+        await fixtures.selectOption({index:0})
+        await hit('bulb-reset')
+        await fixtures.selectOption({index:1})
+        await set('level', '21')
+        await set('kelvin', '4700')
+        await fixtures.selectOption({index:2})
+        assert.equal(await page.locator('#bulb-level').inputValue(), '100')
+        await set('rgb', '#ff0033')
+        await fixtures.selectOption({index:1})
+        assert.equal(await page.locator('#bulb-level').inputValue(), '21')
+        assert.equal(await page.locator('#bulb-kelvin').inputValue(), '4700')
+        await hit('bulb-reset')
+        assert.equal(await page.locator('#bulb-level').inputValue(), '100')
+        await fixtures.selectOption({index:2})
+        assert.equal(await page.locator('#bulb-rgb').inputValue(), '#ff0033')
+        await fixtures.selectOption({index:0})
+        await hit('bulb-reset')
+        assert.notEqual(await page.locator('#bulb-rgb').inputValue(), '#ff0033')
+        assert.equal(await fixtures.locator('option').first().textContent(), 'All lights')
+        await fixtures.selectOption({label:'Add group…'})
+        const title = page.locator('#bulb-title')
+        assert((await title.boundingBox()).width >= (await fixtures.evaluate(s => s.closest('fieldset').clientWidth)) * 0.9)
+        const member = page.locator('#bulb-members label').first()
+        assert((await member.boundingBox()).width > 180)
+        await title.fill('Reading')
+        await page.locator('#member-0').check()
+        await page.locator('#member-2').check()
+        await hit('bulb-save')
+        await set('level', '44')
+        for (const [index,level] of [[1,44],[2,100],[3,44]]) {
+          await fixtures.selectOption({index})
+          assert.equal(await page.locator('#bulb-level').inputValue(), String(level))
+        }
+        await fixtures.selectOption({label:'Reading'})
+        await hit('bulb-edit')
+        await hit('bulb-delete')
+        assert.equal(await fixtures.locator('option').filter({hasText:/^Reading$/}).count(),0)
+        await hit('lighting')
+      }
       // A short fixture may have ended while the room initialized on a
       // software renderer. PiP intentionally rejects finished media.
       await decoder.evaluate(v => {
@@ -162,9 +284,15 @@ try {
             v.dispatchEvent(new Event('enterpictureinpicture'))
           }}
         })
+        document.dispatchEvent(new Event('visibilitychange'))
+        result.push(mode)
+        mode = 'picture-in-picture'
         v.dispatchEvent(new Event('webkitpresentationmodechanged'))
         result.push(mode)
         document.querySelector('#bf-room [data-key=pip]').click()
+        mode = 'picture-in-picture'
+        document.dispatchEvent(new Event('visibilitychange'))
+        result.push(mode)
         result.push(disabled())
         v.dispatchEvent(new Event('leavepictureinpicture'))
         result.push(disabled())
@@ -173,7 +301,7 @@ try {
         delete v.requestPictureInPicture
         return result
       })
-      assert.deepEqual(pip,[true,'inline',false,false,true])
+      assert.deepEqual(pip,[true,'inline','inline',false,'picture-in-picture',false,true])
       await page.locator('#bf-room [data-key=collapse]').evaluate(el => el.click())
       await page.waitForFunction(v => !document.querySelector('#bf-room') &&
         v.isConnected && v.getBoundingClientRect().width === 80, decoder, {timeout:45000})
@@ -199,7 +327,7 @@ try {
     // chooser must never be reachable from the locked profile.
     assert.equal(await page.locator('input[type=file]:not(#backup-file), #open-file').count(), 0)
     assert.equal(await page.locator('#backup-file[hidden]').count(), 1)
-    assert.equal(await page.locator('#backup-file').getAttribute('accept'), '.bluefin,application/octet-stream')
+    assert.equal(await page.locator('#backup-file').getAttribute('accept'), '.bf,.bluefin,application/octet-stream')
     assert(await page.isVisible('#restore'))
     await page.locator('#backup-file').setInputFiles({
       name:'invalid.bluefin',mimeType:'application/octet-stream',buffer:Buffer.from('invalid')
@@ -230,10 +358,7 @@ try {
     assert.equal(external.size + topics.size, 0, 'Cancelled enrollment cannot start Home')
     await unlock()
     await page.waitForTimeout(1000)
-    for (const medium of ['film', 'television', 'podcast', 'ebook', 'audiobook', 'cover']) {
-      assert(topics.has(medium), 'Missing automatic Home request for ' + medium)
-    }
-    assert(topics.has('album') || topics.has('song'), 'Missing automatic Home music')
+    assert.deepEqual([...topics], [], 'The default Home must not fetch unreviewed titles or artwork')
     // A slow decoder can need feedback before a room has been mounted.
     // Exercise the real timer, CSS cascade and recovery on that path.
     await page.evaluate(() => {
@@ -247,6 +372,8 @@ try {
     const badge = page.locator('#playback-notice')
     await badge.waitFor({state:'visible'})
     assert.equal(await badge.locator('[role=status]').textContent(), 'Loading…')
+    assert(await badge.locator('progress').isVisible())
+    assert.match(await badge.locator('#buffer-stats').textContent(),/buffered · [0-9]+s elapsed/)
     const surfaces = await page.evaluate(() => {
       const status = document.querySelector('#media-status')
       status.textContent = 'Loading…'
@@ -338,8 +465,16 @@ try {
       return before
     })
     await page.reload()
+    assert.deepEqual([...external], [], 'Unexpected requests before passkey return')
+    recoveringLibrary = true
     await page.locator('#existing').click()
     await page.locator('canvas').first().waitFor({ state: 'visible' })
+    // The test blocks remote discovery. The passkey surface must let
+    // someone use the local app while that lookup is still pending.
+    await page.waitForFunction(() => !document.querySelector('#gate') ||
+      document.querySelector('#browse-now')?.hidden === false, null, {timeout:5000})
+    if (await page.locator('#browse-now').isVisible()) await page.locator('#browse-now').tap()
+    await page.locator('#gate').waitFor({state:'detached',timeout:3000})
     const second = await page.evaluate(() => JSON.parse(localStorage.getItem('bluefin.browser.v1')))
     assert.equal(second.id, first.id)
     assert.notEqual(second.salt, first.salt)
@@ -351,7 +486,12 @@ try {
     await page.waitForTimeout(2000)
     await capture('client-phone')
     assert.equal(await page.locator('video').count(),0, 'Browsing has no idle player')
-    if (file) await localPlayback(() => page.touchscreen.tap(169, 32))
+    if (file) {
+      const choose = () => page.touchscreen.tap(169, 32)
+      await localPlayback(choose, true)
+      await localPlayback(choose, false)
+      await page.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.rooms', 'auto'))
+    }
     const drag = async (x,y,dx,dy,hold=false,cancel=false) => {
       const finger=(type,x,y)=>cdp.send('Input.dispatchTouchEvent',{
         type:'touch'+type, touchPoints:type==='End'||type==='Cancel'?[]:[{x,y,id:1}]

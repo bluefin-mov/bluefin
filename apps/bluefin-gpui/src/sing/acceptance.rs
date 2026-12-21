@@ -337,7 +337,7 @@ fn local_round_trip() {
     loop {
         let ready = window
             .update(&mut app, |view, _, _| {
-                view.library.update(Shelf::Music, "", None);
+                view.library.update(Shelf::Music, "", None, None);
                 view.library
                     .rows
                     .iter()

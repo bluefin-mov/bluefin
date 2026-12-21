@@ -2,6 +2,13 @@
 //! and the native decoder plane. XR supplies its own per-eye poses.
 use super::geometry::{cabinet_z, seat};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Target {
+    Receiver([f32; 2]),
+    Television,
+}
+
+#[derive(Clone)]
 pub struct Camera {
     cabinet: f32,
     pub eye: [f32; 3],
@@ -120,6 +127,146 @@ impl Camera {
         }
     }
 
+    // A second stationary seat in the same coordinate space. Limit the
+    // field of view on wide windows and move back on narrow ones.
+    pub fn at_receiver(
+        room: usize,
+        look: [f32; 2],
+        aspect: f32,
+        zoom: f32,
+        plane: [f32; 5],
+    ) -> Option<Self> {
+        let receiver = super::geometry::Receiver::for_room(room)?;
+        let [x, y, z, w, _] = receiver.face;
+        let distance = match room {
+            5 => 0.74,
+            0 => 1.52,
+            1 => 1.44,
+            _ => 1.03,
+        };
+        let rise = match room {
+            0 => 0.31,
+            1 => 0.235,
+            5 => 0.09,
+            _ => 0.277,
+        };
+        // Reserve headroom for the moon print above the low receiver.
+        // Keep the knobs in reach even with portrait browser insets.
+        let pitch = if room == 5 && aspect < 1. {
+            -0.047
+        } else {
+            f32::atan(rise / distance)
+        };
+        let (sn, cs) = receiver.angle.sin_cos();
+        // Recenter the neck pivot on the actual furniture. The Parlor
+        // has two adjacent instruments and a single listening position.
+        let target_x = if room == 1 { 0. } else { x };
+        let radius = 0.094 * pitch.cos() + 0.076 * pitch.sin();
+        let origin = [
+            target_x + sn * (distance + radius),
+            y + rise
+                + if receiver.deck {
+                    0.073
+                } else if matches!(room, 2 | 3) {
+                    0.088
+                } else {
+                    0.023
+                },
+            z + cs * (distance + radius) - 0.094,
+        ];
+        let mut camera = Self::new(
+            room,
+            origin,
+            [
+                look[0] - receiver.angle,
+                (look[1] + pitch).clamp(-1.44, 1.44),
+            ],
+            aspect,
+            zoom,
+            false,
+            plane,
+        );
+        // Frame both speakers in landscape. Leave room to pan on a phone
+        // without making the receiver and its controls too small to use.
+        let span = if room == 1 {
+            1.36
+        } else if room == 5 {
+            if aspect < 1. { 0.63 } else { 0.826 }
+        } else if aspect < 1. {
+            w * 1.31
+        } else {
+            receiver.span + 0.05
+        };
+        let f = (1.86 * distance * aspect / span).min(if receiver.deck { 3.7 } else { 4.8 }) * zoom;
+        camera.projection[0] = f / aspect;
+        camera.projection[5] = f;
+        Some(camera)
+    }
+
+    // Invert the actual off-centre camera, including browser insets. Do
+    // this only on contact. A drag or a tap behind the viewer cannot change
+    // seats. The two surfaces are expressed in metres, not CSS pixels.
+    pub fn device(
+        &self,
+        room: usize,
+        uv: [f32; 2],
+        plane: [f32; 5],
+        theta: f32,
+        close: bool,
+    ) -> Option<Target> {
+        let receiver = super::geometry::Receiver::for_room(room)?;
+        let mut face = receiver.face;
+        if !close {
+            // A tap on either speaker or the deck also selects this rig.
+            let height = if room == 5 {
+                0.14
+            } else if room == 0 {
+                0.465
+            } else {
+                0.387
+            };
+            face[1] += (height - face[4]) * 0.5;
+            face[3] = receiver.span;
+            if room == 1 {
+                face[0] = 0.;
+            }
+            face[4] = height;
+        }
+        if let Some(local) = self.hit(uv, face, receiver.angle) {
+            return Some(Target::Receiver(local));
+        }
+        if !close || room == 1 {
+            return None;
+        }
+        let [x, y, z, w, h] = plane;
+        let (sn, cs) = theta.sin_cos();
+        let screen = [
+            cs * x + sn * z,
+            0.722 + y,
+            self.cabinet + cs * z - sn * x,
+            w,
+            h,
+        ];
+        self.hit(uv, screen, theta).map(|_| Target::Television)
+    }
+    fn hit(&self, [u, v]: [f32; 2], [x, y, z, w, h]: [f32; 5], angle: f32) -> Option<[f32; 2]> {
+        let p = self.projection;
+        let sx = (2. * u - 1. + p[8]) / p[0];
+        let sy = (1. - 2. * v + p[9]) / p[5];
+        let [dx, dy, dz] =
+            [0, 4, 8].map(|i| self.view[i] * sx + self.view[i + 1] * sy - self.view[i + 2]);
+        let (sn, cs) = angle.sin_cos();
+        let [ox, oy, oz] = self.eye;
+        let den = sn * dx + cs * dz;
+        if den.abs() < 1e-5 {
+            return None;
+        }
+        let t = ((x - ox) * sn + (z - oz) * cs) / den;
+        let a = (ox + t * dx - x) * cs - (oz + t * dz - z) * sn;
+        let b = oy + t * dy - y;
+        (t > 0.03 && a.abs() <= w * 0.5 && b.abs() <= h * 0.5).then_some([a, b])
+    }
+
     // The decoder and the GPU see the same off-axis frustum. Expand the
     // scenery into the space under browser chrome without stretching the
     // picture or moving the optical centre into an obscured area.
@@ -198,6 +345,10 @@ pub(super) fn den_step([mut x, mut z]: [f32; 2], [dx, dz]: [f32; 2]) -> [f32; 2]
         if x > 6.41 || !(-1.84..3.12).contains(&z) {
             return false;
         }
+        // The stereo sits flush to the rear wall, east of the sofa.
+        if (1.93..4.33).contains(&x) && z > 2.69 {
+            return false;
+        }
         if x.abs() < 1.84 && z > 1.89 {
             return false;
         }
@@ -265,4 +416,96 @@ pub(super) fn step(
         _ => (1.63, -0.76, 1.12),
     };
     [(x + dx).clamp(-side, side), y, (z + dz).clamp(front, rear)]
+}
+
+/// Limit *rendering* work during input, never the lens, decoded picture,
+/// or the display clock. Both WebGPU and Metal use this controller. The
+/// discrete steps prevent continuous surface reallocations while panning.
+#[derive(Default)]
+pub struct FrameBudget {
+    pose: Option<[f32; 6]>,
+    changed: f64,
+    drawn: f64,
+    sample: f64,
+    samples: usize,
+    tier: usize,
+    last_pressure: f64,
+    waiting_since: Option<f64>,
+    pub moving: bool,
+}
+
+impl FrameBudget {
+    // A slow GPU can fall behind even before the first touch. Observe
+    // real queue pressure here, not the frame rate of the source movie.
+    pub fn saturated(&mut self, now: f64) {
+        let since = *self.waiting_since.get_or_insert(now);
+        if now - since >= 48. && now - self.last_pressure >= 300. {
+            self.tier = (self.tier + 1).min(3);
+            self.last_pressure = now;
+        }
+    }
+    pub fn needs_refine(&self, now: f64) -> bool {
+        self.moving && now - self.changed >= 220.
+    }
+    pub fn extent(
+        &mut self,
+        now: f64,
+        size: [u32; 2],
+        eye: [f32; 3],
+        look: [f32; 2],
+        zoom: f32,
+        playing: bool,
+    ) -> [u32; 2] {
+        self.waiting_since = None;
+        let pose = [eye[0], eye[1], eye[2], look[0], look[1], zoom];
+        let moved = self
+            .pose
+            .replace(pose)
+            .is_some_and(|previous| previous != pose);
+        let elapsed = now - self.drawn;
+        self.drawn = now;
+        if moved {
+            if !self.moving || elapsed > 1000. {
+                self.sample = now;
+                self.samples = 0;
+            } else {
+                self.samples += 1;
+                let period = now - self.sample;
+                if period >= 240. {
+                    let average = period / self.samples as f64;
+                    if average > 23. && self.tier < 3 {
+                        self.last_pressure = now;
+                        self.tier += if average > 40. && self.tier == 0 {
+                            2
+                        } else {
+                            1
+                        };
+                    } else if average < 17.5
+                        && self.tier > 0
+                        && period >= 900.
+                        && now - self.last_pressure > 4500.
+                    {
+                        self.tier -= 1;
+                    }
+                    if average >= 17.5 || period >= 900. {
+                        self.sample = now;
+                        self.samples = 0;
+                    }
+                }
+            }
+            self.changed = now;
+            self.moving = true;
+        } else if now - self.changed >= 220. {
+            self.moving = false;
+        }
+        let pixels = if self.moving {
+            [640_000., 384_000., 240_000., 144_000.][self.tier]
+        } else if playing {
+            [4_200_000., 2_073_600., 1_440_000., 921_600.][self.tier]
+        } else {
+            4_200_000.
+        };
+        let scale = (pixels / (size[0] as f32 * size[1] as f32)).sqrt().min(1.);
+        size.map(|v| ((v as f32 * scale).round() as u32).max(1))
+    }
 }

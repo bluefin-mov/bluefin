@@ -205,8 +205,10 @@ impl Drop for Player {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Batch {
+    from_snapshot: bool,
+    recording: Option<bool>,
     rows: Vec<(String, Item)>,
     more: Option<(Request, usize)>,
     warning: String,
@@ -214,9 +216,220 @@ struct Batch {
 #[derive(Clone, PartialEq, Eq)]
 struct View {
     shelf: Shelf,
+    sports_at: Option<chrono::DateTime<chrono::Utc>>,
     term: String,
     parent: Option<Uuid>,
 }
+// Only the first catalog page of each tab. No speculative searches,
+// media leases, guide programmes or recording/management requests.
+const TAB_ORDER: [Shelf; 5] = [
+    // The guide needs both this directory and a second, time-bounded
+    // programme request before its first row is useful.
+    Shelf::Live,
+    Shelf::Movies,
+    Shelf::Series,
+    Shelf::Music,
+    Shelf::Collections,
+];
+
+impl View {
+    fn root(shelf: Shelf) -> Self {
+        Self { shelf, sports_at: None, term: String::new(), parent: None }
+    }
+    fn tab(&self) -> bool {
+        self.parent.is_none() && (self.shelf == Shelf::Home || TAB_ORDER.contains(&self.shelf))
+    }
+}
+
+// Bound metadata to the signed-in Library. Navigating into a series must
+// not evict the landing pages. Empty successful pages are useful too.
+#[derive(Default)]
+struct RecentViews(VecDeque<(View, f64, Batch)>);
+impl RecentViews {
+    fn put(&mut self, view: &View, data: &Batch, now: f64) {
+        self.0.retain(|(key, _, _)| key != view);
+        if !(view.tab() || (view.parent.is_some() && view.shelf.has_library()))
+            || !data.warning.is_empty()
+            || data.rows.len() > 256
+            || data.recording.is_some()
+        {
+            return;
+        }
+        if !view.tab() && self.0.iter().filter(|(key, _, _)| !key.tab()).count() >= 6
+            && let Some(i) = self.0.iter().position(|(key, _, _)| !key.tab())
+        {
+            self.0.remove(i);
+        }
+        self.0.push_back((view.clone(), now, data.clone()));
+    }
+    fn find(&mut self, view: &View, now: f64) -> Option<usize> {
+        // Keep the last good root page in this signed-in session while it
+        // revalidates. Never show stale guide windows, searches or details.
+        self.0.retain(|(_, at, _)| (0.0..600_000.).contains(&(now - *at)));
+        let ttl = match view.shelf {
+            Shelf::Home => 45_000.,
+            Shelf::Live => 60_000.,
+            _ => 120_000.,
+        };
+        self.0.iter().position(|(key, at, _)| key == view && now - *at < ttl)
+    }
+    fn preview(&self, view: &View, now: f64) -> Option<Batch> {
+        if !view.tab() || view.shelf == Shelf::Live {
+            return None;
+        }
+        let (_, _, page) = self.0.iter().find(|(key, at, batch)| {
+            key == view && (0.0..600_000.).contains(&(now - *at)) && !batch.rows.is_empty()
+        })?;
+        Some(page.clone())
+    }
+    fn get(&mut self, view: &View, now: f64) -> Option<Batch> {
+        let i = self.find(view, now)?;
+        let entry = self.0.remove(i)?;
+        let hit = entry.2.clone();
+        self.0.push_back(entry);
+        Some(hit)
+    }
+}
+
+// At most one job per tab. A user opening a tab takes ownership of its
+// existing read, including the completion wakeup. Dropping the account or
+// refreshing explicitly cancels all this work together.
+#[derive(Default)]
+struct TabReads {
+    pending: Vec<(View, Job<Batch>)>,
+    next: Option<usize>,
+}
+
+impl TabReads {
+    fn take(&mut self, view: &View) -> Option<Job<Batch>> {
+        let i = self.pending.iter().position(|(key, _)| key == view)?;
+        Some(self.pending.swap_remove(i).1)
+    }
+
+    fn next_view(&mut self, recent: &mut RecentViews, live: bool, now: f64) -> Option<View> {
+        let index = self.next.as_mut()?;
+        while let Some(&shelf) = TAB_ORDER.get(*index) {
+            *index += 1;
+            let key = View::root(shelf);
+            if (live || shelf != Shelf::Live) && recent.find(&key, now).is_none() {
+                return Some(key);
+            }
+        }
+        None
+    }
+}
+
+#[test]
+fn recent_shelves_are_scoped_bounded_and_expire() {
+    let mut cache = RecentViews::default();
+    let mut view = View {
+        shelf: Shelf::Home,
+        sports_at: None,
+        term: String::new(),
+        parent: None,
+    };
+    let batch = Batch {
+        rows: vec![("row".into(), Item::default())],
+        ..Default::default()
+    };
+    cache.put(&view, &batch, 0.);
+    assert!(cache.get(&view, 44_999.).is_some());
+    assert!(cache.get(&view, 45_000.).is_none());
+    assert!(cache.preview(&view, 45_000.).is_some());
+    assert!(cache.get(&view, 600_000.).is_none());
+    assert!(cache.0.is_empty());
+    for shelf in [Shelf::Sports, Shelf::Search, Shelf::Guide] {
+        view.shelf = shelf;
+        cache.put(&view, &batch, 0.);
+        assert!(cache.get(&view, 1.).is_none());
+    }
+    view.shelf = Shelf::Movies;
+    for id in 1..=8 {
+        view.parent = Some(Uuid::from_u128(id));
+        cache.put(&view, &batch, 10.);
+    }
+    assert_eq!(cache.0.len(), 6);
+    assert!(cache.get(&view, 20.).is_some());
+    view.parent = None;
+    assert!(cache.get(&view, 20.).is_none());
+}
+
+#[test]
+fn tabs_warm_in_order_and_survive_folder_navigation() {
+    let mut tabs = TabReads::default();
+    let mut recent = RecentViews::default();
+    assert!(tabs.next_view(&mut recent, true, 0.).is_none());
+    tabs.next = Some(0);
+    for shelf in TAB_ORDER {
+        let key = tabs.next_view(&mut recent, true, 0.).unwrap();
+        assert_eq!(key.shelf, shelf);
+        recent.put(&key, &Batch::default(), 0.);
+    }
+    for id in 1..=9 {
+        let mut folder = View::root(Shelf::Series);
+        folder.parent = Some(Uuid::from_u128(id));
+        recent.put(&folder, &Batch::default(), 1.);
+    }
+    assert_eq!(recent.0.len(), TAB_ORDER.len() + 6);
+    tabs.next = Some(0);
+    assert!(tabs.next_view(&mut recent, true, 2.).is_none());
+    assert!(recent.get(&View::root(Shelf::Live), 60_000.).is_none());
+    tabs.next = Some(0);
+    assert!(tabs.next_view(&mut recent, false, 60_000.).is_none());
+    assert!(recent.get(&View::root(Shelf::Series), 60_000.).is_some());
+}
+
+#[test]
+fn tab_changes_reuse_cached_pages_and_in_flight_reads() {
+    let mut library = Library {
+        session: Some(Session {
+            base: Url::parse("https://library.example/").unwrap(),
+            token: String::new(),
+            user: Uuid::nil(),
+        }),
+        opened: true,
+        ..Default::default()
+    };
+    let now = super::motion::now();
+    for shelf in [Shelf::Home].into_iter().chain(TAB_ORDER) {
+        library.recent.put(&View::root(shelf), &Batch::default(), now);
+    }
+    for shelf in [
+        Shelf::Movies, Shelf::Series, Shelf::Live, Shelf::Guide, Shelf::Music, Shelf::Books,
+        Shelf::Audiobooks, Shelf::Collections, Shelf::YouTube, Shelf::Podcasts, Shelf::Radio,
+        Shelf::Search, Shelf::Sources, Shelf::Settings, Shelf::Home,
+    ] {
+        assert!(!library.update(shelf, "", None, None));
+        assert!(!library.busy());
+    }
+    let view = View::root(Shelf::Movies);
+    library.recent.put(&view, &Batch {
+        rows: vec![("Movies".into(), Item {
+            id: Uuid::from_u128(1),
+            name: "Saved movie".into(),
+            kind: "Movie".into(),
+            ..Default::default()
+        })],
+        ..Default::default()
+    }, now - 121_000.);
+    assert!(library.recent.preview(&view, now + 600_000.).is_none());
+    assert!(library.recent.preview(&View::root(Shelf::Live), now).is_none());
+    let job = run(std::future::pending());
+    let handle = job.cancel.clone();
+    library.tabs.pending.push((view, job));
+    for _ in 0..2 {
+        assert!(library.update(Shelf::Movies, "", None, None));
+        assert_eq!(library.rows.len(), 1);
+        assert!(library.tabs.pending.is_empty());
+        assert!(!library.update(Shelf::Home, "", None, None));
+        assert_eq!(library.tabs.pending.len(), 1);
+        assert!(!handle.is_aborted());
+    }
+    library.refresh();
+    assert!(handle.is_aborted());
+    assert!(library.recent.0.is_empty());
+}
+
 async fn load_page(s: &Session, mut req: Request, start: usize) -> Reply<Batch> {
     if start == 0
         && req.query.iter().any(|(name, kinds)| {
@@ -234,6 +447,94 @@ async fn load_page(s: &Session, mut req: Request, start: usize) -> Reply<Batch> 
     data.rows = page.items.into_iter().map(|i| (String::new(), i)).collect();
     Ok(data)
 }
+#[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
+fn snapshot(raw: &str) -> Reply<Batch> {
+    let mut value: Value = serde_json::from_str(raw).map_err(|_| "Invalid saved Home")?;
+    let rows: Vec<(String, Item)> =
+        serde_json::from_value(value["rows"].take()).map_err(|_| "Invalid saved titles")?;
+    if rows.is_empty() || rows.len() > 128 {
+        return Err("Invalid saved Home".into());
+    }
+    Ok(Batch {
+        rows,
+        from_snapshot: value["fresh"] == true,
+        ..Default::default()
+    })
+}
+
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+async fn mesh_home(
+    session: Session,
+    cold: bool,
+    mut preview: VecDeque<futures_channel::oneshot::Sender<Batch>>,
+) -> Reply<Batch> {
+    if cold
+        && let Some(raw) = bluefin_universal::mesh::home_preview(&session.token, None).await
+        && let Ok(saved) = snapshot(&raw)
+    {
+        if saved.from_snapshot {
+            return Ok(saved);
+        }
+        if let Some(tx) = preview.pop_front() {
+            // A stale snapshot supplies real cards but does not count
+            // as a completed section of the new network request.
+            let _ = tx.send(Batch { from_snapshot: true, ..saved });
+        }
+    }
+    let sections = std::cell::RefCell::new(preview);
+    for delay in [0, 1200, 3600] {
+        if delay > 0 {
+            super::host::delay(delay).await;
+        }
+        let home = catalog::home_with_progress(&session, |title, items| {
+            if let Some(tx) = sections.borrow_mut().pop_front() {
+                let rows = items
+                    .iter()
+                    .cloned()
+                    .map(|i| (title.to_owned(), i))
+                    .collect();
+                let _ = tx.send(Batch {
+                    rows,
+                    ..Default::default()
+                });
+            }
+        })
+        .await?;
+        if !home.shelves.is_empty() || home.warning.is_empty() || delay == 3600 {
+            let rows = home
+                .shelves
+                .into_iter()
+                .flat_map(|s| s.items.into_iter().map(move |i| (s.title.clone(), i)))
+                .collect();
+            return Ok(Batch {
+                rows,
+                warning: home.warning,
+                ..Default::default()
+            });
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn saved_home_is_bounded_and_only_complete_fresh_snapshots_skip_refresh() {
+    let item = Item {
+        id: Uuid::from_u128(1),
+        name: "Fixture".into(),
+        kind: "Movie".into(),
+        ..Default::default()
+    };
+    let row = ("Watching", item);
+    let data = |fresh: bool, count: usize| {
+        serde_json::json!({"rows":vec![&row;count],"fresh":fresh}).to_string()
+    };
+    assert!(snapshot(&data(true, 0)).is_err());
+    assert!(snapshot(&data(true, 129)).is_err());
+    assert!(snapshot(&data(true, 1)).unwrap().from_snapshot);
+    assert!(!snapshot(&data(false, 1)).unwrap().from_snapshot);
+    assert_eq!(snapshot(&data(true, 2)).unwrap().rows.len(), 2);
+}
+
 async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
     if let Some(parent) = parent {
         return load_page(&s, Request::children(s.user, &parent), 0).await;
@@ -316,7 +617,7 @@ async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
             });
         }
         Shelf::Sports => {
-            data.rows = catalog::sports(&s)
+            data.rows = catalog::sports_at(&s, view.sports_at)
                 .await?
                 .items
                 .into_iter()
@@ -342,6 +643,27 @@ async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
             return load_page(&s, req, 0).await;
         }
     }
+    if matches!(view.shelf, Shelf::Sports | Shelf::Search)
+        && data.rows.iter().any(|(_, i)| i.is_sports == Some(true))
+    {
+        data.recording = protocol::request(
+            &s.base,
+            &s.token,
+            "GET",
+            &format!("Users/{}", s.user),
+            &[],
+            None,
+        )
+        .await
+        .ok()
+        .and_then(|v| {
+            let id = Uuid::parse_str(v["Id"].as_str()?).ok()?;
+            if id != s.user {
+                return None;
+            }
+            v["Policy"]["EnableLiveTvManagement"].as_bool()
+        });
+    }
     Ok(data)
 }
 
@@ -351,17 +673,44 @@ pub(super) async fn lookup(
     name: String,
     expected: bluefin_contract::public_catalog::CatalogId,
 ) -> Reply<Item> {
+    // Translations and alternate titles may have no matching text result.
+    // Only a returned, typed provider identity can authorize a local action.
+    use bluefin_contract::public_catalog::CatalogId;
+    let lookup = match expected {
+        CatalogId::TmdbMovie(n) => Some(("Movie", format!("Tmdb.{n}"))),
+        CatalogId::TmdbSeries(n) => Some(("Series", format!("Tmdb.{n}"))),
+        CatalogId::MusicBrainzArtist(n) => Some(("MusicArtist", format!("MusicBrainzArtist.{n}"))),
+        CatalogId::MusicBrainzReleaseGroup(n) => {
+            Some(("MusicAlbum", format!("MusicBrainzReleaseGroup.{n}")))
+        }
+        CatalogId::MusicBrainzRelease(n) => Some(("MusicAlbum", format!("MusicBrainzAlbum.{n}"))),
+        CatalogId::MusicBrainzRecording(n) => Some(("Audio", format!("MusicBrainzTrack.{n}"))),
+        _ => None,
+    };
+    let matches = |i: &Item| {
+        !i.id.is_nil()
+            && i.provider_ids.iter().any(|(provider, key)| {
+                crate::requests::catalog::library_id(&i.kind, provider, key) == Some(expected)
+            })
+    };
+    if let Some((kind, provider)) = lookup {
+        let mut req = Request::items(session.user, kind, None);
+        req.query.extend([
+            ("AnyProviderIdEquals", provider),
+            ("CollapseBoxSetItems", "false".into()),
+        ]);
+        if let Ok(page) = catalog::page(&session, &req, 0).await
+            && let Some(item) = page.items.into_iter().find(matches)
+        {
+            return Ok(item);
+        }
+    }
     let results = catalog::search(&session, &name, &Default::default()).await?;
     results
         .shelves
         .into_iter()
         .flat_map(|s| s.page.items)
-        .find(|i| {
-            !i.id.is_nil()
-                && i.provider_ids.iter().any(|(provider, key)| {
-                    crate::requests::catalog::library_id(&i.kind, provider, key) == Some(expected)
-                })
-        })
+        .find(matches)
         .ok_or_else(|| "No library match".into())
 }
 
@@ -377,7 +726,13 @@ fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Opt
         "MusicAlbum" | "MusicArtist" | "MusicVideo" | "Playlist" | "Audio" => Shelf::Music,
         "Series" | "Season" | "Episode" => Shelf::Series,
         "BoxSet" => Shelf::Collections,
-        "TvChannel" | "LiveTvProgram" | "Program" if current == Shelf::Sports => Shelf::Sports,
+        "Program" | "LiveTvProgram"
+            if current == Shelf::Sports
+                || (current == Shelf::Search && item.is_sports == Some(true)) =>
+        {
+            Shelf::Sports
+        }
+        "TvChannel" if current == Shelf::Sports => Shelf::Sports,
         "TvChannel" | "LiveTvProgram" | "Program" => Shelf::Live,
         _ => Shelf::Movies,
     };
@@ -404,8 +759,22 @@ fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Opt
     Some(Tile {
         preview: None,
         id: item.id.to_string(),
-        title: title.clone(),
-        subtitle,
+        title: if shelf == Shelf::Sports
+            && let Some(ep) = item
+                .episode_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|ep| !ep.is_empty() && !title.contains(ep))
+        {
+            format!("{title} · {ep}")
+        } else {
+            title.clone()
+        },
+        subtitle: if shelf == Shelf::Sports {
+            item.channel_name.clone().unwrap_or(subtitle)
+        } else {
+            subtitle
+        },
         description: item.overview.clone(),
         credit: String::new(),
         source: LIBRARY.into(),
@@ -439,26 +808,136 @@ fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Opt
     })
 }
 
+#[cfg(test)]
+#[test]
+fn only_tune_the_channel_during_the_selected_airing() {
+    let now = chrono::Utc::now();
+    let channel = Uuid::from_u128(51);
+    let mut programme = Item {
+        id: Uuid::from_u128(50),
+        kind: "Program".into(),
+        channel_id: Some(channel),
+        start_date: Some(now.to_rfc3339()),
+        end_date: Some((now + chrono::Duration::minutes(30)).to_rfc3339()),
+        ..Default::default()
+    };
+    let target = playback_target(&programme, now).unwrap();
+    assert_eq!((target.id, target.kind.as_str()), (channel, "TvChannel"));
+    let before = now - chrono::Duration::seconds(1);
+    assert!(playback_target(&programme, before).is_err());
+    assert_eq!(future_channel(&programme, before).unwrap().id, channel);
+    assert!(future_channel(&programme, now).is_err());
+    assert!(playback_target(&programme, now + chrono::Duration::minutes(30)).is_err());
+    programme.channel_id = Some(programme.id);
+    assert!(playback_target(&programme, now).is_err());
+}
+
+// Tuning the current station is a separate gesture from playing the event.
+fn future_channel(item: &Item, now: chrono::DateTime<chrono::Utc>) -> Reply<Item> {
+    if matches!(item.kind.as_str(), "Program" | "LiveTvProgram")
+        && let Some(start) = item
+            .start_date
+            .as_deref()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+        && start > now
+    {
+        return playback_target(item, start.to_utc());
+    }
+    Err("The listing changed. Refresh this game.".into())
+}
+
+fn playback_target(item: &Item, now: chrono::DateTime<chrono::Utc>) -> Reply<Item> {
+    if !matches!(item.kind.as_str(), "Program" | "LiveTvProgram") {
+        return Ok(item.clone());
+    }
+    let date = |s: &Option<String>| {
+        s.as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    };
+    if let (Some(start), Some(end), Some(id)) = (
+        date(&item.start_date),
+        date(&item.end_date),
+        item.channel_id,
+    ) && start <= now
+        && end > now
+        && !id.is_nil()
+        && id != item.id
+    {
+        return Ok(Item {
+            id,
+            kind: "TvChannel".into(),
+            name: item
+                .channel_name
+                .clone()
+                .unwrap_or_else(|| item.name.clone()),
+            ..Default::default()
+        });
+    }
+    Err("Check the guide for the current broadcast.".into())
+}
+
+#[derive(Default)]
+struct LoadProgress {
+    sections: u8,
+    total: u8,
+    sample: Option<(f64, u64)>,
+    rate: Option<f64>,
+}
+
+impl LoadProgress {
+    fn sample(&mut self, now: f64, count: u64) {
+        if let Some((at, bytes)) = self.sample {
+            if now - at < 750. {
+                return;
+            }
+            self.rate = Some(count.saturating_sub(bytes) as f64 * 1000. / (now - at));
+        }
+        self.sample = Some((now, count));
+    }
+}
+
+#[test]
+fn library_speed_excludes_prior_bytes_and_stops_on_stall() {
+    let mut p = LoadProgress::default();
+    p.sample(500., 60_000);
+    p.sample(600., 61_000);
+    assert_eq!(p.rate, None);
+    p.sample(1500., 85_000);
+    assert_eq!(p.rate, Some(25_000.));
+    p.sample(2500., 85_000);
+    assert_eq!(p.rate, Some(0.));
+}
+
 #[derive(Default)]
 pub struct Library {
     device: bool,
     pub session: Option<Session>,
     view: Option<View>,
     request: Option<Job<Batch>>,
+    recent: RecentViews,
+    tabs: TabReads,
+    previews: VecDeque<Job<Batch>>,
+    preview_shown: bool,
+    progress: LoadProgress,
+    opened: bool,
+    first_page: bool,
     more: Option<(Request, usize)>,
     pub(super) objects: HashMap<Uuid, Item>,
     pub rows: Vec<Tile>,
     pub schedule: super::guide::Schedule,
+    pub(super) recording: Option<bool>,
     pub error: String,
     pub ancestors: Vec<Tile>,
     queue: VecDeque<Uuid>,
+    requested_art: std::cell::RefCell<Vec<Uuid>>,
     waiting: Vec<(Uuid, Job<image::RgbaImage>)>,
     images: HashMap<Uuid, Arc<RenderImage>>,
     recency: VecDeque<Uuid>,
     feature: FeatureArt,
+    last_features: VecDeque<FeatureArt>,
 }
 
-// One private, session-local backdrop at a time. No speculative media lease.
+// Keep only the current and two recently used, session-local backdrops.
 // Failures retain the requested ID to avoid retrying on every redraw.
 #[derive(Default)]
 struct FeatureArt {
@@ -492,13 +971,34 @@ impl Library {
             return;
         };
         if self.feature.id != Some(id) {
+            let saved = self.last_features.iter().position(|f| f.id == Some(id))
+                .and_then(|i| self.last_features.remove(i));
+            if self.feature.image.is_some() || self.feature.logo.is_some() {
+                self.feature.pending = None;
+                self.feature.logo_job = None;
+                if self.last_features.len() == 2 {
+                    self.last_features.pop_front();
+                }
+                self.last_features.push_back(std::mem::take(&mut self.feature));
+            }
+            if let Some(saved) = saved {
+                self.feature = saved;
+                return;
+            }
             let item = &self.objects[&id];
             let episode = item.kind == "Episode";
             let logo_id = if episode { item.series_id } else { Some(id) };
             let logo_job = logo_id.map(|title_id| {
                 let session = session.clone();
                 let mut job = run(async move {
-                    super::cinema::decode_logo(protocol::title_logo(&session, title_id).await?)
+                    display_art(
+                        &session,
+                        title_id,
+                        "logo",
+                        None,
+                        protocol::title_logo(&session, title_id),
+                    )
+                    .await
                 });
                 job.notify_on_completion(cx);
                 job
@@ -506,12 +1006,15 @@ impl Library {
             let session = session.clone();
             // Episodes own their stills. The series only supplies the title.
             let mut job = run(async move {
-                let bytes = if episode {
-                    protocol::artwork(&session, id, false).await?
-                } else {
-                    protocol::feature_backdrop(&session, id).await?
+                let fetch = async {
+                    if episode {
+                        protocol::artwork(&session, id, false).await
+                    } else {
+                        protocol::feature_backdrop(&session, id).await
+                    }
                 };
-                decode_artwork(bytes, (1920, 1080))
+                let variant = if episode { "still" } else { "feature" };
+                display_art(&session, id, variant, Some((1920, 1080)), fetch).await
             });
             job.notify_on_completion(cx);
             self.feature = FeatureArt {
@@ -538,6 +1041,9 @@ impl Library {
         self.refresh();
     }
     pub fn notify_on_completion(&mut self, cx: &mut gpui::Context<super::Bluefin>) {
+        for job in &mut self.previews {
+            job.notify_on_completion(cx);
+        }
         if let Some(job) = self.request.as_mut() {
             job.notify_on_completion(cx);
         }
@@ -545,6 +1051,21 @@ impl Library {
             job.notify_on_completion(cx);
         }
     }
+    pub(super) fn load_progress(&self) -> (u8, u8, f64) {
+        (self.progress.sections, self.progress.total, self.progress.rate.unwrap_or(-1.))
+    }
+
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    pub(super) fn sample_speed(&mut self) {
+        if self.busy()
+            && let Some(bytes) = self.session.as_ref().and_then(|s| {
+                bluefin_universal::mesh::received_bytes(&s.token)
+            })
+        {
+            self.progress.sample(super::motion::now(), bytes);
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.request.is_some()
     }
@@ -556,17 +1077,38 @@ impl Library {
             return;
         }
         if let (Some(s), Some((req, start))) = (self.session.clone(), self.more.take()) {
+            self.first_page = false;
+            self.progress = LoadProgress::default();
             self.request = Some(run(async move { load_page(&s, req, start).await }));
         }
     }
+    pub(super) fn invalidate_channels(&mut self) {
+        self.recent.0.retain(|(view, _, _)| view.shelf != Shelf::Live);
+    }
     pub fn refresh(&mut self) {
+        self.tabs = TabReads::default();
+        self.last_features.clear();
+        self.request = None;
+        self.waiting.clear();
+        self.schedule.clear_rows();
+        self.recent.0.clear();
+        self.previews.clear();
+        self.preview_shown = false;
         self.feature = FeatureArt::default();
         self.images.clear();
         self.recency.clear();
         self.view = None
     }
     pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
-        self.images.get(&Uuid::parse_str(&tile.id).ok()?).cloned()
+        let id = Uuid::parse_str(&tile.id).ok()?;
+        let hit = self.images.get(&id).cloned();
+        if hit.is_none() && self.queue.contains(&id) {
+            let mut visible = self.requested_art.borrow_mut();
+            if !visible.contains(&id) {
+                visible.push(id);
+            }
+        }
+        hit
     }
     pub(super) fn retain_match(&mut self, item: Item, shelf: Shelf) -> Option<Tile> {
         let mut row = tile(&item, "In your library".into(), shelf, None)?;
@@ -578,6 +1120,9 @@ impl Library {
     }
 
     pub fn play(&self, tile: &Tile) -> Reply<Player> {
+        self.start_playback(tile, false)
+    }
+    pub fn start_playback(&self, tile: &Tile, tune_channel: bool) -> Reply<Player> {
         let session = self
             .session
             .clone()
@@ -587,6 +1132,12 @@ impl Library {
             .and_then(|id| self.objects.get(&id))
             .filter(|i| i.playable())
             .ok_or("Refresh the library and try again.")?;
+        let now = chrono::Utc::now();
+        let item = if tune_channel {
+            future_channel(item, now)?
+        } else {
+            playback_target(item, now)?
+        };
         let position = item
             .user_data
             .as_ref()
@@ -596,18 +1147,22 @@ impl Library {
             // The shared transport needs an element only for library playback.
             // Keep the sign-in page and browsing session free of empty players.
             let e = super::host::library_decoder().ok_or("Video playback unavailable")?;
+            let direct = super::host::prepare_player(&e, tile);
             #[cfg(feature = "static-site")]
             super::host::playing(&e, &tile.title, &tile.subtitle, false);
-            if item.kind == "Audio" {
+            if item.kind == "Audio" && !direct {
                 let _ = e.set_attribute("hidden", "");
             } else {
                 let _ = e.remove_attribute("hidden");
                 let _ = e.set_attribute("playsinline", "");
+                if direct && tile.screen_media() {
+                    super::host::presentation::open(&e);
+                }
             }
         }
         let service = Service::start(session.clone(), false, None);
         service.send(Command::Play(
-            Box::new(item.clone()),
+            Box::new(item),
             Selection {
                 position,
                 ..Default::default()
@@ -616,12 +1171,21 @@ impl Library {
         ));
         Ok(Player::Library(service, session))
     }
-    pub fn update(&mut self, shelf: Shelf, term: &str, parent: Option<&Tile>) -> bool {
+    pub fn update(
+        &mut self,
+        shelf: Shelf,
+        term: &str,
+        parent: Option<&Tile>,
+        sports_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> bool {
         let Some(s) = self.session.as_ref() else {
             return false;
         };
         let view = View {
-            shelf,
+            // Both tabs request the same channel directory. Programme
+            // windows and DVR actions stay separate from this metadata.
+            shelf: if shelf == Shelf::Guide { Shelf::Live } else { shelf },
+            sports_at,
             term: if shelf == Shelf::Search {
                 term.trim().to_owned()
             } else {
@@ -631,24 +1195,84 @@ impl Library {
                 .filter(|t| matches!(t.source.as_str(), LIBRARY | DEVICE))
                 .and_then(|p| Uuid::parse_str(&p.id).ok()),
         };
+        let mut local = None;
+        let now = super::motion::now();
+        // Poll retained reads even when a different tab is visible. A failed
+        // background read never overwrites the visible page or its status.
+        self.tabs.pending.retain(|(key, job)| {
+            let Some(result) = job.poll() else { return true };
+            if let Ok(batch) = result {
+                self.recent.put(key, &batch, now);
+            }
+            false
+        });
         if self.view.as_ref() != Some(&view) {
+            if self.first_page && let Some(old) = self.view.as_ref().filter(|v| v.tab())
+                && let Some(job) = self.request.take()
+            {
+                self.tabs.pending.push((old.clone(), job));
+            }
+            let cold = !self.opened;
+            self.opened = true;
+            self.previews.clear();
+            self.preview_shown = false;
+            self.first_page = true;
+            self.progress = LoadProgress::default();
             let parent_item = view.parent.and_then(|id| self.objects.get(&id)).cloned();
             let session = s.clone();
             self.view = Some(view.clone());
             self.rows.clear();
-            self.schedule.clear_rows();
+            self.recording = None;
             self.more = None;
             self.error.clear();
             self.queue.clear();
+            self.requested_art.get_mut().clear();
             self.waiting.clear();
             self.objects.retain(|id, _| {
                 Some(*id) == view.parent || self.ancestors.iter().any(|t| t.id == id.to_string())
             });
             let lookup = view.clone();
-            self.request = if parent.is_some() && parent_item.is_none() {
+            if !cold && (parent.is_none() || parent_item.is_some()) {
+                local = self.recent.get(&view, super::motion::now());
+            }
+            if view.shelf == Shelf::Live && local.is_none() {
+                self.schedule.clear_rows();
+            }
+            self.request = if local.is_some() || (parent.is_some() && parent_item.is_none())
+                || (view.parent.is_none() && !view.tab()
+                    && !matches!(shelf, Shelf::Search | Shelf::Sports))
+                || (view.parent.is_none() && shelf == Shelf::Search && view.term.is_empty())
+            {
                 None
+            } else if let Some(job) = self.tabs.take(&view) {
+                Some(job)
             } else {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                let first = if shelf == Shelf::Home
+                    && parent.is_none()
+                    && bluefin_universal::mesh::is_mesh(&session.token)
+                {
+                    // Saved rows and each of the three independent Home
+                    // sections can arrive before the final ordered batch.
+                    // Three independent reads followed by recommendations.
+                    self.progress.total = 4;
+                    let mut updates = VecDeque::new();
+                    for _ in 0..4 {
+                        let (tx, rx) = futures_channel::oneshot::channel();
+                        self.previews.push_back(run(async move {
+                            rx.await.map_err(|_| "No preview".to_owned())
+                        }));
+                        updates.push_back(tx);
+                    }
+                    Some(updates)
+                } else {
+                    None
+                };
                 Some(run(async move {
+                    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                    if let Some(first) = first {
+                        return mesh_home(session, cold, first).await;
+                    }
                     if lookup.shelf == Shelf::Search && !lookup.term.is_empty() {
                         #[cfg(not(target_family = "wasm"))]
                         tokio::time::sleep(std::time::Duration::from_millis(240)).await;
@@ -658,15 +1282,105 @@ impl Library {
                     fetch(session, lookup, parent_item).await
                 }))
             };
+            if !cold && self.request.is_some() && let Some(saved) = self.recent.preview(&view, now) {
+                self.preview_shown = true;
+                local = Some(saved);
+            }
         }
-        if let Some(result) = self.request.as_ref().and_then(Job::poll) {
+        let network = self.request.as_ref().and_then(Job::poll);
+        let fresh = network.is_some();
+        if fresh {
             self.request = None;
+            self.previews.clear();
+        } else {
+            // Completion notifications may coalesce. Consume all the rows
+            // that are ready, preserving already displayed item identities.
+            while let Some(result) = self.previews.front().and_then(Job::poll) {
+                self.previews.pop_front();
+                if let Ok(preview) = result {
+                    if !preview.from_snapshot {
+                        self.progress.sections = (self.progress.sections + 1).min(3);
+                    }
+                    if preview.rows.is_empty() {
+                        continue;
+                    }
+                    self.preview_shown = true;
+                    local
+                        .get_or_insert_with(Batch::default)
+                        .rows
+                        .extend(preview.rows);
+                }
+            }
+        }
+        if let Some(mut result) = network.or_else(|| local.map(Ok)) {
+            if fresh && self.preview_shown {
+                self.preview_shown = false;
+                // Empty transient refreshes must not wipe the user's already
+                // verified Home. Explicit permission errors still clear it.
+                if let Ok(batch) = &mut result
+                    && !batch.warning.is_empty()
+                {
+                    // Preserve authorized items from missing sections only.
+                    // An explicit account refusal goes through Err below.
+                    let labels = batch
+                        .rows
+                        .iter()
+                        .map(|(s, _)| s.clone())
+                        .collect::<HashSet<_>>();
+                    for tile in &self.rows {
+                        if !labels.contains(&tile.source_title)
+                            && let Ok(id) = Uuid::parse_str(&tile.id)
+                            && let Some(item) = self.objects.get(&id)
+                        {
+                            batch.rows.push((tile.source_title.clone(), item.clone()));
+                        }
+                    }
+                }
+                self.rows.clear();
+                self.objects.clear();
+                self.queue.clear();
+                self.waiting.retain(|(id, _)| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|batch| batch.rows.iter().any(|(_, item)| item.id == *id))
+                });
+            }
             match result {
-                Err(e) => self.error = e,
+                Err(e) => {
+                    self.recent.0.clear();
+                    self.tabs = TabReads::default();
+                    self.error = e;
+                }
                 Ok(batch) => {
+                    if !self.busy() && view.tab() && shelf == Shelf::Home && batch.warning.is_empty() {
+                        self.tabs.next.get_or_insert(0);
+                    }
+                    if fresh && self.first_page {
+                        self.recent.put(&view, &batch, super::motion::now());
+                        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                        if shelf == Shelf::Home
+                            && view.parent.is_none()
+                            && !batch.from_snapshot
+                            && !batch.rows.is_empty()
+                            && bluefin_universal::mesh::is_mesh(&s.token)
+                            && let Ok(rows) = serde_json::to_string(&serde_json::json!({
+                                "rows": &batch.rows[..batch.rows.len().min(128)],
+                                "complete": batch.warning.is_empty() && batch.rows.len() <= 128,
+                            }))
+                        {
+                            let handle = s.token.clone();
+                            schedule(async move {
+                                bluefin_universal::mesh::home_preview(&handle, Some(rows)).await;
+                            });
+                        }
+                    }
+                    self.recording = batch.recording.or(self.recording);
                     self.more = batch.more;
                     self.error = batch.warning;
-                    for (label, item) in batch.rows {
+                    for (label, mut item) in batch.rows {
+                        if view.shelf == Shelf::Live {
+                            self.schedule.seed_channel(&mut item);
+                        }
                         if item.id.is_nil() || self.objects.contains_key(&item.id) {
                             continue;
                         }
@@ -677,7 +1391,9 @@ impl Library {
                             if self.images.contains_key(&item.id) {
                                 self.recency.retain(|k| *k != item.id);
                                 self.recency.push_back(item.id);
-                            } else {
+                            } else if t.shelf != Shelf::Sports
+                                && !self.waiting.iter().any(|(id, _)| *id == item.id)
+                            {
                                 self.queue.push_back(item.id);
                             }
                             self.objects.insert(item.id, item);
@@ -692,8 +1408,8 @@ impl Library {
                 return true;
             };
             if let Ok(bytes) = response {
-                // Keep only decoded thumbnails from this session. Never write
-                // them to disk or share them with another user or source.
+                // Decoded pixels stay in this session. Only the encrypted
+                // compressed original may be reused by a remembered account.
                 if self.recency.len() >= 96
                     && let Some(old) = self.recency.pop_front()
                 {
@@ -704,10 +1420,46 @@ impl Library {
             }
             false
         });
-        while self.waiting.len() < 3 {
-            let Some(id) = self.queue.pop_front() else {
+        self.busy() || !self.waiting.is_empty()
+    }
+
+    /// Called after the visible render has reserved artwork slots. Never
+    /// compete with the first Home rows, foreground navigation or playback.
+    pub(super) fn prepare_tabs(&mut self, live: bool, cx: &mut gpui::Context<super::Bluefin>) {
+        let prioritize_channels = live && self.tabs.next == Some(0) && self.waiting.len() < 3;
+        if self.tabs.next.is_none() || self.busy() || !self.error.is_empty()
+            || !self.tabs.pending.is_empty() || (!prioritize_channels && !self.waiting.is_empty())
+            || self.feature.pending.is_some() || self.feature.logo_job.is_some()
+            || !self.view.as_ref().is_some_and(View::tab)
+        {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else { return };
+        let Some(view) = self.tabs.next_view(&mut self.recent, live, super::motion::now()) else {
+            return;
+        };
+        let mut job = run(fetch(session.clone(), view.clone(), None));
+        job.notify_on_completion(cx);
+        self.tabs.pending.push((view, job));
+    }
+
+    /// Only start requests for art used by the current render. Rows outside
+    /// the virtualized viewport stay eligible until scrolled into view.
+    pub(super) fn load_visible_art(&mut self, cx: &mut gpui::Context<super::Bluefin>) {
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
+        for id in self.requested_art.get_mut().drain(..) {
+            if self.waiting.len() >= 3 {
                 break;
+            }
+            let Some(index) = self.queue.iter().position(|next| *next == id) else {
+                continue;
             };
+            self.queue.remove(index);
+            if self.images.contains_key(&id) || self.waiting.iter().any(|(other, _)| *other == id) {
+                continue;
+            }
             let session = s.clone();
             let kind = self.objects.get(&id).map(|i| i.kind.as_str()).unwrap_or("");
             let wide = matches!(kind, "Video" | "MusicVideo");
@@ -715,24 +1467,226 @@ impl Library {
             self.waiting.push((
                 id,
                 run(async move {
-                    let bytes = match protocol::artwork(&session, id, wide).await {
-                        Err(_) if wide || poster => protocol::artwork(&session, id, !wide).await?,
-                        result => result?,
+                    let size = if poster { (384, 576) } else { THUMBNAIL };
+                    let fetch = |wide| {
+                        let session = &session;
+                        async move {
+                            let variant = match (wide, poster) {
+                                (true, _) => "wide",
+                                (_, true) => "poster",
+                                _ => "card",
+                            };
+                            display_art(
+                                session,
+                                id,
+                                variant,
+                                Some(size),
+                                protocol::card_artwork(session, id, wide, poster),
+                            )
+                            .await
+                        }
                     };
-                    if poster {
-                        decode_artwork(bytes, (384, 576))
-                    } else {
-                        thumbnail(bytes)
+                    match fetch(wide).await {
+                        Err(_) if wide || poster => fetch(!wide).await,
+                        result => result,
                     }
                 }),
             ));
         }
-        self.busy() || !self.waiting.is_empty()
+        self.notify_on_completion(cx);
     }
 }
 
-pub fn thumbnail(bytes: Vec<u8>) -> Reply<image::RgbaImage> {
-    decode_artwork(bytes, (512, 320))
+const ART_EDGE: u32 = 4096;
+const ART_MEMORY: u64 = 32 * 1024 * 1024;
+pub(super) const THUMBNAIL: (u32, u32) = (512, 320);
+
+// Browser decoders can resize a JPEG asynchronously. Only hand them a
+// bounded raster whose orientation and aspect we can preserve. PNG logos,
+// small covers and other formats keep their existing pixel/alpha path.
+#[cfg(any(target_family = "wasm", test))]
+fn jpeg_target(bytes: &[u8], (width, height): (u32, u32)) -> Option<(u32, u32)> {
+    use image::{ImageDecoder, codecs::jpeg::JpegDecoder, metadata::Orientation};
+    if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return None;
+    }
+    let mut decoder = JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    if w == 0
+        || h == 0
+        || w.max(h) > ART_EDGE
+        || u64::from(w) * u64::from(h) * 4 > ART_MEMORY
+        || (w <= width && h <= height)
+        || decoder.orientation().ok()? != Orientation::NoTransforms
+    {
+        return None;
+    }
+    let scale = (width as f64 / w as f64).min(height as f64 / h as f64);
+    let fit = |n: u32| (n as f64 * scale).round().max(1.) as u32;
+    Some((fit(w), fit(h)))
+}
+
+#[cfg(target_family = "wasm")]
+async fn browser_jpeg(bytes: &[u8], size: (u32, u32)) -> Option<image::RgbaImage> {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen(inline_js = r#"
+        // Some decoders accept size hints but return the entire source. Use
+        // that first frame, then avoid a full decode and canvas readback on every cover.
+        let subsamples = true
+        export function hasJpegDecoder() {
+            return subsamples && typeof ImageDecoder === 'function' && typeof OffscreenCanvas === 'function'
+        }
+        export async function resizedJpeg(bytes, width, height) {
+            const decoder = new ImageDecoder({
+                type:'image/jpeg', data:bytes, desiredWidth:width, desiredHeight:height
+            })
+            let timer
+            try {
+                const deadline = new Promise((_, reject) => {
+                    timer = setTimeout(() => {
+                        subsamples = false
+                        reject(Error('Artwork timeout'))
+                    }, 2500)
+                })
+                const {image} = await Promise.race([decoder.decode(), deadline])
+                try {
+                    if (image.displayWidth >= width * 2 || image.displayHeight >= height * 2) {
+                        subsamples = false
+                    }
+                    const ctx = new OffscreenCanvas(width, height).getContext('2d', {alpha:false, willReadFrequently:true})
+                    ctx.imageSmoothingQuality = 'high'
+                    ctx.drawImage(image, 0, 0, width, height)
+                    return new Uint8Array(ctx.getImageData(0, 0, width, height).data.buffer)
+                } finally { image.close() }
+            } finally {
+                clearTimeout(timer)
+                decoder.close()
+            }
+        }
+    "#)]
+    extern "C" {
+        #[wasm_bindgen(js_name=hasJpegDecoder)]
+        fn has_jpeg_decoder() -> bool;
+        #[wasm_bindgen(catch,js_name=resizedJpeg)]
+        async fn resized_jpeg(
+            bytes: &[u8],
+            width: u32,
+            height: u32,
+        ) -> Result<js_sys::Uint8Array, JsValue>;
+    }
+    if !has_jpeg_decoder() {
+        return None;
+    }
+    let (w, h) = jpeg_target(bytes, size)?;
+    let rgba = resized_jpeg(bytes, w, h).await.ok()?;
+    image::RgbaImage::from_raw(w, h, rgba.to_vec())
+}
+
+// A decoder can return a frame even when a JPEG was interrupted. Detect
+// repeated horizontal chroma bands, not simply the presence of green (sports
+// and nature artwork often have legitimately green backgrounds).
+fn damaged_scanlines(frame: &image::RgbaImage) -> bool {
+    let (w, h) = frame.dimensions();
+    if w < 32 || h < 64 {
+        return false;
+    }
+    let mut last = None;
+    let mut bands = 0;
+    let mut green_rows = 0;
+    for y in 0..h {
+        let mut min = u8::MAX;
+        let mut max = 0;
+        for x in 1..=12 {
+            let [r, g, b, _] = frame.get_pixel(x * w / 13, y).0;
+            if g < 105 || g.saturating_sub(r.max(b)) < 62 {
+                min = 0;
+                break;
+            }
+            min = min.min(g);
+            max = max.max(g);
+        }
+        if min == 0 || max - min > 12 {
+            last = None;
+            continue;
+        }
+        green_rows += 1;
+        if last.is_some_and(|v: u8| v.abs_diff(min) > 35) {
+            bands += 1;
+        }
+        last = Some(min);
+    }
+    bands >= 8 && green_rows * 2 > h
+}
+
+// The network future stays unpolled on a hit, so cached artwork does not
+// consume a media request slot or queue behind another thumbnail.
+async fn display_art(
+    _session: &Session,
+    _id: Uuid,
+    _variant: &'static str,
+    size: Option<(u32, u32)>,
+    fetch: impl Future<Output = Reply<Vec<u8>>>,
+) -> Reply<image::RgbaImage> {
+    let decode = |bytes| async move {
+        match size {
+            Some(bounds) => load_artwork(bytes, bounds).await,
+            None => super::cinema::decode_logo(bytes),
+        }
+    };
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    let handle = bluefin_universal::mesh::is_mesh(&_session.token).then_some(&_session.token);
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    if let Some(token) = handle
+        && let Some(bytes) = bluefin_universal::mesh::saved_art(token, _id, _variant, None).await
+        && let Ok(image) = decode(bytes).await
+    {
+        return Ok(image);
+    }
+    let bytes = fetch.await?;
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    if let Some(token) = handle.filter(|_| bytes.len() <= 160 * 1024) {
+        let image = decode(bytes.clone()).await?;
+        let token = token.clone();
+        schedule(async move {
+            bluefin_universal::mesh::saved_art(&token, _id, _variant, Some(bytes)).await;
+        });
+        return Ok(image);
+    }
+    decode(bytes).await
+}
+
+pub(super) async fn load_artwork(bytes: Vec<u8>, size: (u32, u32)) -> Reply<image::RgbaImage> {
+    let jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
+    if jpeg && !bytes.windows(2).rev().any(|marker| marker == [0xff, 0xd9]) {
+        return Err("Incomplete artwork".into());
+    }
+    #[cfg(target_family = "wasm")]
+    if let Some(image) = browser_jpeg(&bytes, size).await
+        && !damaged_scanlines(&image)
+    {
+        return Ok(image);
+    }
+    let image = decode_artwork(bytes, size)?;
+    if jpeg && damaged_scanlines(&image) {
+        return Err("Damaged artwork".into());
+    }
+    Ok(image)
+}
+
+#[test]
+fn reject_repeated_corrupt_scanlines_without_hiding_green_art() {
+    let green = image::Rgba([55, 230, 60, 255]);
+    let mut image = image::RgbaImage::from_pixel(256, 384, green);
+    assert!(!damaged_scanlines(&image));
+    for (_, y, p) in image.enumerate_pixels_mut() {
+        if y % 16 < 8 {
+            *p = image::Rgba([40, 133, 60, 255]);
+        }
+    }
+    assert!(damaged_scanlines(&image));
+    assert!(!damaged_scanlines(
+        &decode_artwork(include_bytes!("../assets/sintel.jpg").to_vec(), THUMBNAIL).unwrap()
+    ));
 }
 
 pub(super) fn decode_artwork(
@@ -743,13 +1697,32 @@ pub(super) fn decode_artwork(
         .with_guessed_format()
         .map_err(|_| "Unsupported artwork")?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(32 * 1024 * 1024);
+    limits.max_image_width = Some(ART_EDGE);
+    limits.max_image_height = Some(ART_EDGE);
+    limits.max_alloc = Some(ART_MEMORY);
     r.limits(limits);
     let picture = r.decode().map_err(|_| "Unsupported artwork")?;
     if picture.width() <= width && picture.height() <= height {
         return Ok(picture.into_rgba8());
     }
     Ok(picture.thumbnail(width, height).into_rgba8())
+}
+
+#[test]
+fn jpeg_resize_only_targets_bounded_downscales_and_preserves_shape() {
+    let wide = include_bytes!("../assets/sintel.jpg");
+    assert_eq!(jpeg_target(wide, THUMBNAIL), Some((512, 218)));
+    assert_eq!(jpeg_target(wide, (1920, 1080)), None);
+    assert_eq!(
+        jpeg_target(include_bytes!("../assets/bunny.webp"), THUMBNAIL),
+        None
+    );
+    assert_eq!(jpeg_target(&[0xff, 0xd8, 0xff, 0xc0], THUMBNAIL), None);
+    let mut oversized = wide.to_vec();
+    let sof = oversized
+        .windows(2)
+        .position(|w| w == [0xff, 0xc0])
+        .unwrap();
+    oversized[sof + 5..sof + 9].copy_from_slice(&[0x10, 0, 0x10, 0]);
+    assert_eq!(jpeg_target(&oversized, THUMBNAIL), None);
 }

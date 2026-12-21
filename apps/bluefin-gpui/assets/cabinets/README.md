@@ -4,7 +4,23 @@ The walnut portable and brushed metal stereo are original Bluefin renders. The H
 
 The web client fetches local cabinet assets on demand. A Heritage television uses a WebP with a transparent opening and, when video textures are available, a GPU model. The mesh contains no program footage. The browser supplies the current frame. A stream that does not allow texture access keeps its native decoder surface with the projected glass and bezel. Turning the TV requires the GPU model.
 
-The four original, AI-generated room backdrops are loaded independently of the cabinets. Den pairs with the Heritage set and pocket radios. Parlor pairs with the tabletop radio and classic CRT. Loft accompanies stereo receivers and Studio. Cinema accompanies the modern TV, projection and widescreen views. Each room has a calibrated furniture surface height. The display, controls, lighting and record sleeve are rendered separately at runtime.
+The four original, AI-generated room backdrops are loaded independently of the cabinets. In the interactive rooms each installation belongs to one physical space. The Den, Penthouse, Studio Loft and Listening Room offer a TV seat and a separate music position. The Parlor is for records and radio. The Theater is for projection. Each room has a calibrated furniture surface height. The display, controls, lighting and record sleeve are rendered separately at runtime.
+
+### Parlor and listening positions
+
+The Penthouse amplifier is centred on the wall beneath the moon print. The camera pivot, tap target and physical controls use the same receiver transform. Its record storage is below the amplifier. The Parlor is audio only and its light bake excludes the screen and strip emitters.
+
+The Parlor material atlas replaces the panorama at the existing lazy asset URL. Its top row contains wallcovering, parquet, walnut and carved chair colours. Its lower row contains a wool carpet, two paintings and three independent roughness channels. World-space wall and floor coordinates repeat in metres. Chairs, art and the carpet use authored UV coordinates. The OpenUSD exporter reads the same triangle corner coordinates from each scene's companion UV file.
+
+The carved chairs adapt [Arm Chair 01](https://polyhaven.com/a/ArmChair_01). The surfaces use [Floral Jacquard](https://polyhaven.com/a/floral_jacquard), [Herringbone Parquet](https://polyhaven.com/a/herringbone_parquet) and [Fine Grained Wood](https://polyhaven.com/a/fine_grained_wood) from Poly Haven under CC0. The wallcovering and upholstery were recoloured for the room. The Metropolitan Museum of Art provides the public domain [medallion carpet](https://www.metmuseum.org/art/collection/search/448422), [The Oxbow](https://www.metmuseum.org/art/collection/search/10497) and [The Veteran in a New Field](https://www.metmuseum.org/art/collection/search/11145).
+
+To regenerate the charts use the 1K glTF chair buffer, the 1K JPG diffuse and roughness maps and the Met's primaryImageSmall JPEG files named by object ID. Keep the upstream map filenames. The chair mesh stores quantised positions, split normals, texture coordinates and 16-bit indices.
+
+```sh
+python3 src/space/pack_parlor.py "$inputs" "$scratch/parlor"
+cp "$scratch/parlor/parlor-chair.bin" src/space/
+cp "$scratch/parlor/parlor-360.webp" assets/cabinets/
+```
 
 ## Mesh format
 
@@ -13,6 +29,8 @@ The first four bytes of heritage.bin spell BFTV. The following little-endian u32
 The tube has a 360 × 270 mm reference aperture. Its UVs project the 162 original glass triangles from a virtual deflection center 130 mm behind the model origin onto a plane 304 mm from that center. The fragment shader uses those UVs for the program and the scanline phase. When original field information is absent, the renderer estimates the line count from the decoded height. The model simulates a stable picture without interlaced flicker.
 
 ## Listening rooms
+
+The Parlor globe uses a small binary mask generated with `src/space/globe.py` from [Natural Earth 1:110m land](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/), public domain. The model has a separate paper surface, brass meridian, horizon ring and turned pedestal. The Loft has an illustrative block of neighbouring buildings outside the front window. These do not belong to the surveyed Penthouse skyline.
 
 The Den uses physical room geometry and metre-scale wall, carpet and furniture finishes. The small material atlas in `moon-print.webp` packs the three print faces and swatches of the veneer, carpet, pile, corduroy, curtain and cane from the Den reference. The map coordinates belong to the individual meshes. The panorama stays out of the room and the camera uses a perspective projection. Parlor, Loft, Cinema and OLED use individual material samples from their reference images. Each surface has its own UV chart. The geometry, camera and depth buffer are shared across seated playback, walking and WebXR. WebGPU uses the player's device and queue. WebGL2 uses the same meshes and decoder. The flat player remains available.
 
@@ -42,7 +60,9 @@ The next u32 gives the byte size of the Blender library. Each template has u16 v
 
 The Penthouse uses an adaptation of the [Glass Candle Jar](https://mint.gg/free-3d-models/glass-candle-jar) by Mint, [CC0](https://creativecommons.org/publicdomain/zero/1.0/). Blender checks its source hash, removes the lid and simplifies the jar. The other tabletop models are original. Three flowers use a procedural corolla with six whorls of 68 petals in total. Three smaller heads have independent folded petals and sepals. The reference in `reference/still-life.webp` guides the arrangement and colours. It is excluded from the web build.
 
-The optional `still-life.webp` holds a 2048 × 1920 light cache. Cycles renders the indexed player mesh with optical interiors, wire, wax and fine surface detail. Three 1408 × 640 layers store the response to the dimmable fixtures, a neutral screen and a reference candle. RGB uses the sRGB transfer function at −1.65 EV. The first alpha plane encodes reciprocal depth. Eight 320 × 480 tiles at the right contain independent path traces for two lateral positions and four heights of a finite soot column. These include shadows from the brass lattice, attenuation through the spirit and internal reflections in the cut crystal. Both renderers interpolate the nearby responses in linear light and use the reference response for distant receivers. The shader rejects samples occluded from the reference seat, shades newly visible surfaces analytically and adds live reflections. Indirect light and refraction are most accurate from the seat.
+Each room's reflection map also holds diffuse visibility in alpha. Cycles traces a short hemisphere against the stationary mesh at floor level (including the theater treads), the front wall and the rear wall. The 410, 205 and 205 rows store the three surfaces in metres using the bounds in `visibility.py` and the corresponding shader. Only diffuse receivers use this term. The movable TV, visitors, flame and mirrored copies cannot cast permanent imprints. Repack after rebuilding the RGB probes. The packer verifies the original RGB values byte for byte.
+
+The optional `still-life.webp` stores the Penthouse optical response at the sofa and listening seat. Each half of the 1952 × 2048 atlas contains four passes (fixtures, windows, screen, candle) at 976 × 306 or 976 × 512. Cycles traces the exported player meshes, crystal cuts, liquid interfaces, brass lattice and wax. RGB stores log₂(1 + 128 × radiance) / 12. The first alpha layer stores camera depth at 143 units per metre. The player projects a visible 3D point into its seat's layers, rejects occluded points, and combines the responses using live light levels and colours. The moving flame, disocclusions and views away from either eye position retain the interactive shader. This approximates refraction between seats and does not trace individual video pixels through the glass at playback time.
 
 The virtual jar starts fresh on the first Penthouse view of a playback session. A 30 mm pool radius, 26 mm of usable wax, assumed density of 900 kg/m³ and a 44 W wick give about 18.3 hours of continuous burn using the [NIST effective heat of combustion](https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=101159) of 43.8 MJ/kg. The wick and luminous mesh descend with the pool. Smooth air disturbances bend and stretch the flame while a three-band approximation of incandescent emission adjusts its colour. The bake sets the visible brightness separately from the fuel’s total thermal output. The flame and the reflected light share one monotonic clock independent of video playback. Reduced motion keeps the flame steady. This is a reduced model of a particular votive. It does not solve reacting fluid flow or retrace the room on every frame.
 
@@ -76,9 +96,74 @@ The first three rows of `waterfront.webp` contain colour, emission and roughness
 
 Negative X points toward Lower Manhattan and positive X toward Liberty Island. Outside the Penthouse, the shader uses the browser's local date, offset and a representative point in its time zone to approximate the solar direction and daylight. A clock-only curve is used if the time zone is unknown. Windows turn on in groups at dusk. No location permission is requested.
 
-The Rust integrator traces 48 shadow samples on the picture and 16 per other area source, 32 cosine-weighted first reflections and 16 second reflections per interior vertex. The Den reserves two coefficients for screen visibility through the curved glass and indirect return. Its reference bake traces against the actual fixed 4∶3 receiver. At playback the six phosphor patches sit 3.1% of the shorter screen dimension inside the glass. The renderer uses Snell refraction, Fresnel reflection and a fitted absorption coefficient. These are optical approximations. As the cabinet turns, its reference shadows give way to the rotated source normals. Blender Cycles integrates the same geometry at the six seats with five diffuse bounces. The fixture and sky channels supplement the vertex lighting near the reference view.
+The portable CPU integrator traces 48 shadow samples on the picture and 16 per other area source, 32 cosine-weighted first reflections and 16 second reflections per interior vertex. The Den reserves two coefficients for screen visibility through the curved glass and indirect return. Its reference bake traces against the actual fixed 4∶3 receiver. At playback the six phosphor patches sit 3.1% of the shorter screen dimension inside the glass. The renderer uses Snell refraction, Fresnel reflection and a fitted absorption coefficient. These are optical approximations. As the cabinet turns, its reference shadows give way to the rotated source normals. Blender Cycles integrates the same geometry at the six seats with five diffuse bounces. The fixture and sky channels supplement the vertex lighting near the reference view.
 
 The GPU area-averages every displayed source pixel into a 96 × 64 radiance map in linear light. It splits pixels across cell boundaries by covered area and uses zero energy outside the picture. Rough reflections filter this map. Diffuse transport uses a second reduction to six 32 × 32 regions. At each vertex the decoder combines those six radiances with the local transport weights before interpolation. In the Theater each traced path includes the throw from the lens, fabric incidence, lens falloff and a diffuse screen reflectance of 0.86. The active aperture, shutter and curtain cue scale the return. The flat panel rear strips use a separate perimeter sample. Gloss uses the reflected eye ray and a filtered intersection with the finite picture. The Penthouse table uses contact occluders and dielectric reflection. The glassware uses an approximate second interface and absorption through a cylindrical volume. These are approximations for fixed furniture and reference display sizes. No frame data leaves the GPU for the lighting pass. When pixel sampling is unavailable the native compositor fallback has limited colour response.
+
+### Baking room lighting on Apple silicon
+
+The checked-in lighting was baked with Metal. Run these commands from the GPUI app directory on a Mac with hardware ray tracing, Xcode command line tools, Python 3 and Rust. This keeps the existing shapes and texture atlases. For new geometry, first run the full rebuild below, then recompile the Rust example to embed the new pack.
+
+```sh
+set -eu
+scratch=$(mktemp -d)
+cargo build --locked --release --example bake-sets --target-dir "$scratch/target"
+xcrun clang++ -std=c++17 -O3 -fobjc-arc -framework Foundation -framework Metal src/space/metal/bake.mm -o "$scratch/bake"
+cp src/space/metal/transport.metal "$scratch/"
+"$scratch/bake" --check
+python3 tests/metal-transport.py "$scratch/bake"
+BLUEFIN_METAL_BAKER="$scratch/bake" "$scratch/target/release/examples/bake-sets" > "$scratch/uncompressed.bin"
+python3.12 -m venv "$scratch/usd"
+"$scratch/usd/bin/python" -m pip install zopfli
+"$scratch/usd/bin/python" src/space/metal/compact.py "$scratch/uncompressed.bin" "$scratch/furnishings.bin"
+test -s "$scratch/furnishings.bin"
+test "$(wc -c < "$scratch/furnishings.bin")" -le 1048576
+cp "$scratch/furnishings.bin" assets/cabinets/furnishings.bin
+cargo test --locked --features render-tests --lib light_profiles
+```
+
+The Rust packer supplies the room triangles, receiver normals, material response, Den cabinet and area lights. The helper compiles the adjacent Metal kernel at runtime. It takes 64 direct samples per area light and per screen region, then traces 1,024 cosine-weighted paths per interior receiver through up to ten diffuse reflections. Paths terminate early when all throughput components fall below 0.00001 of their starting values. The first reflection samples each of the six screen regions independently. The analytic checks cover a square emitter, obstruction, transmission, coloured reflection and directionality. Leave `BLUEFIN_METAL_BAKER` unset for the portable CPU bake. A requested Metal bake fails if the helper cannot run.
+
+The player recombines the precomputed weights with live video and fixture levels. Visibility uses the reference geometry. Reflectance is approximated in RGB, thin surfaces use a transmission coefficient and sources use softened falloff at short distances. The diffuse bake does not resolve caustics or trace each video pixel at playback. The helper is only needed when rebuilding the asset.
+
+The Den uses separate short loop and long cut pile surfaces. Their estimated linear diffuse reflectances are 0.16 and 0.098. The darker pile has inter-fibre occlusion, with a broad grazing response instead of a varnish-like highlight. The [Carpet Institute’s measured examples](https://www.carpetinstitute.com.au/wp-content/uploads/Carpets274_Light-Reflectance.pdf) illustrate how strongly the dye and construction affect reflectance. [Microfibre sheen](https://docs.omniverse.nvidia.com/materials-and-rendering/latest/templates/parameters/OmniSurface_Sheen.html) informs the edge response. [Walnut measurements](https://www.spectraldb.com/measurements/00440/) inform the panelling. Other finish values are estimates using [Epic’s material conventions](https://dev.epicgames.com/documentation/en-us/unreal-engine/physically-based-materials-in-unreal-engine) and [dielectric interface optics](https://www.pbr-book.org/3ed-2018/Reflection_Models/Specular_Reflection_and_Transmission). A photographed swatch alone cannot determine the full angular scattering function.
+
+The final packing pass zlib-compresses the shared 77,037-byte Blender library with a ZFR1 tag, recompresses the six transport arrays and checks that every decoded byte matches. For a local edit, set BLUEFIN_REBAKE_ROOMS to a comma-separated list of changed room indices. Omit it for changes to shared geometry or transport. Refresh the matching fixture paths and device traces after geometry changes.
+
+### Independent fixtures and OpenUSD
+
+Rebuild the companion pack with the same receiver ordering as the lighting bake above. The point-to-light contributions are clustered into 96 profiles per room. Brightness, white temperature and RGB adjust the individual lights under the main dimmer. Candle, daylight, picture and backlight have separate paths. The player uses the original main dimmer if the companion pack is unavailable.
+
+```sh
+mkdir -p "$scratch/scenes"
+BLUEFIN_LIGHT_SCENES="$scratch/scenes" "$scratch/target/release/examples/bake-sets"
+"$scratch/usd/bin/python" -m pip install numpy usd-core==26.11
+# Optional convergence check. Each result bins reflection pairs from 1–2 through 15–16.
+"$scratch/usd/bin/python" tests/metal-bounces.py "$scratch/bake" "$scratch/scenes" > "$scratch/bounces.json"
+for id in 0 1 2 3 4 5; do
+  "$scratch/bake" --fixtures < "$scratch/scenes/$id.bfm" > "$scratch/scenes/$id.raw"
+done
+"$scratch/usd/bin/python" src/space/metal/fixtures.py "$scratch/scenes" "$scratch/scenes" "$scratch/fixtures.bin"
+BLUEFIN_DEVICES="$scratch/scenes/devices" cargo test --locked --manifest-path apple-room/Cargo.toml export_room_devices -- --ignored
+"$scratch/usd/bin/python" src/space/metal/stereo.py "$scratch/scenes" "$scratch/bake"
+"$scratch/usd/bin/python" src/space/metal/stereo.py "$scratch/scenes" "$scratch/fixtures.bin" assets/cabinets/fixtures.bin
+```
+
+The BFL2 companion adds six length-prefixed fields after the BFL1 records. Each nonempty field inflates to a 256-entry table and one index per fixed audio vertex. Entries contain five square-root encoded gains for house, sky, screen, edge lighting and candle, plus the lamp profile. The M4 traces 1,024 paths per distinct position and normal with up to ten diffuse bounces. Album covers and moving controls have no baked occlusion. The TV contribution uses a fixed display pose and approximate colour sampling in the live renderer. The equipment shadows in the surrounding room remain approximations.
+
+For editable lighting studies, export the harbour and installed equipment, then convert the BFM files. The stage generator can also run with just the BFM files for a minimal transport diagnostic.
+
+```sh
+sh src/space/metal/charts.sh "$scratch/scenes"
+BLUEFIN_WATERFRONT="$scratch/scenes/Waterfront.bin" "$scratch/target/release/examples/bake-sets"
+BLUEFIN_DEVICES="$scratch/scenes/devices" cargo test --locked --manifest-path apple-room/Cargo.toml export_room_devices -- --ignored
+for name in Atlas Hardware Heritage; do
+  ffmpeg -v error -i "$scratch/scenes/devices/$name.webp" -frames:v 1 "$scratch/scenes/$name.png"
+done
+"$scratch/usd/bin/python" src/space/metal/rooms.py "$scratch/scenes"
+```
+
+Keep the PNG textures and the Textures directory beside the USDC files. The converter reopens each metre-scale Y-up stage and checks mesh and light counts. Use the Seat camera. The installation on /Room/Device includes both listening and viewing equipment where the room has both. Each source retains its spans and relative power in the `bluefin:emitter` attribute. Den includes an instanced pile and the TUNR faceplate with separate phosphor UVs. Penthouse includes a static, metre-scale harbour. The Theater rectangle represents the lit projection surface. The stages use preview finishes and approximate opacity. Shader-driven display pixels, animation and view-dependent effects remain in the player. Keep the editor and its working scenes outside the public app package.
 
 ### Rebuilding
 
@@ -104,13 +189,20 @@ BLUEFIN_TABLE="$scratch/seat.mesh" "$scratch/bake-sets" "$scratch/forms.bin"
 for pass in room:40 screen:28 fire:32 burn:64; do
     blender -b --factory-startup --python-exit-code 1 -P src/space/table.py -- "$scratch" "${pass%:*}" "${pass#*:}"
 done
-python3 src/space/table_atlas.py "$scratch"
-cp "$scratch/still-life.webp" assets/cabinets/still-life.webp
 # Optional reference and oblique camera checks
 for view in proof turn; do
     blender -b --factory-startup --python-exit-code 1 -P src/space/table.py -- "$scratch" "$view" 72
 done
 BLUEFIN_CYCLES="$scratch" "$scratch/bake-sets" "$scratch/forms.bin" > /dev/null
+mkdir -p "$scratch/contact"
+BLUEFIN_VISIBILITY="$scratch/contact" cargo test --locked --features render-tests --lib export_architecture -- --ignored
+blender -b --factory-startup --python-exit-code 1 -P src/space/metal/visibility.py -- "$scratch/contact"
+python3 src/space/metal/pack_visibility.py "$scratch/contact" assets/cabinets
+# Use a clean directory for the two-seat bake. SURFACE9 holds the UE light passes.
+mkdir -p "$scratch/optics"
+BLUEFIN_TABLE_MESH="$scratch/optics/table.mesh" cargo test --locked --features render-tests --lib export_table_optics -- --ignored
+blender -b --factory-startup --python-exit-code 1 -P src/space/metal/optics.py -- "$scratch/optics" both 84 "$SURFACE9"
+python3 src/space/table_atlas.py "$scratch/optics" assets/cabinets/still-life.webp
 blender -b --factory-startup --python-exit-code 1 -P src/space/irradiance.py -- "$scratch"
 ffmpeg -loglevel error -framerate 1 -i "$scratch/light%d.png" -vf 'tile=2x3,format=yuv420p' -frames:v 1 -map_metadata -1 -c:v libwebp -quality 84 -compression_level 6 "$scratch/light.webp"
 "$scratch/bake-sets" "$scratch/forms.bin" "$scratch/light.webp" "$scratch/weave.webp" > "$scratch/furnishings.bin"
@@ -147,3 +239,15 @@ The clear-air model assumes 10 °C and approximately 1003 mbar. It uses Saemunds
 Run `cargo test --locked --features render-tests --lib sky::tests` to check the positions and phases against independent [JPL DE440s](https://ssd.jpl.nasa.gov/planets/eph_export.html) fixtures evaluated with [Skyfield](https://rhodesmill.org/skyfield/positions.html), as well as clock transitions, eclipses and skyline occlusion.
 
 The separate star data file `../bright-stars.bin` is adapted from [David Nash’s HYG Database v4.1](https://github.com/astronexus/HYG-Database) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). The adapted catalogue retains that license. It includes rows with a Hipparcos ID and apparent visual magnitude at most 3.3 in source order. Each ten-byte record contains little-endian right ascension (unsigned, 65536 units per turn), signed declination (32767 units per quadrant), magnitude plus 1.5 and signed B−V colour index (both in units of 0.02, with 0.5 as the colour fallback). The last four bytes store the two signed little-endian proper motions (μα cos δ, μδ) in milliarcseconds per year. The vertex shader advances the J2000 coordinates using those motions before applying the observer basis and atmospheric refraction. The catalogue contains 233 bright stars.
+
+### Receiver geometry
+
+The monitor loudspeakers and turntable in the room kit are adapted from
+[Vintage Stereo Hi-Fi Stack w/ Speakers](https://sketchfab.com/3d-models/vintage-stereo-hi-fi-stack-w-speakers-31f5862ac47b436f8db70f8aa47d2b07)
+by [Glowbox 3D](https://sketchfab.com/ra3id), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+The components were separated, rescaled, quantized and given a shared albedo
+chart with Bluefin's meter and tuner scales. The receiver chassis, controls,
+lighting and display cases are built in Rust. For a rebuild with NumPy,
+Pillow and Adwaita Sans installed, use the original
+[GLB](https://huggingface.co/datasets/allenai/objaverse/resolve/main/glbs/000-136/31f5862ac47b436f8db70f8aa47d2b07.glb)
+and run `python3 src/space/pack_hifi.py stereo.glb assets/cabinets/furnishings.bin updated.bin assets/cabinets/bluefin-badge.webp` with resvg on PATH. The packer reads the two Bluefin Connect SVGs and the bundled Inter Bold typeface. It removes the background from the mark and uses the fin colour for the wordmark. The waves retain the source periwinkle on both finishes. The tuner keeps its original UV atlas from `heritage.bin`.
