@@ -1,0 +1,168 @@
+diff --git a/crates/ferrofin-core/src/authorization_context.rs b/crates/ferrofin-core/src/authorization_context.rs
+index 0804703f9f2c37326682850b7b65554df52ba705..e3b55f820fbfa752588905000c9a47352142b7dc 100644
+--- a/crates/ferrofin-core/src/authorization_context.rs
++++ b/crates/ferrofin-core/src/authorization_context.rs
+@@ -313,6 +313,7 @@ impl FerrofinAuthorizationContext {
+         device: &DeviceEntity,
+         token: &str,
+     ) -> Result<(), ServiceError> {
++        reject_mesh_bound_legacy_token(device)?;
+         if device.device_id.starts_with("bluefin-managed:") {
+             let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM FerrofinManagedPairing p JOIN Devices d ON d.DeviceId=p.DeviceId WHERE d.AccessToken=? AND p.State IN ('authorized','exchanged') AND (p.Expires>unixepoch() OR p.State='exchanged'))")
+                 .bind(token).fetch_one(self.db.pool()).await.map_err(|_|ServiceError::Backend("managed pairing persistence failed".into()))?;
+@@ -471,6 +472,7 @@ impl AuthService for FerrofinAuthorizationContext {
+             .device_by_token(&token)
+             .await?
+             .ok_or_else(|| ServiceError::unauthorized("session revoked"))?;
++        reject_mesh_bound_legacy_token(&device)?;
+         if parts
+             .device_id
+             .as_ref()
+@@ -731,6 +733,16 @@ fn url_decode(input: &str) -> Cow<'_, str> {
+     Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+ }
+ 
++
++pub(crate) fn reject_mesh_bound_legacy_token(device: &DeviceEntity) -> Result<(), ServiceError> {
++    if device.device_id.starts_with("bluefin-mesh:") {
++        return Err(ServiceError::unauthorized(
++            "mesh-bound sessions require the active mesh transport",
++        ));
++    }
++    Ok(())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/ferrofin-core/src/session_manager.rs b/crates/ferrofin-core/src/session_manager.rs
+index c894f87e80dcbaefa8776dbecf09d03f79c4d22b..05096646c2c52b21a54a34462e02d56dbf27263e 100644
+--- a/crates/ferrofin-core/src/session_manager.rs
++++ b/crates/ferrofin-core/src/session_manager.rs
+@@ -3238,13 +3238,17 @@ impl FerrofinSessionManager {
+         &self,
+         token: &str,
+     ) -> Result<Option<DeviceEntity>, ServiceError> {
+-        sqlx::query_as::<_, DeviceEntity>(
++        let device = sqlx::query_as::<_, DeviceEntity>(
+             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" LIMIT 1"#,
+         )
+         .bind(token)
+         .fetch_optional(self.db.pool())
+         .await
+-        .map_err(db_err)
++        .map_err(db_err)?;
++        if let Some(device) = device.as_ref() {
++            crate::authorization_context::reject_mesh_bound_legacy_token(device)?;
++        }
++        Ok(device)
+     }
+ }
+ 
+diff --git a/crates/ferrofin-db/migrations/0052_bluefin_passkeys.sql b/crates/ferrofin-db/migrations/0052_bluefin_passkeys.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..af1c65eae5784100d5c8b6936c47b2a8d11b6cc9
+--- /dev/null
++++ b/crates/ferrofin-db/migrations/0052_bluefin_passkeys.sql
+@@ -0,0 +1,6 @@
++CREATE TABLE BluefinPasskeys (
++    CredentialId BLOB PRIMARY KEY NOT NULL,
++    UserId TEXT NOT NULL REFERENCES Users(Id) ON DELETE CASCADE,
++    Credential TEXT NOT NULL
++);
++CREATE INDEX IX_BluefinPasskeys_UserId ON BluefinPasskeys(UserId);
+diff --git a/crates/ferrofin-db/migrations/0053_bluefin_mesh_accounts.sql b/crates/ferrofin-db/migrations/0053_bluefin_mesh_accounts.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3da1c355505f27a72933bc19367d02f9a14cad5
+--- /dev/null
++++ b/crates/ferrofin-db/migrations/0053_bluefin_mesh_accounts.sql
+@@ -0,0 +1,67 @@
++-- Additive account-owner extension. Users, BluefinPasskeys and Devices remain
++-- the identity, passkey and bearer stores.
++CREATE TABLE BluefinMeshAuthority (
++ Id INTEGER PRIMARY KEY CHECK(Id=1),
++ AuthorityId BLOB NOT NULL CHECK(length(AuthorityId)=32),
++ LiveEpoch BLOB NOT NULL CHECK(length(LiveEpoch)=32),
++ Generation INTEGER NOT NULL CHECK(Generation>0)
++);
++CREATE TABLE BluefinMeshInvites (
++ Id BLOB PRIMARY KEY CHECK(length(Id)=32),
++ Epoch BLOB NOT NULL CHECK(length(Epoch)=32),
++ CapsuleHash BLOB NOT NULL CHECK(length(CapsuleHash)=32),
++ Intent TEXT NOT NULL CHECK(Intent IN ('login','signup')),
++ UserId TEXT REFERENCES Users(Id) ON DELETE CASCADE,
++ Expires INTEGER NOT NULL,
++ State TEXT NOT NULL CHECK(State IN ('issued','claimed','consumed','revoked')),
++ OutcomeId TEXT, ClaimedDevice BLOB, ClaimRequestId BLOB, ClaimRequestHash BLOB,
++ CHECK((Intent='login' AND UserId IS NOT NULL) OR (Intent='signup' AND UserId IS NULL))
++);
++CREATE INDEX BluefinMeshInviteExpiry ON BluefinMeshInvites(Epoch,State,Expires);
++CREATE TABLE BluefinMeshSignups (
++ Id TEXT PRIMARY KEY CHECK(length(Id)=64),
++ InvitationId BLOB NOT NULL UNIQUE REFERENCES BluefinMeshInvites(Id),
++ DevicePublicKey BLOB NOT NULL CHECK(length(DevicePublicKey)=1952),
++ DeviceLabel TEXT NOT NULL, Username TEXT NOT NULL,
++ CredentialId BLOB NOT NULL UNIQUE, Credential TEXT NOT NULL,
++ Created INTEGER NOT NULL,
++ State TEXT NOT NULL CHECK(State IN ('pending','approved','denied')),
++ UserId TEXT REFERENCES Users(Id) ON DELETE SET NULL, SessionId TEXT
++);
++CREATE TABLE BluefinMeshSessions (
++ Id TEXT PRIMARY KEY CHECK(length(Id)=64),
++ UserId TEXT NOT NULL REFERENCES Users(Id) ON DELETE CASCADE,
++ DevicePublicKey BLOB NOT NULL CHECK(length(DevicePublicKey)=1952),
++ DeviceLabel TEXT NOT NULL, DeviceId TEXT NOT NULL UNIQUE,
++ Created INTEGER NOT NULL, Expires INTEGER NOT NULL,
++ Revoked INTEGER NOT NULL DEFAULT 0 CHECK(Revoked IN (0,1))
++);
++CREATE TABLE BluefinMeshReceipts (
++ RequestId BLOB PRIMARY KEY CHECK(length(RequestId)=32),
++ DevicePublicKey BLOB NOT NULL CHECK(length(DevicePublicKey)=1952),
++ RequestHash BLOB NOT NULL CHECK(length(RequestHash)=32), Response TEXT NOT NULL
++);
++CREATE TRIGGER BluefinMeshSpendIsTerminal BEFORE UPDATE OF State ON BluefinMeshInvites
++WHEN (OLD.State IN ('consumed','revoked') AND NEW.State!=OLD.State)
++ OR (OLD.State='claimed' AND NEW.State='issued')
++BEGIN SELECT RAISE(ABORT,'mesh invitation is terminal'); END;
++CREATE TRIGGER BluefinMeshSignupIsTerminal BEFORE UPDATE OF State ON BluefinMeshSignups
++WHEN OLD.State IN ('approved','denied') AND NEW.State!=OLD.State
++BEGIN SELECT RAISE(ABORT,'mesh signup is terminal'); END;
++CREATE TRIGGER BluefinMeshMintFence BEFORE INSERT ON Devices
++WHEN substr(NEW.DeviceId,1,13)='bluefin-mesh:'
++BEGIN
++ SELECT CASE WHEN NOT EXISTS (
++  SELECT 1 FROM BluefinMeshSessions WHERE DeviceId=NEW.DeviceId
++   AND lower(UserId)=lower(NEW.UserId) AND Revoked=0
++   AND Expires>unixepoch()*1000
++ ) THEN RAISE(ABORT,'mesh device grant unavailable') END;
++END;
++CREATE TRIGGER BluefinMeshRevoke AFTER UPDATE OF Revoked ON BluefinMeshSessions
++WHEN NEW.Revoked=1
++BEGIN DELETE FROM Devices WHERE DeviceId=NEW.DeviceId; END;
++CREATE TRIGGER BluefinMeshSessionDelete AFTER DELETE ON BluefinMeshSessions
++BEGIN DELETE FROM Devices WHERE DeviceId=OLD.DeviceId; END;
++CREATE TRIGGER BluefinMeshDeviceRevoked AFTER DELETE ON Devices
++WHEN substr(OLD.DeviceId,1,13)='bluefin-mesh:'
++BEGIN UPDATE BluefinMeshSessions SET Revoked=1 WHERE DeviceId=OLD.DeviceId; END;
+diff --git a/crates/ferrofin-db/migrations/0054_bluefin_mesh_session_revocations.sql b/crates/ferrofin-db/migrations/0054_bluefin_mesh_session_revocations.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..572494dd76b4f795dc16485ac27f81d6f80f351d
+--- /dev/null
++++ b/crates/ferrofin-db/migrations/0054_bluefin_mesh_session_revocations.sql
+@@ -0,0 +1,16 @@
++-- The account owner retains at most one immutable revoke receipt per session.
++-- No device secret or bearer token is copied into this table.
++CREATE TABLE BluefinMeshSessionRevocations (
++ SessionId TEXT PRIMARY KEY REFERENCES BluefinMeshSessions(Id) ON DELETE CASCADE,
++ RequestId BLOB NOT NULL UNIQUE CHECK(length(RequestId)=32),
++ DevicePublicKey BLOB NOT NULL CHECK(length(DevicePublicKey)=1952),
++ RequestHash BLOB NOT NULL CHECK(length(RequestHash)=32),
++ Response TEXT NOT NULL
++);
++CREATE TRIGGER BluefinMeshSessionRevocationImmutable
++ BEFORE UPDATE ON BluefinMeshSessionRevocations
++ BEGIN SELECT RAISE(ABORT,'mesh revocation receipt is immutable'); END;
++CREATE TRIGGER BluefinMeshSessionRevokedIsTerminal
++ BEFORE UPDATE OF Revoked ON BluefinMeshSessions
++ WHEN OLD.Revoked=1 AND NEW.Revoked!=1
++ BEGIN SELECT RAISE(ABORT,'mesh session revocation is terminal'); END;
