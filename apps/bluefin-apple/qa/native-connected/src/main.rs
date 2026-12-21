@@ -305,7 +305,7 @@ fn main() {
     let a = wav(0);
     let v = wav(1);
     let mix = wav(2);
-    let hash = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+    let hash = |b: &[u8]| hex::encode(Sha256::digest(b));
     let revision = hash(&[a.as_slice(), v.as_slice()].concat());
     let lines:Vec<Value>=(0..30).map(|i|{let t=i as f64*6.;json!({"id":format!("original-line-{i}"),"voice":if i%3==0{"lead"}else if i%3==1{"partner"}else{"together"},"tokens":[{"text":"Lanterns ","start":t,"end":t+2.},{"text":"cross ","start":t+2.,"end":t+4.},{"text":"the test shore","start":t+4.,"end":t+6.}]})}).collect();
     let manifest = json!({"itemId":ID,"revision":revision,"durationSeconds":180,"processing":"suppliedStems","accompaniment":{"sha256":hash(&a),"bytes":a.len()},"leadVocal":{"sha256":hash(&v),"bytes":v.len()},"timeline":{"offsetSeconds":0,"lines":lines}});

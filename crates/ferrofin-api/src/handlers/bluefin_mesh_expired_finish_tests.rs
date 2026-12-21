@@ -16,7 +16,7 @@ async fn expire(f: &Fixture, start: &Value) {
     }
 }
 
-async fn restart(wire: Wire, seed: u8) -> Wire {
+async fn restart(wire: Wire, identity: &DeviceIdentity) -> Wire {
     let Wire {
         mut f,
         address: previous,
@@ -25,14 +25,9 @@ async fn restart(wire: Wire, seed: u8) -> Wire {
     } = wire;
     stop.send(true).unwrap();
     task.await.unwrap();
-    let server = PqcEndpoint::server(
-        &DeviceIdentity::from_seed([seed; 32]).unwrap(),
-        "127.0.0.1:0".parse().unwrap(),
-        vec![],
-        SERVICE,
-    )
-    .await
-    .unwrap();
+    let server = PqcEndpoint::server(identity, "127.0.0.1:0".parse().unwrap(), vec![], SERVICE)
+        .await
+        .unwrap();
     let address = server.server_address().unwrap();
     assert_eq!(
         address.identity(),
@@ -112,13 +107,13 @@ async fn no_grant(f: &Fixture, receipt_count: i64) {
 
 #[tokio::test]
 async fn mesh_native_unsent_finish_expiry_commits_one_terminal_receipt_over_pq() {
-    let wire = Wire::new(150).await;
+    let wire = Wire::new().await;
     let user = account(&wire.f, "unsent_expired_native").await;
     let device = DeviceIdentity::from_seed([151; 32]).unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
     let start = wire.begin(&client, &device, user, 1).await;
     let registration = wire.options(&client, &start, 2, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -199,13 +194,14 @@ async fn mesh_native_unsent_finish_expiry_commits_one_terminal_receipt_over_pq()
 
 #[tokio::test]
 async fn mesh_native_expired_finish_recovers_after_pending_eviction_and_restart_over_pq() {
-    let wire = Wire::new(153).await;
+    let authority = DeviceIdentity::generate().unwrap();
+    let wire = Wire::with_identity(&authority, true).await;
     let user = account(&wire.f, "restarted_expired_native").await;
     let device = DeviceIdentity::from_seed([154; 32]).unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
     let start = wire.begin(&client, &device, user, 1).await;
     let registration = wire.options(&client, &start, 2, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -226,7 +222,7 @@ async fn mesh_native_expired_finish_recovers_after_pending_eviction_and_restart_
             .await
             .contains_key(start["body"]["challenge_id"].as_str().unwrap())
     );
-    let wire = restart(wire, 153).await;
+    let wire = restart(wire, &authority).await;
     assert!(wire.f.service.pending.lock().await.is_empty());
     let rejected = wire.request(&client, &finish).await;
     assert_eq!(
@@ -234,7 +230,7 @@ async fn mesh_native_expired_finish_recovers_after_pending_eviction_and_restart_
         Some(FinishRejectionReason::ClaimExpired)
     );
     no_grant(&wire.f, 1).await;
-    let wire = restart(wire, 153).await;
+    let wire = restart(wire, &authority).await;
     assert_eq!(
         wire.request(&client, &finish).await,
         rejected,
@@ -246,7 +242,7 @@ async fn mesh_native_expired_finish_recovers_after_pending_eviction_and_restart_
 
 #[tokio::test]
 async fn mesh_native_expired_unsent_signup_cannot_issue_an_account_or_approval_over_pq() {
-    let wire = Wire::new(155).await;
+    let wire = Wire::new().await;
     let device = DeviceIdentity::from_seed([156; 32]).unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
     let start = wire
@@ -262,7 +258,7 @@ async fn mesh_native_expired_unsent_signup_cannot_issue_an_account_or_approval_o
         )
         .await;
     let registration = wire.options(&client, &start, 2, None).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -292,13 +288,13 @@ async fn mesh_native_expired_unsent_signup_cannot_issue_an_account_or_approval_o
 
 #[tokio::test]
 async fn mesh_native_expiry_never_reclassifies_a_successful_receipt_over_pq() {
-    let wire = Wire::new(157).await;
+    let wire = Wire::new().await;
     let user = account(&wire.f, "successful_expired_claim").await;
-    let device = DeviceIdentity::from_seed([158; 32]).unwrap();
+    let device = DeviceIdentity::generate().unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
     let start = wire.begin(&client, &device, user, 1).await;
     let registration = wire.options(&client, &start, 2, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -342,7 +338,7 @@ async fn mesh_native_expiry_never_reclassifies_a_successful_receipt_over_pq() {
 async fn mesh_native_expiry_receipt_failure_rolls_back_terminal_claim_retirement() {
     let f = fixture().await;
     let user = account(&f, "expired_receipt_rollback").await;
-    let device = DeviceIdentity::from_seed([159; 32]).unwrap();
+    let device = DeviceIdentity::generate().unwrap();
     let start = begin(
         &f,
         f.invite(InviteIntent::Login, Some(user)).await,
@@ -352,7 +348,7 @@ async fn mesh_native_expiry_receipt_failure_rolls_back_terminal_claim_retirement
     )
     .await;
     let registration = options(&f, &device, &start, Some(PASSWORD)).await;
-    let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut authenticator = SoftPasskey::new(true);
     let finish = finish_request(
         &start,
         &device,
@@ -423,7 +419,7 @@ async fn mesh_native_expiry_requires_original_pin_generation_authority_and_nativ
         } else {
             Some(options(&f, &device, &start, Some(PASSWORD)).await)
         };
-        let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        let mut authenticator = SoftPasskey::new(true);
         let credential = registration.as_ref().map_or_else(
             || json!({}),
             |options| credential(&mut authenticator, options, &f.service.address),
@@ -541,7 +537,7 @@ async fn mesh_native_expiry_after_writer_wait_commits_rejection_in_the_grant_tra
         )
         .await;
         let registration = options(&f, &device, &start, Some(PASSWORD)).await;
-        let mut authenticator = WebauthnAuthenticator::new(SoftPasskey::new(true));
+        let mut authenticator = SoftPasskey::new(true);
         let finish = finish_request(
             &start,
             &device,

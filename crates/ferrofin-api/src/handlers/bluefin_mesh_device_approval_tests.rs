@@ -96,11 +96,11 @@ async fn post_json(router: axum::Router, route: &str, value: Value) -> (StatusCo
 
 #[tokio::test]
 async fn mesh_device_approval_binds_one_key_over_pq_without_native_passkey_configuration() {
-    let wire = Wire::with_native_profile(157, false).await;
+    let wire = Wire::with_native_profile(false).await;
     assert!(wire.f.service.native_passkeys.is_none());
     let user = account(&wire.f, "approved_device").await;
-    let device = DeviceIdentity::from_seed([158; 32]).unwrap();
-    let other = DeviceIdentity::from_seed([159; 32]).unwrap();
+    let device = DeviceIdentity::generate().unwrap();
+    let other = DeviceIdentity::generate().unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
     let other_client = PqcEndpoint::client(&other).await.unwrap();
     let invitation = approved(&wire.f, user, &device).await;
@@ -560,7 +560,7 @@ async fn connect_device(f: &Fixture, user: Uuid) -> ConnectInvite {
 
 #[tokio::test]
 async fn mesh_device_connect_enrolls_a_builtin_key_and_replays_only_that_key_over_pq() {
-    let wire = Wire::with_native_profile(181, false).await;
+    let wire = Wire::with_native_profile(false).await;
     assert!(wire.f.service.native_passkeys.is_none());
     let user = account(&wire.f, "device_connect_owner").await;
     let device = DeviceIdentity::from_seed([182; 32]).unwrap();
@@ -788,7 +788,7 @@ async fn mesh_device_connect_concurrent_keys_cannot_share_one_owner_capability()
 #[tokio::test]
 async fn mesh_automatic_approval_return_saves_then_enrolls_the_same_key_over_real_pq() {
     use bluefin_mesh_connect::native::approval_return::{ApprovalReturnHost, ReceiveState};
-    let wire = Wire::with_native_profile(221, false).await;
+    let wire = Wire::with_native_profile(false).await;
     let user = account(&wire.f, "automatic_return_owner").await;
     let receiver = DeviceIdentity::from_seed([222; 32]).unwrap();
     let host = ApprovalReturnHost::prepare(

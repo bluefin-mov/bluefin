@@ -354,7 +354,7 @@ async fn finish(
                  SELECT ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM BluefinPasskeys WHERE UserId = ?) < 12
                  ON CONFLICT(CredentialId) DO NOTHING",
             )
-            .bind(key.cred_id().as_ref())
+            .bind(key.cred_id().as_slice())
             .bind(&id)
             .bind(payload)
             .bind(&service.rp_id)
@@ -378,7 +378,7 @@ async fn finish(
                 "SELECT Credential FROM BluefinPasskeys WHERE UserId = ? AND CredentialId = ? AND (RelyingPartyId = ? OR RelyingPartyId IS NULL) AND NativeAccountBinding IS NULL AND NativeServerIdentity IS NULL",
             )
             .bind(&id)
-            .bind(result.cred_id().as_ref())
+            .bind(result.cred_id().as_slice())
             .bind(&service.rp_id)
             .fetch_optional(service.db.pool())
             .await
@@ -390,7 +390,7 @@ async fn finish(
             }
             let payload = serde_json::to_string(&key).map_err(storage_error)?;
             let changed = sqlx::query("UPDATE BluefinPasskeys SET Credential = ? WHERE UserId = ? AND CredentialId = ? AND Credential = ? AND (RelyingPartyId = ? OR RelyingPartyId IS NULL) AND NativeAccountBinding IS NULL AND NativeServerIdentity IS NULL")
-                .bind(payload).bind(&id).bind(result.cred_id().as_ref()).bind(previous).bind(&service.rp_id).execute(service.db.writer()).await.map_err(storage_error)?;
+                .bind(payload).bind(&id).bind(result.cred_id().as_slice()).bind(previous).bind(&service.rp_id).execute(service.db.writer()).await.map_err(storage_error)?;
             if changed.rows_affected() != 1 {
                 return Err(refused());
             }

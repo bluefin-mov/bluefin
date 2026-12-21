@@ -19,7 +19,7 @@ fn error(message: &str) -> Box<dyn std::error::Error> {
     io::Error::new(io::ErrorKind::InvalidData, message).into()
 }
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value
