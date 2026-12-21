@@ -48,7 +48,7 @@ hkdf = { workspace = true, default-features = true, optional = true }
 
 n0-future = { workspace = true, default-features = true, optional = true }
 iroh-blobs = { version = "=0.105.0", default-features = false, optional = true }
-iroh-gossip = { version = "=0.102.0", default-features = false, optional = true }
+iroh-gossip = { version = "=0.103.0", default-features = false, features = ["experimental-proto-internals"], optional = true }
 rand = { workspace = true, default-features = true, features = ["std_rng"], optional = true }
 postcard = { version = "1.1.3", default-features = false, features = ["alloc", "use-std"], optional = true }
 

@@ -30,8 +30,8 @@ function stage(repo,policyWasm,engine,platform,out,qualifiedScripts){
   !Array.isArray(manifest.files)||manifest.files.length!==2||manifest.files.some((x,i)=>x.path!==names[i]))throw Error('The TV engine is not a complete classic package.');
  const hlsLicense=regular(path.join(root,'vega/HLS-LICENSE.txt'),65536);
  const dependency=Array.isArray(manifest.dependencies)&&manifest.dependencies.find(value=>value.name==='hls.js');
- if(manifest.tools?.hls!=='1.7.4'||!Array.isArray(manifest.requiredExports)||REQUIRED.some(name=>!manifest.requiredExports.includes(name))||
-   !dependency||dependency.version!=='1.7.4'||dependency.licenseSha256!==sha(hlsLicense))throw Error('The TV engine lacks the qualified account/media exports or original HLS license.');
+ if(manifest.tools?.hls!=='1.7.5'||!Array.isArray(manifest.requiredExports)||REQUIRED.some(name=>!manifest.requiredExports.includes(name))||
+   !dependency||dependency.version!=='1.7.5'||dependency.licenseSha256!==sha(hlsLicense))throw Error('The TV engine lacks the qualified account/media exports or original HLS license.');
  const lowered=qualifiedScripts?verifyPackageScripts(repo,engine,platform,qualifiedScripts,WEB):null;
  const scripts=new Map(lowered?lowered.files.map(file=>[file.path,file.body]):[]);
  function script(relative,original){

@@ -2,14 +2,14 @@
 use std::{env, error::Error, fs, path::Path, process::Command};
 
 const REVIEWED_NOQ_MANIFEST: &str =
-    "apps/bluefin-apple/iroh-modern/vendor/noq-proto-1.4.0/Cargo.toml";
-const REVIEWED_IROH_MANIFEST: &str = "vendor/iroh-server-1.4.2/Cargo.toml";
+    "apps/bluefin-apple/iroh-modern/vendor/noq-proto-1.7.0/Cargo.toml";
+const REVIEWED_IROH_MANIFEST: &str = "vendor/iroh-server-1.7.0/Cargo.toml";
 const LOCAL_MANIFESTS: &[&str] = &[
     REVIEWED_IROH_MANIFEST,
     "apps/bluefin-apple/rust/Cargo.toml",
     "apps/bluefin-apple/iroh-modern/Cargo.toml",
-    "apps/bluefin-apple/iroh-modern/vendor/netdev-0.47.0/Cargo.toml",
-    "apps/bluefin-apple/iroh-modern/vendor/netwatch-0.20.2/Cargo.toml",
+    "apps/bluefin-apple/iroh-modern/vendor/netdev-0.48.1/Cargo.toml",
+    "apps/bluefin-apple/iroh-modern/vendor/netwatch-0.20.3/Cargo.toml",
     REVIEWED_NOQ_MANIFEST,
     "crates/bluefin-contract/Cargo.toml",
     "crates/bluefin-sync-play/Cargo.toml",
@@ -372,7 +372,7 @@ mod tests {
             .unwrap();
         let graph = json!({"resolve":{"nodes":[]}, "packages":[{
             "name":"noq-proto", "source":null,
-            "manifest_path":repo.join("apps/bluefin-apple/iroh-modern/vendor/noq-proto-1.4.0/Cargo.toml")
+            "manifest_path":repo.join("apps/bluefin-apple/iroh-modern/vendor/noq-proto-1.7.0/Cargo.toml")
         }]});
         assert_eq!(check_packages(repo, &graph).unwrap(), 1);
     }

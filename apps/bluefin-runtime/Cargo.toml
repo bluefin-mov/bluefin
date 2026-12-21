@@ -27,12 +27,12 @@ windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32
 
 # Standalone Cargo roots must select the server workspace's reviewed sources.
 [patch.crates-io]
-iroh = { path = "../../vendor/iroh-server-1.4.2" }
-netwatch = { path = "../bluefin-apple/iroh-modern/vendor/netwatch-0.20.2" }
-netdev = { path = "../bluefin-apple/iroh-modern/vendor/netdev-0.47.0" }
+iroh = { path = "../../vendor/iroh-server-1.7.0" }
+netwatch = { path = "../bluefin-apple/iroh-modern/vendor/netwatch-0.20.3" }
+netdev = { path = "../bluefin-apple/iroh-modern/vendor/netdev-0.48.1" }
 icu_collator = { path = "../../vendor/icu_collator" }
 sqlx-sqlite = { path = "../../vendor/sqlx-sqlite" }
-noq-proto = { path = "../bluefin-apple/iroh-modern/vendor/noq-proto-1.4.0" }
+noq-proto = { path = "../bluefin-apple/iroh-modern/vendor/noq-proto-1.7.0" }
 
 [profile.dev]
 debug = "line-tables-only"

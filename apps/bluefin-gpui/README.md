@@ -228,7 +228,7 @@ service or server-side application code.
 
 ## Build for the web
 
-Install the wasm32-unknown-unknown target for nightly and wasm-bindgen-cli 0.2.126.
+Install the wasm32-unknown-unknown target for nightly and wasm-bindgen-cli 0.2.130.
 The single-threaded web host does not require shared memory. Deploy the contents
 of the output directory together on a secure origin that serves WebAssembly.
 
