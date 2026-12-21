@@ -96,7 +96,8 @@ private let settingsKey = "bluefin.gpui.publicPreferences.v1"
 private let testingRemote = ProcessInfo.processInfo.arguments.contains {
     ["--gpui-remote-test", "--gpui-poster-check", "--gpui-navigation-check"].contains($0)
 }
-private var testPreferences: Data?
+private var testPreferences: Data? = ProcessInfo.processInfo.arguments.contains("--gpui-legacy-top-bar")
+    ? Data(#"{"gpui_top_bar":true,"gpui_glass":false}"#.utf8) : nil
 @_silgen_name("bluefin_gpui_focus") private func readFocus(_ bytes: UnsafeMutablePointer<UInt8>, _ count: Int) -> Int
 #endif
 
@@ -253,7 +254,7 @@ struct GPUIRemoteRepeat {
     }
 }
 
-// GPUI draws its own focus ring. Give UIKit one actual focus target inside
+// GPUI draws its own focus highlight. Give UIKit one actual focus target inside
 // the Metal view so the Siri Remote's indirect touches have a destination.
 @MainActor final class GPUIRemoteView: UIView {
     override var canBecomeFocused: Bool { isUserInteractionEnabled }

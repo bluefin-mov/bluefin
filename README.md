@@ -27,10 +27,11 @@ resume it. Hold Select and choose **Details** for the full description.
 media. Open **Settings** to manage sources, Bluefin Connect, appearance and
 playback.
 
-**Choose Apple TV navigation.** The top bar is the default. In **Settings**,
-find **Navigation** under **Appearance** and select **Use sidebar**. To switch
-back, open the gear beside Search and choose **Use top bar** on the same row.
-Bluefin remembers this choice on that Apple TV.
+**Navigate on Apple TV.** In the [GPUI app](apps/bluefin-gpui/tvos/README.md),
+press Left from the first item in a row to reach the sidebar. Back from a
+main page also reaches it, even after scrolling through many rows. Press
+Right to return to your spot. Moving Up to the featured title brings its
+artwork back into view.
 
 **Find something.** Search across the sources you have enabled. On Apple,
 open **Advanced search** to narrow by year, type or library. A channel can

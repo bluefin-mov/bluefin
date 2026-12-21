@@ -1,7 +1,30 @@
 //! Directional focus uses the rectangles the viewer sees, in logical points.
 //! A narrow row may have fewer columns. Keep the original horizontal aim when
 //! crossing it, so the return trip lands on the same poster.
-use gpui::{Bounds, Pixels};
+use gpui::{Bounds, Pixels, px};
+
+// Coordinates include the old scroll offset. A feature button can be fully
+// visible while its title and artwork are still above the viewport.
+pub(super) fn reveal_axis(
+    lo: Pixels,
+    hi: Pixels,
+    start: Pixels,
+    end: Pixels,
+    pos: Pixels,
+    limit: Pixels,
+    show_start: bool,
+) -> Pixels {
+    let margin = px(8.);
+    if show_start && hi - pos <= end {
+        return px(0.);
+    }
+    let adjust = if hi - lo > end - start - margin * 2. || lo < start + margin {
+        start + margin - lo
+    } else {
+        (end - margin - hi).min(px(0.))
+    };
+    (pos + adjust).clamp(-limit, px(0.))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Direction {
@@ -70,6 +93,29 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(70.)))
+    }
+
+    #[test]
+    fn returning_to_the_feature_restores_the_page_origin_without_hiding_the_button() {
+        let reveal = |top: f32, offset: f32, header: bool| {
+            reveal_axis(
+                px(top + offset),
+                px(top + offset + 50.),
+                px(22.),
+                px(778.),
+                px(offset),
+                px(3000.),
+                header,
+            )
+        };
+        // Same button, first just inside the viewport, then far above it.
+        assert_eq!(reveal(620., -550., true), px(0.));
+        assert_eq!(reveal(620., -2100., true), px(0.));
+        // An unrelated shelf keeps its place. A very tall header still
+        // leaves the button visible, even when the whole image cannot fit.
+        assert_eq!(reveal(620., -550., false), px(-550.));
+        assert_eq!(reveal(920., -2100., true), px(-890.));
+        assert_eq!(reveal(920., 0., false), px(-200.));
     }
 
     #[test]

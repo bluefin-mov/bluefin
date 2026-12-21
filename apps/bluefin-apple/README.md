@@ -51,8 +51,9 @@ To open GPUI at launch on iPhone or iPad, append
 `'OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_GPUI_FIRST'` to the
 `xcodebuild` command after staging the release. **Settings → Switch to Apple
 interface** returns to the native library for the rest of that session.
-Without the bundle, Bluefin opens the native library directly. The same flag
-selects the shared surface in the separate Metal TV build.
+Without the bundle, Bluefin opens the native library directly. The separate
+[Metal TV project](../bluefin-gpui/tvos/README.md) opens GPUI with a fixed
+sidebar. It needs no extra launch flag.
 
 ### Shared video rooms
 
