@@ -1,0 +1,2446 @@
+diff --git a/apps/bluefin-apple/Sources/LibraryStore.swift b/apps/bluefin-apple/Sources/LibraryStore.swift
+index c5e5e16211034f4450c563cb5340bb861a255ca8..9c56378d7ac5387e540fa54857daabdfb9c9099d 100644
+--- a/apps/bluefin-apple/Sources/LibraryStore.swift
++++ b/apps/bluefin-apple/Sources/LibraryStore.swift
+@@ -97,10 +97,10 @@ import CryptoKit
+         } catch is CancellationError {} catch { if accountGeneration == generation { self.error = error.localizedDescription } }
+     }
+ 
+-    func items(parent: MediaItem? = nil, query: String = "", start: Int = 0) async throws -> ItemPage {
++    func items(parent: MediaItem? = nil, query: String = "", start: Int = 0, searchScope: UnifiedSearchScope = .all) async throws -> ItemPage {
+         if preview {
+             let source = query.isEmpty ? MediaItem.preview : MediaItem.preview + [.previewAudio, .previewAlbum, .previewArtist]
+-            let values = source.filter { query.isEmpty || [$0.title, $0.Album, $0.AlbumArtist, $0.Artists?.joined(separator: " ")].compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(query) } }
++            let values = source.filter { searchScope.matchesPreviewType($0.Type) && (query.isEmpty || [$0.title, $0.Album, $0.AlbumArtist, $0.Artists?.joined(separator: " ")].compactMap { $0 }.contains { $0.localizedCaseInsensitiveContains(query) }) }
+             return .init(Items: start == 0 ? values : [], TotalRecordCount: values.count)
+         }
+         guard let session else { throw BluefinError.message("Sign in to browse your library.") }
+@@ -108,7 +108,12 @@ import CryptoKit
+         var fields: [String: Any] = ["startIndex": start, "limit": 60]
+         if let parent { fields["parentId"] = parent.Id }
+         if !query.isEmpty { fields["searchTerm"] = query }
+-        let page: ItemPage = try await RustBridge.call("items", session: session, fields: fields)
++        if searchScope == .liveTv {
++            fields["minEndDate"] = ISO8601DateFormatter().string(from: Date())
++        } else if searchScope != .all {
++            fields["searchScope"] = searchScope.rawValue
++        }
++        let page: ItemPage = try await RustBridge.call(searchScope == .liveTv ? "livePrograms" : "items", session: session, fields: fields)
+         guard accountGeneration == generation else { throw CancellationError() }
+         return page
+     }
+diff --git a/apps/bluefin-apple/Sources/Models.swift b/apps/bluefin-apple/Sources/Models.swift
+index 8d98465dde5c7551f8d8b1bd12fcfdf63b0a2acd..c29aaa9556fad60ec31c18134769d2eae685e6a0 100644
+--- a/apps/bluefin-apple/Sources/Models.swift
++++ b/apps/bluefin-apple/Sources/Models.swift
+@@ -35,6 +35,34 @@ struct VideoOptionSelection: Codable, Equatable {
+     }
+ }
+ 
++enum UnifiedSearchScope: String, CaseIterable, Identifiable, Sendable {
++    case all, movies, tvShows, music, liveTv
++
++    var id: Self { self }
++    var title: String {
++        switch self {
++        case .all: return "All"
++        case .movies: return "Movies"
++        case .tvShows: return "TV Shows"
++        case .music: return "Music"
++        case .liveTv: return "Live TV"
++        }
++    }
++    var includesCatalog: Bool { self == .all || self == .movies || self == .tvShows }
++    var includesArtists: Bool { self == .all || self == .music }
++    var includesChannels: Bool { self == .all || self == .liveTv }
++
++    func matchesPreviewType(_ type: String?) -> Bool {
++        switch self {
++        case .all: return true
++        case .movies: return type == "Movie"
++        case .tvShows: return ["Series", "Season", "Episode"].contains(type ?? "")
++        case .music: return ["Audio", "MusicAlbum", "MusicArtist", "MusicVideo"].contains(type ?? "")
++        case .liveTv: return type == "LiveTvProgram" || type == "Program"
++        }
++    }
++}
++
+ struct MediaItem: Codable, Identifiable, Hashable {
+     let Id: String
+     var Name: String?
+@@ -51,6 +79,7 @@ struct MediaItem: Codable, Identifiable, Hashable {
+     var Chapters: [MediaChapter]?
+     var Number: String?
+     var CurrentProgram: LiveProgram?
++    var ChannelId: String?
+     var ParentIndexNumber: Int?
+     var IndexNumber: Int?
+     var ImageTags: [String: String]?
+diff --git a/apps/bluefin-apple/Sources/ServerDiscovery.swift b/apps/bluefin-apple/Sources/ServerDiscovery.swift
+index fd949c96c94c91ae692c97e883cef16214c0130b..b95dc19ba2b22229b453637727d7592fa6649860 100644
+--- a/apps/bluefin-apple/Sources/ServerDiscovery.swift
++++ b/apps/bluefin-apple/Sources/ServerDiscovery.swift
+@@ -16,6 +16,7 @@ struct ServerActionReceipt: Decodable { let status: String; let message: String
+ /// Server-enabled generic results. Provider settings and processing stay on the server.
+ struct ServerDiscoverySection: View {
+     let query: String
++    var scope = UnifiedSearchScope.all
+     @EnvironmentObject private var store: LibraryStore
+     @State private var items: [ServerDiscoveryItem] = []
+     @State private var enabled = false
+@@ -25,26 +26,30 @@ struct ServerDiscoverySection: View {
+     @State private var failure: String?
+     @State private var generation = UUID()
+     private var account: String { TrailersAccount.identity(store.session) }
++    private var heading: String { scope == .music ? "Music catalog" : "Discover" }
+     var body: some View {
+         Group {
+             if enabled {
+-                Section("Discover") {
++                Section(heading) {
+                     ForEach(items) { item in
+                         NavigationLink(destination: ServerDiscoveryDetail(item: item)) {
+                             VStack(alignment: .leading, spacing: 5) {
+                                 Text(item.title).font(.headline)
+-                                Text([item.year, item.kind == "series" ? "Series" : "Movie"].compactMap { $0 }.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
++                                Text([item.year, item.kind == "series" ? "TV show" : item.kind.capitalized].compactMap { $0 }.joined(separator: " · ")).font(.subheadline).foregroundStyle(.secondary)
+                             }
+                         }
+                     }
+                     if busy { ProgressView("Searching connected catalog") }
+                     if let failure { Text(failure).foregroundStyle(.secondary); Button("Try again") { Task { await load(more: false) } } }
+-                    if !busy && items.isEmpty && failure == nil { Text("No matching catalog titles.").foregroundStyle(.secondary) }
++                    if !busy && items.isEmpty && failure == nil && page >= totalPages { Text("No matching catalog titles.").foregroundStyle(.secondary) }
+                     if page < totalPages { Button("More catalog results") { Task { await load(more: true) } }.disabled(busy) }
+-                    Text("Catalog results do not establish playback access. Your server controls available actions.").font(.footnote).foregroundStyle(.secondary)
++                }
++            } else if !busy && store.session != nil {
++                Section(heading) {
++                    Text(failure ?? "The connected catalog is unavailable for this account.").foregroundStyle(.secondary)
+                 }
+             }
+-        }.task(id: query + "|" + account) { await load(more: false) }
++        }.task(id: query + "|" + scope.rawValue + "|" + account) { await load(more: false) }
+     }
+     @MainActor private func load(more: Bool) async {
+         guard let session = store.session, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { items = []; enabled = false; return }
+@@ -59,14 +64,14 @@ struct ServerDiscoverySection: View {
+                 guard capabilities.protocolVersion == 1, capabilities.discovery?.search == true else { enabled = false; return }
+                 enabled = true
+             }
+-            let response: ServerDiscoveryPage = try await RustBridge.call("serverDiscoverySearch", session: session, fields: ["query": query, "page": more ? page + 1 : 1])
++            let response: ServerDiscoveryPage = try await RustBridge.call("serverDiscoverySearch", session: session, fields: ["query": query, "scope": scope.rawValue, "page": more ? page + 1 : 1])
+             try Task.checkCancellation(); guard generation == request, identity == account else { return }
+             let existing = Set(items.map(\.id)); items += response.results.filter { !existing.contains($0.id) }
+             page = response.page; totalPages = response.totalPages
+         } catch is CancellationError {} catch {
+             guard generation == request, identity == account else { return }
+             if error.localizedDescription.contains("404") { enabled = false; items = [] }
+-            else if enabled { failure = error.localizedDescription }
++            else { failure = error.localizedDescription }
+         }
+     }
+ }
+diff --git a/apps/bluefin-apple/Sources/UnifiedSearch.swift b/apps/bluefin-apple/Sources/UnifiedSearch.swift
+index 744a3e06d8d1e8eff830fd090c06b1a7d923039e..7048ca255e4862c918f270b1f68777a1e2051701 100644
+--- a/apps/bluefin-apple/Sources/UnifiedSearch.swift
++++ b/apps/bluefin-apple/Sources/UnifiedSearch.swift
+@@ -4,32 +4,45 @@ import SwiftUI
+     @Published private(set) var items: [MediaItem] = []
+     @Published private(set) var artists: [MediaItem] = []
+     @Published private(set) var channels: [MediaItem] = []
++    @Published private(set) var programmes: [MediaItem] = []
+     @Published private(set) var total = 0
+     @Published private(set) var loading = false
+     @Published private(set) var failures: [String] = []
++    @Published private(set) var scope = UnifiedSearchScope.all
+     private var generation = UUID()
++    private var nextIndex = 0
+     private var channelCache: (account: String, date: Date, values: [MediaItem])?
+-    private enum Part { case library(ItemPage), artists(ItemPage), guide([MediaItem]), failure(String) }
++    private enum Part { case library(ItemPage), artists(ItemPage), guide([MediaItem]), programmes(ItemPage), failure(String) }
+ 
+-    func load(query: String, store: LibraryStore) async {
++    func load(query: String, store: LibraryStore, scope: UnifiedSearchScope = .all) async {
+         let current = UUID(); generation = current
+         let account = store.session.map(OfflineLibrary.identity)
+         let cached = channelCache.flatMap { $0.account == account && Date().timeIntervalSince($0.date) < 60 ? $0.values : nil }
+         if channelCache?.account != account { channelCache = nil }
+-        items = []; artists = []; channels = []; failures = []; total = 0; loading = true
++        items = []; artists = []; channels = []; programmes = []; failures = []; total = 0; nextIndex = 0; loading = true
++        self.scope = scope
+         defer { if generation == current { loading = false } }
+         await withTaskGroup(of: Part.self) { group in
+             group.addTask {
+-                do { return .library(try await store.items(query: query)) }
++                do { return .library(try await store.items(query: query, searchScope: scope)) }
+                 catch is CancellationError { return .failure("") }
+                 catch { return .failure("Library: " + error.localizedDescription) }
+             }
+-            group.addTask {
+-                do { return .artists(try await store.musicItems(type: "MusicArtist", query: query)) }
+-                catch is CancellationError { return .failure("") }
+-                catch { return .failure("Artists: " + error.localizedDescription) }
++            if scope.includesArtists {
++                group.addTask {
++                    do { return .artists(try await store.musicItems(type: "MusicArtist", query: query)) }
++                    catch is CancellationError { return .failure("") }
++                    catch { return .failure("Artists: " + error.localizedDescription) }
++                }
+             }
+-            if let session = store.session {
++            if scope.includesChannels, let session = store.session {
++                if scope == .all {
++                    group.addTask {
++                        do { return .programmes(try await store.items(query: query, searchScope: .liveTv)) }
++                        catch is CancellationError { return .failure("") }
++                        catch { return .failure("Programmes: " + error.localizedDescription) }
++                    }
++                }
+                 group.addTask {
+                     do {
+                         if let cached { return .guide(cached) }
+@@ -50,8 +63,9 @@ import SwiftUI
+             for await part in group {
+                 guard generation == current, !Task.isCancelled, store.session.map(OfflineLibrary.identity) == account else { group.cancelAll(); continue }
+                 switch part {
+-                case .library(let page): items = page.Items; total = page.TotalRecordCount ?? page.Items.count
++                case .library(let page): items = page.Items; nextIndex = items.count; total = page.TotalRecordCount ?? items.count
+                 case .artists(let page): artists = page.Items
++                case .programmes(let page): programmes = page.Items
+                 case .guide(let values):
+                     if let account { channelCache = (account, Date(), values) }
+                     channels = values.filter {
+@@ -65,41 +79,60 @@ import SwiftUI
+     }
+     func more(query: String, store: LibraryStore) async {
+         guard !loading else { return }
+-        let current = generation; let account = store.session.map(OfflineLibrary.identity)
++        let current = generation; let account = store.session.map(OfflineLibrary.identity); let selected = scope
+         loading = true
+         defer { if current == generation { loading = false } }
+         do {
+-            let page = try await store.items(query: query, start: items.count)
++            let page = try await store.items(query: query, start: nextIndex, searchScope: selected)
+             try Task.checkCancellation()
+             guard current == generation, store.session.map(OfflineLibrary.identity) == account else { return }
+             let existing = Set(items.map(\.Id)); items += page.Items.filter { !existing.contains($0.Id) }
+-            total = page.TotalRecordCount ?? items.count
++            nextIndex += page.Items.count
++            total = page.Items.isEmpty ? nextIndex : page.TotalRecordCount ?? nextIndex
+         } catch is CancellationError {} catch { if current == generation { failures.append(error.localizedDescription) } }
+     }
++
++    func channel(for programme: MediaItem) -> MediaItem? {
++        guard let id = programme.ChannelId else { return nil }
++        return channelCache?.values.first { $0.Id.caseInsensitiveCompare(id) == .orderedSame }
++    }
++    var hasMoreItems: Bool { nextIndex < total }
+ }
+ 
+ struct UnifiedSearchResults: View {
+     let query: String
+     @EnvironmentObject private var store: LibraryStore
+     @StateObject private var model = UnifiedSearchModel()
+-    private var identity: String { query + "|" + (store.session.map(OfflineLibrary.identity) ?? "preview") }
++    @State private var scope = UnifiedSearchScope.all
++    private var identity: String { query + "|" + scope.rawValue + "|" + (store.session.map(OfflineLibrary.identity) ?? "preview") }
+     var body: some View {
+         List {
+-            ServerDiscoverySection(query: query)
+-            if !model.items.isEmpty {
+-                Section("Your library") {
++            #if os(tvOS)
++            scopePicker.pickerStyle(.segmented)
++            #else
++            scopePicker
++            #endif
++            if scope.includesCatalog { ServerDiscoverySection(query: query, scope: scope) }
++            if scope == .all || scope == .music { ServerDiscoverySection(query: query, scope: .music) }
++            if model.scope == scope && !model.items.isEmpty {
++                Section(scope == .liveTv ? "Programmes" : "Your library") {
+                     ForEach(model.items) { item in result(item) }
+-                    if model.items.count < model.total { Button("More library results") { Task { await model.more(query: query, store: store) } }.disabled(model.loading) }
++                    if model.hasMoreItems { Button("More results") { Task { await model.more(query: query, store: store) } }.disabled(model.loading) }
+                 }
+             }
+-            if !model.artists.isEmpty {
++            if scope == .all && !model.programmes.isEmpty {
++                Section("On now and upcoming") {
++                    ForEach(model.programmes.filter { programme in !model.items.contains { $0.Id == programme.Id } }) { item in result(item) }
++                }
++            }
++            if scope.includesArtists && !model.artists.isEmpty {
+                 Section("Artists") {
+                     ForEach(model.artists.filter { artist in !model.items.contains { $0.Id == artist.Id } }) { artist in
+                         NavigationLink(destination: MusicCollection(title: artist.title, type: "MusicAlbum", parent: artist)) { MusicRow(item: artist) }
+                     }
+                 }
+             }
+-            if !model.channels.isEmpty {
++            if scope.includesChannels && !model.channels.isEmpty {
+                 Section("Channels and current programmes") {
+                     ForEach(model.channels) { channel in
+                         NavigationLink(destination: LiveChannelView(channel: channel)) {
+@@ -111,15 +144,19 @@ struct UnifiedSearchResults: View {
+                     }
+                 }
+             }
+-            if model.loading { ProgressView("Searching library and guide") }
++            if model.loading { ProgressView("Searching") }
+             ForEach(model.failures, id: \.self) { Text($0).font(.callout).foregroundStyle(.secondary) }
+-            if !model.loading && model.items.isEmpty && model.artists.isEmpty && model.channels.isEmpty {
+-                Text("No results in your authorized library or current channel guide.").foregroundStyle(.secondary)
++            if !model.loading && model.scope == scope && model.items.isEmpty && model.artists.isEmpty && model.channels.isEmpty && model.programmes.isEmpty {
++                Text(scope == .liveTv ? "No matching guide results." : "No matching library results.").foregroundStyle(.secondary)
+             }
+-            Section {
+-                Text("Guide results come from your server's connected sources. Provider links on media details open the official app; availability and subscription access are separate.").font(.footnote).foregroundStyle(.secondary)
++        }.task(id: identity) { await model.load(query: query, store: store, scope: scope) }
++    }
++    private var scopePicker: some View {
++        Picker("Filter", selection: $scope) {
++            ForEach(UnifiedSearchScope.allCases) { category in
++                Text(category.title).tag(category)
+             }
+-        }.task(id: identity) { await model.load(query: query, store: store) }
++        }
+     }
+     @ViewBuilder private func result(_ item: MediaItem) -> some View {
+         if ["Audio", "MusicAlbum", "MusicArtist", "Playlist"].contains(item.Type ?? "") {
+@@ -128,8 +165,19 @@ struct UnifiedSearchResults: View {
+             } else {
+                 NavigationLink(destination: MusicCollection(title: item.title, type: item.Type == "MusicArtist" ? "MusicAlbum" : "Audio", parent: item)) { MusicRow(item: item) }
+             }
+-        } else if item.Type == "TvChannel" {
++        } else if ["TvChannel", "LiveTvChannel"].contains(item.Type ?? "") {
+             NavigationLink(destination: LiveChannelView(channel: item)) { Label(item.title, systemImage: "dot.radiowaves.left.and.right") }
++        } else if ["Program", "LiveTvProgram"].contains(item.Type ?? "") {
++            if let channel = model.channel(for: item) {
++                NavigationLink(destination: LiveChannelView(channel: channel)) {
++                    VStack(alignment: .leading) {
++                        Text(item.title)
++                        Text(channel.title).font(.caption).foregroundStyle(.secondary)
++                    }
++                }
++            } else {
++                Label(item.title, systemImage: "calendar")
++            }
+         } else { NavigationLink(destination: DetailView(item: item)) { Label(item.title, systemImage: item.Type == "Episode" ? "tv" : "film") } }
+     }
+ }
+diff --git a/apps/bluefin-apple/Tests/UnifiedSearchTests.swift b/apps/bluefin-apple/Tests/UnifiedSearchTests.swift
+index b28e8c25cefbe880d721e1a5dcd4c93be749dc3d..ff0571c6b8663c13f0ddb166aa4e2b5c96fdaf6e 100644
+--- a/apps/bluefin-apple/Tests/UnifiedSearchTests.swift
++++ b/apps/bluefin-apple/Tests/UnifiedSearchTests.swift
+@@ -6,6 +6,20 @@ import XCTest
+ #endif
+ 
+ @MainActor final class UnifiedSearchTests: XCTestCase {
++    func testChangingScopesRefinesTheSameQuery() async {
++        let store = LibraryStore(); store.explore()
++        let model = UnifiedSearchModel()
++        await model.load(query: "Bluefin", store: store, scope: .music)
++        XCTAssertTrue(model.items.contains { $0.Id == MediaItem.previewAlbum.Id })
++        XCTAssertTrue(model.artists.contains { $0.Id == MediaItem.previewArtist.Id })
++        XCTAssertTrue(model.items.allSatisfy { UnifiedSearchScope.music.matchesPreviewType($0.Type) })
++
++        await model.load(query: "Bluefin", store: store, scope: .movies)
++        XCTAssertTrue(model.items.allSatisfy { $0.Type == "Movie" })
++        XCTAssertTrue(model.artists.isEmpty)
++        XCTAssertTrue(model.channels.isEmpty)
++    }
++
+     func testGlobalPreviewSearchIncludesMusicOutsideMovieLibrary() async throws {
+         let store = LibraryStore(); store.explore()
+         let model = UnifiedSearchModel()
+diff --git a/apps/bluefin-apple/rust/src/discovery.rs b/apps/bluefin-apple/rust/src/discovery.rs
+index 2844d0c9918bd6f291d39924b1a97df31f39c47d..cd96d43e51c3eac189cd7505235cbea86c10c918 100644
+--- a/apps/bluefin-apple/rust/src/discovery.rs
++++ b/apps/bluefin-apple/rust/src/discovery.rs
+@@ -1,6 +1,7 @@
+ //! Generic Bluefin discovery protocol. No provider adapter or configuration.
+ use super::*;
+ use bluefin_contract::discovery::{ActionForm, ActionReceipt, DiscoveryPage, SubmitAction};
++use bluefin_contract::search::SearchScope;
+ 
+ pub(super) fn call(api: &Api<'_>, operation: &str) -> Result<Value> {
+     match operation {
+@@ -14,11 +15,17 @@ pub(super) fn call(api: &Api<'_>, operation: &str) -> Result<Value> {
+             {
+                 return Err(err("Invalid discovery search"));
+             }
+-            let page: DiscoveryPage = serde_json::from_value(api.get(
+-                &["Bluefin", "Discovery", "Search"],
+-                vec![("query", query.into()), ("page", page.to_string())],
+-            )?)
+-            .map_err(|_| err("Invalid discovery response"))?;
++            let mut params = vec![("query", query.into()), ("page", page.to_string())];
++            if let Some(scope) = api.v.get("scope") {
++                let scope: SearchScope = serde_json::from_value(scope.clone())
++                    .map_err(|_| err("Invalid search category"))?;
++                if scope != SearchScope::All {
++                    params.push(("scope", scope.wire().into()));
++                }
++            }
++            let page: DiscoveryPage =
++                serde_json::from_value(api.get(&["Bluefin", "Discovery", "Search"], params)?)
++                    .map_err(|_| err("Invalid discovery response"))?;
+             if page.results.len() > 100
+                 || page.page == 0
+                 || page.total_pages > 1000
+diff --git a/apps/bluefin-apple/rust/src/lib.rs b/apps/bluefin-apple/rust/src/lib.rs
+index 4554d89e49531934791867e19b94671f41479244..8b27c139317839e6f005260659359ad0c2fa146f 100644
+--- a/apps/bluefin-apple/rust/src/lib.rs
++++ b/apps/bluefin-apple/rust/src/lib.rs
+@@ -659,6 +659,15 @@ pub fn call(v: &Value) -> Result<Value> {
+                     q.push((out, text(v, key)?.into()));
+                 }
+             }
++            if let Some(scope) = v.get("searchScope") {
++                let scope: bluefin_contract::search::SearchScope =
++                    serde_json::from_value(scope.clone())
++                        .map_err(|_| err("Invalid search category"))?;
++                if let Some(types) = scope.library_item_types() {
++                    q.retain(|(name, _)| *name != "IncludeItemTypes");
++                    q.push(("IncludeItemTypes", types.into()));
++                }
++            }
+             let r = api.get(&["Users", user, "Items"], q)?;
+             let items = r["Items"]
+                 .as_array()
+diff --git a/apps/bluefin-apple/rust/src/premium.rs b/apps/bluefin-apple/rust/src/premium.rs
+index 77dd7b8cc4287244153f1f833faf2b66601cc743..89f6b40f30708c5846bec8936c0f9fca3785d8d5 100644
+--- a/apps/bluefin-apple/rust/src/premium.rs
++++ b/apps/bluefin-apple/rust/src/premium.rs
+@@ -326,6 +326,7 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
+                     v,
+                     &mut q,
+                     &[
++                        ("searchTerm", "searchTerm"),
+                         ("minStartDate", "minStartDate"),
+                         ("maxStartDate", "maxStartDate"),
+                         ("minEndDate", "minEndDate"),
+diff --git a/apps/bluefin-universal/src/lib.rs b/apps/bluefin-universal/src/lib.rs
+index 2fa1d05297347535e848b275bbf420647450f58d..cdd81a60855f092de80ed28aae6b37cc836d0018 100644
+--- a/apps/bluefin-universal/src/lib.rs
++++ b/apps/bluefin-universal/src/lib.rs
+@@ -9,6 +9,8 @@ pub mod playback;
+ #[cfg(not(target_arch = "wasm32"))]
+ pub mod player;
+ pub mod protocol;
++#[cfg(feature = "ui")]
++mod search;
+ pub mod service;
+ pub mod state;
+ #[cfg(feature = "ui")]
+diff --git a/apps/bluefin-universal/src/search.rs b/apps/bluefin-universal/src/search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d07b72ab27ee30d69aa5626b122159b17389de17
+--- /dev/null
++++ b/apps/bluefin-universal/src/search.rs
+@@ -0,0 +1,248 @@
++use crate::protocol::{self, Item, Session};
++use bluefin_contract::{discovery::DiscoveryPage, search::SearchScope};
++use futures_util::future::join;
++
++pub(crate) const SCOPES: [(SearchScope, &str); 5] = [
++    (SearchScope::All, "All"),
++    (SearchScope::Movies, "Movies"),
++    (SearchScope::TvShows, "TV shows"),
++    (SearchScope::Music, "Music"),
++    (SearchScope::LiveTv, "Live TV"),
++];
++
++#[derive(Default)]
++pub(crate) struct Results {
++    pub library: Vec<Item>,
++    pub catalog: Option<DiscoveryPage>,
++    pub music: Option<DiscoveryPage>,
++    pub errors: Vec<String>,
++}
++
++pub(crate) async fn local(
++    session: &Session,
++    query: &str,
++    scope: SearchScope,
++) -> Result<Vec<Item>, String> {
++    let mut params = vec![("SearchTerm", query.to_owned()), ("Limit", "100".into())];
++    let path = if scope == SearchScope::LiveTv {
++        params.push(("HasAired", "false".into()));
++        "LiveTv/Programs".into()
++    } else {
++        params.push(("Recursive", "true".into()));
++        if let Some(types) = scope.library_item_types() {
++            params.push(("IncludeItemTypes", types.to_owned()));
++        }
++        format!("Users/{}/Items", session.user)
++    };
++    let response =
++        protocol::request(&session.base, &session.token, "GET", &path, &params, None).await?;
++    protocol::items(response)
++}
++
++pub(crate) async fn catalog(
++    session: &Session,
++    query: &str,
++    scope: SearchScope,
++    page: u32,
++) -> Result<DiscoveryPage, String> {
++    let params = [
++        ("query", query.to_owned()),
++        ("scope", scope.wire().to_owned()),
++        ("page", page.to_string()),
++    ];
++    let reply = protocol::request(
++        &session.base,
++        &session.token,
++        "GET",
++        "Bluefin/Discovery/Search",
++        &params,
++        None,
++    )
++    .await?;
++    let result: DiscoveryPage =
++        serde_json::from_value(reply).map_err(|_| "Invalid discovery page")?;
++    if result.results.len() > 100 || result.page != page {
++        return Err("Invalid discovery page".into());
++    }
++    Ok(result)
++}
++
++pub(crate) async fn run(
++    session: &Session,
++    query: &str,
++    scope: SearchScope,
++    discovery: bool,
++    live_tv: bool,
++) -> Result<Results, String> {
++    let requested_local = async {
++        if scope == SearchScope::LiveTv && !live_tv {
++            return Err("Live TV is unavailable for this account.".into());
++        }
++        local(session, query, scope).await
++    };
++    let requested_catalog = async {
++        if discovery
++            && matches!(
++                scope,
++                SearchScope::All | SearchScope::Movies | SearchScope::TvShows
++            )
++        {
++            return Some(catalog(session, query, scope, 1).await);
++        }
++        None
++    };
++    let requested_music = async {
++        if discovery && matches!(scope, SearchScope::All | SearchScope::Music) {
++            return Some(catalog(session, query, SearchScope::Music, 1).await);
++        }
++        None
++    };
++    let requested_guide = async {
++        if live_tv && scope == SearchScope::All {
++            return Some(local(session, query, SearchScope::LiveTv).await);
++        }
++        None
++    };
++    let ((library, guide), (catalog, music)) = join(
++        join(requested_local, requested_guide),
++        join(requested_catalog, requested_music),
++    )
++    .await;
++    let mut results = Results::default();
++    match library {
++        Ok(rows) => results.library = rows,
++        Err(error)
++            if scope != SearchScope::LiveTv && error.starts_with("Account access denied") =>
++        {
++            return Err(error);
++        }
++        Err(error) => results.errors.push(error),
++    }
++    match guide {
++        Some(Ok(rows)) => {
++            let mut ids: std::collections::HashSet<_> =
++                results.library.iter().map(|item| item.id).collect();
++            results
++                .library
++                .extend(rows.into_iter().filter(|item| ids.insert(item.id)));
++        }
++        Some(Err(_)) => results.errors.push("The live guide is unavailable.".into()),
++        None => {}
++    }
++    match catalog {
++        Some(Ok(page)) => results.catalog = Some(page),
++        Some(Err(_)) => results
++            .errors
++            .push("The connected catalog is unavailable.".into()),
++        None => {}
++    }
++    match music {
++        Some(Ok(page)) => results.music = Some(page),
++        Some(Err(_)) => results
++            .errors
++            .push("The connected music catalog is unavailable for this account.".into()),
++        None => {}
++    }
++    Ok(results)
++}
++
++#[cfg(all(test, not(target_arch = "wasm32")))]
++mod tests {
++    use super::*;
++    use serde_json::json;
++    use std::time::Duration;
++    use tiny_http::{Response, Server};
++    use url::Url;
++    use uuid::Uuid;
++
++    #[tokio::test]
++    async fn search_scopes_reach_the_correct_sources() {
++        let server = Server::http("127.0.0.1:0").unwrap();
++        let base = Url::parse(&format!("http://{}/", server.server_addr())).unwrap();
++        let session = Session {
++            base: base.clone(),
++            token: "synthetic-account".into(),
++            user: Uuid::from_u128(7),
++        };
++        let origin = std::thread::spawn(move || {
++            for _ in 0..7 {
++                let request = server
++                    .recv_timeout(Duration::from_secs(10))
++                    .unwrap()
++                    .unwrap();
++                let url = base.join(request.url()).unwrap();
++                let params: std::collections::HashMap<_, _> = url.query_pairs().collect();
++                assert_eq!(
++                    params
++                        .get("SearchTerm")
++                        .or_else(|| params.get("query"))
++                        .unwrap(),
++                    "small orbit"
++                );
++                let (status, body) = match url.path() {
++                    "/Bluefin/Discovery/Search" => {
++                        assert_eq!(params["page"], "1");
++                        match params["scope"].as_ref() {
++                            "music" => (403, json!({})),
++                            "all" | "movies" => (
++                                200,
++                                json!({
++                                    "page": 1, "totalPages": 2, "results": [{
++                                        "id": Uuid::from_u128(8), "title": "Small Orbit", "kind": "movie",
++                                        "availability": "unknown", "overview": "", "actions": []
++                                    }]
++                                }),
++                            ),
++                            _ => panic!("Invalid catalog scope"),
++                        }
++                    }
++                    "/LiveTv/Programs" => {
++                        assert_eq!(params["HasAired"], "false");
++                        (
++                            200,
++                            json!({"Items": [{
++                                "Id": Uuid::from_u128(9), "Name": "Small Orbit Live",
++                                "Type": "Program", "ChannelId": Uuid::from_u128(10)
++                            }]}),
++                        )
++                    }
++                    _ => {
++                        assert!(url.path().starts_with("/Users/"));
++                        assert_eq!(params["Recursive"], "true");
++                        if let Some(types) = params.get("IncludeItemTypes") {
++                            assert_eq!(types, "Movie");
++                        }
++                        (
++                            200,
++                            json!({"Items": [{
++                                "Id": Uuid::from_u128(11), "Name": "Small Orbit", "Type": "Movie"
++                            }]}),
++                        )
++                    }
++                };
++                request
++                    .respond(Response::from_string(body.to_string()).with_status_code(status))
++                    .unwrap();
++            }
++        });
++        let movies = run(&session, "small orbit", SearchScope::Movies, true, true)
++            .await
++            .unwrap();
++        assert_eq!(movies.library.len(), 1);
++        assert_eq!(movies.catalog.unwrap().total_pages, 2);
++        assert!(movies.music.is_none());
++        let all = run(&session, "small orbit", SearchScope::All, true, true)
++            .await
++            .unwrap();
++        assert_eq!(all.library.len(), 2);
++        assert_eq!(all.errors.len(), 1);
++        assert!(all.catalog.is_some());
++        let guide = run(&session, "small orbit", SearchScope::LiveTv, true, true)
++            .await
++            .unwrap();
++        assert_eq!(guide.library[0].kind, "Program");
++        assert!(guide.library[0].playable());
++        assert!(guide.catalog.is_none());
++        origin.join().unwrap();
++    }
++}
+diff --git a/apps/bluefin-universal/src/ui.rs b/apps/bluefin-universal/src/ui.rs
+index 85ded78b1b70b18ea516f1f19637d4b9dc339c71..54fee0003d5f3bd12bfba9961a6ac661c40861f0 100644
+--- a/apps/bluefin-universal/src/ui.rs
++++ b/apps/bluefin-universal/src/ui.rs
+@@ -1,10 +1,12 @@
+ use crate::{
+     playback::Selection,
+     protocol::{self, Item, Session},
++    search,
+     service::{Command as PlaybackCommand, Service},
+     state::{Model, Section},
+ };
+ use bluefin_contract::{Capabilities, MusicQueue, PROTOCOL_VERSION, UpdateMusicQueue};
++use bluefin_contract::{discovery::DiscoveryPage, search::SearchScope};
+ use eframe::egui;
+ use futures_util::future::{AbortHandle, Abortable};
+ use serde_json::Value;
+@@ -35,6 +37,8 @@ impl<T: std::future::Future<Output = Result<Outcome, String>> + 'static> Work fo
+ enum Outcome {
+     Login(Session),
+     Data(&'static str, Value),
++    Search(search::Results),
++    CatalogPage(DiscoveryPage, bool),
+ }
+ type Completion = (u64, Result<Outcome, String>);
+ pub struct Bluefin {
+@@ -49,7 +53,10 @@ pub struct Bluefin {
+     rx: Receiver<Completion>,
+     pending: Option<AbortHandle>,
+     auth_drains: Arc<AtomicUsize>,
+-    discovery: Option<bluefin_contract::discovery::DiscoveryPage>,
++    discovery: Option<DiscoveryPage>,
++    music_discovery: Option<DiscoveryPage>,
++    search_scope: SearchScope,
++    submitted_query: String,
+     form: Option<bluefin_contract::discovery::ActionForm>,
+     selection: Vec<String>,
+     confirmed: bool,
+@@ -78,6 +85,9 @@ impl Default for Bluefin {
+             pending: None,
+             auth_drains: Arc::new(AtomicUsize::new(0)),
+             discovery: None,
++            music_discovery: None,
++            search_scope: SearchScope::All,
++            submitted_query: String::new(),
+             form: None,
+             selection: vec![],
+             confirmed: false,
+@@ -167,7 +177,7 @@ impl Bluefin {
+                 if response.clicked() {
+                     self.model.section = section;
+                     self.query.clear();
+-                    self.discovery = None;
++                    self.clear_search();
+                     self.browse(&ui.ctx().clone(), None);
+                 }
+             }
+@@ -208,7 +218,7 @@ impl Bluefin {
+                     )
+                     .clicked()
+                 {
+-                    if self.model.fixture {
++                    if self.model.fixture || item.kind == "Program" {
+                         self.model.detail = Some(item.clone());
+                     } else {
+                         self.call(
+@@ -226,7 +236,7 @@ impl Bluefin {
+                     }
+                 }
+                 ui.small(&item.kind);
+-                if self.model.section == Section::Guide {
++                if item.kind == "Program" {
+                     if let Some(channel) = &item.channel_name {
+                         ui.label(channel);
+                     }
+@@ -251,8 +261,7 @@ impl Bluefin {
+         self.model.clear();
+         self.password.clear();
+         self.query.clear();
+-        self.discovery = None;
+-        self.form = None;
++        self.clear_search();
+         self.selection.clear();
+         self.confirmed = false;
+         self.error.clear();
+@@ -329,6 +338,125 @@ impl Bluefin {
+                 .map(|v| Outcome::Data(tag, v))
+         });
+     }
++    fn clear_search(&mut self) {
++        self.discovery = None;
++        self.music_discovery = None;
++        self.search_scope = SearchScope::All;
++        self.submitted_query.clear();
++        self.form = None;
++    }
++    fn submit_search(&mut self, ctx: &egui::Context) {
++        if !self.model.fixture && !self.query.trim().is_empty() {
++            self.model.section = Section::Discovery;
++        }
++        self.browse(ctx, None);
++    }
++    fn search_results(&mut self, ctx: &egui::Context) {
++        self.cancel();
++        self.error.clear();
++        self.discovery = None;
++        self.music_discovery = None;
++        self.form = None;
++        self.submitted_query = self.query.trim().to_owned();
++        let Some(session) = self.model.session.clone() else {
++            return;
++        };
++        if self.submitted_query.is_empty() {
++            return;
++        }
++        let query = self.submitted_query.clone();
++        let scope = self.search_scope;
++        let capabilities = self.model.capabilities.as_ref();
++        let live_tv = capabilities.is_some_and(|value| value.viewer.live_tv_access);
++        let discovery = capabilities
++            .and_then(|value| value.discovery.as_ref())
++            .is_some_and(|value| value.search);
++        self.launch(ctx, async move {
++            search::run(&session, &query, scope, discovery, live_tv)
++                .await
++                .map(Outcome::Search)
++        });
++    }
++    fn catalog_page(&self, music: bool) -> Option<&DiscoveryPage> {
++        if music {
++            self.music_discovery.as_ref()
++        } else {
++            self.discovery.as_ref()
++        }
++    }
++    fn more_catalog(&mut self, ctx: &egui::Context, music: bool) {
++        let Some(page) = self
++            .catalog_page(music)
++            .filter(|page| page.page < page.total_pages)
++        else {
++            return;
++        };
++        if self.pending.is_some() {
++            return;
++        }
++        let Some(session) = self.model.session.clone() else {
++            return;
++        };
++        let next = page.page + 1;
++        let scope = if music {
++            SearchScope::Music
++        } else {
++            self.search_scope
++        };
++        let query = self.submitted_query.clone();
++        self.error.clear();
++        self.launch(ctx, async move {
++            search::catalog(&session, &query, scope, next)
++                .await
++                .map(|page| Outcome::CatalogPage(page, music))
++        });
++    }
++    fn render_search(&mut self, ui: &mut egui::Ui) {
++        let scope = self.search_scope;
++        ui.horizontal_wrapped(|ui| {
++            for (category, name) in search::SCOPES {
++                ui.selectable_value(&mut self.search_scope, category, name);
++            }
++        });
++        if self.search_scope != scope {
++            self.browse(ui.ctx(), None);
++        }
++        for (music, heading) in [(false, "Connected catalog"), (true, "Music catalog")] {
++            let Some(page) = self.catalog_page(music).cloned() else {
++                continue;
++            };
++            ui.heading(heading);
++            if page.results.is_empty() {
++                ui.label("No matching titles.");
++            }
++            for item in page.results {
++                ui.strong(item.title);
++                ui.small(item.kind);
++                ui.label(item.overview);
++                ui.label(item.availability);
++                for action in item.actions {
++                    if ui.button(action.label).clicked() {
++                        self.call(
++                            ui.ctx(),
++                            "form",
++                            "GET",
++                            format!("Bluefin/Discovery/Actions/{}", action.id),
++                            vec![],
++                            None,
++                        );
++                    }
++                }
++                ui.separator();
++            }
++            if page.page < page.total_pages
++                && ui
++                    .add_enabled(self.pending.is_none(), egui::Button::new("More results"))
++                    .clicked()
++            {
++                self.more_catalog(ui.ctx(), music);
++            }
++        }
++    }
+     fn browse(&mut self, ctx: &egui::Context, parent: Option<Item>) {
+         self.model.detail = None;
+         self.model.rows.clear();
+@@ -363,25 +491,8 @@ impl Bluefin {
+             );
+             return;
+         }
+-        if self.model.section == Section::Discovery {
+-            if !self
+-                .model
+-                .capabilities
+-                .as_ref()
+-                .and_then(|c| c.discovery.as_ref())
+-                .is_some_and(|c| c.search)
+-            {
+-                self.error = "Server discovery is unavailable for this account".into();
+-                return;
+-            }
+-            self.call(
+-                ctx,
+-                "discovery",
+-                "GET",
+-                "Bluefin/Discovery/Search".into(),
+-                vec![("query", self.query.clone()), ("page", "1".into())],
+-                None,
+-            );
++        if self.model.section == Section::Discovery && parent.is_none() {
++            self.search_results(ctx);
+             return;
+         }
+         let mut query = vec![
+@@ -389,7 +500,7 @@ impl Bluefin {
+             ("Fields", "Overview".into()),
+             ("Recursive", "true".into()),
+         ];
+-        if !self.query.is_empty() {
++        if parent.is_none() && !self.query.is_empty() {
+             query.push(("SearchTerm", self.query.clone()));
+         }
+         let path = if self.model.section == Section::Guide {
+@@ -438,14 +549,6 @@ impl Bluefin {
+                 let q: MusicQueue = serde_json::from_value(value).map_err(|_| "Invalid queue")?;
+                 self.model.replace_queue(q)?;
+             }
+-            "discovery" => {
+-                let page: bluefin_contract::discovery::DiscoveryPage =
+-                    serde_json::from_value(value).map_err(|_| "Invalid discovery page")?;
+-                if page.results.len() > 100 {
+-                    return Err("Discovery page exceeds bounds".into());
+-                }
+-                self.discovery = Some(page);
+-            }
+             "form" => {
+                 let form: bluefin_contract::discovery::ActionForm =
+                     serde_json::from_value(value).map_err(|_| "Invalid action form")?;
+@@ -530,6 +633,28 @@ impl Bluefin {
+                         None,
+                     );
+                 }
++                Ok(Outcome::Search(results)) => {
++                    self.model.rows = results.library;
++                    self.discovery = results.catalog;
++                    self.music_discovery = results.music;
++                    self.error = results.errors.join(" ");
++                }
++                Ok(Outcome::CatalogPage(page, music)) => {
++                    let current = if music {
++                        &mut self.music_discovery
++                    } else {
++                        &mut self.discovery
++                    };
++                    if let Some(existing) = current {
++                        let mut seen: std::collections::HashSet<_> =
++                            existing.results.iter().map(|item| item.id).collect();
++                        existing
++                            .results
++                            .extend(page.results.into_iter().filter(|item| seen.insert(item.id)));
++                        existing.page = page.page;
++                        existing.total_pages = page.total_pages;
++                    }
++                }
+                 Ok(Outcome::Data(tag, v)) => match self.apply(tag, v) {
+                     Err(e) => self.error = e,
+                     Ok(()) => {
+@@ -837,10 +962,10 @@ impl eframe::App for Bluefin {
+                 if !wide { self.navigation(ui, true); ui.add_space(12.0); }
+                 ui.add_space(12.0);
+                 ui.heading(Self::section_title(self.model.section));
+-                ui.label(match self.model.section { Section::Movies => "Films in your library", Section::Shows => "Series and episodes", Section::Music => "Albums and tracks", Section::Guide => "Your live channels and program guide", Section::Queue => "Your music, up next", Section::Discovery => "Search your server’s discovery catalog" });
++                ui.label(match self.model.section { Section::Movies => "Films in your library", Section::Shows => "Series and episodes", Section::Music => "Albums and tracks", Section::Guide => "Your live channels and program guide", Section::Queue => "Your music, up next", Section::Discovery => "Search your library and connected catalogs" });
+                 ui.add_space(12.0);
+-                ui.horizontal(|ui|{let response=ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search this library").min_size(egui::vec2(0.0,44.0)).desired_width((ui.available_width()-110.0).max(40.0)));
+-if ui.button("Search").clicked()||(response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter))){self.browse(ctx,None);}});
++                ui.horizontal(|ui|{let response=ui.add(egui::TextEdit::singleline(&mut self.query).hint_text("Search movies, shows, music, or live TV").min_size(egui::vec2(0.0,44.0)).desired_width((ui.available_width()-110.0).max(40.0)));
++if ui.button("Search").clicked()||(response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter))){self.submit_search(ctx);}});
+                 #[cfg(not(target_arch="wasm32"))]
+                 ui.collapsing("Advanced playback settings",|ui|{ui.label("HTTPS by default. Optional direct Iroh requires a verified pinned endpoint and address. Failure does not silently switch routes.");ui.label("Pinned Iroh endpoint ID");ui.text_edit_singleline(&mut self.peer_id);ui.label("Verified numeric address");ui.text_edit_singleline(&mut self.peer_address);
+ if ui.button("Stop playback").clicked()&& let Some(s)=&self.playback{s.send(PlaybackCommand::Stop);}});
+@@ -856,12 +981,16 @@ if ui.button("Play").clicked(){self.play_selected(Item{id:*id,name:"Queued track
+                         egui::ComboBox::from_label("Repeat").selected_text(format!("{:?}",self.model.queue.queue.repeat)).show_ui(ui,|ui|{for mode in [bluefin_contract::RepeatMode::Off,bluefin_contract::RepeatMode::All,bluefin_contract::RepeatMode::One]{if ui.selectable_value(&mut self.model.queue.queue.repeat,mode,format!("{mode:?}")).changed(){self.model.queue_dirty=true;}}});
+                         if ui.add_enabled(self.pending.is_none()&&self.model.capabilities.as_ref().is_some_and(|c|c.music_queue_sync),egui::Button::new("Save queue to account")).clicked(){let update=UpdateMusicQueue{protocol_version:PROTOCOL_VERSION,expected_revision:self.model.queue.revision,queue:self.model.queue.queue.clone()};self.call(ctx,"queue","PUT","Bluefin/Music/Queue".into(),vec![],Some(serde_json::to_value(update).unwrap()));}
+                         if ui.button("Reload queue, discard local edits").clicked(){self.model.queue_dirty=false;self.browse(ctx,None);}
+-                    }else if self.model.section==Section::Discovery{
+-                        if let Some(page)=self.discovery.clone(){for item in page.results{ui.heading(item.title);ui.label(item.overview);ui.label(item.availability);for action in item.actions{if ui.button(action.label).clicked(){self.call(ctx,"form","GET",format!("Bluefin/Discovery/Actions/{}",action.id),vec![],None);}}ui.separator();}}
++                    }else{
++                      if self.model.section==Section::Discovery{
++                        self.render_search(ui);
+                         if let Some(form)=self.form.clone(){ui.heading(&form.title);ui.label(&form.notice);for choice in &form.choices{let mut checked=self.selection.contains(&choice.id);
+ if ui.checkbox(&mut checked,&choice.label).changed(){if checked{self.selection.push(choice.id.clone());}else{self.selection.retain(|s|s!=&choice.id);}}}ui.checkbox(&mut self.confirmed,"I confirm I am authorized to use this media");
+ if ui.add_enabled(self.pending.is_none()&&self.confirmed&&(!form.requires_selection||!self.selection.is_empty()),egui::Button::new("Submit server action")).clicked(){let body=bluefin_contract::discovery::SubmitAction{action_id:form.id,selections:self.selection.clone(),authorized_use_confirmed:self.confirmed};self.call(ctx,"receipt","POST","Bluefin/Discovery/Requests".into(),vec![],Some(serde_json::to_value(body).unwrap()));}}
+-                    }else{
++                        if !self.submitted_query.is_empty() {
++                            ui.heading(if self.search_scope == SearchScope::LiveTv { "Programmes" } else { "Your library" });
++                        }
++                      }
+                         if let Some(item)=self.model.detail.clone(){
+                             egui::Frame::new().fill(egui::Color32::from_rgb(25,39,57)).corner_radius(14).inner_margin(20).show(ui, |ui| {
+                                 ui.small("SELECTED ITEM");ui.heading(&item.name);ui.label(&item.overview);ui.add_space(8.0);
+diff --git a/apps/bluefin-universal/src/web_dom.rs b/apps/bluefin-universal/src/web_dom.rs
+index e04e006d805f340a78cc93f9299bedd4dfe184f4..9108247406fa686a8440ac2602ae76a94242be80 100644
+--- a/apps/bluefin-universal/src/web_dom.rs
++++ b/apps/bluefin-universal/src/web_dom.rs
+@@ -200,7 +200,12 @@ fn view(app: &Bluefin) -> String {
+         );
+     } else {
+         h.push_str("<form data-form=\"search\" class=\"search\">");
+-        h.push_str(&field("query", "Search this library", "search", &app.query));
++        h.push_str(&field(
++            "query",
++            "Search movies, shows, music, or live TV",
++            "search",
++            &app.query,
++        ));
+         h.push_str("<button>Search</button></form>");
+         if app.model.section == Section::Queue {
+             h.push_str(&format!(
+@@ -266,49 +271,94 @@ fn view(app: &Bluefin) -> String {
+                 "Reload queue, discard local edits",
+                 false,
+             ));
+-        } else if app.model.section == Section::Discovery {
+-            if let Some(page) = &app.discovery {
+-                for (i, item) in page.results.iter().enumerate() {
++        } else {
++            if app.model.section == Section::Discovery {
++                h.push_str("<nav aria-label=\"Search filters\">");
++                for (index, (scope, label)) in search::SCOPES.iter().enumerate() {
+                     h.push_str(&format!(
+-                        "<article class=\"card\"><h2>{}</h2><p>{}</p><p>{}</p>",
+-                        esc(&item.title),
+-                        esc(&item.overview),
+-                        esc(&item.availability)
++                    "<button type=\"button\" data-action=\"scope:{index}\" aria-pressed=\"{}\">{label}</button>",
++                    *scope == app.search_scope,
++                ));
++                }
++                h.push_str("</nav>");
++                for (music, heading, action) in [
++                    (false, "Connected catalog", "discover"),
++                    (true, "Music catalog", "music-discover"),
++                ] {
++                    let Some(page) = app.catalog_page(music) else {
++                        continue;
++                    };
++                    h.push_str(&format!(
++                        "<section aria-label=\"{heading}\"><h2>{heading}</h2>"
+                     ));
+-                    for (j, action) in item.actions.iter().enumerate() {
+-                        h.push_str(&button(&format!("discover:{i}:{j}"), &action.label, false));
++                    if page.results.is_empty() {
++                        h.push_str("<p>No matching titles.</p>");
++                    }
++                    for (i, item) in page.results.iter().enumerate() {
++                        h.push_str(&format!(
++                            "<article class=\"card\"><h3>{}</h3><p>{}</p><p>{}</p><p>{}</p>",
++                            esc(&item.title),
++                            esc(&item.kind),
++                            esc(&item.overview),
++                            esc(&item.availability)
++                        ));
++                        for (j, available) in item.actions.iter().enumerate() {
++                            h.push_str(&button(
++                                &format!("{action}:{i}:{j}"),
++                                &available.label,
++                                false,
++                            ));
++                        }
++                        h.push_str("</article>");
++                    }
++                    if page.page < page.total_pages {
++                        h.push_str(&button(
++                            if music {
++                                "more-catalog:1"
++                            } else {
++                                "more-catalog:0"
++                            },
++                            "More results",
++                            app.pending.is_some(),
++                        ));
+                     }
+-                    h.push_str("</article>");
++                    h.push_str("</section>");
+                 }
+-            }
+-            if let Some(form) = &app.form {
+-                h.push_str(&format!(
+-                    "<section class=\"card\"><h2>{}</h2><p>{}</p>",
+-                    esc(&form.title),
+-                    esc(&form.notice)
+-                ));
+-                for (i, c) in form.choices.iter().enumerate() {
++                if let Some(form) = &app.form {
+                     h.push_str(&format!(
+-                        "<label><input type=\"checkbox\" data-choice=\"{i}\" {}>{}</label>",
+-                        if app.selection.contains(&c.id) {
+-                            "checked"
+-                        } else {
+-                            ""
+-                        },
+-                        esc(&c.label)
++                        "<section class=\"card\"><h2>{}</h2><p>{}</p>",
++                        esc(&form.title),
++                        esc(&form.notice)
++                    ));
++                    for (i, c) in form.choices.iter().enumerate() {
++                        h.push_str(&format!(
++                            "<label><input type=\"checkbox\" data-choice=\"{i}\" {}>{}</label>",
++                            if app.selection.contains(&c.id) {
++                                "checked"
++                            } else {
++                                ""
++                            },
++                            esc(&c.label)
++                        ));
++                    }
++                    h.push_str(&format!("<label><input id=\"confirmed\" type=\"checkbox\" {}>I confirm I am authorized to use this media</label>",if app.confirmed {"checked"}else{""}));
++                    h.push_str(&button(
++                        "submit",
++                        "Submit server action",
++                        app.pending.is_some()
++                            || !app.confirmed
++                            || (form.requires_selection && app.selection.is_empty()),
+                     ));
++                    h.push_str("</section>");
++                }
++                if !app.submitted_query.is_empty() {
++                    h.push_str(if app.search_scope == SearchScope::LiveTv {
++                        "<h2>Programmes</h2>"
++                    } else {
++                        "<h2>Your library</h2>"
++                    });
+                 }
+-                h.push_str(&format!("<label><input id=\"confirmed\" type=\"checkbox\" {}>I confirm I am authorized to use this media</label>",if app.confirmed {"checked"}else{""}));
+-                h.push_str(&button(
+-                    "submit",
+-                    "Submit server action",
+-                    app.pending.is_some()
+-                        || !app.confirmed
+-                        || (form.requires_selection && app.selection.is_empty()),
+-                ));
+-                h.push_str("</section>");
+             }
+-        } else {
+             if let Some(item) = &app.model.detail {
+                 h.push_str(&format!(
+                     "<section class=\"card detail\"><h2>{}</h2><p>{}</p>",
+@@ -334,7 +384,7 @@ fn view(app: &Bluefin) -> String {
+                     button(&format!("detail:{i}"), &item.name, false),
+                     esc(&item.kind)
+                 ));
+-                if app.model.section == Section::Guide {
++                if item.kind == "Program" {
+                     for s in [&item.channel_name, &item.start_date, &item.end_date]
+                         .into_iter()
+                         .flatten()
+@@ -459,14 +509,21 @@ fn dispatch(app: &mut Bluefin, ctx: &egui::Context, action: &str) {
+             {
+                 app.model.section = *s;
+                 app.query.clear();
+-                app.discovery = None;
++                app.clear_search();
++                app.browse(ctx, None);
++            }
++        }
++        "search" => app.submit_search(ctx),
++        "scope" => {
++            if let Some(&(scope, _)) = search::SCOPES.get(index) {
++                app.search_scope = scope;
+                 app.browse(ctx, None);
+             }
+         }
+-        "search" => app.browse(ctx, None),
++        "more-catalog" => app.more_catalog(ctx, index == 1),
+         "detail" => {
+             if let Some(item) = app.model.rows.get(index).cloned() {
+-                if app.model.fixture {
++                if app.model.fixture || item.kind == "Program" {
+                     app.model.detail = Some(item);
+                 } else if let Some(s) = &app.model.session {
+                     app.call(
+@@ -545,13 +602,12 @@ fn dispatch(app: &mut Bluefin, ctx: &egui::Context, action: &str) {
+             app.model.queue_dirty = false;
+             app.browse(ctx, None);
+         }
+-        "discover" => {
++        "discover" | "music-discover" => {
+             if let Some((i, j)) = arg
+                 .split_once(':')
+                 .and_then(|(i, j)| Some((i.parse::<usize>().ok()?, j.parse::<usize>().ok()?)))
+                 && let Some(a) = app
+-                    .discovery
+-                    .as_ref()
++                    .catalog_page(kind == "music-discover")
+                     .and_then(|p| p.results.get(i))
+                     .and_then(|r| r.actions.get(j))
+             {
+diff --git a/crates/bluefin-contract/src/lib.rs b/crates/bluefin-contract/src/lib.rs
+index 4fdc8d0e691a85226a80d71f64ea2e6ce8e4e8a1..df3df4164f6a6678e1cbbb1f4a742bdbdeddc34b 100644
+--- a/crates/bluefin-contract/src/lib.rs
++++ b/crates/bluefin-contract/src/lib.rs
+@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
+ use uuid::Uuid;
+ 
+ pub mod discovery;
++pub mod search;
+ pub mod sports;
+ pub mod transport;
+ 
+diff --git a/crates/bluefin-contract/src/search.rs b/crates/bluefin-contract/src/search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..551f39f5900fd5e6da1539817b6415ec94d79f6c
+--- /dev/null
++++ b/crates/bluefin-contract/src/search.rs
+@@ -0,0 +1,35 @@
++use serde::{Deserialize, Serialize};
++
++/// Result categories shared by client navigation and the discovery API.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "camelCase")]
++pub enum SearchScope {
++    #[default]
++    All,
++    Movies,
++    TvShows,
++    Music,
++    LiveTv,
++}
++
++impl SearchScope {
++    pub const fn library_item_types(self) -> Option<&'static str> {
++        match self {
++            Self::All => None,
++            Self::Movies => Some("Movie"),
++            Self::TvShows => Some("Series,Season,Episode"),
++            Self::Music => Some("Audio,MusicAlbum,MusicArtist,MusicVideo"),
++            Self::LiveTv => Some("LiveTvProgram"),
++        }
++    }
++
++    pub const fn wire(self) -> &'static str {
++        match self {
++            Self::All => "all",
++            Self::Movies => "movies",
++            Self::TvShows => "tvShows",
++            Self::Music => "music",
++            Self::LiveTv => "liveTv",
++        }
++    }
++}
+diff --git a/crates/bluefin-discovery/src/config.rs b/crates/bluefin-discovery/src/config.rs
+index 49bef08a4c45c66de0eb93861e8ae6f6163f82a4..02a5367fa9d85eb26985c8287f747612469adb0c 100644
+--- a/crates/bluefin-discovery/src/config.rs
++++ b/crates/bluefin-discovery/src/config.rs
+@@ -25,6 +25,8 @@ pub struct SaveSettings {
+     pub base_url: Option<String>,
+     pub allow_local_http: bool,
+     pub api_key: Option<String>,
++    /// Use the viewer's current session with a locally hosted catalog adapter.
++    pub session_catalog: Option<bool>,
+     #[serde(default)]
+     pub clear_credential: bool,
+     pub viewers: Vec<ViewerGrant>,
+@@ -39,6 +41,7 @@ pub struct SettingsSnapshot {
+     pub base_url: Option<String>,
+     pub allow_local_http: bool,
+     pub credential_configured: bool,
++    pub session_catalog: bool,
+     pub viewers: Vec<ViewerGrant>,
+ }
+ 
+@@ -51,6 +54,8 @@ pub(crate) struct StoredSettings {
+     pub base_url: Option<String>,
+     pub allow_local_http: bool,
+     pub api_key: Option<String>,
++    #[serde(default)]
++    pub session_catalog: bool,
+     pub viewers: Vec<ViewerGrant>,
+ }
+ 
+@@ -63,6 +68,7 @@ impl StoredSettings {
+             base_url: self.base_url.clone(),
+             allow_local_http: self.allow_local_http,
+             credential_configured: self.api_key.is_some(),
++            session_catalog: self.session_catalog,
+             viewers: self.viewers.clone(),
+         }
+     }
+@@ -86,6 +92,7 @@ impl StoredSettings {
+             base_url: input.base_url,
+             allow_local_http: input.allow_local_http,
+             api_key: key,
++            session_catalog: input.session_catalog.unwrap_or(self.session_catalog),
+             viewers: input.viewers,
+         };
+         next.validate()?;
+@@ -113,9 +120,22 @@ impl StoredSettings {
+             return Err(Error::Invalid);
+         }
+         if let Some(base) = &self.base_url {
+-            validate_url(base, self.allow_local_http)?;
++            let url = validate_url(base, self.allow_local_http)?;
++            if self.session_catalog
++                && !matches!(url.host(),
++                    Some(url::Host::Ipv4(ip)) if ip.is_loopback())
++                && !matches!(url.host(),
++                    Some(url::Host::Ipv6(ip)) if ip.is_loopback())
++            {
++                return Err(Error::Invalid);
++            }
+         }
+-        if self.enabled && (self.base_url.is_none() || self.api_key.is_none()) {
++        if self.session_catalog && self.api_key.is_some() {
++            return Err(Error::Invalid);
++        }
++        if self.enabled
++            && (self.base_url.is_none() || (!self.session_catalog && self.api_key.is_none()))
++        {
+             return Err(Error::Invalid);
+         }
+         Ok(())
+diff --git a/crates/bluefin-discovery/src/lib.rs b/crates/bluefin-discovery/src/lib.rs
+index 66d0031a865b06f61a0ee01f35eb2eca5c1f4373..66a57e61a44d6ee25ff24106a35f14cfc4e0ec80 100644
+--- a/crates/bluefin-discovery/src/lib.rs
++++ b/crates/bluefin-discovery/src/lib.rs
+@@ -33,6 +33,7 @@ use bluefin_contract::discovery::{
+     ActionChoice, ActionForm, ActionReceipt, DiscoveryAction, DiscoveryCapabilities, DiscoveryItem,
+     DiscoveryPage, SubmitAction,
+ };
++use bluefin_contract::search::SearchScope;
+ use config::{SaveSettings, SettingsSnapshot, StoredSettings, ViewerGrant};
+ use std::{
+     collections::{HashMap, HashSet},
+@@ -54,10 +55,38 @@ pub enum Audience {
+ }
+ 
+ /// Authenticated identity projected by the HTTP layer, never decoded from JSON.
+-#[derive(Clone, Copy)]
++#[derive(Clone)]
+ pub struct Viewer {
+     pub user_id: Uuid,
+     pub administrator: bool,
++    session_authorization: Option<reqwest::header::HeaderValue>,
++}
++
++impl Viewer {
++    pub fn new(user_id: Uuid, administrator: bool) -> Self {
++        Self {
++            user_id,
++            administrator,
++            session_authorization: None,
++        }
++    }
++
++    /// Give the local catalog adapter the same authenticated session as the caller.
++    /// The header lives only for this operation and is never retained in tickets.
++    pub fn with_session_token(mut self, token: &str) -> Self {
++        if !token.is_empty()
++            && token.len() <= 512
++            && token
++                .bytes()
++                .all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
++            && let Ok(mut value) =
++                reqwest::header::HeaderValue::from_str(&format!("MediaBrowser Token=\"{token}\""))
++        {
++            value.set_sensitive(true);
++            self.session_authorization = Some(value);
++        }
++        self
++    }
+ }
+ 
+ #[derive(Clone)]
+@@ -138,7 +167,7 @@ impl DiscoveryService {
+ 
+     fn grant(
+         config: &StoredSettings,
+-        viewer: Viewer,
++        viewer: &Viewer,
+         audience: Audience,
+         request: bool,
+     ) -> Result<ViewerGrant> {
+@@ -159,7 +188,7 @@ impl DiscoveryService {
+         audience: Audience,
+     ) -> Option<DiscoveryCapabilities> {
+         let config = self.config.read().await;
+-        Self::grant(&config, viewer, audience, false)
++        Self::grant(&config, &viewer, audience, false)
+             .ok()
+             .map(|g| DiscoveryCapabilities {
+                 search: true,
+@@ -167,7 +196,7 @@ impl DiscoveryService {
+             })
+     }
+ 
+-    async fn ticket(&self, id: Uuid, viewer: Viewer, audience: Audience) -> Result<Ticket> {
++    async fn ticket(&self, id: Uuid, viewer: &Viewer, audience: Audience) -> Result<Ticket> {
+         let config = self.config.read().await;
+         Self::grant(&config, viewer, audience, true)?;
+         self.tickets
+@@ -190,6 +219,18 @@ impl DiscoveryService {
+         audience: Audience,
+         query: &str,
+         page: u32,
++    ) -> Result<DiscoveryPage> {
++        self.search_scope(viewer, audience, query, page, SearchScope::All)
++            .await
++    }
++
++    pub async fn search_scope(
++        &self,
++        viewer: Viewer,
++        audience: Audience,
++        query: &str,
++        page: u32,
++        scope: SearchScope,
+     ) -> Result<DiscoveryPage> {
+         if viewer.user_id.is_nil()
+             || query.trim().is_empty()
+@@ -201,14 +242,34 @@ impl DiscoveryService {
+         }
+         let _network = self.network.try_acquire().map_err(|_| Error::Busy)?;
+         let config = self.config.read().await.clone();
+-        let grant = Self::grant(&config, viewer, audience, false)?;
+-        let permissions = self
+-            .upstream
+-            .identity(&config, &grant, viewer.user_id, viewer.administrator)
+-            .await?;
++        let grant = Self::grant(&config, &viewer, audience, false)?;
++        if scope == SearchScope::LiveTv || (scope == SearchScope::Music && !config.session_catalog)
++        {
++            return Err(Error::Unavailable);
++        }
++        let permissions = self.upstream.identity(&config, &grant, &viewer).await?;
++        if scope == SearchScope::Music {
++            let results = if page == 1 {
++                let response = self
++                    .upstream
++                    .music(&config, &grant, &viewer, query.trim())
++                    .await?;
++                project_music(&response)?
++            } else {
++                Vec::new()
++            };
++            if self.config.read().await.revision != config.revision {
++                return Err(Error::Conflict);
++            }
++            return Ok(DiscoveryPage {
++                results,
++                page,
++                total_pages: 1,
++            });
++        }
+         let response = self
+             .upstream
+-            .search(&config, &grant, query.trim(), page)
++            .search(&config, &grant, &viewer, query.trim(), page, scope)
+             .await?;
+         let entries = response["results"]
+             .as_array()
+@@ -218,7 +279,7 @@ impl DiscoveryService {
+         if current.revision != config.revision {
+             return Err(Error::Conflict);
+         }
+-        Self::grant(&current, viewer, audience, false)?;
++        Self::grant(&current, &viewer, audience, false)?;
+         let mut tickets = self.tickets.lock().await;
+         tickets.retain(|_, t| t.created.elapsed() < TICKET_LIFETIME);
+         // Per-viewer and global bounds prevent retaining an unbounded catalog.
+@@ -241,10 +302,32 @@ impl DiscoveryService {
+         }
+         let mut results = Vec::new();
+         for entry in entries {
+-            let movie = match entry["mediaType"]
++            let media_type = entry["mediaType"]
+                 .as_str()
+-                .or_else(|| entry["media_type"].as_str())
++                .or_else(|| entry["media_type"].as_str());
++            if (scope == SearchScope::Movies && media_type != Some("movie"))
++                || (scope == SearchScope::TvShows && media_type != Some("tv"))
+             {
++                continue;
++            }
++            if config.session_catalog && media_type == Some("person") {
++                if let Some(name) = entry["name"]
++                    .as_str()
++                    .filter(|value| !value.trim().is_empty())
++                {
++                    results.push(DiscoveryItem {
++                        id: Uuid::new_v4(),
++                        title: text(name, 256),
++                        overview: text(entry["knownForDepartment"].as_str().unwrap_or(""), 256),
++                        year: None,
++                        kind: "person".into(),
++                        availability: "unknown".into(),
++                        actions: Vec::new(),
++                    });
++                }
++                continue;
++            }
++            let movie = match media_type {
+                 Some("movie") => true,
+                 Some("tv") => false,
+                 _ => continue,
+@@ -324,13 +407,10 @@ impl DiscoveryService {
+ 
+     pub async fn action(&self, viewer: Viewer, audience: Audience, id: Uuid) -> Result<ActionForm> {
+         let _network = self.network.try_acquire().map_err(|_| Error::Busy)?;
+-        let ticket = self.ticket(id, viewer, audience).await?;
++        let ticket = self.ticket(id, &viewer, audience).await?;
+         let config = self.config.read().await.clone();
+-        let grant = Self::grant(&config, viewer, audience, true)?;
+-        let permissions = self
+-            .upstream
+-            .identity(&config, &grant, viewer.user_id, viewer.administrator)
+-            .await?;
++        let grant = Self::grant(&config, &viewer, audience, true)?;
++        let permissions = self.upstream.identity(&config, &grant, &viewer).await?;
+         if !upstream::can_request(permissions, ticket.movie) {
+             return Err(Error::Forbidden);
+         }
+@@ -338,7 +418,7 @@ impl DiscoveryService {
+             Vec::new()
+         } else {
+             self.upstream
+-                .seasons(&config, &grant, ticket.upstream_id)
++                .seasons(&config, &grant, &viewer, ticket.upstream_id)
+                 .await?
+         };
+         let current = self.config.read().await;
+@@ -379,7 +459,7 @@ impl DiscoveryService {
+     ) -> Result<ActionReceipt> {
+         let _submission = self.submissions.try_lock().map_err(|_| Error::Busy)?;
+         let _network = self.network.try_acquire().map_err(|_| Error::Busy)?;
+-        let ticket = self.ticket(input.action_id, viewer, audience).await?;
++        let ticket = self.ticket(input.action_id, &viewer, audience).await?;
+         match ticket.state {
+             TicketState::Completed(receipt) => return Ok(receipt),
+             TicketState::InFlight => return Err(Error::Busy),
+@@ -406,11 +486,8 @@ impl DiscoveryService {
+         if config.revision != ticket.revision {
+             return Err(Error::Conflict);
+         }
+-        let grant = Self::grant(&config, viewer, audience, true)?;
+-        let permissions = self
+-            .upstream
+-            .identity(&config, &grant, viewer.user_id, viewer.administrator)
+-            .await?;
++        let grant = Self::grant(&config, &viewer, audience, true)?;
++        let permissions = self.upstream.identity(&config, &grant, &viewer).await?;
+         if !upstream::can_request(permissions, ticket.movie) {
+             return Err(Error::Forbidden);
+         }
+@@ -424,7 +501,14 @@ impl DiscoveryService {
+         seasons.sort_unstable();
+         let result = self
+             .upstream
+-            .submit(&config, &grant, ticket.upstream_id, ticket.movie, seasons)
++            .submit(
++                &config,
++                &grant,
++                &viewer,
++                ticket.upstream_id,
++                ticket.movie,
++                seasons,
++            )
+             .await;
+         let (state, receipt) = match result {
+             Ok(_) => {
+@@ -455,3 +539,41 @@ fn text(value: &str, limit: usize) -> String {
+         .take(limit)
+         .collect()
+ }
++
++fn project_music(response: &serde_json::Value) -> Result<Vec<DiscoveryItem>> {
++    let mut results = Vec::new();
++    for (field, kind, title_key) in [
++        ("artists", "artist", "name"),
++        ("albums", "album", "albumName"),
++        ("tracks", "track", "title"),
++    ] {
++        let entries = response[field].as_array().ok_or(Error::Upstream)?;
++        for entry in entries.iter().take(32) {
++            let Some(title) = entry[title_key]
++                .as_str()
++                .filter(|title| !title.trim().is_empty())
++            else {
++                continue;
++            };
++            let date = entry["releaseDate"].as_str().unwrap_or("");
++            results.push(DiscoveryItem {
++                id: Uuid::new_v4(),
++                title: text(title, 256),
++                overview: text(entry["artistName"].as_str().unwrap_or(""), 256),
++                year: date
++                    .get(..4)
++                    .filter(|year| year.bytes().all(|byte| byte.is_ascii_digit()))
++                    .map(str::to_owned),
++                kind: kind.into(),
++                availability: if entry["playbackAvailable"].as_bool() == Some(true) {
++                    "available"
++                } else {
++                    "unknown"
++                }
++                .into(),
++                actions: Vec::new(),
++            });
++        }
++    }
++    Ok(results)
++}
+diff --git a/crates/bluefin-discovery/src/upstream.rs b/crates/bluefin-discovery/src/upstream.rs
+index 129df1c233de0b984fe1e283c6e6f46dd053dc92..78975fb9c6ed75bedf194c36bc90439b51ab0282 100644
+--- a/crates/bluefin-discovery/src/upstream.rs
++++ b/crates/bluefin-discovery/src/upstream.rs
+@@ -1,8 +1,9 @@
+ //! Server-only service adapter. Raw provider responses never cross the API.
+ use crate::{
+-    Error, Result,
++    Error, Result, Viewer,
+     config::{StoredSettings, ViewerGrant},
+ };
++use bluefin_contract::search::SearchScope;
+ use reqwest::{Client, Method, header::HeaderValue};
+ use serde_json::{Value, json};
+ use std::time::Duration;
+@@ -31,32 +32,51 @@ impl Upstream {
+         &self,
+         config: &StoredSettings,
+         grant: &ViewerGrant,
+-        method: Method,
++        viewer: &Viewer,
+         path: &[&str],
+         query: &[(&str, String)],
+         body: Option<Value>,
+     ) -> Result<Value> {
+         let mut url = Url::parse(config.base_url.as_deref().ok_or(Error::Unavailable)?)
+             .map_err(|_| Error::Unavailable)?;
+-        url.path_segments_mut()
+-            .map_err(|()| Error::Unavailable)?
+-            .pop_if_empty()
+-            .extend(["api", "v1"])
+-            .extend(path.iter().copied());
+-        let mut key = HeaderValue::from_str(config.api_key.as_deref().ok_or(Error::Unavailable)?)
+-            .map_err(|_| Error::Unavailable)?;
+-        key.set_sensitive(true);
+-        // Always select the server-mapped account. Omitting this header would
+-        // make the service key act as the original administrator.
+-        let mut user = HeaderValue::from_str(&grant.upstream_user_id.to_string())
+-            .map_err(|_| Error::Forbidden)?;
+-        user.set_sensitive(true);
+-        let mut request = self
+-            .client
+-            .request(method, url)
+-            .header("X-Api-Key", key)
+-            .header("X-Api-User", user)
+-            .query(query);
++        {
++            let mut segments = url.path_segments_mut().map_err(|()| Error::Unavailable)?;
++            segments.pop_if_empty();
++            if config.session_catalog && path == ["music", "search"] {
++                segments.extend(["JellyfinEnhanced", "jellyseerr"]);
++            } else if config.session_catalog {
++                segments.extend(["Moonfin", "Seerr", "Api"]);
++            } else {
++                segments.extend(["api", "v1"]);
++            }
++            segments.extend(path.iter().copied());
++        }
++        let method = if body.is_some() {
++            Method::POST
++        } else {
++            Method::GET
++        };
++        let request = self.client.request(method, url).query(query);
++        let mut request = if config.session_catalog {
++            request.header(
++                reqwest::header::AUTHORIZATION,
++                viewer
++                    .session_authorization
++                    .clone()
++                    .ok_or(Error::Forbidden)?,
++            )
++        } else {
++            let mut key =
++                HeaderValue::from_str(config.api_key.as_deref().ok_or(Error::Unavailable)?)
++                    .map_err(|_| Error::Unavailable)?;
++            key.set_sensitive(true);
++            // Always select the server-mapped account. Omitting this header
++            // would make the service key act as the original administrator.
++            let mut user = HeaderValue::from_str(&grant.upstream_user_id.to_string())
++                .map_err(|_| Error::Forbidden)?;
++            user.set_sensitive(true);
++            request.header("X-Api-Key", key).header("X-Api-User", user)
++        };
+         if let Some(body) = body {
+             request = request.json(&body);
+         }
+@@ -85,22 +105,21 @@ impl Upstream {
+         &self,
+         config: &StoredSettings,
+         grant: &ViewerGrant,
+-        viewer: Uuid,
+-        administrator: bool,
++        viewer: &Viewer,
+     ) -> Result<u64> {
+         let user = self
+-            .request(config, grant, Method::GET, &["auth", "me"], &[], None)
++            .request(config, grant, viewer, &["auth", "me"], &[], None)
+             .await?;
+         if user["id"].as_u64() != Some(u64::from(grant.upstream_user_id)) {
+             return Err(Error::Forbidden);
+         }
+         if let Some(id) = user["jellyfinUserId"].as_str().filter(|id| !id.is_empty())
+-            && Uuid::parse_str(id).ok() != Some(viewer)
++            && Uuid::parse_str(id).ok() != Some(viewer.user_id)
+         {
+             return Err(Error::Forbidden);
+         }
+         let permissions = user["permissions"].as_u64().ok_or(Error::Forbidden)?;
+-        if permissions & 2 != 0 && !administrator {
++        if permissions & 2 != 0 && !viewer.administrator {
+             return Err(Error::Forbidden);
+         }
+         Ok(permissions)
+@@ -110,35 +129,32 @@ impl Upstream {
+         &self,
+         config: &StoredSettings,
+         grant: &ViewerGrant,
++        viewer: &Viewer,
+         query: &str,
+         page: u32,
++        scope: SearchScope,
+     ) -> Result<Value> {
+-        self.request(
+-            config,
+-            grant,
+-            Method::GET,
+-            &["search"],
+-            &[("query", query.to_owned()), ("page", page.to_string())],
+-            None,
+-        )
+-        .await
++        let mut params = vec![("query", query.to_owned()), ("page", page.to_string())];
++        if config.session_catalog {
++            match scope {
++                SearchScope::Movies => params.push(("type", "movie".into())),
++                SearchScope::TvShows => params.push(("type", "tv".into())),
++                _ => {}
++            }
++        }
++        self.request(config, grant, viewer, &["search"], &params, None)
++            .await
+     }
+ 
+     pub async fn seasons(
+         &self,
+         config: &StoredSettings,
+         grant: &ViewerGrant,
++        viewer: &Viewer,
+         id: u64,
+     ) -> Result<Vec<u32>> {
+         let details = self
+-            .request(
+-                config,
+-                grant,
+-                Method::GET,
+-                &["tv", &id.to_string()],
+-                &[],
+-                None,
+-            )
++            .request(config, grant, viewer, &["tv", &id.to_string()], &[], None)
+             .await?;
+         let entries = details["seasons"].as_array().ok_or(Error::Upstream)?;
+         if entries.len() > 256 {
+@@ -158,10 +174,29 @@ impl Upstream {
+         Ok(seasons)
+     }
+ 
++    pub async fn music(
++        &self,
++        config: &StoredSettings,
++        grant: &ViewerGrant,
++        viewer: &Viewer,
++        query: &str,
++    ) -> Result<Value> {
++        self.request(
++            config,
++            grant,
++            viewer,
++            &["music", "search"],
++            &[("query", query.to_owned())],
++            None,
++        )
++        .await
++    }
++
+     pub async fn submit(
+         &self,
+         config: &StoredSettings,
+         grant: &ViewerGrant,
++        viewer: &Viewer,
+         id: u64,
+         movie: bool,
+         seasons: Vec<u32>,
+@@ -172,7 +207,7 @@ impl Upstream {
+             body["seasons"] = json!(seasons);
+         }
+         // No userId, quota override, service, path or profile is accepted from clients.
+-        self.request(config, grant, Method::POST, &["request"], &[], Some(body))
++        self.request(config, grant, viewer, &["request"], &[], Some(body))
+             .await
+     }
+ }
+diff --git a/crates/bluefin-discovery/tests/fixtures/loopback-test-ca.pem b/crates/bluefin-discovery/tests/fixtures/loopback-test-ca.pem
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcffed85778ee61d31684c35870ff56c00175a4b
+--- /dev/null
++++ b/crates/bluefin-discovery/tests/fixtures/loopback-test-ca.pem
+@@ -0,0 +1,20 @@
++-----BEGIN CERTIFICATE-----
++MIIDOTCCAiGgAwIBAgIUGITPKTq/GrUOLuipCS3KFnppTEowDQYJKoZIhvcNAQEL
++BQAwLDEqMCgGA1UEAwwhQmx1ZWZpbiBsb29wYmFjayBpbnRlZ3JhdGlvbiB0ZXN0
++MB4XDTI2MTEyNDA0MzEzMloXDTM2MTEyMTA0MzEzMlowLDEqMCgGA1UEAwwhQmx1
++ZWZpbiBsb29wYmFjayBpbnRlZ3JhdGlvbiB0ZXN0MIIBIjANBgkqhkiG9w0BAQEF
++AAOCAQ8AMIIBCgKCAQEAtjL57MGpkKFunDfAdcqYN3dVZYU1g/NIi9MjetV789gD
++xRnlLUQ3lbgMODI87vkYpOcCG0ftTHs9RKjQXTsk0PtdmWnjyAzTxCBnyX4NArkQ
++RLDJxdgoypQMb/NDZkrT/l8ALXwd2+bZfomFhwgiMqY1SAH8+dMqtCr3GoUk5dlx
++FUU16CTSevsR8COx5Ra3yELv1lhWKZtbLy+CsKd+kGrhw3DcND4xrQ3qcWLVyTKM
++kFo2e3epKVh1TWRwqGNKEP+m2KxAAfa6MA6dSCnnwLsTXbpkghXwzHywS7uYJjLG
++ynv93WdT729AjYA6B4BuKTOX44x5EnrVe/NlwN73TwIDAQABo1MwUTAdBgNVHQ4E
++FgQU1HJ55LTs+uwnfHACoYHWie6ZbDkwHwYDVR0jBBgwFoAU1HJ55LTs+uwnfHAC
++oYHWie6ZbDkwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAGoyf
++bDKSlJa1NY5PlyN9cM2oKgugrMyelJx9lUcgtzfX719Iu/DrXcEyAbs+xDPpt7T9
++YNyTbpCXKetRWBh+reI1NjHdA4IfxjNZaYrJoPHlvxarjHPh/Q6BDDNxlEsOw+K4
++7e+bMGR0EqP6Yn8BIsfT6K1nIyS8seruTbIzX3PGxhMh13Lb+HZ2Iy1/LUetqtPm
++aH6/GqQqxYhDFsZs59vbOAnbXhgTPvmURdyZVuA0jJepsQwhOgnbi35XY8ZxkeHx
++zSJK3J6/pM6ex0c4lAFuPDdb+Rz529PWi+IClNMkMdz/JeUOopT/wuj4qECpgzI6
++izHHFOEYkturVQPLtQ==
++-----END CERTIFICATE-----
+diff --git a/crates/bluefin-discovery/tests/service.rs b/crates/bluefin-discovery/tests/service.rs
+index fc80d1e583e4c21fc7c092a8ff235107c01dfa7e..426d9b69370de0e766a22afbecf51da84fbae4b0 100644
+--- a/crates/bluefin-discovery/tests/service.rs
++++ b/crates/bluefin-discovery/tests/service.rs
+@@ -1,11 +1,12 @@
+ use axum::{
+     Json, Router,
+-    extract::State,
++    extract::{Query, State},
+     http::{HeaderMap, StatusCode},
+     response::{IntoResponse, Response},
+     routing::{get, post},
+ };
+ use bluefin_contract::discovery::SubmitAction;
++use bluefin_contract::search::SearchScope;
+ use bluefin_discovery::{Audience, DiscoveryService, Error, Viewer, config::SaveSettings};
+ use serde_json::{Value, json};
+ use std::sync::{
+@@ -17,6 +18,7 @@ use uuid::Uuid;
+ 
+ const USER: Uuid = Uuid::from_u128(42);
+ const KEY: &str = "test-service-credential";
++const SESSION: &str = "test-viewer-session";
+ 
+ #[derive(Default)]
+ struct Fake {
+@@ -30,6 +32,15 @@ struct Fake {
+ fn scoped(headers: &HeaderMap) -> bool {
+     headers.get("x-api-key").is_some_and(|v| v == KEY)
+         && headers.get("x-api-user").is_some_and(|v| v == "7")
++        && headers.get("authorization").is_none()
++}
++
++fn session_scoped(headers: &HeaderMap) -> bool {
++    headers
++        .get("authorization")
++        .is_some_and(|v| v == "MediaBrowser Token=\"test-viewer-session\"")
++        && !headers.contains_key("x-api-key")
++        && !headers.contains_key("x-api-user")
+ }
+ async fn me(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
+     fake.auth_calls.fetch_add(1, Ordering::SeqCst);
+@@ -92,6 +103,52 @@ impl Fixture {
+             .route("/api/v1/search", get(search))
+             .route("/api/v1/tv/{id}", get(seasons))
+             .route("/api/v1/request", post(submit))
++            .route(
++                "/Moonfin/Seerr/Api/auth/me",
++                get(|State(fake): State<Arc<Fake>>, headers: HeaderMap| async move {
++                    assert!(session_scoped(&headers));
++                    fake.auth_calls.fetch_add(1, Ordering::SeqCst);
++                    Json(json!({
++                        "id": 7, "permissions": fake.permissions.load(Ordering::SeqCst)
++                    }))
++                }),
++            )
++            .route(
++                "/Moonfin/Seerr/Api/search",
++                get(|headers: HeaderMap, Query(query): Query<std::collections::HashMap<String, String>>| async move {
++                    assert!(session_scoped(&headers));
++                    assert_eq!(query["query"], "stevn spelberg");
++                    let mut results = vec![
++                        json!({"id": 11, "mediaType": "person", "name": "Steven Spielberg", "knownForDepartment": "Directing"}),
++                        json!({"id": 123, "mediaType": "movie", "title": "A related film", "mediaInfo": null}),
++                        json!({"id": 456, "mediaType": "tv", "name": "A related series"})
++                    ];
++                    if let Some(kind) = query.get("type") {
++                        results.retain(|row| row["mediaType"] == kind.as_str());
++                    }
++                    Json(json!({"results": results}))
++                }),
++            )
++            .route(
++                "/JellyfinEnhanced/jellyseerr/music/search",
++                get(|headers: HeaderMap, Query(query): Query<std::collections::HashMap<String, String>>| async move {
++                    assert!(session_scoped(&headers));
++                    assert_eq!(query["query"], "Test musician");
++                    Json(json!({
++                        "artists": [{"name": "Test musician"}],
++                        "albums": [{"albumName":"Test album","artistName":"Test musician","catalogManaged":true}],
++                        "tracks": [{"title":"Test track","artistName":"Test musician"}]
++                    }))
++                }),
++            )
++            .route(
++                "/Moonfin/Seerr/Api/request",
++                post(|State(fake): State<Arc<Fake>>, headers: HeaderMap, Json(body): Json<Value>| async move {
++                    assert!(session_scoped(&headers));
++                    fake.bodies.lock().await.push(body);
++                    Json(json!({"familyLibrary": {"state": "ready"}}))
++                }),
++            )
+             .route(
+                 "/redirect-target",
+                 get(move || {
+@@ -136,11 +193,104 @@ impl Fixture {
+             .unwrap();
+     }
+ }
+-fn viewer() -> Viewer {
+-    Viewer {
+-        user_id: USER,
+-        administrator: false,
++
++#[tokio::test]
++async fn session_catalog_scopes_are_sent_upstream_and_music_uses_the_current_viewer() {
++    let f = Fixture::new().await;
++    let mut update = f.update(0, true, true, false);
++    update.session_catalog = Some(true);
++    f.service.save(update).await.unwrap();
++    let current = viewer().with_session_token(SESSION);
++    for (scope, kind) in [
++        (SearchScope::Movies, "movie"),
++        (SearchScope::TvShows, "series"),
++    ] {
++        let page = f
++            .service
++            .search_scope(
++                current.clone(),
++                Audience::Client,
++                "stevn spelberg",
++                1,
++                scope,
++            )
++            .await
++            .unwrap();
++        assert_eq!(page.results.len(), 1);
++        assert_eq!(page.results[0].kind, kind);
++        assert_eq!(page.results[0].actions.len(), 1);
+     }
++    let page = f
++        .service
++        .search_scope(
++            current,
++            Audience::Client,
++            "Test musician",
++            1,
++            SearchScope::Music,
++        )
++        .await
++        .unwrap();
++    assert_eq!(
++        page.results
++            .iter()
++            .map(|row| row.kind.as_str())
++            .collect::<Vec<_>>(),
++        ["artist", "album", "track"]
++    );
++    assert!(
++        page.results
++            .iter()
++            .all(|row| row.availability == "unknown" && row.actions.is_empty())
++    );
++}
++
++#[tokio::test]
++async fn session_catalog_preserves_ranked_people_and_submits_through_current_family_session() {
++    let f = Fixture::new().await;
++    let mut update = f.update(0, true, true, false);
++    update.session_catalog = Some(true);
++    update.base_url = Some("https://catalog.example.invalid".into());
++    assert!(matches!(f.service.save(update).await, Err(Error::Invalid)));
++
++    let mut update = f.update(0, true, true, false);
++    update.session_catalog = Some(true);
++    f.service.save(update).await.unwrap();
++    assert!(matches!(
++        f.service
++            .search(viewer(), Audience::Client, "stevn spelberg", 1)
++            .await,
++        Err(Error::Forbidden)
++    ));
++    assert_eq!(f.fake.auth_calls.load(Ordering::SeqCst), 0);
++
++    let viewer = viewer().with_session_token(SESSION);
++    let page = f
++        .service
++        .search(viewer.clone(), Audience::Client, "stevn spelberg", 1)
++        .await
++        .unwrap();
++    assert_eq!(page.results[0].kind, "person");
++    assert_eq!(page.results[0].title, "Steven Spielberg");
++    assert!(page.results[0].actions.is_empty());
++    let action = page.results[1].actions[0].id;
++    f.service
++        .action(viewer.clone(), Audience::Client, action)
++        .await
++        .unwrap();
++    f.service
++        .submit(viewer, Audience::Client, input(action, &[]))
++        .await
++        .unwrap();
++    assert_eq!(
++        *f.fake.bodies.lock().await,
++        vec![json!({
++            "mediaId": 123, "mediaType": "movie", "is4k": false
++        })]
++    );
++}
++fn viewer() -> Viewer {
++    Viewer::new(USER, false)
+ }
+ fn input(id: Uuid, selections: &[&str]) -> SubmitAction {
+     SubmitAction {
+@@ -264,13 +414,10 @@ async fn mapped_identity_generic_results_explicit_request_and_duplicate_submissi
+ async fn caller_identity_and_service_key_never_grant_another_users_authority() {
+     let f = Fixture::new().await;
+     f.enable().await;
+-    let stranger = Viewer {
+-        user_id: Uuid::from_u128(43),
+-        administrator: false,
+-    };
++    let stranger = Viewer::new(Uuid::from_u128(43), false);
+     assert!(matches!(
+         f.service
+-            .search(stranger, Audience::Client, "original", 1)
++            .search(stranger.clone(), Audience::Client, "original", 1)
+             .await,
+         Err(Error::Forbidden)
+     ));
+diff --git a/crates/ferrofin-api/src/handlers/bluefin.rs b/crates/ferrofin-api/src/handlers/bluefin.rs
+index 50c9fea55de9ed6ed9af5165f6b88787fe1354ac..b59787e6c99c7ef9756e67309b11b9bffe7b8706 100644
+--- a/crates/ferrofin-api/src/handlers/bluefin.rs
++++ b/crates/ferrofin-api/src/handlers/bluefin.rs
+@@ -53,10 +53,7 @@ async fn capabilities(
+             Some(discovery) => {
+                 discovery
+                     .capabilities(
+-                        bluefin_discovery::Viewer {
+-                            user_id,
+-                            administrator: policy.is_administrator,
+-                        },
++                        bluefin_discovery::Viewer::new(user_id, policy.is_administrator),
+                         bluefin_discovery::Audience::Client,
+                     )
+                     .await
+diff --git a/crates/ferrofin-api/src/handlers/bluefin_discovery.rs b/crates/ferrofin-api/src/handlers/bluefin_discovery.rs
+index d5b4c3e19c50024cc0c0ac73d273bd779db976c1..7a76b90e77b5db252dfcc6159bf1396ea77199d0 100644
+--- a/crates/ferrofin-api/src/handlers/bluefin_discovery.rs
++++ b/crates/ferrofin-api/src/handlers/bluefin_discovery.rs
+@@ -11,6 +11,7 @@ use axum::{
+     routing::{get, post},
+ };
+ use bluefin_contract::discovery::{ActionForm, ActionReceipt, DiscoveryPage, SubmitAction};
++use bluefin_contract::search::SearchScope;
+ use bluefin_discovery::{
+     Audience, DiscoveryService, Error, Viewer,
+     config::{SaveSettings, SettingsSnapshot},
+@@ -24,6 +25,8 @@ use uuid::Uuid;
+ struct Search {
+     query: String,
+     page: Option<u32>,
++    #[serde(default)]
++    scope: SearchScope,
+ }
+ impl crate::extract::QueryParameters for Search {
+     const COLLECTIONS: &'static [(&'static str, char)] = &[];
+@@ -39,9 +42,10 @@ fn viewer(auth: &AuthorizationInfo) -> Result<Viewer, ApiError> {
+         .user_policy
+         .as_ref()
+         .ok_or_else(|| ApiError::Forbidden("user policy required".into()))?;
+-    Ok(Viewer {
+-        user_id: auth.user_id(),
+-        administrator: policy.is_administrator,
++    let viewer = Viewer::new(auth.user_id(), policy.is_administrator);
++    Ok(match &auth.token {
++        Some(token) => viewer.with_session_token(token.expose()),
++        None => viewer,
+     })
+ }
+ fn service(state: &AppState) -> Result<Arc<DiscoveryService>, ApiError> {
+@@ -71,7 +75,13 @@ macro_rules! search_handler {
+             let viewer = viewer(&auth)?;
+             Ok(Json(
+                 service(&state)?
+-                    .search(viewer, $audience, &query.query, query.page.unwrap_or(1))
++                    .search_scope(
++                        viewer,
++                        $audience,
++                        &query.query,
++                        query.page.unwrap_or(1),
++                        query.scope,
++                    )
+                     .await
+                     .map_err(error)?,
+             ))
+diff --git a/crates/ferrofin-api/src/handlers/live_tv.rs b/crates/ferrofin-api/src/handlers/live_tv.rs
+index 8419f67b752f4fb310a63bb87c59e9aece2deb4f..15dcd57327c3c553f5ea122b7f2dc12da17fcb0d 100644
+--- a/crates/ferrofin-api/src/handlers/live_tv.rs
++++ b/crates/ferrofin-api/src/handlers/live_tv.rs
+@@ -262,6 +262,8 @@ struct UserIdQuery {
+ #[serde(rename_all = "camelCase", default)]
+ #[allow(clippy::struct_excessive_bools)] // one field per contract parameter
+ struct ProgramsQuery {
++    /// Optional title search applied before guide pagination.
++    search_term: Option<String>,
+     /// Comma-delimited channel ids to return guide information for.
+     channel_ids: Option<String>,
+     /// The target user; defaults to the authenticated caller when absent.
+@@ -328,7 +330,18 @@ impl ProgramsQuery {
+     /// Splits the bound parameters into the query filters and the DTO options,
+     /// parsing the delimited multi-value parameters. A malformed id is a `400`.
+     fn into_parts(self) -> Result<(ProgramFilters, DtoOptions), ApiError> {
++        if self
++            .search_term
++            .as_ref()
++            .is_some_and(|term| term.chars().count() > 160 || term.chars().any(char::is_control))
++        {
++            return Err(ApiError::BadRequest("invalid programme search".into()));
++        }
+         let filters = ProgramFilters {
++            search_term: self.search_term.and_then(|term| {
++                let term = term.trim();
++                (!term.is_empty()).then(|| term.to_owned())
++            }),
+             channel_ids: parse_csv_uuids(self.channel_ids.as_deref())?,
+             min_start_date: self.min_start_date,
+             max_start_date: self.max_start_date,
+@@ -474,6 +487,7 @@ impl GetProgramsDto {
+     /// fail here — JSON already carries the arrays typed.
+     fn into_parts(self) -> (ProgramFilters, DtoOptions) {
+         let filters = ProgramFilters {
++            search_term: None,
+             channel_ids: self.channel_ids.unwrap_or_default(),
+             min_start_date: self.min_start_date,
+             max_start_date: self.max_start_date,
+@@ -594,6 +608,7 @@ impl RecommendedProgramsQuery {
+ #[derive(Debug, Default)]
+ #[allow(clippy::struct_excessive_bools)] // one field per contract filter
+ struct ProgramFilters {
++    search_term: Option<String>,
+     /// Restrict to these channels.
+     channel_ids: Vec<Uuid>,
+     /// The minimum programme start date.
+@@ -794,6 +809,7 @@ async fn query_programs_inner(
+     let library_series_id = filters.library_series_id;
+     let mut query = InternalItemsQuery {
+         user,
++        search_term: filters.search_term,
+         channel_ids: filters.channel_ids,
+         min_start_date: filters.min_start_date,
+         max_start_date: filters.max_start_date,
+diff --git a/crates/ferrofin-db/migrations/0051_item_id_aliases.sql b/crates/ferrofin-db/migrations/0051_item_id_aliases.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a7b822c3ff404053297fa65a6c17bf37ba874d4
+--- /dev/null
++++ b/crates/ferrofin-db/migrations/0051_item_id_aliases.sql
+@@ -0,0 +1,12 @@
++-- Retains client-visible IDs when an upstream duplicate merge removes a row.
++-- Targets are checked transactionally by adoption repairs and again on reads.
++CREATE TABLE "ItemIdAliases" (
++    "OldItemId" TEXT NOT NULL PRIMARY KEY,
++    "CanonicalItemId" TEXT NOT NULL,
++    "ItemType" TEXT NOT NULL,
++    CONSTRAINT "CK_ItemIdAliases_NotSelf" CHECK (lower("OldItemId") <> lower("CanonicalItemId")),
++    CONSTRAINT "FK_ItemIdAliases_BaseItems_CanonicalItemId" FOREIGN KEY ("CanonicalItemId")
++        REFERENCES "BaseItems" ("Id") ON DELETE CASCADE
++);
++CREATE INDEX "IX_ItemIdAliases_CanonicalItemId"
++    ON "ItemIdAliases" ("CanonicalItemId");
+diff --git a/crates/ferrofin-db/src/database.rs b/crates/ferrofin-db/src/database.rs
+index bcb9e3e035020e06b2f9b29807ed94242024af19..a25660447d1e118d515a19a1c3f7cbbf856e39bc 100644
+--- a/crates/ferrofin-db/src/database.rs
++++ b/crates/ferrofin-db/src/database.rs
+@@ -1,10 +1,12 @@
+ //! The [`Database`] connection handle — a [`sqlx::SqlitePool`] wrapper.
+ 
++use std::borrow::Cow;
+ use std::str::FromStr;
+-use std::sync::Arc;
++use std::sync::{Arc, LazyLock};
+ 
+-use sqlx::SqlitePool;
++use sqlx::migrate::{Migrate, Migrator};
+ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
++use sqlx::{SqliteConnection, SqlitePool};
+ 
+ use crate::entities::display_preferences::HomeSectionEntity;
+ use crate::error::Result;
+@@ -17,7 +19,51 @@ use crate::error::Result;
+ /// A migration runs while the previous version can still be writing the same
+ /// database: read "Migrations and one-shot repairs" in `CONTRIBUTING.md` before
+ /// adding one.
+-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
++static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
++
++const EXTERNAL_IDENTITIES_VERSION: i64 = 48;
++const ITEM_ID_ALIASES_VERSION: i64 = 51;
++
++// An earlier Bluefin deployment assigned the item-alias migration version 48.
++// Both changes are independent and additive. Put external identities at 51
++// for that history and retain the original 48/51 ordering for upstream history.
++static LEGACY_ALIAS_MIGRATOR: LazyLock<Migrator> = LazyLock::new(|| {
++    let mut migrations = MIGRATOR.migrations.to_vec();
++    let identities = migrations
++        .iter()
++        .position(|migration| migration.version == EXTERNAL_IDENTITIES_VERSION)
++        .expect("external identities migration is present");
++    let aliases = migrations
++        .iter()
++        .position(|migration| migration.version == ITEM_ID_ALIASES_VERSION)
++        .expect("item id aliases migration is present");
++    migrations.swap(identities, aliases);
++    migrations[identities].version = EXTERNAL_IDENTITIES_VERSION;
++    migrations[aliases].version = ITEM_ID_ALIASES_VERSION;
++    Migrator {
++        migrations: Cow::Owned(migrations),
++        ..Migrator::DEFAULT
++    }
++});
++
++async fn run_supported_migrations(conn: &mut SqliteConnection) -> Result<()> {
++    conn.ensure_migrations_table(&MIGRATOR.table_name).await?;
++    let recorded = conn.list_applied_migrations(&MIGRATOR.table_name).await?;
++    let alias_checksum = &MIGRATOR
++        .iter()
++        .find(|migration| migration.version == ITEM_ID_ALIASES_VERSION)
++        .expect("item id aliases migration is present")
++        .checksum;
++    let migrator = if recorded.iter().any(|migration| {
++        migration.version == EXTERNAL_IDENTITIES_VERSION && &migration.checksum == alias_checksum
++    }) {
++        &*LEGACY_ALIAS_MIGRATOR
++    } else {
++        &MIGRATOR
++    };
++    migrator.run(&mut *conn).await?;
++    Ok(())
++}
+ 
+ /// The version of the last migration in this build's chain: a database
+ /// migrated past it was written by a newer build, and this one cannot open it
+@@ -213,7 +259,7 @@ impl Database {
+             crate::normalized_usernames::preflight(&mut conn).await?;
+             adopt_jellyfin_database(&mut conn, path).await?;
+             let snapshot = backup_before_migrations(&mut conn, path).await?;
+-            MIGRATOR.run(&mut conn).await?;
++            run_supported_migrations(&mut conn).await?;
+             // Every boot, and never fatal (a failure warns and the next boot
+             // tries again): see `drop_planner_statistics`.
+             match drop_planner_statistics(&mut conn).await {
+@@ -397,7 +443,7 @@ impl Database {
+             sqlx::query("PRAGMA foreign_keys = OFF")
+                 .execute(&mut *conn)
+                 .await?;
+-            let run = MIGRATOR.run(&mut *conn).await;
++            let run = run_supported_migrations(&mut conn).await;
+             sqlx::query("PRAGMA foreign_keys = ON")
+                 .execute(&mut *conn)
+                 .await?;
+@@ -2462,6 +2508,69 @@ pub fn init_sqlite() -> bool {
+ #[cfg(test)]
+ mod tests {
+ 
++    #[tokio::test]
++    async fn legacy_alias_migration_keeps_its_applied_checksum() {
++        init_sqlite();
++        let mut conn = <SqliteConnection as sqlx::Connection>::connect("sqlite::memory:")
++            .await
++            .expect("open fixture");
++        let legacy = Migrator {
++            migrations: Cow::Owned(
++                LEGACY_ALIAS_MIGRATOR
++                    .iter()
++                    .take_while(|migration| migration.version <= EXTERNAL_IDENTITIES_VERSION)
++                    .cloned()
++                    .collect(),
++            ),
++            ..Migrator::DEFAULT
++        };
++        legacy.run(&mut conn).await.expect("apply legacy history");
++        let before = conn
++            .list_applied_migrations(&MIGRATOR.table_name)
++            .await
++            .expect("read installed history");
++        run_supported_migrations(&mut conn).await.expect("upgrade");
++        run_supported_migrations(&mut conn).await.expect("reopen");
++        let after = conn
++            .list_applied_migrations(&MIGRATOR.table_name)
++            .await
++            .expect("read upgraded history");
++        assert_eq!(after.len(), MIGRATOR.iter().count());
++        for (original, current) in before.iter().zip(&after) {
++            assert_eq!(original.version, current.version);
++            assert_eq!(original.checksum, current.checksum);
++        }
++        let tables: i64 = sqlx::query_scalar(
++            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' \
++             AND name IN ('ItemIdAliases', 'FerrofinExternalIdentities')",
++        )
++        .fetch_one(&mut conn)
++        .await
++        .expect("read merged schema");
++        assert_eq!(tables, 2);
++    }
++
++    #[tokio::test]
++    async fn other_migration_48_checksums_still_refuse_to_open() {
++        init_sqlite();
++        let mut conn = <SqliteConnection as sqlx::Connection>::connect("sqlite::memory:")
++            .await
++            .expect("open fixture");
++        run_supported_migrations(&mut conn)
++            .await
++            .expect("initialize upstream history");
++        sqlx::query("UPDATE _sqlx_migrations SET checksum = X'00' WHERE version = 48")
++            .execute(&mut conn)
++            .await
++            .expect("set an unsupported checksum");
++        assert!(matches!(
++            run_supported_migrations(&mut conn).await,
++            Err(crate::DbError::Migrate(
++                sqlx::migrate::MigrateError::VersionMismatch(48)
++            ))
++        ));
++    }
++
+     /// The gate on the post-migration `foreign_key_check`.
+     ///
+     /// The check is skipped on a boot whose `MIGRATOR.run` applied nothing —
+diff --git a/crates/ferrofin-db/tests/data/migration_checksums.txt b/crates/ferrofin-db/tests/data/migration_checksums.txt
+index 126c0e07f2f1d06f807f7e990570b3f91a9d594f..fb7f6ab577e925769ed61b90131b93865465dbbc 100644
+--- a/crates/ferrofin-db/tests/data/migration_checksums.txt
++++ b/crates/ferrofin-db/tests/data/migration_checksums.txt
+@@ -50,3 +50,4 @@
+ 0048  006567d190006cb589e1044fe203c6be1baf681b8e498a5923393986cc39e67970063be5ca55bbed7ced4332c5ab3901  external identities
+ 0049  feaa4f54a7b8f59f4b497162d8ca6795d9526a2524dbad38f8bf97f1e59fbdfc0a4c8ce213717c16e77d8a7495ab50f9  plugin offered items
+ 0050  e2b8d77e8ffd8e7213bae9c99f63411100aad6f72a1465e16eeaa07b471309002a4ca7627c4e6ac52a4bf0514503857e  managed pairing
++0051  a57cc6a061831158d1baca9ecb53ea52a3c86a4c22f36b5501fb923ba8f771e3f93cf8a3d21ac2b9d9ac6042ca3d2d61  item id aliases
+diff --git a/crates/ferrofin-livetv/src/manager.rs b/crates/ferrofin-livetv/src/manager.rs
+index 388bb435339e95c00fe4a342bcb140d3eac7c801..9cdcf8c7885f2cbeed485b6bb130386427534853 100644
+--- a/crates/ferrofin-livetv/src/manager.rs
++++ b/crates/ferrofin-livetv/src/manager.rs
+@@ -7849,6 +7849,25 @@ fn push_program_filters(
+             .push_bind(ferrofin_util::string_extensions::get_clean_value(name));
+     }
+ 
++    if let Some(term) = query
++        .search_term
++        .as_deref()
++        .map(str::trim)
++        .filter(|term| !term.is_empty())
++    {
++        let term = ferrofin_util::string_extensions::get_clean_value(term);
++        push_separator(qb, &mut first);
++        if term.is_empty() {
++            qb.push("0");
++        } else {
++            qb.push(r#"(instr(ferrofin_clean_value(p."Title"), "#)
++                .push_bind(term.clone())
++                .push(r#") > 0 OR instr(ferrofin_clean_value(COALESCE(p."EpisodeTitle", '')), "#)
++                .push_bind(term)
++                .push(") > 0)");
++        }
++    }
++
+     for (column, wanted) in [
+         (r#"p."IsMovie""#, query.is_movie),
+         (r#"p."IsSeries""#, query.is_series),
+@@ -13423,6 +13442,29 @@ mod tests {
+         assert_eq!(titles(&mgr, &query).await, ["Two Now"]);
+     }
+ 
++    #[tokio::test]
++    async fn program_search_filters_before_paging_and_counting() {
++        let mgr = manager_with_relative_guide().await;
++        let query = InternalItemsQuery {
++            search_term: Some("  NOW ".to_owned()),
++            start_index: Some(1),
++            limit: Some(1),
++            ..InternalItemsQuery::default()
++        };
++        let page = mgr
++            .get_programs(&query, &DtoOptions::default())
++            .await
++            .expect("guide search");
++        assert_eq!(page.total_record_count, 2);
++        assert_eq!(page.items.len(), 1);
++        assert_eq!(page.items[0].name.as_deref(), Some("Two Now"));
++        let missing = InternalItemsQuery {
++            search_term: Some("%_".to_owned()),
++            ..InternalItemsQuery::default()
++        };
++        assert!(titles(&mgr, &missing).await.is_empty());
++    }
++
+     #[tokio::test]
+     async fn program_query_applies_the_airing_window() {
+         let mgr = manager_with_relative_guide().await;
