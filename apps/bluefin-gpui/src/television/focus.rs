@@ -1,0 +1,614 @@
+//! tvOS has one Metal surface. Use its painted button tree for both movement
+//! and Select, rather than maintaining a second list of actions per screen.
+use super::*;
+use crate::tv_direction::Direction;
+use gpui::{BorderStyle, ElementId, GlobalElementId, Pixels, TvControl};
+use std::rc::Rc;
+
+#[derive(Default)]
+pub(crate) struct Focus(Rc<RefCell<Map>>);
+
+#[derive(Default)]
+struct Map {
+    controls: Vec<TvControl>,
+    current: Option<GlobalElementId>,
+    aim: Option<f32>,
+    page: Option<Page>,
+    parents: Vec<(Page, GlobalElementId)>,
+    visible: bool,
+    last_body: Option<GlobalElementId>,
+    last_poster: Option<gpui::Point<Pixels>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Page {
+    shelf: Shelf,
+    settings: &'static str,
+    library: bool,
+    sports_depth: usize,
+    expanded: bool,
+    channel_options: bool,
+    folder: Option<(String, String)>,
+    detail: Option<(String, String)>,
+}
+
+impl Page {
+    fn new(ui: &Bluefin) -> Self {
+        let identity = |t: &Tile| (t.source.clone(), t.id.clone());
+        Self {
+            shelf: ui.shelf,
+            settings: if ui.shelf == Shelf::Settings {
+                ui.settings.title()
+            } else {
+                ""
+            },
+            library: ui.all_titles,
+            sports_depth: if ui.shelf == Shelf::Sports {
+                ui.sports.depth()
+            } else {
+                0
+            },
+            expanded: ui.guide.expanded,
+            channel_options: ui.guide.edit_checks.is_some(),
+            folder: ui.parent.as_ref().map(identity),
+            detail: ui.detail.as_ref().map(identity),
+        }
+    }
+}
+
+fn part(id: &ElementId) -> (&str, Option<usize>) {
+    match id {
+        ElementId::Name(s) => (s, None),
+        ElementId::NamedInteger(s, i) => (s, Some(*i as usize)),
+        _ => ("", None),
+    }
+}
+
+fn label(c: &TvControl) -> &str {
+    c.id.last().map_or("", |id| part(id).0)
+}
+
+fn index(c: &TvControl, name: &str) -> Option<usize> {
+    c.id.iter().rev().find_map(|id| {
+        let (key, i) = part(id);
+        if key == name { i } else { None }
+    })
+}
+
+fn card(c: &TvControl) -> bool {
+    label(c).starts_with("card:")
+}
+
+fn menu(c: &TvControl) -> bool {
+    index(c, "nav").is_some()
+}
+
+// Scroll the innermost horizontal rail first, then its containing page. Frame
+// coordinates already include the previous offset. Never move sibling rails.
+fn reveal(c: &TvControl) -> bool {
+    let mut bounds = c.bounds;
+    let mut moved = false;
+    for handle in c.scroll.iter().rev() {
+        let view = handle.bounds();
+        let old = handle.offset();
+        let max = handle.max_offset();
+        let axis =
+            |lo: Pixels, hi: Pixels, start: Pixels, end: Pixels, pos: Pixels, limit: Pixels| {
+                let margin = px(8.);
+                let adjust = if hi - lo > end - start - margin * 2. || lo < start + margin {
+                    start + margin - lo
+                } else {
+                    (end - margin - hi).min(px(0.))
+                };
+                (pos + adjust).clamp(-limit, px(0.))
+            };
+        let next = gpui::point(
+            axis(
+                bounds.left(),
+                bounds.right(),
+                view.left(),
+                view.right(),
+                old.x,
+                max.x,
+            ),
+            axis(
+                bounds.top(),
+                bounds.bottom(),
+                view.top(),
+                view.bottom(),
+                old.y,
+                max.y,
+            ),
+        );
+        if next != old {
+            handle.set_offset(next);
+            bounds.origin += next - old;
+            moved = true;
+        }
+    }
+    moved
+}
+
+impl Map {
+    fn current(&self) -> Option<&TvControl> {
+        self.current
+            .as_ref()
+            .and_then(|id| self.controls.iter().find(|c| c.id == *id))
+    }
+
+    fn enter(&mut self, page: Page) {
+        if self.page.as_ref() == Some(&page) {
+            return;
+        }
+        self.last_body = None;
+        let previous = self.page.replace(page.clone());
+        let old = self.current.take();
+        self.aim = None;
+        if let Some(i) = self.parents.iter().rposition(|(p, _)| p == &page) {
+            self.current = Some(self.parents[i].1.clone());
+            self.parents.truncate(i);
+        } else if let (Some(previous), Some(old)) = (previous, old)
+            && self.controls.iter().any(|c| c.id == old && !menu(c))
+        {
+            if self.parents.len() >= 24 {
+                self.parents.remove(0);
+            }
+            self.parents.push((previous, old));
+        }
+    }
+
+    fn pick(&self, page: &Page, selected: usize) -> Option<&TvControl> {
+        let body = || self.controls.iter().filter(|c| !menu(c));
+        if let Some(c) = self.current().filter(|c| !menu(c)) {
+            return Some(c);
+        }
+        // Async updates can move a poster to a different shelf. Prefer
+        // its stable media identity to the first button on the page.
+        if let Some(id) = self.current.as_ref().and_then(|id| id.last())
+            && part(id).0.starts_with("card:")
+        {
+            if let Some(c) = body().find(|c| c.id.last() == Some(id)) {
+                return Some(c);
+            }
+            // A personal library can replace the entire starter collection
+            // after launch. Keep the viewer in the same place on screen.
+            if let Some(point) = self.last_poster {
+                let distance = |c: &TvControl| {
+                    let delta = c.bounds.center() - point;
+                    f32::from(delta.x).hypot(f32::from(delta.y))
+                };
+                if let Some(c) = body()
+                    .filter(|c| card(c))
+                    .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                {
+                    return Some(c);
+                }
+            }
+        }
+        body()
+            .find(|c| match page.shelf {
+                _ if page.detail.is_some() => {
+                    label(c) == "feature-start" || index(c, "catalog-action") == Some(0)
+                }
+                Shelf::More => index(c, "open-section") == Some(selected),
+                Shelf::Settings => index(c, "setting") == Some(selected),
+                Shelf::Search => label(c) == "search-field",
+                Shelf::Guide => {
+                    label(c) == "channel" && index(c, "guide-channel") == Some(selected)
+                }
+                _ => label(c) == "feature-start" || index(c, "title") == Some(selected),
+            })
+            .or_else(|| body().find(|c| card(c)))
+            .or_else(|| body().next())
+    }
+
+    fn step(&mut self, direction: Direction, scope: search::Scope) -> Option<TvControl> {
+        let current = self.current()?;
+        let mut aim = self.aim.unwrap_or_else(|| current.bounds.center().x.into());
+        // A full-width search box has no meaningful column. Enter the
+        // selected filter, then keep its column going into the grid.
+        if matches!(direction, Direction::Down)
+            && label(current) == "search-field"
+            && let Some(i) = search::FACETS.iter().position(|(s, _)| *s == scope)
+            && let Some(chip) = self.controls.iter().find(|c| index(c, "finder") == Some(i))
+        {
+            aim = chip.bounds.center().x.into();
+        }
+        // A list row opens details and has a separate trailing Play button.
+        // They are nested, so their rectangles overlap on both axes.
+        let child = |parent: &TvControl, button: &TvControl| {
+            label(parent) == "title"
+                && label(button) == "activate"
+                && button.id.starts_with(&parent.id)
+        };
+        let next = self
+            .controls
+            .iter()
+            .filter(|c| !menu(c))
+            .filter_map(|c| {
+                let score = match direction {
+                    Direction::Right if child(current, c) => -1.,
+                    Direction::Left if child(c, current) => -1.,
+                    _ => direction.score(current.bounds, c.bounds, aim)?,
+                };
+                Some((score, c))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))?
+            .1
+            .clone();
+        self.aim = direction.vertical().then_some(aim);
+        self.current = Some(next.id.clone());
+        self.visible = !reveal(&next);
+        Some(next)
+    }
+
+    fn paint(&mut self, w: &mut Window, page: Page, slot: Option<usize>, selected: usize) {
+        self.enter(page.clone());
+        // The floating bar disappears while browsing posters. Resolve
+        // the previous focus before replacing the controls it came from.
+        if slot.is_none() && self.current().is_some_and(menu) {
+            self.current = self.last_body.take();
+        }
+        self.controls.clear();
+        self.controls.extend(w.drain_tv_controls().filter(|c| {
+            // Long Select opens the same info action. A poster should take
+            // exactly one horizontal step, regardless of its badges.
+            !matches!(
+                label(c),
+                "card-info" | "shelf-info" | "shelf-action" | "station-name"
+            )
+        }));
+        let focus = match slot {
+            Some(i) => self.controls.iter().find(|c| index(c, "nav") == Some(i)),
+            None => self.pick(&page, selected),
+        }
+        .cloned();
+        self.visible = false;
+        let Some(focus) = focus else {
+            self.current = None;
+            return;
+        };
+        if !menu(&focus) {
+            self.last_body = Some(focus.id.clone());
+            self.last_poster = card(&focus).then(|| focus.bounds.center());
+        }
+        if self.current.as_ref() != Some(&focus.id) {
+            self.aim = None;
+        }
+        self.current = Some(focus.id.clone());
+        if reveal(&focus) {
+            w.request_animation_frame();
+        }
+        let bounds = focus.bounds;
+        let visible = focus
+            .scroll
+            .iter()
+            .fold(visible_area(w), |b, s| b.intersect(&s.bounds()));
+        let ring = bounds.intersect(&visible);
+        if ring.size.width < px(8.) || ring.size.height < px(8.) {
+            return;
+        }
+        self.visible = visible.contains(&bounds.center());
+        // Leave the lettering, poster and small buttons inside the outline.
+        let ring = ring.dilate(px(5.)).intersect(&visible_area(w));
+        let radius = (ring.size.height * 0.5).min(px(if menu(&focus) { 26. } else { 17. }));
+        for (inset, width, color) in [(0., 6., NAVY), (1.5, 3., 0xffffff)] {
+            w.paint_quad(gpui::quad(
+                ring.inset(px(inset)),
+                radius,
+                rgba(0),
+                px(width),
+                rgb(color),
+                BorderStyle::Solid,
+            ));
+        }
+    }
+}
+
+impl Bluefin {
+    pub(crate) fn focus_overlay(&self, w: &Window) -> impl IntoElement + use<> {
+        let map = self.tv_focus.0.clone();
+        let page = Page::new(self);
+        let selected = self.selected;
+        let slot = self.in_menu.then(|| {
+            let size = visible_area(w).size;
+            let nav = Layout::new(
+                &self.order,
+                size.width.into(),
+                size.height.into(),
+                self.television,
+            );
+            self.menu_slot
+                .unwrap_or_else(|| nav.current(self.shelf))
+                .min(nav.entries.len() - 1)
+        });
+        let hidden = self.reader.is_some() || self.player.is_some();
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, w, _| {
+                if !hidden {
+                    map.borrow_mut().paint(w, page, slot, selected);
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
+    fn focused_card(&self, c: &TvControl) -> Option<Tile> {
+        let target = surface::Target::from_element_id(label(c))?;
+        self.results()
+            .into_iter()
+            .chain(self.home_release())
+            .find(|t| target.matches(t))
+            .cloned()
+    }
+
+    fn track_control(&mut self, c: &TvControl) {
+        if let Some(i) = ["title", "setting", "destination", "guide-channel"]
+            .into_iter()
+            .find_map(|key| index(c, key))
+        {
+            self.selected = i;
+        }
+        if self.shelf == Shelf::Guide {
+            self.guide.star = label(c) == "star";
+        }
+        self.finder.cursor = index(c, "finder");
+        self.rail_focus = surface::Target::from_element_id(label(c));
+        self.feature_choice = match label(c) {
+            "feature-info" => 1,
+            "feature-all" => 2,
+            _ => 0,
+        };
+    }
+
+    pub(super) fn remote(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> Dispatch {
+        if self.reader.is_some() || self.player.is_some() || self.searching {
+            return Dispatch::Key;
+        }
+        let layout = visible_area(w).size;
+        let nav = Layout::new(
+            &self.order,
+            layout.width.into(),
+            layout.height.into(),
+            self.television,
+        );
+        if self.in_menu {
+            let i = self
+                .menu_slot
+                .unwrap_or_else(|| nav.current(self.shelf))
+                .min(nav.entries.len() - 1);
+            if key == "escape" {
+                if i == nav.current(self.shelf) && self.shelf == Shelf::Home {
+                    return Dispatch::Exit;
+                }
+                self.menu_slot = None;
+                self.tv_focus.0.borrow_mut().parents.clear();
+                if self.shelf != Shelf::Home {
+                    self.browse(Shelf::Home);
+                }
+                return Dispatch::Handled;
+            }
+            if key == "space" || nav.side && key == "left" {
+                return Dispatch::Handled;
+            }
+            if key == "up" && nav.side && i == 0 && self.home_root() {
+                let item = self
+                    .tv_focus
+                    .0
+                    .borrow()
+                    .controls
+                    .iter()
+                    .find(|c| label(c) == "local-setup")
+                    .cloned();
+                if let Some(item) = item {
+                    self.tv_focus.0.borrow_mut().current = Some(item.id);
+                    self.in_menu = false;
+                    self.menu_slot = None;
+                }
+                return Dispatch::Handled;
+            }
+            if key == "enter" || nav.side && key == "right" || nav.top && key == "down" {
+                if nav.entries[i] == Entry::Connect {
+                    if key == "enter" {
+                        self.open_instance();
+                    }
+                    return Dispatch::Handled;
+                }
+                if nav.entries[i] == Entry::Page(self.shelf) {
+                    self.in_menu = false;
+                    self.menu_slot = None;
+                } else {
+                    self.tv_focus.0.borrow_mut().parents.clear();
+                    self.go_to(nav.entries[i]);
+                }
+                return Dispatch::Handled;
+            }
+            return Dispatch::Key;
+        }
+        if key == "escape" {
+            let parent = self
+                .tv_focus
+                .0
+                .borrow()
+                .parents
+                .last()
+                .map(|(p, _)| (p.shelf, p.library));
+            if self.detail.is_none()
+                && self.parent.is_none()
+                && !self.all_titles
+                && !self.guide.expanded
+                && self.guide.edit_checks.is_none()
+                && (self.shelf != Shelf::Sports || self.sports.depth() == 0)
+                && (self.shelf != Shelf::Settings || self.settings.overview())
+                && let Some((parent, library)) = parent
+                && parent != self.shelf
+                && !(self.shelf == Shelf::Sources && self.settings.public_from_settings)
+            {
+                // Sources can also be opened from an empty personal library.
+                // Restore its mode before matching the saved control.
+                self.browse(parent);
+                self.all_titles = library;
+                self.changed(cx);
+                return Dispatch::Handled;
+            }
+            return Dispatch::Key;
+        }
+        // Never activate the previous page during a navigation transition.
+        if self.tv_focus.0.borrow().page.as_ref() != Some(&Page::new(self)) {
+            return Dispatch::Handled;
+        }
+        if let Some(direction) = Direction::parse(key) {
+            let next = self
+                .tv_focus
+                .0
+                .borrow_mut()
+                .step(direction, self.finder.scope);
+            if let Some(c) = next {
+                self.track_control(&c);
+            } else if self.detail.is_none()
+                && self.guide.edit_checks.is_none()
+                && !self.guide.expanded
+                && (nav.side && key == "left" || nav.top && key == "up")
+            {
+                self.in_menu = true;
+                self.menu_slot = None;
+                self.finder.cursor = None;
+            }
+            return Dispatch::Handled;
+        }
+        let Some(c) = self
+            .tv_focus
+            .0
+            .borrow()
+            .current()
+            .cloned()
+            .filter(|c| !menu(c))
+        else {
+            return Dispatch::Handled;
+        };
+        if !self.tv_focus.0.borrow().visible {
+            return Dispatch::Handled;
+        }
+        if key == "i" {
+            if let Some(tile) = self.focused_card(&c).or_else(|| {
+                (label(&c).starts_with("feature-") && self.detail.is_none())
+                    .then(|| self.feature(&self.results()).cloned())
+                    .flatten()
+            }) {
+                self.show_search_detail(tile);
+            } else if let Some(i) = index(&c, "title") {
+                if let Some(t) = self.results().get(i).copied().cloned() {
+                    self.show_search_detail(t);
+                }
+            }
+            return Dispatch::Handled;
+        }
+        if key == "space" {
+            if let Some(tile) = self.focused_card(&c) {
+                self.activate(tile, cx);
+                return Dispatch::Handled;
+            }
+            if let Some(i) = index(&c, "title") {
+                self.play(i, cx);
+                return Dispatch::Handled;
+            }
+            // Play/Pause must never toggle a preference, reorder a tab
+            // or confirm a destructive action.
+            if !matches!(
+                label(&c),
+                "feature-start"
+                    | "channel"
+                    | "program"
+                    | "no-program"
+                    | "search-field"
+                    | "activate"
+                    | "guide-action"
+            ) {
+                return Dispatch::Handled;
+            }
+        }
+        if matches!(key, "enter" | "space") {
+            self.track_control(&c);
+            return Dispatch::Activate(c);
+        }
+        Dispatch::Handled
+    }
+}
+
+pub(super) enum Dispatch {
+    Key,
+    Exit,
+    Handled,
+    Activate(TvControl),
+}
+
+impl Focus {
+    // Edit changes the row index. Keep the arrow attached to the section
+    // the viewer moved, falling back to its title at a list boundary.
+    pub(crate) fn follow_section(&self, row: usize) {
+        let mut map = self.0.borrow_mut();
+        let Some(c) = map.current() else { return };
+        let action = label(c);
+        map.current = map
+            .controls
+            .iter()
+            .find(|v| index(v, "destination") == Some(row) && label(v) == action)
+            .map(|v| v.id.clone());
+    }
+
+    pub(super) fn description(&self, ui: &Bluefin) -> String {
+        let map = self.0.borrow();
+        let kind = if ui.player.is_some() {
+            "player".into()
+        } else if ui.reader.is_some() {
+            "reader".into()
+        } else if let Some(c) = map.current() {
+            let (name, number) = part(c.id.last().unwrap());
+            if let Some(i) = index(c, "nav") {
+                format!("menu-{i}")
+            } else if card(c) {
+                let i = map
+                    .controls
+                    .iter()
+                    .filter(|x| card(x))
+                    .position(|x| x.id == c.id)
+                    .unwrap_or_default();
+                format!("card-{i}")
+            } else if let Some(row) = index(c, "guide-channel") {
+                format!("{name}-{row}")
+            } else if name.starts_with("sports-") {
+                "sport".into()
+            } else if let Some(i) = number {
+                format!("{name}-{i}")
+            } else if name.chars().all(|v| v.is_ascii_alphabetic() || v == '-') {
+                name.to_owned()
+            } else {
+                "control".into()
+            }
+        } else {
+            "empty".into()
+        };
+        format!(
+            "{:?} {} {} {}",
+            ui.shelf,
+            if ui.detail.is_some() {
+                "detail"
+            } else if ui.shelf == Shelf::Settings && !ui.settings.overview() {
+                "submenu"
+            } else if ui.guide.expanded {
+                "expanded"
+            } else if ui.editing_menu {
+                "editing"
+            } else if ui.all_titles {
+                "library"
+            } else {
+                "page"
+            },
+            kind,
+            if map.visible { "visible" } else { "hidden" }
+        )
+    }
+}

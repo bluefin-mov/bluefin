@@ -3,7 +3,6 @@
 use bluefin_catalog::public_live_guide as guide;
 use bluefin_catalog::{
     archive_cover, free_libraries as free, public_live_directory as directory, public_resources,
-    sports,
 };
 use chrono::{Duration, Utc};
 use serde_json::{Value, json};
@@ -322,16 +321,7 @@ pub(crate) async fn public_read(input: &Value, signal: &AbortSignal) -> Result<V
         "freeLibraryCover" => {
             let id = archive_cover::work(input)?;
             let url = if input["sourceId"] == "gutenberg" {
-                if web_sys::window().is_some_and(|w| {
-                    matches!(
-                        w.location().origin().as_deref(),
-                        Ok("https://bluefin.mov" | "http://127.0.0.1:48327")
-                    )
-                }) {
-                    format!("https://bluefin.mov/catalog/books/{id}/thumbnail")
-                } else {
-                    format!("https://www.gutenberg.org/cache/epub/{id}/pg{id}.cover.medium.jpg")
-                }
+                return Err("Cover unavailable".into());
             } else {
                 let meta = read_json(
                     &format!("https://archive.org/metadata/{id}"),
@@ -351,30 +341,12 @@ pub(crate) async fn public_read(input: &Value, signal: &AbortSignal) -> Result<V
         }
         "publicLiveGuide" => live_guide(input, signal).await,
         "publicLiveDirectoryBrowse" | "publicLiveDirectoryPlan" => channels(input, signal).await,
-        operation if operation.starts_with("publicSports") => {
-            let route = sports::prepare(input)?;
-            // ESPN's browser endpoint accepts anonymous CORS reads for the same
-            // scoreboard and event routes. Keep Rust's admission and byte limits.
-            let url = route["url"].as_str().ok_or("Invalid sports route")?;
-            let web;
-            let url = if let Some(path) = url.strip_prefix("https://site.api.espn.com/apis/") {
-                let locale = if path.contains("/teams?") {
-                    "&lang=en&region=us"
-                } else {
-                    ""
-                };
-                web = format!("https://site.web.api.espn.com/apis/{path}{locale}");
-                web.as_str()
-            } else {
-                url
-            };
-            let (data, _) = bytes(
-                url,
-                route["maxBytes"].as_u64().ok_or("Invalid sports limit")? as usize,
-                signal,
-            )
-            .await?;
-            sports::complete(input, &data, (js_sys::Date::now() / 1000.) as u64)
+        "openScores" => {
+            let league = input["league"].as_str().ok_or("Missing competition")?;
+            if !crate::sports::ROUNDS.iter().any(|&(id, _)| id == league) {
+                return Err("Unknown competition".into());
+            }
+            read_json(&format!("https://bluefin.mov/catalog/scores/{league}"), 192 * 1024, signal).await
         }
         operation if operation.starts_with("freeLibrary") => library(input, signal).await,
         _ => Err("Connect a bluefin library to use this feature.".into()),

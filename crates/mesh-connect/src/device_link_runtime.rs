@@ -2,8 +2,8 @@
 use super::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy};
 use crate::MAX_DEVICE_INVITE_SECONDS;
 use crate::device_link::{
-    Claim, DELIVERY_RETENTION_MS, Enrollment, MAX_CONNECTIONS, Receipt, Reservation,
-    validate_claim_window,
+    Claim, DELIVERY_RETENTION_MS, Delivery, Enrollment, MAX_CONNECTIONS, Receipt, Reservation,
+    SavedReceipt, validate_claim_window,
 };
 pub use crate::device_link::{
     ClaimAction, ClaimState, IssueState, IssueStatus, IssuerSnapshot, Peer, SERVICE,
@@ -35,11 +35,12 @@ use tokio::{
 
 #[path = "device_link_manual.rs"]
 mod manual;
-#[cfg(target_arch = "wasm32")]
 pub use manual::web_match;
 pub use manual::{manual_code, normalize_manual_code, resolve_manual_code};
 
 struct Authority {
+    receipts: Vec<SavedReceipt>,
+    last_receipt: Option<Instant>,
     deadline: Instant,
     delivery_deadline: Instant,
     invitation_id: [u8; 32],
@@ -193,6 +194,7 @@ impl DeviceLinkHost {
             enrollment: Enrollment::Open,
             peer_address: None,
             bind_address: None,
+            receipts: Vec::new(),
         };
         snapshot.validate()?;
         Ok(snapshot)
@@ -215,6 +217,8 @@ impl DeviceLinkHost {
         };
         let invitation = Self::new_invitation(address, lifetime_seconds)?;
         let authority = Arc::new(Authority {
+            receipts: Vec::new(),
+            last_receipt: None,
             invitation_id: invitation.invitation_id,
             secret: invitation.secret,
             deadline: Instant::now() + Duration::from_secs(lifetime_seconds),
@@ -301,6 +305,20 @@ impl DeviceLinkHost {
             .ok_or(Error::Expired)?
             .saturating_sub(now);
         let authority = Arc::new(Authority {
+            last_receipt: snapshot
+                .receipts
+                .iter()
+                .map(|r| r.until)
+                .max()
+                .map(|until| {
+                    Instant::now()
+                        + Duration::from_millis(
+                            until
+                                .saturating_sub(now)
+                                .min(MAX_DEVICE_INVITE_SECONDS * 1_000 + DELIVERY_RETENTION_MS),
+                        )
+                }),
+            receipts: snapshot.receipts,
             invitation_id: snapshot.invitation.invitation_id,
             secret: snapshot.invitation.secret,
             deadline: Instant::now()
@@ -349,6 +367,7 @@ impl DeviceLinkHost {
                 .map_err(|_| Error::Closed)?
                 .clone(),
             bind_address: self.bind_address,
+            receipts: self.authority.receipts.clone(),
         })
     }
     /// Only the exact latest snapshot can authorize a wire receipt. A stale
@@ -370,6 +389,7 @@ impl DeviceLinkHost {
         if snapshot.revision != revision
             || snapshot.enrollment != *enrollment
             || snapshot.bind_address != self.bind_address
+            || snapshot.receipts != self.authority.receipts
             || snapshot.peer_address
                 != *self
                     .authority
@@ -395,6 +415,57 @@ impl DeviceLinkHost {
             status.replaceable = false;
         }
         status
+    }
+
+    /// Prepare a successor for the protected journal. Only an already sealed,
+    /// saved result can be carried over. Keep serving the old host until the
+    /// caller has durably saved the successor.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn next_invitation(&self, seconds: u64) -> Result<IssuerSnapshot> {
+        let previous = self.snapshot()?;
+        if !self.authority.durable
+            || self.authority.persisted_revision.load(Ordering::Acquire) != previous.revision
+        {
+            return Err(Error::InvalidMessage);
+        }
+        let next = IssuerSnapshot {
+            version: 1,
+            invitation: Self::new_invitation(self.endpoint.server_address()?, seconds)?,
+            revision: 1,
+            enrollment: Enrollment::Open,
+            peer_address: None,
+            bind_address: previous.bind_address,
+            receipts: previous.unfinished_receipts(now_ms()?)?,
+        };
+        next.validate()?;
+        Ok(next)
+    }
+
+    /// A restart between the journal write and listener swap can leave the
+    /// previous listener live. Never let an unrelated snapshot displace it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn can_resume_next(&self, next: &IssuerSnapshot) -> Result<bool> {
+        next.validate()?;
+        let previous = self.snapshot()?;
+        let now = now_ms()?;
+        Ok(self.authority.durable
+            && next.revision == 1
+            && next.enrollment == Enrollment::Open
+            && next.invitation.endpoint_id == previous.invitation.endpoint_id
+            && next.invitation.server_certificate_sha256
+                == previous.invitation.server_certificate_sha256
+            && next.bind_address == previous.bind_address
+            && next
+                .receipts
+                .iter()
+                .filter(|r| r.until > now)
+                .eq(previous.unfinished_receipts(now)?.iter()))
+    }
+
+    pub fn serving_receipts(&self) -> bool {
+        self.authority
+            .last_receipt
+            .is_some_and(|last| last > Instant::now())
     }
 
     pub fn invitation(&self) -> &ConnectInvite {
@@ -549,6 +620,38 @@ async fn claim_once(
     response
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl IssuerSnapshot {
+    fn unfinished_receipts(&self, now: u64) -> Result<Vec<SavedReceipt>> {
+        let mut saved: Vec<_> = self
+            .receipts
+            .iter()
+            .filter(|r| r.until > now)
+            .cloned()
+            .collect();
+        match self.enrollment {
+            Enrollment::SealedPeer(reservation, Delivery::AwaitingReceipt) => {
+                let until = self
+                    .invitation
+                    .expires_at_unix_ms
+                    .checked_add(DELIVERY_RETENTION_MS)
+                    .ok_or(Error::Expired)?;
+                if until > now {
+                    saved.push(SavedReceipt {
+                        invitation_id: self.invitation.invitation_id,
+                        secret: self.invitation.secret,
+                        reservation,
+                        until,
+                    });
+                }
+            }
+            Enrollment::Sealed | Enrollment::SealedPeer(_, Delivery::Delivered) => (),
+            _ => return Err(Error::InvalidMessage),
+        }
+        Ok(saved)
+    }
+}
+
 async fn serve(endpoint: PqcEndpoint, authority: Arc<Authority>) {
     let mut tasks = JoinSet::new();
     enum Event {
@@ -561,7 +664,11 @@ async fn serve(endpoint: PqcEndpoint, authority: Arc<Authority>) {
             Ok(enrollment) => authority.deadline_for(*enrollment),
             Err(_) => break,
         };
-        let deadline = sleep_until(deadline_at);
+        let deadline = sleep_until(
+            authority
+                .last_receipt
+                .map_or(deadline_at, |last| deadline_at.max(last)),
+        );
         let mut deadline = std::pin::pin!(deadline);
         let incoming = endpoint.incoming();
         let mut incoming = std::pin::pin!(incoming);
@@ -626,13 +733,6 @@ async fn accept(connection: &mut PqcConnection, authority: &Authority) -> Result
     authority.active_receipts.fetch_add(1, Ordering::AcqRel);
     let _receipt = ActiveReceipt(&authority.active_receipts);
     let claim: Claim = connection.receive().await?;
-    if claim.invitation_id != authority.invitation_id
-        || !bool::from(claim.secret.ct_eq(&authority.secret))
-        || claim.request_id == [0; 16]
-    {
-        return Err(Error::Authentication);
-    }
-
     let peer = Peer {
         endpoint_id: *connection.outer.remote_id().as_bytes(),
         certificate_sha256: connection
@@ -640,6 +740,27 @@ async fn accept(connection: &mut PqcConnection, authority: &Authority) -> Result
             .ok_or(Error::Authentication)?
             .certificate_sha256(),
     };
+    if claim.invitation_id != authority.invitation_id {
+        // Only replay a committed response to its originally authenticated
+        // claimant. This branch cannot prepare, alter a grant or admit a peer.
+        let saved = authority
+            .receipts
+            .iter()
+            .find(|r| r.invitation_id == claim.invitation_id)
+            .ok_or(Error::Authentication)?;
+        if !bool::from(claim.secret.ct_eq(&saved.secret))
+            || saved.reservation.peer != peer
+            || saved.reservation.request_id != claim.request_id
+            || matches!(claim.action, ClaimAction::Prepare)
+            || now_ms()? >= saved.until
+        {
+            return Err(Error::Authentication);
+        }
+        return send_receipt(connection, &claim, ClaimState::Confirmed).await;
+    }
+    if !bool::from(claim.secret.ct_eq(&authority.secret)) || claim.request_id == [0; 16] {
+        return Err(Error::Authentication);
+    }
     let (state, revision) = {
         let mut enrollment = authority.enrollment.lock().map_err(|_| Error::Closed)?;
         let before = *enrollment;
@@ -684,6 +805,14 @@ async fn accept(connection: &mut PqcConnection, authority: &Authority) -> Result
         .await
         .map_err(|_| Error::Timeout)??;
     }
+    send_receipt(connection, &claim, state).await
+}
+
+async fn send_receipt(
+    connection: &mut PqcConnection,
+    claim: &Claim,
+    state: ClaimState,
+) -> Result<()> {
     let receipt = Receipt {
         invitation_id: claim.invitation_id,
         request_id: claim.request_id,

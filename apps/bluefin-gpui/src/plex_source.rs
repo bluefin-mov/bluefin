@@ -86,6 +86,10 @@ async fn load(server: Server, view: View) -> Result<Vec<Item>, String> {
     }
 }
 impl Library {
+    pub(super) fn page_loading(&self) -> bool {
+        self.request.is_some()
+    }
+
     pub fn notify_on_completion(&mut self, cx: &mut gpui::Context<super::Bluefin>) {
         if let Some(job) = self.request.as_mut() {
             job.notify_on_completion(cx);
@@ -194,7 +198,10 @@ impl Library {
             let server = server.clone();
             self.waiting.push((
                 id,
-                instance::run(async move { instance::thumbnail(server.thumbnail(&path).await?) }),
+                instance::run(async move {
+                    instance::load_artwork(server.thumbnail(&path).await?, instance::THUMBNAIL)
+                        .await
+                }),
             ));
         }
         self.request.is_some() || !self.waiting.is_empty()

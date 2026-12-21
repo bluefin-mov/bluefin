@@ -66,3 +66,36 @@ test('standalone peer ranges use window-bound backpressure without network or ac
  assert.equal(vm.runInContext('sessions.get("a").generation',s.context),next.generation);
  await s.message('a',{op:'clear-peer',generation:next.generation});assert.equal((await s.get('a',next.route)).status,403);
 });
+
+test('feature-length paired VOD keeps first and last segments in the owning window',async()=>{
+  const s=setup(), base='https://server.example/root/';
+  const prefix='/root/Videos/abc/', params='VideoCodec=h264&SegmentContainer=ts&SegmentLength=2&AllowVideoStreamCopy=false';
+  const grant=await s.message('viewer',{op:'start',base,authorization:'',meshHandle:'bluefin-mesh-v1:'+'a'.repeat(64),
+    plan:{prefix,hls:true,live:false,item:{RunTimeTicks:72005000000},url:base+'videos/abc/master.m3u8?'+params}});
+  assert(grant.ok);
+  const session=vm.runInContext('sessions.get("viewer")',s.context);
+  const variant=s.context.resource(session,'main.m3u8?'+params+'&api_key=discard',base+'videos/abc/master.m3u8');
+  const list=await (await s.get('viewer',variant)).text();
+  assert(list.includes('#EXTINF:2.000000,\n'+variant+'/0.ts\n'));
+  assert(list.endsWith('#EXTINF:0.500000,\n'+variant+'/3600.ts\n#EXT-X-ENDLIST\n'));
+  assert(!list.includes('server.example')&&!list.includes('discard'));
+  assert.equal(session.resources.size,2);
+  for(const index of [0,2025,3600]){
+    const path=variant+'/'+index+'.ts';
+    const u=new URL(s.context.fixedSegment(session,path));
+    assert.equal(u.pathname,'/root/videos/abc/hls1/main/'+index+'.ts');
+    assert.equal(u.searchParams.get('runtimeTicks'),String(index*20000000));
+    assert.equal(u.searchParams.get('actualSegmentLengthTicks'),index===3600?'5000000':'20000000');
+    assert(!u.search.includes('discard'));
+    assert.equal((await s.get('other',path)).status,403);
+  }
+  for(const suffix of ['3601.ts','-1.ts','01.ts','0.ts?other','0.ts/extra']){
+    assert.equal((await s.get('viewer',variant+'/'+suffix)).status,403);
+  }
+  const upstream=session.resources.get(variant);
+  for(const excluded of ['AllowVideoStreamCopy=false','SegmentLength=2','SegmentContainer=ts']){
+    assert.equal(s.context.fixedPlaylist(session,upstream.replace(excluded,''),variant,'GET'),undefined);
+  }
+  await s.message('viewer',{op:'clear'});
+  assert.equal((await s.get('viewer',variant+'/0.ts')).status,403);
+});

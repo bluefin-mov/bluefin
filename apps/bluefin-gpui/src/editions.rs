@@ -401,16 +401,6 @@ impl Page {
     fn shelf_cover(&mut self, tile: &mut Tile) {
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         if self.topic.is_empty() && tile.shelf == Shelf::Books && tile.source == ARCHIVE {
-            // The publisher now redirects this standalone edition to an
-            // anthology. Preserve its original CC0 Archive item tile instead.
-            // https://archive.org/download/joseph-conrad_heart-of-darkness/__ia_thumb.jpg
-            if tile.id == "archive-joseph-conrad_heart-of-darkness" {
-                self.images.insert(
-                    tile.id.clone(),
-                    super::decode(include_bytes!("../assets/heart-of-darkness.jpg")),
-                );
-                return;
-            }
             if let Some(url) = standard_ebooks_cover(&tile.id) {
                 tile.preview = Some(url);
                 tile.credit.push_str("\nCover from Standard Ebooks.");

@@ -174,25 +174,19 @@ impl Surface {
             };
             let w = dest.width() as f32;
             let h = dest.height() as f32;
-            let ratio = source[0] as f32 / source[1] as f32;
-            let (extra_w, extra_h) = super::room::extension(ratio);
+            let [u, v] = space::PictureFit::Original.scale(source[0], source[1]);
             let data = [
                 2. * pos[0] / w - 1.,
                 1. - 2. * pos[1] / h,
-                2. * width / ((0.61 + extra_w) * w),
-                2. * width / ((0.61 + extra_w) * h),
+                2. * width / (0.61 * w),
+                2. * width / (0.61 * h),
                 self.angle.cos(),
                 self.angle.sin(),
                 f32::from(dest.format().is_srgb()),
                 f32::from(self.curve),
-                extra_w,
-                extra_h,
-                super::room::Raster::new(
-                    source[1],
-                    width * (0.27 + extra_h) / (0.61 + extra_w),
-                    1.,
-                )
-                .fields,
+                u,
+                v,
+                super::room::Raster::new(source[1], width * 0.27 / 0.61, 1.).fields,
                 f32::from(self.lines),
                 self.lamp[0],
                 self.lamp[1],
@@ -419,8 +413,6 @@ impl Studio {
         }
     }
     pub fn stage(&self, surface: Surface, pose: &room::Stand) -> gpui::Div {
-        let ratio = surface.video.video_width() as f32 / surface.video.video_height().max(1) as f32;
-        let (dw, dh) = super::room::extension(ratio);
         let (ox, oy, size) = (pose.x, pose.y, pose.size);
         div().size_full().relative().child(
             gpui::canvas(
@@ -434,10 +426,9 @@ impl Studio {
                     if !Model::samples(&surface.video) {
                         // Project the decoder plane onto the front of the cabinet
                         // without requesting access to any protected pixels.
-                        let unit = size / (0.61 + dw);
+                        let unit = size / 0.61;
                         let cosine = surface.angle.cos();
-                        let screen_size =
-                            gpui::size(px((0.36 + dw) * unit), px((0.27 + dh) * unit));
+                        let screen_size = gpui::size(px(0.36 * unit), px(0.27 * unit));
                         let center = rect.center()
                             + gpui::point(
                                 px(unit * (-0.065402 * cosine - 0.19 * surface.angle.sin())),
@@ -466,14 +457,7 @@ impl Studio {
                             *cached = cabinet_pose::Pose::new(&surface.model.image);
                         }
                         if let Some(pose) = cached.as_mut() {
-                            pose.paint(
-                                &surface.model.verts,
-                                surface.angle,
-                                ratio,
-                                rect,
-                                surface.lamp,
-                                w,
-                            );
+                            pose.paint(&surface.model.verts, surface.angle, rect, surface.lamp, w);
                         }
                     }
                 },

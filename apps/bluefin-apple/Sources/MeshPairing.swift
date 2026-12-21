@@ -1,5 +1,6 @@
 import SwiftUI
 import CoreGraphics
+import ImageIO
 import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
@@ -17,6 +18,9 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
     }
     var resolveManualCode: @MainActor (String) async throws -> MeshInvitePreview = {
         try await BluefinDeviceLinks.shared.resolveManualCode($0)
+    }
+    var findShortCode: @MainActor (String) async throws -> MeshInvitePreview = {
+        try await BluefinDeviceLinks.shared.findShortCode($0)
     }
     var approveShortCode: @MainActor (String, LibraryStore) async throws -> Void = {
         try await BluefinLibraryLinks.shared.approveShortCode($0, store: $1)
@@ -236,20 +240,34 @@ private let freshBuiltInConnectCode = "Create a new Bluefin Connect code on your
     /// Preview-only decoding is retained for protocol/presentation callers. The
     /// shipped UI supplies its account owner and continues in this same task.
     @discardableResult
-    func decode(_ text: String, owner: UUID, linkAutomatically: Bool = false,
+    func decode(_ text: String, owner: UUID, linkAutomatically: Bool = false, libraryCode: Bool = false,
                 store: LibraryStore? = nil) -> Task<Void, Never>? {
         let context = store?.accountContext
         return start(owner: owner) {
-            if let short = BluefinShortCode.normalized(text), let store {
+            if libraryCode, let short = BluefinShortCode.normalized(text), let store {
                 guard self.ownsPresentation(owner), store.accountContext == context else { throw CancellationError() }
                 try await self.io.approveShortCode(short, store)
                 return
             }
             let value: MeshInvitePreview
-            if let code = BluefinShortCode.peer(text), let store {
+            if let code = BluefinShortCode.peer(text) ?? BluefinShortCode.locator(text), let store {
                 guard self.ownsPresentation(owner), store.accountContext == context else { throw CancellationError() }
                 let selection = try BluefinLibraryIssuerScope.selected(in: store)
-                value = try await self.io.resolveManualCode(code)
+                if code.count == 6 || code.count == 8 {
+                    value = try await self.io.findShortCode(code)
+                } else if linkAutomatically && selection.isEmpty {
+                    guard self.pending == nil, self.deliveryJournal == nil, self.returnJournal == nil,
+                          !store.signingOut, !store.preview else {
+                        throw BluefinError.message("Finish the existing connection before using this code.")
+                    }
+                    // Save a device-only request before dialing. A selected
+                    // library still requires the normal explicit grant below.
+                    try await self.io.receiveDevice(code, [])
+                    self.deviceLinked = true
+                    return
+                } else {
+                    value = try await self.io.resolveManualCode(code)
+                }
                 guard store.accountContext == context, try BluefinLibraryIssuerScope.selected(in: store) == selection else {
                     throw BluefinError.message("The selected library changed. Enter the code again.")
                 }
@@ -1473,6 +1491,7 @@ struct MeshPairingView: View {
             camera = true
         }
         #endif
+        .screenComparison(model.ownsPresentation(presentationID) ? deviceLinks.comparison : nil)
         .task(id: model.approvalInvitation?.handle) { await model.expireDeviceApproval(owner: presentationID) }
         .onChange(of: model.deviceLinked) { connected in
             if connected, visible, model.ownsPresentation(presentationID) { linkedHere = true }
@@ -1608,7 +1627,7 @@ struct MeshPairingView: View {
                     Section {
                         if deviceLinks.canResumeClaim {
                             Label("Finishing device link…", systemImage: "link")
-                            Text(deviceLinks.problem ?? "Keep both devices online. Bluefin will retry automatically.")
+                            Text(deviceLinks.problem ?? "Request saved on this device. Bluefin retries when the other device is reachable.")
                                 .foregroundStyle(.secondary)
                         } else {
                             Label("Device connected", systemImage: "checkmark.circle.fill")
@@ -1670,7 +1689,10 @@ struct MeshPairingView: View {
                         #endif
                     }
                     Section("Enter code") {
-                        TextField("Connection code or invitation link", text: $code).bluefinAddressInput()
+                        TextField("XXX-XXX", text: $code).bluefinAddressInput()
+                            .onSubmit {
+                                model.decode(code, owner: presentationID, linkAutomatically: true, store: store)
+                            }
                             .accessibilityIdentifier("meshConnectionCode")
                             .disabled(model.busy || inputOwner != nil)
                         Button("Connect") {
@@ -1678,6 +1700,11 @@ struct MeshPairingView: View {
                         }
                         .disabled(model.busy || inputOwner != nil || code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("meshSubmitCode")
+                        if BluefinShortCode.normalized(code) != nil {
+                            Button("Use as a library approval code") {
+                                model.decode(code, owner: presentationID, libraryCode: true, store: store)
+                            }.disabled(model.busy || inputOwner != nil)
+                        }
                     }
                     #if !os(tvOS)
                     Section {
@@ -1686,11 +1713,9 @@ struct MeshPairingView: View {
                             Button("Choose photo or screenshot") { if beginImageSelection() { photos = true } }
                                 .disabled(model.busy || inputOwner != nil)
                             #endif
-                            Button("Paste code") {
-                                if let value = UIPasteboard.general.string {
-                                    code = value
-                                    model.decode(value, owner: presentationID, linkAutomatically: true, store: store)
-                                }
+                            BluefinPasteCode { value in
+                                code = value
+                                model.decode(value, owner: presentationID, linkAutomatically: true, store: store)
                             }.disabled(model.busy || inputOwner != nil)
                             Button("Open QR image") { if beginImageSelection() { importing = true } }
                                 .disabled(model.busy || inputOwner != nil)
@@ -1822,15 +1847,35 @@ struct MeshPairingView: View {
 
 enum MeshImageInput {
     static let maximumBytes = 8 * 1024 * 1024
+    private static let maximumPhotoBytes = 32 * 1024 * 1024
+
     static func read(_ url: URL) throws -> Data {
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard values.isRegularFile == true, let size = values.fileSize, size > 0, size <= maximumBytes else {
-            throw BluefinError.message("Choose a PNG or JPEG image smaller than 8 MiB.")
+        guard values.isRegularFile == true, let size = values.fileSize,
+              size > 0, size <= maximumPhotoBytes else {
+            throw BluefinError.message("Choose a QR photo smaller than 32 MiB.")
         }
         let bytes = try Data(contentsOf: url, options: .mappedIfSafe)
-        guard !bytes.isEmpty, bytes.count <= maximumBytes else {
-            throw BluefinError.message("Choose a PNG or JPEG image smaller than 8 MiB.")
+        let invalid = BluefinError.message("Choose a clear QR photo or screenshot.")
+        guard !bytes.isEmpty, bytes.count <= maximumPhotoBytes,
+              let image = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let type = CGImageSourceGetType(image) as String?,
+              [UTType.png, .jpeg, .heic, .heif].contains(where: { $0.identifier == type }),
+              let info = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [CFString: Any],
+              let w = info[kCGImagePropertyPixelWidth] as? Int,
+              let h = info[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0, w <= 65536, h <= 65536, w*h <= 64*1024*1024 else { throw invalid }
+        if bytes.count <= maximumBytes, max(w,h) <= 4096, w*h <= 8*1024*1024,
+           type == UTType.png.identifier || type == UTType.jpeg.identifier {
+            return bytes
         }
-        return bytes
+        // Decode the original with orientation applied. Embedded thumbnails
+        // often lack enough pixels to resolve a dense invitation.
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 2560]
+        guard let photo = CGImageSourceCreateThumbnailAtIndex(image, 0, options as CFDictionary),
+              let data = UIImage(cgImage: photo).jpegData(compressionQuality: 0.95),
+              data.count <= maximumBytes else { throw invalid }
+        return data
     }
 }

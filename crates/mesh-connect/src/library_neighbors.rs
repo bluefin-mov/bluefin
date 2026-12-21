@@ -1,4 +1,4 @@
-//! Ephemeral, reciprocal introductions between currently participating devices.
+//! Reciprocal introductions between confirmed devices, with live presence proofs.
 //! Only public key pins cross this channel. No service addresses, account keys,
 //! registrations or grants. A verified neighbor never enters State::peers.
 use super::*;
@@ -23,6 +23,8 @@ struct Contact {
     peer: Peer,
     seen: Instant,
     via: Vec<Peer>,
+    // Preserve the original roster even if this host already has an offer for a recipient.
+    complete: Option<Vec<Peer>>,
 }
 #[derive(Default)]
 pub(super) struct Neighbors {
@@ -30,8 +32,33 @@ pub(super) struct Neighbors {
     contacts: Vec<Contact>,
     verified: Vec<(Peer, Instant)>,
     attempts: Vec<(Peer, Instant)>,
+    last_probe: Option<[u8; 32]>,
 }
 impl Neighbors {
+    pub(super) fn member(&self, peer: Peer) -> bool {
+        self.confirmed.contains(&peer)
+            || (self.referred(peer)
+                && self
+                    .verified
+                    .iter()
+                    .any(|(p, t)| *p == peer && t.elapsed() < LEASE))
+    }
+    pub(super) fn members(&self) -> Vec<Peer> {
+        let mut result = Vec::new();
+        for p in self
+            .contacts
+            .iter()
+            .filter(|c| c.seen.elapsed() < LEASE)
+            .map(|c| c.peer)
+            .chain(self.verified.iter().map(|v| v.0))
+            .chain(self.confirmed.iter().copied())
+        {
+            if self.member(p) && !result.contains(&p) {
+                result.push(p);
+            }
+        }
+        result
+    }
     pub(super) fn retain(&mut self, peers: &[Peer]) {
         self.confirmed.retain(|p| peers.contains(p));
         self.contacts
@@ -55,11 +82,16 @@ impl Neighbors {
     fn roster(&self, recipient: Peer) -> Introduction {
         Introduction {
             protocol: HELLO.into(),
+            // Share saved pins on the first exchange. A phone may have only a
+            // few seconds before suspension. Requiring the other endpoint to
+            // have polled this host first made discovery depend on dial order.
+            // Neither provisional pairings nor transitively learned contacts
+            // are allowed to introduce another device.
             contacts: self
-                .contacts
+                .confirmed
                 .iter()
-                .filter(|c| c.peer != recipient && c.seen.elapsed() < LEASE)
-                .map(|c| c.peer)
+                .copied()
+                .filter(|p| *p != recipient)
                 .take(LIMIT)
                 .collect(),
         }
@@ -76,6 +108,7 @@ impl State {
             return Err(Error::Authentication);
         }
         self.validate_peers(&message.contacts)?;
+        let complete = (message.contacts.len() < LIMIT).then(|| message.contacts.clone());
         let others = message
             .contacts
             .into_iter()
@@ -91,6 +124,7 @@ impl State {
             peer,
             seen: Instant::now(),
             via: others,
+            complete,
         });
         self.neighbors.retain(&self.peers);
         Ok(())
@@ -109,20 +143,32 @@ impl State {
         if n.attempts.len() >= LIMIT || n.verified.len() >= LIMIT {
             return None;
         }
-        // The smaller public endpoint dials. Both sides must independently
-        // receive a fresh introduction before the remote will acknowledge it.
-        let candidate = n.contacts.iter().flat_map(|c| &c.via).copied().find(|p| {
-            p.endpoint_id > self.own.endpoint_id
-                && !self
+        // Either peer may have the only usable route. Do not pin dialing
+        // to one side or let a sleeping first contact monopolize attempts
+        // when a discovery pass lasts longer than the retry interval.
+        let mut eligible = n
+            .contacts
+            .iter()
+            .flat_map(|c| &c.via)
+            .copied()
+            .filter(|p| {
+                !self
                     .peers
                     .iter()
                     .any(|direct| direct.endpoint_id == p.endpoint_id)
-                && !n.attempts.iter().any(|(v, _)| v == p)
-                && !n
-                    .verified
-                    .iter()
-                    .any(|(v, t)| v == p && t.elapsed() < LEASE / 2)
-        })?;
+                    && !n.attempts.iter().any(|(v, _)| v == p)
+                    && !n
+                        .verified
+                        .iter()
+                        .any(|(v, t)| v == p && t.elapsed() < LEASE / 2)
+            })
+            .collect::<Vec<_>>();
+        eligible.sort_unstable_by_key(|p| p.endpoint_id);
+        let candidate = *eligible
+            .iter()
+            .find(|p| n.last_probe.is_none_or(|last| p.endpoint_id > last))
+            .or_else(|| eligible.first())?;
+        n.last_probe = Some(candidate.endpoint_id);
         n.attempts.push((candidate, Instant::now()));
         Some(candidate)
     }
@@ -131,7 +177,7 @@ impl State {
 /// Scoped to the lifetime of a host and its confirmed links. Callers must
 /// release their host map lock before doing any transport work.
 #[derive(Clone)]
-pub struct Neighborhood(std::sync::Weak<Mutex<State>>);
+pub struct Neighborhood(pub(super) std::sync::Weak<Mutex<State>>);
 
 impl LibraryLinkHost {
     pub fn neighborhood(&self) -> Neighborhood {
@@ -148,6 +194,44 @@ impl LibraryLinkHost {
         drop(state);
         self.schedule_neighbor();
         Ok(())
+    }
+    /// Count confirmed links that actually completed the roster protocol recently.
+    /// Saved links alone do not imply present reachability.
+    pub fn recent_direct_contacts(&self) -> usize {
+        self.state.lock().map_or(0, |s| {
+            s.neighbors
+                .contacts
+                .iter()
+                .filter(|c| s.neighbors.confirmed.contains(&c.peer) && c.seen.elapsed() < LEASE)
+                .count()
+        })
+    }
+
+    /// Short-lived, mutually authenticated contacts and the directly
+    /// paired peer that introduced each one. Discovery alone grants nothing.
+    pub fn verified_neighbors(&self) -> Vec<(Peer, Peer)> {
+        let Ok(mut state) = self.state.lock() else {
+            return vec![];
+        };
+        let State {
+            neighbors, peers, ..
+        } = &mut *state;
+        neighbors.retain(peers);
+        neighbors
+            .verified
+            .iter()
+            .filter_map(|(peer, _)| {
+                let via = neighbors.contacts.iter().find(|c| c.via.contains(peer))?;
+                Some((*peer, via.peer))
+            })
+            .collect()
+    }
+
+    pub fn introduction_withdrawn(&self, via: Peer, recipient: Peer) -> bool {
+        // Silence, a suspended phone and a truncated roster are not withdrawals.
+        self.state.lock().is_ok_and(|s| s.neighbors.contacts.iter().any(|c|
+            c.peer == via && c.seen.elapsed() < LEASE
+                && c.complete.as_ref().is_some_and(|peers| !peers.contains(&recipient))))
     }
     pub fn reachable_neighbors(&self) -> usize {
         self.state
@@ -270,8 +354,9 @@ pub(super) async fn presence(
     connection: &mut PqcConnection,
     state: &Mutex<State>,
     peer: Peer,
+    frame: &[u8],
 ) -> Result<()> {
-    if connection.receive::<String>().await? != PROBE {
+    if crate::protocol::decode::<String>(frame)? != PROBE {
         return Err(Error::Authentication);
     }
     {
@@ -331,12 +416,21 @@ mod tests {
         trust(&a, vec![pin(&b)]);
         trust(&b, vec![pin(&a), pin(&c)]);
         trust(&c, vec![pin(&b)]);
+        assert_eq!(a.recent_direct_contacts(), 0);
         visit(&a, &ka, &b).await;
+        assert_eq!(a.recent_direct_contacts(), 1);
+        assert!(a.state.lock().unwrap().neighbors.referred(pin(&c)));
+        assert_eq!(a.reachable_neighbors(), 0);
+        assert_eq!(b.recent_direct_contacts(), 1);
+        assert!(
+            probe(&a.endpoint, &a.state, pin(&c), c.address())
+                .await
+                .is_err()
+        );
         visit(&c, &kc, &b).await;
         assert!(c.state.lock().unwrap().neighbors.referred(pin(&a)));
-        assert!(!a.state.lock().unwrap().neighbors.referred(pin(&c)));
-        visit(&a, &ka, &b).await;
-        assert!(a.state.lock().unwrap().neighbors.referred(pin(&c)));
+        // No third exchange with the intermediary is needed.
+        assert!(b.state.lock().unwrap().neighbors.roster(pin(&a)).contacts == vec![pin(&c)]);
         let mut forged = pin(&c);
         forged.certificate_sha256[0] ^= 1;
         assert!(
@@ -367,12 +461,68 @@ mod tests {
             .is_err()
         );
         assert!(c.notices().unwrap().is_empty());
+        assert!(!a.introduction_withdrawn(pin(&b), pin(&c)));
+        trust(&b, vec![pin(&a)]);
+        visit(&a, &ka, &b).await;
+        assert!(a.introduction_withdrawn(pin(&b), pin(&c)));
+        assert!(
+            b.state
+                .lock()
+                .unwrap()
+                .neighbors
+                .roster(pin(&a))
+                .contacts
+                .is_empty()
+        );
+        assert!(
+            a.state
+                .lock()
+                .unwrap()
+                .neighbors
+                .roster(pin(&b))
+                .contacts
+                .is_empty()
+        );
         trust(&a, vec![]);
+        assert_eq!(a.recent_direct_contacts(), 0);
         assert_eq!(a.reachable_neighbors(), 0);
         assert!(!a.state.lock().unwrap().known_endpoint(pin(&c).endpoint_id));
         a.retire().await;
         b.retire().await;
         c.retire().await;
+    }
+
+    #[tokio::test]
+    async fn slow_discovery_rotates_past_a_sleeping_contact_in_both_directions() {
+        let local = host(&DeviceIdentity::generate().unwrap()).await;
+        let linked = host(&DeviceIdentity::generate().unwrap()).await;
+        let first = Peer {
+            endpoint_id: [1; 32],
+            certificate_sha256: [2; 32],
+        };
+        let second = Peer {
+            endpoint_id: [255; 32],
+            certificate_sha256: [3; 32],
+        };
+        trust(&local, vec![pin(&linked)]);
+        {
+            let mut state = local.state.lock().unwrap();
+            state
+                .introduce(
+                    pin(&linked),
+                    Introduction {
+                        protocol: HELLO.into(),
+                        contacts: vec![first, second],
+                    },
+                )
+                .unwrap();
+            assert_eq!(state.candidate(), Some(first));
+            state.neighbors.attempts.clear();
+            assert_eq!(state.candidate(), Some(second));
+            assert!(state.neighbors.verified.is_empty());
+        }
+        local.retire().await;
+        linked.retire().await;
     }
 
     #[tokio::test]

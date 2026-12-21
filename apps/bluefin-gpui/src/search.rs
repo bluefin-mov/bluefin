@@ -16,7 +16,7 @@ pub(super) enum Scope {
     Songs,
 }
 use Scope::*;
-const FACETS: &[(Scope, &str)] = &[
+pub(super) const FACETS: &[(Scope, &str)] = &[
     (All, "All"),
     (Media(Shelf::Movies), "Movies"),
     (Media(Shelf::Series), "TV Shows"),
@@ -76,6 +76,12 @@ impl Scope {
                 t.source.as_str(),
                 attached::SOURCE | instance::LIBRARY | instance::DEVICE | plex_source::SOURCE
             ),
+            Media(Shelf::Live)
+                if t.shelf == Shelf::Sports
+                    && matches!(t.category.as_str(), "Program" | "LiveTvProgram") =>
+            {
+                true
+            }
             Media(s) => t.shelf == s && t.category != "People",
             People => t.category == "People",
             Artists => matches!(
@@ -171,7 +177,7 @@ impl Bluefin {
         .then_some(selected)
     }
     pub(super) fn refine_results(&self, rows: &mut Vec<&Tile>) {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(rows.len());
         rows.retain(|r| seen.insert((r.source.as_str(), r.id.as_str())));
         // A directory can return both an audio feed and an otherwise identical
         // video feed. Keep distinct artwork, editions and publisher identities.

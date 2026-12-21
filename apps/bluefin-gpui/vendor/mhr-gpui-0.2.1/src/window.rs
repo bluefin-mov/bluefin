@@ -5367,20 +5367,63 @@ impl Window {
         &mut self,
         bounds: Bounds<Pixels>,
         path: SharedString,
-        mut data: Option<&[u8]>,
+        data: Option<&[u8]>,
         transformation: TransformationMatrix,
         color: Hsla,
         cx: &App,
     ) -> Result<()> {
+        self.paint_scaled_mask(
+            bounds, path, transformation, color, SMOOTH_SVG_SCALE_FACTOR,
+            |params| cx.svg_renderer.render_alpha_mask(params, data),
+        )
+    }
+
+    /// Cache an antialiased coverage mask in the monochrome sprite atlas.
+    /// The key must identify the artwork independently of its size and tint.
+    /// Rasterization only runs on an atlas miss, at device resolution.
+    pub fn paint_alpha_mask(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        path: SharedString,
+        transformation: TransformationMatrix,
+        color: Hsla,
+        mut rasterize: impl FnMut(Size<DevicePixels>) -> Vec<u8>,
+    ) -> Result<()> {
+        self.paint_scaled_mask(bounds, path, transformation, color, 1., |params| {
+            let size = params.size;
+            let pixels = rasterize(size);
+            anyhow::ensure!(
+                (size.width.0 as usize).checked_mul(size.height.0 as usize) == Some(pixels.len()),
+                "Invalid alpha mask size"
+            );
+            Ok(Some((size, pixels)))
+        })
+    }
+
+    fn paint_scaled_mask(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        path: SharedString,
+        transformation: TransformationMatrix,
+        color: Hsla,
+        scale: f32,
+        mut rasterize: impl FnMut(&RenderSvgParams) -> Result<Option<(Size<DevicePixels>, Vec<u8>)>>,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        // A fully clipped shelf cannot contribute pixels. Skip parsing and
+        // supersampling its SVGs before allocating any atlas tiles.
+        let content_mask = self.snapped_content_mask();
+        if content_mask.bounds.is_empty() {
+            return Ok(());
+        }
         let element_opacity = self.element_opacity();
         let bounds = self.snap_bounds(bounds);
 
         let params = RenderSvgParams {
             path,
             size: bounds.size.map(|pixels| {
-                DevicePixels::from((pixels.0 * SMOOTH_SVG_SCALE_FACTOR).ceil() as i32)
+                DevicePixels::from((pixels.0 * scale).ceil() as i32)
             }),
         };
 
@@ -5392,7 +5435,7 @@ impl Window {
         let Some(tile) =
             self.sprite_atlas
                 .get_or_insert_with(params.clone().into(), &mut || {
-                    let Some((size, bytes)) = cx.svg_renderer.render_alpha_mask(&params, data)?
+                    let Some((size, bytes)) = rasterize(&params)?
                     else {
                         return Ok(None);
                     };
@@ -5401,14 +5444,13 @@ impl Window {
         else {
             return Ok(());
         };
-        let content_mask = self.snapped_content_mask();
         // The drawing is centred on the element's pixel-aligned bounds. Its offset from their
         // origin rounds halves down, so it paints the same wherever the element is, above the
         // window's top edge included.
         let size = tile
             .bounds
             .size
-            .map(|value| ScaledPixels(value.0 as f32 / SMOOTH_SVG_SCALE_FACTOR));
+            .map(|value| ScaledPixels(value.0 as f32 / scale));
         let offset = |space: ScaledPixels, drawn: ScaledPixels| {
             ScaledPixels(((space.0 - drawn.0) / 2. - 0.5).ceil())
         };
@@ -5453,6 +5495,10 @@ impl Window {
     ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
+        let content_mask = self.snapped_content_mask();
+        if content_mask.bounds.is_empty() {
+            return Ok(());
+        }
         let visible_bounds = bounds.intersect(&image_bounds);
         if visible_bounds.size.width <= Pixels::ZERO || visible_bounds.size.height <= Pixels::ZERO {
             return Ok(());
@@ -5521,7 +5567,6 @@ impl Window {
             }
         };
 
-        let content_mask = self.snapped_content_mask();
         let corner_radii = corner_radii
             .clamp_radii_for_quad_size(visible_bounds.size)
             .scale(self.scale_factor());

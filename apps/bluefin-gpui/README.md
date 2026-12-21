@@ -31,6 +31,23 @@ on both revisions with the same profile and host. The test times 32 warmed
 headless draws in each layout with 1,000 synthetic titles. It excludes the
 initial layout, GPU presentation and display scheduling.
 
+For Home selection and grouping with 10,000 titles and 128 saved positions,
+run the following from this directory. The timer includes the first lookup
+after saving history. Compare the medians across multiple runs on each revision.
+
+```sh
+cargo test --locked --features render-tests --lib \
+  --config 'profile.test.package.bluefin-gpui.opt-level=2' \
+  home_library_runtime -- --ignored --nocapture
+```
+
+To time Connect frame processing, run
+`cargo test --locked --release -p mesh-connect --no-default-features --test response_parts -- --ignored --nocapture`
+from the repository root. Each sample covers one MiB in 8 KiB chunks. The
+benchmark compares the old JSON object path with typed serialization and
+deserialization in the same process. It excludes encryption, network I/O and
+media decoding.
+
 The shared surface reads the production device source preferences and reviewed
 public catalog. Home, Movies, Music, Books, Audiobooks, Live TV, Search and
 Sources use real catalog identities. Discover presents artwork-led shelves grouped
@@ -261,6 +278,18 @@ required for configuration. Credentials remain with the owning server.
 Set up Radarr and Sonarr separately in **Seerr → Settings → Services**.
 Linked phones, TVs and the public web app use the approved viewer grants.
 
+Bluefin Connect keeps device credentials on the authenticated connection.
+If the library uses a session-only catalog adapter, its operator can also
+configure a mapped service for linked devices. Store its standard discovery
+settings in `bluefin-linked-discovery.json` alongside `bluefin-discovery.json`,
+readable only by the service owner. Set `sessionCatalog` to false, use a
+service credential and enable the intended audience. Match the primary
+revision, viewer IDs and upstream account IDs. Bluefin checks both sets
+of grants and uses the more restrictive permissions. Restart the library
+instance after changing this optional file. Reconcile it after a primary
+settings update. Missing, invalid or stale mappings disable this route.
+A library already using mapped Seerr accounts needs no additional file.
+
 For a server-hosted administrator dashboard, run
 `./build-web.sh /path/to/new-directory --web-admin` and serve that build at
 `/web/bluefin/gpui/` under the owning server's base URL. Open
@@ -327,6 +356,14 @@ platform. Apple TV can hand off to YouTube. It has no WebKit player.
 One competition selection controls scores and plays. **More** opens the
 provider directory and favorite order. The field view uses reported positions
 for supported sports. Events without coordinates still show available plays.
+
+**Where to watch** appears below the score. It checks connected guides at
+the scheduled start, independently of browse filters. A live listing can
+open its channel. An upcoming listing offers a separate action to tune the
+station early, and a viewer with DVR access can open recording options.
+A listing alone cannot verify a signal. Provider links open externally,
+and a reported market cannot confirm local rights, blackouts or access.
+The NFL guide asks for a ZIP code on its own site.
 
 The render suite captures desktop, phone, TV, landscape, dark, Movies, Music,
 Books, Audiobooks, All titles, Live, Guide, More, Sources and Search layouts. Policy tests cover source switches, removals,

@@ -17,6 +17,10 @@ pub(super) struct Chapters {
     pending: Option<(Load, host::Pending)>,
 }
 
+impl Chapters {
+    pub(super) fn loading(&self) -> bool { self.pending.is_some() }
+}
+
 fn input(p: &Availability, work: &Tile, action: &Load) -> Result<Value, String> {
     if work.source != ARCHIVE
         || work.shelf != Shelf::Audiobooks

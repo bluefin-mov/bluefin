@@ -4,6 +4,8 @@
 // BLUEFIN_TEST_SERVER_SHA256 and BLUEFIN_TEST_RELAY_URL. BLUEFIN_TEST_FFMPEG
 // and BLUEFIN_TEST_FFPROBE may point to local test tools.
 // node tests/static-mesh-handoff.mjs <static-site build directory>
+// BLUEFIN_TEST_LIBRARY_PLAYBACK=1 tests the real Home Play action after
+// reconnect. A successful range read alone doesn't exercise PlaybackInfo.
 // BLUEFIN_LIVE_RELEASE=1 runs the same synthetic test on the verified public
 // release. Only the built-in fixture and freshly generated identities are used.
 import assert from 'node:assert/strict'
@@ -15,7 +17,7 @@ import { copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, rea
   readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:https'
 import { createRequire } from 'node:module'
-import { createServer as tcpServer } from 'node:net'
+import { createServer as tcpServer, createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { extname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -30,6 +32,8 @@ reader.prepareZXingModule({ overrides: {
 } })
 
 const env = process.env
+const bridge = env.BLUEFIN_TEST_AUTO_NETWORK === '1'
+const earlyReload = bridge && env.BLUEFIN_TEST_EARLY_RELOAD === '1'
 const live = env.BLUEFIN_LIVE_RELEASE === '1'
 // The fixture owner always supplies the first full enrollment invitation.
 // For both later links, optionally exercise the in-page short-code flow.
@@ -78,6 +82,17 @@ async function admin(method, path, body, status = 200) {
   if (status !== 204) return response.json()
 }
 
+async function owner(action) {
+  const sock = createConnection(join(root, 'identity/control.sock'))
+  const chunks = []
+  sock.on('data', data => chunks.push(data))
+  sock.end(JSON.stringify(action))
+  await once(sock,'end')
+  const view = JSON.parse(Buffer.concat(chunks).toString())
+  assert(!view.error, 'Library owner command failed')
+  return view
+}
+
 async function startFixture() {
   for (const dir of ['data', 'config', 'cache', 'web', 'identity', 'movies']) {
     mkdirSync(join(root, dir), { mode: 0o700 })
@@ -96,7 +111,11 @@ async function startFixture() {
   }))
   tcp.close()
   udp.close()
+  async function start(selected) {
   server = spawn(candidate, [], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], env: {
+    ...(selected ? { BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT:selected,
+      BLUEFIN_LOCAL_CONNECT_SOCKET:join(root, 'identity/control.sock') } : {}),
+    ...(env.BLUEFIN_TEST_STORAGE ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
     PATH: env.PATH, TMPDIR: root, FERROFIN_BIND_ADDR: '127.0.0.1', FERROFIN_PORT: String(port),
     FERROFIN_DATA_DIR: join(root, 'data'), FERROFIN_CONFIG_DIR: join(root, 'config'),
     FERROFIN_CACHE_DIR: join(root, 'cache'), FERROFIN_WEB_DIR: join(root, 'web'),
@@ -117,6 +136,18 @@ async function startFixture() {
   }, 60000)
   token = (await admin('POST', '/Users/AuthenticateByName', { Username: user, Pw: password })).AccessToken
   assert(token)
+  }
+  await start()
+  if (bridge) {
+    const viewer = await admin('POST','/Users/New',{Name:'Library viewer', Password:crypto.randomUUID()})
+    assert(viewer.Id && !viewer.Policy.IsAdministrator)
+    await admin('POST','/Users/'+viewer.Id+'/Policy',{...viewer.Policy,EnableRemoteAccess:true, EnableAllFolders:true, EnableMediaPlayback:true},204)
+    server.kill('SIGTERM')
+    await once(server,'exit')
+    await start(viewer.Id)
+    await until(() => existsSync(join(root, 'identity/control.sock')))
+    assert.equal((await owner({action:'status'})).autoShareLibrary,false)
+  }
   db = new DatabaseSync(join(root, 'data/ferrofin.db'), { readOnly: true, timeout: 2000 })
   stage = 'fixture library scan'
   copyFileSync(fixture, join(root, 'movies/Bluefin Relay Fixture.mp4'))
@@ -130,6 +161,7 @@ async function startFixture() {
   } }, 204)
   await until(async () => (await admin('GET', '/Items?Recursive=true&IncludeItemTypes=Movie&Limit=20'))
     .Items.some(item => item.Name === 'Bluefin Relay Fixture'))
+  if (bridge) return (await admin('POST','/Bluefin/Connect/Devices',{action:'issue',lifetimeSeconds:300})).code
   const invite = await admin('POST', '/Bluefin/Accounts/Mesh/Invite', {
     intent: 'device_connect', includeImages: false, lifetimeSeconds: 300
   })
@@ -143,7 +175,7 @@ function checkGrants(count, revoked = 0) {
     "(SELECT count(*) FROM BluefinDeviceAccess WHERE State='consumed') consumed, " +
     "(SELECT count(*) FROM BluefinDeviceAccess WHERE State IN ('pending','approved')) pending " +
     "FROM BluefinMeshSessions").get()
-  assert.deepEqual({ ...row }, { sessions: count, accounts: 1, keys: count, revoked, consumed: count - 1, pending: 0 })
+  assert.deepEqual({ ...row }, { sessions: count, accounts: 1, keys: count, revoked, consumed: bridge ? count : count - 1, pending: 0 })
 }
 
 // Playwright handles normal static requests. Worker registration bypasses those routes,
@@ -192,15 +224,15 @@ async function startBrowser() {
   ] })
 }
 
-async function unlock(page) {
-  await page.locator('#unlock').click()
+async function unlock(page, existing = false) {
+  await page.locator(existing ? '#existing' : '#unlock').click()
   await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
   if (await page.locator('#gate').count()) await page.locator('#unlock').click()
   await page.locator('canvas').first().waitFor({ state:'attached', timeout: 30000 })
   await page.waitForFunction(() => !!navigator.serviceWorker.controller)
   const assets = '/assets/' + readdirSync(join(site, 'assets'))[0]
   if (live) {
-    assert.equal(await page.evaluate(() => new URL(document.scripts[0].src).pathname.split('/')[2]),
+    assert.equal(await page.evaluate(() => new URL([...document.scripts].find(s=>s.src.endsWith("/boot.js")).src).pathname.split('/')[2]),
       assets.split('/')[2], 'Deployed build changed during the test')
   }
   const universal = readdirSync(join(site, assets, 'snippets')).find(dir => dir.startsWith('bluefin-universal-'))
@@ -218,7 +250,7 @@ async function receive(name, code, count, issuer) {
   })
   await context.route('**/*', route => {
     const req = route.request(), url = new URL(req.url())
-    if (allowed.includes(url.origin + '/')) return route.continue()
+    if (url.protocol === 'https:' && url.pathname === '/ping' && allowed.includes(url.origin + './')) return route.continue()
     if (url.origin !== origin || req.method() !== 'GET' || url.search || req.headers().authorization ||
         req.headers().cookie || req.postData()) return route.abort()
     const path = url.pathname === '/' ? 'index.html' : url.pathname.slice(1)
@@ -236,15 +268,29 @@ async function receive(name, code, count, issuer) {
   let relayed = false
   page.on('websocket', ws => {
     const url = new URL(ws.url())
-    if (url.protocol === 'wss:' && allowed.includes('https://' + url.host + '/')) relayed = true
+    if (url.protocol === 'wss:' && url.pathname === '/relay' && allowed.includes('https://' + url.host + './')) relayed = true
     else failures.push(name + ' unexpected websocket')
   })
   page.on('pageerror', () => failures.push(name + ' uncaught browser error'))
-  await page.goto(origin + (issuer && useShortCode ? '/' : '/#bluefin-connect=' + code))
+  const pasteLibrary = !issuer && env.BLUEFIN_TEST_PASTE_LIBRARY === '1'
+  await page.goto(origin + (pasteLibrary || (issuer && useShortCode) ? '/' : '/#bluefin-connect=' + code))
   assert(page.url() === origin + '/', 'Launch fragment was not removed')
   await unlock(page)
   stage = name + ' approval'
-  if (issuer && useShortCode) {
+  if (pasteLibrary) {
+    // Simulate the authorized text read in an isolated browser, without
+    // writing a private invitation to the machine's system clipboard.
+    await wait(1400)
+    await page.touchscreen.tap(307,29)
+    const field = page.locator('#pair-entry')
+    await field.tap({timeout:10000})
+    await page.evaluate(text => Object.defineProperty(navigator,'clipboard',{
+      value:{readText: async () => text}, configurable:true
+    }), origin+'/#bluefin-connect='+code)
+    await page.locator('#pair-paste').tap()
+    await page.locator('#pair-submit').tap()
+    console.log('Submitted a private library invitation with the input focused')
+  } else if (issuer && useShortCode) {
     await wait(1400)
     await page.touchscreen.tap(307, 29)
     const field = page.locator('#pair-entry')
@@ -274,6 +320,37 @@ async function receive(name, code, count, issuer) {
       console.log('Reloaded an interrupted enrollment with no invitation in the URL')
     } else await page.locator('#pair-accept').tap({timeout:12000})
   }
+  if (bridge && name === 'A') {
+    stage = 'Paired without a library, enable automatic sharing'
+    await until(async () => (await owner({action:'status'})).peers.length === 1)
+    assert.equal(await page.evaluate(async () => (await sources()).length),0)
+    assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions').get().n,0)
+    if (earlyReload) {
+      await until(() => page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.rememberLinks') === 'true'))
+      await restore(page,'A before library access',0)
+    }
+    assert.equal((await owner({action:'autoShareLibrary',enabled:true})).autoShareLibrary,true)
+    console.log('Enabled automatic sharing after pairing, without issuing a new invitation')
+  }
+  if (name === 'B' && earlyReload) {
+    stage = 'B stores the authenticated network contact without library consent'
+    await until(() => page.evaluate(async () => {
+      const record = JSON.parse(await platform.loadMeshLibraryLinks())
+      return record.value && JSON.parse(record.value).contacts?.length === 1 &&
+        bluefinPreferences.getItem('bluefin.gpui.rememberLinks') === 'true'
+    }), 90000)
+    assert.equal(await page.evaluate(async () => (await sources()).length), 0)
+    checkGrants(1)
+    await issuer.context().close()
+    await page.goto('about:blank')
+    stage = 'Library owner enables sharing while the introducer and browser are both closed'
+    assert.equal((await owner({action:'autoShareLibrary',enabled:true})).autoShareLibrary,true)
+    await until(() => JSON.parse(db.prepare('SELECT Peers FROM BluefinDeviceLinkState').get().Peers)
+      .library_handoffs.some(h => h.introducedBy && !h.removed),30000)
+    await page.goto(origin+'/')
+    await unlock(page)
+    console.log('Fresh tab, introducer closed, no existing grant. Retrying the authenticated library directly.')
+  }
   if (name === 'B' && env.BLUEFIN_TEST_SCOPE === '1') {
     stage = 'Device only, then explicit sharing'
     const list = issuer.locator('#pair-devices')
@@ -288,14 +365,14 @@ async function receive(name, code, count, issuer) {
   await until(() => page.evaluate(async first => {
     if (bluefinPreferences.getItem('bluefin.gpui.rememberLinks') !== 'true' || (await sources()).length !== 1) return false
     const journal = JSON.parse(await platform.loadMeshLibraryLinks())
-    if (first) return journal.value === null
+    if (first && !journal.value) return true
     return JSON.parse(journal.value)?.receivers.some(r => r.adopted && r.state === 'approved')
   }, count === 1), 120000)
   assert(relayed, 'Browser did not establish an approved relay connection')
   checkGrants(count)
   // Allow the automatic GPUI source selection to settle before a second open.
   await wait(4000)
-  await verifyMedia(page, name)
+  if (env.BLUEFIN_TEST_LIBRARY_PLAYBACK !== '1') await verifyMedia(page, name)
   return page
 }
 
@@ -304,7 +381,14 @@ async function issue(page, name) {
   if (!useShortCode || name !== 'A') await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
   await page.locator('#pair-show').waitFor({timeout:10000})
   await page.setViewportSize({ width: 1366, height: 850 })
-  if (name === 'A' && env.BLUEFIN_TEST_SCOPE === '1') {
+  if (!bridge && (name !== 'A' || env.BLUEFIN_TEST_SCOPE !== '1')) {
+    if (env.BLUEFIN_TEST_AUTO_BROWSER === '1') {
+      await page.locator('#pair-auto').selectOption('on')
+      await page.waitForFunction(async () => !!JSON.parse(await client.webLinkedLibraries()).automatic)
+    } else {
+      await page.locator('#pair-scope').selectOption('libraries')
+    }
+  } else if (name === 'A') {
     await page.locator('#pair-scope').selectOption('device')
     await page.waitForFunction(() => document.querySelector('#pair-scope').value === 'device')
   }
@@ -312,7 +396,7 @@ async function issue(page, name) {
   await page.locator('#pair-qr[src]').waitFor({timeout:6000})
   if (useShortCode) {
     const short = await page.locator('#pair-code').inputValue()
-    assert(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(short), 'Missing short code')
+    assert(/^[A-Z0-9]{3}-[A-Z0-9]{3}$/.test(short), 'Missing short code')
     return short
   }
   let code
@@ -331,7 +415,7 @@ async function verifyMedia(page, name, play = false) {
   stage = name + ' account, catalog and media'
   // Keep handles and descriptors inside the page. Drive the real worker's
   // WindowClient-bound media grant with the same range as mesh_restore_process.
-  const result = await page.evaluate(async play => {
+  const result = await page.evaluate(async ({play, pressure}) => {
     const [source] = await sources()
     const session = JSON.parse(await client.webLinkedLibraryOpen(source.id))
     const get = async (path, query = []) =>
@@ -350,8 +434,10 @@ async function verifyMedia(page, name, play = false) {
     const grant = await Promise.race([reply, new Promise(resolve => setTimeout(resolve, 10000))])
     channel.port1.close()
     if (!grant?.ok) throw Error('Media worker grant failed')
+    const burst = pressure ? Promise.all(Array.from({length:12}, () => get('Users/Me'))) : []
     const response = await fetch(grant.route, { headers: { Range: 'bytes=0-63' }, signal: AbortSignal.timeout(45000) })
     const bytes = [...new Uint8Array(await response.arrayBuffer())]
+    if (pressure && !(await burst).every(item => item.Id === me.Id)) throw Error('Queued reads failed')
     if (play) {
       // Decode the same grant in the recipient's window. A successful range
       // read alone cannot prove that a browser can play the recording.
@@ -388,8 +474,13 @@ async function verifyMedia(page, name, play = false) {
       return false
     }
     return { name: me.Name, status: response.status, bytes }
-  }, play)
-  assert.deepEqual(result, { name: user, status: 206, bytes: expected })
+  }, {play,pressure: play && env.BLUEFIN_TEST_BUSY_PLAYBACK === '1'})
+  if (play && env.BLUEFIN_TEST_BUSY_PLAYBACK === '1') {
+    assert.equal(await page.evaluate(() => performance.getEntriesByType('resource')
+      .filter(entry => new URL(entry.name).pathname === '/mesh-policy.json').length), 0)
+    console.log('Twelve overlapping account reads plus playback range succeeded. No relay policy requests.')
+  }
+  assert.deepEqual(result, { name: bridge ? 'Library viewer' : user, status: 206, bytes: expected })
   console.log(name, 'verified account, fixture movie and 64 exact media bytes')
   if (play) console.log(name, 'decoded more than a second of video without either issuing browser')
 }
@@ -457,7 +548,109 @@ async function restore(page, name, count, play = false) {
   if (count) await verifyMedia(page, name, play)
 }
 
-const root = mkdtempSync(join(tmpdir(), 'bluefin-handoff-'))
+async function freshSession(page, expected) {
+  stage = 'Fresh passkey profile, expected libraries ' + expected
+  const cdp = await page.context().newCDPSession(page)
+  await page.goto('about:blank')
+  await cdp.send('Storage.clearDataForOrigin',{origin,storageTypes:'all'})
+  await page.goto(origin + '/')
+  await unlock(page,true)
+  if (expected) {
+    await until(() => page.evaluate(async () => (await sources()).length === 1),65000)
+    await wait(3500)
+    await verifyMedia(page,'Passkey recovery',true)
+  } else {
+    await wait(10000)
+    assert.equal(await page.evaluate(async () => (await sources()).length),0)
+  }
+  assert.equal(await page.evaluate(async () => JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true)).peers.length),0)
+}
+
+async function storageTest(b,c) {
+  stage = 'Managed storage with explicit OS pin for the introduced owner only'
+  const binding = () => db.prepare("SELECT lower(hex(v.Verifier)) verifier, s.UserId account FROM BluefinPasskeyLibraries v JOIN BluefinMeshSessions s ON v.SessionId=s.Id JOIN BluefinDeviceAccess a ON a.SessionId=s.Id JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id)) WHERE json_extract(h.value,'$.introducedBy') IS NOT NULL").get()
+  await until(()=>!!binding(),30000)
+  writeFileSync(join(root,'data/policy.json'),JSON.stringify({...binding(),quota:8*1048576}),{mode:0o600})
+  const assets = '/assets/' + readdirSync(join(site,'assets'))[0]
+  const snippet = readdirSync(join(site,assets,'snippets')).find(dir=>dir.startsWith('bluefin-gpui-'))
+  async function open(page) {
+    await page.evaluate(async url=>{
+      const f=await import(url)
+      window.doneStorage=f.storageSettings()
+    }, assets+'/snippets/'+snippet+'/site/files.js')
+  }
+  await open(b)
+  const box=b.locator('#media-storage')
+  await box.getByText(/Owner verified/).waitFor({timeout:30000})
+  await open(c)
+  const guest=c.locator('#media-storage')
+  await guest.getByText(/Read only/).first().waitFor({timeout:30000})
+  assert.equal(await guest.getByText(/Owner verified/).count(),0)
+  assert.equal(await guest.locator('option[value=remote]').isDisabled(),true)
+  stage = 'Enable direct storage, verify scope, then revoke'
+  b.on('dialog', dialog=>dialog.accept())
+  await box.getByText('Allow direct links',{exact:true}).click()
+  await box.getByText(/New direct links can use/).waitFor()
+  await guest.getByText('Refresh linked storage').click()
+  await guest.getByText('Your encrypted copies').waitFor()
+  assert.equal(await guest.getByText(/Owner verified/).count(),0)
+  stage = 'Check native membership on the existing authenticated session'
+  const membership = () => c.evaluate(async () => {
+    const [source] = await sources()
+    const session = JSON.parse(await client.webLinkedLibraryOpen(source.id))
+    return JSON.parse(await client.webMeshRequest(session.handle,'GET','Bluefin/Connect/Storage','[]'))
+  })
+  const initial = await membership()
+  assert(initial.direct && !initial.owned && initial.resources && initial.label.length === 12)
+  console.log('Authenticated device reported direct membership and storage permission')
+  const device = box.locator('p').filter({hasText: 'Bluefin '+initial.label})
+  await device.locator('xpath=following-sibling::button[2]').click()
+  await box.getByText(/Your device/).waitFor()
+  assert((await membership()).owned)
+  stage = 'Passkey group controls and operator storage ceiling'
+  await box.getByText('Make my devices read only',{exact:true}).click()
+  await box.getByText('Allow resources on my devices',{exact:true}).waitFor()
+  assert(!(await membership()).resources)
+  await box.getByText('Allow resources on my devices',{exact:true}).click()
+  await box.getByText('Make my devices read only',{exact:true}).waitFor()
+  assert((await membership()).resources)
+  const limit = box.getByLabel('Space for encrypted downloads')
+  await limit.selectOption('4194304')
+  await box.getByText('Apply limit',{exact:true}).click()
+  await box.getByText(/of 4.0 MB used/).waitFor()
+  assert.equal((await membership()).quota,4194304)
+  await box.getByText('Remove from my devices').click()
+  await box.getByText('Remove from my devices').waitFor({state:'detached'})
+  await device.waitFor()
+  assert(!(await membership()).owned)
+  stage = 'Cross-block remote download and restore'
+  await box.getByLabel('Download media to').selectOption('remote')
+  await box.getByText('Done',{exact:true}).click()
+  await b.evaluate(async()=>{
+    const sample=new Uint8Array(1048651).fill(123)
+    await window.bluefinLocalDownloads.save(new Response(sample,{headers:{'content-type':'text/plain'}}),'private-example.txt')
+  })
+  await open(b)
+  await box.getByText(/private-example/).first().waitFor()
+  const remoteDir=join(root,'data',binding().verifier)
+  const file = ext=>readFileSync(join(remoteDir,readdirSync(remoteDir).find(f=>f.endsWith(ext))))
+  assert(!file('.data').includes(Buffer.alloc(100,123)))
+  assert(!file('.index').includes('private-example'))
+  await box.getByText('Copy to this browser').click()
+  await box.getByText('Encrypted copy saved on this device.').waitFor()
+  await box.getByText('Delete linked copy').click()
+  await box.getByText('No copies saved here yet.').waitFor()
+  assert.equal(readdirSync(remoteDir).length,0)
+  await box.getByText('Turn off for all direct links').click()
+  await box.getByText(/New direct links cannot/).waitFor()
+  await guest.getByText('Refresh linked storage').click()
+  await guest.getByText(/Read only/).first().waitFor()
+  assert(!(await membership()).resources)
+  for(const dialog of [box,guest])await dialog.getByText('Done',{exact:true}).click()
+  console.log('Verified pinned owner, grant and withdrawal, encrypted two-block download, restore and deletion')
+}
+
+const root = mkdtempSync(join(bridge ? '/tmp' : tmpdir(), 'bluefin-handoff-'))
 try {
   const first = await startFixture()
   stage = 'Chromium startup'
@@ -465,9 +658,265 @@ try {
   const timer = setTimeout(() => browser.close(), 420000)
   timer.unref()
   const a = await receive('A', first, 1)
+  if (env.BLUEFIN_TEST_HOME_PREVIEW === '1') {
+    stage = 'Encrypted Home cache after owner verification'
+    await until(() => a.evaluate(async () => {
+      const db = await new Promise((resolve,reject) => {
+        const req = indexedDB.open('bluefin-mesh-v1-' + bluefinConnectStorage.namespace)
+        req.onsuccess = () => resolve(req.result)
+        req.onerror = () => reject(req.error)
+      })
+      try {
+        return await new Promise((resolve,reject) => {
+          const req = db.transaction('vault').objectStore('vault').get('recent-home')
+          req.onsuccess = () => resolve(req.result?.bytes instanceof ArrayBuffer && req.result.bytes.byteLength > 150)
+          req.onerror = () => reject(req.error)
+        })
+      } finally { db.close() }
+    }), 40000)
+    assert(await a.evaluate(async () => (await platform.recentMeshHome('0'.repeat(64))) === undefined))
+    console.log('Protected Home metadata saved. Different account scope returned no rows.')
+  }
+  if (env.BLUEFIN_TEST_LIBRARY_PLAYBACK === '1') {
+    stage = 'Play a connected library movie from Home after reopening'
+    await a.reload()
+    await unlock(a)
+    await until(() => a.evaluate(async () => (await sources()).length === 1), 30000)
+    await wait(4200)
+    const responses = []
+    a.on('response', res => {
+      if (new URL(res.url()).pathname.startsWith('/bluefin-media/')) responses.push(res.status())
+    })
+    // In this 390 x 844 fixture the only library title is the Home hero.
+    await a.touchscreen.tap(95, 340)
+    await a.waitForFunction(() => {
+      const video = document.querySelector('#media')
+      return video && video.videoWidth && !video.paused && video.readyState >= 2
+    }, null, {timeout:20000})
+    const start = await a.evaluate(() => document.querySelector('#media').currentTime)
+    await a.waitForFunction(t => {
+      const video = document.querySelector('#media')
+      return video && !video.paused && video.currentTime > t + 4 && video.getVideoPlaybackQuality().totalVideoFrames > 1
+    }, start, {timeout:12000})
+    assert(responses.some(code => code === 200 || code === 206))
+    assert.deepEqual(failures, [])
+    console.log('Home Play decoded moving library video for four seconds after reopening')
+  } else if (env.BLUEFIN_TEST_OPENING === '1') {
+    stage = 'Keep one launch surface during a stalled player download'
+    await a.addInitScript(() => {
+      const read = window.fetch
+      window.fetch = async function(url, ...rest) {
+        if (String(url).endsWith('bluefin.wasm.bin')) await new Promise(resolve => { window.releasePlayer = resolve })
+        return read.call(this,url,...rest)
+      }
+    })
+    await a.evaluate(async () => {
+      await caches.delete('bluefin-player-v1')
+      localStorage.removeItem('bluefin-player-v1')
+    })
+    await a.reload({waitUntil:'domcontentloaded'})
+    assert.equal(await a.locator('#opening-titles').count(),0)
+    await a.locator('#unlock').click()
+    await a.locator('#gate[data-opening] #load-progress').waitFor({timeout:8000})
+    await a.locator('#restart').waitFor({timeout:10000})
+    assert.equal(await a.locator('body > canvas').count(),0)
+    assert.equal(await a.locator('#opening-titles').count(),0)
+    assert(!(await a.locator('#gate').innerText()).includes('Bluefin Relay Fixture'))
+    assert.match(await a.locator('#unlock').innerText(), /0 B\/s/)
+    console.log('Stalled player kept the launch screen, zero transfer speed and no list of titles')
+    await a.locator('#restart').click()
+    await a.locator('#unlock:enabled').waitFor()
+    assert.equal(await a.locator('#opening-titles').count(),0)
+    console.log('Lock returned to the passkey')
+    checkGrants(1)
+    clearTimeout(timer)
+  } else if (env.BLUEFIN_TEST_SLOW_RESTORE === '1') {
+    stage = 'Automatic Home after unlocking a saved library over a constrained relay'
+    await a.addInitScript(() => {
+      const stats = window.homeTiming = {canvas:0, reads:[], firstRead:0, saved:0, incoming:0, outgoing:0, frames:0, opens:0}
+      let handoff
+      Object.defineProperty(window, 'bluefinHomeProgress', {
+        configurable: true,
+        set(value) {
+          handoff = (waiting, done, total, rate) => {
+            if (!waiting) stats.ready ||= performance.now()
+            return value(waiting, done, total, rate)
+          }
+        },
+        get() { return handoff }
+      })
+      new MutationObserver(() => {
+        if (document.querySelector('#opening-titles')) stats.list = true
+        if (!document.querySelector('#gate') && stats.canvas) stats.reveal ||= performance.now()
+      }).observe(document,{childList:true,subtree:true})
+      const observer = new MutationObserver(() => {
+        if (!document.querySelector('canvas')) return
+        stats.canvas = performance.now()
+        observer.disconnect()
+      })
+      observer.observe(document,{childList:true,subtree:true})
+      const get = IDBObjectStore.prototype.get, put = IDBObjectStore.prototype.put
+      IDBObjectStore.prototype.get = function(key) {
+        if (key === 'recent-home' && stats.canvas) {
+          stats.firstRead ||= performance.now()
+          stats.reads.push([performance.now(),stats.incoming,stats.outgoing])
+        }
+        return get.call(this,key)
+      }
+      IDBObjectStore.prototype.put = function(...args) {
+        if (args[1] === 'recent-home') stats.saved ||= performance.now()
+        return put.apply(this,args)
+      }
+      // Shape only the synthetic profile's encrypted relay. One shared
+      // 512 kbit/s downlink, 256 kbit/s uplink and 125 ms each way,
+      // in addition to real relay latency. No frames or keys are logged.
+      const Native = window.WebSocket
+      let incoming = 0, outgoing = 0
+      window.WebSocket = class extends Native {
+        constructor(...args) {
+          super(...args)
+          stats.opens++
+          this.addEventListener('message', event => {
+            if (!event.isTrusted) return
+            event.stopImmediatePropagation()
+            const bytes = event.data.byteLength ?? event.data.size ?? event.data.length
+            stats.incoming += bytes
+            stats.frames++
+            const now = performance.now()
+            incoming = Math.max(incoming,now) + bytes/64
+            setTimeout(() => {
+              if (this.readyState === Native.OPEN) this.dispatchEvent(new MessageEvent('message', {data:event.data,origin:event.origin}))
+            }, 125 + incoming-now)
+          },true)
+        }
+        send(data) {
+          // The WASM buffer may be reused immediately after send returns.
+          data = ArrayBuffer.isView(data) ? new Uint8Array(data.buffer,data.byteOffset,data.byteLength).slice() : structuredClone(data)
+          const bytes = data.byteLength ?? data.size ?? data.length
+          stats.outgoing += bytes
+          const now = performance.now()
+          outgoing = Math.max(outgoing,now) + bytes/32
+          setTimeout(() => { if (this.readyState === Native.OPEN) super.send(data) },125 + outgoing-now)
+        }
+      }
+    })
+    for(let i=0;i<Number(env.BLUEFIN_TEST_REPEATS || '2');i++) {
+      await a.reload({waitUntil:'domcontentloaded'})
+      await unlock(a)
+      const start = await a.evaluate(()=>homeTiming.canvas)
+      assert(start>0)
+      const monitor = setInterval(async () => {
+        const sample = await a.evaluate(()=>({...homeTiming})).catch(()=>null)
+        if (sample) console.log('Waiting on Home',JSON.stringify(sample))
+      }, 10000)
+      monitor.unref()
+      await until(()=>a.evaluate(()=>homeTiming.firstRead>0),60000)
+      clearInterval(monitor)
+      const end = await a.evaluate(()=>({...homeTiming}))
+      assert(!end.list)
+      assert(end.frames > 0 && end.firstRead > start, 'No verified peer or cache read')
+      assert(end.ready >= end.firstRead && end.reveal >= end.ready, 'Gate exposed public Home during reconnect')
+      assert.equal(end.reads.length,1,'Read the Home snapshot more than once')
+      console.log('Return',i+1,'verified Home visible ms after canvas',Math.round(end.reveal-start))
+      assert.equal(end.saved,0,'A fresh Home should not be rewritten on restore')
+      await verifyMedia(a,'Throttled saved library')
+    }
+    checkGrants(1)
+    assert.deepEqual(failures,[])
+    clearTimeout(timer)
+  } else if (env.BLUEFIN_TEST_PASSKEY_RETURN === '1') {
+    stage = 'Library registered with passkey'
+    await until(() => db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n === 1,40000)
+    await freshSession(a,1)
+    assert(await a.evaluate(() => window.revoke()))
+    assert.equal(db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n,0)
+    await freshSession(a,0)
+    checkGrants(1,1)
+    console.log('Passkey restored library and playback with an empty browser. Revocation blocked subsequent recovery.')
+    clearTimeout(timer)
+  } else {
   await restore(a, 'A after reload', 1)
+  if (earlyReload) {
+    assert.equal((await owner({action:'autoShareLibrary',enabled:false})).autoShareLibrary,false)
+  }
   const b = await receive('B', await issue(a, 'A'), 2, a)
-  if (env.BLUEFIN_TEST_WITHDRAW === '1') {
+  if (bridge) {
+    const view = await owner({action:'status'})
+    assert.equal(view.peers.length,1)
+    assert.equal(view.autoShareLibrary,true)
+    assert(await b.evaluate(async () => {
+      const r = JSON.parse(JSON.parse(await platform.loadMeshLibraryLinks()).value).receivers
+      return r.length === 1 && !!r[0].introducedBy && r[0].adopted
+    }))
+    if (env.BLUEFIN_TEST_FORWARD === '1') {
+      assert(!earlyReload)
+      stage = 'Disable the fixture library path only in the receiving browser'
+      const pin = await a.evaluate(async () => JSON.parse(JSON.parse(await platform.loadMeshVault()).value).state.descriptor.server.endpoint_id)
+      assert.equal(pin.length,32)
+      // Only drop outgoing relay frames addressed to the synthetic library.
+      // The other browser retains its original route to this fixture.
+      await b.evaluate(() => sessionStorage.setItem('interrupt-fixture-path','1'))
+      await b.addInitScript(target => {
+        if (!sessionStorage.getItem('interrupt-fixture-path')) return
+        sessionStorage.removeItem('interrupt-fixture-path')
+        window.dropped=0
+        const send = WebSocket.prototype.send
+        WebSocket.prototype.send = function(data) {
+          if (window.allowLibrary) return send.call(this,data)
+          const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) :
+            ArrayBuffer.isView(data) ? new Uint8Array(data.buffer,data.byteOffset,data.byteLength) : []
+          for(let i=0; i<16 && i+32<=bytes.length;i++) {
+            if (target.every((v,j)=>bytes[i+j]===v)) {window.dropped++;return}
+          }
+          return send.call(this,data)
+        }
+      },pin)
+      await restore(b,'Only one linked browser can reach the library',1,true)
+      const count=await b.evaluate(()=>{window.allowLibrary=true;return window.dropped})
+      assert(count>0,'No fixture route interruption observed')
+      console.log('Played over one peer with the original route blocked. Dropped fixture datagrams',count)
+    }
+    if (!earlyReload) await a.context().close()
+    if (env.BLUEFIN_TEST_FORWARD === '1') {
+      await verifyMedia(b,'Same tab after forwarding peer shut down',true)
+    }
+    await restore(b,'Browser after the introducing device closed',1,true)
+    checkGrants(2)
+    clearTimeout(timer)
+    console.log('Browser received library through a direct authenticated introduction and played it after the intermediary closed')
+    if (env.BLUEFIN_TEST_FUTURE_LINK === '1') {
+      stage = 'A new direct device receives the existing automatic grant policy'
+      const code = (await admin('POST','/Bluefin/Connect/Devices',{action:'issue',lifetimeSeconds:300})).code
+      const c = await receive('C',code,3)
+      const all = await owner({action:'status'})
+      assert.equal(all.peers.length,2)
+      assert.equal(all.autoShareLibrary,true)
+      const saved = JSON.parse(db.prepare('SELECT Peers FROM BluefinDeviceLinkState').get().Peers)
+      assert.equal(saved.library_handoffs.filter(h=>h.automatic && h.approved && !h.removed).length,3)
+      if (env.BLUEFIN_TEST_NETWORK_ROSTER === '1') {
+        stage = 'A new direct member and introduced member verify each other after the phone closes'
+        const roster = page => page.evaluate(async () => {
+          const view = JSON.parse(await client.webLinkedLibraries())
+          return { recent: view.recent, reachable: view.reachable }
+        })
+        await until(async () => {
+          const [left, right] = await Promise.all([roster(b),roster(c)])
+          return left.recent > 0 && right.recent > 0 && left.reachable > 0 && right.reachable > 0
+        }, 95000)
+        const now = await owner({action:'status'})
+        assert.equal(now.peers.length, 2)
+        assert(now.recentlyContacted >= 2)
+        console.log('Two separately linked devices mutually verified through the shared library with the original phone closed')
+      }
+      if (env.BLUEFIN_TEST_STORAGE) await storageTest(b,c)
+      await c.context().close()
+      stage = 'Shared library persisted under the introduced browser passkey'
+      await until(() => db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n >= 2,40000)
+      await freshSession(b,1)
+      checkGrants(3)
+      console.log('Existing, introduced and newly paired devices received access. The introduced browser restored by passkey alone.')
+    }
+  } else if (env.BLUEFIN_TEST_WITHDRAW === '1') {
     stage = 'Withdraw B from A after reload'
     await b.context().close()
     await a.setViewportSize({width:390,height:844})
@@ -518,6 +967,7 @@ try {
     assert.deepEqual(failures, [])
     console.log('Three device keys, one account, two consumed approvals. C stayed signed out after reload.')
   }
+  }
 } catch (error) {
   // Only aggregate counters. No identifiers, source names, keys or invitation data.
   for (const context of browser?.contexts() ?? []) {
@@ -546,12 +996,15 @@ try {
   db?.close()
   if (server?.pid && server.exitCode === null && !server.signalCode) {
     const done = once(server, 'exit')
-    const kill = setTimeout(() => server.kill('SIGKILL'), 15000)
+    const kill = setTimeout(() => server.kill('SIGKILL'), 60000)
     if (token) await admin('POST', '/System/Shutdown', undefined, 204).catch(() => server.kill())
     else server.kill()
-    const [code] = await done
+    const [code, signal] = await done
     clearTimeout(kill)
-    if (code !== 0) process.exitCode = 1
+    if (code !== 0) {
+      console.error('Fixture shutdown failed', {code, signal})
+      process.exitCode = 1
+    }
   }
   rmSync(root, { recursive: true, force: true })
 }

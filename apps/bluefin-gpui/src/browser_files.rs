@@ -1,14 +1,40 @@
-//! In-memory media picked by the user. The browser retains the file handles.
+//! User-selected media, with an optional encrypted copy in this browser.
 use super::{Bluefin, Context, Shelf, Tile, catalog::Action, instance};
 use wasm_bindgen::prelude::*;
 
 pub const SOURCE: &str = "browser-files";
+pub const CARD: &str = "library-card";
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = bluefinOpenLibraries)]
+    fn open_libraries(focus: &str) -> Result<js_sys::Promise, JsValue>;
+    #[wasm_bindgen(js_name = bluefinLibraryRows)]
+    fn library_rows() -> String;
+    #[wasm_bindgen(js_name = bluefinLibrarySummary)]
+    pub fn library_summary() -> String;
+}
+
 #[wasm_bindgen(module = "/site/files.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = readInvitation)]
     pub async fn read_invitation() -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = readTextFile)]
+    pub async fn read_text_file(id: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = filesRevision)]
+    fn files_revision() -> u32;
+    #[wasm_bindgen(js_name = fileRows)]
+    fn file_rows() -> String;
+    #[wasm_bindgen(catch, js_name = restoreFiles)]
+    fn restore_files() -> Result<js_sys::Promise, JsValue>;
+    #[wasm_bindgen(js_name = requestSettings)]
+    pub fn request_settings();
+    #[wasm_bindgen(js_name = setStorageHost)]
+    fn set_storage_host(handler:JsValue,scope:&str);
+    #[wasm_bindgen(catch, js_name = storageSettings)]
+    fn storage_settings() -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(catch, js_name = chooseFiles)]
-    fn choose_files() -> Result<js_sys::Promise, JsValue>;
+    fn choose_files(x: f32, y: f32) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(catch, js_name = openFile)]
     pub fn open_file(id: &str) -> Result<String, JsValue>;
     #[wasm_bindgen(js_name = releaseFile)]
@@ -18,13 +44,21 @@ extern "C" {
 #[derive(Default)]
 pub struct Files {
     pub rows: Vec<Tile>,
+    pub loans: Vec<Tile>,
+    cards: Option<instance::Job<()>>,
+    deadline_tick: bool,
     pending: Option<instance::Job<Vec<Tile>>>,
+    revision: u32,
+    restored: bool,
+    navigating: bool,
 }
 
-type Selected = (String, String, bool, bool, String);
+type Selected = (String, String, bool, bool, String, bool);
 impl From<Selected> for Tile {
-    fn from((id, title, audio, book, resume): Selected) -> Self {
-        let (shelf, category, kind) = if book {
+    fn from((id, title, audio, book, resume, text): Selected) -> Self {
+        let (shelf, category, kind) = if text {
+            (Shelf::Books, "Books", "book")
+        } else if book {
             (Shelf::Audiobooks, "Audiobooks", "audiobook")
         } else if audio {
             (Shelf::Music, "Audio", "audio")
@@ -37,33 +71,104 @@ impl From<Selected> for Tile {
             title,
             credit: String::new(),
             subtitle: "On this device".into(),
-            description: "Available until you lock or reload this tab.".into(),
+            description: "Manage local copies in Settings › Sources › Storage.".into(),
             source: SOURCE.into(),
             source_title: "On this device".into(),
             source_url: String::new(),
             category: category.into(),
             parent: None,
-            action: Action::Play,
+            action: if text { Action::Read } else { Action::Play },
             shelf,
             plan: serde_json::json!({"item":{"kind":kind},"resumeKey":resume}),
             countries: vec![],
         }
     }
 }
+// Only display metadata crosses into the catalog. Provider links, identifiers
+// and credentials never become playback plans or history entries.
+type Loan = (String, String, String, String, String, String);
+fn loan_tile((id, title, category, library, service, status): Loan) -> Tile {
+    let shelf = match category.as_str() {
+        "Movies" => Shelf::Movies,
+        "TV Shows" => Shelf::Series,
+        "Music" => Shelf::Music,
+        "Audiobooks" => Shelf::Audiobooks,
+        "Books" | "Comics" | "Magazines" | "Newspapers" => Shelf::Books,
+        _ => Shelf::Collections,
+    };
+    Tile {
+        id,
+        title,
+        shelf,
+        category,
+        source: CARD.into(),
+        source_title: library,
+        credit: service,
+        subtitle: status,
+        description: "Open Library cards to manage this item at your library.".into(),
+        action: Action::Open,
+        source_url: String::new(),
+        parent: None,
+        preview: None,
+        countries: vec![],
+        plan: serde_json::Value::Null,
+    }
+}
+
 impl Bluefin {
+    pub fn library_cards(&mut self, focus: &str) {
+        if self.files.cards.is_some() {
+            return;
+        }
+        let Ok(promise) = open_libraries(focus) else {
+            self.error = "Library cards could not be opened.".into();
+            return;
+        };
+        self.files.cards = Some(instance::run(async move {
+            wasm_bindgen_futures::JsFuture::from(promise)
+                .await
+                .map(|_| ())
+                .map_err(|_| "Library cards could not be read.".into())
+        }));
+        self.data_pending = true;
+    }
+
     pub fn add_files(&mut self) {
+        self.add_files_at(gpui::point(gpui::px(32.), gpui::px(32.)));
+    }
+    pub fn add_files_at(&mut self, point: gpui::Point<gpui::Pixels>) {
         if self.files.pending.is_some() {
             return;
         }
         // Open the picker during the original event for browsers requiring activation.
-        let Ok(promise) = choose_files() else {
+        let Ok(promise) = choose_files(point.x.into(), point.y.into()) else {
             self.error = "This browser could not open the file picker.".into();
             return;
         };
+        self.load_files(promise, true);
+    }
+    pub(super) fn bind_storage_host(session: Option<&bluefin_universal::protocol::Session>) {
+        use bluefin_universal::mesh;
+        if let Some(s)=session.filter(|s|mesh::is_mesh(&s.token)){
+            set_storage_host(mesh::library_return::storage_handler(s.token.clone()), &mesh::library_return::storage_scope(&s.token));
+        }else{set_storage_host(JsValue::NULL,"");}
+    }
+    pub fn browser_storage(&mut self) {
+        if self.files.pending.is_some() {
+            self.error = "Finish the current import first.".into();
+            return;
+        }
+        match storage_settings() {
+            Ok(promise) => self.load_files(promise, false),
+            Err(_) => self.error = "Browser storage unavailable.".into(),
+        }
+    }
+    fn load_files(&mut self, promise: js_sys::Promise, navigate: bool) {
+        self.files.navigating = navigate;
         self.files.pending = Some(instance::run(async move {
             let value = wasm_bindgen_futures::JsFuture::from(promise)
                 .await
-                .map_err(|_| "Choose an audio or video format supported by this browser.")?;
+                .map_err(|_| "Choose supported audio, video or a UTF-8 text file up to 12 MiB.")?;
             let selected: Vec<Selected> =
                 serde_json::from_str(&value.as_string().ok_or("No files selected.")?)
                     .map_err(|_| "The selected files could not be read.")?;
@@ -72,6 +177,54 @@ impl Bluefin {
         self.data_pending = true;
     }
     pub fn files_tick(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.files.cards.as_mut() {
+            job.notify_on_completion(cx);
+            if let Some(result) = job.poll() {
+                self.files.cards = None;
+                if let Err(message) = result {
+                    self.error = message;
+                }
+                self.changed(cx);
+            }
+        }
+        let updates = library_rows();
+        if !updates.is_empty()
+            && let Ok(rows) = serde_json::from_str::<Vec<Loan>>(&updates)
+        {
+            self.files.loans = rows.into_iter().map(loan_tile).collect();
+            self.changed(cx);
+        }
+        // Refresh visible deadline labels even when the user leaves the shelf
+        // idle. This runs locally and never triggers a provider request.
+        if !self.files.loans.is_empty() && !self.files.deadline_tick {
+            self.files.deadline_tick = true;
+            let timer = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(60));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |ui, cx| {
+                    ui.files.deadline_tick = false;
+                    if !ui.files.loans.is_empty() {
+                        ui.changed(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        if self.files.pending.is_none() && self.files.revision != files_revision() {
+            self.files.revision = files_revision();
+            if let Ok(rows) = serde_json::from_str::<Vec<Selected>>(&file_rows()) {
+                self.files.rows = rows.into_iter().map(Tile::from).collect();
+                self.changed(cx);
+            }
+        }
+        if !self.files.restored && self.files.pending.is_none() {
+            self.files.restored = true;
+            if let Ok(promise) = restore_files() {
+                self.load_files(promise, false);
+            }
+        }
         let Some(job) = self.files.pending.as_mut() else {
             return;
         };
@@ -79,6 +232,10 @@ impl Bluefin {
         let Some(result) = job.poll() else { return };
         self.files.pending = None;
         match result {
+            Ok(rows) if !self.files.navigating => {
+                self.files.rows = rows;
+                self.changed(cx);
+            }
             Ok(rows) if !rows.is_empty() => {
                 for row in rows.into_iter().rev() {
                     self.files.rows.retain(|t| t.id != row.id);

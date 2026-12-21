@@ -38,6 +38,8 @@ fn layout() -> &'static str {
             "view": section("id=\"room-view\"", "id=\"room-lighting\""),
             "lighting": section("id=\"room-lighting\"", "id=\"room-volume\""),
             "rooms": catalog::TV_ORDER,
+            "fixtures": (0..6).map(super::geometry::fixtures::names).collect::<Vec<_>>(),
+            "interiors": (0..catalog::TELEVISIONS.len()).map(catalog::television_room).collect::<Vec<_>>(),
             "previewWidth": ui::PREVIEW_WIDTH, "previewHeight": ui::PREVIEW_HEIGHT,
             "height": ui::BAR_HEIGHT, "maxWidth": ui::BAR_LIMIT, "clearance": ui::NAV_CLEARANCE,
             "hues": ui::HUES.len()
@@ -61,19 +63,22 @@ fn web_and_native_controls_share_the_room_templates() {
     for (group, expected) in [
         ("outputs", "pip airplay party mic"),
         ("transport", "cc rewind play forward expand"),
-        ("toolbar", "picture lighting collapse view native"),
+        ("toolbar", "picture lighting collapse remote view native"),
         (
             "view",
-            "raster spin lines curve far home skyline near zoom-tv walk vr ar",
+            "spin lines curve far home skyline near zoom-tv receiver walk explore vr ar",
         ),
-        ("lighting", "power fade dim bright color auto"),
+        (
+            "lighting",
+            "fade bulb-reset bulb-edit bulb-cancel bulb-delete bulb-save",
+        ),
     ] {
         assert_eq!(
             value[group],
             serde_json::json!(expected.split_whitespace().collect::<Vec<_>>())
         );
     }
-    let mut order = catalog::TV_ORDER;
+    let mut order = catalog::TV_ORDER.map(catalog::television_room);
     order.sort_unstable();
-    assert_eq!(order, std::array::from_fn(|i| i));
+    assert_eq!(order, [0, 2, 3, 4, 5]);
 }

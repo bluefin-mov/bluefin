@@ -29,9 +29,14 @@ use tokio::{
 #[path = "library_neighbors.rs"]
 mod neighbors;
 pub use neighbors::Neighborhood;
+#[path = "library_forward.rs"]
+pub(super) mod forward;
+pub use forward::LibraryNetwork;
 
 struct State {
     neighbors: neighbors::Neighbors,
+    transit: Vec<LibraryRoute>,
+    forwarding: forward::Routing,
     own: Peer,
     peers: Vec<Peer>,
     routes: Vec<LibraryRoute>,
@@ -305,6 +310,8 @@ impl LibraryLinkHost {
             available: vec![],
             available_acknowledged: vec![],
             neighbors: Default::default(),
+            transit: Vec::new(),
+            forwarding: Default::default(),
         };
         if let Err(error) = state.configure(peers, routes) {
             endpoint.close().await;
@@ -552,6 +559,7 @@ pub async fn exchange_in_network(
                 return Err(Error::InvalidMessage);
             }
             if let Some(network) = network.filter(|n| n.enabled(peer)) {
+                network.learn_route(peer, address.clone());
                 let _ = timeout(
                     Duration::from_secs(1),
                     network.exchange(&mut connection, peer),
@@ -609,10 +617,15 @@ async fn serve(endpoint: PqcEndpoint, state: Arc<Mutex<State>>) {
                     continue;
                 }
                 let state = state.clone();
+                let endpoint = endpoint.clone();
                 tasks.spawn(async move {
                     if let Ok(mut connection) = incoming.authenticate().await {
-                        let _ =
-                            timeout(Duration::from_secs(35), accept(&mut connection, &state)).await;
+                        if let Ok(Ok(Some((peer, id)))) =
+                            timeout(Duration::from_secs(35), accept(&mut connection, &state)).await
+                        {
+                            let _ =
+                                forward::carry(&mut connection, &endpoint, &state, peer, id).await;
+                        }
                         connection.close().await;
                     }
                 });
@@ -621,7 +634,10 @@ async fn serve(endpoint: PqcEndpoint, state: Arc<Mutex<State>>) {
     }
     tasks.shutdown().await;
 }
-async fn accept(connection: &mut PqcConnection, state: &Mutex<State>) -> Result<()> {
+async fn accept(
+    connection: &mut PqcConnection,
+    state: &Mutex<State>,
+) -> Result<Option<(Peer, forward::Request)>> {
     let peer = Peer {
         endpoint_id: *connection.outer.remote_id().as_bytes(),
         certificate_sha256: connection
@@ -629,20 +645,25 @@ async fn accept(connection: &mut PqcConnection, state: &Mutex<State>) -> Result<
             .ok_or(Error::Authentication)?
             .certificate_sha256(),
     };
+    let frame = connection.receive_frame().await?;
+    if let Some(id) = forward::target(&frame) {
+        return Ok(Some((peer, id)));
+    }
     if !state
         .lock()
         .map_err(|_| Error::Closed)?
         .peers
         .contains(&peer)
     {
-        return timeout(
+        timeout(
             Duration::from_secs(2),
-            neighbors::presence(connection, state, peer),
+            neighbors::presence(connection, state, peer, &frame),
         )
         .await
-        .map_err(|_| Error::Timeout)?;
+        .map_err(|_| Error::Timeout)??;
+        return Ok(None);
     }
-    let request: Exchange = connection.receive().await?;
+    let request: Exchange = crate::protocol::decode(&frame)?;
     let reply = state
         .lock()
         .map_err(|_| Error::Closed)?
@@ -654,7 +675,7 @@ async fn accept(connection: &mut PqcConnection, state: &Mutex<State>) -> Result<
         neighbors::receipt(connection, state, peer),
     )
     .await;
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -689,6 +710,8 @@ mod tests {
             available: vec![],
             available_acknowledged: vec![],
             neighbors: Default::default(),
+            transit: Vec::new(),
+            forwarding: Default::default(),
         }
     }
     #[test]

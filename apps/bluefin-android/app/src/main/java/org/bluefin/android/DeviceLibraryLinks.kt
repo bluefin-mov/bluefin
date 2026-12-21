@@ -17,6 +17,20 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal fun normalizeLibraryShortCode(raw: String): String? = normalizeConnectCode(raw, 8, 32)
+internal fun normalizeDeviceLocator(raw: String): String? = normalizeConnectCode(raw, 6, 32)
+
+internal fun deviceCodeEntry(raw: String, previous: String): String {
+    val value = raw.trim()
+    val pasted = raw.length > previous.length + 1
+    if (pasted && (value.startsWith("MC1-") || value.startsWith("bluefin://connect/") ||
+            value.startsWith("https://bluefin.mov/#bluefin-connect=") || normalizeDeviceLinkManualCode(value) != null ||
+            normalizeLibraryShortCode(value) != null)) return value
+    val symbols = value.filter { it.code < 128 && it.isLetterOrDigit() }.uppercase()
+    if (symbols.length > 6) return if (pasted) "" else previous
+    if (pasted && value.any { it.code >= 128 || (!it.isLetterOrDigit() && it != '-' && !it.isWhitespace()) }) return ""
+    return symbols.chunked(3).joinToString("-")
+}
+
 internal fun normalizeDeviceLinkManualCode(raw: String): String? = normalizeConnectCode(raw, 26, 64)
 
 private fun normalizeConnectCode(raw: String, symbols: Int, limit: Int): String? {
@@ -387,6 +401,9 @@ internal class DeviceLibraryLinks(
             publishOffer(journal, pairing, owner, route)
             port.call("meshLibraryLinkListen", JSONObject().put("pairingSeed", pairing.seed)
                 .put("confirmedPeers", JSONArray(pairing.peers.map { it.json() }))
+                // Local forwarding destinations only. They are never advertised as offers.
+                .put("routingLibraries", JSONArray(knownLibraries.map { it.second }
+                    .distinctBy { it.getString("routeId") }.take(16)))
                 .put("peers", JSONArray(pairing.libraryPeers.map { it.json() })).put("offers", offers))
             val status = port.call("meshLibraryLinkStatus", JSONObject().put("pairingSeed", pairing.seed))
             val availableNotices = status.optJSONArray("available") ?: JSONArray()

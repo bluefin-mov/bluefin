@@ -101,6 +101,7 @@ fn page(show: &Listing, mut entries: Vec<serde_json::Value>) -> Result<Vec<Episo
     );
     show.episodes(&serde_json::json!({"results":entries}))
 }
+#[cfg(not(all(target_family="wasm",feature="static-site")))]
 fn cached(show: &Listing) -> Result<Vec<Episode>, String> {
     type Feed = Vec<(String, String, String, u64)>;
     let mut feeds: std::collections::BTreeMap<u64, Feed> =
@@ -124,7 +125,10 @@ pub(super) async fn load(show: Listing) -> Result<Vec<Episode>, String> {
     {
         return Ok(rows);
     }
-    cached(&show)
+    #[cfg(all(target_family="wasm",feature="static-site"))]
+    { super::open_feeds::episodes(&show) }
+    #[cfg(not(all(target_family="wasm",feature="static-site")))]
+    { cached(&show) }
 }
 
 #[test]

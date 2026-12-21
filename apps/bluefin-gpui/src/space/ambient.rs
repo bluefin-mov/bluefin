@@ -24,7 +24,7 @@ pub(crate) fn uniforms(
         local[..8].copy_from_slice(&daylight);
         local[9] = -1.;
         local[11] = 0.0045;
-        local[28..32].fill(1.);
+        geometry::sky::local_sun(&mut local, now);
         local[40..43].fill(1.);
         local[43] = local[5];
         local[68..72].fill(1.);

@@ -29,6 +29,7 @@ try {
   await cdp.send('WebAuthn.addVirtualAuthenticator',{options:{protocol:'ctap2',ctap2Version:'ctap2_1',
     transport:'internal',hasResidentKey:true,hasUserVerification:true,isUserVerified:true,
     automaticPresenceSimulation:true,hasPrf:true,hasHmacSecret:true}})
+  const resumed = []
   let downloads = 0, unexpected = 0, errors = 0
   page.on('pageerror', () => errors++)
   await ctx.route('**/*', async route => {
@@ -42,16 +43,24 @@ try {
       return route.abort()
     }
     if (path.endsWith('.wasm.bin')) downloads++
+    const part = path.match(/\/player\.(\d+)\.bin$/)
+    if (part) resumed.push(Number(part[1]))
     return route.fulfill({path:join(site,path),headers,contentType:types[extname(path)] || 'application/octet-stream'})
   })
   await page.addInitScript(() => {
     const fault = () => sessionStorage.getItem('qa-fault')
     if (fault() === 'hold') {
-      const compile = WebAssembly.compileStreaming
-      WebAssembly.compileStreaming = async response => {
-        const module = await compile(response)
-        window.compiled = true
-        return module
+      const post = Worker.prototype.postMessage
+      Worker.prototype.postMessage = function (...args) {
+        this.addEventListener('message', ({data}) => {
+          if (data instanceof WebAssembly.Module) window.preparedModule = data
+        })
+        return post.apply(this, args)
+      }
+      const instantiate = WebAssembly.instantiate
+      WebAssembly.instantiate = function (module, imports) {
+        window.usedWarmModule = module === window.preparedModule
+        return instantiate.call(this, module, imports)
       }
       const verify = navigator.credentials.get.bind(navigator.credentials)
       navigator.credentials.get = async options => {
@@ -76,7 +85,10 @@ try {
       data[7] ^= 1 // gzip metadata change is harmless to decode, must fail the pinned hash
       return new Response(data)
     }
-    if (fault() === 'compiler') WebAssembly.compileStreaming = () => new Promise(() => {})
+    if (fault() === 'compiler') {
+      window.Worker = class { constructor() { throw Error('Worker unavailable') } }
+      WebAssembly.compileStreaming = () => new Promise(() => {})
+    }
     if (fault() === 'storage') Object.defineProperty(window,'caches',{get(){throw Error('Blocked')}})
     if (fault() === 'graphics') WebAssembly.instantiate = () => new Promise(() => {})
   })
@@ -97,25 +109,34 @@ try {
   assert.equal(downloads,0)
   await open('interrupt')
   await page.waitForFunction(() => document.querySelector('#load-progress')?.value === 50)
+  await page.waitForFunction(() => /[1-9][0-9.]* (?:KB|MB)\/s/.test(document.querySelector('#unlock')?.textContent))
+  await page.waitForFunction(() => /· 0 B\/s/.test(document.querySelector('#unlock')?.textContent))
   if (process.env.BLUEFIN_QA_CAPTURE) await page.screenshot({path:join(process.env.BLUEFIN_QA_CAPTURE,'loading.png')})
   await ready()
-  assert.equal(downloads,2)
+  assert.equal(downloads,1)
   await page.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.qa', 'retained'))
   await page.waitForTimeout(250)
-  console.log('Stalled body retried with real progress and one passkey')
+  assert(resumed.length && Math.min(...resumed) > 0, 'A stalled download fetched the beginning twice')
+  assert.equal(resumed.length,new Set(resumed).size,'A recovery block was downloaded twice')
+  console.log('Stalled body resumed with one full request and',resumed.length,'remaining blocks')
   await page.evaluate(() => sessionStorage.setItem('qa-fault','hold'))
   await page.reload()
+  await page.waitForFunction(() => window.preparedModule instanceof WebAssembly.Module)
+  assert(await page.evaluate(() => !window.usedWarmModule && !window.bluefinPreferences &&
+    !window.bluefinConnectStorage && !document.querySelector('canvas') && !!document.querySelector('#gate')))
+  assert.equal(downloads,1)
   await page.locator('#unlock').click()
-  await page.waitForFunction(() => window.compiled && window.confirmPasskey)
+  await page.waitForFunction(() => window.confirmPasskey)
   assert(await page.evaluate(() => !window.bluefinPreferences && !window.bluefinConnectStorage &&
     !document.querySelector('canvas') && !!document.querySelector('#gate')))
   await page.evaluate(() => window.confirmPasskey())
   await ready()
-  assert.equal(downloads,2)
-  console.log('Prepared the public module during verification without opening a profile or starting GPUI')
+  assert(await page.evaluate(() => window.usedWarmModule))
+  assert.equal(downloads,1)
+  console.log('Cached player compiled before the tap and reused only after verification')
   await open('compiler')
   await ready()
-  assert.equal(downloads,2)
+  assert.equal(downloads,1)
   console.log('Warm launch without a second network transfer, streaming compiler stall recovered')
   await page.evaluate(async name => {
     const store = await caches.open(name)
@@ -131,22 +152,22 @@ try {
   assert(before)
   await open('corrupt')
   await page.getByRole('button',{name:'Try again'}).waitFor()
-  assert.equal(downloads,4)
+  assert.equal(downloads,3)
   assert.equal(await page.locator('canvas').count(),0)
   assert(await page.evaluate(old => localStorage.getItem('bluefin.browser.v1') === old, before), 'Failed startup modified profile')
   await page.evaluate(() => sessionStorage.removeItem('qa-fault'))
   await page.getByRole('button',{name:'Try again'}).click()
   await ready()
-  assert.equal(downloads,5)
+  assert.equal(downloads,4)
   console.log('Corrupt cache and responses rejected before execution, retry kept encrypted profile')
   await open('storage')
   await ready()
-  assert.equal(downloads,6)
+  assert.equal(downloads,5)
   console.log('Cache unavailable, loaded from verified download')
   await page.waitForTimeout(250)
   await open('storage')
   await ready()
-  assert.equal(downloads,6, 'The verified public fallback must survive a reload without CacheStorage')
+  assert.equal(downloads,5, 'The verified public fallback must survive a reload without CacheStorage')
   await open('graphics')
   await page.getByRole('button',{name:'Reload',exact:true}).waitFor()
   assert.match(await page.locator('#notice').innerText(),/graphics/)
@@ -155,6 +176,10 @@ try {
   await page.locator('#unlock').click()
   await ready()
   assert(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.qa') === 'retained'))
+  // Home can still be requesting catalogue rows when the last frame
+  // arrives. Stop new requests and drain those callbacks before closing.
+  await ctx.setOffline(true)
+  await ctx.unrouteAll({behavior:'wait'})
   assert.equal(unexpected,0)
   assert.deepEqual(beforeUnlock, [])
   assert.equal(errors,0)

@@ -7,6 +7,11 @@ pub(crate) struct Images {
 }
 
 pub(crate) fn featured(tile: &Tile) -> Option<Images> {
+    // The public starter uses the credited publisher art in the package,
+    // including on detail pages. No separate commercial artwork feed.
+    if cfg!(all(target_family = "wasm", feature = "static-site")) {
+        return None;
+    }
     let key = tile.parent.as_deref().unwrap_or(&tile.id);
     let (logo, still) = match (tile.source.as_str(), key) {
         // TMDB movie 10378

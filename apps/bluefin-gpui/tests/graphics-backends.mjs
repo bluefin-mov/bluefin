@@ -18,17 +18,26 @@ function instrument(mode) {
   // Mobile browsers can deliver visible display callbacks while the
   // document itself lacks focus. This must not apply a second frame cap.
   if (mode === 'normal') Object.defineProperty(Document.prototype, 'hasFocus', {value: () => false})
-  const stats = window.graphics = { contexts: [], devices: [], bindings: 0, lenses: 0, diffusions: 0, largestLens: 0, largestFilter: 0, submits: 0, paints: 0, copies: 0, caveat: false }
+  const stats = window.graphics = { contexts: [], adapters: [], devices: [], bindings: 0, textures: 0, lenses: 0, diffusions: 0, largestLens: 0, largestFilter: 0, submits: 0, paints: 0, copies: 0, caveat: false }
   let pendingLenses = 0
   const hook = (object, method, handler) => {
     const original = object[method]
     object[method] = function (...args) { return handler(original.bind(this), args, this) }
   }
   Object.defineProperty(GPUAdapterInfo.prototype, 'isFallbackAdapter', { get: () => mode === 'software' })
-  hook(GPU.prototype, 'requestAdapter', (run, args) => {
+  if (mode === 'missing') Object.defineProperty(navigator, 'gpu', {value: undefined})
+  hook(GPU.prototype, 'requestAdapter', async (run, args) => {
+    const level = args[0]?.featureLevel ?? 'core'
+    stats.adapters.push(level)
+    if (level === 'core' && mode === 'compat') return null
+    if (level === 'core' && mode === 'restricted') throw new TypeError('Core unavailable')
     if (mode === 'absent' || mode === 'webgl') return Promise.resolve(null)
     if (mode === 'stalled') return new Promise(() => {})
-    return run(...args)
+    const adapter = await run(...args)
+    if (mode === 'restricted' && adapter) {
+      Object.defineProperty(adapter.limits, 'maxStorageBuffersInVertexStage', {value: 0})
+    }
+    return adapter
   })
   hook(GPUAdapter.prototype, 'requestDevice', (run, [desc]) => {
     stats.devices.push({ features: [...desc.requiredFeatures], limits: { ...desc.requiredLimits } })
@@ -40,12 +49,15 @@ function instrument(mode) {
     })
   })
   hook(GPUDevice.prototype, 'createBindGroup', (run, [desc]) => {
-    if (desc.label === 'instance_bind_group') stats.bindings++
+    if (desc.label === 'instance_bind_group') {
+      stats.bindings++
+      if (desc.entries[0].resource instanceof GPUTextureView) stats.textures++
+    }
     return run(desc)
   })
   hook(GPUDevice.prototype, 'popErrorScope', async (run, args) => {
     const error = await run(...args)
-    return mode === 'validation' ? new GPUValidationError('Test validation failure') : error
+    return (mode === 'validation' || (mode === 'vertex' && stats.bindings === 1)) ? new GPUValidationError('Test validation failure') : error
   })
   if (mode === 'normal') {
     const frame = window.requestAnimationFrame.bind(window)
@@ -71,7 +83,20 @@ function instrument(mode) {
     }
     return run(...args)
   })
+  // Budget upload volume, independent of the GPU or the test runner's speed.
+  stats.firstMaskPixels = 0
+  hook(GPUQueue.prototype, 'writeTexture', (run, args) => {
+    if (!stats.submits && args[0].texture.format === 'r8unorm') {
+      const size = args[3]
+      stats.firstMaskPixels += (size.width ?? size[0]) * (size.height ?? size[1])
+    }
+    return run(...args)
+  })
   hook(GPUQueue.prototype, 'submit', (run, args) => {
+    if (!stats.submits) {
+      const canvas = document.querySelector('body > canvas')
+      stats.firstFrame = [canvas.width, canvas.height, pendingLenses]
+    }
     stats.submits++
     stats.maxLenses = Math.max(stats.maxLenses || 0, pendingLenses)
     pendingLenses = 0
@@ -143,6 +168,11 @@ async function check(mode) {
     if (mode === 'normal') await page.waitForFunction(() => window.graphics.lenses > 0)
     const stats = await page.evaluate(() => window.graphics)
     if (mode === 'normal') {
+      assert.deepEqual(stats.firstFrame, [390 * 2, 720 * 2, 2],
+        'Home and its controls should draw on the first submission at the correct backing size')
+      const pixels = stats.firstFrame[0] * stats.firstFrame[1]
+      assert(stats.firstMaskPixels > 0 && stats.firstMaskPixels <= pixels * 2,
+        `Home uploaded ${stats.firstMaskPixels} mask pixels for ${pixels} screen pixels`)
       assert.equal(stats.largestLens, 370 * 62 * 4, 'Copy only the navigation backdrop at 2×')
       assert.equal(stats.diffusions, stats.lenses, 'Filter each resting backdrop once before bending it')
       assert.equal(stats.largestFilter, Math.ceil(370 * 2 / 6) * Math.ceil(62 * 2 / 6),
@@ -150,21 +180,26 @@ async function check(mode) {
       assert.equal(stats.maxLenses, 2,
         'The header and bottom bar each need a single lens, including at rest')
     }
-    const gpu = ['normal', 'retry', 'lost'].includes(mode)
+    const gpu = ['normal', 'compat', 'restricted', 'vertex', 'retry', 'lost'].includes(mode)
     assert.deepEqual(errors, [])
     assert.equal(stats.submits > 0, gpu)
     assert.equal(stats.paints > 0, !gpu && mode !== 'webgl')
     assert.equal(stats.copies > 0, mode === 'webgl', 'WebGL2 must sample the navigation backdrop')
     assert.equal(stats.caveat, !gpu)
-    assert.equal(stats.devices.length, { normal: 1, retry: 2, validation: 1, rejected: 2, lost: 1 }[mode] ?? 0)
+    assert.equal(stats.devices.length, { normal: 1, compat: 1, restricted: 1, vertex: 1, retry: 2, validation: 1, rejected: 2, lost: 1 }[mode] ?? 0)
     if (stats.devices.length) assert.equal(stats.contexts[0], 'webgpu')
+    if (['compat', 'restricted', 'software', 'webgl', 'absent'].includes(mode))
+      assert.deepEqual(stats.adapters, ['core', 'compatibility'])
+    if (mode === 'missing') assert.deepEqual(stats.adapters, [])
     if (gpu) {
-      assert.equal(stats.bindings, 1)
+      if (mode === 'normal') assert.deepEqual(stats.adapters, ['core'])
+      assert.equal(stats.bindings, mode === 'vertex' ? 2 : 1)
+      assert.equal(stats.textures, ['compat', 'restricted', 'retry', 'vertex'].includes(mode) ? 1 : 0)
       assert.equal(stats.preferred, true)
       assert(!stats.contexts.includes('webgl2'))
       const desc = stats.devices.at(-1)
       assert.deepEqual(desc.features, [])
-      assert.equal(desc.limits.maxStorageBuffersPerShaderStage, 1)
+      assert.equal(desc.limits.maxStorageBuffersPerShaderStage, ['restricted', 'retry'].includes(mode) ? 0 : 1)
       assert.equal(desc.limits.maxComputeInvocationsPerWorkgroup, 0)
       if (mode === 'retry') assert(desc.limits.maxTextureDimension2D <= 8192)
     }
@@ -172,6 +207,9 @@ async function check(mode) {
     assert.equal(await canvas.count(), 1)
     await page.waitForFunction(() => document.querySelector('body > canvas')?.width === 780)
     if (mode === 'normal') {
+      // Allow the short public shelf to scroll for the gesture tests.
+      await page.setViewportSize({width:390,height:490})
+      await page.waitForFunction(() => document.querySelector("body > canvas")?.height === 980)
       // Queue the next input before each draw. An invalidation consumed
       // by the current frame must not strand the following input until
       // the frame after next. Include coalesced moves and a direction change.
@@ -184,20 +222,20 @@ async function check(mode) {
         const samples = []
         const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
         await frame()
-        send('down', 560)
+        send('down', 360)
         await new Promise(done => {
           let i = 0
           function move() {
             samples.push(window.graphics.submits)
             if (++i > 14) return done()
             requestAnimationFrame(move)
-            const y = 560 - Math.min(i, 16 - i) * 14
+            const y = 360 - Math.min(i, 16 - i) * 14
             send('move', y + (i > 8 ? -4.25 : 4.25))
             send('move', y)
           }
           requestAnimationFrame(move)
         })
-        send('cancel', 532)
+        send('cancel', 332)
         for (let i = 0; i < 3; i++) await frame()
         const stopped = window.graphics.submits
         for (let i = 0; i < 4; i++) await frame()
@@ -214,7 +252,7 @@ async function check(mode) {
           if (frames.length > 10) return done(frames)
           requestAnimationFrame(step)
           canvas.dispatchEvent(new WheelEvent('wheel', {
-            bubbles: true, cancelable: true, clientX: 148, clientY: 555, deltaY: 4.5
+            bubbles: true, cancelable: true, clientX: 148, clientY: 355, deltaY: 4.5
           }))
         }
         requestAnimationFrame(step)
@@ -231,7 +269,7 @@ async function check(mode) {
         const send = (type, i) => {
           const event = new PointerEvent('pointer' + type, {
             pointerType: 'touch', pointerId: 3, isPrimary: true, bubbles: true,
-            cancelable: true, clientX: 148, clientY: 555 - i * 16, button: 0, buttons: type === 'up' ? 0 : 1
+            cancelable: true, clientX: 148, clientY: 355 - i * 16, button: 0, buttons: type === 'up' ? 0 : 1
           })
           Object.defineProperty(event, 'timeStamp', { value: end - (6 - i) * 14 })
           canvas.dispatchEvent(event)
@@ -242,7 +280,7 @@ async function check(mode) {
         window.heldFrame = performance.now()
         for (let i = 0; i < 3; i++) await frame()
       })
-      const clip = { x: 20, y: 315, width: 300, height: 235 }
+      const clip = { x: 20, y: 165, width: 300, height: 235 }
       const held = await page.screenshot({ clip })
       await page.waitForTimeout(100)
       assert(held.equals(await page.screenshot({ clip })), 'Late callbacks must not move a held frame')
@@ -276,7 +314,7 @@ async function check(mode) {
     await page.waitForFunction(before => window.graphics.submits + window.graphics.paints + window.graphics.copies > before,
       beforeResize)
     assert.deepEqual(errors, [])
-    if (gpu) assert.equal(await page.evaluate(() => window.graphics.bindings), mode === 'lost' ? 2 : 1)
+    if (gpu) assert.equal(await page.evaluate(() => window.graphics.bindings), ['lost', 'vertex'].includes(mode) ? 2 : 1)
     console.log(mode, 'passed', [...new Set(stats.contexts)].join(' → '))
   } catch (error) {
     console.error(mode, errors, await page.evaluate(() => window.graphics))
@@ -287,7 +325,7 @@ async function check(mode) {
 }
 
 try {
-  for (const mode of ['normal', 'webgl', 'retry', 'lost', 'surface', 'rejected', 'validation', 'software', 'absent', 'stalled']) await check(mode)
+  for (const mode of ['normal', 'compat', 'restricted', 'vertex', 'webgl', 'missing', 'retry', 'lost', 'surface', 'rejected', 'validation', 'software', 'absent', 'stalled']) await check(mode)
 } finally {
   await browser.close()
 }

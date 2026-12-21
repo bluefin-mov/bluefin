@@ -32,17 +32,31 @@ struct RoomCamera: Equatable {
     }
 }
 
+struct RoomBulb: Equatable {
+    var brightness = 100
+    var kelvin = 0
+    var rgb: UInt32?
+    var word: UInt32 {
+        let light = rgb.map { 0x80000000 | ($0 & 0xffffff) } ?? UInt32(kelvin)
+        return light | (UInt32(100 - brightness) << 24)
+    }
+}
+
 struct RoomSettings: Equatable {
+    var lamps = RoomLayout.shared.fixtures.map { Array(repeating: RoomBulb(), count: $0.count) }
+    var interior: Int { RoomLayout.shared.interiors[kind] }
+
     var camera = RoomCamera()
     var kind: Int
     var light: Float = -1
-    var levels = Array(repeating: Float(0.65), count: RoomLayout.shared.rooms.count)
+    var levels = Array(repeating: Float(0.65), count: RoomLayout.shared.interiors.count)
     var gain: Float {
         get { levels[kind] }
         set { levels[kind] = min(1, max(0.01, newValue)) }
     }
     var autoWhite = false
     var hue: UInt32 = 0
+    var receiver = false
     var rear = false
     var walking = false
     var eye = SIMD3<Float>.zero
@@ -58,6 +72,8 @@ struct RoomSettings: Equatable {
     var lines = true
     var curve = true
     var fill = false
+    var powerOff = false
+    var remoteOpen = false
     var fit = 0
     var reduced = false
     var returning = false
@@ -73,12 +89,27 @@ private final class RoomRenderer: @unchecked Sendable {
     private let layer: CAMetalLayer
     private var attempted = false
 
-    init(_ layer: CAMetalLayer) { self.layer = layer }
+    private static let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+    private static let observePressure: Void = {
+        pressure.setEventHandler { bluefin_room_trim() }
+        pressure.resume()
+    }()
+    init(_ layer: CAMetalLayer) {
+        self.layer = layer
+        _ = Self.observePressure
+    }
     func stop() {
         work.async { [self] in
             if let renderer { bluefin_room_destroy(renderer) }
             renderer = nil
             cache = nil
+        }
+    }
+
+    func seatHit(_ u: Float, _ v: Float, done: @escaping @MainActor (Bool) -> Void) {
+        work.async { [self] in
+            let hit = renderer.map { bluefin_room_seat_hit($0, u, v) } ?? false
+            DispatchQueue.main.async { done(hit) }
         }
     }
 
@@ -120,13 +151,16 @@ struct RoomSurface: UIViewRepresentable {
     let pan: (Float, Float, Float) -> Void
     let menuOpen: Bool
     let pinch: (Float) -> Void
-    let tap: () -> Void
+    let tap: (Bool) -> Void
     let press: (UIPress.PressType, Bool, Bool) -> Void
     let capture: Bool
 
     func makeUIView(context: Context) -> Screen { Screen(self) }
     func updateUIView(_ screen: Screen, context: Context) {
         if screen.owner.settings.kind != settings.kind { screen.resetScene() }
+        if screen.owner.settings.camera != settings.camera || screen.owner.settings.eye != settings.eye {
+            screen.cameraChanged = true
+        }
         if screen.owner.settings != settings { screen.dirty = true }
         let change = screen.owner.capture != capture
         screen.owner = self
@@ -145,8 +179,13 @@ struct RoomSurface: UIViewRepresentable {
         private var output: AVPlayerItemVideoOutput?
         private var busy = false
         private var size: (UInt32, UInt32) = (0, 0)
+        private var displaySize: CGSize = .zero
         private var status: Bool?
         private var failures = 0
+        var refineAfter: CFTimeInterval?
+        var cameraChanged = false
+        private var shutdown = 0.0
+        private var powerTime = 0.0
         private var lastChange = 0.0
         private var currentKind = -1
         private var firstPlaying: CFTimeInterval?
@@ -172,7 +211,7 @@ struct RoomSurface: UIViewRepresentable {
             drag.allowedPressTypes = []
             drag.cancelsTouchesInView = false
             #else
-            addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
+            addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped(_:))))
             addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched)))
             drag.maximumNumberOfTouches = 1
             #endif
@@ -217,7 +256,18 @@ struct RoomSurface: UIViewRepresentable {
             if context.previouslyFocusedView === self { owner.press(.select, false, true) }
         }
         #else
-        @objc private func tapped() { owner.tap() }
+        @objc private func tapped(_ input: UITapGestureRecognizer) {
+            guard bounds.width > 0, bounds.height > 0, !owner.settings.walking else {
+                owner.tap(false)
+                return
+            }
+            let point = input.location(in: self)
+            let kind = owner.settings.kind
+            renderer.seatHit(Float(point.x / bounds.width), Float(point.y / bounds.height)) { [weak self] hit in
+                guard let self, self.owner.settings.kind == kind else { return }
+                self.owner.tap(hit)
+            }
+        }
         @objc private func pinched(_ input: UIPinchGestureRecognizer) {
             owner.pinch(Float(input.scale))
             input.scale = 1
@@ -272,6 +322,7 @@ struct RoomSurface: UIViewRepresentable {
                 item = native
                 firstPlaying = nil
                 size = (0, 0)
+                displaySize = .zero
                 let stream = AVPlayerItemVideoOutput(pixelBufferAttributes: [
                     kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                     kCVPixelBufferMetalCompatibilityKey as String: true,
@@ -287,6 +338,7 @@ struct RoomSurface: UIViewRepresentable {
                 output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) : nil
             if let buffer {
                 size = (UInt32(CVPixelBufferGetWidth(buffer)), UInt32(CVPixelBufferGetHeight(buffer)))
+                displaySize = CVImageBufferGetDisplaySize(buffer)
             }
             if size.0 == 0 {
                 if owner.player.timeControlStatus == .playing {
@@ -300,6 +352,21 @@ struct RoomSurface: UIViewRepresentable {
             if currentKind != options.kind { currentKind = options.kind; lastChange = link.timestamp }
             let animate = !options.reduced && link.timestamp - lastChange < 2.4
             let tick = options.kind == 10 && lastSecond != Int(link.timestamp)
+            // A paused decoder won't deliver another picture to restore full detail.
+            if cameraChanged {
+                cameraChanged = false
+                refineAfter = link.timestamp + 0.25
+            } else if let refineAfter, link.timestamp >= refineAfter {
+                self.refineAfter = nil
+                dirty = true
+            }
+            let target = options.powerOff ? 1.0 : 0.0
+            if shutdown != target {
+                let step = options.reduced ? 1.0 : min(0.06, max(0, link.timestamp - powerTime)) / 0.36
+                shutdown = target == 1 ? min(1, shutdown + step) : max(0, shutdown - step)
+                dirty = true
+            }
+            powerTime = link.timestamp
             guard buffer != nil || dirty || animate || tick else { return }
             lastSecond = Int(link.timestamp)
             dirty = false
@@ -313,6 +380,13 @@ struct RoomSurface: UIViewRepresentable {
             f.width = UInt32((bounds.width * scale).rounded())
             f.height = UInt32((bounds.height * scale).rounded())
             (f.video_w, f.video_h) = size
+            // SD transfers can share the exact same buffer dimensions
+            // while representing either a 4:3 or an anamorphic 16:9 image.
+            let presentation = native.presentationSize
+            let picture = presentation.width > 0 && presentation.height > 0 ? presentation : displaySize
+            if picture.width > 0 && picture.height > 0 {
+                f.display_aspect = Float(picture.width / picture.height)
+            }
             f.kind = UInt32(options.kind)
             f.yaw = options.camera.yaw
             f.pitch = options.camera.pitch
@@ -321,8 +395,15 @@ struct RoomSurface: UIViewRepresentable {
             f.light = options.light
             f.eye = BluefinRoomEye(x: options.eye.x, y: options.eye.y, z: options.eye.z)
             f.hue = options.hue
+            withUnsafeMutableBytes(of: &f.fixtures) { bytes in
+                let words = bytes.bindMemory(to: UInt32.self)
+                for (i, bulb) in options.lamps[options.interior].enumerated() {
+                    words[i] = bulb.word
+                }
+            }
             f.rate = owner.player.rate
-            f.flags = UInt32(options.fit << 8)
+            f.flags = UInt32(options.fit << 8) | (UInt32((shutdown * 255).rounded()) << 16)
+            if options.remoteOpen { f.flags |= 8192 }
             if options.curve { f.flags |= 1 }
             if options.lines { f.flags |= 2 }
             if options.reduced { f.flags |= 4 }
@@ -333,6 +414,7 @@ struct RoomSurface: UIViewRepresentable {
             if options.autoWhite { f.flags |= 128 }
             if options.rear { f.flags |= 1024 }
             if options.returning { f.flags |= 2048 }
+            if options.receiver { f.flags |= 4096 }
             busy = true
             renderer.submit(f, buffer: buffer) { [weak self] success in
                 guard let self, clock != nil else { return }

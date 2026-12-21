@@ -16,6 +16,8 @@ mod chair;
 mod city;
 #[path = "den.rs"]
 mod den;
+#[path = "drawing_room.rs"]
+mod drawing_room;
 #[path = "greenery.rs"]
 mod greenery;
 #[path = "objects.rs"]
@@ -153,7 +155,7 @@ impl Mesh {
     }
     // Curved drivers and glassware use planar labels across their faces.
     fn soft(&mut self, c: V, d: V, power: f32, chart: Chart, finish: u32) {
-        if power < 0.6 && !matches!(finish, 224 | 238) {
+        if power < 0.6 && !matches!(finish, 177 | 181 | 224 | 238) {
             self.cushion(c, d, chart);
             return;
         }
@@ -201,6 +203,9 @@ impl Mesh {
         }
     }
     pub(super) fn interior(&mut self, id: usize, forms: &Forms) {
+        if id == 1 {
+            return self.drawing_room();
+        }
         if id == 4 {
             return self.movie_house();
         }
@@ -284,7 +289,9 @@ impl Mesh {
                 self.passage();
             } else if id == 0 {
                 self.dining_bay();
-            } else {
+            } else if id != 2 {
+                // The Loft gallery supplies the left wall and doorway.
+                // The back panel below still has to close both halves.
                 self.panel(
                     [x * k, mid, front + deep],
                     [0., 0., (back - front) * k],
@@ -331,52 +338,65 @@ impl Mesh {
             (r - l) * x / (right - left)
         };
         let cut = hi - h * (lip - top) / (bottom - top);
-        self.panel(
-            [0., (hi + cut) * 0.5, -z],
-            [2. * x, 0., 0.],
-            [0., hi - cut, 0.],
-            [left, top, right, lip],
-            if id == 0 { 240 } else { MATTE },
-        );
-        self.panel(
-            [0., cut * 0.5, -z],
-            [2. * reveal, 0., 0.],
-            [0., cut, 0.],
-            [l, lip - 12., r, lip],
-            if id == 0 { 240 } else { MATTE },
-        );
-        for k in [-1., 1.] {
+        if id == 2 {
+            // A continuous steel corner window, with solid knee wall.
+            // No opaque plaster or painted sky behind the panes.
             self.panel(
-                [k * (reveal + x) * 0.5, cut * 0.5, -z],
-                [x - reveal, 0., 0.],
+                [0., 0.524, -z],
+                [2. * x, 0., 0.],
+                [0., 1.048, 0.],
+                [0.; 4],
+                183,
+            );
+            self.panel(
+                [(1.48 - x) * 0.5, 2.124, -z],
+                [x + 1.48, 0., 0.],
+                [0., 2.152, 0.],
+                [0.; 4],
+                183,
+            );
+            self.stock([2.25, 1.009, -2.588], [1.60, 0.07, 0.187], 197);
+        } else if id == 3 {
+            // The reference has a freestanding media partition. Leave
+            // both sides open into the lit gallery and reading alcove.
+            self.panel(
+                [0., mid, front],
+                [reveal * 2., 0., 0.],
+                facing,
+                [left, top, right, bottom],
+                183,
+            );
+            for k in [-1., 1.] {
+                self.listening_return(k, reveal);
+            }
+        } else {
+            self.panel(
+                [0., (hi + cut) * 0.5, -z],
+                [2. * x, 0., 0.],
+                [0., hi - cut, 0.],
+                [left, top, right, lip],
+                if id == 0 { 240 } else { 183 },
+            );
+            self.panel(
+                [0., cut * 0.5, -z],
+                [2. * reveal, 0., 0.],
                 [0., cut, 0.],
-                if k < 0. {
-                    [left, lip, l - 0.5, bottom]
-                } else {
-                    [if id == 3 { 413. } else { r + 0.5 }, lip, right, bottom]
-                },
-                if id == 0 { 240 } else { MATTE },
+                [l, lip - 12., r, lip],
+                if id == 0 { 240 } else { 183 },
             );
-        }
-        // Fill the wall behind each free-standing light with the adjacent
-        // wall material. Keep the pendant out of the record chart, too.
-        let patch = match id {
-            1 => Some(([229., 88., 253., 131.], [289., 93., 312., 133.])),
-            2 => Some(([218., 65., 266., 114.], [219., 114., 265., 162.])),
-            _ => None,
-        };
-        if let Some(([u, v, r, b], chart)) = patch {
-            self.panel(
-                [
-                    x * ((u + r - 2. * left) / (right - left) - 1.),
-                    hi - h * ((v + b) * 0.5 - top) / (bottom - top),
-                    front + 0.002,
-                ],
-                [2. * x * (r - u) / (right - left), 0., 0.],
-                [0., h * (b - v) / (bottom - top), 0.],
-                chart,
-                0x0000ab,
-            );
+            for k in [-1., 1.] {
+                self.panel(
+                    [k * (reveal + x) * 0.5, cut * 0.5, -z],
+                    [x - reveal, 0., 0.],
+                    [0., cut, 0.],
+                    if k < 0. {
+                        [left, lip, l - 0.5, bottom]
+                    } else {
+                        [r + 0.5, lip, right, bottom]
+                    },
+                    if id == 0 { 240 } else { 183 },
+                );
+            }
         }
         let edge = [l + 3., t + 4., l + 9., b - 5.];
         // Allow 30 mm at the skirting, with the loaded feet on the slab.
@@ -385,14 +405,27 @@ impl Mesh {
         } else {
             (-1.623, 0.804)
         };
-        self.joinery(
-            [0., 0.342, centre],
-            [w, 0.676, depth - 0.054],
-            [l, t, r, b],
-            [l, lip, r, t],
-            edge,
-            MATTE,
-        );
+        if id == 2 {
+            // Open LP case. A load-bearing centre divider supports the TV.
+            self.stock([0., 0.34, centre - 0.349], [w, 0.68, 0.047], 184);
+            self.stock([0., 0.089, centre], [w, 0.079, 0.748], 184);
+            self.stock([0., 0.025, centre], [w - 0.14, 0.05, 0.62], 197);
+            for x in [-1.109, 0., 1.109] {
+                self.stock([x, 0.404, centre], [0.052, 0.551, 0.746], 184);
+            }
+            for side in [-1., 1.] {
+                self.records([side * 0.552, 0.129, centre + 0.355], 1.013, 34);
+            }
+        } else {
+            self.joinery(
+                [0., 0.342, centre],
+                [w, 0.676, depth - 0.054],
+                [l, t, r, b],
+                [l, lip, r, t],
+                edge,
+                MATTE,
+            );
+        }
         self.joinery(
             [0., 0.701, centre],
             [w + 0.044, 0.042, depth],
@@ -401,70 +434,11 @@ impl Mesh {
             edge,
             POLISH,
         );
-        // The den's moon print, gallery moulding, LP shelves and alcoves.
-        let frame = [
-            [272., 76., 359., 134.],
-            [256., 101., 289., 149.],
-            [343., 77., 386., 125.],
-            [217., 118., 245., 185.],
-        ][id];
-        let centre = |a: f32, b: f32| {
-            [
-                x * (2. * (a - left) / (right - left) - 1.),
-                hi - h * (b - top) / (bottom - top),
-                front + 0.027,
-            ]
-        };
-        let [a, b, c, d] = frame;
-        let pos = centre((a + c) * 0.5, (b + d) * 0.5);
         if id == 0 {
-            // A single rebated frame. No second backing from the old wall chart.
             self.moon_frame(front);
-        } else {
-            self.joinery(
-                pos,
-                [
-                    2. * x * (c - a) / (right - left),
-                    h * (d - b) / (bottom - top),
-                    0.052,
-                ],
-                frame,
-                edge,
-                edge,
-                MATTE,
-            );
         }
         self.millwork(id, forms);
         match id {
-            1 => {
-                // Five opal shades on the drawing room chandelier.
-                let brass = [311., 62., 313., 69.];
-                self.joinery(
-                    [0., 2.97, 0.02],
-                    [0.036, 0.46, 0.036],
-                    brass,
-                    brass,
-                    brass,
-                    216,
-                );
-                for j in 0..5 {
-                    let (s, c) = (TAU * j as f32 / 5.).sin_cos();
-                    self.vessel(
-                        [s * 0.29, 2.72, 0.02 + c * 0.29],
-                        [0.093, 0.18, 0.093],
-                        [310., 36., 318., 44.],
-                        189,
-                        &[(0., 0.24), (0.22, 0.85), (0.55, 1.), (0.89, 0.63), (1., 0.)],
-                    );
-                    self.panel(
-                        [s * 0.145, 2.731, 0.02 + c * 0.145],
-                        [s * 0.29, 0., c * 0.29],
-                        [0., 0.027, 0.],
-                        brass,
-                        216,
-                    );
-                }
-            }
             2 => {
                 // A separate floor lamp next to the corner glazing.
                 self.reading_light([2.32, 0., -1.53], 1.68, [493., 137., 505., 143.]);
@@ -472,7 +446,7 @@ impl Mesh {
             3 => {
                 for k in [-1., 1.] {
                     self.vessel(
-                        [1.66 * k, 2.08, -2.254],
+                        [if k < 0. { -1.476 } else { 1.605 }, 2.1205, -2.462],
                         [0.102, 0.227, 0.102],
                         [392., 121., 396., 131.],
                         188,
@@ -502,6 +476,10 @@ impl Mesh {
             if id == 0 {
                 continue;
             }
+            // Leave the passage to the Loft stair open from the sofa.
+            if id == 2 && k < 0. {
+                continue;
+            }
             let side = k * 2.34;
             let sofa = cloth;
             forms.place(
@@ -513,7 +491,10 @@ impl Mesh {
                 accent,
                 0x490069,
             );
-            self.soft([side, 0.35, 0.18], [1.12, 0.57, 2.06], 0.32, cloth, MATTE);
+            self.soft([side, 0.218, 0.18], [1.12, 0.34, 2.06], 0.32, cloth, MATTE);
+            for z in [-0.242, 0.602] {
+                self.cushion([side, 0.499, z], [1.086, 0.234, 0.837], cloth);
+            }
             self.soft(
                 [side + 0.37 * k, 0.76, 0.18],
                 [0.34, 0.96, 2.12],
@@ -535,12 +516,49 @@ impl Mesh {
         }
         self.chair = None;
         if id == 3 {
+            // Low oval table with a shallow burnished tray, ribbed votive
+            // and foliage. Nothing rises into the seated picture aperture.
+            self.vessel(
+                [0., 0.432, -0.458],
+                [0.245, 0.026, 0.156],
+                [0.; 4],
+                216,
+                &[
+                    (0., 0.94),
+                    (0.95, 1.),
+                    (1., 0.965),
+                    (0.216, 0.917),
+                    (0.216, 0.),
+                ],
+            );
+            self.vessel(
+                [-0.12, 0.438, -0.402],
+                [0.051, 0.107, 0.051],
+                [0.; 4],
+                188,
+                &[
+                    (0., 0.),
+                    (0., 0.94),
+                    (0.947, 1.),
+                    (1., 0.916),
+                    (0.821, 0.86),
+                    (0.837, 0.),
+                ],
+            );
+            self.fern([0.073, 0.438, -0.468], 0.142, 14);
+            self.fern([-1.658, 2.1205, -2.552], 0.308, 28);
+            for side in [-1., 1.] {
+                self.stock([side * 1.277, 1.89, -2.624], [0.012, 2.33, 0.047], 216);
+                for y in [0.132, 0.651] {
+                    self.stock([side * 0.657, y, -1.246], [1.29, 0.014, 0.034], 216);
+                }
+            }
             self.drum(
                 [0., 0.217, -0.458],
                 [1.03, 0.43, 0.57],
                 [254., 253., 376., 267.],
                 [254., 235., 376., 252.],
-                POLISH,
+                184,
             );
         }
         if id == 0 {
@@ -644,12 +662,50 @@ impl Mesh {
             ],
             _ => &[],
         };
-        for &(x, y, w, h, uv, wood, count) in cases {
+        for &(x, y, w, h, _uv, wood, count) in cases {
             let z = -2.51;
-            if id == 0 || id == 2 {
+            if id == 0 {
                 self.joinery([x, y, z - 0.16], [w, h, 0.022], wood, wood, wood, MATTE);
             } else {
-                self.joinery([x, y, z - 0.04], [w, h, 0.29], uv, wood, wood, MATTE);
+                self.joinery([x, y, z - 0.157], [w, h, 0.024], wood, wood, wood, 184);
+            }
+            if id == 3 {
+                // An open, shallow display niche. The shelf shadows and
+                // brass sculpture move independently of the wall finish.
+                self.stock([x, y, z], [w, 0.028, 0.348], 184);
+                self.vessel(
+                    [x, y + 0.014, z],
+                    [0.158, 0.147, 0.155],
+                    [0.; 4],
+                    216,
+                    &[
+                        (0., 0.44),
+                        (0.12, 0.44),
+                        (0.31, 0.72),
+                        (0.66, 0.937),
+                        (0.94, 1.),
+                        (1., 0.957),
+                        (0.63, 0.862),
+                        (0.42, 0.618),
+                        (0.33, 0.),
+                    ],
+                );
+                self.vessel(
+                    [x, y - 0.619, z],
+                    [0.102, 0.394, 0.102],
+                    [0.; 4],
+                    217,
+                    &[
+                        (0., 0.747),
+                        (0.14, 0.943),
+                        (0.56, 1.),
+                        (0.773, 0.51),
+                        (0.89, 0.355),
+                        (1., 0.355),
+                        (1., 0.284),
+                        (0.81, 0.25),
+                    ],
+                );
             }
             if id == 2 {
                 for j in 0..count {
@@ -661,7 +717,6 @@ impl Mesh {
                         ],
                         w - 0.112,
                         25,
-                        [169., 110., 211., 128.],
                     );
                 }
             }
@@ -720,34 +775,9 @@ impl Mesh {
                     0x0000bc,
                 );
             }
-            1 => {
-                self.plant(
-                    [-1.979, 0., -2.223],
-                    1.916,
-                    [202., 203., 213., 212.],
-                    [209., 155., 219., 169.],
-                    39,
-                );
-                self.drape([1.64, 1.607, -2.572], 0.655, 3.19, 5);
-                self.soft(
-                    [-1.594, 2.707, -2.438],
-                    [0.303, 0.303, 0.303],
-                    1.,
-                    [233., 96., 249., 111.],
-                    0x0000bc,
-                );
-                self.joinery(
-                    [-1.59, 2.402, -2.493],
-                    [0.091, 0.379, 0.136],
-                    [239., 111., 246., 126.],
-                    [238., 120., 243., 124.],
-                    [238., 120., 243., 124.],
-                    216,
-                );
-            }
             2 => {
                 self.plant(
-                    [2.518, 0., -1.566],
+                    [2.639, 0., -1.981],
                     1.328,
                     [524., 198., 537., 211.],
                     [513., 157., 527., 175.],
@@ -776,7 +806,19 @@ impl Mesh {
                     [220., 76., 261., 109.],
                     0x0000bc,
                 );
-                let timber = [391., 101., 395., 152.];
+                // The rice-paper shade is carried on a spiral of cane.
+                for j in -5..=5 {
+                    let t = j as f32 / 6.;
+                    let r = 0.298 * (1. - t * t).sqrt();
+                    self.vessel(
+                        [-1.288, 2.388 + 0.275 * t, -2.243],
+                        [r, 0.003, r],
+                        [0.; 4],
+                        216,
+                        &[(0., 1.), (1., 1.)],
+                    );
+                }
+                let timber = [0.; 4];
                 for x in [1.48, 2.006, 2.63, 3.004] {
                     self.joinery(
                         [x, 2.108, -2.601],
@@ -784,7 +826,7 @@ impl Mesh {
                         timber,
                         timber,
                         timber,
-                        POLISH,
+                        197,
                     );
                 }
                 for y in [1.048, 1.807, 2.558] {
@@ -794,39 +836,25 @@ impl Mesh {
                         timber,
                         timber,
                         timber,
-                        POLISH,
+                        197,
                     );
                 }
             }
             _ => {
                 self.plant(
-                    [-2.515, 0., -1.17],
+                    [-2.716, 0., -1.485],
                     1.654,
                     [90., 185., 103., 201.],
                     [85., 129., 96., 167.],
                     23,
                 );
                 self.plant(
-                    [2.583, 0., -1.54],
+                    [2.742, 0., -1.47],
                     1.46,
                     [554., 186., 568., 203.],
                     [553., 138., 562., 161.],
                     29,
                 );
-                let lip = [187., 145., 190., 203.];
-                for k in [-1., 1.] {
-                    for j in 0..15 {
-                        let x = 2.044 + j as f32 * 0.064;
-                        self.joinery(
-                            [k * x, 1.601, -2.596],
-                            [0.035, 3.191, 0.127],
-                            lip,
-                            lip,
-                            lip,
-                            MATTE,
-                        );
-                    }
-                }
             }
         }
     }
@@ -1006,9 +1034,12 @@ impl Mesh {
             } else {
                 [343., 278., 393., 290.]
             };
+            // The east return ends before the moon painting. Leave an
+            // open listening bay between the sectional and the floor lamp.
+            let east = k > 0.;
             self.soft(
-                [k * 1.52, 0.806, 0.22],
-                [0.48, 0.52, 1.97],
+                [k * 1.52, 0.806, if east { 0.572 } else { 0.22 }],
+                [0.48, 0.52, if east { 1.217 } else { 1.97 }],
                 0.39,
                 leather,
                 MATTE,
@@ -1016,7 +1047,7 @@ impl Mesh {
             forms.place(
                 self,
                 4,
-                [1.35 * k, 0.995, 0.06],
+                [1.35 * k, 0.995, if east { 0.345 } else { 0.06 }],
                 [0.511, 0.419, 0.181],
                 [-1.378 * k, -0.334],
                 if k > 0. {
@@ -1026,7 +1057,12 @@ impl Mesh {
                 },
                 223,
             );
-            for z in [-0.318, 0.22, 0.758] {
+            let seats: &[f32] = if east {
+                &[0.253, 0.791]
+            } else {
+                &[-0.318, 0.22, 0.758]
+            };
+            for &z in seats {
                 self.soft(
                     [k * 1.12, 0.729, z],
                     [0.851, 0.267, 0.539],
@@ -1069,21 +1105,129 @@ impl Mesh {
                 &[(0., 0.), (0.19, 0.68), (1., 1.)],
             );
         }
-        self.reading_light([1.56, 0.425, -0.996], 0.685, [517., 171., 526., 174.]);
+        // Brass lamp, walnut pedestal and a low record bay tucked under
+        // the receiver. The curved shade still encloses its traced bulb.
+        self.vessel(
+            [1.56, 0.425, -0.996],
+            [0.177, 0.335, 0.177],
+            trim,
+            216,
+            &[
+                (0., 0.90),
+                (0.045, 0.91),
+                (0.062, 0.34),
+                (0.113, 0.18),
+                (0.19, 0.087),
+                (0.89, 0.087),
+                (0.99, 0.84),
+                (1., 1.),
+            ],
+        );
+        self.vessel(
+            [1.56, 0.760, -0.996],
+            [0.186, 0.026, 0.186],
+            trim,
+            184,
+            &[
+                (0., 0.),
+                (0., 0.961),
+                (0.13, 1.),
+                (0.91, 1.),
+                (1., 0.975),
+                (1., 0.),
+            ],
+        );
+        self.reading_light([1.56, 0.786, -0.996], 0.324, [517., 171., 526., 174.]);
+        for k in [-1., 1.] {
+            self.stock([1.624, 0.63, -0.52 + k * 0.235], [0.286, 0.398, 0.019], 184);
+            self.stock([1.624, 0.64 + k * 0.199, -0.52], [0.308, 0.02, 0.491], 184);
+        }
+        self.stock([1.756, 0.63, -0.52], [0.02, 0.378, 0.469], 184);
+        self.chair = Some(([0.; 3], -PI * 0.5, [1.459, 0.451, -0.52]));
+        for i in 0..26 {
+            let h = 0.309 + 0.004 * (i as f32 * 3.65).sin();
+            self.sleeve(
+                [(i as f32 - 12.5) * 0.0152, h * 0.5, 0.],
+                [0.014, h, 0.285],
+                0.028,
+            );
+        }
+        self.chair = None;
         self.plant(
-            [1.54, 0.425, -1.179],
+            [1.604, 0.425, -1.262],
             0.703,
             [483., 169., 489., 178.],
             [478., 144., 487., 153.],
             24,
         );
         self.plant(
-            [-1.575, 0.425, -1.331],
+            [-1.582, 0.425, -1.344],
             0.66,
             [141., 162., 148., 173.],
             [143., 146., 154., 158.],
             19,
         );
+        // The bay behind the left return carries the reading shelves.
+        // Keep the sightline through the western window clear.
+        for side in [-1., 1.] {
+            self.stock(
+                [-1.42 + side * 0.287, 1.224, 1.152],
+                [0.026, 1.544, 0.176],
+                184,
+            );
+        }
+        self.stock([-1.42, 1.245, 1.228], [0.555, 1.493, 0.026], 184);
+        for i in 0..4 {
+            let y = 1.098 + 0.278 * i as f32;
+            self.stock([-1.42, y, 1.142], [0.573, 0.024, 0.184], 184);
+            self.stock([-1.42, y - 0.014, 1.061], [0.542, 0.005, 0.008], 216);
+            if i == 3 {
+                break;
+            }
+            for j in 0..10 {
+                let h = 0.142 + 0.031 * (j as f32 * 7.06 + i as f32).cos();
+                self.stock(
+                    [-1.665 + j as f32 * 0.029, y + 0.012 + h * 0.5, 1.137],
+                    [0.027, h, 0.139],
+                    219,
+                );
+            }
+            self.vessel(
+                [-1.263, y + 0.012, 1.135],
+                [0.057, 0.159, 0.057],
+                [0.; 4],
+                216,
+                &[
+                    (0., 0.51),
+                    (0.39, 1.),
+                    (0.76, 0.68),
+                    (0.887, 0.35),
+                    (1., 0.414),
+                    (1., 0.323),
+                    (0.84, 0.234),
+                ],
+            );
+        }
+        // Pleated wool throw across the west sofa, easing over the front
+        // radius and hanging free below the seat. Two narrow folded hems.
+        self.grid(36, 30, 223, |u, v| {
+            let t = v * 1.066;
+            let drape = (t - 0.594).max(0.);
+            let roll = (drape / 0.121).min(1.) * PI * 0.5;
+            let a = TAU * (5.2 * u + 0.216 * (t * 5. + u * 3.2).sin());
+            let fold =
+                (0.012 * a.cos() + 0.005 * (2. * a).cos() + 0.014 * (u * 10. + t * 6.).sin())
+                    * (1. - (v - 0.5).abs() * 0.6);
+            let (s, c) = roll.sin_cos();
+            let x = -1.277 + t.min(0.594) + (0.079 + fold) * s;
+            let y =
+                0.915 - 0.078 * (1. - c) + fold * c - (drape - 0.121).max(0.) + 0.012 * a.cos() * s;
+            (
+                [x, y, -0.529 + 0.461 * u + 0.018 * (v * 7. + a * 0.28).sin()],
+                unit([s, c, 0.7 * a.sin()]),
+                [u, v],
+            )
+        });
         // One stack of physical support planes. All heights are in metres.
         let blank = [0.; 4];
         let floor = 0.425;
@@ -1347,11 +1491,11 @@ impl Mesh {
         );
         self.grid(14, 9, 167, |u, t| {
             let (sn, cs) = (u * TAU).sin_cos();
-            let r = 0.0041 * (PI * t).sin().max(0.).powf(0.72) * (1.37 - 1.01 * t);
+            let r = 0.0043 * (PI * t).sin().max(0.).powf(0.61) * (1.46 - 1.28 * t);
             (
                 [
                     0.362 + sn * r + 0.0024 * t * t,
-                    0.781 + t * 0.0155,
+                    0.780 + t * 0.018,
                     -0.762 + cs * r,
                 ],
                 [sn, 0., cs],

@@ -75,6 +75,42 @@ export async function readBackup(file) {
   return record
 }
 
+// The first PRF input remains the random local salt. The second supplies
+// a stable, origin-scoped return path even in an empty browser. The library
+// only receives an independent listener seed, a verifier and ciphertext.
+const returnContext = encoder.encode('bluefin/library-return/1 ' + location.origin)
+async function libraryReturn(secret, id) {
+  if (secret?.byteLength !== 32) return
+  const bytes = new Uint8Array(secret)
+  const context = encoder.encode(JSON.stringify([location.origin,id,'bluefin/library-return/1']))
+  const material = await crypto.subtle.importKey('raw',bytes,'HKDF',false,['deriveBits','deriveKey'])
+    .finally(()=>bytes.fill(0))
+  const input = name => ({name:'HKDF',hash:'SHA-256',salt:context,info:encoder.encode(name)})
+  const key = await crypto.subtle.deriveKey(input('session'),material,{name:'AES-GCM',length:256},false,['encrypt','decrypt'])
+  return Object.freeze({
+    async seeds() {
+      return new Uint8Array(await crypto.subtle.deriveBits(input('listener and reader'),material,512))
+    },
+    async seal(value) {
+      const iv = random(12)
+      const plain = encoder.encode(value)
+      try {
+        const sealed = new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:context},key,plain))
+        return base64(new Uint8Array([...iv,...sealed]))
+      } finally { plain.fill(0) }
+    },
+    async open(value) {
+      if (typeof value !== 'string' || value.length > 16384) throw Error('Invalid sealed library')
+      const data = decode(value)
+      const clear = new Uint8Array(await crypto.subtle.decrypt({
+        name:'AES-GCM',iv:data.subarray(0,12),additionalData:context
+      },key,data.subarray(12)))
+      try { return new TextDecoder('utf-8',{fatal:true}).decode(clear) }
+      finally { clear.fill(0) }
+    }
+  })
+}
+
 export async function openProfile(onConflict, discover = false, backup = null) {
   const STORE = storeName()
   const previous = localStorage.getItem(STORE)
@@ -91,7 +127,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
   const challenge = random(32)
   const rpId = location.hostname
   const salt = saved ? decode(saved.salt) : draft?.salt ?? random(32)
-  const options = { challenge, timeout: 90000, extensions: { prf: { eval: { first: salt } } } }
+  const options = { challenge, timeout: 90000, extensions: { prf: { eval: { first: salt, second: returnContext } } } }
   const id = saved ? decode(saved.id) : draft?.id
   const credential = creating
     ? await navigator.credentials.create({ publicKey: {
@@ -129,8 +165,9 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     throw new DOMException('This credential did not return a profile key.', 'NotSupportedError')
   }
   const bytes = new Uint8Array(secret)
-  const [key, deviceKey, libraryKey, recoveryKey] = await Promise.all([
-    'Bluefin browser preferences v1', 'Bluefin peer identity v1', 'Bluefin library grants v1', 'Bluefin browser recovery v1'
+  const [key, deviceKey, libraryKey, recoveryKey, mediaKey] = await Promise.all([
+    'Bluefin browser preferences v1', 'Bluefin peer identity v1', 'Bluefin library grants v1', 'Bluefin browser recovery v1',
+    'Bluefin local media v1'
   ].map(domain => derive(bytes, salt, domain))).finally(() => bytes.fill(0))
   const envelope = { format, version: 1, origin: location.origin, id: header.id, salt: header.salt }
   const context = encoder.encode(JSON.stringify(envelope))
@@ -139,7 +176,8 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     if (!/^[A-Za-z0-9_-]{43}$/.test(saved.space)) throw Error('Invalid profile namespace')
     header.space = saved.space
   }
-  const connect = Object.freeze({namespace: header.space ?? url64(salt), deviceKey, libraryKey})
+  const rejoin = await libraryReturn(result.results.second, header.id)
+  const connect = Object.freeze({namespace: header.space ?? url64(salt), deviceKey, libraryKey, rejoin, mediaKey})
   const additionalData = encoder.encode(JSON.stringify([location.origin, header]))
   let last = previous
   const values = new Map()
@@ -156,6 +194,11 @@ export async function openProfile(onConflict, discover = false, backup = null) {
       if (!preference(k) || typeof v !== 'string') throw Error('Invalid saved preference')
       values.set(k, v)
     }
+  }
+  // Previously paired profiles can still be missing their first library.
+  // Signing out clears rememberLinks, so it never opts a profile back in.
+  if (rejoin && ((discover && !saved) || values.get('bluefin.gpui.rememberLinks') === 'true')) {
+    values.set('bluefin.gpui.findLibrary','true')
   }
   // Serialize updates across tabs. A stale tab must never overwrite newer
   // settings or silently replace a profile after storage was cleared.

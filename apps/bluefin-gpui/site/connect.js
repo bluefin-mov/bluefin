@@ -1,5 +1,5 @@
 // Browser controls for the static GPUI Connect screen. No network, logging,
-// camera use, persistence or automatic clipboard reads. Only Rust can issue,
+// camera stream, persistence or automatic clipboard reads. Only Rust can issue,
 // validate and consume an invitation. A file or paste alone grants no access.
 let qrFile, shareFile, send, dialog, state, url, review, timer, sequence = 0, edit = 0, lastPeers, linked = false
 const get = id => dialog.querySelector('#pair-' + id)
@@ -16,10 +16,68 @@ const sprite = {
 }
 const icon = name => '<svg aria-hidden="true" viewBox="0 0 24 24">' + sprite[name] + '</svg>'
 const codeField = () => get('entry')
+let checking, checkTimer, pastedLocator, invitation
+// A copied device invitation is a private capability. Keep it out of the
+// visible field and forget it as soon as the user changes the displayed code.
+function clearEntry() {
+  invitation = undefined
+  codeField().value = ''
+}
+function finishCheck(message = '') {
+  clearTimeout(checkTimer)
+  checking = undefined
+  get('refresh').disabled = false
+  text('refresh','Check connection')
+  text('check-result',message)
+}
+function checkConnection() {
+  if (checking !== undefined) return
+  checking = state.checks
+  get('refresh').disabled = true
+  text('refresh','Checking…')
+  text('check-result', navigator.onLine === false ? 'Offline. Waiting for a network connection.' :
+    state.pending ? 'Checking the other device…' : 'Checking the library…')
+  send('refresh')
+  checkTimer = setTimeout(() => finishCheck(navigator.onLine === false ?
+    'Offline. Reconnect to continue.' : 'Still waiting for a reply. Bluefin will keep trying.'), 12000)
+}
+function groupedCode(value) {
+  const n = value.length === 8 ? 4 : 3
+  return value.length > n ? value.slice(0,n) + '-' + value.slice(n) : value
+}
+// Typed input is six ASCII symbols. Whole private links and legacy codes
+// may still be pasted. Never truncate a longer credential into a short code.
+function setEntry(raw, pasted = false) {
+  const field = codeField()
+  const trimmed = raw.trim()
+  invitation = undefined
+  const compact = trimmed.replace(/[\s-]/g,'')
+  if (pasted && /^(?:https:\/\/bluefin\.mov\/#bluefin-connect=|bluefin:\/\/connect\/|MC1-)/i.test(trimmed)) {
+    const locator = trimmed.length <= 8192 && pastedLocator?.(trimmed)
+    if (locator) {
+      field.value = groupedCode(locator)
+      invitation = {label: field.value, value: trimmed}
+    } else {
+      // Preserve the existing separate library-account invitation path.
+      field.value = trimmed.length <= 8192 ? trimmed : ''
+    }
+  } else if (pasted && /^[a-z0-9]{26}$/i.test(compact)) {
+    field.value = trimmed
+  } else if (pasted && !/^[a-z0-9]{1,6}$|^[a-z0-9]{8}$/i.test(compact)) {
+    field.value = ''
+    fieldChanged()
+    note('Paste a six-character code or a complete Bluefin link.')
+    return
+  } else {
+    field.value = groupedCode(compact.replace(/[^a-z0-9]/gi,'').toUpperCase().slice(0,pasted ? 8 : 6))
+  }
+  fieldChanged()
+  if (invitation) note('Private invitation ready. Tap Connect if you trust the sender.')
+}
 function select(field) { field.focus(); field.select(); field.setSelectionRange(0, field.value.length) }
 async function copy(field) {
   const version = sequence
-  select(field)
+  if (!navigator.clipboard?.writeText) select(field)
   try {
     if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(field.value)
     else if (!document.execCommand('copy')) throw new Error()
@@ -31,6 +89,78 @@ async function copy(field) {
     note('Selected. Use Copy in the selection menu.')
   }
 }
+// Same read-only GATT service as the Apple hosts. The browser only
+// discovers a public locator. The user must still compare both screens.
+const service = '3f651383-d533-4de7-9fe2-8047ea85866f'
+const characteristic = '7fbbbbbd-957e-4136-950c-cd3fea359972'
+let nearbyDevice
+async function findNearby() {
+  const version = ++edit
+  get('nearby').disabled = true
+  let device
+  try {
+    device = await navigator.bluetooth.requestDevice({filters:[{services:[service]}]})
+    if (version !== edit || !dialog.open || get('receive').hidden) return
+    nearbyDevice = device
+    note('Reading the nearby code…')
+    const server = await device.gatt.connect()
+    if (version !== edit) return
+    const channel = await server.getPrimaryService(service)
+    const field = await channel.getCharacteristic(characteristic)
+    const bytes = await field.readValue()
+    if (version !== edit || !dialog.open || get('receive').hidden) return
+    const code = new TextDecoder().decode(bytes)
+    if (![6,8].includes(bytes.byteLength) || !/^[0-9A-HJKMNP-TV-Z]+$/.test(code)) throw Error()
+    invitation = undefined
+    codeField().value = groupedCode(code)
+    fieldChanged()
+    note('Choose Connect to compare both screens.')
+  } catch (error) {
+    if (version === edit && error.name !== 'NotFoundError') {
+      note('Couldn’t read the nearby code. Choose Share nearby on the other device or type its code.')
+    }
+  } finally {
+    device?.gatt?.disconnect()
+    if (nearbyDevice === device) nearbyDevice = undefined
+    get('nearby').disabled = false
+  }
+}
+
+// Keep ordinary QR screenshots lossless. Phone cameras commonly produce
+// 12–48 MP HEIC/JPEGs. Orient and fit these locally before crossing into
+// Wasm, where the same 8 MiB and 8 MP limits apply to every decoder.
+async function qrBytes(file) {
+  const max = 8 * 1024 * 1024
+  const original = file.size <= max && ['image/png','image/jpeg'].includes(file.type)
+  if (!original && !/^image\/(?:png|jpeg|heic|heif|webp)$/i.test(file.type)) throw Error()
+  const source = new Image()
+  const url = URL.createObjectURL(file)
+  try {
+    source.src = url
+    try { await source.decode() } catch {
+      if (original) return new Uint8Array(await file.arrayBuffer())
+      throw Error()
+    }
+    const w = source.naturalWidth, h = source.naturalHeight
+    if (!w || !h || w*h > 64*1024*1024) throw Error()
+    if (original && w*h <= max && Math.max(w,h) <= 4096) {
+      return new Uint8Array(await file.arrayBuffer())
+    }
+    const scale = Math.min(1, 2560/Math.max(w,h))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1,Math.round(w*scale))
+    canvas.height = Math.max(1,Math.round(h*scale))
+    const ctx = canvas.getContext('2d',{alpha:false})
+    ctx.fillStyle = 'white'
+    ctx.fillRect(0,0,canvas.width,canvas.height)
+    ctx.drawImage(source,0,0,canvas.width,canvas.height)
+    const photo = await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.95))
+    canvas.width = canvas.height = 0
+    if (!photo || photo.size > max) throw Error()
+    return new Uint8Array(await photo.arrayBuffer())
+  } finally { URL.revokeObjectURL(url) }
+}
+
 async function importFile(file) {
   const version = ++edit
   if (!file) return
@@ -40,18 +170,17 @@ async function importFile(file) {
       const value = (await file.text()).trim()
       if (version !== edit || !dialog.open || get('receive').hidden) return
       if (!/^https:\/\/bluefin[.]mov\/#bluefin-connect=[^\s]+$/.test(value)) throw Error()
-      codeField().value = value
-      fieldChanged()
+      setEntry(value,true)
       note('Check the invitation and choose Connect if you trust the sender.')
     } catch { note('Choose a Bluefin invitation text file.') }
     return
   }
-  if (!file.size || file.size > 8 * 1024 * 1024) return note('Choose a PNG or JPEG under 8 MB.')
+  if (!file.size || file.size > 32 * 1024 * 1024) return note('Choose an image under 32 MB.')
   note('Reading QR on this device…')
   try {
-    const data = new Uint8Array(await file.arrayBuffer())
+    const data = await qrBytes(file)
     if (version !== edit || !dialog.open || get('receive').hidden) return
-    codeField().value = ''
+    clearEntry()
     note()
     send('image', data)
   } catch { if (version === edit) note('Couldn’t open the image. Select a PNG or JPEG.') }
@@ -59,19 +188,18 @@ async function importFile(file) {
 function fieldChanged() {
   edit++
   note()
+  get('submit').disabled = false
   visible('submit', !!codeField().value.trim())
   requestAnimationFrame(revealField)
   if (state?.error) send('reset')
 }
 async function paste() {
-  codeField().focus()
   const version = ++edit
   try {
     const value = await navigator.clipboard.readText()
     if (!dialog.open || version !== edit) return
     if (!value || value.length > 8192) throw new Error()
-    codeField().value = value.trim()
-    fieldChanged()
+    setEntry(value, true)
   } catch {
     if (version === edit) note('Touch and hold the text field and choose Paste, or use your keyboard.')
   }
@@ -107,7 +235,8 @@ function resetPanel() {
   get('body').scrollTop = 0
 }
 
-export function installConnect(action) {
+export function installConnect(action, format) {
+  pastedLocator = format
   send = action
   dialog = document.createElement('dialog')
   dialog.id = 'connect-dialog'
@@ -119,11 +248,26 @@ export function installConnect(action) {
     <p role="status" id="pair-message"></p>
     <div id="pair-main">
       <div id="pair-success" hidden>
-        <p>These devices are connected. Each library controls its own access.</p>
+        <p id="pair-linked-info"></p>
         <button class="primary" id="pair-done">Done</button>
         <button id="pair-install" hidden>Install Bluefin</button>
         <button id="pair-another">Link another device</button>
       </div>
+      <p class="small" id="pair-network" hidden></p>
+      <p class="small" id="pair-passkey" role="status" hidden></p>
+      <button id="pair-find" hidden>Check for shared libraries</button>
+      <div id="pair-policy" hidden>
+        <label class="expiry" for="pair-auto">Share library automatically
+          <span class="choice"><select id="pair-auto"><option value="off">Ask each time</option><option value="on">On</option></select></span>
+        </label>
+        <p class="small" id="pair-audience"></p>
+        <details><summary>What can linked devices use?</summary>
+          <p>Device only connects without offering a library. Share libraries lets you offer access. The library owner decides whether direct links can request media or use recording and conversion services.</p>
+          <p>On updated libraries, introductions give read-only access while the original link stays authorized. A relay carries encrypted traffic. Forwarding a connection never grants storage access.</p>
+          <p>Files saved in this browser stay here. Manage copies and downloads in Settings → Sources → Storage.</p>
+        </details>
+      </div>
+      <div id="pair-libraries"></div>
       <section id="pair-devices" aria-label="Linked devices" hidden></section>
       <label class="expiry" for="pair-scope" id="pair-scope-row">Access
         <span class="choice"><select id="pair-scope">
@@ -148,10 +292,13 @@ export function installConnect(action) {
         <div class="split">or</div>
       </div>
       <div id="pair-receive">
-        <label for="pair-entry">Code or invitation link</label>
-        <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-paste">Paste</button></div>
+        <label for="pair-entry">Connection code or pasted link</label>
+        <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="XXX-XXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-paste">Paste</button></div>
         <button id="pair-submit" class="primary" hidden>Connect</button>
-        <input id="pair-image" type="file" accept="image/png,image/jpeg,text/plain,.txt" hidden>
+        <input id="pair-image" type="file" accept="image/png,image/jpeg,image/heic,image/heif,image/webp,text/plain,.txt" hidden>
+        <button id="pair-nearby" hidden>Find nearby</button>
+        <input id="pair-photo" type="file" accept="image/*" capture="environment" hidden>
+        <button id="pair-camera" hidden>Take a QR photo</button>
         <button id="pair-import">${icon('file')}Open QR image or invitation file</button>
         <p class="small">Choose or drop a file. It stays on this device.</p>
       </div>
@@ -163,26 +310,31 @@ export function installConnect(action) {
       <div id="pair-share" hidden>
         <p id="pair-time"></p>
         <button id="pair-system" class="primary" hidden>${icon('share')}Share private link</button>
-        <p id="pair-nearby" class="small" hidden>Nearby? Use AirDrop or Quick Share in the share sheet, or scan the QR code.</p>
+        <p id="pair-share-hint" class="small" hidden>Nearby? Use AirDrop or Quick Share in the share sheet, or scan the QR code.</p>
         <img id="pair-qr" alt="One-time bluefin pairing QR code" draggable="true">
         <div id="pair-short">
-          <label for="pair-code">Short code</label>
-          <div class="edit"><input id="pair-code" readonly spellcheck="false"><button id="pair-copy" aria-label="Copy short code">${icon('copy')}Copy</button></div>
-          <p class="small">Enter this on bluefin.mov, then compare the characters on both screens.</p>
+          <label for="pair-code">Connection code</label>
+          <div class="edit"><input id="pair-code" readonly spellcheck="false"><button id="pair-copy" aria-label="Copy private invitation for Bluefin">${icon('copy')}Copy</button></div>
+          <p class="small">Copy includes a private, single-use link. Paste it only in Bluefin. For a typed code, compare both screens.</p>
         </div>
         <div class="tools">
           <a id="pair-save" download="bluefin-connect.png">${icon('save')}Save QR</a>
-          <button id="pair-copy-link">${icon('link')}Copy link</button>
+          <button id="pair-copy-code">Copy six characters only</button>
         </div>
         <div class="tools">
           <button id="pair-send-code" hidden>Share code</button>
           <button id="pair-send-qr" hidden>Share QR</button>
         </div>
-        <details><summary>Invitation link and longer code</summary>
+        <details><summary>Private link and legacy code</summary>
           <a id="pair-save-link" download="bluefin-invitation.txt">Save invitation file</a>
+          <button id="pair-copy-link">${icon('link')}Copy link</button>
           <label for="pair-link">Private invitation link</label><input readonly id="pair-link" spellcheck="false">
-          <div id="pair-long-wrap"><label for="pair-long">26-character pairing code</label>
-            <input readonly id="pair-long" spellcheck="false"><button id="pair-long-copy">Copy longer code</button></div>
+        <div id="pair-long-wrap">
+          <label for="pair-long">Legacy private code</label>
+          <input readonly id="pair-long" spellcheck="false">
+          <button id="pair-long-copy">Copy private code</button>
+          <p class="small">Paste it in Bluefin on your other device. Pairing resumes automatically when both devices are reachable.</p>
+        </div>
         </details>
       </div>
       <p id="pair-progress" role="status"></p>
@@ -190,7 +342,8 @@ export function installConnect(action) {
       <button id="pair-stop" hidden>Stop sharing</button>
       <button id="pair-clear" hidden>Clear expired request</button>
       <button id="pair-refresh" hidden>Check connection</button>
-      <div id="pair-libraries"></div>
+      <p id="pair-check-result" role="status"></p>
+
       <details id="pair-recovery" hidden>
         <summary>Profile recovery</summary>
         <p class="small">Save settings, progress and linked device identity. Keep the latest file private. Use it with the original passkey after losing this profile. To add another device, send an invitation instead.</p>
@@ -229,6 +382,13 @@ export function installConnect(action) {
     resetPanel()
     get('show').focus({preventScroll:true})
   })
+  get('find').onclick = () => {
+    send('findLibrary')
+    text('find','Checking for shared libraries…')
+    get('find').disabled = true
+    setTimeout(() => { text('find','Check for shared libraries'); get('find').disabled = false }, 3000)
+  }
+  get('auto').onchange = () => send('autoShare',get('auto').value === 'on')
   get('scope').onchange = () => send('scope',get('scope').value === 'device')
   get('expiry').onchange = () => {
     visible('custom',get('expiry').value === 'custom')
@@ -248,23 +408,84 @@ export function installConnect(action) {
   })
   on('install', () => window.dispatchEvent(new Event('bluefin-install')))
   on('stop', () => { finishReview(false); send('stop') })
-  on('clear', () => send('clear'))
-  on('refresh', () => send('refresh'))
-  on('submit', () => { retain(); note(); send('claim', codeField().value) })
+  on('clear', () => {
+    finishCheck()
+    clearEntry()
+    note()
+    send('clear')
+  })
+  on('refresh', checkConnection)
+  // A focus change on pointer-down can move the form as Safari dismisses
+  // its keyboard. Keep the field in place until the click has been handled.
+  for (const id of ['submit','paste']) get(id).addEventListener('pointerdown', event => {
+    if (document.activeElement === codeField()) event.preventDefault()
+  })
+  function submit() {
+    const label = codeField().value.trim()
+    if (!label || get('receive').hidden || get('submit').disabled) return
+    const value = invitation?.label === label ? invitation.value : label
+    get('submit').disabled = true
+    retain()
+    note('Connecting…')
+    send('claim', value)
+    codeField().blur()
+  }
+  on('submit', submit)
+  // Don't wait for a synthetic click after WebKit has dismissed the
+  // keyboard and moved the button. A scroll or a multi-touch never submits.
+  const button = get('submit')
+  let start
+  button.addEventListener('touchstart', event => {
+    start = event.touches.length === 1 ? event.touches[0] : undefined
+  }, {passive:true})
+  button.addEventListener('touchcancel', () => { start = undefined })
+  button.addEventListener('touchend', event => {
+    const first = start, last = event.changedTouches[0]
+    start = undefined
+    if (!first || !last || event.touches.length || first.identifier !== last.identifier ||
+        Math.hypot(first.clientX-last.clientX, first.clientY-last.clientY) > 10) return
+    event.preventDefault()
+    submit()
+  }, {passive:false})
   on('accept', () => { retain(); send('claim') })
   on('cancel', () => { finishReview(false); send('cancelLookup') })
-  on('reset', () => { codeField().value = ''; note(); send('reset') })
-  on('copy', () => copy(get('code')))
+  on('reset', () => { clearEntry(); note(); send('reset') })
+  on('copy-code', () => copy(get('code')))
   on('long-copy', () => copy(get('long')))
+  on('copy', () => get('copy-link').click())
   on('copy-link', () => {
     if (!navigator.clipboard?.writeText) dialog.querySelector('details').open = true
     copy(get('link'))
   })
   on('paste', paste)
+  visible('nearby', typeof navigator.bluetooth?.requestDevice === 'function')
+  on('nearby', findNearby)
+  visible('camera', 'capture' in get('photo') && navigator.maxTouchPoints > 0)
+  on('camera', () => { get('photo').value = ''; get('photo').click() })
+  get('photo').onchange = () => importFile(get('photo').files[0])
   on('import', () => { get('image').value = ''; get('image').click() })
   get('image').onchange = () => importFile(get('image').files[0])
   for (const id of ['code','link','long']) on(id, () => select(get(id)))
-  codeField().oninput = fieldChanged
+  codeField().onbeforeinput = event => {
+    if (event.inputType === 'insertText' && !event.isComposing && event.data?.length === 1) {
+      const field = codeField()
+      const rest = field.value.slice(0,field.selectionStart) + field.value.slice(field.selectionEnd)
+      if (!/^[a-z0-9]$/i.test(event.data) || rest.replace('-','').length >= 6) event.preventDefault()
+    }
+  }
+  codeField().oninput = event => {
+    const field = codeField()
+    if (event.isComposing) return
+    const at = field.selectionStart
+    const before = field.value.slice(0,at).replace(/[^a-z0-9]/gi,'').length
+    const whole = event.data?.length > 1 || event.inputType === 'insertFromPaste' ||
+      event.inputType === 'insertReplacementText'
+    setEntry(field.value,whole)
+    if (!whole) {
+      const pos = before + (before > 3 ? 1 : 0)
+      field.setSelectionRange(pos,pos)
+    }
+  }
   dialog.addEventListener('keydown', event => {
     event.stopPropagation()
     if (event.key !== 'Enter' || event.isComposing || event.repeat || review) return
@@ -280,12 +501,11 @@ export function installConnect(action) {
     if (get('receive').hidden || review) return
     const file = event.clipboardData?.files[0]
     if (file) {event.preventDefault(); importFile(file)}
-    else if (event.target !== codeField()) {
+    else {
       const value = event.clipboardData?.getData('text/plain')?.trim()
       if (!value || value.length > 8192) return
       event.preventDefault()
-      codeField().value = value
-      fieldChanged()
+      setEntry(value,true)
     }
   })
   dialog.ondragover = event => event.preventDefault()
@@ -310,10 +530,10 @@ export function installConnect(action) {
       if (!dialog.open || generation !== sequence) return
       const anchor = document.createElement('a')
       anchor.href = URL.createObjectURL(blob)
-      anchor.download = 'Bluefin-' + new Date().toISOString().slice(0,10) + '.bluefin'
+      anchor.download = 'Bluefin-' + new Date().toISOString().slice(0,10) + '.bf'
       anchor.click()
       setTimeout(() => URL.revokeObjectURL(anchor.href), 60000)
-      text('backup-note','Keep the downloaded file somewhere private outside this browser. Save a new copy after changes.')
+      text('backup-note','Keep this .bf profile private. It contains links and settings. Back up media separately.')
     } catch {
       text('backup-note','Couldn’t save a backup. Finish any connection changes and check browser storage, then retry.')
     } finally { get('backup').disabled = false }
@@ -323,7 +543,7 @@ export function installConnect(action) {
       const url = get('link').value
       if (!url || get('share').hidden) return
       const payload = action === 'send-qr' ? {files:[qrFile]} : action === 'send-code' ?
-        {text:(!state?.inactive && get('code').value) || get('long').value} : {url}
+        {text:get('code').value} : {url}
       await navigator.share({title:'Bluefin Connect', ...payload})
     } catch (e) { if (e.name !== 'AbortError') note('Use Save QR or Copy link instead.') }
   })
@@ -333,11 +553,12 @@ export function installConnect(action) {
 
 export function showInvitation(locator, link, side, pixels, deadline, manual) {
   const version = ++sequence
-  get('code').value = locator ? locator.slice(0,4)+'-'+locator.slice(4) : ''
+  get('code').value = groupedCode(locator)
   get('link').value = link
   visible('system', typeof navigator.share === 'function')
-  visible('nearby', typeof navigator.share === 'function')
-  visible('send-code', !!(locator || manual) && typeof navigator.share === 'function')
+  visible('share-hint', typeof navigator.share === 'function')
+  visible('copy-code', !!locator)
+  visible('send-code', !!locator && typeof navigator.share === 'function')
   visible('send-qr',false)
   if (shareFile) URL.revokeObjectURL(shareFile)
   shareFile = URL.createObjectURL(new Blob([link], {type:'text/plain'}))
@@ -416,15 +637,18 @@ export function confirmMatch(digits,issuer) {
 }
 
 export function closeConnect() {
+  nearbyDevice?.gatt?.disconnect()
   if (!dialog) return
   edit++
+  finishCheck()
   finishReview(false)
   clearInvitation()
   window.visualViewport?.removeEventListener('resize', resizePanel)
   window.visualViewport?.removeEventListener('scroll', fitPanel)
   document.body.style.removeProperty('--pair-tile')
   dialog.close()
-  codeField().value = get('image').value = ''
+  clearEntry()
+  get('image').value = get('photo').value = ''
   get('libraries').replaceChildren()
   get('devices').replaceChildren()
   text('message','')
@@ -465,7 +689,7 @@ function deviceRow(device) {
       const title = (access.grant ? 'Share ' : 'Stop sharing ') + access.label
       actions.append(button(title, () => {
         const cancel = button('Cancel', () => { reset(); actions.firstChild.focus() })
-        const prompt = access.grant ? 'Allow this device to request access to ' + access.label + '?' :
+        const prompt = access.grant ? 'Share ' + access.label + ' with this device?' :
           'Withdraw this device’s access to ' + access.label + '?'
         actions.replaceChildren(element('p',prompt),cancel,
           button(access.grant ? 'Confirm sharing' : 'Confirm withdrawal', () => send('access', access.key)))
@@ -493,19 +717,43 @@ export function updateConnect(raw) {
   const idle = !busy && !pending
   if (lastPeers !== undefined && next.peers > lastPeers && (state?.pending || state?.issuing || state?.busy)) {
     linked = true
-    codeField().value = ''
+    clearEntry()
     note()
   }
   if (!next.peers || next.received) linked = false
   if (next.error || pending && !hasQR) note()
   const success = linked && idle && !next.received && !next.error
-  if (pending) codeField().value = ''
+  if (pending || next.received) clearEntry()
   lastPeers = next.peers
   // Preserve a user's scroll position during status and countdown updates.
   const changedStep = (success && get('success').hidden) ||
     (hasQR && get('share').hidden) || (idle && next.received && get('ready').hidden) ||
     (idle && !next.received && !success && get('start').hidden) ||
     (next.error && next.message !== state?.message)
+  const selected = next.selectedLibrary
+  const missing = next.peers && !next.libraries?.length
+  text('linked-info', missing ? 'Looking for a shared library. You can close Connect while Bluefin checks.' :
+    next.automatic ? 'Automatic library sharing is on.' :
+    next.devices?.some(d => d.access?.some(a => a.grant)) ? 'Share a library with this device? Choose Share below or select Done to keep access unchanged.' : 'Your devices are linked. You can manage library access below.')
+  visible('policy',idle && !next.received && !!selected)
+  get('auto').value = next.automatic ? 'on' : 'off'
+  text('audience',next.automatic ? selected+' is shared with linked devices. Turning this off keeps existing grants.' :
+    'Turning this on shares '+selected+' with existing and future linked devices.')
+  visible('network',idle && !next.received && !!next.peers)
+  const route = next.libraryPath === 'peer' ? 'Library connected through a linked device' :
+    next.libraryPath === 'library' ? 'Library connected' : ''
+  const contact = next.recent ? next.recent+' contacted recently' : route ? 'Checking other devices' : 'No recent contact'
+  const waiting = next.reachable ? 'Checking for a shared library.' :
+    next.known ? 'Reconnecting to saved devices on your network.' :
+    next.recent ? 'Waiting for a library offer from your network.' :
+    'Waiting for a linked device to share its connections. Your link is saved.'
+  text('network',contact+' · '+(next.reachable || 0)+' reachable through peers'+
+    (missing ? ' · '+waiting : ''))
+  const recovery = ({finding:'Looking for your library with this passkey…',saved:'Library saved with your passkey.',
+    unsaved:'This library is available here. Passkey recovery is unavailable.',unreachable:'No library found with this passkey yet. Linked devices will keep checking.'})[next.passkey]
+  visible('passkey',!!recovery && !pending && !next.received)
+  text('passkey',recovery || '')
+  visible('find',idle && !next.received && (missing || next.passkey === 'unreachable'))
   visible('success',success)
   visible('install',success && document.documentElement.hasAttribute('data-installable'))
   visible('scope-row', idle && !success && !!next.libraries?.length)
@@ -517,23 +765,33 @@ export function updateConnect(raw) {
     get('devices').replaceChildren(...(next.devices || []).map(deviceRow))
   }
   visible('receive', idle && !next.received && !success)
+  get('submit').disabled = false
   visible('submit', !!codeField().value.trim())
   visible('ready', idle && next.received)
   if (next.received) text('review','Invitation ready. Connect only if you trust the sender.')
   visible('share',hasQR)
   visible('short',!!get('code').value && !next.inactive)
-  visible('send-code',typeof navigator.share === 'function' && (!!get('long').value || (!!get('code').value && !next.inactive)))
+  visible('send-code',typeof navigator.share === 'function' && !!get('code').value && !next.inactive)
   visible('stop',next.issuing || next.preparing)
   visible('cancel',next.lookup)
-  visible('clear',next.expired)
-  visible('refresh',(next.retrying || next.pending) && !next.expired)
+  visible('clear',next.expired || next.canCancel || next.resolving)
+  get('clear').disabled = !!busy
+  text('clear',next.expired ? 'Clear expired request' : next.resolving ? 'Cancel saved code' : 'Cancel request')
+  const canCheck = (next.retrying || next.pending) && !next.expired && !busy
+  visible('refresh',canCheck)
+  if (!canCheck) finishCheck()
+  else if (checking !== undefined && (next.checks !== checking || next.error)) {
+    finishCheck(next.error ? next.message : next.resolving ? 'No reply yet. Check the code or use a fresh private link.' : 'Checked. Waiting for the other device to finish pairing.')
+  }
   visible('long-wrap', !!get('long').value)
   text('progress',next.verifying ? (next.enrolling ? 'Resuming the saved device request…' : 'Verifying saved library access…') :
     next.retrying ? (navigator.onLine === false ? 'Offline. Reconnecting when the network returns.' : 'Waiting for the library. Retrying automatically.') :
     next.preparing ? 'Creating your code…' : next.lookup ? 'Finding the other screen…' :
     next.expired ? 'This request expired.' : busy ? 'Connecting…' :
     pending && next.phase ? next.phase : pending && !hasQR ? 'Request saved. Pairing resumes when both devices are online.' : '')
-  text('message',success ? 'Device linked.' : next.message || (next.inactive ? 'Short code unavailable. Use the QR or link.' :
+  const showRoute = route && !next.error && !pending && !next.issuing && !next.preparing &&
+    (!next.message || /^(Library ready\.|Library access is saved\.|Library access saved\.|Waiting for a library or relay)/.test(next.message))
+  text('message',success ? 'Device linked.' : showRoute ? route : next.message || (next.inactive ? 'Short code unavailable. Use the QR or link.' :
     next.peers && !pending ? next.peers+' linked '+(next.peers===1?'device':'devices') : ''))
   get('message').classList.toggle('problem', next.error)
   if (JSON.stringify(state?.libraries) !== JSON.stringify(next.libraries)) {

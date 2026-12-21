@@ -10,6 +10,7 @@ use axum::{
     http::{HeaderName, HeaderValue, Method, Request, Uri, header},
 };
 use bluefin_mesh_connect::native::{PqcConnection, PqcEndpoint};
+use bluefin_mesh_connect::protocol::{RESPONSE_CHUNK_BYTES as CHUNK, response_chunk};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -22,7 +23,6 @@ use tower::ServiceExt;
 
 const MAX_CONTROL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-const CHUNK: usize = 8192;
 const MAX_CONNECTIONS: usize = 64;
 
 /// Only this module constructs it from a completed inner TLS connection.
@@ -31,6 +31,11 @@ const MAX_CONNECTIONS: usize = 64;
 pub(crate) struct MeshOrigin {
     remote_endpoint: String,
 }
+// Only the authenticated inner session can establish a delegation parent.
+// A request body, forwarding peer or HTTP header cannot set this extension.
+#[derive(Clone)]
+pub(crate) struct GrantParent(pub(crate) String);
+
 impl MeshOrigin {
     pub(crate) fn remote_endpoint(&self) -> &str {
         &self.remote_endpoint
@@ -144,6 +149,10 @@ pub async fn run(
 ) -> Result<Receipt, ApiError> {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let mut jobs = JoinSet::new();
+    let mut returns = JoinSet::new();
+    if let Some(owner) = state.mesh_accounts().cloned() {
+        returns.spawn(owner.library_return_loop(state.clone(), stop.clone()));
+    }
     let mut joined = 0;
     loop {
         tokio::select! {
@@ -167,6 +176,7 @@ pub async fn run(
             }
         }
     }
+    returns.shutdown().await;
     endpoint.close().await;
     let drain = async {
         while jobs.join_next().await.is_some() {
@@ -206,7 +216,25 @@ async fn serve_connection(
             .get("body")
             .and_then(|v| v.get("type"))
             .and_then(Value::as_str);
-        if kind == Some("revoke_session") {
+        if kind == Some("managed_storage") {
+            use crate::handlers::bluefin_mesh_accounts::managed_storage;
+            let request: bluefin_mesh_connect::protocol::Envelope<managed_storage::Command> =
+                serde_json::from_value(request).map_err(|_| malformed())?;
+            request.require_version().map_err(|_| denied())?;
+            service.storage_command(&state,&peer,&origin,connection,request.body).await?;
+        } else if kind == Some("remember_library") {
+            use crate::handlers::bluefin_mesh_accounts::passkey_library::Registration;
+            let request: bluefin_mesh_connect::protocol::Envelope<Registration> =
+                serde_json::from_value(request).map_err(|_| malformed())?;
+            if request.require_version().is_err() || request.body.binding != connection.binding() {
+                return Err(denied());
+            }
+            let saved = service
+                .remember_library(&state, &peer, request.body)
+                .await
+                .is_ok();
+            connection.send(&saved).await.map_err(transport)?;
+        } else if kind == Some("revoke_session") {
             let request: RevokeEnvelope =
                 serde_json::from_value(request).map_err(|_| malformed())?;
             if request.version != 1 || request.body.binding != connection.binding() {
@@ -396,6 +424,53 @@ fn validate_request(input: &HttpRequest, media: bool) -> Result<(Method, Uri), A
     }
     Ok((method, uri))
 }
+// Older native releases express Automatic as a fixed 80 Mbit/s ceiling.
+// Apply a startup budget only to that specific request, never an explicit
+// quality, a capability check, or a request from an unrelated player.
+fn apply_automatic_quality(
+    input: &mut HttpRequest,
+    relay: bool,
+    rtt_ms: u64,
+    estimate: Option<u64>,
+    loss: bool,
+) {
+    let Some(mut value) = input
+        .json_body
+        .clone()
+        .or_else(|| serde_json::from_slice(&input.body).ok())
+    else {
+        return;
+    };
+    if value["IsPlayback"] != true
+        || value["MaxStreamingBitrate"] != 80_000_000
+        || value["DeviceProfile"]["MaxStreamingBitrate"] != 80_000_000
+        || !matches!(
+            value["DeviceProfile"]["Name"].as_str(),
+            Some("Bluefin Apple conservative SDR" | "Bluefin native asset-probed playback")
+        )
+    {
+        return;
+    }
+    // Leave headroom for audio, packet loss and segment size variation.
+    // A single short QUIC connection often has no bandwidth sample yet.
+    let cap = match estimate.filter(|rate| *rate > 0) {
+        Some(rate) => {
+            (rate.saturating_mul(if loss { 5 } else { 7 }) / 10).clamp(640_000, 80_000_000)
+        }
+        None if loss || rtt_ms >= 130 => 720_000,
+        None if rtt_ms >= 55 => 1_100_000,
+        None if relay => 2_400_000,
+        None => return,
+    };
+    value["MaxStreamingBitrate"] = json!(cap);
+    value["DeviceProfile"]["MaxStreamingBitrate"] = json!(cap);
+    if input.json_body.is_some() {
+        input.json_body = Some(value);
+    } else if let Ok(bytes) = serde_json::to_vec(&value) {
+        input.body = bytes;
+    }
+}
+
 fn forwarded_request(
     input: HttpRequest,
     method: Method,
@@ -517,6 +592,83 @@ async fn sanitized_response_body(
     Ok(bytes)
 }
 
+// Ordinary account authorization still runs after this narrower grant.
+// Only catalog reads, existing files and direct-play negotiation pass. GET
+// by itself is insufficient: opening a tuner or HLS transcoder consumes work.
+fn read_only_request(input: &mut HttpRequest, method: &Method, uri: &Uri) -> Result<(), ApiError> {
+    let path = uri.path().to_ascii_lowercase();
+    let parts: Vec<_> = path[1..].split('/').collect();
+    let id = |value: &str| uuid::Uuid::parse_str(value).is_ok();
+    if let ["items", item, "playbackinfo"] = parts.as_slice()
+        && id(item) && method == Method::POST && uri.query().is_none()
+    {
+        let mut body: Value = serde_json::from_slice(&input.body).map_err(|_| malformed())?;
+        let fields = body.as_object_mut().ok_or_else(malformed)?;
+        fields.retain(|key, _| matches!(key.as_str(), "UserId" | "DeviceProfile" | "StartTimeTicks"
+            | "AudioStreamIndex" | "SubtitleStreamIndex"));
+        for (key, flag) in [("EnableDirectPlay", true), ("EnableDirectStream", false),
+            ("EnableTranscoding", false), ("AutoOpenLiveStream", false), ("IsPlayback", false)] {
+            fields.insert(key.into(), Value::Bool(flag));
+        }
+        input.body = serde_json::to_vec(&body).map_err(|_| malformed())?;
+        return Ok(());
+    }
+    if !matches!(*method, Method::GET | Method::HEAD) || !input.body.is_empty() || input.json_body.is_some() {
+        return Err(denied());
+    }
+    let allowed = match parts.as_slice() {
+        ["users", "me"] | ["system", "info", "public"] | ["bluefin", "capabilities"] | ["bluefin","connect","storage"]
+        | ["bluefin", "home", "recommendations"] | ["movies", "recommendations"]
+        | ["items"] | ["items", "latest" | "resume" | "counts"] | ["shows", "nextup"]
+        | ["genres" | "artists" | "persons" | "musicgenres" | "studios" | "years" | "userviews"]
+        | ["livetv", "channels" | "programs" | "guideinfo"] => true,
+        ["users", user, "views" | "items"] => id(user),
+        ["users", user, "items", item] => id(user) && (id(item) || matches!(*item,"latest" | "resume")),
+        ["items", item] | ["items", item, "download" | "similar" | "images" | "ancestors" | "specialfeatures"]
+        | ["shows", item, "episodes" | "seasons"] | ["playlists", item, "items"]
+        | ["items", item, "images", _] | ["items", item, "images", _, _] => id(item),
+        ["videos" | "audio", item, "stream"] if id(item) => {
+            let mut direct = false;
+            for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
+                match key.as_ref() {
+                    "Static" if value == "true" && !direct => direct = true,
+                    "MediaSourceId" | "PlaySessionId" | "Tag" => (),
+                    _ => return Err(denied()),
+                }
+            }
+            direct
+        }
+        _ => false,
+    };
+    if allowed { Ok(()) } else { Err(denied()) }
+}
+
+#[test]
+fn indirect_library_is_read_only_even_when_the_transport_is_direct() {
+    let id = "11111111111141118111111111111111";
+    for (method, path, allowed) in [
+        ("GET", "/Items?Limit=12".into(), true),
+        ("GET", format!("/Videos/{id}/stream?Static=true"), true),
+        ("GET", format!("/Audio/{id}/stream?Static=true&Static=false"), false),
+        ("GET", format!("/Videos/{id}/master.m3u8"), false),
+        ("GET", "/Bluefin/Connect/Devices".into(), false),
+        ("POST", "/Bluefin/Discovery/Requests".into(), false),
+        ("POST", "/LiveTv/Timers".into(), false),
+        ("DELETE", format!("/Items/{id}"), false),
+        ("POST", format!("/Items/{id}/PlaybackInfo"), true),
+    ] {
+        let mut input = HttpRequest {method:method.into(), path, headers:vec![],
+            body: if method=="POST" { br#"{"EnableTranscoding":true,"AutoOpenLiveStream":true}"#.to_vec() } else {vec![]}, json_body:None};
+        let (verb, uri) = validate_request(&input, false).unwrap();
+        assert_eq!(read_only_request(&mut input, &verb, &uri).is_ok(), allowed);
+        if allowed && method=="POST" {
+            let body: Value = serde_json::from_slice(&input.body).unwrap();
+            assert_eq!(body["EnableTranscoding"],false);
+            assert_eq!(body["AutoOpenLiveStream"],false);
+        }
+    }
+}
+
 async fn forward(
     connection: &mut PqcConnection,
     state: &AppState,
@@ -524,14 +676,26 @@ async fn forward(
     peer: &[u8],
     origin: &str,
     app: &Router,
-    control: Control,
+    mut control: Control,
 ) -> Result<(), ApiError> {
     require_network(state)?;
     let authorization = service
         .authorization(state, peer, &control.session_id, origin)
         .await?;
     let (method, uri) = validate_request(&control.request, control.kind == ControlKind::Media)?;
-    let request = forwarded_request(control.request, method, &uri, &authorization, origin)?;
+    if service.library_read_only(&control.session_id).await? {
+        read_only_request(&mut control.request, &method, &uri)?;
+    }
+    if method == Method::POST
+        && uri.path().starts_with("/Items/")
+        && uri.path().ends_with("/PlaybackInfo")
+    {
+        if let Some((relay, rtt, estimate, loss)) = connection.playback_path() {
+            apply_automatic_quality(&mut control.request, relay, rtt, estimate, loss);
+        }
+    }
+    let mut request = forwarded_request(control.request, method, &uri, &authorization, origin)?;
+    request.extensions_mut().insert(GrantParent(control.session_id.clone()));
     let response = app
         .clone()
         .oneshot(request)
@@ -577,7 +741,7 @@ async fn forward(
                 .authorization(state, peer, &control.session_id, origin)
                 .await?;
             connection
-                .send(&json!({"version":1,"body":{"type":"response_chunk","bytes":chunk}}))
+                .send(&response_chunk(chunk))
                 .await
                 .map_err(transport)?;
         }
@@ -603,7 +767,10 @@ async fn forward(
                     service
                         .authorization(state, peer, &control.session_id, origin)
                         .await?;
-                    connection.send(&json!({"version":1,"body":{"type":"response_chunk","bytes":&pending[..send_len]}})).await.map_err(transport)?;
+                    connection
+                        .send(&response_chunk(&pending[..send_len]))
+                        .await
+                        .map_err(transport)?;
                     pending.drain(..send_len);
                 }
             }
@@ -614,7 +781,7 @@ async fn forward(
                 .authorization(state, peer, &control.session_id, origin)
                 .await?;
             connection
-                .send(&json!({"version":1,"body":{"type":"response_chunk","bytes":pending}}))
+                .send(&response_chunk(&pending))
                 .await
                 .map_err(transport)?;
         }
@@ -733,6 +900,40 @@ fn sanitize_manifest(bytes: &[u8], secret: &str) -> Result<Vec<u8>, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mesh_playback_budgets_automatic_quality_only() {
+        for (relay, rtt, estimate, loss, original, expected) in [
+            (false, 4, None, false, 80_000_000, 80_000_000),
+            (true, 140, None, false, 80_000_000, 720_000),
+            (false, 70, None, false, 80_000_000, 1_100_000),
+            (true, 10, Some(1_000_000), false, 80_000_000, 700_000),
+            (true, 10, Some(2_000_000), true, 80_000_000, 1_000_000),
+            (true, 140, None, true, 200_000_000, 200_000_000),
+            (true, 140, None, true, 3_000_000, 3_000_000),
+        ] {
+            for structured in [false, true] {
+                let profile = json!({"IsPlayback":true,"MaxStreamingBitrate":original,
+                    "DeviceProfile":{"Name":"Bluefin native asset-probed playback","MaxStreamingBitrate":original}});
+                let mut input = HttpRequest {
+                    method: "POST".into(),
+                    path: "/Items/a/PlaybackInfo".into(),
+                    headers: vec![],
+                    body: if structured {
+                        vec![]
+                    } else {
+                        serde_json::to_vec(&profile).unwrap()
+                    },
+                    json_body: structured.then_some(profile),
+                };
+                apply_automatic_quality(&mut input, relay, rtt, estimate, loss);
+                let value = input
+                    .json_body
+                    .unwrap_or_else(|| serde_json::from_slice(&input.body).unwrap());
+                assert_eq!(value["MaxStreamingBitrate"], expected);
+                assert_eq!(value["DeviceProfile"]["MaxStreamingBitrate"], expected);
+            }
+        }
+    }
     #[test]
     fn tv_media_admission_requires_the_exact_read_only_capability_route() {
         let grant = "a1".repeat(32);

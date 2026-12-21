@@ -13,6 +13,18 @@ import org.junit.Test
 import java.util.ArrayDeque
 
 class DeviceLinkCoordinatorTest {
+    @Test fun sixCharacterLocatorIsSeparateFromApprovalAndPrivateCodes() {
+        var entry = ""
+        for (key in "ab!c--1234") entry = deviceCodeEntry(entry + key, entry)
+        assertEquals("ABC-123", entry)
+        assertEquals(entry, deviceCodeEntry("abc123", ""))
+        assertEquals("ABC123", normalizeDeviceLocator(entry))
+        assertNull(normalizeLibraryShortCode(entry))
+        assertNull(normalizeDeviceLinkManualCode(entry))
+        assertNull(normalizeDeviceLocator("ABCD-1234"))
+        assertTrue(deviceLinkUsesRelays("meshDeviceLinkMatchStart"))
+    }
+
     private val seed = "01".repeat(32)
     private val peer = DeviceLinkPeer("02".repeat(32), "03".repeat(32))
     private val other = DeviceLinkPeer("04".repeat(32), "05".repeat(32))

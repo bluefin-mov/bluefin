@@ -1,7 +1,4 @@
-// A fixed-origin transport for the Rust watch-page parser. Never forward
-// viewer headers, library URLs, search terms, account identifiers or cookies.
-const limit = 2500000
-const origin = 'https://www.themoviedb.org'
+// Fixed public resources only. Never forward browser credentials or profile data.
 const headers = {
   'Cache-Control': 'no-store', 'Cross-Origin-Resource-Policy': 'same-origin',
   'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; sandbox",
@@ -17,18 +14,15 @@ const editions = new Set([
   65238, 67979, 78027
 ])
 const textLimit = 4 * 1024 * 1024
-async function book(id, read, portable, art) {
-  if (!editions.has(Number(id)) && !(art && (id === '100' || id === '62383'))) return failure(404)
-  const max = !art ? textLimit : art === 'cover' ? 1024 * 1024 : 256 * 1024
-  const mime = art ? 'image/jpeg' : 'text/plain'
+async function book(id, read, portable) {
+  if (!editions.has(Number(id))) return failure(404)
+  const max = textLimit
+  const mime = 'text/plain'
   const parent = id.slice(0, -1).split('').join('/')
-  const file = art === 'cover'
-    ? 'https://www.gutenberg.org/files/' + id + '/' + id + '-h/images/cover.jpg'
-    : art === 'thumbnail'
-    ? 'https://www.gutenberg.org/cache/epub/' + id + '/pg' + id + '.cover.medium.jpg'
-    : 'https://mirrors.xmission.com/gutenberg/' + parent + '/' + id + '/' + id + '-0.txt'
+  const file = 'https://mirrors.xmission.com/gutenberg/' + parent + '/' + id + '/' + id + '-0.txt'
   try {
     const source = await read(file, {
+      cf: { cacheEverything: true, cacheTtlByStatus: { '200': 86400, '400-599': 0 } },
       redirect: 'manual', signal: AbortSignal.timeout(20000),
       headers: { 'Accept': mime, 'User-Agent': 'Bluefin/1.0 (https://bluefin.mov)' }
     })
@@ -45,60 +39,37 @@ async function book(id, read, portable, art) {
       controller.enqueue(chunk)
     } })
     return new Response(source.body.pipeThrough(bounded), {
-      headers: { ...headers, 'Content-Type': art ? mime : 'text/plain; charset=utf-8', ...(portable ? {
+      headers: { ...headers, 'Cache-Control': 'private, max-age=86400', 'Vary': 'Origin', 'Content-Type': 'text/plain; charset=utf-8', ...(portable ? {
         'Access-Control-Allow-Origin': 'http://127.0.0.1:48327', 'Cross-Origin-Resource-Policy': 'cross-origin'
       } : {}) }
     })
   } catch { return failure(502) }
 }
-export async function lookup(request, read = fetch) {
+export async function lookup(request, read = fetch, env, ctx) {
   const url = new URL(request.url)
   if (request.method !== 'GET' || url.search || url.hash || url.username || url.password) return failure(404)
-  const edition = /^\/catalog\/books\/([1-9][0-9]{0,4})(?:\/(cover|thumbnail))?$/.exec(url.pathname)
+  const edition = /^\/catalog\/books\/([1-9][0-9]{0,4})$/.exec(url.pathname)
   const portable = edition && request.headers.get('Origin') === 'http://127.0.0.1:48327'
   if (!portable && request.headers.get('Sec-Fetch-Site') === 'cross-site') return failure(403)
-  if (edition) return book(edition[1], read, portable, edition[2])
+  if (edition) return book(edition[1], read, portable)
   if (url.pathname === '/catalog/country') {
     const code = request.cf?.country
     return /^[A-Z]{2}$/.test(code) && code !== 'XX' ? new Response(code, { headers }) : failure(404)
   }
-  const artwork = /^\/catalog\/art\/(movie|tv)\/([1-9][0-9]{0,9})$/.exec(url.pathname)
-  const match = artwork || /^\/catalog\/watch\/(movie|tv)\/([1-9][0-9]{0,9})\/([A-Z]{2})$/.exec(url.pathname)
-  if (!match) return failure(404)
-  const [, kind, id, country] = match
-  const target = new URL('/' + kind + '/' + id + (artwork ? '/images/logos' : '/watch?locale=' + country), origin)
-  const signal = AbortSignal.timeout(9000)
+  const league = /^\/catalog\/scores\/(pl|bl1|bl2|ffb1|del)$/.exec(url.pathname)?.[1]
+  if (!league) return failure(404)
   try {
-    let response
-    for (let i = 0; i < 2; i++) {
-      response = await read(target.href, {
-        redirect: 'manual', signal,
-        headers: { 'User-Agent': 'Bluefin/1.0 (https://bluefin.mov)', Accept: 'text/html' },
-        cf: { cacheEverything: true, cacheTtlByStatus: { '200': 900, '400-599': 0 } }
-      })
-      if (response.status === 200) break
-      await response.body?.cancel()
-      if (![301, 302, 307, 308].includes(response.status)) return failure(502)
-      const next = new URL(response.headers.get('location') || '', origin)
-      const path = /^\/(movie|tv)\/([1-9][0-9]*)(?:-[^/]+)?\/(watch|images\/logos)\/?$/.exec(next.pathname)
-      if (next.origin !== origin || next.username || next.password || next.hash ||
-          path?.[1] !== kind || path[2] !== id || path[3] !== (artwork ? 'images/logos' : 'watch') || next.search !== target.search) return failure(502)
-      target.pathname = next.pathname
-    }
-    if (response.status !== 200 || !response.body || !/^text\/html\b/i.test(response.headers.get('content-type')) ||
-        Number(response.headers.get('content-length')) > limit) {
-      await response.body?.cancel()
-      return failure(502)
-    }
-    let size = 0
-    const bounded = new TransformStream({ transform(chunk, controller) {
-      size += chunk.byteLength
-      if (size > limit) throw Error('Watch page too large')
-      controller.enqueue(chunk)
-    } })
-    return new Response(response.body.pipeThrough(bounded), {
-      headers: { ...headers, 'X-Bluefin-Page': target.href }
-    })
-  } catch { return failure(502) }
+    const key = new Request('https://bluefin.mov/catalog/scores/' + league)
+    const cache = globalThis.caches?.default
+    const hit = await cache?.match(key).catch(() => null)
+    if (hit) return hit
+    const scores = await env.SCORES.getByName(league).read(league)
+    if (!scores) return failure(503)
+    const ttl = Math.max(0, Math.min(21600, Math.floor((scores.until - Date.now()) / 1000)))
+    const response = Response.json(scores, {headers: {...headers,
+      'Content-Type':'application/json', 'Cache-Control':'public, max-age=' + ttl}})
+    if (ttl && cache && ctx) ctx.waitUntil(cache.put(key, response.clone()).catch(() => {}))
+    return response
+  } catch { return failure(503) }
 }
-export default { fetch(request) { return lookup(request) } }
+export default { fetch(request, env, ctx) { return lookup(request, fetch, env, ctx) } }

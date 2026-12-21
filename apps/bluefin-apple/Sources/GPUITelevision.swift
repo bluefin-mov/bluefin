@@ -15,13 +15,16 @@ struct GPUIRemotePan {
     private var horizontal: Bool?
     private var last: CGFloat = 0
     private var distance: CGFloat = 0
-    private var coast: CGFloat = 0
-    private var previousTime: CFTimeInterval?
     private var lastStep: CFTimeInterval?
-    private static let stride: CGFloat = 100
+    // UIKit sees a single focusable Metal surface. Measure actual travel on
+    // that surface before interpreting velocity. A row is taller than a tile.
+    private var stride: CGFloat { horizontal == true ? 160 : 220 }
+    private var interval: CFTimeInterval { horizontal == true ? 0.115 : 0.145 }
+    private static let threshold: CGFloat = 44
 
     mutating func update(_ phase: UIGestureRecognizer.State, translation: CGPoint, velocity: CGPoint,
-                         time: CFTimeInterval = CACurrentMediaTime()) -> GPUIRemoteKey? {
+                         time: CFTimeInterval = CACurrentMediaTime(),
+                         reduceMotion: Bool = false) -> GPUIRemoteKey? {
         switch phase {
         case .began: self = Self(); tracking = true
         case .changed, .ended: break
@@ -32,26 +35,34 @@ struct GPUIRemotePan {
         let across = horizontal ?? (abs(translation.x) > abs(translation.y))
         let travel = across ? translation.x : translation.y
         let speed = across ? velocity.x : velocity.y
-        if horizontal == nil {
+        let firstStep = horizontal == nil
+        if firstStep {
             let drift = across ? translation.y : translation.x
-            guard abs(travel) >= 1.2 * abs(drift),
-                  abs(travel) >= 36 || (abs(travel) >= 12 && abs(speed) >= 450 && speed.sign == travel.sign)
-            else { return nil }
+            guard abs(travel) >= 1.2 * abs(drift), abs(travel) >= Self.threshold else { return nil }
             horizontal = across
-            distance = (travel < 0 ? -1 : 1) * max(0, abs(travel) - 36)
+            distance = travel - (travel < 0 ? -Self.threshold : Self.threshold)
             lastStep = time
         } else {
             let delta = travel - last
             if abs(delta) > 8 && delta.sign != distance.sign { distance = 0 }
             distance += delta
         }
-        let first = previousTime == nil
-        previousTime = time
         last = travel
-        if phase == .ended && abs(speed) > 480 && (distance == 0 || speed.sign == distance.sign) {
-            coast = min(3200, max(-3200, speed))
+        if phase == .ended {
+            if reduceMotion {
+                let step = firstStep ? direction(travel) : nil
+                self = Self()
+                return step
+            }
+            // Only a committed stroke can coast. Never queue more than two
+            // steps after lift, even if the remote reports a velocity spike.
+            if abs(travel) >= Self.threshold + stride, abs(speed) >= 1400,
+               speed.sign == travel.sign, distance == 0 || distance.sign == travel.sign {
+                distance += min(stride, abs(speed) * 0.065) * (speed < 0 ? -1 : 1)
+            }
+            distance = min(2 * stride, max(-2 * stride, distance))
         }
-        return first ? direction(travel) : advance(at: time)
+        return firstStep ? direction(travel) : advance(at: time)
     }
 
     private func direction(_ amount: CGFloat) -> GPUIRemoteKey {
@@ -60,20 +71,14 @@ struct GPUIRemotePan {
     }
 
     mutating func advance(at time: CFTimeInterval) -> GPUIRemoteKey? {
-        guard let previousTime, let lastStep else { return nil }
-        let elapsed = time - previousTime
-        guard elapsed >= 0 else { return nil }
-        if elapsed > 0.25 && !tracking { self = Self(); return nil }
-        self.previousTime = time
-        if coast != 0 {
-            let decay = CGFloat(exp(-elapsed / 0.19))
-            distance += coast * 0.19 * (1 - decay)
-            coast *= decay
-            if abs(coast) < 75 { coast = 0 }
+        guard let lastStep else { return nil }
+        if !tracking && (time - lastStep > 0.25 || abs(distance) < stride) {
+            self = Self()
+            return nil
         }
-        guard time - lastStep >= 0.075, abs(distance) >= Self.stride else { return nil }
+        guard time - lastStep >= interval, abs(distance) >= stride else { return nil }
         let key = direction(distance)
-        distance += distance < 0 ? Self.stride : -Self.stride
+        distance += distance < 0 ? stride : -stride
         self.lastStep = time
         return key
     }
@@ -85,9 +90,24 @@ struct GPUIRemotePan {
 // independent of Apple sign-in, pairing and library credentials.
 private let settingsKey = "bluefin.gpui.publicPreferences.v1"
 
+#if DEBUG
+// Remote walks use a process-local catalog. Never change a person's pinned
+// sections, source choices or layout from a UI test on their Apple TV.
+private let testingRemote = ProcessInfo.processInfo.arguments.contains {
+    ["--gpui-remote-test", "--gpui-poster-check", "--gpui-navigation-check"].contains($0)
+}
+private var testPreferences: Data?
+@_silgen_name("bluefin_gpui_focus") private func readFocus(_ bytes: UnsafeMutablePointer<UInt8>, _ count: Int) -> Int
+#endif
+
 @_cdecl("bluefin_tv_preferences")
 func readPublicPreferences(_ buffer: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
-    guard let data = UserDefaults.standard.data(forKey: settingsKey) else { return 0 }
+    #if DEBUG
+    let saved = testingRemote ? testPreferences : UserDefaults.standard.data(forKey: settingsKey)
+    #else
+    let saved = UserDefaults.standard.data(forKey: settingsKey)
+    #endif
+    guard let data = saved else { return 0 }
     guard !data.isEmpty, data.count <= capacity else { return -1 }
     data.copyBytes(to: buffer, count: data.count)
     return data.count
@@ -96,6 +116,12 @@ func readPublicPreferences(_ buffer: UnsafeMutablePointer<UInt8>, _ capacity: In
 @_cdecl("bluefin_tv_save_preferences")
 func writePublicPreferences(_ buffer: UnsafePointer<UInt8>, _ count: Int) -> Bool {
     guard (1...65_536).contains(count) else { return false }
+    #if DEBUG
+    if testingRemote {
+        testPreferences = Data(bytes: buffer, count: count)
+        return true
+    }
+    #endif
     UserDefaults.standard.set(Data(bytes: buffer, count: count), forKey: settingsKey)
     return true
 }
@@ -202,6 +228,31 @@ private struct GPUIKeyboard: View {
 @_silgen_name("bluefin_gpui_draw") private func drawFrame()
 @_silgen_name("bluefin_gpui_press") private func pressKey(_ key: Int32) -> Bool
 
+// A press moves once immediately. Holds run on the display clock and never
+// catch up missed frames with a burst after a transition.
+struct GPUIRemoteRepeat {
+    private var held: GPUIRemoteKey?
+    private var next: CFTimeInterval = 0
+
+    mutating func begin(_ key: GPUIRemoteKey, at time: CFTimeInterval) {
+        switch key {
+        case .up, .down, .left, .right: held = key
+        default: held = nil
+        }
+        next = time + 0.46
+    }
+
+    mutating func end(_ key: GPUIRemoteKey) {
+        if held == key { held = nil }
+    }
+
+    mutating func advance(at time: CFTimeInterval) -> GPUIRemoteKey? {
+        guard let held, time >= next else { return nil }
+        next = time + 0.15
+        return held
+    }
+}
+
 // GPUI draws its own focus ring. Give UIKit one actual focus target inside
 // the Metal view so the Siri Remote's indirect touches have a destination.
 @MainActor final class GPUIRemoteView: UIView {
@@ -225,6 +276,14 @@ private struct GPUIKeyboard: View {
         if !other.isEmpty { super.pressesEnded(other, with: event) }
     }
 
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        cancelMotion()
+        let other = presses.filter { $0.type != .menu || !handledBack }
+        if presses.contains(where: { $0.type == .menu }) { handledBack = false }
+        if !other.isEmpty { super.pressesCancelled(other, with: event) }
+    }
+
+    private var repeating = GPUIRemoteRepeat()
     private var pan = GPUIRemotePan()
     private var buttons: [UIGestureRecognizer: GPUIRemoteKey] = [:]
 
@@ -245,7 +304,7 @@ private struct GPUIKeyboard: View {
             addGestureRecognizer(input)
         }
         // A tap recognizer can time out on a deliberate directional press.
-        // Start on button-down, and never repeat on hold or release.
+        // Only directions can repeat. Release and cancellation stop the hold.
         let arrows: [(UIPress.PressType, GPUIRemoteKey)] = [
             (.upArrow, .up), (.downArrow, .down), (.leftArrow, .left), (.rightArrow, .right)
         ]
@@ -265,28 +324,45 @@ private struct GPUIKeyboard: View {
     required init?(coder: NSCoder) { fatalError("GPUIRemoteView is created in code") }
 
     func setActive(_ active: Bool) {
-        pan = GPUIRemotePan()
+        cancelMotion()
         isUserInteractionEnabled = active
         for input in gestureRecognizers ?? [] { input.isEnabled = active }
         if active { window?.rootViewController?.setNeedsFocusUpdate() }
     }
 
-    func cancelMotion() { pan = GPUIRemotePan() }
+    func cancelMotion() {
+        pan = GPUIRemotePan()
+        repeating = GPUIRemoteRepeat()
+    }
     func advance(at time: CFTimeInterval) {
-        if let key = pan.advance(at: time) { onKey?(key) }
+        if let key = repeating.advance(at: time) ?? pan.advance(at: time) { onKey?(key) }
     }
 
     @objc private func moved(_ motion: UIPanGestureRecognizer) {
+        if motion.state == .began { repeating = GPUIRemoteRepeat() }
         if let key = pan.update(motion.state, translation: motion.translation(in: self),
-                                velocity: motion.velocity(in: self)) {
+                                velocity: motion.velocity(in: self),
+                                reduceMotion: UIAccessibility.isReduceMotionEnabled) {
             onKey?(key)
         }
     }
 
     @objc private func pressed(_ input: UIGestureRecognizer) {
-        guard input.state == (input is UILongPressGestureRecognizer ? .began : .ended),
-              let key = buttons[input] else { return }
-        cancelMotion()
+        guard let key = buttons[input] else { return }
+        if input is UILongPressGestureRecognizer {
+            switch input.state {
+            case .began:
+                cancelMotion()
+                repeating.begin(key, at: CACurrentMediaTime())
+            case .ended, .cancelled, .failed:
+                repeating.end(key)
+                return
+            default: return
+            }
+        } else {
+            guard input.state == .ended else { return }
+            cancelMotion()
+        }
         onKey?(key)
     }
 }
@@ -395,7 +471,7 @@ struct GPUITelevisionRoot: View {
         remote.onBack = { [weak self] in self?.receive(.menu) ?? false }
         #if DEBUG
         // UI tests can count actual dispatches even as artwork animates.
-        if ProcessInfo.processInfo.arguments.contains("--gpui-remote-test") {
+        if testingRemote {
             remote.isAccessibilityElement = true
             remote.accessibilityIdentifier = "bluefinGPUIRemote"
             remote.accessibilityValue = ""
@@ -413,7 +489,7 @@ struct GPUITelevisionRoot: View {
         if ProcessInfo.processInfo.arguments.contains("--gpui-poster-check") {
             Task { @MainActor in
                 let keys: [GPUIRemoteKey] = ProcessInfo.processInfo.arguments.contains("--gpui-feature-check")
-                    ? [.right, .select, .down, .details] : [.right, .select, .down, .right, .details]
+                    ? [.down, .right, .details] : [.down, .right, .down, .down, .right, .details]
                 for key in keys {
                     try? await Task.sleep(nanoseconds: key == .down ? 4_000_000_000 : 650_000_000)
                     guard self.clock === link, self.remote.isUserInteractionEnabled else { return }
@@ -422,7 +498,9 @@ struct GPUITelevisionRoot: View {
             }
         } else if ProcessInfo.processInfo.arguments.contains("--gpui-navigation-check") {
             Task { @MainActor in
-                for key: GPUIRemoteKey in [.right, .select, .down, .right, .down, .up, .up, .down, .down, .right, .details] {
+                // Enter Movies, visit the first rail, inspect a poster, then
+                // return to Home. Never press Select on a media action.
+                for key: GPUIRemoteKey in [.down, .right, .down, .down, .right, .details, .menu, .menu, .menu] {
                     try? await Task.sleep(nanoseconds: 400_000_000)
                     guard self.clock === link, self.remote.isUserInteractionEnabled else { return }
                     self.receive(key)
@@ -432,6 +510,9 @@ struct GPUITelevisionRoot: View {
         #endif
     }
 
+    #if DEBUG
+    private var playbackProbe: UIView?
+    #endif
     private var playback: UIViewController?
     private var publicPlayer: AVPlayer?
     private var status: NSKeyValueObservation?
@@ -478,11 +559,29 @@ struct GPUITelevisionRoot: View {
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         publicPlayer = player
-        let controller = UIHostingController(rootView: RoomPlayer(player: player, movie: movie, title: title, close: { [weak self] in
-            self?.playback?.dismiss(animated: true)
-        }))
+        let controller: UIViewController
+        if RoomPolicy.shared.useRooms {
+            controller = UIHostingController(rootView: RoomPlayer(player: player, movie: movie, title: title, close: { [weak self] in
+                self?.playback?.dismiss(animated: true)
+            }))
+        } else {
+            let native = AVPlayerViewController()
+            native.player = player
+            controller = native
+        }
         controller.modalPresentationStyle = .fullScreen
         playback = controller
+        #if DEBUG
+        if testingRemote {
+            // Report the underlying player state even when the controls
+            // have faded out. Do not expose media metadata.
+            let probe = UIView(frame: CGRect(x: 120, y: 120, width: 4, height: 4))
+            probe.isAccessibilityElement = true
+            probe.isUserInteractionEnabled = false
+            probe.accessibilityIdentifier = "bluefinPublicPlayback"
+            playbackProbe = probe
+        }
+        #endif
         surface?.isHidden = true
         previous?.makeKeyAndVisible()
         remote.setActive(false)
@@ -504,6 +603,7 @@ struct GPUITelevisionRoot: View {
             }
         }
         root.present(controller, animated: true)
+        if controller is AVPlayerViewController { player.play() }
         return true
     }
 
@@ -549,7 +649,23 @@ struct GPUITelevisionRoot: View {
             refreshWindow(false)
         }
         if let controller = playback {
+            #if DEBUG
+            if let probe = playbackProbe, let player = publicPlayer {
+                if probe.superview == nil { controller.viewIfLoaded?.window?.addSubview(probe) }
+                let state: String
+                switch player.timeControlStatus {
+                case .playing where player.currentTime().seconds > 0: state = "playing"
+                case .paused: state = "paused"
+                default: state = "loading"
+                }
+                if probe.accessibilityLabel != state { probe.accessibilityLabel = state }
+            }
+            #endif
             guard controller.presentingViewController == nil else { return }
+            #if DEBUG
+            playbackProbe?.removeFromSuperview()
+            playbackProbe = nil
+            #endif
             publicPlayer?.pause()
             publicPlayer = nil
             if let completion { NotificationCenter.default.removeObserver(completion) }
@@ -568,6 +684,19 @@ struct GPUITelevisionRoot: View {
         if surface?.isKeyWindow == true && UIApplication.shared.applicationState == .active {
             remote.advance(at: CACurrentMediaTime())
             drawFrame()
+            #if DEBUG
+            if testingRemote {
+                var buffer = [UInt8](repeating: 0, count: 160)
+                let count = readFocus(&buffer, buffer.count)
+                let label = String(decoding: buffer.prefix(count), as: UTF8.self)
+                if remote.accessibilityLabel != label {
+                    remote.accessibilityLabel = label
+                    // A paired device can run this walk without provisioning
+                    // a second XCTest app. Emit only opaque control identifiers.
+                    FileHandle.standardOutput.write(Data("Bluefin focus \(label)\n".utf8))
+                }
+            }
+            #endif
         } else { remote.cancelMotion() }
     }
 

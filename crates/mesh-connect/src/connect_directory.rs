@@ -18,9 +18,8 @@ pub struct ConnectDirectory {
     pub server_address: ServerAddress,
 }
 impl ConnectDirectory {
-    /// The reviewed public release asset is included in every platform's core.
-    /// An explicit build override takes precedence, including an empty override
-    /// for development. Malformed overrides never fall back to another pin.
+    /// Stock builds have no shared directory. A deployment can explicitly
+    /// provision a pinned directory for its legacy library approvals.
     pub fn compiled() -> Result<Option<Self>> {
         Self::from_release_configuration(
             option_env!("BLUEFIN_CONNECT_DIRECTORY_JSON"),
@@ -176,15 +175,8 @@ mod tests {
     }
 
     #[test]
-    fn connect_directory_committed_release_is_nonempty_canonical_and_public() {
-        let directory = ConnectDirectory::from_release_configuration(None, RELEASE_CONFIGURATION)
-            .expect(
-                "the committed release descriptor must use valid public pins and approved relays",
-            )
-            .expect("shipping source must include its reviewed directory");
-        assert_eq!(
-            serde_json::to_string(&directory).unwrap() + "\n",
-            RELEASE_CONFIGURATION
-        );
+    fn stock_builds_do_not_register_devices_with_a_directory() {
+        assert!(ConnectDirectory::from_release_configuration(None, RELEASE_CONFIGURATION)
+            .unwrap().is_none());
     }
 }

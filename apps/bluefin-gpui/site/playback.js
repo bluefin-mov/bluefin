@@ -4,30 +4,84 @@ function playbackNotice(video, notice, listen, signal) {
   if (!notice) return
   const message = notice.querySelector('[role=status]')
   const close = notice.querySelector('button')
-  let timer, failure = false, waitingAt = 0
-  const failed = () => video.hasAttribute('data-stream-failed') ||
+  const details = notice.querySelector('#buffer-details')
+  const progress = notice.querySelector('progress')
+  const stats = notice.querySelector('#buffer-stats')
+  const transfer = video.__bluefinTransfer = {bytes:0}
+  let docked = false, terminal = false, blocked = false
+  let timer, sample, failure = false, waitingAt = 0, since, last, received, buffered
+  function ahead() {
+    const t = video.currentTime
+    // Only data contiguous with the playhead is useful after a seek.
+    try {
+      const ranges = video.buffered
+      for (let i = 0; i < ranges.length; i++) {
+        if (ranges.start(i) <= t && ranges.end(i) >= t) return ranges.end(i) - t
+      }
+    } catch {}
+    return 0
+  }
+  function report() {
+    if (docked || notice.hidden || failure || signal.aborted || !video.isConnected || video.ended ||
+        video.readyState >= 3 || failed()) return clear()
+    const now = performance.now(), seconds = Math.max(0.1,(now-last)/1000)
+    const ready = ahead()
+    const remaining = video.duration - video.currentTime
+    // A fixed, labelled window of upcoming video. The decoder alone
+    // decides when to resume. A live stream need not have a duration.
+    const window = Number.isFinite(remaining) && remaining > 0 ? Math.min(3,remaining) : 3
+    progress.max = window
+    if (ready > 0) progress.value = Math.min(window,ready)
+    else progress.removeAttribute('value')
+    const amount = ready > 0 && ready < window
+      ? ready.toFixed(1) + ' of ' + Number(window.toFixed(1)) + ' s buffered'
+      : ready.toFixed(1) + ' s buffered'
+    const line = [amount,Math.floor((now-since)/1000) + 's elapsed']
+    if (transfer.measured && seconds > 0) {
+      const rate = Math.max(0,transfer.bytes-received)/seconds
+      line.push(rate >= 1e6 ? (rate/1e6).toFixed(1)+' MB/s' :
+        rate >= 1000 ? (rate/1000).toFixed(1)+' KB/s' : Math.round(rate)+' B/s')
+    } else if (seconds > 0 && ready > buffered && video.currentTime === waitingAt) {
+      // Native media can expose playable seconds without reporting bytes.
+      line.push(((ready-buffered)/seconds).toFixed(1)+' s/s')
+    }
+    last = now
+    received = transfer.bytes
+    buffered = ready
+    stats.textContent = line.join(' · ')
+    details.hidden = false
+    sample = setTimeout(report,1000)
+  }
+  const failed = () => terminal || video.hasAttribute('data-stream-failed') ||
     (!video.hasAttribute('data-hls-managed') && video.error && video.error.code !== 1)
   function clear() {
     clearTimeout(timer)
+    clearTimeout(sample)
+    details.hidden = true
+    stats.textContent = ''
     timer = undefined
     failure = false
     notice.hidden = true
     message.textContent = ''
   }
   function waiting() {
-    if (failure || timer !== undefined || !notice.hidden || video.readyState >= 3) return
+    if (signal.aborted || docked || blocked || failed() || failure || timer !== undefined || !notice.hidden || video.readyState >= 3) return
     waitingAt = video.currentTime
+    since = last = performance.now()
+    received = transfer.bytes
+    buffered = ahead()
     timer = setTimeout(() => {
       timer = undefined
       if (!video.isConnected || video.ended || video.readyState >= 3 ||
-          (video.paused && !video.autoplay) || failed()) return
+          (video.paused && !video.autoplay && video.id !== "media") || failed()) return
       message.textContent = video.currentTime > 0 ? 'Buffering…' : 'Loading…'
       close.hidden = true
       notice.hidden = false
+      report()
     }, 800)
   }
   function error() {
-    if (!failed()) return
+    if (signal.aborted || docked || !failed()) return
     clear()
     failure = true
     // Let all the native error handlers finish before reporting a failure.
@@ -38,20 +92,49 @@ function playbackNotice(video, notice, listen, signal) {
       notice.hidden = false
     }, 0)
   }
-  signal.addEventListener('abort', clear, {once:true})
+  // This transport survives a trip to the mini player. Suppress delayed
+  // events as well as the visible notice until the player is expanded.
+  transfer.dock = value => {
+    docked = value
+    clear()
+    if (!docked) {
+      if (failed()) error()
+      else if (blocked) transfer.feedback('blocked')
+      else if (!video.paused || video.id === 'media' && !video.currentSrc) waiting()
+    }
+    return !!failed()
+  }
+  transfer.feedback = kind => {
+    if (signal.aborted) return
+    terminal = kind === 'failed'
+    blocked = kind === 'blocked'
+    clear()
+    if (docked) return
+    if (terminal) error()
+    else if (blocked) {
+      message.textContent = 'Press Play to begin.'
+      close.hidden = false
+      notice.hidden = false
+    } else if (kind === 'starting') waiting()
+  }
+  signal.addEventListener('abort', () => {
+    clear()
+    if (video.__bluefinTransfer === transfer) delete video.__bluefinTransfer
+  }, {once:true})
   close.addEventListener('click', clear, {signal})
   listen('error', error)
   listen('emptied', () => { if (!failed()) clear() })
-  listen('loadstart', () => { clear(); waiting() })
-  for (const type of ['waiting','stalled','play']) listen(type, waiting)
-  listen('pause', () => { if (!failure) clear() })
-  for (const type of ['playing','canplay','ended']) listen(type, clear)
+  listen('loadstart', () => { if (!terminal && !blocked) { clear(); waiting() } })
+  for (const type of ['waiting','stalled','play','seeking']) listen(type, waiting)
+  listen('pause', () => { if (!failure && !blocked) clear() })
+  listen('playing', () => transfer.feedback('playing'))
+  for (const type of ['canplay','ended']) listen(type, () => { if (!terminal && !blocked) clear() })
   listen('timeupdate', () => {
     if (!notice.hidden && !video.paused && video.readyState >= 2 &&
         video.currentTime !== waitingAt && !failed()) clear()
   })
   if (failed()) error()
-  else if (video.autoplay || !video.paused) waiting()
+  else if (video.autoplay || !video.paused || video.id === "media") waiting()
 }
 
 // One active element owns OS controls. No Cast script or background device scan.
@@ -61,8 +144,41 @@ export function controls(browser, localQuality) {
   function fileClosed(url) { files.delete(url) }
   let active, handlers = []
   const session = browser.navigator.mediaSession
+  const document = browser.document
+  // A hidden page can stop painting its room canvas before WebKit reports
+  // the presentation change. Only an explicit decoder PiP ticket survives.
+  function inline(video) {
+    if (!video || video.hasAttribute('data-bluefin-pip')) return
+    video.removeAttribute?.('autopictureinpicture')
+    video.setAttribute?.('disablepictureinpicture', '')
+    if ('autoPictureInPicture' in video) video.autoPictureInPicture = false
+    if ('disablePictureInPicture' in video) video.disablePictureInPicture = true
+    try {
+      if (video.webkitPresentationMode === 'picture-in-picture')
+        video.webkitSetPresentationMode('inline')
+      else if (document?.pictureInPictureElement === video)
+        document.exitPictureInPicture()?.catch(() => {})
+    } catch {} // WebKit may have already retired the presentation.
+  }
+  function checkPresentation() {
+    if (active) inline(active.video)
+    inline(document?.getElementById('bf-room-output'))
+  }
+  document?.addEventListener?.('visibilitychange', checkPresentation)
+  browser.addEventListener?.('pagehide', checkPresentation)
+  browser.addEventListener?.('pageshow', checkPresentation)
+  function dock(value) {
+    if (!active) return false
+    active.docked = value
+    document?.body?.toggleAttribute('data-player-docked', value)
+    const status = browser.document?.getElementById('media-status')
+    if (status) status.textContent = ''
+    return active.video.__bluefinTransfer?.dock?.(value) ?? false
+  }
   function clear(video) {
     if (!active || active.video !== video) return
+    dock(true)
+    document?.body?.removeAttribute('data-player-docked')
     active.events.abort()
     delete video.__bluefinQuality
     active = undefined
@@ -78,6 +194,7 @@ export function controls(browser, localQuality) {
     if (active) clear(active.video)
     const events = new AbortController()
     const owner = active = {video, events, shareable, title}
+    if (video.setAttribute) inline(video)
     async function inspect() {
       const src = video.currentSrc
       const file = files.get(src)
@@ -132,7 +249,7 @@ export function controls(browser, localQuality) {
     if (!canRoute()) return
     const video = active.video
     const showError = error => {
-      if (video !== active?.video || error?.name === 'NotAllowedError' || error?.name === 'AbortError') return
+      if (video !== active?.video || active.docked || error?.name === 'NotAllowedError' || error?.name === 'AbortError') return
       const status = browser.document.getElementById('media-status')
       status.textContent = 'No compatible playback device is available.'
       browser.setTimeout(() => {
@@ -157,7 +274,7 @@ export function controls(browser, localQuality) {
     const owner = active
     function flash(message) {
       const status = browser.document?.getElementById('media-status')
-      if (owner !== active || !status || status.textContent) return
+      if (owner !== active || owner.docked || !status || status.textContent) return
       status.textContent = message
       browser.setTimeout(() => { if (status.textContent === message) status.textContent = '' }, 2800)
     }
@@ -169,5 +286,5 @@ export function controls(browser, localQuality) {
       if (error.name !== 'AbortError') flash('Could not share this title.')
     }
   }
-  return {attach, clear, canRoute, route, canShare, share, fileOpened, fileClosed}
+  return {attach, clear, dock, canRoute, route, canShare, share, fileOpened, fileClosed}
 }

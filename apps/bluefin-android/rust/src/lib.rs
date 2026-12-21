@@ -68,6 +68,9 @@ fn device_link_operation(op: &str) -> bool {
             | "meshInviteDecode"
             | "meshInviteQr"
             | "meshDeviceLinkResolveManual"
+            | "meshDeviceLinkMatchStart"
+            | "meshDeviceLinkMatchPoll"
+            | "meshDeviceLinkMatchStop"
             | "meshDeviceLinkIssue"
             | "meshDeviceLinkStatus"
             | "meshDeviceLinkPersisted"
@@ -83,6 +86,9 @@ fn validate_device_link_fields(v: &Value, op: &str) -> Result<(), String> {
         "meshInviteDecode" => &["code"],
         "meshInviteQr" => &["code", "appearance"],
         "meshDeviceLinkResolveManual" => &["deviceSeed", "code", "relayAllowlist"],
+        "meshDeviceLinkMatchStart" => &["deviceSeed", "requestId", "relayAllowlist", "handle", "code"],
+        "meshDeviceLinkMatchPoll" => &["deviceSeed", "requestId", "comparison", "confirmed"],
+        "meshDeviceLinkMatchStop" => &["deviceSeed", "requestId"],
         "meshDeviceLinkIssue" => &[
             "deviceSeed",
             "requestId",

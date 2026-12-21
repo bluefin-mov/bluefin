@@ -11,6 +11,7 @@ struct Mesh {
     chair: Option<(V, f32, V)>,
     exterior: Vec<bool>,
     surface: Vec<(f32, u32)>,
+    charts: Vec<[f32; 2]>,
     vertices: Vec<(V, V, f32, f32)>,
     indices: Vec<u8>,
 }
@@ -33,14 +34,28 @@ impl Mesh {
     fn count(&self) -> i32 {
         self.vertices.len() as i32
     }
-    fn point(&mut self, p: V, n: V, _: [f32; 2], material: f32, finish: u32) {
+    fn point(&mut self, p: V, n: V, uv: [f32; 2], material: f32, finish: u32) {
         self.surface.push((material, finish));
+        self.charts.push(uv);
         self.exterior
             .push(material == 53. || (57.0..=83.0).contains(&material));
         let (p, n) = self.seated_furniture(p, n);
         // Approximate diffuse hemispherical reflectances in linear light.
         // Specular energy is evaluated from the actual eye ray at playback.
         let albedo = match finish & 255 {
+            171 => 0.19,              // damask paper
+            172 => 0.22,              // satin parquet
+            173 | 177 | 181 => 0.075, // wool, drapery and leather
+            174 | 180 => 0.13,        // carved and panelled timber
+            175 | 176 => 0.23,
+            178 => 0.46,
+            179 => 0.48,
+            182 => 0.045,
+            183 => 0.135, // acoustic wall and loft plaster
+            184 => 0.118, // cabinetry
+            185 => 0.32,  // printed paper globe
+            186 => 0.024, // blackened iron
+            187 => 0.045, // flame envelope, light sampled separately
             151..=153 => 0.57,
             155..=158 | 165 | 169 | 170 => 0.038,
             159 | 160 => 0.05,
@@ -52,7 +67,8 @@ impl Mesh {
             221 => 0.42,             // smooth plaster
             223 | 105 => 0.11,       // upholstery
             234 | 235 | 240 => 0.17, // walnut
-            241 => 0.20,             // dense pile
+            57 => 0.16,              // short loop carpet
+            241 => 0.098,            // long cut pile with deeper inter-fibre shadow
             196 => 0.24,
             197 => 0.19,
             198 => 0.11,
@@ -64,11 +80,16 @@ impl Mesh {
             243 | 247 => 0.095, // dark moulding and oxidised brass
             249 | 253 => 0.14,  // terracotta pillow
             245 | 246 => 0.65,  // linen mat and cut edge
-            188 => 0.51,        // fabric lampshade
-            255 => 0.22,        // finished timber
+            189 => 0.23,        // opalescent shade
+            190 | 250 => 0.14,
+            194 | 200 | 201 => 0.012, // clear surfaces, specular handled separately
+            188 => 0.32,              // fabric lampshade
+            255 => 0.22,              // finished timber
             _ => 0.31,
         };
         let transmission = match finish & 255 {
+            178 => 0.57,
+            182 => 0.88,
             151..=153 => 0.29,       // thin petals
             154 => 0.15,             // leaves
             155 => 0.75,             // filled decanter
@@ -93,6 +114,7 @@ impl Mesh {
 mod interiors;
 #[path = "marine.rs"]
 pub mod marine;
+mod metal;
 mod tube;
 fn at(a: V, b: V) -> V {
     std::array::from_fn(|j| a[j] + b[j])
@@ -121,15 +143,20 @@ fn norm(a: V) -> V {
 // luminance and reserve transmitted energy before tracing the next hit.
 #[derive(Clone, Copy)]
 struct Reflectance {
+    finish: u8,
     mean: f32,
     rgb: V,
 }
 fn reflectance(finish: u32, mean: f32, transmission: f32) -> Reflectance {
     let tint = match finish & 255 {
         50 | 60 | 188 | 219 | 245 | 246 => [1., 0.83, 0.62], // cane, yarn, linen
-        57 | 249 | 253 => [1., 0.42, 0.16],                  // terracotta and shag
-        105 | 241 => [1., 0.74, 0.39],                       // corduroy and carpet
+        241 | 249 | 253 => [1., 0.42, 0.16],                 // terracotta and shag
+        57 | 105 => [1., 0.74, 0.39],                        // corduroy and carpet
         126 => [1., 0.63, 0.28],                             // curtains
+        171 => [1., 0.84, 0.43],
+        172 | 174 | 180 | 181 | 184 => [1., 0.51, 0.23],
+        173 | 177 => [1., 0.34, 0.18],
+        178 | 179 => [1., 0.88, 0.73],
         151 => [1., 0.83, 0.65],
         152 => [1., 0.55, 0.48],
         153 => [1., 0.66, 0.42],
@@ -143,11 +170,16 @@ fn reflectance(finish: u32, mean: f32, transmission: f32) -> Reflectance {
     };
     let luma = dot(tint, [0.2126, 0.7152, 0.0722]);
     let rgb = tint.map(|c| (c * mean / luma).min(1. - transmission));
-    Reflectance { mean, rgb }
+    Reflectance {
+        mean,
+        rgb,
+        finish: finish as u8,
+    }
 }
 
 #[derive(Clone)]
 struct Triangle {
+    indices: [u16; 3],
     a: V,
     ab: V,
     ac: V,
@@ -211,6 +243,7 @@ impl World {
             let n = cross(ab, ac);
             if dot(n, n) > 1e-16 {
                 faces.push(Triangle {
+                    indices: [0, 2, 4].map(|j| u16::from_le_bytes([tri[j], tri[j + 1]])),
                     transmission: mesh.vertices[u16::from_le_bytes([tri[0], tri[1]]) as usize].3,
                     a,
                     ab,
@@ -297,7 +330,7 @@ fn den_cabinet() -> World {
     let len = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
     let mut mesh = Mesh::default();
     for v in data[8..8 + len].chunks_exact(16) {
-        let (p, n, _, glass) = tube::vertex(v, 0., 0., tube::UNIT, 0.2284);
+        let (p, n, _, glass) = tube::vertex(v, tube::UNIT, 0.2284);
         mesh.indices
             .extend_from_slice(&(mesh.vertices.len() as u16).to_le_bytes());
         mesh.vertices.push((
@@ -310,200 +343,9 @@ fn den_cabinet() -> World {
     World::scene(&mesh)
 }
 
-struct Emitter {
-    projected: bool,
-    p: V,
-    x: V,
-    y: V,
-    channel: usize,
-    power: f32,
-}
-fn sources(id: usize) -> Vec<Emitter> {
-    let mut all = vec![];
-    let mut add = |p, x, y, channel, power| {
-        all.push(Emitter {
-            projected: id == 4 && channel == 2,
-            p,
-            x,
-            y,
-            channel,
-            power,
-        })
-    };
-    // Each practical has its own radiating area. Luminaire flux is
-    // divided over the individual globes, stair markers and downlights.
-    let mut bulb = |p: V, span: f32, power: f32| add(p, [span, 0., 0.], [0., 0., span], 0, power);
-    match id {
-        0 => {
-            bulb([0., 3.036, -1.48], 0.255, 2.84);
-            bulb([1.641, 1.627, -2.228], 0.16, 2.08);
-            bulb([-3.177, 1.205, -0.78], 0.11, 1.61);
-            bulb([5.35, 1.881, 1.03], 0.172, 2.29);
-            bulb([-2.135, 2.91, -2.19], 0.084, 1.026);
-            bulb([4.212, 1.184, -2.477], 0.145, 1.03);
-            bulb([-5.27, 2.13, 0.66], 0.146, 1.49);
-            bulb([-6.91, 2.13, 0.66], 0.146, 1.02);
-            bulb([-7.565, 1.063, 0.432], 0.099, 0.48);
-            bulb([6.56, 2.773, 1.92], 0.095, 0.79);
-        }
-        1 => {
-            for j in 0..5 {
-                let (s, c) = (2. * PI * j as f32 / 5.).sin_cos();
-                bulb([s * 0.29, 2.81, 0.02 + c * 0.29], 0.069, 0.65);
-            }
-            bulb([-1.594, 2.707, -2.438], 0.12, 1.28);
-            bulb([1.46, 1.601, 2.16], 0.158, 1.42);
-        }
-        2 => {
-            bulb([-1.288, 2.388, -2.243], 0.24, 2.18);
-            bulb([2.32, 1.728, -1.53], 0.16, 1.65);
-            bulb([-1.74, 2.11, 2.12], 0.21, 1.9);
-        }
-        3 => {
-            for side in [-1., 1.] {
-                bulb([side * 1.66, 2.19, -2.254], 0.103, 1.64);
-                bulb([side * 1.74, 1.664, 2.178], 0.22, 1.41);
-                bulb([side * 1.38, 3.08, 0.12], 0.12, 0.81);
-            }
-        }
-        4 => {
-            for k in [-1., 1.] {
-                bulb([k * 3.915, 1.99, -2.015], 0.124, 2.1);
-                for x in [3.84, 1.39] {
-                    bulb([k * x, 2.24, 3.839], 0.094, 0.92);
-                }
-                for j in 0..5 {
-                    bulb(
-                        [k * 0.238, 0.043 + j as f32 * 0.15, -0.614 + j as f32 * 1.08],
-                        0.086,
-                        0.018,
-                    );
-                }
-                for z in [-1.14, 0.53, 2.1, 3.49] {
-                    bulb([k * 0.92, 4.43, z], 0.076, 0.32);
-                }
-            }
-        }
-        _ => {
-            for k in [-1., 1.] {
-                bulb([k * 0.69, 1.977, -0.64], 0.068, 0.64);
-                bulb([k * 1.44, 1.996, 0.735], 0.07, 0.23);
-            }
-            bulb([1.56, 1.15, -0.996], 0.088, 0.112);
-            bulb([-1.485, 0.956, -0.98], 0.077, 0.119);
-            // Independent candle circuit. Origin is inside the luminous
-            // part of the wick flame, with a finite vertical extent.
-            add(
-                [0.363, 0.788, -0.762],
-                [0.009, 0., 0.],
-                [0., 0.018, 0.],
-                4,
-                0.0033,
-            );
-        }
-    }
-    if id == 0 {
-        add([2.358, 1.68, -2.67], [2.21, 0., 0.], [0., 2.5, 0.], 1, 1.35);
-    }
-    if matches!(id, 1 | 2 | 5) {
-        let (p, x, y) = match id {
-            5 => ([-1.755, 1.23, -0.275], [0., 0., 2.995], [0., 1.56, 0.]),
-            2 => ([2.24, 1.81, -2.61], [1.46, 0., 0.], [0., 1.62, 0.]),
-            _ => ([2.48, 1.68, -2.6], [0.87, 0., 0.], [0., 2.02, 0.]),
-        };
-        add(p, x, y, 1, 1.85);
-    }
-    if id == 5 {
-        add(
-            [1.755, 1.23, 0.774],
-            [0., 0., 0.90],
-            [0., 1.56, 0.],
-            1,
-            0.93,
-        );
-    }
-    // Light from the loft return glazing and the sconces along the walls.
-    if id == 2 {
-        add(
-            [3.035, 1.80, -0.18],
-            [0., 0., 2.72],
-            [0., 1.75, 0.],
-            1,
-            1.59,
-        );
-    }
-    for k in [-1., 1.] {
-        let mut practical = |p, w, power| add(p, [0., w, 0.], [0., 0., w], 0, power);
-        match id {
-            0 => practical([k * 2.85, 1.97, 1.29], 0.185, 0.72),
-            1 => {
-                for z in [-1.31, 1.53] {
-                    practical([k * 2.85, 1.99, z], 0.125, 0.53);
-                }
-            }
-            2 => practical([k * 2.84, 2.29, 1.94], 0.147, 0.62),
-            3 => {
-                for z in [-1.23, 0., 1.23] {
-                    practical([k * 2.92, 3.055, z], 0.38, 0.51);
-                }
-            }
-            4 => {
-                for z in [-1.425, 0.565, 2.555] {
-                    practical([k * 4.307, 2.226, z], 0.34, 1.87);
-                }
-            }
-            _ => (),
-        }
-    }
-    // At its original 4:3 size the Den tube sits on the 722 mm
-    // sideboard. Bake at the phosphor, not at the centre of the case.
-    // Its two channels hold direct visibility and indirect return.
-    if id == 0 {
-        let scale = tube::UNIT;
-        let (w, h) = (0.36 * scale, 0.27 * scale);
-        add(
-            [
-                -0.065402 * scale,
-                0.722 + 0.259181 * scale,
-                tube::cabinet_z(0) + 0.1924 * scale,
-            ],
-            [w, 0., 0.],
-            [0., h, 0.],
-            2,
-            w * h / PI,
-        );
-        return all;
-    }
-    let (y, z, w, h) = match id {
-        4 => (1.79, -2.31, 4.50, 2.28),
-        5 => (1.278, -1.572, 1.67, 0.94),
-        _ => (1.24, -1.48, 1.37, 0.81),
-    };
-    add([0., y, z], [w, 0., 0.], [0., h, 0.], 2, w * h / PI);
-    if id == 4 {
-        // The projection fabric is reflective. The room receives only the
-        // forward diffuse screen emitter, with no light behind the masking.
-        return all;
-    }
-    // Finite emitters along the four edges on the reverse side of the display.
-    for k in [-1., 1.] {
-        add(
-            [k * w * 0.5, y, z - 0.05],
-            [0.02, 0., 0.],
-            [0., h, 0.],
-            3,
-            h * 0.23,
-        );
-        add(
-            [0., y + k * h * 0.5, z - 0.05],
-            [w, 0., 0.],
-            [0., 0.02, 0.],
-            3,
-            w * 0.23,
-        );
-    }
-    all
-}
+#[path = "emitters.rs"]
+mod emitters;
+use emitters::{Emitter, sources};
 // The light buffer measures six linear radiances. Trace each patch
 // separately, including paths whose last segment is in shadow.
 #[derive(Clone, Copy, Default)]
@@ -738,7 +580,19 @@ fn integrate(
 
 // Vector quantize the angular distribution per set. Absolute energy remains
 // independent of the dictionary so a compressed shadow stays a shadow.
-fn encode(result: &[Transport]) -> Vec<u8> {
+fn encode(result: &[Transport], den: bool) -> Vec<u8> {
+    // In the Den the GPU evaluates the direct tube term separately. Noise
+    // in almost-black indirect paths can otherwise take most of the table.
+    // Gains are square-root encoded. Weight by gain cubed, between absolute
+    // and squared radiance error. Keep one vote even in the darkest shadows.
+    let weight = |t: &Transport| {
+        if den {
+            u64::from(t.gains[3]).max(1).pow(3)
+        } else {
+            1
+        }
+    };
+
     const COUNT: usize = 64;
     let mut table = [[0f32; 10]; COUNT];
     let mut label = vec![0u8; result.len()];
@@ -750,7 +604,7 @@ fn encode(result: &[Transport]) -> Vec<u8> {
         let mut best = 0;
         for (i, t) in result.iter().enumerate() {
             nearest[i] = nearest[i].min(dist(&t.profile, &table[k - 1]));
-            if nearest[i] > nearest[best] {
+            if nearest[i] * weight(t) as f32 > nearest[best] * weight(&result[best]) as f32 {
                 best = i;
             }
         }
@@ -758,7 +612,7 @@ fn encode(result: &[Transport]) -> Vec<u8> {
     }
     for _ in 0..12 {
         let mut sums = [[0.; 10]; COUNT];
-        let mut sizes = [0u32; COUNT];
+        let mut sizes = [0u64; COUNT];
         for (t, index) in result.iter().zip(label.iter_mut()) {
             if t.profile == [0.; 10] {
                 continue;
@@ -774,9 +628,9 @@ fn encode(result: &[Transport]) -> Vec<u8> {
             }
             *index = best as u8;
             for (x, y) in sums[best].iter_mut().zip(t.profile) {
-                *x += y;
+                *x += y * weight(t) as f32;
             }
-            sizes[best] += 1;
+            sizes[best] += weight(t);
         }
         for k in 1..COUNT {
             if sizes[k] > 0 {
@@ -930,6 +784,30 @@ fn main() -> io::Result<()> {
         eprintln!("Harbour geometry uses {} vertices", mesh.vertices.len());
         return river(&mesh);
     }
+    // The harbour has 32-bit indices and its own coordinate scale. Export
+    // separately so offline editors can restore full metres at the same eye.
+    if let Some(path) = std::env::var_os("BLUEFIN_WATERFRONT") {
+        let mut mesh = Mesh::default();
+        mesh.waterfront(5, None).expect("harbour asset");
+        let mut out = io::BufWriter::new(std::fs::File::create(path)?);
+        out.write_all(b"BFH2")?;
+        out.write_all(&(mesh.vertices.len() as u32).to_le_bytes())?;
+        for ship in marine::PASSAGES {
+            for v in ship.pose(0.) {
+                out.write_all(&v.to_le_bytes())?;
+            }
+        }
+        for ((&(p, n, _, _), &(material, finish)), &uv) in
+            mesh.vertices.iter().zip(&mesh.surface).zip(&mesh.charts)
+        {
+            for v in p.into_iter().chain(n).chain([material]).chain(uv) {
+                out.write_all(&v.to_le_bytes())?;
+            }
+            out.write_all(&finish.to_le_bytes())?;
+        }
+        out.write_all(&mesh.indices)?;
+        return out.flush();
+    }
     // Export exactly the same indexed surfaces to Cycles as the web player.
     if let Some(path) = std::env::var_os("BLUEFIN_TABLE") {
         let mut mesh = Mesh::default();
@@ -944,20 +822,62 @@ fn main() -> io::Result<()> {
         }
         return out.write_all(&mesh.indices);
     }
-    io::stdout().write_all(b"BFK9")?;
-    io::stdout().write_all(&pack[4..original])?;
-    io::stdout().write_all(&(irradiance.len() as u32).to_le_bytes())?;
-    io::stdout().write_all(irradiance)?;
-    io::stdout().write_all(&(weave.len() as u32).to_le_bytes())?;
-    io::stdout().write_all(weave)?;
-    io::stdout().write_all(&(library.len() as u32).to_le_bytes())?;
-    io::stdout().write_all(library)?;
+    // A stand-alone export is useful for checking these same lighting
+    // meshes and emitter coordinates in external scene editors.
+    let export = std::env::var_os("BLUEFIN_LIGHT_SCENES");
+    if export.is_none() {
+        io::stdout().write_all(b"BFK9")?;
+        io::stdout().write_all(&pack[4..original])?;
+        io::stdout().write_all(&(irradiance.len() as u32).to_le_bytes())?;
+        io::stdout().write_all(irradiance)?;
+        io::stdout().write_all(&(weave.len() as u32).to_le_bytes())?;
+        io::stdout().write_all(weave)?;
+        io::stdout().write_all(&(library.len() as u32).to_le_bytes())?;
+        io::stdout().write_all(library)?;
+    }
+    // Re-trace selected rooms without requantising the other five.
+    let selection = std::env::var("BLUEFIN_REBAKE_ROOMS").ok();
+    let mut previous = end + 4 + size;
     for id in 0..6 {
+        if let Some(ids) = selection.as_deref().filter(|_| export.is_none()) {
+            assert_eq!(&pack[..4], b"BFK9");
+            let start = previous;
+            previous += 4 + u32::from_le_bytes(pack[start..start + 4].try_into().unwrap()) as usize;
+            if !ids.split(',').any(|s| s.parse::<usize>() == Ok(id)) {
+                io::stdout().write_all(&pack[start..previous])?;
+                continue;
+            }
+        }
         let mut mesh = Mesh::default();
         mesh.interior(id, &forms);
         let scene = World::scene(&mesh);
         let cabinet = (id == 0).then(den_cabinet);
         let lights = sources(id);
+        if let Some(dir) = &export {
+            let path = std::path::Path::new(dir).join(format!("{id}.bfm"));
+            let file = io::BufWriter::new(std::fs::File::create(path)?);
+            metal::input(file, &mesh, &scene, cabinet.as_ref(), &lights)?;
+            // Face-varying UVs in exactly the same BVH order as the
+            // triangles. A position can belong to more than one UV island.
+            let mut charts = io::BufWriter::new(std::fs::File::create(
+                std::path::Path::new(dir).join(format!("{id}.uv")),
+            )?);
+            // Preserve the authored crease on each side of a shared position.
+            let mut normals = io::BufWriter::new(std::fs::File::create(
+                std::path::Path::new(dir).join(format!("{id}.nrm")),
+            )?);
+            for face in &scene.faces {
+                for index in face.indices {
+                    for component in mesh.vertices[index as usize].1 {
+                        normals.write_all(&component.to_le_bytes())?;
+                    }
+                    for component in mesh.charts[index as usize] {
+                        charts.write_all(&component.to_le_bytes())?;
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(dir) = std::env::var_os("BLUEFIN_CYCLES") {
             let mut file = io::BufWriter::new(std::fs::File::create(
                 std::path::Path::new(&dir).join(format!("{id}.mesh")),
@@ -983,36 +903,41 @@ fn main() -> io::Result<()> {
                 }
             }
         }
-        let mut result = vec![Transport::default(); mesh.vertices.len()];
-        std::thread::scope(|pool| {
-            for (j, chunk) in result
-                .chunks_mut(mesh.vertices.len().div_ceil(6))
-                .enumerate()
-            {
-                let mesh = &mesh;
-                let lights = &lights;
-                let scene = &scene;
-                let cabinet = cabinet.as_ref();
-                let start = j * mesh.vertices.len().div_ceil(6);
-                pool.spawn(move || {
-                    for (i, out) in chunk.iter_mut().enumerate() {
-                        let (p, n, _, _) = mesh.vertices[start + i];
-                        // Skyline and celestial emitters shade themselves. Their
-                        // slots stay zero and compress to a few bytes.
-                        if !mesh.exterior[start + i] {
-                            *out = integrate(scene, lights, p, n, start + i, cabinet);
+        let result = if let Some(helper) = std::env::var_os("BLUEFIN_METAL_BAKER") {
+            metal::bake(&helper, &mesh, &scene, cabinet.as_ref(), &lights)?
+        } else {
+            let mut result = vec![Transport::default(); mesh.vertices.len()];
+            std::thread::scope(|pool| {
+                for (j, chunk) in result
+                    .chunks_mut(mesh.vertices.len().div_ceil(6))
+                    .enumerate()
+                {
+                    let mesh = &mesh;
+                    let lights = &lights;
+                    let scene = &scene;
+                    let cabinet = cabinet.as_ref();
+                    let start = j * mesh.vertices.len().div_ceil(6);
+                    pool.spawn(move || {
+                        for (i, out) in chunk.iter_mut().enumerate() {
+                            let (p, n, _, _) = mesh.vertices[start + i];
+                            // Skyline and celestial emitters shade themselves. Their
+                            // slots stay zero and compress to a few bytes.
+                            if !mesh.exterior[start + i] {
+                                *out = integrate(scene, lights, p, n, start + i, cabinet);
+                            }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
+            result
+        };
         eprintln!(
             "{id}  {} vertices  {} triangles",
             result.len(),
             scene.faces.len()
         );
         let mut writer = io::stdout().lock();
-        let output = encode(&result);
+        let output = encode(&result, id == 0);
         writer.write_all(&(output.len() as u32).to_le_bytes())?;
         writer.write_all(&output)?;
     }

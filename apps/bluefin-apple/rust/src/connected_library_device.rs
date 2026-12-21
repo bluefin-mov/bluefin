@@ -128,7 +128,7 @@ fn request(value: &Value) -> Result<Value> {
         .as_str()
         .ok_or("Missing connected device action")?
     {
-        "status" | "close" | "resume" | "clearExpired" | "cancelPending" => exact(value, &[], &[])?,
+        "storageStatus" | "status" | "close" | "resume" | "clearExpired" | "cancelPending" => exact(value, &[], &[])?,
         "issue" => {
             exact(value, &[], &["lifetimeSeconds"])?;
             if let Some(lifetime) = value.get("lifetimeSeconds") {
@@ -180,6 +180,9 @@ pub(super) fn call(value: &Value) -> Result<Value> {
     if api.mesh.is_none() {
         return Err(err("Protected mesh account unavailable"));
     }
+    if body["action"] == "storageStatus" {
+        return api.get(&["Bluefin", "Connect", "Storage"], vec![]);
+    }
     api.post(&["Bluefin", "Connect", "Devices"], body)
 }
 
@@ -200,7 +203,7 @@ mod tests {
 
     #[test]
     fn fixed_commands_reject_path_authority_and_unit_variant_decoration() {
-        for action in ["status", "close", "resume", "clearExpired", "cancelPending"] {
+        for action in ["storageStatus", "status", "close", "resume", "clearExpired", "cancelPending"] {
             assert!(request(&json!({"action":action})).is_ok());
             for field in ["path", "method", "token", "deviceSeed", "peer"] {
                 assert!(request(&json!({"action":action,field:"not-admitted"})).is_err());

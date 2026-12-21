@@ -482,6 +482,51 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| Error::InvalidMessage)
 }
 
+/// V1 response bodies are JSON arrays of octets. Borrow the send buffer and
+/// deserialize directly into the receive buffer. An internally tagged enum
+/// would make serde buffer every array element before decoding the tag.
+pub const RESPONSE_CHUNK_BYTES: usize = 8192;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PartKind {
+    ResponseChunk,
+    ResponseEnd,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ResponsePart<B = Vec<u8>> {
+    #[serde(rename = "type")]
+    kind: PartKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<B>,
+}
+
+pub fn response_chunk(bytes: &[u8]) -> Envelope<ResponsePart<&[u8]>> {
+    Envelope::new(ResponsePart {
+        kind: PartKind::ResponseChunk,
+        bytes: Some(bytes),
+    })
+}
+
+impl Envelope<ResponsePart> {
+    /// None denotes an explicit end. Some(empty) is distinct and media
+    /// streams must reject it to prevent a no-progress read.
+    pub fn into_chunk(self) -> Result<Option<Vec<u8>>> {
+        if self.version != VERSION {
+            return Err(Error::InvalidMessage);
+        }
+        match (self.body.kind, self.body.bytes) {
+            (PartKind::ResponseEnd, None) => Ok(None),
+            (PartKind::ResponseChunk, Some(bytes)) if bytes.len() <= RESPONSE_CHUNK_BYTES => {
+                Ok(Some(bytes))
+            }
+            (PartKind::ResponseChunk, Some(_)) => Err(Error::TooLarge),
+            _ => Err(Error::InvalidMessage),
+        }
+    }
+}
+
 #[cfg(test)]
 mod finish_rejection_tests {
     use super::*;

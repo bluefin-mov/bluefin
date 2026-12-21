@@ -49,6 +49,7 @@ impl Session {
             }
         }
         if let Self::Open(host) = self {
+            result["servingReceipts"] = json!(host.serving_receipts());
             let invite = host.invitation();
             result["expiresAtUnixMs"] = json!(invite.expires_at_unix_ms);
             if matches!(status.state, IssueState::Issued) {
@@ -75,6 +76,7 @@ struct Active {
 }
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+mod matching;
 
 fn unavailable() -> String {
     err("Bluefin could not complete the device link.")
@@ -123,7 +125,7 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
         let invite = mesh_connection::runtime()?
             .block_on(device_link::resolve_manual_code(&code, &identity, policy))
             .map_err(|_| {
-                err("Could not reach the other device. Check the code, keep Connect open there and try again, or scan its QR code.")
+                err("Could not reach the other device. Check the code or use its private link.")
             })?;
         if invite.service != device_link::SERVICE || invite.account_hint.is_some() {
             return Err(unavailable());
@@ -134,6 +136,9 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
     let owner = identity.certificate_sha256();
     let runtime = mesh_connection::runtime()?;
     let request_id = request_id(v)?;
+    if operation.starts_with("meshDeviceLinkMatch") {
+        return matching::call(v, operation, owner, request_id);
+    }
 
     let action = match operation {
         "meshDeviceLinkClaimPrepare" => Some(ClaimAction::Prepare),
@@ -174,13 +179,21 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
         .as_ref()
         .is_some_and(|slot| slot.owner == owner && slot.request_id == request_id);
     if !matching && v.get("issuerState").is_some_and(Value::is_object) {
-        if active.as_ref().is_some_and(|slot| {
-            slot.owner != owner || !slot.session.status().is_ok_and(|status| status.replaceable)
-        }) {
-            return Ok(state("busy"));
-        }
         let snapshot: IssuerSnapshot =
             serde_json::from_value(v["issuerState"].clone()).map_err(|_| unavailable())?;
+        if let Some(slot) = active.as_ref() {
+            let resumable = match &slot.session {
+                Session::Open(host)
+                    if host.serving_receipts() || !host.status().is_ok_and(|s| s.replaceable) =>
+                {
+                    host.can_resume_next(&snapshot).unwrap_or(false)
+                }
+                _ => slot.session.status()?.replaceable,
+            };
+            if slot.owner != owner || !resumable {
+                return Ok(state("busy"));
+            }
+        }
         let relays: Vec<String> =
             serde_json::from_value(v["relayAllowlist"].clone()).map_err(|_| unavailable())?;
         if let Some(Active {
@@ -212,10 +225,24 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
                 err("Choose a connection code duration between 30 seconds and 2 hours.")
             })?;
             if matching {
-                return active.as_ref().ok_or_else(unavailable)?.session.response();
+                let session = &active.as_ref().ok_or_else(unavailable)?.session;
+                if v["prepareNext"] == true {
+                    let Session::Open(host) = session else {
+                        return Err(unavailable());
+                    };
+                    let next = host.next_invitation(lifetime).map_err(|_| unavailable())?;
+                    return Ok(json!({"state":"prepared", "issuerState":next}));
+                }
+                return session.response();
+            }
+            if v["prepareNext"] == true {
+                return Err(unavailable());
             }
             if let Some(slot) = active.as_ref() {
-                if slot.owner != owner || !slot.session.status()?.replaceable {
+                if slot.owner != owner
+                    || !slot.session.status()?.replaceable
+                    || matches!(&slot.session, Session::Open(host) if host.serving_receipts())
+                {
                     return Ok(state("busy"));
                 }
             }
@@ -277,7 +304,7 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
             let slot = active.as_mut().ok_or_else(unavailable)?;
             if let Session::Open(host) = &slot.session {
                 let status = host.seal(saved).map_err(|_| unavailable())?;
-                if status.replaceable {
+                if status.replaceable && !host.serving_receipts() {
                     let peer_address = host.peer_address().map_err(|_| unavailable())?;
                     let issuer_state = Some(host.snapshot().map_err(|_| unavailable())?);
                     let old = std::mem::replace(

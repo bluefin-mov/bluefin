@@ -5,6 +5,7 @@ mod server;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod web_pair;
 
+use super::catalog::RoomMode;
 use super::{
     instance::{self, Job},
     *,
@@ -42,6 +43,7 @@ const INVENTORY: [(&str, &str); 5] = [
 pub(super) enum Page {
     #[default]
     Overview,
+    Rooms,
     Pair,
     Sources,
     Server,
@@ -87,6 +89,12 @@ enum Op {
     ReadInvitation,
     Hide,
     Claim,
+    #[cfg(not(target_family = "wasm"))]
+    ShareLinked(
+        [u8; 32],
+        Option<bluefin_universal::connect::LinkedPeer>,
+        bool,
+    ),
     Resume,
     ClearExpired,
     Retry,
@@ -128,6 +136,16 @@ enum Op {
     InstallBrowser,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     AddFiles,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    BrowserStorage,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    LibraryCards,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    RequestWebsite,
+    Rooms,
+    SelectRooms(RoomMode),
+    #[cfg(target_family="wasm")]
+    TvHome,
     ToggleGlass,
     #[cfg(target_family = "wasm")]
     NativeView,
@@ -139,6 +157,7 @@ fn setting_icon(op: Option<&Op>) -> gpui::Svg {
         Some(Op::Sources | Op::PublicSources) => return nav_icon(Shelf::Sources),
         Some(Op::Discovery) => return nav_icon(Shelf::Search),
         Some(Op::Server) => "M4 3h16v7H4zM4 14h16v7H4zM7 6.5h1M7 17.5h1M15 6.5h2M15 17.5h2",
+        Some(Op::Rooms) => "M12 2 3 7v10l9 5 9-5V7L12 2ZM3 7l9 5 9-5M12 12v10",
         Some(Op::ToggleGlass) => {
             "M12 2c2 4 8 9 8 12a8 8 0 0 1-16 0c0-3 6-8 8-12ZM8 14a4 4 0 0 0 4 4"
         }
@@ -154,7 +173,9 @@ fn setting_icon(op: Option<&Op>) -> gpui::Svg {
         Some(Op::InstallBrowser) => "M8 9H4v12h16V9h-4M12 14V2m-4 4 4-4 4 4",
         Some(Op::AddLibrary) => "M12 5v14M5 12h14",
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
-        Some(Op::AddFiles) => "M5 3h10l4 4v14H5zM12 10v7m-3.5-3.5h7",
+        Some(Op::LibraryCards) => "M3 5h18v14H3zM3 10h18M7 15h4",
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Some(Op::AddFiles | Op::BrowserStorage | Op::RequestWebsite) => "M5 3h10l4 4v14H5zM12 10v7m-3.5-3.5h7",
         Some(Op::SignOut) => "M10 4H4v16h6M9 12h12m-4-4 4 4-4 4",
         _ => "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21a8 6 0 0 1 16 0",
     };
@@ -216,6 +237,8 @@ pub struct Settings {
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     restoring: Option<Job<Change>>,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    opening_home: bool,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
     restore_attempts: u8,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     restore_waiting: bool,
@@ -250,8 +273,14 @@ pub struct Settings {
 }
 fn open_linked_library(id: String) -> Job<Change> {
     instance::run(async move {
-        let s = bluefin_universal::connect::open_library(id).await?;
-        let user = request(&s, "GET", "Users/Me", &[], None).await?;
+        #[cfg(target_arch = "wasm32")]
+        let (s, user) = bluefin_universal::connect::open_library_account(&id).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let (s, user) = {
+            let s = bluefin_universal::connect::open_library(id).await?;
+            let user = request(&s, "GET", "Users/Me", &[], None).await?;
+            (s, user)
+        };
         let name = user["Name"].as_str().unwrap_or("bluefin").to_owned();
         Ok(Change::SignedIn(
             s,
@@ -425,6 +454,10 @@ const TYPES: [(&str, &str); 6] = [
     ("Mixed", ""),
 ];
 impl Settings {
+    pub(super) fn page_loading(&self) -> bool {
+        self.job.is_some()
+    }
+
     pub fn startup() -> Self {
         #[allow(unused_mut)]
         let mut model = Self::default();
@@ -522,6 +555,7 @@ impl Settings {
             Page::Inventory(i) => INVENTORY[i].0,
             Page::Config(i) => GROUPS[i].0,
             Page::Overview => "Settings",
+            Page::Rooms => "3D Rooms",
         }
     }
     pub fn reset_editor(&mut self) {
@@ -564,7 +598,7 @@ impl Settings {
                 .unwrap_or_else(|| self.draft[k].to_string()),
         }
     }
-    fn rows(&self, connected: bool, tv: bool, glass: bool) -> Vec<Row> {
+    fn rows(&self, connected: bool, tv: bool, glass: bool, rooms: RoomMode) -> Vec<Row> {
         let mut rows = Vec::new();
         if self.page != Page::Overview {
             rows.push(Row::action(
@@ -585,6 +619,25 @@ impl Settings {
             ));
         }
         match self.page {
+            Page::Rooms => {
+                for mode in RoomMode::MODES {
+                    let detail = match mode {
+                        RoomMode::Auto => {
+                            "Use the native player on slow connections or less powerful devices."
+                        }
+                        RoomMode::On => "Use rooms even on slower devices and connections.",
+                        RoomMode::Off => "Open directly in the native player.",
+                    };
+                    let mut option = Row::action(mode.label(), detail, Op::SelectRooms(mode));
+                    if rooms == mode {
+                        option.label.push_str("  ✓");
+                    }
+                    rows.push(option);
+                }
+                #[cfg(target_family="wasm")]
+                rows.push(Row::action(if crate::space::start_on_home(){"Bluefin on TV  ✓"}else{"Bluefin on TV"},
+                    "Open Bluefin when you turn the virtual TV back on. Playback starts with the video.",Op::TvHome));
+            }
             Page::Overview => {
                 rows.push(Row::action("bluefin Connect", "Link a device", Op::Pair));
                 rows.push(Row::action(
@@ -605,6 +658,7 @@ impl Settings {
                     rows.push(Row::text(&self.label, &self.name));
                     rows.push(Row::action("Refresh library", "", Op::Refresh));
                 }
+                rows.push(Row::action("3D Rooms", rooms.label(), Op::Rooms));
                 rows.push(Row::action(
                     "Top bar in landscape",
                     if tv { "Top bar" } else { "Sidebar" },
@@ -652,8 +706,20 @@ impl Settings {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
                     "Add media from this device",
-                    "Play files in this tab without uploading them",
+                    "Choose audio, video or a plain text book",
                     Op::AddFiles,
+                ));
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                rows.push(Row::action(
+                    "Storage",
+                    "Local copies, downloads and space",
+                    Op::BrowserStorage,
+                ));
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                rows.push(Row::action(
+                    "Request website",
+                    "Open matching movies and shows on your own service",
+                    Op::RequestWebsite,
                 ));
                 rows.push(Row::action(
                     "bluefin Connect",
@@ -670,14 +736,24 @@ impl Settings {
                 if self.admin && self.active_local {
                     rows.push(Row::action("Add a media folder", "", Op::AddLibrary));
                 }
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
-                    "Public libraries and live TV",
+                    "Library cards",
+                    &super::browser_files::library_summary(),
+                    Op::LibraryCards,
+                ));
+                rows.push(Row::action(
+                    if cfg!(all(target_family = "wasm", feature = "static-site")) {
+                        "Free collections and live TV"
+                    } else {
+                        "Public libraries and live TV"
+                    },
                     "Manage",
                     Op::PublicSources,
                 ));
                 rows.push(Row::action(
                     "Search & requests",
-                    "Seerr & automation",
+                    if cfg!(all(target_family = "wasm", feature = "static-site")) { "Connected services" } else { "Seerr & automation" },
                     Op::Discovery,
                 ));
                 if !pairing::native_handoff() {
@@ -809,6 +885,29 @@ impl Settings {
                     && !(v.pending && cfg!(all(target_family = "wasm", feature = "static-site")))
                 {
                     rows.push(Row::action("Refresh connection", "", Op::Retry));
+                }
+                #[cfg(not(target_family = "wasm"))]
+                if !v.busy
+                    && !v.issuing
+                    && !v.pending
+                    && let Some(scope) = v.share_scope
+                {
+                    rows.push(Row::action(
+                        "Share library automatically",
+                        if v.automatic_enabled {
+                            "On · Existing access stays when turned off"
+                        } else {
+                            "Off · Enable for existing and new linked devices"
+                        },
+                        Op::ShareLinked(scope, None, !v.automatic_enabled),
+                    ));
+                    for (label, peer) in &v.unshared {
+                        rows.push(Row::action(
+                            "Share selected library",
+                            label,
+                            Op::ShareLinked(scope, Some(*peer), true),
+                        ));
+                    }
                 }
                 for (id, label) in &v.libraries {
                     rows.push(Row::action(label, "Open library", Op::Linked(id.clone())));
@@ -1118,6 +1217,12 @@ impl Bluefin {
         }
         let code = mesh::launch_code();
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if code.is_empty() {
+            mesh::library_return::find();
+            self.settings.opening_home =
+                host::restore_connect() || mesh::library_return::status() == "finding";
+        }
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
         if code.is_empty() && host::restore_connect() {
             self.settings.restore_saved = true;
             self.settings.auto_connect = true;
@@ -1221,8 +1326,10 @@ impl Bluefin {
                     job.notify_on_completion(cx);
                     self.settings.restoring = Some(job);
                 } else if self.library.session.is_none()
+                    // Final device delivery is independent of this library's
+                    // signed grant. Its owner still verifies the media session.
                     && !v.issuing
-                    && !v.pending
+                    && (!v.pending || v.awaiting_receipt)
                     && let Some(id) = v.preferred_library()
                 {
                     let id = id.to_owned();
@@ -1249,6 +1356,28 @@ impl Bluefin {
             }
         }
     }
+    // The passkey surface stays in place through account verification and
+    // the first usable Home batch. Never wait for artwork or recommendations.
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    pub(super) fn hand_off_home(&mut self) {
+        if !self.settings.opening_home {
+            return;
+        }
+        let loading = self.library.session.is_some();
+        let waiting = self.home_root()
+            && if loading {
+                self.library.busy() && self.library.rows.is_empty()
+            } else {
+                self.settings.auto_connect
+                    || self.settings.restoring.is_some()
+                    || self.settings.restore_waiting
+                    || mesh::library_return::status() == "finding"
+                    || (mesh::library_return::status() == "found" && host::restore_connect())
+            };
+        let (done, total, rate) = self.library.load_progress();
+        self.settings.opening_home = host::home_progress(waiting, done, total, rate);
+    }
+
     pub fn settings_tick(&mut self, cx: &mut Context<Self>) {
         self.settings
             .server
@@ -1354,11 +1483,15 @@ impl Bluefin {
                 } else if mesh::is_mesh(&s.token) {
                     self.settings.label = "bluefin Connect".into();
                     #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                    mesh::library_return::remember(s.token.clone());
+                    #[cfg(all(target_family = "wasm", feature = "static-site"))]
                     if let Err(e) = host::remember_connect(true) {
                         self.error = e;
                     }
                 }
                 self.library = Default::default();
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                Self::bind_storage_host(Some(&s));
                 self.library.session = Some(s);
                 self.settings.name = name;
                 self.settings.admin = admin;
@@ -1376,6 +1509,8 @@ impl Bluefin {
                 }
             }
             Ok(Change::SignedOut(confirmed)) => {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                Self::bind_storage_host(None);
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 if let Err(e) = host::remember_connect(false) {
                     self.error = e;
@@ -1592,6 +1727,10 @@ impl Bluefin {
                 }
                 model.pairing.action(DeviceAction::Status);
             }
+            #[cfg(not(target_family = "wasm"))]
+            Op::ShareLinked(scope, peer, enabled) => model
+                .pairing
+                .action(DeviceAction::DesktopSharing(scope, peer, enabled)),
             Op::Claim => {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 {
@@ -1736,6 +1875,12 @@ impl Bluefin {
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Op::AddFiles => self.add_files(),
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Op::BrowserStorage => self.browser_storage(),
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Op::LibraryCards => self.library_cards(""),
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Op::RequestWebsite => super::browser_files::request_settings(),
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Op::LockBrowser | Op::InstallBrowser => {
                 let name = if matches!(op, Op::LockBrowser) {
                     "bluefin-lock"
@@ -1746,6 +1891,26 @@ impl Bluefin {
                     let _ = w.dispatch_event(&event);
                 }
             }
+            Op::Rooms => {
+                model.page = Page::Rooms;
+                self.selected = 1 + RoomMode::MODES
+                    .iter()
+                    .position(|mode| *mode == self.preferences.rooms)
+                    .unwrap_or(0);
+                self.reset_scroll();
+            }
+            #[cfg(target_family="wasm")]
+            Op::TvHome => {
+                let mode=if crate::space::start_on_home(){"off"}else{"on"};
+                model.note=if super::host::store().is_ok_and(|s|s.set_item(crate::space::START_HOME,mode).is_ok()){String::new()}else{"Could not save this TV preference.".into()};
+            }
+            Op::SelectRooms(mode) => match super::host::save_rooms(mode) {
+                Ok(()) => {
+                    self.preferences.rooms = mode;
+                    model.note.clear();
+                }
+                Err(message) => model.note = message,
+            },
             Op::ToggleGlass => {
                 let enabled = !self.preferences.glass;
                 match super::host::save_glass(enabled) {
@@ -1861,6 +2026,7 @@ impl Bluefin {
                 self.library.session.is_some(),
                 self.television,
                 self.preferences.glass,
+                self.preferences.rooms,
             )
             .iter()
             .position(|r| matches!(r.op, Some(Op::PublicSources)))
@@ -1872,6 +2038,7 @@ impl Bluefin {
             self.library.session.is_some(),
             self.television,
             self.preferences.glass,
+            self.preferences.rooms,
         );
         let last = rows.len().saturating_sub(1);
         match key {
@@ -2078,6 +2245,7 @@ impl Bluefin {
                 self.library.session.is_some(),
                 self.television,
                 self.preferences.glass,
+                self.preferences.rooms,
             )
             .into_iter()
             .enumerate()
@@ -2105,6 +2273,7 @@ impl Bluefin {
             let hub = overview
                 || self.settings.page == Page::Sources && !matches!(&row.op, Some(Op::Back));
             let switch = matches!(&row.op, Some(Op::ToggleGlass | Op::ToggleNav));
+            let option = matches!(&row.op, Some(Op::SelectRooms(_)));
             let badge = hub.then(|| setting_icon(row.op.as_ref()));
             let front = if active && !self.preferences.glass {
                 NAVY
@@ -2117,10 +2286,10 @@ impl Bluefin {
                 .relative()
                 .flex()
                 .flex_none()
-                .when(!hub, |d| {
+                .when(!hub && !option, |d| {
                     d.items_center().flex_wrap().justify_between().gap_2()
                 })
-                .when(hub, |d| {
+                .when(hub || option, |d| {
                     d.flex_col()
                         .items_start()
                         .justify_center()
@@ -2151,7 +2320,9 @@ impl Bluefin {
                 .child(
                     div()
                         .relative()
-                        .when(scroll.is_some() || hub, |d| d.min_w_0().max_w_full())
+                        .when(scroll.is_some() || hub || option, |d| {
+                            d.min_w_0().max_w_full()
+                        })
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(row.label),
                 );
@@ -2187,9 +2358,11 @@ impl Bluefin {
                 cell = cell.child(
                     div()
                         .relative()
-                        .when(scroll.is_some() || hub, |d| d.min_w_0().max_w_full())
+                        .when(scroll.is_some() || hub || option, |d| {
+                            d.min_w_0().max_w_full()
+                        })
                         .text_sm()
-                        .when(hub && !active, |d| {
+                        .when((hub || option) && !active, |d| {
                             d.text_color(rgb(material::secondary(ink)))
                                 .line_height(px(18.))
                         })
@@ -2355,7 +2528,7 @@ mod tests {
         s.page = Page::Pair;
         s.pairing.view.busy = true;
         s.pairing.preparing = true;
-        let rows = s.rows(false, false, false);
+        let rows = s.rows(false, false, false, RoomMode::Auto);
         assert!(matches!(rows[1].op, Some(Op::Hide)));
         assert!(!rows.iter().any(|r| matches!(
             r.op,
@@ -2366,10 +2539,39 @@ mod tests {
     }
 
     #[test]
+    fn room_settings_have_one_saved_choice_and_force_overrides_all_hints() {
+        assert_eq!(RoomMode::parse(None), RoomMode::Auto);
+        assert_eq!(RoomMode::parse(Some("bad")), RoomMode::Auto);
+        let mut settings = Settings::default();
+        for mode in RoomMode::MODES {
+            assert_eq!(RoomMode::parse(Some(mode.key())), mode);
+            settings.page = Page::Overview;
+            let overview = settings.rows(false, false, true, mode);
+            let row = overview
+                .iter()
+                .find(|r| matches!(r.op, Some(Op::Rooms)))
+                .unwrap();
+            assert_eq!(row.value, mode.label());
+            settings.page = Page::Rooms;
+            let options = settings.rows(true, true, false, mode);
+            assert!(matches!(options[0].op, Some(Op::Back)));
+            assert_eq!(options.len(), 4);
+            let selected: Vec<_> = options.iter().filter(|r| r.label.contains('✓')).collect();
+            assert_eq!(selected.len(), 1);
+            assert!(matches!(selected[0].op, Some(Op::SelectRooms(m)) if m == mode));
+        }
+        assert!(RoomMode::On.use_rooms(|| unreachable!()));
+        assert!(!RoomMode::Off.use_rooms(|| unreachable!()));
+        for ready in [true, false] {
+            assert_eq!(RoomMode::Auto.use_rooms(|| ready), ready);
+        }
+    }
+
+    #[test]
     fn connect_first_and_manual_credentials_only_in_sources() {
         let mut s = Settings::default();
         for signed_in in [false, true] {
-            let overview = s.rows(signed_in, false, false);
+            let overview = s.rows(signed_in, false, false, RoomMode::Auto);
             assert!(matches!(overview[0].op, Some(Op::Pair)));
             assert!(matches!(overview[1].op, Some(Op::Sources)));
             assert!(
@@ -2379,7 +2581,7 @@ mod tests {
             );
         }
         s.page = Page::Pair;
-        let pair = s.rows(false, true, false);
+        let pair = s.rows(false, true, false, RoomMode::Auto);
         assert!(
             pair.iter()
                 .any(|r| matches!(r.op, Some(Op::Edit(Field::Code))))
@@ -2391,7 +2593,7 @@ mod tests {
         )));
         s.page = Page::Sources;
         assert!(
-            s.rows(false, false, false)
+            s.rows(false, false, false, RoomMode::Auto)
                 .iter()
                 .any(|r| matches!(r.op, Some(Op::Login)))
         );
@@ -2411,14 +2613,14 @@ mod tests {
         model.page = Page::Server;
         assert!(
             !model
-                .rows(true, false, false)
+                .rows(true, false, false, RoomMode::Auto)
                 .iter()
                 .any(|r| matches!(r.op, Some(Op::Open(_))))
         );
         model.admin = true;
         assert_eq!(
             model
-                .rows(true, false, false)
+                .rows(true, false, false, RoomMode::Auto)
                 .iter()
                 .filter(|r| matches!(r.op, Some(Op::Open(_))))
                 .count(),
@@ -2426,7 +2628,7 @@ mod tests {
         );
         model.page = Page::Config(0);
         model.draft = json!({"ServerName":"Bluefin","CertificatePassword":"hidden","ApiKey":"hidden","EnableRemoteAccess":true});
-        let rows = model.rows(true, false, false);
+        let rows = model.rows(true, false, false, RoomMode::Auto);
         assert!(
             !rows
                 .iter()

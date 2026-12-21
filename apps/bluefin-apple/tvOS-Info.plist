@@ -59,6 +59,8 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Connect your iPhone using Apple's Continuity device picker. Bluefin does not capture camera video.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Find nearby Bluefin devices to compare connection codes.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to the media server you choose on your home network.</string>
 	<key>NSMicrophoneUsageDescription</key>

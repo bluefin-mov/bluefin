@@ -6,6 +6,17 @@ import XCTest
 #endif
 
 @MainActor final class BluefinLibraryLinkTests: XCTestCase {
+    func testRestoringPairingBeforeAccountSelectionUsesRealBridge() async throws {
+        struct Status: Decodable, Sendable {
+            let notices: [BluefinLibraryNotice]
+            let reachable: Int
+        }
+        let status: Status = try await RustBridge.call("meshLibraryLinkStatus",
+            fields: ["pairingSeed": String(repeating: "47", count: 32)])
+        XCTAssertTrue(status.notices.isEmpty)
+        XCTAssertEqual(status.reachable, 0)
+    }
+
     private let peer = BluefinDevicePeer(endpointID: Array(repeating: 2, count: 32),
         certificateSHA256: Array(repeating: 3, count: 32))
     private var route: BluefinLibraryRoute {
@@ -48,6 +59,78 @@ import XCTest
         io.accounts = { $0.session.map { [$0] } ?? [] }
         io.accept = { _, _, _ in XCTFail("Unexpected account adoption") }
         return io
+    }
+
+    func testNativeNetworkContactRestoresWithoutPromotingOrWaitingForPhone() async throws {
+        let nas = BluefinDevicePeer(endpointID: Array(repeating: 11, count: 32),
+            certificateSHA256: Array(repeating: 12, count: 32))
+        let contact = BluefinNetworkContact(peer: nas, via: peer)
+        var saved = BluefinLibraryJournal()
+        let store = LibraryStore(loadSession: { nil })
+        var io = isolatedIO()
+        var online = true
+        var expectedDirectCount = 1
+        var observed: [String] = []
+        io.load = { saved }; io.save = { saved = $0 }
+        io.call = { operation, fields, _ in
+            switch operation {
+            case "meshLibraryLinkListen":
+                XCTAssertEqual((fields["confirmedPeers"] as? [Any])?.count, expectedDirectCount)
+                XCTAssertEqual((fields["offers"] as? [Any])?.count, 0)
+                return .object([:])
+            case "meshLibraryLinkStatus":
+                return .object(["notices": .array([]), "contacts": try self.json(online ? [contact] : [])])
+            case "meshLibraryLinkExchange":
+                let target = try JSONDecoder().decode(BluefinDevicePeer.self,
+                    from: JSONSerialization.data(withJSONObject: fields["peer"]!))
+                observed.append(target.id)
+                if target == nas { return .object(["routes": try self.json([self.route])]) }
+                throw BluefinError.message("Phone asleep")
+            case "meshRequestIdCreate": return .object(["requestId": .string(String(repeating: "b", count: 64))])
+            case "meshDeviceAccessRegister":
+                return .object(["requestId": .string(fields["requestId"] as! String),
+                    "registrationId": .string(String(repeating: "a", count: 64)), "shortCode": .string("ABCD-EFGH")])
+            case "meshDeviceAccessResolve":
+                return .object(["kind": .string("pending"), "requestId": .string(fields["requestId"] as! String),
+                    "registrationId": .string(fields["registrationId"] as! String)])
+            default: XCTFail("Unexpected operation " + operation); throw CancellationError()
+            }
+        }
+        let worker = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        try await worker.advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertEqual(worker.reachablePeers, [nas])
+        XCTAssertEqual(saved.contacts, [contact])
+        XCTAssertEqual(observed, [nas.id])
+        XCTAssertEqual(saved.receivers.first?.peer, nas)
+        online = false
+        let restored = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        try await restored.advance(pairing: snapshot, store: store, context: store.accountContext)
+        XCTAssertTrue(restored.reachablePeers.isEmpty)
+        XCTAssertEqual(saved.receivers.first?.state, "pending")
+        XCTAssertEqual(observed[1], nas.id)
+        io.isPeerSaved = { _ in false }; io.isLibraryPeerEligible = { _ in false }
+        expectedDirectCount = 0
+        let removed = BluefinLibraryLinks(io: io, automaticallyRecover: false)
+        try await removed.advance(pairing: .init(seed: snapshot.seed, peers: [], routes: []),
+            store: store, context: store.accountContext)
+        XCTAssertTrue(saved.contacts?.isEmpty == true)
+        XCTAssertEqual(saved.receivers.first?.state, "denied")
+    }
+
+    func testSharePreviouslyLinkedPeerOnceAndRespectWithdrawal() throws {
+        let scope = try XCTUnwrap(BluefinLibraryIssuerScope(selectedAccount))
+        var journal: [BluefinLibraryHandoffIntent] = []
+        let grants = BluefinLibraryHandoffs(read: { journal }, write: { journal = $0 }, savedWork: {})
+        XCTAssertFalse(try grants.hasGrant(scope, peer: peer))
+        try grants.share(scope, with: [peer, peer], automatic: true)
+        try grants.share(scope, with: [peer], automatic: true)
+        XCTAssertEqual(journal.count, 1)
+        XCTAssertTrue(try grants.hasGrant(scope, peer: peer))
+        try grants.cancel(peer: peer)
+        try grants.share(scope, with: [peer], automatic: true)
+        XCTAssertFalse(try grants.hasGrant(scope, peer: peer))
+        try grants.share(scope, with: [peer], automatic: false)
+        XCTAssertTrue(try grants.hasGrant(scope, peer: peer))
     }
 
     func testQRPreviewRequiresConfirmationAndCannotFollowAnotherLibrary() async throws {
@@ -317,6 +400,66 @@ import XCTest
         XCTAssertTrue(try XCTUnwrap(saved.approvals.first).approved)
         XCTAssertEqual(saved.approvals.first?.issuerSessionId, "issuer-session")
     }
+    func testConnectEntryFormatsSixSymbolsWithoutChangingPrivateLinks() {
+        var typed = ""
+        for character in "aB1--!c2D" {
+            typed = BluefinShortCode.entry(typed + String(character), previous: typed)
+        }
+        XCTAssertEqual(typed, "AB1-C2D")
+        XCTAssertEqual(BluefinShortCode.entry(typed + "9", previous: typed), typed)
+        XCTAssertEqual(BluefinShortCode.entry("ab1c2d", pasted: true), typed)
+        XCTAssertEqual(BluefinShortCode.entry(" ab1-c2d ", pasted: true), typed)
+        XCTAssertEqual(BluefinShortCode.entry("ABC-1234", pasted: true), "")
+        XCTAssertEqual(BluefinShortCode.entry("12!3-456", pasted: true), "")
+        XCTAssertEqual(BluefinShortCode.entry("001-002", pasted: true), "001-002")
+        XCTAssertNil(BluefinShortCode.normalized("001-002"))
+        let url = "https://bluefin.mov/#bluefin-connect=MC1-SYNTHETIC"
+        XCTAssertEqual(BluefinShortCode.entry(url, pasted: true), url)
+        let local = "bluefin://connect/MC1-TEST"
+        let copy = BluefinQrCode.copyInvitation(local, code: "AB1-C2D")
+        XCTAssertEqual(copy, "https://bluefin.mov/#bluefin-connect=MC1-TEST")
+        XCTAssertEqual(BluefinShortCode.entry(copy ?? "", pasted: true), copy)
+        XCTAssertNil(BluefinQrCode.copyInvitation(local, code: "AB12-CD34"))
+        XCTAssertEqual(BluefinQrCode.copyInvitation(local, code: nil, compact: true), copy)
+        XCTAssertNil(BluefinQrCode.copyInvitation(local, code: nil))
+        XCTAssertNil(BluefinQrCode.copyInvitation("bluefin://connect/BR1-TEST", code: nil, compact: true))
+        XCTAssertNil(BluefinQrCode.copyInvitation("bluefin://connect/BR1-TEST", code: "123-456"))
+    }
+
+    func testNearbyAcceptsOnlyCanonicalPublicLocators() {
+        XCTAssertEqual(BluefinNearbyCode.locator(Data("ABC123".utf8)), "ABC123")
+        XCTAssertEqual(BluefinNearbyCode.locator(Data("ABCD0123".utf8)), "ABCD0123")
+        for input in ["", "abcd0123", "ABCD-0123", "ABCDEFGI", "ABCDEFGHJKMNPQRSTVWXYZ0123"] {
+            XCTAssertNil(BluefinNearbyCode.locator(Data(input.utf8)))
+        }
+    }
+
+    func testShortPeerCodeUsesTheDeviceClaimWithoutDirectoryApproval() async throws {
+        let store = LibraryStore(loadSession: { nil })
+        var io = MeshPairingIO()
+        io.approveShortCode = { _, _ in XCTFail("Device locator sent to a library") }
+        io.findShortCode = { code in
+            XCTAssertEqual(code, "ABC013")
+            return MeshInvitePreview(code: "MC1-SYNTHETIC", link: "bluefin://connect/MC1-SYNTHETIC",
+                expiresAtUnixMs: 4102444800000, intent: "login", accountLinked: false, singleUse: true,
+                service: "bluefin/device-link/2")
+        }
+        var received = 0
+        io.receiveDevice = { value, scopes in
+            XCTAssertEqual(value, "MC1-SYNTHETIC")
+            XCTAssertTrue(scopes.isEmpty)
+            received += 1
+        }
+        let model = MeshPairingModel(io: io) { _ in throw CancellationError() }
+        let owner = UUID()
+        XCTAssertTrue(model.claimPresentation(owner))
+        XCTAssertTrue(model.restore(owner: owner, reconnectTarget: nil, reconnectContext: nil, peerOnly: true))
+        let task = model.decode("abc-ol3", owner: owner, linkAutomatically: true, store: store)
+        try await XCTUnwrap(task).value
+        XCTAssertEqual(received, 1)
+        model.releasePresentation(owner)
+    }
+
     func testManualPeerCodeUsesFullInvitationAndSameLibraryConsentAsQR() async throws {
         let invitation = MeshInvitePreview(code: "MC1-SYNTHETIC", link: "bluefin://connect/MC1-SYNTHETIC",
             expiresAtUnixMs: 4102444800000, intent: "login", accountLinked: false, singleUse: true,
@@ -333,7 +476,7 @@ import XCTest
                 return invitation
             }
             io.receiveDevice = { code, consent in
-                XCTAssertEqual(code, invitation.code)
+                XCTAssertEqual(code, signedIn ? invitation.code : "0123456789ABCDEFGHJKMNPQRS")
                 XCTAssertEqual(consent, scopes)
                 received += 1
             }
@@ -358,6 +501,24 @@ import XCTest
         XCTAssertNil(BluefinShortCode.peer("ABCD-EFGH"))
         XCTAssertNil(BluefinShortCode.peer(invitation.link))
         XCTAssertNil(BluefinShortCode.peer(String(repeating: "U", count: 26)))
+    }
+
+    func testQueuedPrivateCodeRestoresWithoutGrantingAccessAndKeepsItsOperation() throws {
+        let now = Date(timeIntervalSince1970: 100)
+        let claim = BluefinDeviceClaim(requestId: "operation", code: "0123456789ABCDEFGHJKMNPQRS",
+            phase: .preparing, lookupDeadline: now.addingTimeInterval(120))
+        var saved = try JSONDecoder().decode(BluefinDeviceClaim.self, from: JSONEncoder().encode(claim))
+        let invite = MeshInvitePreview(code: "MC1-SYNTHETIC", link: "", expiresAtUnixMs: 500_000,
+            intent: "login", accountLinked: false, singleUse: true, service: "bluefin/device-link/2")
+        XCTAssertTrue(saved.canCancel)
+        XCTAssertNil(saved.provisionalLibraryPeer)
+        XCTAssertThrowsError(try saved.resolve(invite, now: now.addingTimeInterval(121)))
+        try saved.resolve(invite, now: now)
+        XCTAssertNil(saved.lookupDeadline)
+        XCTAssertEqual(saved.requestId, claim.requestId)
+        XCTAssertEqual(saved.code, invite.code)
+        XCTAssertFalse(saved.isComplete)
+        XCTAssertThrowsError(try saved.resolve(invite, now: now))
     }
 
     func testManualLookupCannotDropShareConsentDuringResolution() async throws {
@@ -399,7 +560,7 @@ import XCTest
         }
         let owner = UUID()
         XCTAssertTrue(model.claimPresentation(owner))
-        try await XCTUnwrap(model.decode(" abcd-oefl ", owner: owner, store: store)).value
+        try await XCTUnwrap(model.decode(" abcd-oefl ", owner: owner, libraryCode: true, store: store)).value
         XCTAssertEqual(inputs, ["ABCD0EF1"])
         model.releasePresentation(owner)
     }

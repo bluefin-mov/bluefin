@@ -88,6 +88,8 @@ if (gpuiWebDir != null) {
         "loft.webp" to 512 * 1024,
         "cinema.webp" to 512 * 1024,
     )
+    bundle["fixtures.bin"] = 512 * 1024
+    for (i in 0..5) bundle["radiance-$i.webp"] = 512 * 1024
     bundle["lunar.bin"] = 128 * 1024
     for (image in listOf("textiles", "coast", "moon-print") +
         (0..10).flatMap { listOf("seat-$it", "upright-$it") }) {

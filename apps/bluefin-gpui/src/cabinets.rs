@@ -2,6 +2,22 @@
 //! assets from the executable. Browser hosts use fixed local routes.
 use super::*;
 
+// Match the 3D silver imprint on the dark 2D receiver and TV trim, without
+// depending on the platform font or loading the entire furnishings kit.
+pub(super) fn badge(width: f32) -> impl IntoElement {
+    static BADGE: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+    let image = BADGE.get_or_init(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Webp,
+            include_bytes!("../assets/cabinets/bluefin-badge.webp").to_vec(),
+        ))
+    });
+    img(image.clone())
+        .w(px(width))
+        .h(px(width * 96. / 360.))
+        .object_fit(ObjectFit::Contain)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Cabinet {
     Walnut,
@@ -168,14 +184,36 @@ fn furnished_rooms_fit_the_lazy_route() {
             size
         );
     }
-    assert_eq!(forms.len(), 77_037);
-    assert!(atlas.starts_with(b"RIFF"));
-    for samples in lights {
+    let encoded = forms.strip_prefix(b"ZFR1").unwrap();
+    assert_eq!(
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(encoded, 77_037)
+            .unwrap()
+            .len(),
+        77_037
+    );
+    let ink = image::load_from_memory_with_format(atlas, image::ImageFormat::WebP)
+        .unwrap()
+        .into_rgba8();
+    for (left, text) in [(12, [162, 172, 176, 255]), (780, [7, 24, 40, 255])] {
+        let contains = |rgba: [u8; 4]| {
+            (144..240).any(|y| (left..left + 360).any(|x| ink.get_pixel(x, y).0 == rgba))
+        };
+        assert!(contains(text));
+        assert!(contains([128, 136, 165, 255]));
+        assert_eq!(ink.get_pixel(left, 144).0[3], 0);
+    }
+    for (room, samples) in lights.into_iter().enumerate() {
         let light =
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(samples, 65536 * 6 + 640)
                 .unwrap();
         let count = (light.len() - 640) / 6;
-        assert!((0..count).any(|i| light[i] > 0 && light[2 * count + i] > 0));
+        if room == 1 {
+            assert!(light[..count].iter().any(|&gain| gain > 0));
+            assert!(light[count..2 * count].iter().any(|&gain| gain > 0));
+            assert!(light[2 * count..4 * count].iter().all(|&gain| gain == 0));
+        } else {
+            assert!((0..count).any(|i| light[i] > 0 && light[2 * count + i] > 0));
+        }
     }
     assert!(room_pack(&b[..b.len() - 1]).is_none());
     assert!(room_pack(&b[..screen.len()]).is_none());
@@ -198,6 +236,25 @@ fn reference_textures_fit_the_host_limits() {
                 .unwrap();
         assert_eq!(w, 2 * h);
         assert!(w <= 2048);
+    }
+}
+
+#[test]
+fn den_textiles_fit_the_loader_and_keep_separate_relief_maps() {
+    let atlas = include_bytes!("../assets/cabinets/textiles.webp");
+    assert!(atlas.len() <= 512 * 1024);
+    let rgba = image::load_from_memory_with_format(atlas, image::ImageFormat::WebP)
+        .unwrap()
+        .into_rgba8();
+    assert_eq!(rgba.dimensions(), (1024, 1024));
+    for (x, y) in [(512, 0), (0, 512)] {
+        let mut range = [false; 256];
+        for j in y..y + 512 {
+            for i in x..x + 512 {
+                range[rgba.get_pixel(i, j).0[3] as usize] = true;
+            }
+        }
+        assert!(range.into_iter().filter(|v| *v).count() >= 10);
     }
 }
 
@@ -236,28 +293,25 @@ fn tabletop_detail_fits_the_optional_image_route() {
     assert!(data.len() <= 512 * 1024);
     let reader =
         image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::WebP);
-    assert_eq!(reader.into_dimensions().unwrap(), (2048, 1920));
+    assert_eq!(reader.into_dimensions().unwrap(), (1952, 2048));
     let image = image::load_from_memory_with_format(data, image::ImageFormat::WebP)
         .unwrap()
         .into_rgba8();
-    let layers: Vec<_> = image.as_raw().chunks_exact(2048 * 640 * 4).collect();
-    let mut seen = std::collections::HashSet::new();
-    for k in 0..8 {
-        let light =
-            image::imageops::crop_imm(&image, 1408 + (k % 2) * 320, (k / 2) * 480, 320, 480)
-                .to_image();
-        assert!(light.pixels().any(|v| v[0] > 128));
-        assert!(seen.insert(light.into_raw()));
+    for (x, height) in [(0, 306), (976, 512)] {
+        let mut unique = std::collections::HashSet::new();
+        for layer in 0..4 {
+            let light =
+                image::imageops::crop_imm(&image, x, height * layer, 976, height).to_image();
+            assert!(light.pixels().filter(|p| p[0] > 48).count() > 1000);
+            if layer == 0 {
+                assert!(light.pixels().filter(|p| (1..255).contains(&p[3])).count() > 50000);
+                assert!(light.pixels().any(|p| p[3] == 0));
+            } else {
+                assert!(light.pixels().all(|p| p[3] == 255));
+            }
+            assert!(unique.insert(light.into_raw()));
+        }
     }
-    let samples = |layer: &[u8]| layer.chunks_exact(4).filter(|v| v[0] > 64).count();
-    for plane in &layers {
-        assert!(samples(plane) > 1000);
-    }
-    assert_ne!(layers[0], layers[1]);
-    assert!(samples(layers[2]) < samples(layers[0]));
-    // The material mask stores reciprocal depth on the first layer only.
-    assert!(layers[0].chunks_exact(4).any(|v| (1..255).contains(&v[3])));
-    assert!(layers[1].chunks_exact(4).all(|v| v[3] == 255));
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

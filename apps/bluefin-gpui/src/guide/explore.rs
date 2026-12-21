@@ -49,6 +49,7 @@ impl Bluefin {
             .min_w_0()
             .gap_2()
             .px_2();
+        page = page.children(self.page_progress(ink, cx));
         if let Some(draft) = self.guide.edit_checks {
             return self
                 .channel_options(draft, ink, cx)

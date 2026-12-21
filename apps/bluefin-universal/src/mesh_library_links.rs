@@ -36,6 +36,8 @@ extern "C" {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Receiver {
     peer: Peer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    introduced_by: Option<Peer>,
     route: LibraryRoute,
     request_id: [u8; 32],
     recipient_fingerprint: String,
@@ -146,23 +148,15 @@ async fn original_control(owner: &Authority, operation: &str, body: Value) -> Re
             }
             let mut bytes = Vec::new();
             loop {
-                let frame: Value = connection.receive().await.map_err(|_| failure())?;
-                if frame["version"] != 1 {
+                let frame: Envelope<ResponsePart> =
+                    connection.receive().await.map_err(|_| failure())?;
+                let Some(chunk) = frame.into_chunk().map_err(|_| failure())? else {
+                    break;
+                };
+                if bytes.len() + chunk.len() > protocol::MAX_RESPONSE {
                     return Err(failure());
                 }
-                match frame["body"]["type"].as_str() {
-                    Some("response_end") => break,
-                    Some("response_chunk") => {
-                        let chunk: Vec<u8> = serde_json::from_value(frame["body"]["bytes"].clone())
-                            .map_err(|_| failure())?;
-                        if chunk.len() > 8192 || bytes.len() + chunk.len() > protocol::MAX_RESPONSE
-                        {
-                            return Err(failure());
-                        }
-                        bytes.extend(chunk);
-                    }
-                    _ => return Err(failure()),
-                }
+                bytes.extend(chunk);
             }
             if bytes.is_empty() {
                 Ok(Value::Null)
@@ -336,6 +330,12 @@ struct Journal {
     selected_route: Option<String>,
     #[serde(default)]
     authorities: Vec<Authority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_session: Option<String>,
+    // A verified inbound contact can outlive the tab and the intermediary.
+    // These pins are dial hints only. They never authorize sharing or introductions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    contacts: Vec<(Peer, Peer)>,
 }
 
 struct Store {
@@ -370,7 +370,14 @@ impl Store {
     }
     fn validate(&self) -> Result<()> {
         self.journal.handoffs.validate()?;
-        if self.journal.available.len() > 32 {
+        if self.journal.contacts.len() > 16
+            || self.journal.contacts.iter().any(|(peer, via)| {
+                peer.endpoint_id == via.endpoint_id
+                    || peer.endpoint_id == [0; 32]
+                    || peer.certificate_sha256 == [0; 32]
+            })
+            || self.journal.available.len() > 32
+        {
             return Err(failure());
         }
         if let Some(provisional) = &self.journal.provisional {
@@ -480,7 +487,9 @@ impl Store {
         Ok(())
     }
     fn empty(&self) -> bool {
-        self.journal.receivers.is_empty()
+        self.journal.contacts.is_empty()
+            && self.journal.automatic_session.is_none()
+            && self.journal.receivers.is_empty()
             && self.journal.approvals.is_empty()
             && self.journal.offer.is_none()
             && self.journal.lookup.is_none()
@@ -610,6 +619,10 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
                                 .any(|receiver| receiver.removing)
                             {
                                 "Removing library access. Confirmation will retry automatically."
+                            } else if store.journal.receivers.iter().any(|receiver| {
+                                receiver.adopted && receiver.state == DeviceAccessStatus::Approved
+                            }) && store.journal.handoffs.pending() {
+                                "Library access saved. Sharing with other devices in the background."
                             } else if store.journal.handoffs.pending()
                                 || store
                                     .journal
@@ -696,7 +709,7 @@ pub(crate) fn stop() {
     PROFILE.with(|value| *value.borrow_mut() = None);
     HOST.with(|value| *value.borrow_mut() = None);
 }
-fn hex(value: &[u8]) -> String {
+pub(super) fn hex(value: &[u8]) -> String {
     crate::device_link_journal::hex(value)
 }
 async fn mailbox(
@@ -718,7 +731,7 @@ async fn mailbox(
 }
 async fn issuer(stamp: u64) -> Result<Option<(String, LibraryRoute)>> {
     if let Some(selected) = Store::load().await?.journal.selected_route {
-        if let Some((session, route)) = restore_source(&selected, false).await? {
+        if let Some((session, route)) = restore_source(&selected).await? {
             current(stamp)?;
             return Ok(Some((session.token, route)));
         }
@@ -793,11 +806,16 @@ pub(crate) async fn capture(
         .listener_endpoint_id()
         .map_err(|_| failure())?;
     let mut store = Store::load().await?;
-    let authorities = if device_only {
+    let mut authorities = if device_only {
         Vec::new()
     } else {
         collect_authorities(&store).await?
     };
+    if let Some(id) = store.journal.automatic_session.as_ref()
+        && authorities.iter().any(|a| &a.descriptor.id == id)
+    {
+        authorities.retain(|a| &a.descriptor.id == id);
+    }
     current(stamp)?;
     if account_generation != PAIRING_GENERATION.with(Cell::get) {
         return Err("The account changed before consent was saved.".into());
@@ -954,15 +972,38 @@ async fn tick() -> Result<()> {
     }
     withdraw_original(&mut store, None).await?;
     current(stamp)?;
+    // A library reached through a phone can introduce the other members
+    // after adoption. Scope this strictly to the roster listener. Keeping the
+    // pairing profile unchanged prevents granting this peer outgoing shares,
+    // device controls, storage, or general pairing privileges.
+    let mut listener_pins = profile.peers.clone();
+    let mut members = owner.profile.peers.clone();
+    for receiver in &store.journal.receivers {
+        if receiver.adopted
+            && !receiver.removing
+            && receiver.state == DeviceAccessStatus::Approved
+            && receiver.session.is_some()
+            && receiver
+                .introduced_by
+                .is_some_and(|p| owner.profile.peers.contains(&p))
+            && listener_pins.len() < mesh_connect::library_link::MAX_PEERS
+            && !listener_pins
+                .iter()
+                .any(|p| p.endpoint_id == receiver.peer.endpoint_id)
+        {
+            listener_pins.push(receiver.peer);
+            members.push(receiver.peer);
+        }
+    }
     let host = if let Some(host) = HOST.with(|value| value.borrow().clone()) {
-        host.configure_scoped(profile.peers.clone(), offers.clone())
+        host.configure_scoped(listener_pins.clone(), offers.clone())
             .map_err(|_| failure())?;
         host
     } else {
         let host = LibraryLinkHost::start_scoped(
             &pairing,
             relay_urls().await?,
-            profile.peers.clone(),
+            listener_pins.clone(),
             offers,
         )
         .await
@@ -972,8 +1013,8 @@ async fn tick() -> Result<()> {
         HOST.with(|value| *value.borrow_mut() = Some(host.clone()));
         host
     };
-    host.confirmed_devices(&owner.profile.peers)
-        .map_err(|_| failure())?;
+    host.routing_libraries(available_sources.iter().map(|a|a.route.clone()).take(mesh_connect::library_link::MAX_ROUTES).collect()).map_err(|_|failure())?;
+    host.confirmed_devices(&members).map_err(|_| failure())?;
     if let Some(offer) = &store.journal.offer {
         if let Some(code) = &offer.short_code {
             OFFER_CODE
@@ -1151,7 +1192,10 @@ async fn tick() -> Result<()> {
             continue;
         }
         if receiver.adopted
-            || !profile.peers.contains(&receiver.peer)
+            || !(profile.peers.contains(&receiver.peer)
+                || receiver
+                    .introduced_by
+                    .is_some_and(|p| owner.profile.peers.contains(&p)))
             || receiver.recipient_fingerprint != recipient_fingerprint
             || matches!(
                 receiver.state,
@@ -1292,33 +1336,135 @@ async fn tick() -> Result<()> {
     store = Store::load().await?;
     // Prioritize the peer in the active ceremony. An old sleeping device
     // must not consume the approval window. Keep a fair slot for recovery.
-    let priority = profile.pending.as_ref().map(|p| p.peer()).or_else(|| {
-        let operation = crate::library_handoff::operation(profile.issue?);
-        store
-            .journal
-            .handoffs
-            .intents
-            .iter()
-            .find(|intent| intent.operation == operation && !intent.cancelled)
-            .and_then(|intent| intent.peer)
+    // A saved link awaiting its final delivery receipt must not starve
+    // a library already authenticated through that link. The independent
+    // device worker keeps retransmitting the receipt.
+    let priority = profile
+        .pending
+        .as_ref()
+        .filter(|p| p.phase != crate::device_link_journal::Phase::Acknowledging)
+        .map(|p| p.peer())
+        .or_else(|| {
+            let operation = crate::library_handoff::operation(profile.issue?);
+            store
+                .journal
+                .handoffs
+                .intents
+                .iter()
+                .find(|intent| intent.operation == operation && !intent.cancelled)
+                .and_then(|intent| intent.peer)
+        });
+    // Keep discovery separate from the authority list. A verified neighbor
+    // may offer an inbound library, never inherit this browser's grants.
+    let mut candidates = profile.peers.clone();
+    // Persist immediately after mutual authentication. A page can be unloaded
+    // before the next sweep, even before the owner starts offering a library.
+    let mut introduced = host.verified_neighbors();
+    let before = store.journal.contacts.clone();
+    store.journal.contacts.retain(|(p, via)| {
+        owner.profile.peers.contains(via)
+            && p.endpoint_id != installation
+            && !owner
+                .profile
+                .peers
+                .iter()
+                .any(|d| d.endpoint_id == p.endpoint_id)
     });
+    for &(peer, via) in &introduced {
+        if !owner.profile.peers.contains(&via) {
+            continue;
+        }
+        if let Some(previous) = store.journal.contacts.iter_mut().find(|(p, _)| *p == peer) {
+            previous.1 = via;
+        } else if store.journal.contacts.len() < 16 {
+            store.journal.contacts.push((peer, via));
+        }
+    }
+    if store.journal.contacts != before {
+        current(stamp)?;
+        store.save().await?;
+    }
+    for &contact in &store.journal.contacts {
+        if !introduced.contains(&contact) {
+            introduced.push(contact);
+        }
+    }
+    for receiver in &store.journal.receivers {
+        if !receiver.adopted
+            && receiver.state == DeviceAccessStatus::Pending
+            && let Some(via) = receiver.introduced_by
+            && owner.profile.peers.contains(&via)
+        {
+            introduced.push((receiver.peer, via));
+        }
+    }
+    for (peer, via) in &introduced {
+        if owner.profile.peers.contains(via) && !candidates.contains(peer) {
+            candidates.push(*peer);
+        }
+    }
+    // Prefer the peer holding an outstanding offer, even if the paired
+    // introducer is now sleeping. Leave a fair turn for all other links.
+    let priority = priority
+        .or_else(|| {
+            store
+                .journal
+                .receivers
+                .iter()
+                .find(|r| {
+                    !r.adopted
+                        && !r.removing
+                        && r.state == DeviceAccessStatus::Pending
+                        && candidates.contains(&r.peer)
+                })
+                .map(|r| r.peer)
+        })
+        .or_else(|| {
+            if store.journal.receivers.is_empty() && introduced.len() == 1 {
+                Some(introduced[0].0)
+            } else {
+                None
+            }
+        });
+    // Keep the listener and authorized fallback routes live. While opening a
+    // saved account, defer only unsolicited roster probes for a few seconds.
+    if priority.is_none() && !store.journal.handoffs.pending()
+        && owner.profile.issue.is_none() && owner.profile.pending.is_none()
+        && !store.journal.receivers.iter().any(|r| !r.adopted && r.state == DeviceAccessStatus::Pending)
+        && SESSIONS.with(|sessions| sessions.borrow().values().any(|s| s.starting()))
+    {
+        return Ok(());
+    }
     let next = NEXT_PEER.with(|value| {
         let turn = value.get();
         value.set(turn.wrapping_add(1));
-        let count = profile.peers.len().max(1);
-        match priority.and_then(|p| profile.peers.iter().position(|peer| *peer == p)) {
-            Some(index) if profile.pending.is_some() || turn % 4 != 3 => index,
+        let count = candidates.len().max(1);
+        match priority.and_then(|p| candidates.iter().position(|peer| *peer == p)) {
+            Some(index) if turn % 4 != 3 => index,
             Some(_) => (turn / 4) % count,
             None => turn % count,
         }
     });
-    for peer in profile.peers.iter().skip(next).take(1) {
+    for peer in candidates.iter().skip(next).take(1) {
         current(stamp)?;
-        let Some(route) = profile.peer_routes.iter().find(|route| route.peer == *peer) else {
-            continue;
-        };
-        let Ok(address) = route.address(mesh_connect::library_link::SERVICE) else {
-            continue;
+        let via = introduced
+            .iter()
+            .find(|(pin, _)| pin == peer)
+            .map(|(_, via)| *via);
+        let address = if let Some(route) =
+            profile.peer_routes.iter().find(|route| route.peer == *peer)
+            && let Ok(address) = route.address(mesh_connect::library_link::SERVICE)
+        {
+            address
+        } else {
+            // Introductions carry pins only. The recipient chooses its own relays.
+            ServerAddress {
+                endpoint_id: peer.endpoint_id,
+                server_certificate_sha256: peer.certificate_sha256,
+                service: mesh_connect::library_link::SERVICE.into(),
+                direct_addresses: vec![],
+                relay_urls: relay_urls().await?,
+            }
         };
         let policy_for_read = policy().await?;
         current(stamp)?;
@@ -1384,6 +1530,7 @@ async fn tick() -> Result<()> {
             }
             store.journal.receivers.push(Receiver {
                 peer: *peer,
+                introduced_by: via,
                 route: route.clone(),
                 request_id: random()?,
                 recipient_fingerprint: recipient_fingerprint.clone(),
@@ -1724,7 +1871,7 @@ pub(super) async fn owns_session(session: &Connected) -> Result<bool> {
             })
     }))
 }
-async fn restore_source(route_id: &str, verify: bool) -> Result<Option<(Session, LibraryRoute)>> {
+async fn restore_source(route_id: &str) -> Result<Option<(Session, LibraryRoute)>> {
     let store = Store::load().await?;
     let Some(receiver) = store.journal.receivers.iter().find(|receiver| {
         receiver.route.route_id == route_id
@@ -1760,17 +1907,6 @@ async fn restore_source(route_id: &str, verify: bool) -> Result<Option<(Session,
         };
         install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?
     };
-    if verify {
-        request(
-            &session.base,
-            &session.token,
-            "GET",
-            &format!("Users/{}/Views", session.user),
-            &[],
-            None,
-        )
-        .await?;
-    }
     Ok(Some((session, receiver.route.clone())))
 }
 // Match a displayed action to the exact device and route. An independent
@@ -1798,6 +1934,60 @@ fn permission(journal: &Journal, peer: Peer, route: &str) -> Option<bool> {
         }
     }
     Some(!offered)
+}
+
+// Opt in only for the displayed library and this exact login. Existing
+// manual withdrawals remain terminal until explicitly granted again.
+pub(crate) async fn automatic_sharing(profile: &Profile, route: &str, enabled: bool) -> Result<()> {
+    let stamp = consent_epoch();
+    let mut store = Store::load().await?;
+    if enabled {
+        let owner = collect_authorities(&store)
+            .await?
+            .into_iter()
+            .find(|a| a.route.route_id == route)
+            .ok_or("This library is unavailable.")?;
+        let installation = DeviceIdentity::from_seed(profile.seed)
+            .map_err(|_| failure())?
+            .listener_endpoint_id()
+            .map_err(|_| failure())?;
+        for peer in &profile.peers {
+            if permission(&store.journal, *peer, route) != Some(true)
+                || store.journal.handoffs.intents.iter().any(|i| {
+                    i.peer == Some(*peer)
+                        && i.consent
+                            .as_ref()
+                            .is_some_and(|c| c.route.route_id == route)
+                })
+            {
+                continue;
+            }
+            let op = crate::library_handoff::operation(*uuid::Uuid::new_v4().as_bytes());
+            store.journal.handoffs.capture_many(
+                op.clone(),
+                installation,
+                vec![(owner.descriptor.id.clone(), owner.route.clone())],
+            )?;
+            store.journal.handoffs.bind(&op, installation, *peer)?;
+        }
+        store.journal.automatic_session = Some(owner.descriptor.id.clone());
+        if !store
+            .journal
+            .authorities
+            .iter()
+            .any(|a| a.descriptor.id == owner.descriptor.id)
+        {
+            store.journal.authorities.push(owner);
+        }
+    } else {
+        store.journal.automatic_session = None;
+    }
+    if consent_epoch() != stamp {
+        return Err("The account changed. Review access again.".into());
+    }
+    store.save().await?;
+    account_changed();
+    Ok(())
 }
 
 pub(crate) async fn change_access(
@@ -1957,7 +2147,7 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
             }
         }
         for r in &store.journal.receivers {
-            if !matches(r.peer) {
+            if !matches(r.peer) && !r.introduced_by.is_some_and(matches) {
                 continue;
             }
             let mode = if r.removing {
@@ -1972,7 +2162,14 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
             } else {
                 "pending"
             };
-            device.incoming.push(format!("{} ({mode})", r.route.label));
+            let via = if matches(r.peer) {
+                ""
+            } else {
+                " via this device"
+            };
+            device
+                .incoming
+                .push(format!("{}{} ({mode})", r.route.label, via));
         }
         if let Some(linked) = PROFILE.with(|o| {
             o.borrow()
@@ -2000,6 +2197,10 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
         devices.push(device);
     }
     Ok((sources, devices))
+}
+
+pub(super) fn network() -> Option<mesh_connect::browser::library_link::LibraryNetwork> {
+    HOST.with(|slot|slot.borrow().as_ref().map(|host|host.network()))
 }
 
 pub(crate) async fn sources() -> Result<Value> {
@@ -2049,21 +2250,49 @@ async fn source_list(store: &Store) -> Result<Value> {
                 "current":store.journal.selected_route.as_ref()==Some(&receiver.route.route_id)}));
         }
     }
+    let automatic = store.journal.automatic_session.as_ref().and_then(|id| {
+        store
+            .journal
+            .authorities
+            .iter()
+            .find(|a| &a.descriptor.id == id)
+            .filter(|a| ids.contains(&a.route.route_id))
+            .map(|a| &a.route.route_id)
+    });
+    let recent = HOST.with(|host| {
+        host.borrow()
+            .as_ref()
+            .map_or(0, |h| h.recent_direct_contacts())
+    });
     let reachable = HOST.with(|host| {
         host.borrow()
             .as_ref()
             .map_or(0, |host| host.reachable_neighbors())
     });
     Ok(
-        json!({"enrolling":enrolling,"libraries":entries,"reachable":reachable,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}),
+        json!({"automatic":automatic,"enrolling":enrolling,"libraries":entries,"recent":recent,"known":store.journal.contacts.len(),"reachable":reachable,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}),
     )
 }
+// A single authenticated read both confirms that the saved grant still
+// works and supplies the current role. Never trust a cached administrator flag.
+async fn check_account(session: &Session) -> Result<Value> {
+    let user = request(&session.base, &session.token, "GET", "Users/Me", &[], None).await?;
+    if user["Id"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) != Some(session.user) {
+        return Err("The library account does not match this connection.".into());
+    }
+    Ok(user)
+}
 pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
+    open_account(route_id).await.map(|(session, _)| session)
+}
+pub(crate) async fn open_account(route_id: &str) -> Result<(Session, Value)> {
     if !valid_id(route_id) {
         return Err("Invalid saved library source.".into());
     }
     let stamp = generation();
-    if let Some((session, _)) = restore_source(route_id, true).await? {
+    if let Some((session, _)) = restore_source(route_id).await? {
+        current(stamp)?;
+        let user = check_account(&session).await?;
         current(stamp)?;
         let mut store = Store::load().await?;
         current(stamp)?;
@@ -2074,7 +2303,7 @@ pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
             store.save().await?;
             account_changed();
         }
-        return Ok(session);
+        return Ok((session, user));
     }
     let vault = Vault::load().await?;
     let Some(saved) = vault.saved else {
@@ -2103,15 +2332,7 @@ pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
     } else {
         install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?
     };
-    request(
-        &session.base,
-        &session.token,
-        "GET",
-        &format!("Users/{}/Views", session.user),
-        &[],
-        None,
-    )
-    .await?;
+    let user = check_account(&session).await?;
     current(stamp)?;
     let mut store = Store::load().await?;
     current(stamp)?;
@@ -2119,7 +2340,7 @@ pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
         store.save().await?;
         account_changed();
     }
-    Ok(session)
+    Ok((session, user))
 }
 pub(super) async fn remove_source(session: &Connected) -> Result<bool> {
     let mut store = Store::load().await?;

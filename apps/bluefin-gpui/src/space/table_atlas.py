@@ -1,62 +1,89 @@
-"""Pack room, display and moving emitter responses with a lossless depth channel."""
+"""Pack linear Cycles glass, tissue and metal responses per light circuit.
+
+Rasterize the exported triangles, not the Blender high-detail displacement.
+The alpha of the first layer stores perspective-correct metric depth, so a
+camera moving off the chart can never reveal a decal on the wrong object.
+"""
 from pathlib import Path
 import sys
 
 import numpy as np
+import OpenEXR
 from PIL import Image
 
-folder = Path(sys.argv[1])
-w, h = 1408, 640
-with (folder / 'seat.mesh').open('rb') as f:
-    count = int.from_bytes(f.read(4), 'little')
-    v = np.fromfile(f, dtype=[('p','<f4',3), ('n','<f4',3), ('id','<u4')], count=count)
-    indices = np.fromfile(f, dtype='<u2').reshape(-1, 3)
-tags = v['id'][indices[:,0]]
-x,y,z = (v['p'] - [0., 1.224, .108]).T
-cs = np.sqrt(1.-.48**2)
-inv = -1. / (.48*y + cs*z)
-xy = np.column_stack((w*.5 + w/1.1*x*inv, h*.5 - w/1.1*(cs*y-.48*z)*inv)) - .5
+WIDTH = 976
+VIEWS = (
+    ('sofa', (0., 1.224581, .5052477), (0., .8, -.76), .787, .308, 0., -.031, 306, 0, 0),
+    ('rack', (.5715255, 1.0112702, -.5654154), (0., .772, -.765), .902, .902, .07, -.132, 512, 976, 0),
+)
 
-# A seat ray can land on a different object as the eye turns. Reconstruct
-# the nearest triangle at every texel so those samples can be rejected.
-near = np.zeros((h,w))
-for a,b,c in indices[(tags>=151)&(tags<=170)]:
-    pa,pb,pc = xy[a],xy[b],xy[c]
-    ax,ay = pa-pc
-    bx,by = pb-pc
-    det = ax*by-bx*ay
-    if abs(det)<1.e-7:
-        continue
-    left,top = np.maximum(0,np.ceil(np.minimum(np.minimum(pa,pb),pc))).astype(int)
-    right,bottom = np.minimum([w,h],np.floor(np.maximum(np.maximum(pa,pb),pc))+1).astype(int)
-    if left>=right or top>=bottom:
-        continue
-    u = np.arange(left,right)[None,:]-pc[0]
-    v = np.arange(top,bottom)[:,None]-pc[1]
-    s,t = (by*u-bx*v)/det, (ax*v-ay*u)/det
-    target = near[top:bottom,left:right]
-    depth = s*inv[a]+t*inv[b]+(1.-s-t)*inv[c]
-    np.maximum(target,depth,out=target,where=(s>=0.)&(t>=0.)&(s+t<=1.))
 
-atlas = np.empty((3*h,2048,4),dtype=np.uint8)
-for layer,name in enumerate(('room','screen','fire')):
-    data = np.asarray(Image.open(folder / (name+'.png')))
-    assert data.shape==(h,w,3)
-    part = atlas[layer*h:(layer+1)*h,:w]
-    part[:,:,:3] = data
-    part[:,:,3] = 255
-    part[near==0.,:3] = 0
-atlas[:h,:w,3] = np.rint(np.clip(400.*(near-.72),0.,255.)).astype(np.uint8)
-# The right-hand strip holds eight full-resolution radiance tiles.
-# Keep each source at the same lens coordinates for spatial interpolation.
-for k in range(8):
-    left,top = w+(k%2)*320,(k//2)*480
-    part = atlas[top:top+480,left:left+320]
-    part[:,:,:3] = np.asarray(Image.open(folder / f'burn{k}.png'))
-    part[near[96:576,944:1264]==0.,:3] = 0
-    part[:,:,3] = 255
-out = folder / 'still-life.webp'
-Image.fromarray(atlas).save(out, quality=94, method=6, exact=True)
-check = np.asarray(Image.open(out))
-assert np.array_equal(check[:,:,3],atlas[:,:,3])
-assert out.stat().st_size <= 512*1024
+def raster(points, origin, target, sx, sy, cx, cy, height):
+    forward = np.subtract(target, origin)
+    forward /= np.linalg.norm(forward)
+    right = np.cross(forward, [0., 1., 0.])
+    right /= np.linalg.norm(right)
+    up = np.cross(right, forward)
+    x, y, z = np.moveaxis((points-origin) @ np.stack([right, up, forward], axis=1), -1, 0)
+    assert z.min() > 0.
+    uv = np.stack([WIDTH*(.5+(x/z-cx)/sx), height*(.5-(y/z-cy)/sy)], axis=-1) - .5
+    lo = np.maximum(0, np.ceil(uv.min(1)).astype(int))
+    dims = np.maximum(0, np.minimum([WIDTH,height], np.floor(uv.max(1)).astype(int)+1)-lo)
+    pixels = dims.prod(1)
+    a,b,c = uv.transpose(1,0,2)
+    ax,ay = (a-c).T
+    bx,by = (b-c).T
+    det = ax*by-ay*bx
+    pixels[np.abs(det)<1.e-8] = 0
+    depth = np.zeros((height,WIDTH))
+    for start in range(0, len(z), 2048):
+        counts = pixels[start:start+2048]
+        ids = np.repeat(np.arange(start,start+len(counts)),counts)
+        off = np.arange(len(ids))-np.repeat(counts.cumsum()-counts,counts)
+        ix = lo[ids,0]+off%dims[ids,0]
+        iy = lo[ids,1]+off//dims[ids,0]
+        u,v = ix-c[ids,0],iy-c[ids,1]
+        s = (by[ids]*u-bx[ids]*v)/det[ids]
+        t = (ax[ids]*v-ay[ids]*u)/det[ids]
+        inv = s/z[ids,0]+t/z[ids,1]+(1.-s-t)/z[ids,2]
+        np.maximum.at(depth,(iy,ix),np.where((s>=0.)&(t>=0.)&(s+t<=1.),inv,0.))
+    return np.divide(1.,depth,out=np.zeros_like(depth),where=depth>0.)
+
+
+def pack(folder, dest):
+    atlas = np.zeros((2048,1952,4), np.uint8)
+    atlas[:,:,3] = 255
+    triangles = np.fromfile(folder/'table.mesh',dtype=[('tag','u1'),('v','<f4',(3,8))])
+    static = ~np.isin(triangles['tag'],[160,166,167])
+    for view,origin,target,sx,sy,cx,cy,h,x,y in VIEWS:
+        d = raster(triangles['v'][static,:,:3], origin,target,sx,sy,cx,cy,h)
+        for layer,channel in enumerate(('room','sky','screen','fire')):
+            path = folder/f'{view}-{channel}.exr'
+            energy = OpenEXR.File(str(path)).channels()['RGB'].pixels.astype('f4')
+            assert energy.shape == (h,WIDTH,3) and np.isfinite(energy).all()
+            assert np.percentile(energy[d>0],99.9) > .001, path
+            target_pixels = atlas[y+h*layer:y+h*(layer+1),x:x+WIDTH]
+            log = np.log2(1.+128.*np.maximum(energy,0.))
+            log[d==0] = 0.
+            target_pixels[:,:,:3] = np.minimum(255,np.rint(log*21.25)).astype('u1')
+            if layer==0:
+                # Reserve zero for a missing surface. Distances up to 1.78 m.
+                target_pixels[:,:,3] = np.rint(np.minimum(255,d*143.)).astype('u1')
+        print(view, 'visible texels', np.count_nonzero(d))
+    # WebP's separate lossless alpha channel carries metric depth. Keep
+    # the original 512 KiB per-room download limit including both seats.
+    import io
+    for quality in [96, 94, 92, 90, 88, 85, 82, 78]:
+        payload = io.BytesIO()
+        Image.fromarray(atlas).save(payload, 'WEBP', quality=quality, method=6)
+        if payload.tell() <= 512*1024:
+            assert np.array_equal(np.array(Image.open(payload))[:,:,3], atlas[:,:,3])
+            dest.write_bytes(payload.getvalue())
+            print(dest.name, dest.stat().st_size, quality)
+            break
+    else:
+        raise ValueError('Optical data exceeds the shared offline cache budget')
+
+
+if __name__ == '__main__':
+    pack(*map(Path,sys.argv[1:]))

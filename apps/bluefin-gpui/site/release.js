@@ -4,6 +4,9 @@ export function installRelease(resources, reload, canReload) {
   const id = new URL(import.meta.url).pathname.split('/')[2]
   const pending = new Map()
   const update = document.querySelector('#update')
+  // Room decoders can transfer/detach the buffer. Cache a private copy.
+  const rooms = new Map()
+  let roomBytes = 0, checkedAt = -Infinity
   let check, offered = false
 
   function latest() {
@@ -23,6 +26,30 @@ export function installRelease(resources, reload, canReload) {
     return check
   }
 
+  // Single timer for the whole room, including overlapping requests. Fast
+  // cache hits never start it. Count completed assets without cloning or
+  // re-reading the response stream for telemetry.
+  const notice = document.querySelector('#room-notice')
+  let roomLoad
+  function trackRoom() {
+    if (!notice || roomLoad) return
+    const load = roomLoad = {start:performance.now(), done:0, bytes:0}
+    function paint() {
+      if (roomLoad !== load) return
+      const seconds = (performance.now() - load.start) / 1000
+      const bar = notice.querySelector('progress')
+      bar.max = load.done + pending.size
+      if (load.done) bar.value = load.done
+      else bar.removeAttribute('value')
+      const stats = [load.done + ' of ' + bar.max + ' files', Math.floor(seconds) + 's elapsed']
+      if (load.bytes) stats.push(Math.round(load.bytes / seconds / 1000) + ' KB/s avg')
+      notice.querySelector('span').textContent = stats.join(' · ')
+      notice.hidden = false
+      load.timer = setTimeout(paint, 1000)
+    }
+    load.timer = setTimeout(paint, 800)
+  }
+
   async function load(name) {
     const digest = resources[name]
     const key = new URL('/.bluefin/rooms/' + name, import.meta.url).href
@@ -39,6 +66,7 @@ export function installRelease(resources, reload, canReload) {
       const hit = await cache.match(key).then(verified).catch(() => {})
       if (hit) return hit
     }
+    trackRoom()
     let build = id
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -48,6 +76,7 @@ export function installRelease(resources, reload, canReload) {
         })
         const bytes = await verified(response)
         if (bytes) {
+          if (roomLoad) roomLoad.bytes += bytes.byteLength
           if (cache) void cache.put(key,new Response(bytes)).catch(() => {})
           return bytes
         }
@@ -64,13 +93,39 @@ export function installRelease(resources, reload, canReload) {
 
   globalThis.bluefinRoomAsset = name => {
     if (!Object.hasOwn(resources,name)) return Promise.reject(Error('Unknown room asset'))
-    if (!pending.has(name)) pending.set(name,load(name).finally(() => pending.delete(name)))
-    return pending.get(name)
+    if (rooms.has(name)) {
+      const bytes = rooms.get(name)
+      rooms.delete(name)
+      rooms.set(name,bytes)
+      return Promise.resolve(bytes.slice(0))
+    }
+    if (!pending.has(name)) pending.set(name,load(name).then(bytes => {
+      while (roomBytes + bytes.byteLength > 12 * 1024 * 1024 && rooms.size) {
+        const oldest = rooms.keys().next().value
+        roomBytes -= rooms.get(oldest).byteLength
+        rooms.delete(oldest)
+      }
+      roomBytes += bytes.byteLength
+      rooms.set(name,bytes)
+      return bytes
+    }).finally(() => {
+      pending.delete(name)
+      if (!roomLoad) return
+      if (pending.size) roomLoad.done++
+      else {
+        clearTimeout(roomLoad.timer)
+        roomLoad = undefined
+        notice.hidden = true
+      }
+    }))
+    return pending.get(name).then(bytes => bytes.slice(0))
   }
   update.querySelector('button').addEventListener('click',reload)
   update.querySelector('button:last-child').addEventListener('click',() => { update.hidden = true })
   const refresh = () => {
-    if (!document.hidden && !offered) void latest().catch(() => {})
+    if (document.hidden || offered || performance.now() - checkedAt < 300000) return
+    checkedAt = performance.now()
+    void latest().catch(() => {})
   }
   document.addEventListener('visibilitychange',refresh)
   setInterval(refresh, 5 * 60 * 1000)

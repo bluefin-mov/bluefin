@@ -172,6 +172,9 @@ impl WebWindow {
         let renderer = if let Some(renderer) = gpu {
             Renderer::Gpu(renderer)
         } else {
+            // Let optional 3D views respect the already negotiated fallback
+            // without allocating another graphics context to test it.
+            let _ = canvas.set_attribute("data-gpui-software", "");
             Renderer::Canvas(crate::canvas_renderer::Renderer::new(&canvas)?)
         };
 
@@ -236,6 +239,13 @@ impl WebWindow {
             raf_function: RefCell::new(None),
         });
 
+        // GPUI lays out and paints synchronously in open_window. Don't build
+        // an entire zero-sized scene and wait for ResizeObserver to replace it.
+        // The canvas has no border or padding, and viewport.update measured it
+        // above. Later changes still use the observer's CSS content box.
+        let rect = inner.canvas.get_bounding_client_rect();
+        inner.resize_canvas(rect.width(), rect.height());
+
         let raf_closure = inner.create_raf_closure();
         inner.watch_device();
         inner.wake_frame_loop();
@@ -294,97 +304,97 @@ impl WebWindow {
                 None => return,
             };
 
-            let dpr = inner.browser_window.device_pixel_ratio();
-            let dpr_f32 = dpr as f32;
-
-            // Bluefin: a host can report CSS pixels for devicePixelContentBoxSize
-            // (notably emulated density and certain external displays). Keep layout
-            // and pointer coordinates in CSS pixels independently of backing pixels.
             let rect = entry.content_rect();
-            let logical_width = rect.width() as f32;
-            let logical_height = rect.height() as f32;
-            let (physical_width, physical_height) = (
-                (rect.width() * dpr).round() as u32,
-                (rect.height() * dpr).round() as u32,
-            );
-
-            let scale_changed = inner.notify_scale.replace(false);
-            let prev = inner.last_physical_size.get();
-            let size_changed = prev != (physical_width, physical_height);
-
-            if !scale_changed && !size_changed {
-                return;
-            }
-            inner
-                .last_physical_size
-                .set((physical_width, physical_height));
-
-            // Skip rendering to a zero-size canvas (e.g. display:none).
-            if physical_width == 0 || physical_height == 0 {
-                {
-                    let mut s = inner.state.borrow_mut();
-                    s.bounds.size = Size::default();
-                    s.scale_factor = dpr_f32;
-                }
-                // Still fire the callback so GPUI knows the window is gone.
-                inner.with_callback(
-                    |callbacks| &mut callbacks.resize,
-                    |callback| callback(Size::default(), dpr_f32),
-                );
-                return;
-            }
-
-            let max_texture_dimension = inner.state.borrow().max_texture_dimension;
-            // Scale both dimensions together if the GPU cannot allocate a
-            // full-resolution surface. Never drop part of the logical viewport.
-            let dpr_f32 = dpr_f32
-                .min(max_texture_dimension as f32 / logical_width.max(logical_height).max(1.0));
-            let clamped_width = (logical_width * dpr_f32).round().max(1.) as u32;
-            let clamped_height = (logical_height * dpr_f32).round().max(1.) as u32;
-
-            inner
-                .pending_physical_size
-                .set(Some((clamped_width, clamped_height)));
-
-            {
-                let mut s = inner.state.borrow_mut();
-                s.bounds.size = Size {
-                    width: px(logical_width),
-                    height: px(logical_height),
-                };
-                s.scale_factor = dpr_f32;
-            }
-
-            let new_size = Size {
-                width: px(logical_width),
-                height: px(logical_height),
-            };
-
-            inner.with_callback(
-                |callbacks| &mut callbacks.resize,
-                |callback| callback(new_size, dpr_f32),
-            );
-
-            // ResizeObserver runs after layout but before the browser paints.
-            // Render synchronously here so the newly resized CSS canvas is
-            // never presented with its previous backing image stretched into
-            // the new viewport dimensions.
-            inner.with_callback(
-                |callbacks| &mut callbacks.request_frame,
-                |callback| {
-                    callback(RequestFrameOptions {
-                        require_presentation: true,
-                        force_render: true,
-                        signal_at: None,
-                        signal_source: FrameRequestSource::NativeCallback,
-                    })
-                },
-            );
+            inner.resize_canvas(rect.width(), rect.height());
         })
     }
 }
 
 impl WebWindowInner {
+    fn resize_canvas(&self, width: f64, height: f64) {
+        let dpr = self.browser_window.device_pixel_ratio();
+        let dpr_f32 = dpr as f32;
+
+        // Bluefin: a host can report CSS pixels for devicePixelContentBoxSize
+        // (notably emulated density and certain external displays). Keep layout
+        // and pointer coordinates in CSS pixels independently of backing pixels.
+        let logical_width = width as f32;
+        let logical_height = height as f32;
+        let (physical_width, physical_height) =
+            ((width * dpr).round() as u32, (height * dpr).round() as u32);
+
+        let scale_changed = self.notify_scale.replace(false);
+        let prev = self.last_physical_size.get();
+        let size_changed = prev != (physical_width, physical_height);
+
+        if !scale_changed && !size_changed {
+            return;
+        }
+        self.last_physical_size
+            .set((physical_width, physical_height));
+
+        // Skip rendering to a zero-size canvas (e.g. display:none).
+        if physical_width == 0 || physical_height == 0 {
+            {
+                let mut s = self.state.borrow_mut();
+                s.bounds.size = Size::default();
+                s.scale_factor = dpr_f32;
+            }
+            // Still fire the callback so GPUI knows the window is gone.
+            self.with_callback(
+                |callbacks| &mut callbacks.resize,
+                |callback| callback(Size::default(), dpr_f32),
+            );
+            return;
+        }
+
+        let max_texture_dimension = self.state.borrow().max_texture_dimension;
+        // Scale both dimensions together if the GPU cannot allocate a
+        // full-resolution surface. Never drop part of the logical viewport.
+        let dpr_f32 =
+            dpr_f32.min(max_texture_dimension as f32 / logical_width.max(logical_height).max(1.0));
+        let clamped_width = (logical_width * dpr_f32).round().max(1.) as u32;
+        let clamped_height = (logical_height * dpr_f32).round().max(1.) as u32;
+
+        self.pending_physical_size
+            .set(Some((clamped_width, clamped_height)));
+
+        {
+            let mut s = self.state.borrow_mut();
+            s.bounds.size = Size {
+                width: px(logical_width),
+                height: px(logical_height),
+            };
+            s.scale_factor = dpr_f32;
+        }
+
+        let new_size = Size {
+            width: px(logical_width),
+            height: px(logical_height),
+        };
+
+        self.with_callback(
+            |callbacks| &mut callbacks.resize,
+            |callback| callback(new_size, dpr_f32),
+        );
+
+        // ResizeObserver runs after layout but before the browser paints.
+        // Render synchronously here so the newly resized CSS canvas is
+        // never presented with its previous backing image stretched into
+        // the new viewport dimensions.
+        self.with_callback(
+            |callbacks| &mut callbacks.request_frame,
+            |callback| {
+                callback(RequestFrameOptions {
+                    require_presentation: true,
+                    force_render: true,
+                    signal_at: None,
+                    signal_source: FrameRequestSource::NativeCallback,
+                })
+            },
+        );
+    }
+
     fn sample_viewport(&self) -> bool {
         match self.viewport.borrow_mut().update(
             &self.browser_window,

@@ -61,6 +61,8 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan Bluefin invitation QR codes. Camera images stay on this device.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Find nearby Bluefin devices to compare connection codes.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Connect to the media server you choose on your home network.</string>
 	<key>NSMicrophoneUsageDescription</key>

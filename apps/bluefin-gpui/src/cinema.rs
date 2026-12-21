@@ -1193,6 +1193,7 @@ impl Bluefin {
             .gap_4()
             .when(!stage.full_screen, |d| d.p_2().px(px(stage.bleed.max(8.))))
             .when_some(insets, |d, (start, end)| d.pt(start + px(8.)).pb(end))
+            .children(self.page_progress(ink, cx))
             .child(self.feature_card(tile, stage, true, false, cx));
         let mut meta = div().flex().flex_wrap().items_center().gap_3().child(
             self.button("close-detail", "‹ Back", ink)

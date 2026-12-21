@@ -10,7 +10,7 @@ use turn::Turn;
 pub(super) struct Reader {
     tile: Tile,
     bookmark: progress::Key,
-    pending: Option<host::Pending>,
+    pub(super) pending: Option<host::Pending>,
     error: String,
     text: String,
     original: Option<String>,
@@ -657,7 +657,7 @@ impl Bluefin {
                     .child(binding::case(l, 0.))
                     .child(reader.cover(l, 1.)),
             );
-            footer = footer.justify_center().child("Loading the complete book…");
+            footer = footer.justify_center().children(self.page_progress(_ink, cx));
         } else {
             let total = reader.pages.len();
             let mut scene = reader.spread(l, w, cx).id("reading-stage");

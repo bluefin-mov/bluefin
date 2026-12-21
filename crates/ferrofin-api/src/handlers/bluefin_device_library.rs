@@ -24,6 +24,12 @@ pub(super) struct LibraryHandoff {
     route: LibraryRoute,
     #[serde(default)]
     peer: Option<Peer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    introduced_by: Option<Peer>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    automatic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resources: Option<bool>,
     #[serde(default)]
     notice: Option<RegistrationNotice>,
     #[serde(default)]
@@ -40,6 +46,31 @@ pub(super) struct LibraryHandoff {
     superseded: Vec<SupersededApproval>,
 }
 impl LibraryHandoff {
+    fn linked(
+        account: Uuid,
+        route: LibraryRoute,
+        peer: Peer,
+        introduced_by: Option<Peer>,
+        automatic: bool,
+    ) -> Self {
+        Self {
+            operation: new_request(),
+            account,
+            route,
+            peer: Some(peer),
+            introduced_by,
+            automatic,
+            resources: None,
+            notice: None,
+            approval_request: None,
+            approved: false,
+            already_available: None,
+            removed: false,
+            withdrawn: false,
+            superseded: vec![],
+        }
+    }
+
     fn validate(&self) -> Result<(), ApiError> {
         if self.operation == [0; 16] || self.account.is_nil() {
             return Err(unavailable());
@@ -112,6 +143,13 @@ pub(super) fn validate(handoffs: &[LibraryHandoff]) -> Result<(), ApiError> {
     }
     Ok(())
 }
+pub(super) fn verified(owner: &Owner) -> usize {
+    owner
+        .library_handoffs
+        .iter()
+        .filter(|h| !h.removed && !h.withdrawn && h.already_available.is_some())
+        .count()
+}
 pub(super) fn pending(owner: &Owner) -> bool {
     owner.library_handoffs.iter().any(|handoff| {
         (!handoff.approved && handoff.already_available.is_none() && !handoff.removed)
@@ -180,6 +218,9 @@ impl Service {
                 account: consent.account,
                 route: consent.route.clone(),
                 peer: None,
+                introduced_by: None,
+                automatic: false,
+                resources: None,
                 notice: None,
                 approval_request: None,
                 approved: false,
@@ -305,12 +346,254 @@ impl Service {
             if handoff
                 .peer
                 .is_some_and(|peer| peer.endpoint_id == endpoint)
+                || handoff.introduced_by.is_some_and(|peer| peer.endpoint_id == endpoint)
             {
                 handoff.removed = true;
             }
         }
         self.save_library_handoffs(owner, next).await
     }
+    // The local control socket or the installation-pinned passkey may change this. The account remains
+    // the upper bound on every operation. A link never confers filesystem access.
+    pub(crate) async fn storage_devices(&self,account:Uuid)->Result<serde_json::Value,ApiError>{
+        let owner=self.owner.lock().await;
+        let mut devices=Vec::new();
+        for h in &owner.library_handoffs {
+            if h.account!=account || h.withdrawn || h.removed {continue;}
+            let Some(p)=h.peer else{continue};
+            if !owner.profile.peers.contains(&h.introduced_by.unwrap_or(p)){continue;}
+            let direct=h.introduced_by.is_none();
+            devices.push(serde_json::json!({
+                "device":p.endpoint_id.iter().map(|b|format!("{b:02x}")).collect::<String>(),
+                "direct":direct, "active":h.approved && h.notice.is_some(),
+                "registration":h.operation.iter().map(|b|format!("{b:02x}")).collect::<String>(),
+                "custom":h.resources.is_some(),
+                "enabled":direct && h.resources.unwrap_or(owner.direct_resources)
+            }));
+        }
+        Ok(serde_json::json!({"devices":devices,"default":owner.direct_resources,
+            "automatic":owner.automatic_library==Some(account)}))
+    }
+    /// Apply one change to the exact grants the owner approved. A re-pair
+    /// changes the operation ID and must never inherit a previous enrollment.
+    pub(crate) async fn set_owned_resources(
+        &self, state: &AppState, account: Uuid, enabled: bool, registrations: &[(String, String)],
+    ) -> Result<(), ApiError> {
+        if registrations.is_empty() { return Err(unavailable()); }
+        if enabled { self.shareable_route(state, account).await?; }
+        let mut owner = self.owner.lock().await;
+        let mut next = owner.library_handoffs.clone();
+        for (id, operation) in registrations {
+            let grant = next.iter_mut().find(|h| {
+                h.account == account && h.approved && !h.removed && !h.withdrawn
+                    && h.introduced_by.is_none()
+                    && h.operation.iter().map(|b|format!("{b:02x}")).collect::<String>() == *operation
+                    && h.peer.is_some_and(|p| owner.profile.peers.contains(&p)
+                        && p.endpoint_id.iter().map(|b|format!("{b:02x}")).collect::<String>() == *id)
+            }).ok_or_else(unavailable)?;
+            grant.resources = Some(enabled);
+        }
+        self.save_library_handoffs(&mut owner, next).await
+    }
+    pub(crate) async fn set_direct_resources(
+        &self, state: &AppState, selected: Option<Uuid>, enabled: bool, endpoint: Option<[u8; 32]>,
+    ) -> Result<Snapshot, ApiError> {
+        let account = selected.ok_or_else(unavailable)?;
+        if enabled { self.shareable_route(state, account).await?; }
+        let mut owner = self.owner.lock().await;
+        let mut next = owner.library_handoffs.clone();
+        let old = owner.direct_resources;
+        if let Some(id) = endpoint {
+            let grant = next.iter_mut().find(|h| !h.removed && !h.withdrawn
+                && h.account == account && h.introduced_by.is_none()
+                && h.peer.is_some_and(|p| p.endpoint_id == id && owner.profile.peers.contains(&p)))
+                .ok_or_else(unavailable)?;
+            grant.resources = Some(enabled);
+        } else {
+            if enabled && owner.automatic_library != Some(account) { return Err(unavailable()); }
+            owner.direct_resources = enabled;
+            if !enabled {
+                for grant in &mut next { grant.resources = None; }
+            }
+        }
+        if let Err(e) = self.save_library_handoffs(&mut owner, next).await {
+            owner.direct_resources = old;
+            return Err(e);
+        }
+        self.publish(&owner)
+    }
+    // Never accept an account or route supplied by a connecting device.
+    // The same-UID control socket owns this choice, scoped to the selected
+    // non-administrator account. Turning it off stops new and pending grants.
+    pub(super) async fn set_library_sharing(
+        &self,
+        state: &AppState,
+        selected: Option<Uuid>,
+        enabled: bool,
+        endpoint: Option<[u8; 32]>,
+    ) -> Result<Snapshot, ApiError> {
+        let mut owner = self.owner.lock().await;
+        let mut next = owner.library_handoffs.clone();
+        let old = owner.automatic_library;
+        if enabled {
+            let account = selected.ok_or_else(unavailable)?;
+            let route = self.shareable_route(state, account).await?;
+            if let Some(id) = endpoint {
+                let peer = owner
+                    .profile
+                    .peers
+                    .iter()
+                    .copied()
+                    .find(|p| p.endpoint_id == id)
+                    .ok_or_else(unavailable)?;
+                if !next
+                    .iter()
+                    .any(|h| !h.removed && h.account == account && h.peer == Some(peer))
+                {
+                    next.push(LibraryHandoff::linked(account, route, peer, None, false));
+                }
+            } else {
+                owner.automatic_library = Some(account);
+            }
+        } else {
+            owner.automatic_library = None;
+            for h in &mut next {
+                if h.automatic && !h.approved && h.already_available.is_none() {
+                    h.removed = true;
+                }
+            }
+        }
+        if let Err(error) = self.save_library_handoffs(&mut owner, next).await {
+            owner.automatic_library = old;
+            return Err(error);
+        }
+        self.publish(&owner)
+    }
+
+    async fn shareable_route(
+        &self,
+        state: &AppState,
+        account: Uuid,
+    ) -> Result<LibraryRoute, ApiError> {
+        let user = state
+            .users
+            .get_user_by_id(account)
+            .await?
+            .ok_or_else(unavailable)?;
+        let policy = state
+            .users
+            .get_user_dto(&user, None)
+            .await?
+            .policy
+            .ok_or_else(unavailable)?;
+        if policy.is_administrator || policy.is_disabled || !policy.enable_remote_access {
+            return Err(ApiError::Forbidden(
+                "Select a media account without administrator access.".into(),
+            ));
+        }
+        state
+            .mesh_accounts()
+            .ok_or_else(unavailable)?
+            .local_library_route(state, account)
+            .await
+    }
+
+    // Exchange authenticated contact rosters even when a sleeping paired
+    // device hasn't contacted us first. No registration or grant is sent here.
+    async fn contact_devices(&self, owner: &mut Owner) -> Result<(), ApiError> {
+        let Some(host) = &owner.library_host else {
+            return Ok(());
+        };
+        let direct = &owner.profile.peers;
+        // An introduced device joins the shared library's contact roster
+        // only after redeeming its own approval. Never add it to profile.peers:
+        // only the owner's direct links can introduce another recipient for
+        // auto-approval, and all outgoing offers stay individually scoped.
+        let mut members = direct.clone();
+        for grant in &owner.library_handoffs {
+            let (Some(via), Some(peer), Some(notice)) =
+                (grant.introduced_by, grant.peer, grant.notice.as_ref())
+            else {
+                continue;
+            };
+            if !grant.automatic
+                || !grant.approved
+                || grant.removed
+                || grant.withdrawn
+                || Some(grant.account) != owner.automatic_library
+                || !direct.contains(&via)
+                || members.iter().any(|p| p.endpoint_id == peer.endpoint_id)
+            {
+                continue;
+            }
+            let active: i64 = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM BluefinDeviceAccess a
+                 JOIN BluefinMeshSessions s ON a.SessionId=s.Id AND a.UserId=s.UserId
+                 AND a.DevicePublicKey=s.DevicePublicKey
+                 WHERE hex(a.Id)=upper(?) AND a.State='consumed' AND s.Revoked=0 AND s.Expires>?)",
+            )
+            .bind(&notice.registration_id)
+            .bind(now_ms()? as i64)
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(storage)?;
+            if active == 1 {
+                members.push(peer);
+            }
+        }
+        host.confirmed_devices(&members).map_err(network)?;
+        while owner.library_calls.try_join_next().is_some() {}
+        if direct.is_empty()
+            || Instant::now() < owner.next_contact
+            || !owner.library_calls.is_empty()
+        {
+            return Ok(());
+        }
+        owner.next_contact = Instant::now() + Duration::from_secs(12);
+        for _ in 0..direct.len().min(4) {
+            let peer = direct[owner.contact_offset % direct.len()];
+            owner.contact_offset = owner.contact_offset.wrapping_add(1);
+            let mut route = owner
+                .profile
+                .peer_routes
+                .iter()
+                .find(|r| r.peer == peer)
+                .cloned()
+                .unwrap_or(PeerRoute {
+                    peer,
+                    relay_urls: vec![],
+                    direct_addresses: vec![],
+                });
+            route.relay_urls.clone_from(&self.relays);
+            let Ok(address) = route.address(bluefin_mesh_connect::library_link::SERVICE) else {
+                continue;
+            };
+            let identity = self.identity.clone();
+            let policy = self.policy.clone();
+            let neighborhood = host.neighborhood();
+            owner.library_calls.spawn(async move {
+                let Ok(enrollment) = DeviceIdentity::generate() else {
+                    return;
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    bluefin_mesh_connect::native::library_link::exchange_in_network(
+                        &identity,
+                        &enrollment,
+                        policy,
+                        peer,
+                        address,
+                        vec![],
+                        vec![],
+                        Some(neighborhood),
+                    ),
+                )
+                .await;
+            });
+        }
+        Ok(())
+    }
+
     pub(super) async fn maintain_libraries(
         &self,
         owner: &mut Owner,
@@ -322,17 +605,64 @@ impl Service {
         };
         let mut next = owner.library_handoffs.clone();
         let mut changed = false;
+        if owner.profile.mesh_paused {
+            owner.library_calls.abort_all();
+            owner.library_host = None;
+        }
+        // Only direct saved peers can introduce another member. An introduced
+        // device must prove its own pin before receiving even a route. It never
+        // becomes a trusted introducer as a side effect of library access.
+        if let Some(account) =
+            selected.filter(|id| owner.automatic_library == Some(*id) && !owner.profile.mesh_paused)
+        {
+            let mut candidates: Vec<_> = owner.profile.peers.iter().map(|p| (*p, None)).collect();
+            if let Some(host) = &owner.library_host {
+                candidates.extend(
+                    host.verified_neighbors()
+                        .into_iter()
+                        .filter(|(_, via)| owner.profile.peers.contains(via))
+                        .map(|(peer, via)| (peer, Some(via))),
+                );
+            }
+            for (peer, via) in candidates {
+                if next.len() >= MAX_PEERS
+                    || next
+                        .iter()
+                        .any(|h| h.account == account && h.peer == Some(peer))
+                {
+                    continue;
+                }
+                let route = self.shareable_route(state, account).await?;
+                next.push(LibraryHandoff::linked(account, route, peer, via, true));
+                changed = true;
+            }
+        }
+        let withdrawn: Vec<_> = next.iter()
+            .filter(|h| h.introduced_by.is_none() && (h.removed || h.withdrawn))
+            .filter_map(|h| Some((h.account, h.peer?))).collect();
         let mut offers = Vec::<PeerLibraryRoutes>::new();
         for handoff in &mut next {
             if handoff.removed {
                 continue;
             }
-            if selected != Some(handoff.account) {
+            if selected != Some(handoff.account)
+                || handoff.introduced_by.is_some_and(|via| {
+                    !owner.profile.peers.contains(&via) || withdrawn.contains(&(handoff.account, via))
+                        || owner.library_host.as_ref().is_some_and(|host| {
+                            handoff.peer.is_some_and(|peer| host.introduction_withdrawn(via, peer))
+                        })
+                })
+            {
                 handoff.removed = true;
                 changed = true;
                 continue;
             }
-            match accounts.local_library_route(state, handoff.account).await {
+            let eligible = if handoff.automatic {
+                self.shareable_route(state, handoff.account).await
+            } else {
+                accounts.local_library_route(state, handoff.account).await
+            };
+            match eligible {
                 Ok(route) if route.route_id == handoff.route.route_id => (),
                 Ok(_) | Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) => {
                     handoff.removed = true;
@@ -378,10 +708,18 @@ impl Service {
             next[index].withdrawn = true;
             self.save_library_handoffs(owner, next).await?;
         }
-        let peers = offers.iter().map(|offer| offer.peer).collect();
+        if owner.profile.mesh_paused {
+            return Ok(());
+        }
+        let mut peers = owner.profile.peers.clone();
+        for offer in &offers {
+            if !peers.contains(&offer.peer) {
+                peers.push(offer.peer);
+            }
+        }
         if let Some(host) = &owner.library_host {
             host.configure_scoped(peers, offers).map_err(network)?;
-        } else if !offers.is_empty() {
+        } else if !peers.is_empty() {
             owner.library_host = Some(
                 LibraryLinkHost::start_scoped(
                     &self.identity,
@@ -394,6 +732,7 @@ impl Service {
                 .map_err(network)?,
             );
         }
+        self.contact_devices(owner).await?;
         let available = match &owner.library_host {
             Some(host) => host.available().map_err(network)?,
             None => vec![],

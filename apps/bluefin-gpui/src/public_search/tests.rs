@@ -319,6 +319,11 @@ fn live_catalog_windows_and_artwork() {
                 .await
                 .unwrap()
         });
-        assert!(instance::thumbnail(bytes.to_vec()).unwrap().width() > 32);
+        assert!(
+            instance::decode_artwork(bytes.to_vec(), instance::THUMBNAIL)
+                .unwrap()
+                .width()
+                > 32
+        );
     }
 }

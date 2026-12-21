@@ -540,10 +540,10 @@ mod tests {
                 admin,
                 ..Settings::default()
             };
-            let overview = settings.rows(connected, false, false);
+            let overview = settings.rows(connected, false, false, Default::default());
             assert!(matches!(overview[2].op, Some(Op::Server)));
             settings.page = Page::Server;
-            let rows = settings.rows(connected, false, false);
+            let rows = settings.rows(connected, false, false, Default::default());
             assert!(rows.iter().any(|r| matches!(r.op, Some(Op::Pair))));
             assert!(rows.iter().any(|r| matches!(r.op, Some(Op::Sources))));
             assert!(
@@ -632,7 +632,7 @@ mod tests {
         draw(&mut app);
         window
             .update(&mut app, |ui, _, _| {
-                for _ in 0..ui.settings.rows(true, false, false).len() {
+                for _ in 0..ui.settings.rows(true, false, false, Default::default()).len() {
                     ui.settings_key("down");
                 }
             })

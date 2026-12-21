@@ -4,10 +4,10 @@
 pub mod approval_return;
 #[path = "device_link_runtime.rs"]
 pub mod device_link;
-#[path = "library_link_runtime.rs"]
-pub mod library_link;
 mod identity;
 mod installation;
+#[path = "library_link_runtime.rs"]
+pub mod library_link;
 #[cfg(feature = "mesh-protocols")]
 pub mod mesh_blobs;
 #[cfg(feature = "mesh-protocols")]
@@ -92,6 +92,9 @@ impl RelayPolicy {
     }
     pub fn direct_only() -> Self {
         Self::default()
+    }
+    fn permits(&self, address: &ServerAddress) -> Result<()> {
+        self.validate_server_address(address)
     }
     /// Validate current application policy before reusing a cached channel.
     pub fn validate_server_address(&self, address: &ServerAddress) -> Result<()> {
@@ -392,7 +395,7 @@ impl PqcEndpoint {
                 )
                 .map_err(|_| Error::Authentication)?;
             Ok(PqcConnection {
-                stream: TlsStream::Client(stream),
+                stream: library_link::forward::Wire::Direct(TlsStream::Client(stream)),
                 outer,
                 _endpoint: self.endpoint.clone(),
                 _owner: owner,
@@ -491,7 +494,7 @@ impl PendingConnection {
                 connection_binding: binding,
             });
             Ok(PqcConnection {
-                stream: TlsStream::Server(stream),
+                stream: library_link::forward::Wire::Direct(TlsStream::Server(stream)),
                 outer,
                 _endpoint: endpoint,
                 _owner: owner,
@@ -509,7 +512,7 @@ impl PendingConnection {
 /// Framed application channel. Its fields and constructor are private so
 /// callers cannot substitute a boolean "PQC verified" assertion.
 pub struct PqcConnection {
-    stream: TlsStream<QuicIo>,
+    stream: library_link::forward::Wire,
     outer: iroh::endpoint::Connection,
     _endpoint: Endpoint,
     _owner: installation::ChannelOwner,
@@ -538,6 +541,20 @@ impl PqcConnection {
     pub fn remote_endpoint(&self) -> String {
         self.outer.remote_id().to_string()
     }
+
+    /// A transient playback hint for the selected path. Never use this to
+    /// authorize a peer or infer its location. No address leaves the transport.
+    pub fn playback_path(&self) -> Option<(bool, u64, Option<u64>, bool)> {
+        let paths = self.outer.paths();
+        let path = paths.iter().find(|path| path.is_selected())?;
+        let stats = path.stats();
+        Some((
+            matches!(path.remote_addr(), iroh::TransportAddr::Relay(_)),
+            stats.rtt.as_millis() as u64,
+            stats.bandwidth_estimate,
+            stats.sent_packets >= 40 && stats.lost_packets.saturating_mul(50) >= stats.sent_packets,
+        ))
+    }
     pub async fn send<T: Serialize>(&mut self, value: &T) -> Result<()> {
         if self.failed {
             return Err(Error::Closed);
@@ -553,14 +570,16 @@ impl PqcConnection {
         }
         let result = tokio::time::timeout(FRAME_TIMEOUT, async {
             self.stream
+                .io()
                 .write_u32(bytes.len() as u32)
                 .await
                 .map_err(|_| Error::Network)?;
             self.stream
+                .io()
                 .write_all(bytes)
                 .await
                 .map_err(|_| Error::Network)?;
-            self.stream.flush().await.map_err(|_| Error::Network)
+            self.stream.io().flush().await.map_err(|_| Error::Network)
         })
         .await
         .map_err(|_| Error::Timeout)
@@ -583,12 +602,18 @@ impl PqcConnection {
             return Err(Error::Closed);
         }
         let result = tokio::time::timeout(FRAME_TIMEOUT, async {
-            let len = self.stream.read_u32().await.map_err(|_| Error::Network)? as usize;
+            let len = self
+                .stream
+                .io()
+                .read_u32()
+                .await
+                .map_err(|_| Error::Network)? as usize;
             if len == 0 || len > protocol::MAX_FRAME_BYTES {
                 return Err(Error::TooLarge);
             }
             let mut bytes = vec![0; len];
             self.stream
+                .io()
                 .read_exact(&mut bytes)
                 .await
                 .map_err(|_| Error::Network)?;
@@ -612,8 +637,8 @@ impl PqcConnection {
         // A short cleanup timeout must not truncate an in-budget cellular pause.
         if !self.failed {
             let _ = tokio::time::timeout(FRAME_TIMEOUT, async {
-                if self.stream.shutdown().await.is_ok() {
-                    let _ = self.stream.get_ref().0.writer().stopped().await;
+                if self.stream.io().shutdown().await.is_ok() {
+                    let _ = self.stream.quic().writer().stopped().await;
                 }
             })
             .await;

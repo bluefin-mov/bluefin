@@ -456,6 +456,48 @@ fn room([east, up, north]: V) -> V {
     [-s * east - c * north, up, -c * east + s * north]
 }
 
+fn solar_orbit(t: f64) -> (f64, f64, f64) {
+    let g = angle(357.52911 + t * (35999.05029 - 0.0001537 * t));
+    let center = ((1.914602 - t * (0.004817 + 0.000014 * t)) * g.sin()
+        + (0.019993 - 0.000101 * t) * (2. * g).sin()
+        + 0.000289 * (3. * g).sin())
+    .to_radians();
+    let ecc = 0.016708634 - t * (0.000042037 + 0.0000001267 * t);
+    let au = 1.000001018 * (1. - ecc * ecc) / (1. + ecc * (g + center).cos());
+    (g, center, au)
+}
+
+// Keep the user's local window direction. The orbital distance, solar
+// disc, refraction and spectral extinction use the same model as NYC.
+pub fn local_sun(out: &mut Uniforms, seconds: f64) {
+    let (_, _, au) = solar_orbit((seconds / 86400. - 10957.5 + 69.184 / 86400.) / 36525.);
+    let radius = (SUN_RADIUS / (AU * au)).asin();
+    let alt = bend(f64::from(out[5]).clamp(-1., 1.).asin());
+    let sun = direction([out[4] as f64, out[5] as f64, out[6] as f64], alt);
+    out[4..7].copy_from_slice(&sun.map(|x| x as f32));
+    out[7] = radius as f32;
+    out[28..31].copy_from_slice(&transmission(alt, radius).map(|x| (x / (au * au)) as f32));
+    out[31] = 1.;
+}
+
+#[test]
+fn local_windows_see_one_sun_with_atmospheric_extinction() {
+    let sample = |alt: f32, utc| {
+        let mut sky = [0.; WORDS];
+        sky[4] = alt.to_radians().cos();
+        sky[5] = alt.to_radians().sin();
+        local_sun(&mut sky, utc);
+        sky
+    };
+    let low = sample(3., 1767398400.);
+    let high = sample(80., 1767398400.);
+    let far = sample(80., 1783123200.);
+    assert!(low[5] > 3_f32.to_radians().sin());
+    assert!(low[28] > low[29] && low[29] > low[30]);
+    assert!(high[7] > far[7] && high[28] > far[28] && high[30] > low[30]);
+    assert_eq!(&sample(-10., 1767398400.)[28..31], &[0.; 3]);
+}
+
 pub fn new_york(seconds: f64) -> Uniforms {
     solve(seconds, true)
 }
@@ -466,7 +508,6 @@ fn solve(seconds: f64, air: bool) -> Uniforms {
     let t = (ut + 69.184 / 86400.) / 36525.;
     let eps0 = angle(23.43929111 - 0.013004167 * t);
     let mean = angle(280.46646 + t * (36000.76983 + 0.0003032 * t));
-    let g = angle(357.52911 + t * (35999.05029 - 0.0001537 * t));
     let node = angle(125.04452 - 1934.136261 * t);
     let l = angle(218.3165 + 481267.8813 * t);
     let dp = (-17.20 * node.sin() - 1.32 * (2. * mean).sin() - 0.23 * (2. * l).sin()
@@ -497,12 +538,7 @@ fn solve(seconds: f64, air: bool) -> Uniforms {
         let (s, c) = (lon + dp).sin_cos();
         tilt([r * c * lat.cos(), r * s * lat.cos(), r * lat.sin()], eps)
     };
-    let center = ((1.914602 - t * (0.004817 + 0.000014 * t)) * g.sin()
-        + (0.019993 - 0.000101 * t) * (2. * g).sin()
-        + 0.000289 * (3. * g).sin())
-    .to_radians();
-    let ecc = 0.016708634 - t * (0.000042037 + 0.0000001267 * t);
-    let au = 1.000001018 * (1. - ecc * ecc) / (1. + ecc * (g + center).cos());
+    let (g, center, au) = solar_orbit(t);
     let solar = geocentric(
         mean + center - (20.4898 / 3600_f64).to_radians() / au,
         0.,

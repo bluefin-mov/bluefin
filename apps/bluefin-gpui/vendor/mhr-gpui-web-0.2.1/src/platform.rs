@@ -227,30 +227,11 @@ impl WebPlatform {
     }
 }
 
-// wgpu's browser AdapterInfo maps device_type to Other. Probe using the
-// same browser defaults as wgpu before binding the canvas to a context.
-// The fallback flag moved from GPUAdapter to GPUAdapterInfo. Never persist
-// or transmit adapter information.
-async fn hardware_webgpu(window: &web_sys::Window) -> Option<bool> {
-    let get = |object: &JsValue, name: &str| js_sys::Reflect::get(object, &name.into()).ok();
-    let gpu = get(window.navigator().as_ref(), "gpu")?;
-    let request = get(&gpu, "requestAdapter")?
-        .dyn_into::<js_sys::Function>()
-        .ok()?;
-    let promise = request
-        .call0(&gpu)
-        .ok()?
-        .dyn_into::<js_sys::Promise>()
-        .ok()?;
-    let adapter = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
-    if adapter.is_null() || adapter.is_undefined() {
-        return None;
-    }
-    let info = get(&adapter, "info").unwrap_or(JsValue::UNDEFINED);
-    let fallback = [&info, &adapter]
-        .iter()
-        .any(|o| get(o, "isFallbackAdapter").and_then(|v| v.as_bool()) == Some(true));
-    Some(!fallback)
+// Bluefin's WebGPU binding negotiates the adapter and rejects software.
+// Don't bind a surface to wgpu's GL implementation if navigator.gpu is absent.
+fn webgpu_available(window: &web_sys::Window) -> bool {
+    js_sys::Reflect::get(window.navigator().as_ref(), &"gpu".into())
+        .is_ok_and(|gpu| gpu.is_object())
 }
 
 // A browser GPU process can stop responding without rejecting its promise.
@@ -284,8 +265,39 @@ async fn prepare_renderer(
     auto: bool,
     restore: Option<Arc<WgpuAtlas>>,
 ) -> Result<Box<WgpuRenderer>> {
-    let PreparedWebGraphics { context, surface } =
-        WgpuContext::new_web_with_backend(canvas, backend, !auto).await?;
+    let PreparedWebGraphics {
+        mut context,
+        surface,
+    } = WgpuContext::new_web_with_backend(canvas, backend, !auto).await?;
+    let first = validate_renderer(&context, surface, canvas, restore.is_some()).await;
+    let mut renderer = match first {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            // Some compatibility adapters report storage buffers but disallow
+            // them in the vertex stage. Reuse the same device and WGSL texture
+            // path before giving up on WebGPU. The first surface has dropped.
+            if !context.try_texture_instances() {
+                return Err(error);
+            }
+            let surface = context
+                .instance
+                .create_surface(gpui_wgpu::wgpu::SurfaceTarget::Canvas(canvas.clone()))?;
+            validate_renderer(&context, surface, canvas, restore.is_some()).await?
+        }
+    };
+    gpui_wgpu::overlay::attach(&context);
+    if let Some(atlas) = restore {
+        renderer.restore_web_atlas(&context, atlas);
+    }
+    Ok(renderer)
+}
+
+async fn validate_renderer(
+    context: &WgpuContext,
+    surface: gpui_wgpu::wgpu::Surface<'static>,
+    canvas: &web_sys::HtmlCanvasElement,
+    restoring: bool,
+) -> Result<Box<WgpuRenderer>> {
     // Browser shader and pipeline validation is asynchronous. Keep fallback
     // possible until the surface and renderer have both passed validation.
     let validation = context
@@ -295,12 +307,12 @@ async fn prepare_renderer(
         .device
         .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let renderer = WgpuRenderer::new_from_surface(
-        &context,
+        context,
         surface,
         WgpuSurfaceConfig {
             // configure() writes the canvas dimensions. An existing window
             // may never get a new ResizeObserver event after device loss.
-            size: if restore.is_some() {
+            size: if restoring {
                 gpui::Size {
                     width: gpui::DevicePixels(canvas.width() as i32),
                     height: gpui::DevicePixels(canvas.height() as i32),
@@ -321,12 +333,7 @@ async fn prepare_renderer(
             && context.errors().observe_error(&mut 0).is_none(),
         "Browser graphics initialization failed"
     );
-    let mut renderer = Box::new(renderer?);
-    gpui_wgpu::overlay::attach(&context);
-    if let Some(atlas) = restore {
-        renderer.restore_web_atlas(&context, atlas);
-    }
-    Ok(renderer)
+    renderer.map(Box::new)
 }
 
 pub(crate) async fn restore_webgpu(
@@ -337,7 +344,7 @@ pub(crate) async fn restore_webgpu(
     // A live canvas is already bound to WebGPU. Keep its input listeners,
     // unlock state and media session intact across a GPU process restart.
     graphics_deadline(window, async {
-        if hardware_webgpu(window).await != Some(true) {
+        if !webgpu_available(window) {
             return None;
         }
         prepare_renderer(canvas, WebBackendPreference::WebGpu, true, Some(atlas))
@@ -357,9 +364,8 @@ async fn initialize_graphics(
     let candidates = if auto {
         // Software WebGPU does not rule out hardware WebGL2. Check each
         // independently, keeping the browser's default GPU power policy.
-        let hardware = graphics_deadline(browser_window, hardware_webgpu(browser_window)).await;
         [
-            (hardware == Some(Some(true))).then_some(WebBackendPreference::WebGpu),
+            webgpu_available(browser_window).then_some(WebBackendPreference::WebGpu),
             Some(WebBackendPreference::WebGl),
         ]
     } else {

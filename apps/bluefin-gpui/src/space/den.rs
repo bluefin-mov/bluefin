@@ -457,6 +457,19 @@ impl Mesh {
             ],
         );
         self.trailer([1.433, 0.9425, -2.106], 0.093, 0.132, 0.);
+        // Folded shade outside the translucent diffuser. The two wire
+        // rings sandwich the shade at its top and bottom openings.
+        self.grid(144, 3, 188, |u, v| {
+            let a = u * TAU;
+            let (s, c) = a.sin_cos();
+            let r = 0.272 - 0.086 * v + 0.005 * (36. * a).cos();
+            let d = 0.54 * (36. * a).sin();
+            (
+                [1.641 + s * r, 1.472 + 0.433 * v, -2.228 + c * r],
+                unit([s + c * d, 0.199, c - s * d]),
+                [u, 1. - v],
+            )
+        });
         for (y, r) in [
             (0.945, 0.102),
             (1.396, 0.057),
@@ -517,6 +530,27 @@ impl Mesh {
                     wood,
                     edge,
                     POLISH,
+                );
+            }
+        }
+        // The original has a shadow line below the overhanging lid,
+        // three framed cane fronts, and a continuous recessed plinth.
+        self.stock([0., 0.042, -1.703], [2.093, 0.077, 0.102], 243);
+        self.stock([0., 0.658, -1.662], [2.121, 0.035, 0.059], 255);
+        for side in [-1., 1.] {
+            self.stock([side * 1.033, 0.359, -1.672], [0.048, 0.603, 0.082], 255);
+        }
+        for x in [-0.676, 0., 0.676] {
+            for side in [-1., 1.] {
+                self.stock(
+                    [x + side * 0.281, 0.352, -1.656],
+                    [0.011, 0.528, 0.026],
+                    243,
+                );
+                self.stock(
+                    [x, 0.352 + side * 0.259, -1.656],
+                    [0.566, 0.012, 0.026],
+                    243,
                 );
             }
         }
@@ -662,6 +696,23 @@ impl Mesh {
                 [u, v],
             )
         });
+        // Twin rolled welts round the swivel seat, following the actual
+        // ellipse rather than a stripe in the upholstery texture.
+        for y in [0.464, 0.579] {
+            self.grid(48, 5, 105, |u, v| {
+                let (s, c) = (u * TAU).sin_cos();
+                let (a, b) = (v * TAU).sin_cos();
+                (
+                    [
+                        -2.295 + s * (0.449 + 0.006 * b),
+                        y + 0.006 * a,
+                        -1.496 + c * (0.421 + 0.006 * b),
+                    ],
+                    [s * b, a, c * b],
+                    [u, v],
+                )
+            });
+        }
         self.throw_pillow([-2.299, 0.828, -1.676], [0.458, 0.452, 0.19], -0.13, -0.205);
         self.reading_chair();
         for (centre, size) in chair::CUSHIONS {

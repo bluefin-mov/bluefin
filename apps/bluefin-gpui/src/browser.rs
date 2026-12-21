@@ -1,7 +1,48 @@
-use super::catalog::{Availability, Shelf, Tile};
+use super::catalog::{Availability, RoomMode, Shelf, Tile};
 use serde_json::Value;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlVideoElement;
+
+const ROOMS: &str = "bluefin.gpui.rooms";
+const DIRECT: &str = "data-bluefin-direct";
+
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/room-policy.js")]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = roomsReady, catch)]
+    fn rooms_ready() -> Result<bool, wasm_bindgen::JsValue>;
+}
+
+pub(super) fn room_mode() -> RoomMode {
+    RoomMode::parse(
+        store()
+            .ok()
+            .and_then(|s| s.get_item(ROOMS).ok().flatten())
+            .as_deref(),
+    )
+}
+
+pub(super) fn save_rooms(mode: RoomMode) -> Result<(), String> {
+    remember(ROOMS, mode.key(), "Could not save the 3D Rooms setting.")
+}
+
+pub(super) fn direct(media: &HtmlVideoElement) -> bool {
+    media.has_attribute(DIRECT)
+}
+
+// Latch the route before assigning src or starting the library service.
+// This is independent of transient system fullscreen / PiP attributes.
+pub(super) fn prepare_player(media: &HtmlVideoElement, tile: &Tile) -> bool {
+    let direct = (tile.screen_media() || tile.shelf == Shelf::Radio)
+        && !room_mode().use_rooms(|| rooms_ready().unwrap_or(false));
+    if direct {
+        let _ = media.set_attribute(DIRECT, "");
+        media.set_controls(true);
+    } else {
+        let _ = media.remove_attribute(DIRECT);
+    }
+    direct
+}
+
 pub fn preferences() -> Result<Availability, String> {
     let err = "Can't read source preferences";
     let store = store()?;
@@ -49,6 +90,20 @@ pub fn preferences() -> Result<Availability, String> {
             })
             .collect();
     }
+    #[cfg(feature = "static-site")]
+    {
+        // Only public television is controlled here. Connected guides have their own sessions.
+        prefs.directory = false;
+        for source in bluefin_catalog::free_libraries::sources(Some(&prefs.country)) {
+            if !super::catalog::web_source(&source.id) {
+                prefs.sources.insert(source.id, false);
+            }
+        }
+        for id in ["apple-books", "internet-archive", "radio-browser"] {
+            prefs.sources.insert(id.into(), false);
+        }
+    }
+    prefs.rooms = room_mode();
     prefs.skip_holidays = store
         .get_item("bluefin.gpui.skipHolidays")
         .ok()
@@ -82,6 +137,8 @@ pub fn preferences() -> Result<Availability, String> {
 #[cfg(feature = "static-site")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(js_name = bluefinHomeProgress)]
+    pub fn home_progress(waiting: bool, done: u8, total: u8, rate: f64) -> bool;
     #[wasm_bindgen(js_name = bluefinUseHls)]
     fn use_hls(video: &HtmlVideoElement) -> bool;
     #[wasm_bindgen(js_name = bluefinStartStream)]
@@ -90,8 +147,12 @@ extern "C" {
     fn stop_stream(video: &HtmlVideoElement);
     #[wasm_bindgen(js_name = bluefinPlaying)]
     pub fn playing(video: &web_sys::Element, title: &str, artist: &str, shareable: bool);
+    #[wasm_bindgen(js_name = bluefinCredits)]
+    fn credits(video:&web_sys::Element, record:&str);
     #[wasm_bindgen(js_name = bluefinStopped)]
     pub fn stopped(video: &web_sys::Element);
+    #[wasm_bindgen(js_name = bluefinDocked)]
+    pub fn docked(compact: bool) -> bool;
     #[wasm_bindgen(js_name = bluefinCanRoute)]
     pub fn can_route() -> bool;
     #[wasm_bindgen(js_name = bluefinRoute)]
@@ -111,7 +172,20 @@ pub fn restore_connect() -> bool {
         == Some("true")
 }
 #[cfg(feature = "static-site")]
+pub fn find_library() -> Result<(), String> {
+    remember(
+        "bluefin.gpui.findLibrary",
+        "true",
+        "Could not start library discovery.",
+    )
+}
+#[cfg(feature = "static-site")]
 pub fn remember_connect(value: bool) -> Result<(), String> {
+    remember(
+        "bluefin.gpui.findLibrary",
+        "false",
+        "Could not finish library discovery.",
+    )?;
     remember(
         "bluefin.gpui.rememberLinks",
         if value { "true" } else { "false" },
@@ -238,7 +312,8 @@ impl Checkpoint {
         #[cfg(not(feature = "static-site"))]
         let volume = output.clone();
         let television = tile.screen_media();
-        if television {
+        let room_controls = television && !direct(media);
+        if room_controls {
             let _ = media.style().set_property("touch-action", "none");
         }
         let captions = if television {
@@ -246,7 +321,7 @@ impl Checkpoint {
         } else {
             None
         };
-        let controls = television
+        let controls = room_controls
             .then(|| television::Controls::new(media, &tile.title, tx.clone()))
             .flatten();
         let swipe = std::cell::RefCell::new(super::dismiss::Pull::default());
@@ -273,6 +348,7 @@ impl Checkpoint {
                 // Some broadcasters disallow sampling but permit their media
                 // to play. Retry once without an analyser or credentials flag.
                 if (radio || television)
+                    && !direct(&video)
                     && kind == "error"
                     && playback_failed(&video)
                     && video.cross_origin().is_some()
@@ -283,7 +359,11 @@ impl Checkpoint {
                     Player::play(&video);
                     return;
                 }
-                if (radio || television) && kind == "playing" && video.cross_origin().is_some() {
+                if (radio || television)
+                    && !direct(&video)
+                    && kind == "playing"
+                    && video.cross_origin().is_some()
+                {
                     let _ = video.set_attribute("data-bluefin-sampled", "");
                 }
                 if television {
@@ -296,7 +376,8 @@ impl Checkpoint {
                     presentation::event(&video, &kind);
                 }
                 if let Some(event) = event.dyn_ref::<web_sys::PointerEvent>() {
-                    if event.pointer_type() == "touch"
+                    if !direct(&video)
+                        && event.pointer_type() == "touch"
                         && !video.hidden()
                         && !video.owner_document().is_some_and(|d| {
                             d.fullscreen_element().as_ref().is_some_and(|e| {
@@ -402,7 +483,12 @@ impl Checkpoint {
         if let Some(key) = &self.key {
             Self::save(key, media);
         }
-        for attr in ["data-cc-choice", "data-cc-available", "data-cc-active"] {
+        for attr in [
+            DIRECT,
+            "data-cc-choice",
+            "data-cc-available",
+            "data-cc-active",
+        ] {
             let _ = media.remove_attribute(attr);
         }
         presentation::cancel(media);
@@ -426,7 +512,7 @@ pub struct Player(
     pub(super) HtmlVideoElement,
     Option<Checkpoint>,
     Option<web_sys::HtmlElement>,
-    pub(crate) Option<super::radio_audio::RadioAudio>,
+    pub(crate) Option<std::rc::Rc<super::radio_audio::RadioAudio>>,
 );
 impl Player {
     #[cfg(not(feature = "static-site"))]
@@ -460,7 +546,12 @@ impl Player {
             }
             return player;
         }
-        let src = if item.source == "iptv-org" {
+        let src = if item.source == "broadcasters" && item.shelf == Shelf::Live {
+            #[cfg(feature = "static-site")]
+            { super::starter::program(&item.id) }
+            #[cfg(not(feature = "static-site"))]
+            { None }
+        } else if item.source == "iptv-org" {
             item.plan["streamUrl"].as_str()
         } else if item.shelf == Shelf::Live {
             bluefin_catalog::public_live::channel(&item.id).map(|s| s.stream_url)
@@ -514,13 +605,16 @@ impl Player {
         let _ = video
             .style()
             .set_property("touch-action", "pan-x pinch-zoom");
+        let native = prepare_player(&video, item);
         let checkpoint = Checkpoint::attach(&video, item);
-        video.set_controls(!item.screen_media());
+        video.set_controls(native || !item.screen_media());
         video.set_autoplay(true);
         video
             .set_attribute("referrerpolicy", "no-referrer")
             .map_err(|_| err)?;
-        if matches!(item.shelf, Shelf::Music | Shelf::Audiobooks)
+        if native && item.shelf == Shelf::Radio {
+            let _ = video.style().set_property("height", "64px");
+        } else if matches!(item.shelf, Shelf::Music | Shelf::Audiobooks)
             || item.plan["item"]["kind"] == "audio"
         {
             video.set_attribute("hidden", "").map_err(|_| err)?;
@@ -536,18 +630,29 @@ impl Player {
             &item.subtitle,
             !needs_hls && src.starts_with("https://"),
         );
-        let radio = (item.shelf == Shelf::Radio)
+        #[cfg(feature="static-site")]
+        if item.plan.get("creditLinks").is_some() {
+            credits(&video,&serde_json::json!({"title":item.title,"text":item.credit,"url":item.source_url,
+                "license":item.plan["item"]["license"]["url"],"links":item.plan["creditLinks"]}).to_string());
+        }
+        let radio = (item.shelf == Shelf::Radio && !native)
             .then(super::radio_audio::RadioAudio::open)
-            .flatten();
+            .flatten()
+            .map(std::rc::Rc::new);
         #[cfg(feature = "static-site")]
         if needs_hls {
             start_stream(&video, src);
+            if native && item.screen_media() {
+                presentation::open(&video);
+            }
             return Ok(Self(video, checkpoint, return_focus, radio));
         }
         // Give native HLS the same opportunity to feed the GPU as direct
         // files. Checkpoint retries an initial CORS failure once without
         // the attribute, keeping the native decoder and compositor spill.
-        if (radio.is_some() && !playlist) || (item.screen_media() && src.starts_with("https://")) {
+        if (radio.is_some() && !playlist)
+            || (!native && item.screen_media() && src.starts_with("https://"))
+        {
             video.set_cross_origin(Some("anonymous"));
         }
         video.set_src(src);
@@ -557,7 +662,11 @@ impl Player {
             Self::play(&video);
         }
         if item.screen_media() && !video.hidden() {
-            television::launch(&video);
+            if native {
+                presentation::open(&video);
+            } else {
+                television::launch(&video);
+            }
         }
         Ok(Self(video, checkpoint, return_focus, radio))
     }
@@ -904,6 +1013,21 @@ pub(super) async fn public_read(
         .map_err(|_| "The source returned an invalid response".into())
 }
 pub fn read_book(item: &Tile) -> Result<Pending, String> {
+    #[cfg(feature = "static-site")]
+    if item.source == super::browser_files::SOURCE {
+        let id = item.id.clone();
+        return Ok(super::instance::run(async move {
+            let text = super::browser_files::read_text_file(&id).await.ok()
+                .and_then(|s| s.as_string()).filter(|t| !t.trim().is_empty())
+                .ok_or("Unable to read the selected UTF-8 text file.")?;
+            Ok(Value::String(text))
+        }));
+    }
+    #[cfg(feature = "static-site")]
+    if item.source == "stories" && item.shelf == Shelf::Books && preferences()?.permits(item) {
+        let text = super::starter::book(&item.id).ok_or("Unknown book")?;
+        return Ok(super::instance::run(async move { Ok(Value::String(text.to_owned())) }));
+    }
     let input = preferences()?.book_request(item)?;
     if (cfg!(feature = "static-site") || super::pairing::native_handoff())
         && input["operation"] == "freeLibraryReadText"

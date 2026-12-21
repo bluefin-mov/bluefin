@@ -23,6 +23,7 @@ pub fn approved(source: &str, id: &str, art: Option<&str>) -> Option<String> {
         }
     }
     if source == "gutenberg" {
+        if cfg!(all(target_family = "wasm", feature = "static-site")) { return None; }
         let n = id
             .strip_prefix("ebook-")
             .or_else(|| id.strip_prefix("book-"))?;
@@ -122,6 +123,7 @@ async fn read(url: String) -> Result<Vec<u8>, String> {
 pub(super) fn jacket(tile: &Tile, has_cover: bool) -> Option<Job<image::RgbaImage>> {
     let work = tile.parent.as_ref().unwrap_or(&tile.id);
     let gutenberg = tile.source == "gutenberg";
+    if gutenberg && cfg!(all(target_family = "wasm", feature = "static-site")) { return None; }
     if !gutenberg && (tile.source != "internet-archive" || has_cover) {
         return None;
     }
@@ -161,7 +163,7 @@ pub(super) fn jacket(tile: &Tile, has_cover: bool) -> Option<Job<image::RgbaImag
         };
         if let Ok(data) = bytes
             && data.len() <= LIMIT
-            && let Ok(art) = instance::decode_artwork(data, (1200, 1600))
+            && let Ok(art) = instance::load_artwork(data, (1200, 1600)).await
         {
             return Ok(art);
         }
@@ -176,7 +178,7 @@ pub(super) fn jacket(tile: &Tile, has_cover: bool) -> Option<Job<image::RgbaImag
         #[cfg(not(target_family = "wasm"))]
         let result = bluefin_catalog::archive_cover::fetch(&input).await?;
         let data = bluefin_catalog::archive_cover::decode(&input, &result)?;
-        instance::decode_artwork(data, (768, 1024))
+        instance::load_artwork(data, (768, 1024)).await
     }))
 }
 
@@ -270,16 +272,18 @@ impl Cache {
                     },
                 };
                 if logo {
-                    super::cinema::decode_logo(bytes)
-                } else if backdrop {
-                    instance::decode_artwork(bytes, (1920, 1080))
-                } else if wide {
-                    instance::decode_artwork(bytes, (1280, 720))
-                } else if library_thumbnail {
-                    instance::decode_artwork(bytes, (480, 520))
-                } else {
-                    instance::thumbnail(bytes)
+                    return super::cinema::decode_logo(bytes);
                 }
+                let size = if backdrop {
+                    (1920, 1080)
+                } else if wide {
+                    (1280, 720)
+                } else if library_thumbnail {
+                    (480, 520)
+                } else {
+                    instance::THUMBNAIL
+                };
+                instance::load_artwork(bytes, size).await
             });
             // Artwork never determines a card's bounds. Avoid invalidating
             // every measured shelf and reconciling providers per thumbnail.
@@ -457,7 +461,7 @@ mod tests {
                         .unwrap(),
                 ] {
                     let bytes = read(item.preview.clone().unwrap()).await.unwrap();
-                    let image = instance::thumbnail(bytes).unwrap();
+                    let image = instance::decode_artwork(bytes, instance::THUMBNAIL).unwrap();
                     assert!(image.width() > 32 && image.height() > 32);
                 }
             });

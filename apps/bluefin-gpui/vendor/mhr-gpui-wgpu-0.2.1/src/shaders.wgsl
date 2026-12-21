@@ -544,14 +544,14 @@ struct Quad {
 
 struct QuadVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) border_color: vec4<f32>,
-    @location(1) @interpolate(flat) quad_id: u32,
+    @location(0) @interpolate(flat, either) border_color: vec4<f32>,
+    @location(1) @interpolate(flat, either) quad_id: u32,
     // TODO: use `clip_distance` once Naga supports it
     @location(2) clip_distances: vec4<f32>,
-    @location(3) @interpolate(flat) background_solid: vec4<f32>,
-    @location(4) @interpolate(flat) background_color0: vec4<f32>,
-    @location(5) @interpolate(flat) background_color1: vec4<f32>,
-    @location(6) @interpolate(flat) plain_fill: u32,
+    @location(3) @interpolate(flat, either) background_solid: vec4<f32>,
+    @location(4) @interpolate(flat, either) background_color0: vec4<f32>,
+    @location(5) @interpolate(flat, either) background_color1: vec4<f32>,
+    @location(6) @interpolate(flat, either) plain_fill: u32,
 }
 
 @vertex
@@ -599,7 +599,7 @@ fn lens_sample(p: vec2<f32>, extent: vec2<f32>) -> vec3<f32> {
 const GLASS_BLOCK: f32 = 6.0;
 struct GlassFilter {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) extent: vec2<f32>,
+    @location(0) @interpolate(flat, either) extent: vec2<f32>,
 }
 
 @vertex
@@ -629,9 +629,9 @@ fn fs_glass_filter(input: GlassFilter) -> @location(0) vec4<f32> {
 struct Lens {
     @builtin(position) position: vec4<f32>,
     @location(0) clip_distances: vec4<f32>,
-    @location(1) @interpolate(flat) rect: vec4<f32>,
-    @location(2) @interpolate(flat) radii: vec4<f32>,
-    @location(3) @interpolate(flat) optics: vec2<f32>,
+    @location(1) @interpolate(flat, either) rect: vec4<f32>,
+    @location(2) @interpolate(flat, either) radii: vec4<f32>,
+    @location(3) @interpolate(flat, either) optics: vec2<f32>,
 }
 
 @vertex
@@ -1115,8 +1115,8 @@ struct Shadow {
 
 struct ShadowVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) color: vec4<f32>,
-    @location(1) @interpolate(flat) shadow_id: u32,
+    @location(0) @interpolate(flat, either) color: vec4<f32>,
+    @location(1) @interpolate(flat, either) shadow_id: u32,
     //TODO: use `clip_distance` once Naga supports it
     @location(3) clip_distances: vec4<f32>,
 }
@@ -1208,7 +1208,7 @@ struct PathRasterizationVertex {
 struct PathRasterizationVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) st_position: vec2<f32>,
-    @location(1) @interpolate(flat) vertex_id: u32,
+    @location(1) @interpolate(flat, either) vertex_id: u32,
     //TODO: use `clip_distance` once Naga supports it
     @location(3) clip_distances: vec4<f32>,
 }
@@ -1308,8 +1308,8 @@ struct Underline {
 
 struct UnderlineVarying {
     @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) color: vec4<f32>,
-    @location(1) @interpolate(flat) underline_id: u32,
+    @location(0) @interpolate(flat, either) color: vec4<f32>,
+    @location(1) @interpolate(flat, either) underline_id: u32,
     //TODO: use `clip_distance` once Naga supports it
     @location(3) clip_distances: vec4<f32>,
 }
@@ -1375,7 +1375,7 @@ struct MonochromeSprite {
 struct MonoSpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
-    @location(1) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat, either) color: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
 }
 
@@ -1423,10 +1423,10 @@ struct PolychromeSprite {
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
-    @location(1) @interpolate(flat) rect: vec4<f32>,
-    @location(2) @interpolate(flat) radii: vec4<f32>,
-    @location(3) @interpolate(flat) opacity: f32,
-    @location(4) @interpolate(flat) grayscale: u32,
+    @location(1) @interpolate(flat, either) rect: vec4<f32>,
+    @location(2) @interpolate(flat, either) radii: vec4<f32>,
+    @location(3) @interpolate(flat, either) opacity: f32,
+    @location(4) @interpolate(flat, either) grayscale: u32,
 }
 
 @vertex

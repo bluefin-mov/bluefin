@@ -3,6 +3,7 @@
 //! only to the captured paired server; callers cannot choose a destination.
 use super::{Result, err, mesh_connection::Config};
 use crate::native::PqcConnection;
+use crate::protocol::{Envelope, ResponsePart};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -389,40 +390,32 @@ async fn stream_response(
         .await
         .map_err(|_| failure())?;
     loop {
-        let frame: Value = connection.receive().await.map_err(|_| failure())?;
-        if frame["version"] != 1 {
+        let frame: Envelope<ResponsePart> = connection.receive().await.map_err(|_| failure())?;
+        let Some(bytes) = frame.into_chunk().map_err(|_| failure())? else {
+            break;
+        };
+        if method == "HEAD" {
             return Err(failure());
         }
-        match frame["body"]["type"].as_str() {
-            Some("response_end") => break,
-            Some("response_chunk") => {
-                let bytes: Vec<u8> = serde_json::from_value(frame["body"]["bytes"].clone())
-                    .map_err(|_| failure())?;
-                if bytes.len() > 8192 || method == "HEAD" {
-                    return Err(failure());
-                }
-                total = total.checked_add(bytes.len()).ok_or_else(failure)?;
-                if response_limit.is_some_and(|limit| total > limit) {
-                    return Err(failure());
-                }
-                if bytes.is_empty() {
-                    continue;
-                }
-                if chunked {
-                    local
-                        .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
-                        .await
-                        .map_err(|_| failure())?;
-                }
-                tokio::time::timeout(Duration::from_secs(20), local.write_all(&bytes))
-                    .await
-                    .map_err(|_| failure())?
-                    .map_err(|_| failure())?;
-                if chunked {
-                    local.write_all(b"\r\n").await.map_err(|_| failure())?;
-                }
-            }
-            _ => return Err(failure()),
+        total = total.checked_add(bytes.len()).ok_or_else(failure)?;
+        if response_limit.is_some_and(|limit| total > limit) {
+            return Err(failure());
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        if chunked {
+            local
+                .write_all(format!("{:x}\r\n", bytes.len()).as_bytes())
+                .await
+                .map_err(|_| failure())?;
+        }
+        tokio::time::timeout(Duration::from_secs(20), local.write_all(&bytes))
+            .await
+            .map_err(|_| failure())?
+            .map_err(|_| failure())?;
+        if chunked {
+            local.write_all(b"\r\n").await.map_err(|_| failure())?;
         }
     }
     if chunked {

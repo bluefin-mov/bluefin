@@ -62,6 +62,10 @@ class GpuiWebPolicyTest {
         assertSame(GpuiRoute.DENY, policy.route(lookup, "POST", false))
         assertSame(GpuiRoute.DENY, policy.route(lookup + "&next=1", "GET", false))
         for (link in listOf(
+            "https://www.espn.com/nfl/game/_/gameId/123/teams",
+            "https://www.espn.com/golf/leaderboard?tournamentId=123",
+            "https://www.nfl.com/ways-to-watch",
+            "https://www.foxsports.com/live",
             "https://www.themoviedb.org/movie/603/watch?locale=GB",
             "https://www.themoviedb.org/tv/42/watch",
             "https://tv.apple.com/movie/umc.cmc.af8k9kcq9r1s1qmmdxpq4itn",
@@ -87,6 +91,9 @@ class GpuiWebPolicyTest {
             assertSame(link, GpuiRoute.DENY, policy.route(link, "GET", false))
         }
         for (link in listOf(
+            "https://www.espn.com.invalid.example/nfl/game/_/gameId/123",
+            "https://www.espn.com/nfl/../game/_/gameId/123",
+            "https://www.nfl.com/ways-to-watch?zip=12345",
             "https://www.themoviedb.org/movie/0/watch",
             "https://www.themoviedb.org/tv/42/watch?locale=uk",
             "https://tv.apple.com/search?term=Test&next=abc",

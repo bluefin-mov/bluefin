@@ -332,6 +332,225 @@ fn open_board(w: &mut Window, cx: &mut Context<Bluefin>, mode: &str, television:
 
 #[test]
 #[cfg(feature = "render-tests")]
+fn contest_actions_follow_the_connected_guide_and_recording_policy() {
+    let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+    let handle = app
+        .open_window(size(px(390.), px(840.)), |w, cx| {
+            cx.new(|cx| open_board(w, cx, "plays", false))
+        })
+        .unwrap();
+    handle
+        .update(&mut app, |root, _, cx| {
+            let now = chrono::Utc::now();
+            let start = now + chrono::Duration::hours(1);
+            let end = start + chrono::Duration::hours(2);
+            root.sports.page.summary = Value::Null;
+            let game = &mut root.sports.page.base["contest"];
+            game["date"] = json!(start.to_rfc3339());
+            game["status"]["state"] = json!("pre");
+            game["participants"][0]["name"] = json!("Blue Lake");
+            game["participants"][1]["name"] = json!("Red City");
+            assert_eq!(root.sports_start(),Some(start));
+            let key = uuid::Uuid::from_u128(52);
+            let action = Command::Broadcast(instance::LIBRARY.into(), key.to_string());
+            let _ = root.sports_page(390., None, SILVER, cx);
+            assert!(!root.sports.commands.iter().flatten().any(|c| c == &action));
+            let item = bluefin_universal::protocol::Item {
+                id: key,
+                kind: "Program".into(),
+                name: "Basketball".into(),
+                channel_id: Some(uuid::Uuid::from_u128(53)),
+                episode_title: Some("Blue Lake at Red City".into()),
+                is_sports: Some(true),
+                start_date: Some(start.to_rfc3339()),
+                end_date: Some(end.to_rfc3339()),
+                ..Default::default()
+            };
+            let t = root.library.retain_match(item, Shelf::Sports).unwrap();
+            root.library.rows.push(t.clone());
+            assert!(!root.recording_allowed(&t));
+            root.library.recording = Some(true);
+            assert!(root.recording_allowed(&t));
+            let _ = root.sports_page(390., None, SILVER, cx);
+            assert!(root.sports.commands.iter().flatten().any(|c| c == &action));
+            root.sports_action(action.clone(), cx);
+            assert_eq!(root.detail.as_ref().unwrap().id, t.id);
+            root.close_detail();
+            root.library = Default::default();
+            let _ = root.sports_page(390., None, SILVER, cx);
+            assert!(!root.sports.commands.iter().flatten().any(|c| c == &action));
+            let projection = json!({"kind":"Program","key":key.to_string(),"title":t.title,
+                "subtitle":"Local station","start":start.to_rfc3339(),"end":end.to_rfc3339(),"canRecord":"true"});
+            root.attached.connected = true;
+            root.attached.schedule.add_program(&projection);
+            root.attached.rows.push(attached::decode(&projection,&None).unwrap());
+            root.category = "Unrelated browse filter".into();
+            let _ = root.sports_page(390.,None,SILVER,cx);
+            let has = |cmd:Command| root.sports.commands.iter().flatten().any(|c| c==&cmd);
+            assert!(has(Command::Broadcast(attached::SOURCE.into(),key.to_string())));
+            assert!(has(Command::Tune(attached::SOURCE.into(),key.to_string())));
+            assert!(root.recording_allowed(&root.attached.rows[0]));
+            root.sports.page.base["contest"]["status"]["state"] = json!("post");
+            assert!(root.sports_start().is_none());
+            let _ = root.sports_page(390.,None,SILVER,cx);
+            assert!(!root.sports.commands.iter().flatten().any(|c| matches!(c,Command::Broadcast(..) | Command::Tune(..))));
+            root.data_pending = false;
+        })
+        .unwrap();
+}
+
+// Run against anonymized guide/search responses and the corresponding scoreboards.
+#[test]
+#[cfg(feature = "render-tests")]
+#[ignore = "requires a private guide and scoreboard replay directory"]
+fn connected_guide_replay() {
+    use bluefin_universal::protocol;
+    use std::collections::BTreeSet;
+    let dir = std::path::PathBuf::from(std::env::var_os("BLUEFIN_SPORTS_REPLAY").unwrap());
+    let data: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("sports-replay.json")).unwrap()).unwrap();
+    let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+    let handle = app
+        .open_window(size(px(1280.), px(720.)), |w, cx| {
+            cx.new(|cx| open_board(w, cx, "board", false))
+        })
+        .unwrap();
+    let mut checked = 0;
+    let mut shown = 0;
+    let mut searches = 0;
+    for case in data.as_array().unwrap() {
+        let guide = protocol::items(case["guide"].clone()).unwrap();
+        handle
+            .update(&mut app, |root, _, cx| {
+                for game in list(case, "games") {
+                    let expected: BTreeSet<_> = list(game, "ids")
+                        .iter()
+                        .map(|id| {
+                            uuid::Uuid::parse_str(id.as_str().unwrap())
+                                .unwrap()
+                                .to_string()
+                        })
+                        .collect();
+                    for name in ["home", "away"] {
+                        let term = text(game, name);
+                        for (index, response) in case["searches"][term]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .enumerate()
+                        {
+                            root.browse(Shelf::Search);
+                            root.query = term.into();
+                            root.finder.scope = if index == 0 {
+                                search::Scope::All
+                            } else {
+                                search::Scope::Media(Shelf::Sports)
+                            };
+                            root.library = Default::default();
+                            for item in protocol::items(response.clone()).unwrap() {
+                                let t = root.library.retain_match(item, Shelf::Search).unwrap();
+                                root.library.rows.push(t);
+                            }
+                            let result: BTreeSet<_> =
+                                root.results().iter().map(|t| t.id.clone()).collect();
+                            assert!(
+                                expected.is_subset(&result),
+                                "missing search results for {name}"
+                            );
+                            searches += 1;
+                        }
+                    }
+                    root.browse(Shelf::Sports);
+                    root.library = Default::default();
+                    root.library.recording = case["dvr"].as_bool();
+                    for item in guide.iter().cloned() {
+                        let t = root.library.retain_match(item, Shelf::Sports).unwrap();
+                        root.library.rows.push(t);
+                    }
+                    let d = text(game, "day");
+                    let raw = std::fs::read(dir.join(format!("{d}.json"))).unwrap();
+                    let id = text(game, "id");
+                    let competition = case["competition"].as_str().unwrap_or("espn:football:nfl");
+                    let mut sports = Sports {
+                        day: Some(d.parse().unwrap()),
+                        active: true,
+                        ..Default::default()
+                    };
+                    sports.start(Ok(Some(vec![competition.into()])));
+                    load(&mut sports, &raw);
+                    root.sports = sports;
+                    let _ = root.sports_page(1280., None, SILVER, cx);
+                    let command = Command::Event(id.into());
+                    assert!(
+                        root.sports.commands.iter().flatten().any(|c| c == &command),
+                        "missing event {id}"
+                    );
+                    root.sports_action(command, cx);
+                    load(&mut root.sports, &raw);
+                    assert_eq!(root.sports.page.operation(), CONTEST);
+                    load(&mut root.sports, &raw);
+                    for width in [390., 1280.] {
+                        let _ = root.sports_page(width, None, SILVER, cx);
+                        let buttons: BTreeSet<_> = root
+                            .sports
+                            .commands
+                            .iter()
+                            .flatten()
+                            .filter_map(|c| match c {
+                                Command::Broadcast(source, id) if source == instance::LIBRARY => {
+                                    Some(id.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(buttons, expected, "guide mismatch {id} at {width}");
+                        if competition == "espn:football:nfl" {
+                            let providers: Vec<_> = root
+                                .sports
+                                .commands
+                                .iter()
+                                .flatten()
+                                .filter_map(|cmd| match cmd {
+                                    Command::Provider(link) => Some(link),
+                                    _ => None,
+                                })
+                                .collect();
+                            assert!(
+                                providers
+                                    .iter()
+                                    .any(|l| l.url == "https://www.nfl.com/ways-to-watch")
+                            );
+                            if !list(&root.sports.page.base["coverage"], "offers").is_empty() {
+                                assert!(providers.iter().any(|l| l.action == "Open provider"));
+                            }
+                        }
+                        checked += 1;
+                        shown += buttons.len();
+                    }
+                    for id in expected {
+                        let tile = root.results().into_iter().find(|t| t.id == id).unwrap();
+                        assert!(root.airing_now(tile) || root.future_show(tile));
+                        assert_eq!(root.recording_allowed(tile), case["dvr"] == true);
+                        if root.future_show(tile) {
+                            root.sports_action(
+                                Command::Broadcast(instance::LIBRARY.into(), id.clone()),
+                                cx,
+                            );
+                            assert_eq!(root.detail.as_ref().map(|d| &d.id), Some(&id));
+                            root.close_detail();
+                        }
+                    }
+                }
+                root.data_pending = false;
+            })
+            .unwrap();
+    }
+    assert!(checked > 0 && searches > 0);
+    eprintln!("Verified {searches} searches, {checked} game views, {shown} source buttons");
+}
+
+#[test]
+#[cfg(feature = "render-tests")]
 fn remote_select_opens_the_focused_game_and_back_restores_the_board() {
     let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
     let handle = app
@@ -433,7 +652,7 @@ fn court_position_matches_the_measured_location_after_layout() {
             div()
                 .size_full()
                 .bg(rgb(NAVY))
-                .child(field::render("basketball", &c).unwrap())
+                .child(field::render("basketball", &c, false).unwrap())
         }
     }
     let mut app = gpui::HeadlessAppContext::with_platform(

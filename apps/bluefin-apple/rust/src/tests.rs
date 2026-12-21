@@ -12,6 +12,33 @@ fn ffi(value: Value) -> Value {
     }
 }
 #[test]
+fn connect_stack_covers_pairing_and_session_restoration() {
+    assert!(needs_connect_stack(
+        &json!({"operation":"meshIdentityCreate"})
+    ));
+    assert!(needs_connect_stack(&json!({"deviceSeed":"seed"})));
+    assert!(needs_connect_stack(&json!({"mesh":{"deviceSeed":"seed"}})));
+    assert!(needs_connect_stack(&json!({"pairingSeed":"seed"})));
+    assert!(!needs_connect_stack(
+        &json!({"operation":"publicLiveGuide"})
+    ));
+}
+
+#[test]
+fn paired_library_status_on_small_dispatch_stack() {
+    let _ffi = FFI_TEST_LOCK.lock().unwrap();
+    let response = thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| ffi(json!({"operation":"meshLibraryLinkStatus","pairingSeed":"47".repeat(32)})))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["value"]["notices"], json!([]));
+    assert_eq!(response["value"]["reachable"], 0);
+}
+
+#[test]
 fn cleanup_under_saturated_ffi_closes_listener() {
     use std::{
         io::Write,
@@ -231,6 +258,21 @@ pub(crate) fn mock(status: &str, body: &str) -> (String, thread::JoinHandle<Stri
         String::from_utf8_lossy(&buf[..n]).into_owned()
     });
     (format!("http://{addr}/jellyfin/"), h)
+}
+
+#[test]
+fn automatic_playback_accounts_for_the_current_interface() {
+    for (network, quality, expected) in [
+        ("cellular", "automatic", 900_000),
+        ("constrained", "automatic", 640_000),
+        ("wifi", "automatic", 80_000_000),
+        ("cellular", "original", 200_000_000),
+        ("constrained", "balanced", 12_000_000),
+        ("cellular", "dataSaver", 3_000_000),
+    ] {
+        let request = json!({"networkClass": network, "quality": quality});
+        assert_eq!(playback_bitrate(&request).unwrap(), expected);
+    }
 }
 
 #[test]

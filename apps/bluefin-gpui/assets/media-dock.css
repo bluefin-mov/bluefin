@@ -17,21 +17,21 @@
 /* The backdrop belongs to the entire group. Only light on the perimeter
    and shadows behind the glyphs are painted over the sampled scene. */
 :is(#bf-tv,#bf-room)[data-glass] :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {
-  background:transparent;
+  background:var(--bf-glass-face,transparent);
   color:white;
-  -webkit-backdrop-filter:blur(4px);
-  backdrop-filter:blur(4px);
+  -webkit-backdrop-filter:var(--bf-glass-filter,blur(4px));
+  backdrop-filter:var(--bf-glass-filter,blur(4px));
   border:1px solid;
-  border-color:#ffffff3d #ffffff19 #ffffff29 #ffffff1c;
-  box-shadow:inset 0 1px 2px #ffffff21,inset 2px 0 5px #ffffff09,inset -1px -2px 6px #ffffff14,0 2px 6px #0002,0 10px 24px #0002;
+  border-color:var(--bf-glass-rim,#ffffff3d #ffffff19 #ffffff29 #ffffff1c);
+  box-shadow:var(--bf-glass-shadow,inset 0 1px 2px #ffffff21,inset 2px 0 5px #ffffff09,inset -1px -2px 6px #ffffff14,0 2px 6px #0002,0 10px 24px #0002);
   text-shadow:0 1px 3px #000e,0 0 1px #000;
 }
 @supports (backdrop-filter:url(#lens) blur(1px)) {
   :is(#bf-tv,#bf-room)[data-glass] :is(.head .group,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {
-    backdrop-filter:blur(4px) var(--bf-lens-pill,);
+    backdrop-filter:var(--bf-glass-filter,blur(4px)) var(--bf-lens-pill,);
   }
   :is(#bf-tv,#bf-room)[data-glass] :is(.bar .deck,.dialog-frame aside) {
-    backdrop-filter:blur(5px) var(--bf-lens-deck,);
+    backdrop-filter:var(--bf-glass-filter,blur(5px)) var(--bf-lens-deck,);
   }
 }
 /* WebGPU has already bent the pixels under these groups. Leave the

@@ -42,10 +42,7 @@ impl Search {
         let print_or_audio = matches!(scope, Shelf::Books | Shelf::Audiobooks | Shelf::Search);
         let books = print_or_audio && p.source_enabled(apple::BOOKS);
         let archive = print_or_audio && p.source_enabled(editions::ARCHIVE);
-        let shows = cfg!(all(feature = "static-site", target_family = "wasm"))
-            && scope == Shelf::Podcasts
-            && p.source_enabled(podcasts::SOURCE);
-        (books || archive || shows).then(|| Self {
+        (books || archive).then(|| Self {
             origin,
             scope,
             query: query.into(),
@@ -156,6 +153,10 @@ pub(super) struct Directory {
 }
 
 impl Directory {
+    pub(super) fn page_loading(&self) -> bool {
+        !self.pending.is_empty() || self.covers.loading() || self.audio.as_ref().is_some_and(audio::Chapters::loading)
+    }
+
     pub fn allows_preview(&self, url: &str) -> bool {
         self.rows
             .iter()

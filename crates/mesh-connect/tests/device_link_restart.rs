@@ -374,3 +374,62 @@ async fn committed_final_ack_remains_live_until_its_receipt_is_delivered() {
     .expect("a read receipt permits normal issuer retirement");
     host.retire().await;
 }
+
+#[tokio::test]
+async fn a_saved_device_can_finish_while_the_next_invitation_is_open() {
+    let issuer = DeviceIdentity::generate().unwrap();
+    let first = DeviceIdentity::generate().unwrap();
+    let second = DeviceIdentity::generate().unwrap();
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let host = DeviceLinkHost::issue_durable_with_lifetime(&issuer, bind, vec![], 120)
+        .await
+        .unwrap();
+    let original = commit(&host).invitation;
+    assert!(host.next_invitation(120).is_err());
+    let request = [72; 16];
+    replay_and_commit(&host, &original, &first, request, ClaimAction::Prepare).await;
+    replay_and_commit(&host, &original, &first, request, ClaimAction::Confirm).await;
+    let peer = host.seal(None).unwrap().peer.unwrap();
+    commit(&host);
+    assert!(host.next_invitation(120).is_err());
+    host.seal(Some(peer)).unwrap();
+    commit(&host);
+    let next = protected_round_trip(&host.next_invitation(120).unwrap());
+    assert!(host.can_resume_next(&next).unwrap());
+    assert_ne!(next.invitation.invitation_id, original.invitation_id);
+    host.retire().await;
+    let host = DeviceLinkHost::restore(&issuer, bind, vec![], next.clone())
+        .await
+        .unwrap();
+    assert!(host.serving_receipts());
+    for (device, id, action) in [
+        (&first, request, ClaimAction::Prepare),
+        (&second, request, ClaimAction::Confirm),
+        (&first, [73; 16], ClaimAction::Acknowledge),
+    ] {
+        assert!(
+            claim(&original, device, RelayPolicy::direct_only(), id, action)
+                .await
+                .is_err()
+        );
+    }
+    for action in [ClaimAction::Confirm, ClaimAction::Acknowledge] {
+        assert_eq!(
+            replay_and_commit(&host, &original, &first, request, action).await,
+            ClaimState::Confirmed
+        );
+    }
+    assert_eq!(commit(&host).revision, 1);
+    assert_eq!(
+        replay_and_commit(
+            &host,
+            &next.invitation,
+            &second,
+            [73; 16],
+            ClaimAction::Prepare
+        )
+        .await,
+        ClaimState::Prepared
+    );
+    host.retire().await;
+}

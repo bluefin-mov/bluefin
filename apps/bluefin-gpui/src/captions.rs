@@ -106,7 +106,9 @@ impl Captions {
         sync(video, false);
         let v = video.clone();
         let listener = Closure::wrap(Box::new(move |e: web_sys::Event| {
-            let native = v.has_attribute("data-native-player") || super::television::native(&v);
+            let native = super::direct(&v)
+                || v.has_attribute("data-native-player")
+                || super::television::native(&v);
             sync(&v, e.type_() == "change" && native);
             let _ = tx.unbounded_send(Update::State);
         }) as Box<dyn Fn(web_sys::Event)>);

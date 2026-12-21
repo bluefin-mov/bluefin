@@ -1,5 +1,6 @@
 #if os(iOS)
 import AVFAudio
+import Combine
 import CryptoKit
 import SwiftUI
 import WebKit
@@ -9,6 +10,7 @@ struct GPUIHost: View {
     @State private var showingSettings = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var scheme
     @EnvironmentObject private var store: LibraryStore
     @State private var failed = false
     @State private var publisher: URL?
@@ -48,6 +50,9 @@ struct GPUIHost: View {
                     .id(store.accountContext)
             }
         }
+        // Match the GPUI canvas through the home indicator's safe area.
+        .background((scheme == .dark ? BluefinStyle.background :
+            Color(red: 238.0 / 255, green: 243.0 / 255, blue: 250.0 / 255)).ignoresSafeArea())
         .sheet(isPresented: $showingSettings) {
             BluefinNavigation {
                 SettingsView()
@@ -129,12 +134,12 @@ private struct GPUIWebView: UIViewRepresentable {
             })
         })()
         """
-    private static let geometry: Set<String> = ["heritage.bin", "furnishings.bin", "lunar.bin"]
+    private static let geometry: Set<String> = ["heritage.bin", "furnishings.bin", "fixtures.bin", "lunar.bin"]
     private static let cabinetImages: Set<String> = Set([
         "amplifier", "auditorium-360", "cinema-360", "cinema", "coast", "den-360", "den",
         "heritage", "loft-360", "loft", "moon-print", "nocturne", "oled-360", "parlor-360",
         "parlor", "still-life", "textiles", "walnut", "waterfront"
-    ].map { $0 + ".webp" } + (0...10).flatMap { ["seat-\($0).webp", "upright-\($0).webp"] })
+    ].map { $0 + ".webp" } + (0...5).map { "radiance-\($0).webp" } + (0...10).flatMap { ["seat-\($0).webp", "upright-\($0).webp"] })
     private static let core = [
         "index.html": "text/html", "bluefin_gpui.js": "text/javascript",
         "bluefin_gpui_bg.wasm": "application/wasm"
@@ -192,6 +197,7 @@ private struct GPUIWebView: UIViewRepresentable {
     private let library: GPUILibrary?
     private let onYouTube: (URL) -> Void
     private let onNative: () -> Void
+    private var roomObservation: AnyCancellable?
     private var outputObservation: NSKeyValueObservation?
     private var startup: Task<Void, Never>?
 
@@ -209,13 +215,14 @@ private struct GPUIWebView: UIViewRepresentable {
     // The web view gets a fresh origin for each account. Persist only device
     // layout and public channel/league choices. Never snapshot browser storage.
     static let preferenceKeys = ["bluefin.gpui.navigation.v1", "bluefin.gpui.shelves.v1", "bluefin.gpui.sports.v1", "bluefin.gpui.shows",
-                                 "bluefin.gpui.favoriteChannels", "bluefin.gpui.captions.v1", "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.gpui.skipHolidays",
+                                 "bluefin.gpui.favoriteChannels", "bluefin.gpui.captions.v1", "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.gpui.rooms", "bluefin.gpui.skipHolidays",
                                  "bluefin.freeLibraries.v1", "bluefin.freeTV.enabled"]
     private static let preferencePrefix = "bluefin.sharedUI."
 
     static func validated(_ key: String, _ raw: String) -> Bool {
         guard preferenceKeys.contains(key), raw.utf8.count <= 12_288 else { return false }
         switch key {
+        case "bluefin.gpui.rooms": return ["auto", "on", "off"].contains(raw)
         case "bluefin.gpui.captions.v1": return raw == "on" || raw == "off"
         case "bluefin.gpui.shows":
             guard raw.utf8.count <= 4096, let shows = try? JSONDecoder().decode([String].self, from: Data(raw.utf8)) else { return false }
@@ -322,6 +329,7 @@ private struct GPUIWebView: UIViewRepresentable {
 
     func close(_ view: WKWebView) {
         active = false
+        roomObservation = nil
         outputObservation = nil
         library?.close()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "bluefinPage", contentWorld: .page)
@@ -456,6 +464,10 @@ private struct GPUIWebView: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard active, webView.url == entry else { return }
+        roomObservation = RoomPolicy.shared.$constrained.sink { [weak self, weak webView] limited in
+            guard let self, self.active, let webView, webView.url == self.entry else { return }
+            webView.evaluateJavaScript("window.__bluefinConstrained = \(limited)")
+        }
         // The local document can adjust its decorative radio needles without
         // sampling audio, activating a microphone or changing system volume.
         outputObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) {

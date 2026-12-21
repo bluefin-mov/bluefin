@@ -1,4 +1,4 @@
-use super::catalog::{Availability, Shelf, Tile};
+use super::catalog::{Availability, RoomMode, Shelf, Tile};
 #[cfg(target_os = "tvos")]
 use super::television::{load_preferences, save_preferences};
 #[cfg(not(target_os = "tvos"))]
@@ -27,6 +27,7 @@ pub fn preferences() -> Result<Availability, String> {
         favorites: p.public_channel_favorites,
         podcast_follows: p.gpui_podcast_follows,
         glass: p.gpui_glass.unwrap_or(true),
+        rooms: RoomMode::parse(p.gpui_rooms.as_deref()),
         skip_holidays: p.gpui_skip_holidays.unwrap_or(false),
         // The shared wide-screen layout is the default on Apple TV too.
         // A saved choice of the horizontal layout still wins.
@@ -176,6 +177,12 @@ pub fn save_skip_holidays(enabled: bool) -> Result<(), String> {
     let mut prefs = load_preferences()?;
     prefs.gpui_skip_holidays = Some(enabled);
     save_preferences(&prefs)
+}
+
+pub fn save_rooms(mode: RoomMode) -> Result<(), String> {
+    let mut p = load_preferences()?;
+    p.gpui_rooms = Some(mode.key().into());
+    save_preferences(&p)
 }
 
 pub fn save_glass(enabled: bool) -> Result<(), String> {

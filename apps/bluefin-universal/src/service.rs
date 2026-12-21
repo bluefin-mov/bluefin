@@ -563,6 +563,8 @@ async fn run(
                 s.natural_completion = false;
                 s.message = "Negotiating PlaybackInfo".into();
             }
+            #[cfg(target_arch = "wasm32")]
+            let attempt = web::media_revision();
             let negotiated = match prepared {
                 Some(plan) => Ok(plan),
                 None => playback::negotiate(&session, item, selection, platform).await,
@@ -713,7 +715,11 @@ async fn run(
                         }
                     }
                 }
-                Err(e) => state.lock().unwrap().message = e,
+                Err(e) => {
+                    #[cfg(target_arch = "wasm32")]
+                    web::preparation_failed(attempt);
+                    state.lock().unwrap().message = e;
+                }
             }
             state.lock().unwrap().busy = false;
         }
@@ -840,6 +846,10 @@ mod web {
     use wasm_bindgen::prelude::*;
     #[wasm_bindgen(module = "/web-player.js")]
     extern "C" {
+        #[wasm_bindgen(js_name=mediaRevision)]
+        pub fn media_revision() -> u32;
+        #[wasm_bindgen(js_name=preparationFailed)]
+        pub fn preparation_failed(revision: u32);
         #[wasm_bindgen(catch,js_name=startMedia)]
         pub async fn start_media(
             base: &str,

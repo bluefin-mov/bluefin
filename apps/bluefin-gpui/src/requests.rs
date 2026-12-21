@@ -217,6 +217,18 @@ fn tiles(value: Value, number: u32) -> Result<catalog::Page, String> {
     ))
 }
 
+fn ticket_for(rows: &[Tile], item: &Tile) -> Option<Uuid> {
+    if let Some(id) = catalog::identity(item) {
+        return exact_ticket(rows, id);
+    }
+    let row = rows
+        .iter()
+        .find(|r| r.id == item.id && r.shelf == item.shelf)?;
+    Uuid::parse_str(row.plan["ticket"].as_str()?)
+        .ok()
+        .filter(|id| !id.is_nil())
+}
+
 fn exact_ticket(rows: &[Tile], id: CatalogId) -> Option<Uuid> {
     let mut rows = rows.iter().filter(|r| catalog::identity(r) == Some(id));
     let ticket = Uuid::parse_str(rows.next()?.plan["ticket"].as_str()?).ok()?;
@@ -243,6 +255,16 @@ pub struct Directory {
     history: Vec<Tile>,
     panel: Option<Panel>,
 }
+impl Directory {
+    pub(super) fn loading_title(&self) -> bool {
+        self.panel.as_ref().is_none_or(|p| {
+            p.owned.is_some() || p.matching.is_some() || p.detail.is_some()
+                || p.access.is_some() || p.regional.is_some() || p.article.is_some()
+                || p.related.is_some() || p.loading.is_some() || p.sending.is_some()
+        })
+    }
+}
+
 #[derive(Default)]
 struct Panel {
     art: art::TitleArt,
@@ -271,6 +293,7 @@ struct Panel {
     limit: usize,
     form: Option<ActionForm>,
     loading: Option<instance::Job<ActionForm>>,
+    ticket: Option<Uuid>,
     sending: Option<instance::Job<ActionReceipt>>,
     choosing: bool,
     confirmed: bool,
@@ -414,10 +437,13 @@ impl Panel {
                 );
             }
             if let Some(local) = &self.local {
-                labels.push(format!("{} in my library", local.action.label()));
+                labels.push(format!(
+                    "{} in Bluefin · Connected library",
+                    local.action.label()
+                ));
             }
             if self.form.is_some() {
-                labels.push("Request options".into());
+                labels.push("Request from connected library".into());
             }
             labels.extend(self.visible_offers().iter().map(Link::label));
             if self.offers.len() > 3 {
@@ -472,7 +498,8 @@ impl Bluefin {
         #[cfg(all(feature = "static-site", target_family = "wasm"))]
         if self.market_hint.update(
             self.preferences.country.is_empty()
-                && (world.is_some()
+                && (self.shelf == Shelf::Sports
+                    || world.is_some()
                     || (matches!(self.shelf, Shelf::Home | Shelf::Search)
                         && self.detail.is_some())
                     || (self.preferences.live
@@ -487,7 +514,14 @@ impl Bluefin {
             }
         }
         let query = self.query.trim();
-        let owner = if world.is_none()
+        let home_catalog = self.home_root()
+            && self.preferences.source_enabled("wikimedia")
+            && self
+                .detail
+                .as_ref()
+                .is_some_and(|t| t.source == SOURCE && t.plan["wikidata"].is_u64());
+        let owner = if !home_catalog
+            && world.is_none()
             && (self.shelf != Shelf::Search
                 || self.parent.is_some()
                 || !(2..=160).contains(&query.chars().count())
@@ -504,6 +538,27 @@ impl Bluefin {
                 .cloned()
                 .map(Owner::Library)
         };
+        if home_catalog {
+            let state = &mut self.requests;
+            let unchanged = match (&owner, &state.owner) {
+                (Some(a), Some(b)) => a.same(b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged || state.world.is_some() || !state.query.is_empty() {
+                *state = Directory {
+                    owner,
+                    ..Default::default()
+                };
+            }
+            state.update_public(
+                self.detail.as_ref(),
+                self.market_hint.country(&self.preferences.country),
+                cx,
+            );
+            self.poll_request_panel(cx);
+            return;
+        }
         if let Some(shelf) = world {
             self.begin_world(shelf, owner, cx);
             self.poll_request_panel(cx);
@@ -556,18 +611,15 @@ impl Bluefin {
             return;
         };
         let country = self.market_hint.country(&self.preferences.country);
+        // Metadata and the connected discovery page can arrive in either
+        // order, even after the user has already opened the title.
+        let id = catalog::identity(item);
+        let ticket = ticket_for(&state.rows, item);
         if state
             .panel
             .as_ref()
             .is_none_or(|p| p.id != item.id || p.country != country)
         {
-            let ticket = state
-                .rows
-                .iter()
-                .find(|r| r.id == item.id)
-                .and_then(|t| t.plan["ticket"].as_str())
-                .and_then(|id| Uuid::parse_str(id).ok());
-            let id = catalog::identity(item);
             let local = id
                 .and_then(|id| {
                     self.attached
@@ -588,7 +640,20 @@ impl Bluefin {
                     let region = country.clone();
                     instance::run(async move { o.offers(id, region).await })
                 });
+            let owned = match (&owner, id, availability::public_title(item)) {
+                (Owner::Library(session), Some(id), Some(title))
+                    if local.is_none() && !matches!(id, CatalogId::TmdbPerson(_)) =>
+                {
+                    Some(instance::run(instance::lookup(
+                        session.clone(),
+                        title.into(),
+                        id,
+                    )))
+                }
+                _ => None,
+            };
             state.panel = Some(Panel {
+                owned,
                 matching: id
                     .filter(|id| {
                         local.is_none()
@@ -609,9 +674,19 @@ impl Bluefin {
                     instance::run(async move { o.detail(id).await })
                 }),
                 id: item.id.clone(),
-                loading: ticket.map(|id| instance::run(async move { owner.form(id).await })),
                 ..Default::default()
             });
+        }
+        if let Some(p) = &mut state.panel
+            && p.ticket != ticket
+            && p.sending.is_none()
+        {
+            p.ticket = ticket;
+            p.choosing = false;
+            p.confirmed = false;
+            p.selections.clear();
+            p.form = None;
+            p.loading = ticket.map(|key| instance::run(async move { owner.form(key).await }));
         }
         self.poll_request_panel(cx);
     }
@@ -735,7 +810,11 @@ impl Bluefin {
                 }
             }
         }
-        if state.world.is_some() && p.local.is_some() && p.sending.is_none() {
+        if p.local
+            .as_ref()
+            .is_some_and(|tile| tile.action == Action::Play || state.world.is_some())
+            && p.sending.is_none()
+        {
             p.form = None;
             p.choosing = false;
         }
@@ -758,7 +837,11 @@ impl Bluefin {
                 match reply {
                     Ok(r) if r.status == "submitted" => {
                         p.note = r.message.chars().take(800).collect();
-                        if let Some(row) = state.rows.iter_mut().find(|r| r.id == p.id) {
+                        if let Some(row) = state.rows.iter_mut().find(|r| {
+                            r.id == p.id
+                                || p.ticket
+                                    .is_some_and(|id| r.plan["ticket"] == id.to_string())
+                        }) {
                             row.subtitle = "Already requested".into();
                             row.plan["ticket"] = Value::Null;
                         }
@@ -979,7 +1062,8 @@ impl Bluefin {
             .gap_2()
             .px(px(bleed.max(8.)))
             .pb_5()
-            .when_some(insets, |d, (start, end)| d.pt(start).pb(end));
+            .when_some(insets, |d, (start, end)| d.pt(start).pb(end))
+            .children(self.page_progress(ink, cx));
         let (Some(item), Some(p)) = (&self.detail, &self.requests.panel) else {
             return view.child("Opening details…");
         };
@@ -1182,10 +1266,9 @@ impl Bluefin {
                 .when(p.sending.is_some(), |d| d.child("Sending request…"))
                 .when(!p.note.is_empty(), |d| d.child(p.note.clone())),
         );
-        let offer_start = 1
-            + usize::from(p.collapsible())
-            + usize::from(p.local.is_some())
-            + usize::from(p.form.is_some());
+        let access_start = 1 + usize::from(p.collapsible());
+        let offer_start =
+            access_start + usize::from(p.local.is_some()) + usize::from(p.form.is_some());
         let credits_start = offer_start + p.offer_controls();
         for (i, label) in p.controls().into_iter().enumerate() {
             let id = p.id.clone();
@@ -1286,7 +1369,7 @@ impl Bluefin {
                     label
                 });
             }
-            let heading = if offer.is_some() && i == offer_start {
+            let heading = if !p.choosing && i == access_start && access_start < credits_start {
                 Some(availability::heading(item, p.country.as_ref()))
             } else if credit.is_some() && i == credits_start {
                 Some(

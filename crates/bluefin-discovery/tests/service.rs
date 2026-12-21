@@ -223,6 +223,99 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn linked_session_uses_only_a_matching_scoped_adapter_and_never_a_viewer_token() {
+    let f = Fixture::new().await;
+    let mut update = f.update(0, true, true, false);
+    update.session_catalog = Some(true);
+    f.service.save(update).await.unwrap();
+    let linked = Viewer::linked(USER, false);
+    let client = Audience::Client;
+    assert!(
+        f.service
+            .capabilities(linked.clone(), client)
+            .await
+            .is_none()
+    );
+    let file = f.root.path().join("bluefin-linked-discovery.json");
+    let open = |upstream: u32, requests: bool| {
+        let config = json!({"revision":1, "enabled":true,"exposeToClients":true,"baseUrl":f.url,
+            "allowLocalHttp":true,"apiKey":KEY,"viewers":[{"userId":USER,"upstreamUserId":upstream,
+                "search":true,"requests":requests}]});
+        std::fs::write(&file, serde_json::to_vec(&config).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        DiscoveryService::open(&f.root.path().join("discovery.json")).unwrap()
+    };
+    assert!(
+        open(8, true)
+            .capabilities(linked.clone(), client)
+            .await
+            .is_none()
+    );
+    let search_only = open(7, false);
+    assert!(
+        !search_only
+            .capabilities(linked.clone(), client)
+            .await
+            .unwrap()
+            .requests
+    );
+    let page = search_only
+        .search(linked.clone(), client, "original", 1)
+        .await
+        .unwrap();
+    assert!(page.results.iter().all(|r| r.actions.is_empty()));
+    let service = open(7, true);
+    assert!(service.capabilities(viewer(), client).await.is_none());
+    assert!(
+        service
+            .capabilities(Viewer::linked(Uuid::from_u128(99), true), client)
+            .await
+            .is_none()
+    );
+    assert!(
+        service
+            .capabilities(linked.clone(), client)
+            .await
+            .unwrap()
+            .requests
+    );
+    let page = service
+        .search(linked.clone(), client, "original", 1)
+        .await
+        .unwrap();
+    let ticket = page.results[0].actions[0].id;
+    assert!(
+        service
+            .action(viewer().with_session_token(SESSION), client, ticket)
+            .await
+            .is_err()
+    );
+    service
+        .action(linked.clone(), client, ticket)
+        .await
+        .unwrap();
+    service
+        .submit(linked.clone(), client, input(ticket, &[]))
+        .await
+        .unwrap();
+    assert_eq!(f.fake.bodies.lock().await.len(), 1);
+    let mut updated = f.update(1, true, true, false);
+    updated.session_catalog = Some(true);
+    service.save(updated).await.unwrap();
+    assert!(service.capabilities(linked, client).await.is_none());
+    assert!(
+        service
+            .capabilities(viewer().with_session_token(SESSION), client)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn session_catalog_scopes_are_sent_upstream_and_music_uses_the_current_viewer() {
     let f = Fixture::new().await;
     let mut update = f.update(0, true, true, false);

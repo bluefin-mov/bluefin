@@ -94,6 +94,8 @@ fn resolve(body: &Value, item: u64, category: &str, country: Option<&CountryCode
                 ("P4983", "P9751", "show")
             };
             if let Some(id) = lookup(tmdb).filter(|id| numeric(id) && id.len() <= 12) {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                output.extend(availability::request_site(if movie { "movie" } else { "tv" }, id.parse().unwrap()));
                 output.push(availability::watch_page(
                     if movie { "movie" } else { "tv" },
                     id.parse().unwrap(),

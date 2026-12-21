@@ -16,6 +16,7 @@ impl Mesh {
         self.grid(
             match finish {
                 189 => 96,
+                188 if (size[0] - 0.15).abs() < 0.001 => 64,
                 190 | 105 => 32,
                 216 if size[0] > 0.15 => 32,
                 _ => 16,
@@ -307,22 +308,7 @@ impl Mesh {
                     }
                 }
             }
-            1 => {
-                self.vessel([1.46, 0., 2.16], [0.187, 1.555, 0.187], brass, 216, &top);
-                self.vessel(
-                    [1.46, 1.452, 2.16],
-                    [0.281, 0.365, 0.281],
-                    glass,
-                    190,
-                    &[
-                        (0., 1.),
-                        (0.08, 0.976),
-                        (0.59, 0.72),
-                        (0.97, 0.62),
-                        (1., 0.61),
-                    ],
-                );
-            }
+            1 => { /* The shaded table lamp is part of the reading pair. */ }
             3 => {
                 for x in [-1.74, 1.74] {
                     self.vessel([x, 0., 2.178], [0.157, 1.88, 0.157], brass, 216, &top);
@@ -422,25 +408,27 @@ impl Mesh {
         }
     }
 
+    // Keep the integer part of U constant over all six faces of a binding.
+    // A guard band keeps perspective interpolation away from the next dye.
+    pub(super) fn binding_uv([x, y, z]: V, u: f32, v: f32) -> [f32; 2] {
+        let id = (x * 137. + y * 47. + z * 79.).floor().rem_euclid(251.);
+        [id + 0.125 + 0.75 * u, v]
+    }
+
     // A pair of covers, spine, page block and top edge. Split the faces at
     // corners so the creases are sharp but the jacket can lean as a unit.
-    fn sleeve(&mut self, origin: V, size: V, tilt: f32, spine: Chart, cover: Chart) {
+    pub(super) fn sleeve(&mut self, origin: V, size: V, tilt: f32) {
         let [w, h, d] = size;
         let x = [w, 0., 0.];
         let y = [tilt, h, 0.];
         let z = [0., 0., d];
-        for (offset, a, b, uv) in [
-            ([0., 0., 0.], x, y, spine),
-            ([0., 0., -d], scale(x, -1.), y, cover),
-            ([w * 0.5, 0., -d * 0.5], scale(z, -1.), y, cover),
-            ([-w * 0.5, 0., -d * 0.5], z, y, cover),
-            (
-                at(scale(y, 0.5), scale(z, -0.5)),
-                x,
-                scale(z, -1.),
-                [176., 142., 178., 143.],
-            ),
-            (at(scale(y, -0.5), scale(z, -0.5)), x, z, cover),
+        for (offset, a, b) in [
+            ([0., 0., 0.], x, y),
+            ([0., 0., -d], scale(x, -1.), y),
+            ([w * 0.5, 0., -d * 0.5], scale(z, -1.), y),
+            ([-w * 0.5, 0., -d * 0.5], z, y),
+            (at(scale(y, 0.5), scale(z, -0.5)), x, scale(z, -1.)),
+            (at(scale(y, -0.5), scale(z, -0.5)), x, z),
         ] {
             let n = unit([
                 a[1] * b[2] - a[2] * b[1],
@@ -451,13 +439,13 @@ impl Mesh {
                 (
                     at(at(at(origin, offset), scale(a, u - 0.5)), scale(b, 0.5 - v)),
                     n,
-                    map(uv, u, v),
+                    Self::binding_uv(origin, u, v),
                 )
             });
         }
     }
 
-    pub(super) fn records(&mut self, c: V, width: f32, count: usize, chart: Chart) {
+    pub(super) fn records(&mut self, c: V, width: f32, count: usize) {
         let [x, y, z] = c;
         let mut cursor = x - width * 0.5;
         let step = width / (count as f32 + 4.);
@@ -466,8 +454,6 @@ impl Mesh {
             let w = step * (0.95 + 0.22 * phase.sin());
             let height = 0.45 + phase.cos() * 0.009;
             let rake = step * (3.55 - j as f32 * 2.9 / count as f32);
-            let u = (j as f32 / count as f32) * (chart[2] - chart[0]) + chart[0];
-            let spine = [u, chart[1], u + 0.46, chart[3]];
             self.sleeve(
                 [
                     cursor + 0.5 * (w + rake),
@@ -476,8 +462,6 @@ impl Mesh {
                 ],
                 [w, height, 0.31],
                 rake,
-                spine,
-                [u, chart[1], u + 0.7, chart[1] + 1.5],
             );
             cursor += w + 0.05 * step;
         }
@@ -496,7 +480,19 @@ impl Mesh {
             [0.15, 0.102, 0.15],
             chart,
             188,
-            &[(0., 0.), (0.09, 1.), (0.42, 0.93), (0.81, 0.64), (1., 0.)],
+            &[
+                (0., 0.),
+                (0.03, 0.956),
+                (0.05, 0.994),
+                (0.09, 1.),
+                (0.26, 0.98),
+                (0.42, 0.93),
+                (0.62, 0.82),
+                (0.81, 0.64),
+                (0.94, 0.39),
+                (0.987, 0.17),
+                (1., 0.),
+            ],
         );
     }
     pub(super) fn den_objects(&mut self) {
@@ -529,22 +525,14 @@ impl Mesh {
         self.chair = Some(([0.; 3], 0., [0.305, 0., 0.]));
         let shelf = 0.0375;
         for i in 0..3 {
-            self.records(
-                [-2.245, shelf + i as f32 * 0.587, -2.353],
-                0.92,
-                38,
-                [176., 141., 217., 163.],
-            );
+            self.records([-2.245, shelf + i as f32 * 0.587, -2.353], 0.92, 38);
         }
         for j in 0..5 {
             let h = 0.393 - 0.026 * (j % 3) as f32;
-            let u = 172. + 2.45 * j as f32;
             self.sleeve(
                 [-2.662 + 0.052 * j as f32, 1.7985 + h * 0.5, -2.374],
                 [0.049, h, 0.227],
                 0.,
-                [u, 117., u + 2.3, 132.],
-                [u, 120., u + 1., 126.],
             );
         }
         for (x, w, h) in [(-2.329, 0.104, 0.223), (-2.028, 0.148, 0.31)] {
@@ -566,7 +554,7 @@ impl Mesh {
             );
         }
         self.chair = None;
-        self.fern([-1.712, 2.405, -2.415], 0.521, 43);
+        self.fern([-1.703, 2.405, -2.405], 0.529, 59);
         self.trailer([-2.316, 2.405, -2.429], 0.116, 1.16, -0.64);
         let c = [-3.04, 0., -0.817];
         for (a, b) in [(-0.201, -0.147), (0.201, -0.147), (0., 0.264)] {

@@ -45,9 +45,35 @@ impl Mesh {
     }
 
     fn cinema_lamp(&mut self, c: V) {
-        self.soft(c, [0.16, 0.47, 0.16], 0.72, [0.; 4], OPAL);
+        // Fluted opal cylinder, stepped bronze caps and four ribs.
+        self.grid(32, 3, OPAL, |u, v| {
+            let a = TAU * u;
+            let (s, t) = a.sin_cos();
+            let r = 0.076 + 0.004 * (8. * a).cos();
+            (at(c, [s * r, 0.405 * (v - 0.5), t * r]), [s, 0., t], [u, v])
+        });
+        for (x, z) in [(1., 0.), (-1., 0.), (0., 1.), (0., -1.)] {
+            self.stock(
+                at(c, [x * 0.082, 0., z * 0.082]),
+                [0.009, 0.421, 0.009],
+                BRASS,
+            );
+        }
         for k in [-1., 1.] {
-            self.stock(at(c, [0., k * 0.211, 0.]), [0.168, 0.035, 0.168], BRASS);
+            self.vessel(
+                at(c, [0., k * 0.211 - 0.019, 0.]),
+                [0.096, 0.038, 0.096],
+                [0.; 4],
+                BRASS,
+                &[
+                    (0., 0.),
+                    (0., 0.81),
+                    (0.31, 1.),
+                    (0.7, 1.),
+                    (1., 0.81),
+                    (1., 0.),
+                ],
+            );
         }
     }
 
@@ -116,6 +142,32 @@ impl Mesh {
             [0.; 4],
             BLACK,
         );
+        // The cornice artwork repeats a raised fan above fluted black
+        // timber. Model the fan and the shadowed recess on each side bay.
+        for sign in [-1., 1.] {
+            for z in [-0.43, 1.56, 3.26] {
+                self.stock([sign * 4.508, 0.86, z], [0.073, 0.46, 1.314], TRIM);
+                for y in [0.649, 1.073] {
+                    self.stock([sign * 4.46, y, z], [0.034, 0.022, 1.342], BRASS);
+                }
+                for offset in [-0.37, 0., 0.37] {
+                    self.grid(24, 2, BRASS, |u, v| {
+                        let (s, c) = ((u - 0.5) * 2.37).sin_cos();
+                        let r = 0.032 + v * (0.312 - 0.119 * s.abs());
+                        let ridge = (TAU * 8. * u).cos();
+                        (
+                            [
+                                sign * (4.462 - ridge * 0.009),
+                                0.697 + r * c,
+                                z + offset + r * s,
+                            ],
+                            unit([-sign, 0.27 * s * ridge, 0.67 * c * ridge]),
+                            [u, v],
+                        )
+                    });
+                }
+            }
+        }
         self.port();
         self.valance();
         for side in [-1., 1.] {
@@ -201,6 +253,9 @@ impl Mesh {
             let z = -1.04 + row as f32 * 1.08;
             let rise = 0.026 + row as f32 * 0.15;
             self.stock([0., rise * 0.5, z], [8.77, rise, 1.08], CARPET);
+            for k in [-1., 1.] {
+                self.stock([k * 0.369, rise + 0.002, z], [0.014, 0.005, 1.079], BRASS);
+            }
             for side in [-1., 1.] {
                 self.stock(
                     [side * 0.238, rise + 0.006, z + 0.426],

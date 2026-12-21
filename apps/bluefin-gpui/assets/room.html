@@ -62,7 +62,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room .head .group:not(.picker) {flex:none}
 #bf-room .head [data-key=minimize],#bf-room .head [data-key=airplay] {padding:0 9px}
 #bf-room .guide {position:absolute;top:calc(max(8px,env(safe-area-inset-top)) + 55px);left:50%;transform:translateX(-50%);white-space:nowrap;color:#eff4fe;pointer-events:none}
-#bf-room .guide span {display:block;padding:8px 14px;font-size:12px;font-weight:500;background:#071828bd;border-radius:20px;animation:bf-hint 5s forwards}
+#bf-room .guide span {display:block;max-width:calc(100vw - 40px);overflow:hidden;text-overflow:ellipsis;padding:8px 14px;font-size:12px;font-weight:500;background:#071828bd;border-radius:20px;animation:bf-hint 5s forwards}
 #bf-room .guide button {background:#071828d9;border:1px solid #b7d6eb4a}
 #bf-room:not([data-ready]) .guide,#bf-room:not([data-seated]) .guide span,#bf-room:is([data-explored],[data-edit]) .guide span,#bf-room:not([data-offset]) .guide button,#bf-room[data-edit] .guide button {display:none}
 @keyframes bf-hint {0%,79% {opacity:1}100% {opacity:0}}
@@ -104,8 +104,16 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room #room-lighting [aria-pressed] {gap:5px;flex:1;white-space:nowrap;padding-inline:4px}
 #bf-room #room-lighting .bias {border-top:1px solid #cfdfff36;padding-top:6px;gap:9px}
 #bf-room[data-sing] #room-lighting .bias {display:none}
-#bf-room #room-lighting input {accent-color:#d9f6ff;flex:1.4;min-width:44px;width:0;height:38px;margin:0;cursor:pointer;touch-action:none}
+#bf-room #room-lighting input[type=range] {accent-color:#d9f6ff;flex:1.4;min-width:44px;width:0;height:38px;margin:0;cursor:pointer;touch-action:none}
 #bf-room #room-lighting output {min-width:4ch;padding-right:6px;text-align:right;font:600 12px system-ui;font-variant-numeric:tabular-nums}
+#bf-room #room-lighting .fixtures {width:100%;box-sizing:border-box;min-width:0;border:0;border-top:1px solid #ffffff30;padding:6px 0 0;margin:0}
+#bf-room #room-lighting .fixtures .row {display:flex;align-items:center;gap:8px}
+#bf-room #room-lighting .fixtures .row label {width:76px;text-align:left}
+#bf-room #room-lighting .fixtures span {width:54px;text-align:right;font:600 12px system-ui;font-variant-numeric:tabular-nums}
+#bf-room #room-lighting select {min-width:0;flex:1;font:600 14px system-ui;color:inherit;border:1px solid #ffffff40;background:#ffffff12;border-radius:20px;padding:8px}
+#bf-room #room-lighting select option {color:CanvasText;background:Canvas}
+#bf-room #room-lighting #bulb-rgb {width:42px;min-width:42px;flex:none;box-sizing:border-box;padding:3px;background:none;border-radius:12px;border:1px solid #ffffff54}
+#bf-room #room-lighting [data-key="bulb-reset"] {font:600 13px system-ui;min-height:34px;width:100%}
 #bf-room #room-lighting label {padding-left:9px;font:600 13px system-ui}
 #bf-room #room-lighting [aria-pressed]::before {content:"";width:6px;height:6px;border-radius:50%;box-shadow:inset 0 0 0 1px currentColor;opacity:.66}
 #bf-room #room-lighting [aria-pressed=true]::before {background:#c3faff;box-shadow:0 0 7px #91e2fb;opacity:1}
@@ -126,6 +134,48 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
  #bf-room[data-tv] .room-list {grid-template-columns:repeat(6,minmax(0,1fr));max-height:calc(100dvh - 163px)}
  #bf-room[data-tv] .room-list button {grid-column:span 2}
  #bf-room[data-tv] .room-list :is([data-key=room-0],[data-key=room-10],[data-key=room-2]) {grid-column:span 2}
+}
+#bf-room #room-remote {margin:auto;max-width:232px;gap:7px;padding:8px 0}
+#bf-room #room-remote .keys {width:100%;display:grid;grid-template-columns:1fr 1.6fr 1fr;gap:6px}
+#bf-room #room-remote button {min-height:44px;padding:0 8px;font-size:14px;font-weight:600;border-radius:24px;background:#ffffff0f;box-shadow:inset 0 1px 1px #ffffff35}
+#bf-room #room-remote [data-key=tv-power] {color:#ffa096}
+#bf-room #room-remote [data-key=tv-power][aria-pressed=false] {color:#8ee5bb}
+#bf-room #room-remote .pad {display:grid;grid-template:repeat(3,46px)/repeat(3,46px);padding:5px;background:#0003;border-radius:50%;box-shadow:inset 0 1px 1px #ffffff45}
+#bf-room #room-remote .pad button {box-shadow:none;background:transparent;font-size:23px}
+#bf-room #room-remote .pad [data-key=tv-select] {background:#ffffff26;box-shadow:inset 0 1px 1px #ffffff55;font-size:13px}
+#bf-room #room-remote :is([data-key=tv-up],[data-key=tv-down]) {grid-column:2}
+#bf-room #room-remote [data-key=tv-left] {grid-column:1}
+#bf-room #room-remote [data-key=raster] {width:100%;justify-content:space-around}
+#bf-room #room-remote span {font-size:12px;opacity:.82}
+#bf-room #room-remote button:active {transform:scale(.94);background:#ffffff30}
+#bf-room #room-remote button:disabled {opacity:.4}
+#bf-room .deck:has(#room-remote:not([hidden])) {max-width:400px;display:flex}
+#bf-room .deck:has(#room-remote:not([hidden])) .toolbar {display:flex}
+@media(max-height:560px) and (min-width:510px) {
+ #bf-room .deck:has(#room-remote:not([hidden])) {max-width:540px}
+ #bf-room #room-remote:not([hidden]) {display:grid;max-width:410px;grid-template-columns:148px 1fr}
+ #bf-room #room-remote .pad {grid-row:1/4;grid-column:1}
+}
+@media(max-width:365px){#bf-room .toolbar button{font-size:10px}}
+#bf-room #room-lighting:has(#bulb-editor:not([hidden])) :is(.fixtures > .row,.bias),
+#bf-room #room-lighting:has(#bulb-editor:not([hidden])) > .row {display:none}
+#bf-room #room-lighting .fixtures:has(#bulb-editor:not([hidden])) {border:0;padding:0}
+#bf-room #room-lighting #bulb-editor {text-align:left}
+#bf-room #room-lighting #bulb-title {display:block;box-sizing:border-box;width:100%;height:44px;border-radius:16px;padding:0 12px;background:#0003;color:white;border:1px solid #fff5;font:16px system-ui;user-select:text;-webkit-user-select:text;touch-action:manipulation}
+#bf-room #bulb-title::placeholder {color:#fffc}
+#bf-room #bulb-members {max-height:clamp(88px,32dvh,272px);overflow:auto;touch-action:pan-y;overscroll-behavior:contain;margin:6px 0}
+#bf-room #room-lighting #bulb-members label {display:flex;align-items:center;gap:12px;min-height:44px;cursor:pointer;font:500 15px system-ui;touch-action:pan-y;border-bottom:1px solid #ffffff15}
+#bf-room #bulb-members input {flex:none;width:20px;height:20px;margin:0;accent-color:#c9d1fa}
+#bf-room #room-lighting #bulb-editor button {flex:1;min-height:44px;font:600 14px system-ui;border-radius:24px;background:#ffffff0d}
+#bf-room #room-lighting #bulb-editor [data-key=bulb-save] {background:#ffffff29}
+#bf-room #room-lighting [data-key=bulb-delete] {color:#ffb6a8}
+#bf-room #room-lighting #bulb-error:not(:empty) {display:block;width:auto;text-align:center;color:#ffd8ca;padding-top:6px}
+#bf-room #room-lighting .bias label {white-space:normal;max-width:38%;line-height:1.1}
+@media (orientation:landscape) {
+ #bf-room[data-remote] .deck:has(#room-remote:not([hidden])) {left:auto;transform:none;width:min(235px,50vw);max-height:calc(100dvh - 70px);overflow:auto}
+ #bf-room #room-remote:not([hidden]) {display:flex;max-width:210px}
+ #bf-room[data-remote] .toolbar {flex-wrap:wrap}
+ #bf-room[data-remote] .toolbar button {flex-basis:30%}
 }
 </style>
 <div class="lyric-screen"><span></span><strong></strong><span></span></div>
@@ -183,22 +233,52 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
       <div class="room-list" role="group" aria-label="Choose a room"></div>
       <button data-tv data-key="match" title="Use the default room for this title">Automatic</button>
     </div>
+    <div class="tray" id="room-remote" role="group" aria-label="TV remote" hidden>
+      <div class="keys">
+        <button data-key="tv-power" aria-label="Turn TV off"><svg viewBox="0 0 24 24"><path d="M12 2v10M7 5a9 9 0 1 0 10 0"/></svg></button>
+        <button data-key="tv-home" aria-label="Bluefin home">Bluefin</button>
+        <button data-key="tv-back" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M9 5 3 11l6 6M3 11h11a6 6 0 0 1 6 6v2"/></svg></button>
+      </div>
+      <div class="pad">
+        <button data-key="tv-up" aria-label="Up">⌃</button>
+        <button data-key="tv-left" aria-label="Left">‹</button>
+        <button data-key="tv-select" aria-label="Select">OK</button>
+        <button data-key="tv-right" aria-label="Right">›</button>
+        <button data-key="tv-down" aria-label="Down">⌄</button>
+      </div>
+      <div class="keys">
+        <button data-key="quieter" aria-label="Volume down">−</button>
+        <button data-key="tv-play" aria-label="Play or pause"><svg viewBox="0 0 24 24"><path d="m3 5 10 7-10 7zM16 5v14M21 5v14"/></svg></button>
+        <button data-key="louder" aria-label="Volume up">+</button>
+      </div>
+      <button data-key="raster">Aspect ratio <span>Original</span></button>
+    </div>
     <div class="tray" id="room-view" hidden>
-      <button data-key="raster" hidden title="Change TV aspect ratio"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="11" r="3"/><path d="M10 6h.1M14 6h.1M10 17h4"/></svg>TV remote · <span>Original</span></button>
       <div class="row"><button data-key="spin">Rear</button><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button></div>
       <div class="row"><button data-key="far">Step back</button><button data-key="home">Center</button><button data-key="skyline" hidden>City view</button><button data-key="near">Closer</button></div>
-      <div class="row"><button data-key="zoom-tv" hidden>Fill with TV</button><button data-key="walk">Walk around</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
+      <div class="row"><button data-key="zoom-tv" hidden>Fill with TV</button><button data-key="receiver">Listen</button><button data-key="walk">Watch</button><button data-key="explore">Explore</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
     </div>
     <div class="tray" id="room-lighting" hidden>
-      <div class="row"><button data-key="power">Room</button><button data-key="fade">Auto dim</button><button class="step" data-key="dim" aria-label="Dim room">−</button><button class="step" data-key="bright" aria-label="Brighten room">+</button></div>
-      <div class="row"><button data-key="color">Color</button><button data-key="auto">Auto white</button></div>
+      <div class="row"><button data-key="fade" aria-pressed="true">Auto dim</button></div>
       <div class="row bias" data-tv>
-        <label for="bf-screen-light">Screen light</label>
+        <label for="bf-screen-light">TV glow</label>
         <input id="bf-screen-light" type="range" min="1" max="100" step="1" value="65" data-key="led-level">
         <output>65%</output>
       </div>
+      <fieldset class="fixtures" hidden>
+        <div class="row"><label for="bf-fixtures">Light</label><select id="bf-fixtures" data-key="bulb-select"></select><input aria-label="Custom color" id="bulb-rgb" data-key="bulb-rgb" type="color" value="#ffa75b"></div>
+        <div class="row"><label for="bulb-level">Brightness</label><input type="range" id="bulb-level" data-key="bulb-level" min="0" max="100" value="100"><span>100%</span></div>
+        <div class="row"><label for="bulb-kelvin">White</label><input type="range" id="bulb-kelvin" data-key="bulb-kelvin" min="1800" max="9000" step="50" value="2700"><span>Room</span></div>
+        <div class="row"><button data-key="bulb-reset">Reset</button><button data-key="bulb-edit" hidden>Edit group</button></div>
+        <div id="bulb-editor" hidden>
+          <input id="bulb-title" data-key="bulb-title" aria-label="Group name" placeholder="Group name" maxlength="32" autocomplete="off">
+          <div id="bulb-members"></div>
+          <div class="row"><button data-key="bulb-cancel">Cancel</button><button data-key="bulb-delete">Delete</button><button data-key="bulb-save">Save group</button></div>
+          <span id="bulb-error" role="status"></span>
+        </div>
+      </fieldset>
     </div>
-    <div class="tray" id="room-volume" hidden><div class="row"><button data-key="quieter">Quieter</button><button data-key="louder">Louder</button></div></div>
+    <div class="tray" id="room-volume" hidden><div class="row"><button data-key="station-prev" hidden>Previous station</button><button data-key="station-next" hidden>Next station</button></div><div class="row"><button data-key="quieter">Quieter</button><button data-key="louder">Louder</button></div></div>
     <div class="toolbar">
       <div class="group">
         <button data-key="picture" aria-expanded="false" aria-controls="room-picture"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="M7 21h10"/></svg><span class="style">Rooms</span></button>
@@ -206,6 +286,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
       </div>
       <div class="group">
         <button data-tv data-key="collapse" class="collapse" aria-label="Minimize to mini player" title="Minimize to mini player"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
+        <button data-tv data-key="remote" aria-label="TV remote" aria-expanded="false" aria-controls="room-remote"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="11" r="3"/><path d="M10 6h.1M14 6h.1M10 17h4"/></svg>Remote</button>
         <button data-key="view" aria-expanded="false" aria-controls="room-view"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>View</button>
         <button data-tv data-key="native" title="Open the device video player"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>Native</button>
         <button data-radio data-key="volume" aria-controls="room-volume" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M3 9h4l6-5v16l-6-5H3zM17 9q3 3 0 6m3-9q5 6 0 12"/></svg>Volume</button>

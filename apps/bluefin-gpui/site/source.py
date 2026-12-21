@@ -22,7 +22,16 @@ INPUTS = [
     "apps/bluefin-universal/web-player.js", "apps/bluefin-universal/device-links-platform.js",
     "apps/bluefin-universal/device-peer-media-platform.js",
 ]
-SKIP = (CLIENT + "/tvos/", "crates/bluefin-contract/third-party/README.md")
+SKIP = (
+    CLIENT + "/tvos/",
+    CLIENT + "/assets/episodes.json",
+    CLIENT + "/assets/heart-of-darkness.jpg",
+    CLIENT + "/assets/hitch-hiker-poster.webp",
+    CLIENT + "/assets/pride-audiobook.jpg",
+    CLIENT + "/assets/pride-audiobook-solo.jpg",
+    *(CLIENT + f"/assets/series/{i}.jpg" for i in range(10)),
+    "crates/bluefin-contract/third-party/README.md",
+)
 LIST = "bluefin-source-files.txt"
 
 
@@ -31,7 +40,7 @@ def inputs():
         data = subprocess.check_output(["git", "ls-files", "-z", "--", *INPUTS], cwd=ROOT)
         return sorted(p for p in data.decode().split("\0") if p and not p.startswith(SKIP))
     # A downloaded source release has no checkout or local author identity.
-    return (ROOT / LIST).read_text().splitlines()
+    return [p for p in (ROOT / LIST).read_text().splitlines() if not p.startswith(SKIP)]
 
 
 def contents(name):

@@ -25,7 +25,22 @@ private val podcastPage = Regex("""https://podcasts\.apple\.com/us/podcast/[A-Za
 private val storeLink = Regex("""https://(?:books\.apple\.com/[a-z]{2}/(?:audio)?book|podcasts\.apple\.com/[a-z]{2}/podcast)/id[1-9][0-9]{0,15}""")
 // These are explicit handoffs from the trusted page, never fetch targets.
 // A provider search accepts one encoded title and no arbitrary parameters.
+private val sportsDestinations = setOf(
+    "https://www.nfl.com/ways-to-watch",
+    "https://www.nfl.com/network/watch/how-to-watch",
+    "https://www.foxsports.com/live",
+    "https://www.paramountplus.com/shows/nfl-on-cbs/",
+    "https://www.nbcsports.com/watch",
+    "https://www.espn.com/watch/",
+    "https://www.netflix.com/",
+    "https://www.primevideo.com/",
+    "https://www.peacocktv.com/sports",
+    "https://www.paramountplus.com/live-tv/",
+    "https://tv.apple.com/",
+)
 private val availabilityLinks = listOf(
+    Regex("""https://www\.espn\.com/[A-Za-z0-9._/-]+/(?:gameId|eventId|id)/[0-9]{1,20}(?:/[A-Za-z0-9._/-]*)?"""),
+    Regex("""https://www\.espn\.com/golf/leaderboard\?tournamentId=[0-9]{1,20}"""),
     Regex("""https://www\.themoviedb\.org/(?:movie|tv)/[1-9][0-9]{0,11}/watch(?:\?locale=[A-Z]{2})?"""),
     Regex("""https://tv\.apple\.com/(?:[a-z]{2}/)?(?:movie|show)/umc\.cmc\.[a-z0-9]{22,25}"""),
     Regex("""https://itunes\.apple\.com/[a-z]{2}/movie/id[1-9][0-9]{0,15}"""),
@@ -66,13 +81,13 @@ internal class GpuiRoute private constructor(val file: String = "", val mime: St
             "walnut", "amplifier", "heritage", "den-360", "parlor-360", "loft-360", "cinema-360",
             "auditorium-360", "oled-360", "waterfront", "still-life", "den", "parlor", "loft",
             "cinema", "nocturne", "textiles", "coast", "moon-print"
-        ) + (0..10).flatMap { listOf("seat-$it", "upright-$it") }).map { "$it.webp" }.toSet()
+        ) + (0..5).map { "radiance-$it" } + (0..10).flatMap { listOf("seat-$it", "upright-$it") }).map { "$it.webp" }.toSet()
         fun module(path: String) = when (path) {
             MODULE.file -> MODULE
             WASM.file -> WASM
             WORKER.file -> WORKER
             "room-mic.js" -> GpuiRoute(path, "text/javascript")
-            "heritage.bin", "furnishings.bin", "lunar.bin" -> GpuiRoute(path, "application/octet-stream")
+            "heritage.bin", "furnishings.bin", "fixtures.bin", "lunar.bin" -> GpuiRoute(path, "application/octet-stream")
             in roomImages -> GpuiRoute(path, "image/webp")
             else -> if (snippet.matches(path)) GpuiRoute(path, "text/javascript") else DENY
         }
@@ -147,7 +162,8 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val uri = URI(url)
         if (url.matches(Regex("""https://en\.wikipedia\.org/\?curid=[1-9][0-9]{0,11}"""))) return true
         if (podcastPage.matches(url) || storeLink.matches(url)) return true
-        if (url.length <= 2048 && availabilityLinks.any { it.matches(url) }) return true
+        if (url in sportsDestinations) return true
+        if (url.length <= 2048 && ".." !in uri.path && availabilityLinks.any { it.matches(url) }) return true
         if (url.length <= 2048 && uri.rawQuery == null && uri.fragment == null &&
             !uri.path.contains("..") && !uri.path.contains('\\') && url.matches(Regex(
                 """https://(tv\.apple\.com/[a-z]{2}/(movie|show)|www\.netflix\.com/(title|watch)|www\.disneyplus\.com/(browse|movies|series)|www\.hulu\.com/(movie|series|watch)|play\.max\.com/(movie|show)|www\.paramountplus\.com/(movies|shows)|www\.peacocktv\.com/watch|tv\.youtube\.com/(browse|watch))/[A-Za-z0-9._~%/-]+"""

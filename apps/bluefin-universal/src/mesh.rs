@@ -4,7 +4,7 @@ use crate::protocol::{self, Result, Session};
 use mesh_connect::{
     ConnectInvite, InviteIntent, ServerAddress,
     browser::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy, now_ms},
-    protocol::{Envelope, Request, Response},
+    protocol::{Envelope, Request, Response, ResponsePart},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,6 +18,10 @@ use url::Url;
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroize;
 
+#[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+#[path = "mesh_library_return.rs"]
+pub mod library_return;
+
 #[path = "mesh_approval.rs"]
 mod approval;
 #[path = "mesh_library_links.rs"]
@@ -25,6 +29,79 @@ pub(crate) mod library_links;
 pub use approval::{deliver as deliver_approval, request_access, request_status, resume_delivery};
 
 const HANDLE_PREFIX: &str = "bluefin-mesh-v1:";
+#[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+#[wasm_bindgen(module = "/mesh-platform.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = recentMeshHome)]
+    async fn recent_home(
+        scope: &str,
+        rows: Option<String>,
+    ) -> std::result::Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = recentMeshArt)]
+    async fn recent_art(
+        digest: &str,
+        data: Option<js_sys::Uint8Array>,
+    ) -> std::result::Result<JsValue, JsValue>;
+}
+
+/// Only used by the signed-in renderer for items in the current library.
+/// Like Home, look up the saved connection before releasing a cached image.
+#[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+pub async fn saved_art(
+    handle: &str,
+    id: uuid::Uuid,
+    variant: &str,
+    data: Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha256};
+    let session = connected(handle).ok()?;
+    ensure_transport(&session).ok()?;
+    let digest = Sha256::new()
+        .chain_update(preview_scope(&session.descriptor)?)
+        .chain_update(id.as_bytes())
+        .chain_update(variant)
+        .finalize();
+    let key = library_links::hex(&digest);
+    let bytes = data.as_deref().map(js_sys::Uint8Array::from);
+    let result = recent_art(&key, bytes).await.ok()?;
+    let image = result.dyn_into::<js_sys::Uint8Array>().ok()?;
+    ensure_current(&session).await.ok()?;
+    ensure_transport(&session).ok()?;
+    Some(image.to_vec())
+}
+
+/// Called only for a signed-in session. Cache failures must never block Home.
+#[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+pub async fn home_preview(handle: &str, rows: Option<String>) -> Option<String> {
+    let session = connected(handle).ok()?;
+    ensure_current(&session).await.ok()?;
+    let scope = preview_scope(&session.descriptor)?;
+    let result = recent_home(&scope, rows).await.ok()?;
+    ensure_owner(&session).ok()?;
+    result.as_string()
+}
+
+#[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+fn preview_scope(d: &Descriptor) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    Some(library_links::hex(&Sha256::digest(
+        serde_json::to_vec(&(
+            "bluefin-home-v1",
+            &d.server,
+            &d.id,
+            &d.user_id,
+            &d.api_origin,
+        ))
+        .ok()?,
+    )))
+}
+
+/// Local cumulative response payloads for the current connection. No
+/// dispatch, data copying, media contents or peer identity in this sample.
+pub fn received_bytes(handle: &str) -> Option<u64> {
+    SESSIONS.with(|s| s.borrow().get(handle).map(|c| c.received.get()))
+}
+
 const SERVICE: &str = "bluefin/connect/1";
 
 #[cfg_attr(
@@ -45,6 +122,7 @@ extern "C" {
     ) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = takeMeshLaunch)]
     fn take_launch() -> String;
+    #[cfg(not(feature = "bundled-connect-policy"))]
     #[wasm_bindgen(catch, js_name = readMeshPolicy)]
     async fn read_policy() -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = selectMeshStorage)]
@@ -65,6 +143,12 @@ struct Policy {
     relays: Vec<String>,
     #[serde(default)]
     directory: Option<mesh_connect::connect_directory::ConnectDirectory>,
+}
+// Static builds already ship the validated relay allowlist used by device
+// linking. Opening a saved library must not require reaching the website.
+#[cfg(feature = "bundled-connect-policy")]
+async fn read_policy() -> std::result::Result<JsValue, JsValue> {
+    Ok(JsValue::from_str(include_str!("../mesh-policy.json")))
 }
 async fn relay_urls() -> Result<Vec<String>> {
     let value = read_policy()
@@ -975,6 +1059,32 @@ struct Connected {
     blocked: Cell<bool>,
     closing: Cell<bool>,
     active: Cell<usize>,
+    waiting: RefCell<Vec<(u64, usize, std::task::Waker)>>,
+    next_waiter: Cell<u64>,
+    received: Cell<u64>,
+    payload_rate: Cell<Option<(u64, u64)>>,
+    last_reply: Cell<Option<(u64, bool)>>,
+    installed_at: u64,
+}
+impl Connected {
+    // Ignore small replies dominated by setup and bursts. Keep samples local
+    // to this authenticated connection, never in the saved library record.
+    fn observe_payload(&self, started: Option<u64>, bytes: usize) {
+        if bytes < 48 * 1024 {
+            return;
+        }
+        let (Some(start), Ok(now)) = (started, now_ms()) else {
+            return;
+        };
+        let elapsed = now.saturating_sub(start).max(1);
+        self.payload_rate
+            .set(Some((now, bytes as u64 * 8000 / elapsed)));
+    }
+    fn starting(&self) -> bool {
+        self.last_reply.get().is_none()
+            && !self.closing.get()
+            && now_ms().is_ok_and(|now| now.saturating_sub(self.installed_at) < 6_000)
+    }
 }
 async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Result<Session> {
     ensure_ceremony(generation)?;
@@ -992,6 +1102,23 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
         user: uuid::Uuid::parse_str(&descriptor.user_id)
             .map_err(|_| "Invalid account identity.")?,
     };
+    // Device discovery and the returning UI may install the same saved
+    // session concurrently. Keep its in-flight account read and socket.
+    if let Ok(existing) = connected(&token) {
+        if !existing.closing.get()
+            && !existing.blocked.get()
+            && existing.saved.seed == saved.seed
+            && existing.descriptor.server == descriptor.server
+            && existing.descriptor.user_id == descriptor.user_id
+            && existing.descriptor.api_origin == descriptor.api_origin
+            && existing.descriptor.expires_at_unix_ms == descriptor.expires_at_unix_ms
+        {
+            endpoint.close().await;
+            ensure_ceremony(generation)?;
+            ensure_current(&existing).await?;
+            return Ok(session);
+        }
+    }
     let owner = NEXT_OWNER.with(|next| {
         let owner = next.get().wrapping_add(1).max(1);
         next.set(owner);
@@ -1006,6 +1133,12 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
         blocked: Cell::new(false),
         closing: Cell::new(false),
         active: Cell::new(0),
+        waiting: RefCell::default(),
+        next_waiter: Cell::new(0),
+        received: Cell::new(0),
+        payload_rate: Cell::new(None),
+        last_reply: Cell::new(None),
+        installed_at: now_ms().map_err(|_| failure())?,
     });
     let old = SESSIONS.with(|sessions| {
         sessions
@@ -1026,6 +1159,10 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
 }
 pub fn is_mesh(handle: &str) -> bool {
     handle.starts_with(HANDLE_PREFIX)
+}
+pub(crate) fn payload_rate(handle: &str) -> Option<u64> {
+    let (at, rate) = connected(handle).ok()?.payload_rate.get()?;
+    (now_ms().ok()?.checked_sub(at)? <= 90_000).then_some(rate)
 }
 pub(crate) fn restored_session(handle: &str) -> Result<Session> {
     ensure_page()?;
@@ -1113,12 +1250,28 @@ fn ensure_owner(session: &Connected) -> Result<()> {
     }
     validate_descriptor(&session.descriptor)
 }
+/// Report a recently verified response for this active account independently
+/// of the device pairing roster, which can still be reconnecting.
+pub fn library_path(handle: &str) -> Option<&'static str> {
+    let session = connected(handle).ok()?;
+    ensure_owner(&session).ok()?;
+    let (when, forwarded) = session.last_reply.get()?;
+    if session.blocked.get() || now_ms().ok()?.checked_sub(when)? > 90_000 {
+        return None;
+    }
+    Some(if forwarded { "peer" } else { "library" })
+}
+
 fn stop_recovery(session: &Connected) {
     stop_mesh_recovery(
         &format!("{HANDLE_PREFIX}{}", session.descriptor.id),
         &session.owner.to_string(),
     );
     session.idle.borrow_mut().clear();
+    let waiting = session.waiting.take();
+    for (_, _, waker) in waiting {
+        waker.wake();
+    }
 }
 struct IdleConnection {
     connection: PqcConnection,
@@ -1132,7 +1285,7 @@ fn reuse_connection(session: &Connected, connection: PqcConnection) {
         return;
     };
     let mut idle = session.idle.borrow_mut();
-    if idle.len() < 2 {
+    if idle.len() < 4 {
         idle.push(IdleConnection {
             connection,
             completed,
@@ -1158,15 +1311,19 @@ async fn acquire_connection(
         let Some(saved) = saved else {
             break;
         };
-        if !saved.connection.is_closed() && now.saturating_sub(saved.completed) < 25_000 {
+        if !saved.connection.is_closed()
+            && !saved.connection.retry_direct()
+            && now.saturating_sub(saved.completed) < 25_000
+        {
             return Ok(saved.connection);
         }
     }
-    let connection = session
-        .endpoint
-        .connect_server(&session.descriptor.server)
-        .await
-        .map_err(RequestFailure::Transport)?;
+    let target = &session.descriptor.server;
+    let connection = match library_links::network() {
+        Some(network) => network.connect(&session.endpoint, target).await,
+        None => session.endpoint.connect_server(target).await,
+    }
+    .map_err(RequestFailure::Transport)?;
     ensure_transport(session)?;
     Ok(connection)
 }
@@ -1218,26 +1375,94 @@ async fn retry_read(session: &Connected) -> std::result::Result<(), RequestFailu
     ensure_current(session)
         .await
         .map_err(RequestFailure::Local)?;
+    // The next read must not select another pooled channel on the same
+    // failed path. Active playback owns a separate lease and is untouched.
+    session.idle.borrow_mut().clear();
+    session.last_reply.set(None);
     session.endpoint.network_change().await;
     n0_future::time::sleep(Duration::from_millis(200)).await;
     ensure_current(session).await.map_err(RequestFailure::Local)
 }
 
+// Retain the six-stream limit. Artwork may occupy at most three slots,
+// library requests four, leaving two for playback even on a slow relay.
+// Waking is event-driven: a cancelled page must not leave a queued read.
+const ART_SLOTS: usize = 3;
+const CATALOG_SLOTS: usize = 4;
+const MEDIA_SLOTS: usize = 6;
+
+struct Waiting<'a>(&'a Connected, u64);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0
+            .waiting
+            .borrow_mut()
+            .retain(|(id, _, _)| *id != self.1);
+        wake_next(self.0);
+    }
+}
+fn wake_next(session: &Connected) {
+    let wake = session
+        .waiting
+        .borrow()
+        .iter()
+        .find(|(_, limit, _)| session.active.get() < *limit)
+        .map(|(_, _, w)| w.clone());
+    if let Some(w) = wake {
+        w.wake();
+    }
+}
 struct Permit(Rc<Connected>);
 impl Permit {
     fn acquire(session: Rc<Connected>) -> Result<Self> {
         ensure_owner(&session)?;
-        if session.closing.get() || session.active.get() >= 6 {
-            return Err("The device connection is busy or closing.".into());
+        if session.active.get() >= MEDIA_SLOTS {
+            return Err("No free connection slot.".into());
         }
-        validate_descriptor(&session.descriptor)?;
         session.active.set(session.active.get() + 1);
         Ok(Self(session))
+    }
+    async fn wait(session: &Rc<Connected>, limit: usize) -> Result<Self> {
+        use std::task::Poll;
+        ensure_owner(session)?;
+        if session.active.get() < limit && session.waiting.borrow().is_empty() {
+            return Self::acquire(session.clone());
+        }
+        if session.waiting.borrow().len() >= 32 {
+            return Err("Too many pending library requests.".into());
+        }
+        let id = session.next_waiter.get();
+        session.next_waiter.set(id.wrapping_add(1));
+        let _waiting = Waiting(session, id);
+        let wait = std::future::poll_fn(|cx| {
+            if let Err(error) = ensure_owner(session) {
+                return Poll::Ready(Err(error));
+            }
+            let mut queue = session.waiting.borrow_mut();
+            if let Some(entry) = queue.iter_mut().find(|r| r.0 == id) {
+                entry.2.clone_from(cx.waker());
+            } else {
+                queue.push((id, limit, cx.waker().clone()));
+            }
+            if queue
+                .iter()
+                .find(|(_, cap, _)| session.active.get() < *cap)
+                .is_some_and(|r| r.0 == id)
+            {
+                Poll::Ready(Self::acquire(session.clone()))
+            } else {
+                Poll::Pending
+            }
+        });
+        n0_future::time::timeout(Duration::from_secs(25), wait)
+            .await
+            .map_err(|_| "The library is taking too long to respond.")?
     }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.active.set(self.0.active.get().saturating_sub(1));
+        wake_next(&self.0);
     }
 }
 
@@ -1253,7 +1478,15 @@ pub async fn request(
         return logout(handle).await.map(|()| Value::Null);
     }
     let session = connected(handle)?;
-    let _permit = Permit::acquire(session.clone())?;
+    let _permit = Permit::wait(
+        &session,
+        if path.ends_with("/PlaybackInfo") || path.starts_with("Sessions/Playing") {
+            MEDIA_SLOTS
+        } else {
+            CATALOG_SLOTS
+        },
+    )
+    .await?;
     ensure_current(&session).await?;
     if base.origin().ascii_serialization() != session.descriptor.api_origin {
         return Err("Paired origin mismatch.".into());
@@ -1291,6 +1524,11 @@ pub async fn request(
     )
     .await?;
     ensure_page()?;
+    #[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+    if matches!(status, 401 | 403) && path == "Users/Me" {
+        // A refused account must not briefly reappear on the next launch.
+        let _ = home_preview(handle, Some("clear".into())).await;
+    }
     match status {
         401 => return Err("The NAS did not authorize this request.".into()),
         403 => return Err("This account does not have permission for this action.".into()),
@@ -1332,7 +1570,7 @@ pub(crate) async fn image_bytes(
         return Err("Invalid artwork item.".into());
     }
     let session = connected(handle)?;
-    let _permit = Permit::acquire(session.clone())?;
+    let _permit = Permit::wait(&session, ART_SLOTS).await?;
     ensure_current(&session).await?;
     let base = origin(&session.descriptor.api_origin)?;
     let url = kind.url(&base, item)?;
@@ -1372,7 +1610,7 @@ pub(crate) async fn sports_preferences(handle: &str, version: &str, body: &str) 
         return Err("Invalid Sports preferences.".into());
     }
     let session = connected(handle)?;
-    let _permit = Permit::acquire(session.clone())?;
+    let _permit = Permit::wait(&session, CATALOG_SLOTS).await?;
     ensure_current(&session).await?;
     let base = origin(&session.descriptor.api_origin)?;
     let url = protocol::api_url(&base, "sports/api/v1/preferences", &[])?;
@@ -1411,7 +1649,7 @@ pub(crate) async fn karaoke_stem(
     let resource =
         crate::media_resources::karaoke_stem(item, source, revision, role, expected_bytes)?;
     let session = connected(handle)?;
-    let _permit = Permit::acquire(session.clone())?;
+    let _permit = Permit::wait(&session, MEDIA_SLOTS).await?;
     ensure_current(&session).await?;
     let base = origin(&session.descriptor.api_origin)?;
     let url = protocol::api_url(&base, &resource.path, &[("MediaSourceId", resource.source)])?;
@@ -1434,7 +1672,7 @@ pub(crate) async fn karaoke_stem(
 pub(crate) async fn sports_logo(handle: &str, asset: &str) -> Result<Vec<u8>> {
     let path = crate::media_resources::sports_logo(asset)?;
     let session = connected(handle)?;
-    let _permit = Permit::acquire(session.clone())?;
+    let _permit = Permit::wait(&session, ART_SLOTS).await?;
     ensure_current(&session).await?;
     let base = origin(&session.descriptor.api_origin)?;
     let url = protocol::api_url(&base, &path, &[])?;
@@ -1544,31 +1782,24 @@ async fn fetch_once(
     limit: usize,
 ) -> std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), RequestFailure> {
     use RequestFailure::Transport;
+    let started = now_ms().ok();
     let (mut connection, status, headers) =
         open_request_once(session, method, url, headers, body, media).await?;
     let result = n0_future::time::timeout(Duration::from_secs(45), async {
         let mut bytes = Vec::new();
         loop {
-            let frame: Value = connection.receive().await.map_err(Transport)?;
+            let frame: Envelope<ResponsePart> = connection.receive().await.map_err(Transport)?;
             ensure_transport(session)?;
-            if frame["version"] != 1 {
-                return Err(Transport(mesh_connect::Error::InvalidMessage));
+            let Some(chunk) = frame.into_chunk().map_err(Transport)? else {
+                break;
+            };
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                return Err(RequestFailure::Local("Peer response limit.".into()));
             }
-            match frame["body"]["type"].as_str() {
-                Some("response_end") => break,
-                Some("response_chunk") => {
-                    let chunk: Vec<u8> = serde_json::from_value(frame["body"]["bytes"].clone())
-                        .map_err(|_| Transport(mesh_connect::Error::InvalidMessage))?;
-                    if chunk.len() > 8192 {
-                        return Err(Transport(mesh_connect::Error::TooLarge));
-                    }
-                    if bytes.len().saturating_add(chunk.len()) > limit {
-                        return Err(RequestFailure::Local("Peer response limit.".into()));
-                    }
-                    bytes.extend_from_slice(&chunk);
-                }
-                _ => return Err(Transport(mesh_connect::Error::InvalidMessage)),
-            }
+            session
+                .received
+                .set(session.received.get().saturating_add(chunk.len() as u64));
+            bytes.extend_from_slice(&chunk);
         }
         Ok((status, headers, bytes))
     })
@@ -1576,6 +1807,16 @@ async fn fetch_once(
     .unwrap_or(Err(Transport(mesh_connect::Error::Timeout)));
     match result {
         Ok(response) => {
+            if (200..300).contains(&response.0)
+                && url.path().trim_end_matches('/') != "/System/Ping"
+            {
+                session.observe_payload(started, response.2.len());
+                session
+                    .last_reply
+                    .set(now_ms().ok().map(|at| (at, connection.forwarded())));
+            } else if matches!(response.0, 401 | 403) {
+                session.last_reply.set(None);
+            }
             reuse_connection(session, connection);
             Ok(response)
         }
@@ -1633,6 +1874,7 @@ async fn recover_connection(
         return "blocked";
     }
     if changed {
+        session.idle.borrow_mut().clear();
         session.endpoint.network_change().await;
         if ensure_current(&session).await.is_err() {
             retire_local(&handle, &session).await;
@@ -1642,7 +1884,20 @@ async fn recover_connection(
     if !probe {
         return "woken";
     }
-    if session.active.get() >= 6 {
+    if !changed && session.starting() {
+        return "busy";
+    }
+    // A verified reply is a stronger liveness signal than another ping.
+    // An outstanding user request also takes priority over a speculative probe.
+    if !changed
+        && session
+            .last_reply
+            .get()
+            .is_some_and(|(when, _)| now_ms().is_ok_and(|now| now.saturating_sub(when) < 18_000))
+    {
+        return "healthy";
+    }
+    if session.active.get() > 0 || !session.waiting.borrow().is_empty() {
         return "busy";
     }
     let Ok(_permit) = Permit::acquire(session.clone()) else {
@@ -1811,6 +2066,8 @@ struct MediaStream {
     connection: RefCell<Option<PqcConnection>>,
     cancel: RefCell<Option<mesh_connect::browser::CancelHandle>>,
     head: String,
+    started: Option<u64>,
+    bytes: Cell<usize>,
     closed: Cell<bool>,
 }
 #[wasm_bindgen]
@@ -1839,34 +2096,18 @@ impl MeshMediaStream {
             .borrow_mut()
             .take()
             .ok_or_else(|| JsValue::from_str("A media read is already active"))?;
-        let result: std::result::Result<Option<Vec<u8>>, RequestFailure> = async {
-            let frame: Value = connection
-                .receive()
-                .await
-                .map_err(RequestFailure::Transport)?;
-            if frame["version"] != 1 {
-                return Err(RequestFailure::Transport(
-                    mesh_connect::Error::InvalidMessage,
-                ));
-            }
-            match frame["body"]["type"].as_str() {
-                Some("response_end") => Ok(None),
-                Some("response_chunk") => {
-                    let chunk: Vec<u8> = serde_json::from_value(frame["body"]["bytes"].clone())
-                        .map_err(|_| {
-                            RequestFailure::Transport(mesh_connect::Error::InvalidMessage)
-                        })?;
-                    if chunk.is_empty() || chunk.len() > 8192 {
-                        return Err(RequestFailure::Transport(mesh_connect::Error::TooLarge));
-                    }
-                    Ok(Some(chunk))
+        let result = connection
+            .receive::<Envelope<ResponsePart>>()
+            .await
+            .and_then(Envelope::into_chunk)
+            .and_then(|chunk| {
+                if chunk.as_ref().is_some_and(Vec::is_empty) {
+                    Err(mesh_connect::Error::TooLarge)
+                } else {
+                    Ok(chunk)
                 }
-                _ => Err(RequestFailure::Transport(
-                    mesh_connect::Error::InvalidMessage,
-                )),
-            }
-        }
-        .await;
+            })
+            .map_err(RequestFailure::Transport);
         if stream.closed.get()
             || stream.session.blocked.get()
             || ensure_owner(&stream.session).is_err()
@@ -1876,6 +2117,11 @@ impl MeshMediaStream {
         }
         match result {
             Ok(Some(chunk)) => {
+                let bytes = stream.bytes.get() + chunk.len();
+                stream.bytes.set(bytes);
+                if bytes / 65536 != (bytes - chunk.len()) / 65536 {
+                    stream.session.observe_payload(stream.started, bytes);
+                }
                 *stream.connection.borrow_mut() = Some(connection);
                 Ok(js_sys::Uint8Array::from(chunk.as_slice()).into())
             }
@@ -2014,7 +2260,7 @@ pub(crate) async fn open_media(
     {
         return Err("Unsupported paired media route.".into());
     }
-    let permit = Permit::acquire(session.clone())?;
+    let permit = Permit::wait(&session, MEDIA_SLOTS).await?;
     ensure_current(&session).await?;
     let headers = if range.is_empty() {
         vec![]
@@ -2032,6 +2278,8 @@ pub(crate) async fn open_media(
             connection: RefCell::new(Some(connection)),
             cancel: RefCell::new(Some(cancel)),
             head,
+            started: now_ms().ok(),
+            bytes: Cell::new(0),
             closed: Cell::new(false),
         }),
     })

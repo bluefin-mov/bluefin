@@ -40,6 +40,7 @@ pub struct Snapshot {
     pub protocols: crate::mesh_protocols::View,
 }
 pub enum Command {
+    Sharing([u8; 32], Option<Peer>, bool),
     Issue {
         lifetime_seconds: u64,
     },
@@ -834,6 +835,11 @@ impl Owner {
                 }
                 self.poll_protocols().await;
                 Ok(())
+            }
+            Command::Sharing(scope, peer, enabled) => {
+                self.library
+                    .sharing(&self.vault.profile, scope, peer, enabled)
+                    .await
             }
             Command::Issue { lifetime_seconds } => {
                 self.issue(([0, 0, 0, 0], 0).into(), lifetime_seconds).await

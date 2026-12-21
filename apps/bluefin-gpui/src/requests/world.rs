@@ -314,8 +314,8 @@ impl Directory {
         true
     }
 
-    fn poll_sections(&mut self, prefs: &Availability, cx: &mut Context<Bluefin>) {
-        for section in &mut self.sections {
+    fn poll_sections(&mut self, prefs: &Availability, home: &mut HomePicks, cx: &mut Context<Bluefin>) {
+        for (topic, section) in self.sections.iter_mut().enumerate() {
             let reply = if let Some(job) = &mut section.archive {
                 job.notify_on_completion(cx);
                 let Some(result) = job.poll() else { continue };
@@ -344,6 +344,13 @@ impl Directory {
                 job.notify_on_completion(cx);
                 let Some(reply) = job.poll() else { continue };
                 section.job = None;
+                if self.franchise.is_none() && section.next == Some(0)
+                    && let Some(mut page) = self.world
+                    && let Ok(result) = &reply
+                {
+                    page.topic = topic;
+                    home.keep(page, self.market.clone(), result);
+                }
                 reply
             } else {
                 continue;
@@ -375,6 +382,10 @@ impl Directory {
         }
     }
 
+    pub(crate) fn reading_topics(&self) -> bool {
+        self.sections.iter().any(Section::busy)
+    }
+
     pub fn next_world(&self) -> Option<u32> {
         self.sections
             .first()
@@ -385,6 +396,7 @@ impl Directory {
 
 impl Bluefin {
     pub(crate) fn world_shelf(&self) -> Option<Shelf> {
+        if cfg!(all(target_family = "wasm", feature = "static-site")) { return None; }
         let shelf = self.shelf;
         if shelf == Shelf::Radio {
             return self
@@ -475,11 +487,18 @@ impl Bluefin {
                     }
                 }
             } else if self.shelves.mode(shelf, names[0]) != 0 {
-                state.start(0, &self.preferences);
+                // Home and Explore share public topic reads. Never reuse
+                // a query, a private result or a page from another market.
+                if !inside && enabled(shelf, &self.preferences) {
+                    self.home.online.restore_topics(state, &self.preferences);
+                }
+                if state.sections.first().is_some_and(|s| s.next == Some(0)) {
+                    state.start(0, &self.preferences);
+                }
             }
         }
         let before = state.rows.len();
-        state.poll_sections(&self.preferences, cx);
+        state.poll_sections(&self.preferences, &mut self.home.online, cx);
         if state.rows.len() != before && !matches!(shelf, Shelf::Radio | Shelf::Collections) {
             // Only public topic pages can seed Home. Keep no search terms,
             // credentials or request tickets from a connected account.
@@ -698,6 +717,9 @@ impl Bluefin {
             .get(i)
             .filter(|t| t.shelf == Shelf::Radio)
     }
+    pub(crate) fn topic_failed(&self, name: &str) -> bool {
+        self.requests.sections.iter().any(|s| s.name == name && s.failed && !s.busy())
+    }
     pub(crate) fn topic_name(&self, name: &str) -> bool {
         self.requests.sections.iter().any(|s| s.name == name)
     }
@@ -730,15 +752,24 @@ pub(crate) fn first_page() -> Vec<Tile> {
     tiles
 }
 
+struct Topic {
+    page: Browse,
+    market: Option<CountryCode>,
+    at: f64,
+    data: catalog::Page,
+}
+
 #[derive(Default)]
 pub(crate) struct HomePicks {
     queue: Vec<Browse>,
-    active: Vec<(Shelf, instance::Job<catalog::Page>)>,
+    active: Vec<(Browse, Option<CountryCode>, instance::Job<catalog::Page>)>,
+    topics: std::collections::VecDeque<Topic>,
     round: usize,
     received: bool,
 }
 
 fn enabled(shelf: Shelf, prefs: &Availability) -> bool {
+        if cfg!(all(target_family = "wasm", feature = "static-site")) { return false; }
     if matches!(shelf, Shelf::Books | Shelf::Audiobooks) {
         prefs.source_enabled(apple::BOOKS)
     } else {
@@ -748,6 +779,43 @@ fn enabled(shelf: Shelf, prefs: &Availability) -> bool {
 }
 
 impl HomePicks {
+    fn keep(&mut self, page: Browse, market: Option<CountryCode>, data: &catalog::Page) {
+        if !HOME.iter().any(|(s, _)| *s == page.shelf) || page.offset != 0
+            || data.0.is_empty() || data.0.len() > 64
+            || data.0.iter().any(|t| t.parent.is_some() || !t.plan["ticket"].is_null()
+                || !matches!(t.source.as_str(), SOURCE | apple::BOOKS))
+        {
+            return;
+        }
+        self.topics.retain(|saved| saved.page != page);
+        if self.topics.len() == 20 { self.topics.pop_front(); }
+        self.topics.push_back(Topic { page, market, at:motion::now(), data:data.clone() });
+    }
+
+    fn restore_topics(&mut self, state: &mut Directory, prefs: &Availability) {
+        let Some(mut page) = state.world else { return };
+        if !HOME.iter().any(|(s, _)| *s == page.shelf) { return; }
+        let now = motion::now();
+        self.topics.retain(|saved| (0.0..300_000.).contains(&(now-saved.at)));
+        for (topic, section) in state.sections.iter_mut().enumerate() {
+            page.topic = topic;
+            if topics(page.shelf).get(topic) != Some(&section.name)
+                || (page.store() && (!prefs.source_enabled(apple::BOOKS)
+                    || (topic != 0 && prefs.source_enabled(editions::ARCHIVE))))
+            { continue; }
+            if let Some(saved) = self.topics.iter().find(|s| s.market == state.market && s.page == page) {
+                for row in saved.data.0.iter().filter(|t| prefs.permits(t)) {
+                    let index = state.rows.iter().position(|t| t.id == row.id && t.source == row.source)
+                        .unwrap_or_else(|| { state.rows.push(row.clone()); state.rows.len()-1 });
+                    if !section.members.contains(&index) { section.members.push(index); }
+                }
+                if !section.members.is_empty() { section.next = saved.data.1.filter(|n| *n > 0); }
+            } else if let Some(i) = self.active.iter().position(|(p,m,_)| *p == page && *m == state.market) {
+                section.job = Some(self.active.swap_remove(i).2);
+            }
+        }
+    }
+
     pub fn available(&self, p: &Availability) -> bool {
         enabled(Shelf::Movies, p) || enabled(Shelf::Books, p)
     }
@@ -790,20 +858,20 @@ impl Bluefin {
     }
 
     pub(super) fn home_picks_tick(&mut self, cx: &mut Context<Self>) {
-        if !self.home_root() {
-            self.home.online.active.clear();
-            self.home.online.queue.clear();
-            return;
-        }
+        let visible_home = self.home_root();
         let state = &mut self.home.online;
         let picks = &mut self.home.discoveries;
         let append = state.round == 1;
-        state.active.retain_mut(|(shelf, job)| {
-            if !enabled(*shelf, &self.preferences) {
-                return false;
-            }
-            let Some(reply) = job.poll() else { return true };
-            if let Ok((rows, _)) = reply {
+        for (page, market, job) in std::mem::take(&mut state.active) {
+            let shelf = &page.shelf;
+            if !enabled(*shelf, &self.preferences) { continue; }
+            let Some(reply) = job.poll() else {
+                state.active.push((page, market, job));
+                continue;
+            };
+            if let Ok(result) = reply {
+                state.keep(page, market, &result);
+                let (rows, _) = result;
                 let mut visible = rows
                     .into_iter()
                     .filter(|t| t.shelf == *shelf && self.preferences.permits(t))
@@ -825,26 +893,26 @@ impl Bluefin {
                     state.received = true;
                 }
             }
-            false
-        });
+        }
+        if !visible_home { return; }
         while state.active.len() < 2 {
             let Some(page) = state.queue.pop() else { break };
             if !enabled(page.shelf, &self.preferences) {
                 continue;
             }
-            let mut job =
-                instance::run(page.fetch(self.market_hint.country(&self.preferences.country)));
+            let market = self.market_hint.country(&self.preferences.country);
+            let mut job = instance::run(page.fetch(market.clone()));
             // The initial batch only extends existing horizontal rows.
             // Keep measured heights and skip unrelated library work.
             job.on_completion(cx, |ui, cx| {
-                if ui.home.online.round == 1 {
+                if ui.home.online.round == 1 && ui.home_root() {
                     ui.home_picks_tick(cx);
                     cx.notify();
                 } else {
                     ui.changed(cx);
                 }
             });
-            state.active.push((page.shelf, job));
+            state.active.push((page, market, job));
         }
     }
 }

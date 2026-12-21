@@ -124,7 +124,7 @@ function setup({legacyFixture=false,storage,animations,unifiedMusic=false,meshFa
  vm.runInContext(source('public-youtube.js'),context);
  vm.runInContext(source('sports-discovery.js'),context);
  if(unifiedMusic)vm.runInContext(source('music-library.js'),context);
- const script=source('native-view.js').replace(/\}\)\(\);\s*$/,(legacyFixture?source('tests/fixtures/legacy-account-view.js'):'')+'globalThis.contract={refreshLinkedLibraries,openLinkedLibrary,getLinkedLibraries:()=>linkedLibraries,isLibraryVideo,poster,featureView,followDiscoveryParticipant,discoveryVisual,openSportsDiscovery,accept,startQuick,finishDevice,openYouTubeInput,playPeerAudio,stopPeerAudio,deviceLinks,openBluefinConnect,openConnectedDevice,getConnectedDevice:()=>connectedDeviceLinks,freeLibraries,openFreeSources,openFreeSource,openFreeItem,freeMediaItem,playFree,freeBack,playPublicLive,publicDirectory,publicLiveRecord,publicLiveTarget,setFreeTVEnabled,catalogRequest,providerRegistry,openPublicBrowse,searchPublicCatalog,openAppleMusicPage,openAccountConnection,youtubeVideoDestination,openYouTubePlayer,closeYouTubePlayer,offerRow,enterWatchRoom,leaveWatchRoom,perform,lookupSearchFacet,artworkSource,artKey,validateSingManifest,singPcm,singLyrics,prepareSing,activateSing,leaveSing,retireSing,runSing,seekLyric,sportsLogo,followSportsTeam,openSportsEvent,loadLyrics,pumpArtwork,clearImages,state,connect,signIn,navigate,openItem,beginMesh,resumeMesh,continueMesh,requestAccess,discardMesh,reviewDeviceApproval,resumeApprovalDelivery,deliverInvitation,closeSheet,play,signOut,stopPlayback,render,nativeLeasePath,tvLeasePath,leaseRequest,issueInvite,openLocalMusic,addLocalFiles,localItems,localOwner,loadRoute,reportProgress,playbackTimeline,seekPlayback,toggleShuffle,playShuffled,startSearch,openSearch,searchCall,loadMoreSearch,loadSearchFacets,recordHomeSearch,clearHomeSearchHistory,importInvitationImage:readInvitationImage};})();');
+ const script=source('native-view.js').replace(/\}\)\(\);\s*$/,(legacyFixture?source('tests/fixtures/legacy-account-view.js'):'')+'globalThis.contract={selectGuideResult,refreshLinkedLibraries,openLinkedLibrary,getLinkedLibraries:()=>linkedLibraries,isLibraryVideo,poster,featureView,followDiscoveryParticipant,discoveryVisual,openSportsDiscovery,accept,startQuick,finishDevice,openYouTubeInput,playPeerAudio,stopPeerAudio,deviceLinks,openBluefinConnect,openConnectedDevice,getConnectedDevice:()=>connectedDeviceLinks,freeLibraries,openFreeSources,openFreeSource,openFreeItem,freeMediaItem,playFree,freeBack,playPublicLive,publicDirectory,publicLiveRecord,publicLiveTarget,setFreeTVEnabled,catalogRequest,providerRegistry,openPublicBrowse,searchPublicCatalog,openAppleMusicPage,openAccountConnection,youtubeVideoDestination,openYouTubePlayer,closeYouTubePlayer,offerRow,enterWatchRoom,leaveWatchRoom,perform,lookupSearchFacet,artworkSource,artKey,validateSingManifest,singPcm,singLyrics,prepareSing,activateSing,leaveSing,retireSing,runSing,seekLyric,sportsLogo,followSportsTeam,openSportsEvent,loadLyrics,pumpArtwork,clearImages,state,connect,signIn,navigate,openItem,beginMesh,resumeMesh,continueMesh,requestAccess,discardMesh,reviewDeviceApproval,resumeApprovalDelivery,deliverInvitation,closeSheet,play,signOut,stopPlayback,render,nativeLeasePath,tvLeasePath,leaseRequest,issueInvite,openLocalMusic,addLocalFiles,localItems,localOwner,loadRoute,reportProgress,playbackTimeline,seekPlayback,toggleShuffle,playShuffled,startSearch,openSearch,searchCall,loadMoreSearch,loadSearchFacets,recordHomeSearch,clearHomeSearchHistory,importInvitationImage:readInvitationImage};})();');
  vm.runInContext(script,context);
  if(legacyFixture)Object.assign(context.contract,context.legacyAccountFixture);
  return {context,ui:context.contract,root,video,requests,reply,events,documentEvents,windowListeners,item,pending};
@@ -1289,12 +1289,13 @@ test('search publishes the playable library result while the guide is still load
  }finally{releaseGuide?.();await search;}
 });
 
-test('sports search opens the scheduled programme without tuning to a different broadcast',async()=>{
+test('sports search opens the scheduled programme without tuning to a different broadcast',async testContext=>{
  const programme={Id:'77777777777747778777777777777777',Type:'LiveTvProgram',Name:'Cup Final',
   StartDate:'2099-01-01T20:00:00Z',EndDate:'2099-01-01T22:00:00Z',
   ChannelId:'66666666666646668666666666666666',ChannelName:'Arena TV'};
  const t=setupLegacy({apiResponse:u=>u.pathname==='/LiveTv/Programs'&&u.searchParams.get('IsSports')==='true'
-  ?jsonReply({Items:[programme],TotalRecordCount:1}):undefined});
+  ?jsonReply({Items:[programme],TotalRecordCount:1}):u.pathname==='/LiveTv/Programs/'+programme.Id?jsonReply(programme):undefined});
+ testContext.after(()=>t.events.pagehide());
  await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
  await t.ui.openSearch();
  const input=findElement(t.root,e=>e.id==='bluefin-search');
@@ -1307,6 +1308,7 @@ test('sports search opens the scheduled programme without tuning to a different 
  await result.listeners.click();
  assert.equal(t.ui.state.route.kind,'programme');
  assert.match(t.root.textContent,/Cup Final.+Arena TV/);
+ assert(!t.ui.state.route.changed);
  assert(!t.root.textContent.includes('Watch live channel'));
  assert(!t.requests.some(r=>new URL(r.url).pathname.endsWith('/Items/'+programme.ChannelId)));
  assert(!t.requests.some(r=>new URL(r.url).pathname.endsWith('/leases')));
@@ -4916,6 +4918,33 @@ function publicSportsFixture(){
   webPublicSportsComplete:(raw,body)=>{JSON.parse(body);const input=JSON.parse(raw),meta={schema:1,provider:'ESPN',league:input.league,fetchedAt:'2026-11-29T12:00:00Z',stale:false};return JSON.stringify(input.operation==='publicSportsEvent'?{...meta,event:{...event,stats:[{name:'shots',label:'Shots',home:'22',away:'18'}]}}:input.operation==='publicSportsStandings'?{...meta,groups:[]}:{...meta,events:[event]});}};
  return {engine,requests,event};
 }
+test('a future episode opens from the guide, records and leads to its DVR schedule',async testContext=>{
+ const viewer='11111111111141118111111111111111',channel='2'.repeat(32),Id='3'.repeat(32);
+ const start=Date.now()+7200000,item={Id,Type:'Program',Name:'River trip',ChannelId:channel,IsSeries:true,
+  StartDate:new Date(start).toISOString(),EndDate:new Date(start+3600000).toISOString()};
+ const list=[];
+ const t=setupLegacy({apiResponse:(url,options)=>{
+  if(url.pathname==='/Users/'+viewer)return jsonReply({Id:viewer,Policy:{EnableLiveTvManagement:true}});
+  if(url.pathname==='/LiveTv/Programs/'+Id)return jsonReply(item);
+  if(url.pathname==='/LiveTv/Timers/Defaults')return jsonReply({...item,ProgramId:Id});
+  if(url.pathname==='/LiveTv/Timers'){
+   if(options.method==='POST')list.push({...JSON.parse(options.body),Id:'4'.repeat(32),Status:'New'});
+   return jsonReply({Items:list});
+  }
+ }});
+ testContext.after(()=>t.events.pagehide());
+ await t.ui.connect('https://bluefin.test');await t.ui.signIn('Listener','example-password',false);
+ await t.ui.selectGuideResult(item);t.ui.render();
+ const control=label=>findElement(t.root,e=>e.tagName==='BUTTON'&&e.textContent.trim()===label);
+ assert(control('Record series'));assert(control('Record'));
+ await control('Record').listeners.click();
+ assert.equal(list.length,1);assert(control('Manage recording'));
+ await control('DVR').listeners.click();
+ assert.match(t.root.textContent,/Recording schedule.*River trip/);
+ assert(control('Record by time'));
+ await control('Record by time').listeners.click();
+ assert.equal(t.ui.state.route.view,'manual');
+});
 test('signed-out Sports loads real portable scoreboard and exact game details without account routes',async(testContext)=>{
  const fixture=publicSportsFixture(),t=setup({engine:async()=>fixture.engine,apiResponse:()=>jsonReply({providerFixture:true})});
  testContext.after(()=>t.events.pagehide());
@@ -4923,7 +4952,7 @@ test('signed-out Sports loads real portable scoreboard and exact game details wi
  assert.match(t.root.textContent,/Chicago Blackhawks/);assert.match(t.root.textContent,/Minnesota Wild/);
  assert.equal(t.requests.length,1);assert.equal(new URL(t.requests[0].url).hostname,'site.api.espn.com');
  assert.equal(t.requests[0].options.credentials,'omit');assert.equal(t.requests[0].options.redirect,'error');assert.equal(t.requests[0].options.headers.Authorization,undefined);
- await t.ui.openSportsEvent(fixture.event,'nhl');t.ui.render();assert.match(t.root.textContent,/Shots/);
+ await t.ui.openSportsEvent(fixture.event,'nhl');await until(()=>!t.ui.state.route.loading);t.ui.render();assert.match(t.root.textContent,/Shots/);
  assert.deepEqual(fixture.requests.map(v=>v.operation),['publicSportsScoreboard','publicSportsEvent','publicSportsStandings']);
  assert.equal(fixture.requests[1].event.homeId,'4');assert.equal(fixture.requests[1].event.awayId,'30');
  assert(t.requests.every(request=>new URL(request.url).hostname==='site.api.espn.com'));
@@ -5558,7 +5587,9 @@ test('Sports detail renders reported periods and baseball occupancy without fill
  const t=await sportsReportedPage(sportsReportedFixture(),testContext);
  assert.match(t.root.textContent,/Period 1.*Away club: 2.*Home club: Not reported/);
  assert.match(t.root.textContent,/Balls\s+0/);assert.match(t.root.textContent,/First base\s+Occupied/);assert.match(t.root.textContent,/Second base\s+Empty/);
- assert.doesNotMatch(t.root.textContent,/Third base|Strikes|Outs/);
+ const third=findElement(t.root,e=>e.getAttribute?.('aria-label')==='Third base: not reported');
+ assert.equal(third?.dataset.occupancy,'unknown');
+ assert.doesNotMatch(t.root.textContent,/Third base\s+(Occupied|Empty)|Strikes|Outs/);
 });
 test('Sports radio coverage exposes only the exact event source with unverified access',async testContext=>{
  const detail=sportsReportedFixture(),t=await sportsReportedPage(detail,testContext);

@@ -27,6 +27,9 @@ import UIKit
         #else
         let initialStore = LibraryStore()
         #endif
+        #if os(iOS) || os(tvOS)
+        _ = RoomPolicy.shared
+        #endif
         _store = StateObject(wrappedValue: initialStore)
         NativeIntegrations.attach(to: initialStore)
         BluefinConnectBackground.register(initialStore)
@@ -131,7 +134,7 @@ struct RootView: View {
         #endif
         #if os(iOS) && (BLUEFIN_GPUI_FIRST || BLUEFIN_ROOMS)
         .overlay(alignment: .bottom) {
-            if let playback = store.playback, playback.item.Type != "Audio" {
+            if let playback = store.playback, playback.item.Type != "Audio", playback.useRooms {
                 RoomPlayer(player: playback.player, playback: playback, movie: playback.item.Type == "Movie", close: {
                     guard store.playback === playback else { return }
                     store.dismissPlayback()
@@ -145,9 +148,10 @@ struct RootView: View {
                 .id(playback.id)
             }
         }
-        #elseif os(iOS) || os(visionOS)
+        #endif
+        #if os(iOS) || os(visionOS)
         .background {
-            NativeVideoPresentation(playback: store.playback.flatMap { $0.item.Type == "Audio" ? nil : $0 }) { playback in
+            NativeVideoPresentation(playback: store.playback.flatMap { $0.item.Type == "Audio" || $0.useRooms ? nil : $0 }) { playback in
                 guard store.playback === playback else { return }
                 store.dismissPlayback()
                 Task { await store.refresh() }
@@ -206,8 +210,10 @@ struct RootView: View {
         #endif
         .onChange(of: scenePhase) { phase in
             BluefinPeerNearby.shared.setForeground(phase != .background)
+            if phase == .inactive { BluefinConnectBackground.prepareForTransfer() }
             if phase == .background { BluefinConnectBackground.enteredBackground() }
             if phase == .active {
+                BluefinConnectBackground.returnedToForeground()
                 BluefinDeviceLinks.shared.load()
                 BluefinLibraryLinks.shared.bind(store)
                 store.appleMusic.refreshIfConnected()
@@ -240,7 +246,7 @@ struct RootView: View {
             await store.sports.connect(store.session)
         }
         #if BLUEFIN_SHAREPLAY
-        .safeAreaInset(edge: .bottom, spacing: 12) { NativeSharePlayControls().padding() }
+        .safeAreaInset(edge: .bottom, spacing: 0) { NativeSharePlayControls() }
         #endif
         #if os(iOS)
         .onContinueUserActivity(CSSearchableItemActionType) { activity in
@@ -1807,9 +1813,13 @@ struct TVVideoPlaybackPresentation: ViewModifier {
     func body(content: Content) -> some View {
         content.fullScreenCover(item: video, onDismiss: { Task { await store.refresh() } }) { playback in
             #if BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
-            RoomPlayer(player: playback.player, playback: playback, movie: playback.item.Type == "Movie", close: {
-                if store.playback === playback { store.dismissPlayback() }
-            })
+            if playback.useRooms {
+                RoomPlayer(player: playback.player, playback: playback, movie: playback.item.Type == "Movie", close: {
+                    if store.playback === playback { store.dismissPlayback() }
+                })
+            } else {
+                PlaybackScreen(playback: playback).environmentObject(store)
+            }
             #else
             PlaybackScreen(playback: playback).environmentObject(store)
             #endif

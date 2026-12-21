@@ -294,6 +294,19 @@ pub(super) fn choices(country: &str) -> Vec<Choice> {
             reason: None,
         });
     }
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    {
+        sources.retain(|source| matches!(source.id.as_str(),"wikimedia"|"podcasts") || catalog::web_source(&source.id));
+        for (id, title, description) in [
+            ("stories", "Storybooks Canada", "Read or listen to children’s stories in text and audio editions."),
+            ("open-shows", "Space documentaries", "Series from ESO and ESA/Hubble."),
+            ("open-films", "More open films", "Additional films from the Blender Foundation."),
+            ("broadcasters", "Public broadcasters", "Selected TV and radio streams and links to station players."),
+            ("open-scores", "OpenLigaDB", "Shared match results and goal timelines in Sports."),
+        ] {
+            sources.push(Choice { id:id.into(), title:title.into(), description:description.into(),reason:None });
+        }
+    }
     sources
 }
 

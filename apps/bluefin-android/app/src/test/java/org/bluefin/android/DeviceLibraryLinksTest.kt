@@ -34,6 +34,7 @@ class DeviceLibraryLinksTest {
         var accepted = false
         var onAccept: (JSONObject, JSONObject, String?) -> Unit = { _, _, _ -> }
         val operations = mutableListOf<String>()
+        lateinit var listener: JSONObject
         var exchange: suspend (String, JSONObject, Account?) -> JSONObject = { operation, _, _ -> error("Unexpected $operation") }
         var pairingValue = DeviceLibraryPairing(seed, listOf(peer), emptyList())
         override suspend fun pairing() = pairingValue
@@ -44,7 +45,7 @@ class DeviceLibraryLinksTest {
         override suspend fun call(operation: String, fields: JSONObject, owner: Account?): JSONObject {
             operations += operation
             return when (operation) {
-                "meshLibraryLinkListen" -> JSONObject().put("listening", true)
+                "meshLibraryLinkListen" -> JSONObject().put("listening", true).also { listener = fields }
                 "meshLibraryLinkStatus" -> exchange(operation, fields, owner)
                 else -> exchange(operation, fields, owner)
             }
@@ -278,6 +279,9 @@ class DeviceLibraryLinksTest {
             }
         }
         DeviceLibraryLinks(store, port, automaticRecovery = false).advance()
+        assertEquals(route.getString("routeId"),
+            port.listener.getJSONArray("routingLibraries").getJSONObject(0).getString("routeId"))
+        assertEquals(0, port.listener.getJSONArray("offers").length())
         assertFalse("Automatic sharing requires the pairing's durable account consent", port.operations.contains("meshDeviceAccessApprove"))
     }
 
@@ -295,6 +299,7 @@ class DeviceLibraryLinksTest {
         val links = DeviceLibraryLinks(store, port, automaticRecovery = false)
         links.advance()
         assertEquals(listOf("meshLibraryLinkListen", "meshLibraryLinkStatus"), port.operations)
+        assertEquals(0, port.listener.getJSONArray("routingLibraries").length())
         assertNull(links.offerCode.value)
     }
 

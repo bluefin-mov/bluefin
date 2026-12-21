@@ -9,7 +9,36 @@ fn locator_identity(code: &str) -> Result<DeviceIdentity> {
     DeviceIdentity::from_seed(*derive(code.as_bytes(), b"web-match-listener/v1", &[])?)
 }
 
+// Only a public meeting address. Never accept it as a manual secret or
+// send it to the separate library approval directory.
+pub fn normalize_locator(input: &str) -> Result<String> {
+    if input.len() > 32 || !input.is_ascii() {
+        return Err(Error::InvalidCode);
+    }
+    let compact: String = input
+        .chars()
+        .filter(|c| *c != '-' && !c.is_ascii_whitespace())
+        .collect();
+    if compact.len() != 6 {
+        return normalize_short_code(input); // Receive older eight-symbol offers.
+    }
+    let mut code = String::with_capacity(6);
+    for byte in compact.bytes() {
+        code.push(match byte.to_ascii_uppercase() {
+            b'O' => '0',
+            b'I' | b'L' => '1',
+            b if b.is_ascii_alphanumeric() && b != b'U' => char::from(b),
+            _ => return Err(Error::InvalidCode),
+        });
+    }
+    Ok(code)
+}
+
 pub fn pairing_locator(invite: &ConnectInvite) -> Result<String> {
+    locator_for(invite, false)
+}
+
+fn locator_for(invite: &ConnectInvite, legacy: bool) -> Result<String> {
     // Use a separate domain so publishing this locator discloses no prefix
     // of the private manual key. Validate the capsule and service first.
     invite.require_service(SERVICE)?;
@@ -22,8 +51,12 @@ pub fn pairing_locator(invite: &ConnectInvite) -> Result<String> {
         return Err(Error::InvalidFields);
     }
     let bytes = Zeroizing::new(invite.to_bytes()?);
-    let value = derive::<5>(&bytes, b"web-match-locator/v1", &[])?;
-    Ok(base32_encode(value.as_ref()))
+    if legacy {
+        let value = derive::<5>(&bytes, b"web-match-locator/v1", &[])?;
+        return Ok(base32_encode(value.as_ref()));
+    }
+    let value = derive::<4>(&bytes, b"web-match-locator/v2", &[])?;
+    Ok(base32_encode(value.as_ref())[..6].to_owned())
 }
 
 fn comparison(connection: &PqcConnection) -> Result<String> {
@@ -42,7 +75,19 @@ pub async fn offer_matching<F: Future<Output = bool>>(
     let code = pairing_locator(&invite)?;
     let identity = locator_identity(&code)?;
     policy.permits(&invite.server_address())?;
-    let endpoint = relay_endpoint(&identity, policy, true).await?;
+    // Returning to Connect can race a previous listener being torn down.
+    let endpoint = timeout(Duration::from_secs(5), async {
+        loop {
+            match relay_endpoint(&identity, policy.clone(), true).await {
+                Err(Error::ServiceInUse | Error::Closed) => {
+                    sleep_until(Instant::now() + Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
+        }
+    })
+    .await
+    .map_err(|_| Error::Timeout)??;
     let ttl = Duration::from_millis(invite.expires_at_unix_ms.saturating_sub(now_ms()?));
     let delivered = timeout(ttl, async {
         let mut reviews = 0;
@@ -102,7 +147,7 @@ pub async fn find_matching<F: Future<Output = bool>>(
     policy: RelayPolicy,
     confirm: impl FnOnce(String) -> F,
 ) -> Result<ConnectInvite> {
-    let code = normalize_short_code(input)?;
+    let code = normalize_locator(input)?;
     let identity = locator_identity(&code)?;
     let address = ServerAddress {
         endpoint_id: identity.listener_endpoint_id()?,
@@ -113,10 +158,21 @@ pub async fn find_matching<F: Future<Output = bool>>(
     };
     address.validate()?;
     let endpoint = relay_endpoint(&DeviceIdentity::generate()?, policy.clone(), false).await?;
-    let result = timeout(Duration::from_secs(45), async {
-        let mut channel = timeout(Duration::from_secs(17), endpoint.connect_server(&address))
-            .await
-            .map_err(|_| Error::Timeout)??;
+    let result = timeout(Duration::from_secs(55), async {
+        // A freshly displayed code may precede the listener's registration.
+        // Retry only before a review, never a decline or a claim.
+        let mut channel = timeout(Duration::from_secs(23), async {
+            loop {
+                match endpoint.connect_server(&address).await {
+                    Err(Error::Network | Error::Timeout) => {
+                        sleep_until(Instant::now() + Duration::from_millis(350)).await;
+                    }
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
         channel.send_frame(b"bluefin-match-v1").await?;
         if channel.receive_frame().await? != b"review" || !confirm(comparison(&channel)?).await {
             return Err(Error::Authentication);
@@ -124,7 +180,7 @@ pub async fn find_matching<F: Future<Output = bool>>(
         channel.send_frame(b"matched").await?;
         let payload = Zeroizing::new(channel.receive_frame().await?);
         let invite = ConnectInvite::from_bytes(&payload)?;
-        if pairing_locator(&invite)? != code {
+        if locator_for(&invite, code.len() == 8)? != code {
             return Err(Error::Authentication);
         }
         policy.permits(&invite.server_address())?;
@@ -134,4 +190,31 @@ pub async fn find_matching<F: Future<Output = bool>>(
     .map_err(|_| Error::Timeout);
     let _ = timeout(Duration::from_secs(1), endpoint.close()).await;
     result?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locator_is_not_a_library_code_or_private_invitation() {
+        for value in ["abc-123", "ABC123", " abC oL3 "] {
+            let locator = normalize_locator(value).unwrap();
+            assert_eq!(locator.len(), 6);
+            assert!(normalize_short_code(value).is_err());
+            assert!(normalize_manual_code(value).is_err());
+        }
+        assert_eq!(normalize_locator("abc-123").unwrap(), "ABC123");
+        assert_eq!(normalize_locator("abcd-0123").unwrap(), "ABCD0123");
+        for bad in [
+            "12345",
+            "AB?-123",
+            "ABC-1234",
+            "ßAB123",
+            "A🦀B123",
+            "0123456789ABCDEFGHJKMNPQRS",
+        ] {
+            assert!(normalize_locator(bad).is_err());
+        }
+    }
 }

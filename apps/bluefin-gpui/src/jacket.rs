@@ -2,8 +2,7 @@
 //! Titles are GPUI text, never markup interpolated into an SVG.
 use super::*;
 
-// The Canvas renderer packs alpha masks into 1024px pages. GPUI also
-// supersamples vector artwork after scaling it for the display.
+// Preserve the original jacket layout and keep masks within a 1024px atlas page.
 pub(super) fn wave_size(requested: f32) -> f32 {
     #[cfg(target_family = "wasm")]
     {
@@ -14,53 +13,87 @@ pub(super) fn wave_size(requested: f32) -> f32 {
     requested
 }
 
-pub(super) fn waves(seed: u32, vinyl: bool) -> gpui::Svg {
-    use std::fmt::Write;
-    let mut svg = String::from(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160"><g fill="none" stroke="black" stroke-width="1.25">"#,
-    );
+// Decorative jacket art is already a vector path. Build it only on an
+// atlas miss and rasterize coverage directly, without XML or an RGBA image.
+fn wave_mask(seed: u32, vinyl: bool, w: u32, h: u32) -> Vec<u8> {
+    use zeno::{Mask, PathBuilder, Stroke, Transform};
+    let mut path: Vec<zeno::Command> = Vec::with_capacity(64);
+    let scale = Transform::scale(w as f32 / 160., h as f32 / 160.);
+    let design = (seed / 7) % 3;
+    let offset = (70 + seed % 19) as f32;
     if vinyl {
-        let offset = 70 + (seed % 19);
         for n in 0..16 {
-            let r = 21 + n * 3;
-            match (seed / 7) % 3 {
+            match design {
                 0 => {
-                    let _ = write!(svg, r#"<circle cx="{offset}" cy="79" r="{r}"/>"#);
+                    path.add_circle((offset, 79.), (21 + n * 3) as f32);
                 }
                 1 => {
-                    let y = 24 + n * 7;
-                    let _ = write!(svg, r#"<path d="M4 {y} C45 0 100 168 156 {y}"/>"#);
+                    let y = (24 + n * 7) as f32;
+                    path.move_to((4., y))
+                        .curve_to((45., 0.), (100., 168.), (156., y));
                 }
                 _ => {
-                    let x = 10 + n * 9;
-                    let h = 15 + (seed.rotate_left(n) % 111);
-                    let y = (160 - h) / 2;
-                    let _ = write!(
-                        svg,
-                        r#"<rect x="{x}" y="{y}" width="4" height="{h}" rx="2"/>"#
+                    let x = (10 + n * 9) as f32;
+                    let height = 15 + (seed.rotate_left(n) % 111);
+                    path.add_round_rect(
+                        (x, ((160 - height) / 2) as f32),
+                        4.,
+                        height as f32,
+                        2.,
+                        2.,
                     );
                 }
             }
         }
-        if (seed / 7) % 3 == 0 {
-            let _ = write!(svg, r#"<circle cx="{offset}" cy="79" r="4" fill="black"/>"#);
-        }
     } else {
-        // Contours cut across the jacket like the two wave strokes in the mark.
-        let crest = 101 + seed % 53;
+        let crest = (101 + seed % 53) as f32;
         for n in 0..21 {
-            let y = 47 + n * 4;
-            let first = 50 + n * 6 + (seed % 34);
-            let second = 8 + n * 5 + (seed >> 6) % 35;
-            let end = 57 + n * 3;
-            let _ = write!(
-                svg,
-                r#"<path d="M0 {y}C59 {first} {crest} {second} 160 {end}"/>"#
-            );
+            let y = (47 + n * 4) as f32;
+            let first = (50 + n * 6 + seed % 34) as f32;
+            let second = (8 + n * 5 + (seed >> 6) % 35) as f32;
+            let end = (57 + n * 3) as f32;
+            path.move_to((0., y))
+                .curve_to((59., first), (crest, second), (160., end));
         }
     }
-    svg.push_str("</g></svg>");
-    gpui::svg().data(svg.as_bytes())
+    let (mut pixels, _) = Mask::new(&path)
+        .size(w, h)
+        .style(Stroke::new(1.25))
+        .transform(Some(scale))
+        .render();
+    if vinyl && design == 0 {
+        path.clear();
+        path.add_circle((offset, 79.), 4.625);
+        Mask::new(&path)
+            .size(w, h)
+            .transform(Some(scale))
+            .render_into(&mut pixels, None);
+    }
+    pixels
+}
+
+pub(super) fn waves(seed: u32, vinyl: bool) -> gpui::Div {
+    div().relative().child(
+        gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let key = match (vinyl, (seed / 7) % 3) {
+                    (true, 0) => format!("bluefin:disc:{}", seed % 19),
+                    (true, 1) => "bluefin:grooves".to_owned(),
+                    _ => format!("bluefin:waves:{vinyl}:{seed}"),
+                };
+                let _ = window.paint_alpha_mask(
+                    bounds,
+                    key.into(),
+                    gpui::TransformationMatrix::unit(),
+                    window.text_style().color,
+                    |size| wave_mask(seed, vinyl, size.width.0 as u32, size.height.0 as u32),
+                );
+            },
+        )
+        .absolute()
+        .inset_0(),
+    )
 }
 
 pub(super) fn jacket(t: &Tile, width: f32, height: f32) -> gpui::Div {
@@ -158,4 +191,19 @@ pub(super) fn jacket(t: &Tile, width: f32, height: f32) -> gpui::Div {
             );
     }
     cover
+}
+
+#[test]
+fn jacket_masks_keep_ink_and_negative_space() {
+    for (seed, vinyl) in [(42, false), (0, true), (7, true), (14, true)] {
+        let mask = wave_mask(seed, vinyl, 320, 320);
+        assert_eq!(mask.len(), 320 * 320);
+        let ink = mask.iter().filter(|p| **p > 127).count();
+        assert!((500..mask.len() / 2).contains(&ink), "{seed} {ink}");
+        if seed == 0 {
+            assert!(mask[158 * 320 + 140] > 200);
+            assert_eq!(mask[158 * 320 + 160], 0);
+            assert!(mask[158 * 320 + 182] > 200);
+        }
+    }
 }

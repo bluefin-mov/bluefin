@@ -452,7 +452,7 @@ impl Lease {
                 entry
                     .channel
                     .as_ref()
-                    .is_some_and(|channel| !channel.is_closed())
+                    .is_some_and(|channel| !channel.is_closed() && !channel.retry_direct())
                     && entry.completed.elapsed() < IDLE_REUSE
             });
             if !self.owner.retired.load(Ordering::Acquire) && idle.len() < MAX_IDLE {
@@ -497,7 +497,7 @@ pub(crate) async fn acquire(
             entry
                 .channel
                 .as_ref()
-                .is_some_and(|channel| !channel.is_closed())
+                .is_some_and(|channel| !channel.is_closed() && !channel.retry_direct())
                 && entry.completed.elapsed() < IDLE_REUSE
         });
         if let Some(index) = idle.iter().rposition(|entry| entry.peer == peer) {
@@ -528,7 +528,10 @@ pub(crate) async fn acquire(
             if !owner.current() {
                 return Err(Failure::Retired);
             }
-            let mut channel = endpoint.connect_server(&address).await?;
+            let mut channel = match super::super::library_link::network_for(&address) {
+                Some(network) => network.connect(&endpoint, &address).await?,
+                None => endpoint.connect_server(&address).await?,
+            };
             if !owner.current() {
                 channel.abort();
                 return Err(Failure::Retired);

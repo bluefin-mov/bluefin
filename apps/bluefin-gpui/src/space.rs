@@ -13,6 +13,9 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use web_sys::{HtmlCanvasElement, HtmlElement, HtmlVideoElement};
 mod ambient;
 mod camera;
+mod controls;
+use controls::Remote;
+pub(crate) use controls::{START_HOME, panel_size, start_on_home};
 mod geometry;
 mod gpu;
 mod lens;
@@ -26,7 +29,9 @@ mod xr;
 
 pub(super) mod catalog;
 pub(super) use catalog::TELEVISIONS;
+pub(super) use geometry::PictureFit;
 enum Command {
+    Remote,
     Ready,
     Restore,
     Close,
@@ -35,6 +40,7 @@ enum Command {
     Light(room::Light),
     Backlight(room::VideoLeds),
     Volume(f32),
+    Station(isize),
     Next,
     Lines,
     Curve,
@@ -50,6 +56,7 @@ struct Pinch {
 type Drag = (i32, f32, f32, [f32; 2]);
 struct Interior {
     plate: Vec<u8>,
+    radiance: Option<Vec<u8>>,
     sky: Option<Vec<u8>>,
     bay: Option<Vec<u8>>,
     lunar: Option<Vec<u8>>,
@@ -66,8 +73,9 @@ impl Interior {
             }
         };
         let plate = cabinets::resource(catalog::PLATES[id]);
-        let (plate, sky, still, vintage, lunar, bay) = futures_util::join!(
+        let (plate, radiance, sky, still, vintage, lunar, bay) = futures_util::join!(
             plate,
+            cabinets::resource(catalog::RADIANCE[id]),
             optional(
                 matches!(id, 0 | 2 | 5),
                 if id == 0 {
@@ -76,14 +84,13 @@ impl Interior {
                     "waterfront.webp"
                 },
             ),
-            optional(
-                matches!(id, 0 | 5),
-                if id == 0 {
-                    "textiles.webp"
-                } else {
-                    "still-life.webp"
-                },
-            ),
+            async {
+                match id {
+                    0 => optional(true, "textiles.webp").await,
+                    5 => Some(cabinets::resource("still-life.webp").await),
+                    _ => Some(None),
+                }
+            },
             optional(vintage, "heritage.bin"),
             optional(id == 5, "lunar.bin"),
             optional(
@@ -93,6 +100,7 @@ impl Interior {
         );
         Some(Self {
             plate: plate?,
+            radiance,
             sky: sky?,
             bay: bay?,
             lunar: lunar.flatten(),
@@ -134,6 +142,10 @@ struct Scene {
     wick_visible: Cell<bool>,
     wick_pending: Cell<bool>,
     manhattan: Cell<(i64, geometry::sky::Uniforms)>,
+    profiles: RefCell<Option<Vec<u8>>>,
+    bulbs: RefCell<[geometry::fixtures::Settings; 6]>,
+    selected_bulb: Cell<usize>,
+    groups: RefCell<controls::Groups>,
     lamp: Cell<[f32; 4]>,
     leds: Cell<room::VideoLeds>,
     faded: Cell<f32>,
@@ -150,9 +162,17 @@ struct Scene {
     lines: Cell<bool>,
     curve: Cell<bool>,
     fit: Cell<geometry::PictureFit>,
+    remote: Remote,
     spin: Cell<f32>,
     target: Cell<f32>,
     kind: Cell<usize>,
+    receiver: Cell<bool>,
+    last_view: Cell<Option<(camera::Camera, [f32; 5])>>,
+    audio: Option<std::rc::Weak<crate::radio_audio::RadioAudio>>,
+    movement: RefCell<crate::receiver::instruments::Movement>,
+    dials: Cell<[f32; 2]>,
+    station: bool,
+    knob: Cell<Option<(i32, bool, f32, f32)>>,
     look: Cell<[f32; 2]>,
     eye: Cell<[f32; 3]>,
     zoom: Cell<f32>,
@@ -207,10 +227,10 @@ impl Scene {
         }
     }
     fn backlight(&self) -> bool {
-        self.screen && self.song.is_none()
+        self.screen && self.song.is_none() && self.shutdown() < 1.
     }
     fn tube(&self) -> bool {
-        self.screen && matches!(self.kind.get(), 0 | 5..=8)
+        self.screen && self.kind.get() == 0
     }
     fn darkened(&self) -> bool {
         self.auto_dim.get() && self.screen && self.faded.get() == 0.
@@ -285,14 +305,50 @@ impl Scene {
         let [opening, shutter] = self.curtain.get().position(motion::now(), self.reduced);
         [opening, shutter, self.aisle.get(), 0.]
     }
-    fn meter(&self) -> f32 {
-        if self.screen {
-            // The receiver meter and the video light gain share a uniform.
-            f32::from(self.leds.get().level(self.kind.get())) / 50.
-        } else if self.video.paused() || self.video.muted() || self.reduced {
+    fn transport_state(&self) -> [f32; 4] {
+        let playing = !self.video.paused() && self.video.ready_state() >= 2;
+        let rps = if self.room_id() == 1 {
+            78. / 60.
+        } else {
+            100. / 180.
+        };
+        let phase = if self.reduced || self.station || self.screen {
             0.
         } else {
-            crate::receiver::instruments::simulated(motion::now(), self.video.volume() as f32)[0]
+            (self.video.current_time() * rps).fract() as f32
+        };
+        [
+            phase,
+            geometry::Receiver::for_room(self.room_id()).is_some() as u8 as f32,
+            playing as u8 as f32,
+            self.station as u8 as f32,
+        ]
+    }
+    fn instruments(&self) -> [f32; 4] {
+        let [tune, volume] = self.dials.get();
+        let now = motion::now();
+        let target = if self.video.paused()
+            || self.video.muted()
+            || self.video.ready_state() < 3
+            || self.reduced
+            || volume <= 0.
+        {
+            [0.; 2]
+        } else {
+            self.audio
+                .as_ref()
+                .and_then(|a| a.upgrade())
+                .and_then(|a| a.levels())
+                .unwrap_or_else(|| crate::receiver::instruments::simulated(now, volume))
+        };
+        let [l, r] = self.movement.borrow_mut().update(now, target);
+        [l, r, tune, volume]
+    }
+    fn meter(&self) -> f32 {
+        if self.screen {
+            f32::from(self.leds.get().level(self.kind.get())) / 50.
+        } else {
+            0.
         }
     }
     fn match_video(&self) {
@@ -316,7 +372,10 @@ impl Scene {
         }
     }
     fn raster_scale(&self) -> [f32; 2] {
-        if self.screen && self.kind.get() == 0 {
+        if self.remote.browse.get() {
+            return [1.; 2];
+        }
+        if self.tube() {
             self.fit
                 .get()
                 .scale(self.video.video_width(), self.video.video_height())
@@ -332,7 +391,9 @@ impl Scene {
     }
     fn tray(&self, selected: &str) {
         self.controls_changed.set(true);
-        for name in ["playback", "picture", "lighting", "view", "volume"] {
+        for name in [
+            "playback", "picture", "lighting", "view", "volume", "remote",
+        ] {
             let on = name == selected;
             if let Ok(Some(t)) = self.root.query_selector(&format!("#room-{name}")) {
                 flag(&t, "hidden", !on);
@@ -342,6 +403,19 @@ impl Scene {
             }
         }
         flag(&self.root, "data-edit", selected != "playback");
+        flag(&self.root, "data-remote", selected == "remote");
+        if selected == "remote" {
+            self.receiver.set(false);
+            self.walk_mode.set(false);
+            self.reset();
+            self.spin.set(0.);
+        }
+        if selected == "lighting" {
+            if let Ok(Some(field)) = self.root.query_selector(".fixtures") {
+                flag(&field, "hidden", self.profiles.borrow().is_none());
+            }
+            self.sync_bulbs();
+        }
         if selected == "picture" {
             if let Ok(Some(el)) = self
                 .root
@@ -366,29 +440,51 @@ impl Scene {
         let names: &[&str] = if self.screen {
             &TELEVISIONS
         } else {
-            &[
-                "Cathedral",
-                "Tabletop",
-                "Stereo",
-                "Hi-Fi",
-                "Walnut",
-                "Amplifier",
-                "Wireless",
-                "Bakelite",
-                "Boombox",
-                "Spectrum",
-            ]
+            &catalog::RADIOS
         };
         let name = names[self.kind.get()];
+        flag(
+            &self.root,
+            "data-receiver",
+            self.receiver.get() && self.seated(),
+        );
+        for (key, listen) in [("receiver", true), ("walk", false)] {
+            if let Some(b) = self.button(key) {
+                flag(
+                    &b,
+                    "hidden",
+                    self.party.borrow().is_some()
+                        || if listen {
+                            self.room_id() == 4
+                        } else {
+                            self.room_id() == 1
+                        },
+                );
+                let _ = b.set_attribute(
+                    "aria-pressed",
+                    if self.seated() && self.receiver.get() == listen {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                );
+            }
+        }
+        self.sync_remote();
+        for key in ["station-prev", "station-next"] {
+            if let Some(b) = self.button(key) {
+                flag(&b, "hidden", !self.station || self.follower());
+            }
+        }
         if let Some(b) = self.button("skyline") {
             flag(&b, "hidden", !self.screen || self.kind.get() != 10);
         }
-        if let Some(b) = self.button("walk") {
+        if let Some(b) = self.button("explore") {
             flag(&b, "hidden", self.party.borrow().is_some());
             b.set_text_content(Some(if self.walk_mode.get() {
                 "Sit down"
             } else {
-                "Walk around"
+                "Explore"
             }));
         }
         if let Some(b) = self.button("match") {
@@ -400,30 +496,14 @@ impl Scene {
         self.lyrics();
         if let Ok(Some(list)) = self.root.query_selector(".room-list") {
             if list.child_element_count() == 0 {
-                // Keep protocol indices stable while grouping the six interiors
-                // ahead of alternative sets in the same rooms.
-                let order: &[usize] = if self.screen {
-                    &catalog::TV_ORDER
-                } else {
-                    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
-                };
-                for &index in order {
+                for &index in catalog::order(self.screen) {
                     if let Some(entry) = self
                         .root
                         .owner_document()
                         .and_then(|d| d.create_element("button").ok())
                     {
                         let _ = entry.set_attribute("data-key", &format!("room-{index}"));
-                        let label = if self.screen {
-                            names[index].to_owned()
-                        } else {
-                            format!(
-                                "{} · {}",
-                                ["Den", "Parlor", "Loft", "Hi-Fi"][geometry::era(false, index)],
-                                names[index]
-                            )
-                        };
-                        entry.set_text_content(Some(&label));
+                        entry.set_text_content(Some(names[index]));
                         let _ = list.append_child(&entry);
                     }
                 }
@@ -448,13 +528,17 @@ impl Scene {
             e.set_text_content(Some(name));
         }
         if let Some(b) = self.button("raster") {
-            flag(&b, "hidden", !self.screen || self.kind.get() != 0);
+            flag(
+                &b,
+                "disabled",
+                self.remote.browse.get() || self.remote.off.get(),
+            );
             let name = self.fit.get().label();
             if b.get_attribute("data-mode").as_deref() != Some(name) {
                 let _ = b.set_attribute("data-mode", name);
                 let _ = b.set_attribute(
                     "aria-label",
-                    &format!("TV remote, aspect ratio, {name}. Change picture size"),
+                    &format!("Media aspect ratio, {name}. Change picture size"),
                 );
                 if let Ok(Some(label)) = b.query_selector("span") {
                     label.set_text_content(Some(name));
@@ -466,7 +550,7 @@ impl Scene {
                 flag(
                     &b,
                     "hidden",
-                    !self.screen || !matches!(self.kind.get(), 0 | 5 | 6 | 7 | 8),
+                    !self.screen || !matches!(self.kind.get(), 0 | 5),
                 );
             }
         }
@@ -559,17 +643,18 @@ impl Scene {
         if !self.screen {
             return;
         }
-        if let Ok(Some(title)) = self.root.query_selector("#room-lighting label") {
-            title.set_text_content(Some(if self.theater() {
-                "Screen bounce"
-            } else if self.tube() {
-                "Tube glow"
+        if let Ok(Some(row)) = self.root.query_selector("#room-lighting .bias") {
+            flag(&row, "hidden", self.theater());
+        }
+        if let Ok(Some(title)) = self.root.query_selector("label[for=bf-screen-light]") {
+            title.set_text_content(Some(if self.room_id() == 5 {
+                "Light strip brightness"
             } else {
-                "Video LEDs"
+                "TV glow"
             }));
         }
         let value = self.leds.get().level(self.kind.get());
-        if let Ok(Some(input)) = self.root.query_selector("#room-lighting input")
+        if let Ok(Some(input)) = self.root.query_selector("#bf-screen-light")
             && let Some(slider) = input.dyn_ref::<web_sys::HtmlInputElement>()
         {
             slider.set_disabled(!self.backlight());
@@ -593,13 +678,13 @@ impl Scene {
             "reverse" | "next" => {
                 self.auto.set(false);
                 let step = if k == "next" { 1 } else { -1 };
-                self.kind.set(
-                    (self.kind.get() as isize + step).rem_euclid(if self.screen {
-                        TELEVISIONS.len() as isize
-                    } else {
-                        10
-                    }) as usize,
-                );
+                let order = catalog::order(self.screen);
+                let i = order
+                    .iter()
+                    .position(|v| *v == self.kind.get())
+                    .unwrap_or(0);
+                self.kind
+                    .set(order[(i as isize + step).rem_euclid(order.len() as isize) as usize]);
                 send(Command::Next);
             }
             "power" => {
@@ -676,12 +761,12 @@ impl Scene {
         if self.finish.replace(Some(id)) == Some(id) {
             return;
         }
+        self.receiver.set(!self.screen);
+        self.last_view.take();
         self.reset();
         self.status("Loading room…");
         let weak = Rc::downgrade(self);
-        // A radio doesn't need the vintage TV. Den variants share the
-        // interior, so prepare the cabinet on either TV's first visit.
-        let vintage = self.screen && id == 0;
+        let vintage = id == 0;
         wasm_bindgen_futures::spawn_local(async move {
             let assets = Interior::load(id, vintage).await;
             if let Some(scene) = weak.upgrade() {
@@ -725,6 +810,10 @@ impl Scene {
             return;
         }
         let elapsed = (at - self.last.replace(at)).clamp(0., 90.) as f32;
+        let switching = self.remote.advance(at, self.reduced);
+        if switching {
+            self.dirty.set(true);
+        }
         let delta = self.target.get() - self.spin.get();
         if delta.abs() > 0.0001 {
             self.spin.set(if self.reduced || delta.abs() < 0.003 {
@@ -831,14 +920,15 @@ impl Scene {
                 _ => false,
             }
             && pitch.abs() < 0.82;
-        let mut moving = xr.is_some() || river;
-        if !moving && !self.video.paused() {
-            moving = if self.screen {
+        // Keep listening to the decoder even while the river or XR needs
+        // display-rate draws. A camera redraw is not a new video frame.
+        let animate_video = !self.video.paused()
+            && if self.screen {
                 !self.root.has_attribute("data-display-only") && !self.wait_video()
             } else {
                 !self.reduced
             };
-        }
+        let moving = xr.is_some() || river || animate_video;
         if let Some(renderer) = self.renderer.borrow_mut().as_mut() {
             self.finish();
             // Keep the playing picture in the flat player until the initial
@@ -852,7 +942,14 @@ impl Scene {
                 || river
                 || (moving && renderer.needs_frame(self))
                 || renderer.moving
+                || renderer.needs_refine()
             {
+                // Input continues to update the pose while the queue drains.
+                // Upload only the newest decoder image once there is space.
+                if xr.is_none() && renderer.busy() {
+                    self.wake();
+                    return;
+                }
                 renderer.update(self);
                 if self.presentation.borrow().is_some() && self.root.has_attribute("data-composite")
                 {
@@ -873,8 +970,12 @@ impl Scene {
                     }
                 }
             }
+            if renderer.settling() {
+                self.schedule();
+            }
         }
         if presenting
+            || switching
             || changing
             || fading
             || moving
@@ -930,6 +1031,38 @@ impl Scene {
             flag(&self.root, "data-idle", true);
         }
     }
+    fn switch_seat(&self) {
+        if matches!(self.room_id(), 1 | 4) || !self.seated() {
+            return;
+        }
+        self.receiver.set(!self.receiver.get());
+        flag(&self.root, "data-fill-tv", false);
+        self.reset();
+        self.spin.set(0.);
+        self.tray("playback");
+        self.sync();
+        self.wake();
+    }
+    fn device_hit(&self, x: f32, y: f32) -> Option<camera::Target> {
+        if !self.seated() {
+            return None;
+        }
+        let (camera, plane) = self.last_view.take()?;
+        let bounds = self.canvas.get_bounding_client_rect();
+        let uv = [
+            (x - bounds.left() as f32) / bounds.width() as f32,
+            (y - bounds.top() as f32) / bounds.height() as f32,
+        ];
+        let hit = camera.device(
+            self.room_id(),
+            uv,
+            plane,
+            self.spin.get(),
+            self.receiver.get(),
+        );
+        self.last_view.set(Some((camera, plane)));
+        hit
+    }
     fn mark_camera(&self) {
         let [yaw, pitch] = self.look.get();
         let displaced = self.eye.get() != geometry::seat(self.room_id());
@@ -940,6 +1073,7 @@ impl Scene {
         }
     }
     fn reset(&self) {
+        self.knob.set(None);
         self.look.set([0., 0.]);
         self.eye.set(geometry::seat(self.room_id()));
         self.zoom.set(1.);
@@ -1075,6 +1209,10 @@ impl Scene {
         let send = |cmd| {
             let _ = self.tx.unbounded_send(cmd);
         };
+        if let Some(control) = key.as_deref().filter(|k| k.starts_with("bulb-")) {
+            self.fixture_event(event, control, &kind);
+            return;
+        }
         if kind == "pointerdown" && key.is_some() {
             television::highlight(event);
         }
@@ -1107,6 +1245,7 @@ impl Scene {
             return;
         }
         if surface
+            && self.knob.get().is_none()
             && (kind == "click"
                 || (kind == "pointermove"
                     && self.drag.get().is_none()
@@ -1124,6 +1263,7 @@ impl Scene {
         }
         if kind == "pointermove"
             && !hidden
+            && self.knob.get().is_none()
             && self.drag.get().is_none()
             && self.pinch.get().is_none()
             && motion::now() - self.activity.get() < 220.
@@ -1186,8 +1326,41 @@ impl Scene {
             event.stop_propagation();
             let id = e.pointer_id();
             let (x, y) = (e.client_x() as f32, e.client_y() as f32);
+            if let Some((contact, volume, start, initial)) = self.knob.get()
+                && contact == id
+            {
+                let travel = x - y - start;
+                if kind == "pointerup" || kind == "pointercancel" {
+                    self.knob.set(None);
+                    if !volume && kind == "pointerup" && travel.abs() > 8. {
+                        send(Command::Station(if travel > 0. { 1 } else { -1 }));
+                    }
+                }
+                if volume && kind == "pointermove" {
+                    let value = (initial + travel / 145.).clamp(0., 1.);
+                    let [t, last] = self.dials.get();
+                    self.dials.set([t, value]);
+                    send(Command::Volume(value - last));
+                    self.wake();
+                }
+                return;
+            }
             if kind == "pointerdown" {
                 if e.button() != 0 {
+                    return;
+                }
+                if !self.screen
+                    && self.receiver.get()
+                    && self.drag.get().is_none()
+                    && !self.follower()
+                    && let Some(camera::Target::Receiver([dx, dy])) = self.device_hit(x, y)
+                    && dx.abs() > 0.136
+                    && (dy + if self.room_id() == 1 { 0.176 } else { 0. }).abs() < 0.044
+                    && (dx > 0. || self.station)
+                {
+                    self.knob
+                        .set(Some((id, dx > 0., x - y, self.dials.get()[1])));
+                    let _ = self.canvas.set_pointer_capture(id);
                     return;
                 }
                 flag(&self.root, "data-hover", false);
@@ -1265,6 +1438,26 @@ impl Scene {
                 if kind == "pointerup" || kind == "pointercancel" {
                     self.drag.set(None);
                     if self.tap.replace(false) && kind == "pointerup" {
+                        let hit = self.device_hit(x, y);
+                        if !self.screen
+                            && self.receiver.get()
+                            && !self.follower()
+                            && let Some(camera::Target::Receiver([dx, dy])) = hit
+                            && dx.abs() < 0.129
+                            && (self.room_id() != 1 || dy < -0.11)
+                        {
+                            host::presentation::toggle(&self.video);
+                            self.sync();
+                            return;
+                        }
+                        if matches!(
+                            (self.receiver.get(), hit),
+                            (false, Some(camera::Target::Receiver(_)))
+                                | (true, Some(camera::Target::Television))
+                        ) {
+                            self.switch_seat();
+                            return;
+                        }
                         self.tray("playback");
                         flag(&self.root, "data-idle", !hidden);
                         if hidden {
@@ -1333,7 +1526,7 @@ impl Scene {
                 "airplay" => television::airplay(&self.video, &self.root),
                 key if key.starts_with("room-") && !self.follower() => {
                     if let Ok(index) = key[5..].parse::<usize>()
-                        && index < if self.screen { TELEVISIONS.len() } else { 10 }
+                        && catalog::order(self.screen).contains(&index)
                     {
                         self.auto.set(false);
                         self.kind.set(index);
@@ -1347,7 +1540,7 @@ impl Scene {
                     self.reset();
                     self.tray("playback");
                 }
-                "picture" | "view" | "lighting" | "volume" => {
+                "picture" | "view" | "lighting" | "volume" | "remote" => {
                     let active = self.button(k).is_some_and(|b| {
                         b.get_attribute("aria-expanded").as_deref() == Some("true")
                     });
@@ -1363,7 +1556,25 @@ impl Scene {
                     flag(&self.root, "data-fill-tv", false);
                     television::expand(&self.video);
                 }
+                "receiver" | "walk" => {
+                    self.walk_mode.set(false);
+                    self.receiver.set(k == "receiver");
+                    flag(&self.root, "data-fill-tv", false);
+                    self.reset();
+                    self.spin.set(0.);
+                    self.tray("playback");
+                }
+                "tv-power" | "tv-home" | "tv-play" | "tv-up" | "tv-down" | "tv-left"
+                | "tv-right" | "tv-select" | "tv-back"
+                    if self.screen =>
+                {
+                    self.remote_key(k)
+                }
+                "station-prev" | "station-next" if self.station && !self.follower() => {
+                    send(Command::Station(if k == "station-next" { 1 } else { -1 }))
+                }
                 "zoom-tv" => {
+                    self.receiver.set(false);
                     flag(&self.root, "data-fill-tv", true);
                     if !television::expanded(&self.video) && self.party.borrow().is_none() {
                         self.walk_mode.set(false);
@@ -1388,6 +1599,9 @@ impl Scene {
                 "native" => {
                     host::presentation::open(&self.video);
                 }
+                "play" if self.remote.browse.get() || self.remote.off.get() => {
+                    self.remote_key("tv-play")
+                }
                 "play" if !self.party.borrow().as_ref().is_some_and(|p| p.follower()) => {
                     host::presentation::toggle(&self.video)
                 }
@@ -1399,7 +1613,7 @@ impl Scene {
                     self.tray("playback");
                 }
                 "home" | "center" => self.reset(),
-                "walk" if self.party.borrow().is_none() => {
+                "explore" if self.party.borrow().is_none() => {
                     self.walk_mode.set(!self.walk_mode.get());
                     self.reset();
                 }
@@ -1415,7 +1629,7 @@ impl Scene {
                     self.lines.set(!self.lines.get());
                     send(Command::Lines);
                 }
-                "raster" if self.screen && self.kind.get() == 0 => {
+                "raster" if self.screen && !self.remote.browse.get() => {
                     self.fit.set(self.fit.get().next());
                     if let Some(r) = self.renderer.borrow_mut().as_mut() {
                         r.refresh_picture();
@@ -1536,6 +1750,11 @@ impl Gallery {
         if screen {
             root.set_attribute("data-tv", "").ok()?;
         }
+        if let Some(tile) = ui.playing.as_ref().filter(|t| t.shelf == Shelf::Radio)
+            && let Ok(Some(label)) = root.query_selector(".guide span")
+        {
+            label.set_text_content(Some(&tile.title));
+        }
         let canvas = root
             .query_selector("canvas")
             .ok()??
@@ -1574,6 +1793,10 @@ impl Gallery {
             on_video: Default::default(),
             dirty: Cell::new(true),
             closed: Cell::new(false),
+            profiles: RefCell::default(),
+            bulbs: RefCell::default(),
+            selected_bulb: Cell::new(0),
+            groups: RefCell::new(controls::Groups::load()),
             lamp: Cell::new(ui.room.lamp()),
             leds: Cell::new(ui.room.leds),
             faded: Cell::new(ui.room.lamp()[3]),
@@ -1589,25 +1812,39 @@ impl Gallery {
             aisle: Default::default(),
             curve: Cell::new(ui.room.curved),
             fit: Cell::default(),
+            remote: Default::default(),
             lines: Cell::new(ui.room.lines),
             spin: Cell::new(0.),
             target: Cell::new(0.),
-            kind: Cell::new(if song.is_some() {
-                9
-            } else if screen {
-                ui.room.television()
-            } else {
-                ui.room
-                    .radio_edition
-                    .filter(|(base, _)| *base == ui.room.radio_style)
-                    .map_or(ui.room.radio_style, |v| v.1)
-            }),
-            preferred: ui.room.default_television(),
+            kind: Cell::new(catalog::canonical(
+                screen,
+                if song.is_some() {
+                    9
+                } else if screen {
+                    ui.room.television()
+                } else {
+                    ui.room
+                        .radio_edition
+                        .filter(|(base, _)| *base == ui.room.radio_style)
+                        .map_or(ui.room.radio_style, |v| v.1)
+                },
+            )),
+            preferred: catalog::canonical(true, ui.room.default_television()),
             tap: Cell::new(false),
             auto: Cell::new(
                 screen && song.is_none() && !ui.room.manual && ui.room.edition.is_none(),
             ),
             song,
+            receiver: Cell::new(!screen),
+            last_view: Cell::new(None),
+            audio: match &ui.player {
+                Some(instance::Player::Public(player)) => player.3.as_ref().map(Rc::downgrade),
+                _ => None,
+            },
+            dials: Cell::new(ui.receiver_dials()),
+            station: ui.playing.as_ref()?.shelf == Shelf::Radio,
+            movement: Default::default(),
+            knob: Cell::new(None),
             look: Cell::new([0.; 2]),
             eye: Cell::new([0.; 3]),
             daylight: Cell::new([0.; 8]),
@@ -1669,9 +1906,7 @@ impl Gallery {
             .replace(Some(Closure::<dyn FnMut()>::new(move || {
                 if let Some(s) = weak.upgrade() {
                     s.decoded.set(None);
-                    if s.video.paused()
-                        && let Some(renderer) = s.renderer.borrow_mut().as_mut()
-                    {
+                    if let Some(renderer) = s.renderer.borrow_mut().as_mut() {
                         renderer.refresh_picture();
                     }
                     s.wake()
@@ -1743,13 +1978,17 @@ impl Gallery {
         let weak = Rc::downgrade(&scene);
         wasm_bindgen_futures::spawn_local(async move {
             let build = async {
-                let kit = cabinets::resource("furnishings.bin").await.ok_or("kit")?;
+                let (kit, profiles) = futures_util::join!(
+                    cabinets::resource("furnishings.bin"),
+                    cabinets::resource("fixtures.bin")
+                );
+                let kit = kit.ok_or("kit")?;
                 let s = weak.upgrade().ok_or("closed")?;
+                s.profiles.replace(profiles);
                 render::Renderer::new(&s.canvas, kit, Vec::new(), art.as_deref()).await
             };
             let (result, assets) =
-                futures_util::future::join(build, Interior::load(first, screen && first == 0))
-                    .await;
+                futures_util::future::join(build, Interior::load(first, first == 0)).await;
             let Some(s) = weak.upgrade().filter(|s| !s.closed.get()) else {
                 return;
             };
@@ -1847,6 +2086,15 @@ impl Bluefin {
         self.start_room(true, cx);
     }
 
+    pub(super) fn open_radio_room(&mut self, cx: &mut Context<Self>) {
+        if self.room.gallery.is_none()
+            && let Some(instance::Player::Public(p)) = &self.player
+            && !p.0.has_attribute("data-plain-player")
+            && !host::playback_failed(&p.0)
+        {
+            self.start_room(true, cx);
+        }
+    }
     pub(super) fn enter_room(&mut self, cx: &mut Context<Self>) {
         if self.room.gallery.is_none() {
             self.start_room(false, cx);
@@ -1870,6 +2118,9 @@ impl Bluefin {
                 v
             }
         };
+        if host::direct(&media) || self.preferences.rooms == crate::catalog::RoomMode::Off {
+            return;
+        }
         let screen =
             self.playing.as_ref().is_some_and(Tile::screen_media) || self.sing.has_screen();
         let record = self.music.expanded();
@@ -1896,9 +2147,10 @@ impl Bluefin {
                             return;
                         }
                         match action {
+                            Command::Remote => (),
                             Command::Ready => host::television::hide(&scene.video),
                             Command::Close | Command::Failed => {
-                                if screen {
+                                if screen || scene.station {
                                     flag(&scene.video, "data-plain-player", true);
                                 }
                                 if matches!(action, Command::Failed) {
@@ -1912,11 +2164,14 @@ impl Bluefin {
                                 ui.dock_music();
                                 ui.changed(cx);
                             }
-                            Command::Restore => scene.kind.set(if screen {
-                                ui.room.television()
-                            } else {
-                                ui.room.radio_style
-                            }),
+                            Command::Restore => scene.kind.set(catalog::canonical(
+                                screen,
+                                if screen {
+                                    ui.room.television()
+                                } else {
+                                    ui.room.radio_style
+                                },
+                            )),
                             Command::Light(key) => {
                                 ui.room.adjust(key);
                                 ui.room.refresh_light(cx);
@@ -1929,7 +2184,16 @@ impl Bluefin {
                                 ui.room.leds = lights;
                                 ui.room.halo.clear();
                             }
-                            Command::Volume(delta) => ui.room_volume(delta),
+                            Command::Station(step) => {
+                                ui.room.radio_edition =
+                                    Some((ui.room.radio_style, scene.kind.get()));
+                                ui.step_station(step, cx);
+                            }
+                            Command::Volume(delta) => {
+                                ui.room_volume(delta);
+                                scene.dials.set(ui.receiver_dials());
+                                scene.wake();
+                            }
                             Command::Curve => ui.room.curved = scene.curve.get(),
                             Command::Lines => ui.room.lines = scene.lines.get(),
                             Command::Next if scene.song.is_some() => (),
@@ -1940,7 +2204,7 @@ impl Bluefin {
                                     ui.room.manual = false;
                                 } else if screen {
                                     ui.room.choose(index);
-                                } else if index < 6 {
+                                } else if index < 6 && !scene.station {
                                     ui.room.radio_edition = None;
                                     ui.set_room_radio(index);
                                 } else {

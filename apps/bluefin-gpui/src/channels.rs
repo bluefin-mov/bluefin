@@ -582,6 +582,8 @@ impl Bluefin {
     }
 
     pub(super) fn public_channels_tick(&mut self, cx: &mut Context<Self>) {
+        // No IPTV directory, cross-origin probes or logo downloads for the hosted list.
+        if cfg!(all(target_family = "wasm", feature = "static-site")) { return; }
         if !matches!(self.shelf, Shelf::Guide | Shelf::Live) && !self.search_live() {
             self.guide.directory = Directory::default();
             return;

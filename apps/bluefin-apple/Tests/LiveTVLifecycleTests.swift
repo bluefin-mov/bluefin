@@ -37,6 +37,53 @@ import UIKit
         if let directory { try FileManager.default.removeItem(at: directory) }
     }
 
+    func testSportsPageUsesSpecificGameWindowAndViewerRecordingRights() async throws {
+        let api = try NativePlaybackHTTP(files: files); server = api
+        let at = Int(Date().timeIntervalSince1970) + 86400
+        let kickoff = Date(timeIntervalSince1970: Double(at))
+        let fixture: [String:Any] = ["Id":"test-program","ChannelId":"test-station","Name":"Football",
+            "IsSports":true,"Type":"Program","EpisodeTitle":"Blue Lake at Red City","ChannelName":"Station",
+            "Overview":"Coverage begins later.","StartDate":kickoff.ISO8601Format(),
+            "EndDate":kickoff.addingTimeInterval(7200).ISO8601Format()]
+        let data = try JSONSerialization.data(withJSONObject:["Items":[fixture],"TotalRecordCount":1])
+        api.intercept = { request, respond in
+            let path = request.path.lowercased()
+            if path.hasPrefix("/livetv/programs?") {
+                respond(.init(bytes:data))
+                return true
+            }
+            if path.hasPrefix("/users/live-fixture") {
+                respond(.init(bytes:Data(#"{"Id":"live-fixture","Policy":{"EnableLiveTvManagement":true}}"#.utf8)))
+                return true
+            }
+            return false
+        }
+        try await api.start()
+        let store = LibraryStore(loadSession:{nil},clearSession:{})
+        store.session = session(api)
+        let library = GPUILibrary(store)
+        let input = try JSONSerialization.data(withJSONObject:["op":"page","shelf":"Sports","query":"",
+            "start":0,"sportsAt":at])
+        let response = try await library.respond(input)
+        let page = try XCTUnwrap(JSONSerialization.jsonObject(with:response.data) as? [String:Any])
+        let item = try XCTUnwrap((page["items"] as? [[String:String]])?.first)
+        XCTAssertEqual(item["title"],"Football · Blue Lake at Red City")
+        XCTAssertEqual(item["subtitle"],"Station")
+        XCTAssertEqual(item["canRecord"],"true")
+        XCTAssertEqual(item["summary"],"Coverage begins later.")
+        XCTAssertNotNil(UUID(uuidString:item["key"] ?? ""))
+        XCTAssertFalse(String(decoding:response.data,as:UTF8.self).contains("test-station"))
+        let requests = await api.requests()
+        let path = try XCTUnwrap(requests.first { $0.path.lowercased().hasPrefix("/livetv/programs?") }?.path)
+        let query = try XCTUnwrap(URLComponents(string:"http://fixture" + path)?.queryItems)
+        func value(_ name: String) -> String? { query.first { $0.name.lowercased() == name }?.value }
+        XCTAssertEqual(value("issports"),"true")
+        XCTAssertEqual(value("userid"),"live-fixture")
+        XCTAssertEqual(value("minenddate"),kickoff.ISO8601Format())
+        XCTAssertEqual(value("maxstartdate"),kickoff.addingTimeInterval(1).ISO8601Format())
+        XCTAssertEqual(value("minstartdate"),kickoff.addingTimeInterval(-3600).ISO8601Format())
+    }
+
     func testVisibleChannelsLoadNextPageWithoutTapAndSurviveTabReturn() async throws {
         let api = try NativePlaybackHTTP(files: files); server = api
         let nextPage = expectation(description: "Visible channel rows load the next page")

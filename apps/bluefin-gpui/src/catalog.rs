@@ -148,6 +148,51 @@ pub struct Tile {
     pub plan: Value,
     pub countries: Vec<String>,
 }
+/// A preference for the next playback. Automatic decisions are never persisted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RoomMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl RoomMode {
+    pub const MODES: [Self; 3] = [Self::Auto, Self::On, Self::Off];
+
+    pub fn parse(value: Option<&str>) -> Self {
+        match value {
+            Some("on") => Self::On,
+            Some("off") => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::On => "Always On",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn use_rooms(self, ready: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Auto => ready(),
+            Self::On => true,
+            Self::Off => false,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Availability {
     pub enabled: bool,
@@ -160,17 +205,37 @@ pub struct Availability {
     pub order: Vec<String>,
     pub top_bar: bool,
     pub glass: bool,
+    pub(crate) rooms: RoomMode,
     pub skip_holidays: bool,
     pub podcast_follows: BTreeSet<String>,
     pub favorites: BTreeSet<String>,
 }
+// Public web defaults are separate from signed-in libraries and personal files.
+// A new feed or a saved preference must never expand the starter catalog.
+pub(super) fn web_source(id: &str) -> bool {
+    matches!(id, "blender" | "commons" | "incompetech" | "ccmixter" | "loc" | "librivox" | "gutenberg")
+}
+
+fn web_starter(source: &str, item: &str, license: &str, country: &str) -> bool {
+    match source {
+        "blender" => matches!(item, "sample-bunny" | "sintel") && license == "CC BY 3.0",
+        "commons" => item == "commons-spring" && license == "CC BY 4.0",
+        "incompetech" => license == "CC BY 4.0",
+        "ccmixter" => license.starts_with("CC BY "),
+        "loc" => country == "US" && matches!(item, "film-2023602025" | "film-00694220"),
+        "librivox" | "gutenberg" => country == "US",
+        _ => false,
+    }
+}
+
 impl Availability {
     pub fn source_enabled(&self, id: &str) -> bool {
         self.enabled && self.sources.get(id).copied().unwrap_or(true)
     }
     pub fn permits(&self, t: &Tile) -> bool {
         (if t.shelf == Shelf::Live {
-            self.live
+            self.live && (t.source != "broadcasters" || (self.source_enabled(&t.source)
+                && (t.id != "retro-tv" || self.country == "US")))
         } else {
             self.source_enabled(&t.source)
         }) && (t.countries.is_empty() || t.countries.contains(&self.country))
@@ -237,6 +302,15 @@ impl Availability {
     }
 
     pub fn book_text(&self, tile: &Tile, response: &Value) -> Result<String, String> {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if tile.source == super::browser_files::SOURCE && tile.shelf == Shelf::Books {
+            return response.as_str().map(str::to_owned).ok_or_else(|| "Missing local text.".into());
+        }
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if tile.source == "stories" && tile.shelf == Shelf::Books && self.permits(tile)
+            && let Some(text) = super::starter::book(&tile.id) && response.as_str() == Some(text) {
+            return Ok(format!("{}\n\n{}\n{}\n\n{}",tile.title,tile.credit,tile.source_url,text));
+        }
         let input = self.book_request(tile)?;
         // Even when a native bridge transported a fixed edition as a resource,
         // reverify its catalog digest, length and publisher markers here.
@@ -351,6 +425,28 @@ fn public_videos_are_sorted_by_media_kind() {
     assert_eq!(public_shelf("unknown"), None);
 }
 
+#[test]
+fn browser_starter_is_closed_to_unreviewed_feeds_and_countries() {
+    let mut sources = BTreeSet::new();
+    for source in free::sources(Some("US")) {
+        for record in free::reviewed_records(&source.id).unwrap_or_default() {
+            let item = &record.item;
+            let allowed = |country| web_starter(&source.id, &item.id, &item.license.name, country);
+            if allowed("US") {
+                assert!(web_source(&source.id));
+                sources.insert(source.id.clone());
+                if matches!(source.id.as_str(), "librivox" | "gutenberg" | "loc") {
+                    assert!(!allowed("") && !allowed("DE"));
+                }
+            }
+        }
+    }
+    assert_eq!(sources, ["blender", "commons", "incompetech", "ccmixter", "loc",
+        "librivox", "gutenberg"].map(str::to_owned).into());
+    assert!(!web_starter("unknown", "sintel", "CC BY 3.0", "US"));
+    assert!(!web_starter("blender", "sintel", "unverified", "US"));
+}
+
 pub fn load(settings: &Availability) -> Vec<Tile> {
     let mut items = vec![];
     for source in free::sources(Some(&settings.country)) {
@@ -360,6 +456,11 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
         let mut seen = BTreeSet::new();
         for record in free::reviewed_records(&source.id).unwrap_or_default() {
             let item = &record.item;
+            if cfg!(all(target_family = "wasm", feature = "static-site"))
+                && !web_starter(&source.id, &item.id, &item.license.name, &settings.country)
+            {
+                continue;
+            }
             let Some(shelf) = public_shelf(&item.kind) else {
                 continue;
             };
@@ -407,7 +508,7 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
                 ),
                 id: item.id.clone(),
                 title: item.title.clone(),
-                credit: if item.source_id == "loc" && item.id == "film-2023602025" {
+                credit: if !cfg!(all(target_family = "wasm", feature = "static-site")) && item.source_id == "loc" && item.id == "film-2023602025" {
                     format!(
                         "{}\nTheatrical poster © 1953 RKO Radio Pictures Inc. U.S. public domain. Scan via Wikimedia Commons.",
                         item.attribution
@@ -449,7 +550,7 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
             }
         }
     }
-    if settings.live {
+    if settings.live && !cfg!(all(target_family = "wasm", feature = "static-site")) {
         for s in public_live::CHANNELS {
             let tile = Tile {
                 preview: None,
@@ -478,7 +579,10 @@ pub fn load(settings: &Availability) -> Vec<Tile> {
             }
         }
     }
+    #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
     super::series::extend(&mut items, settings);
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    super::starter::extend(&mut items, settings);
     items.sort_by_key(|t| match t.shelf {
         Shelf::Movies => 0,
         Shelf::Music => 1,

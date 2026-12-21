@@ -120,6 +120,63 @@ Recovery resumes when execution and a route return. No implementation can
 keep a socket continuously connected while execution is suspended or its NAS
 is unreachable.
 
+## Owner approval and storage
+
+In the browser, open **Settings → Sources → Storage** while the linked
+library is selected. Downloads start on this device by default. Choosing
+the encrypted linked destination pins this preference to the library and
+account. If that library disconnects, select another destination explicitly.
+Keep the original files and a protected profile backup. A .bf profile does
+not include media. Copying a remote download back to the browser requires
+the profile key that encrypted it.
+
+On a linked iPhone or Apple TV, open Connect management and choose **Check
+ownership and storage**. Compare the 12 characters with the device listed
+in the owner's browser. Use **Mark as my device** only on a match. This
+associates the current authenticated grant with the passkey owner group.
+It preserves the installation key and does not transfer a passkey or give
+the enrolled device administrative rights. Removing group membership keeps
+the existing resource setting. To withdraw write access, select **Make
+read only**. To end library access, revoke the link separately. A new
+registration requires new owner approval.
+
+Operators can enable managed downloads by providing a private, absolute
+directory in BLUEFIN_MANAGED_STORAGE. The service needs write access there.
+The operator provisions policy.json locally with three fields.
+
+| Field | Meaning |
+| --- | --- |
+| account | UUID of the non-administrator library account |
+| verifier | Lowercase hexadecimal public verifier of the explicitly verified owner registration in BluefinPasskeyLibraries |
+| quota | Maximum aggregate bytes for encrypted downloads and their indexes, at least 1,048,604 |
+
+Confirm the registration out of band before pinning it. A matching account,
+a saved connection, or knowledge of this verifier alone cannot authorize
+owner commands. The owner must prove possession over the active bound
+session. The browser can lower the working limit and restore it up to the
+operator ceiling. Lowering it never deletes existing data. Each writer has
+a separate namespace with up to 128 copies including unfinished transfers.
+Existing media, recordings, and separately authenticated account sessions
+have their own policies. Resource controls apply to Connect handoffs.
+Introduced viewers cannot gain resource access by changing routes.
+
+## Routing and verification
+
+When an authenticated library connection is needed, Bluefin gives the direct
+route a short head start, then tries linked peers. Each intermediary chooses
+from its own authenticated links and locally configured library routes.
+Forwarding does not create library grants. A per-attempt identifier, duplicate
+suppression, a shared budget of 64 relay attempts per first-hop search and
+a timeout bound the search even in cyclic networks. The inner library channel
+remains encrypted. Network neighbors may see each other's transport addresses
+and timing. A route can only work while a path to the library exists.
+
+Run the static mesh handoff fixture with BLUEFIN_TEST_STORAGE=1 alongside
+the automatic network, forwarding, roster, and future-link checks. It uses
+temporary accounts and a private download directory. Confirm that changing
+owner group permissions updates the active device, reads remain scoped,
+and passkey recovery and playback still succeed after the first hop closes.
+
 ## Compatibility and release checks
 
 Optional legacy WebAuthn code remains for existing protocol records and

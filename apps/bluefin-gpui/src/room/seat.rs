@@ -101,10 +101,21 @@ impl Bluefin {
             );
         }
         if ready.is_some() && index != 2 {
-            let center = screen.center();
+            // The rear glow is occluded by the entire set, including the
+            // speaker and knobs to the right of the 4:3 glass.
+            let case = if index == 0 {
+                let unit = w * scale / TUNR_SCREEN.0;
+                Bounds::new(
+                    screen.origin - gpui::point(px(TUNR_ORIGIN.0 * unit), px(TUNR_ORIGIN.1 * unit)),
+                    gpui::size(px(TUNR_FRAME.0 * unit), px(TUNR_FRAME.1 * unit)),
+                )
+            } else {
+                screen
+            };
+            let center = case.center();
             let size = window.viewport_size();
             let fixture = backlight::Fixture {
-                size: [w * scale, h * scale],
+                size: [case.size.width.into(), case.size.height.into()],
                 offset: [
                     f32::from(center.x - size.width * 0.5),
                     f32::from(center.y - size.height * 0.5),
@@ -114,7 +125,7 @@ impl Bluefin {
             self.room
                 .environment
                 .desk
-                .set(f32::from(screen.bottom()) / f32::from(size.height).max(1.));
+                .set(f32::from(case.bottom()) / f32::from(size.height).max(1.));
             base = base.child(self.backlight(fixture, cx));
         }
         let tube = ready.is_some() && matches!(index, 0 | 5 | 6 | 7 | 8);

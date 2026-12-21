@@ -9,8 +9,8 @@ function platform(){
   document:{addEventListener(){}},addEventListener(){},dispatchEvent:event=>events.push(event),
   CustomEvent:class{constructor(type,options){this.type=type;this.detail=options?.detail;}},setTimeout,clearTimeout});
  vm.runInContext(source('mesh-platform.js').replace(/\bexport /g,'')+
-  '\nglobalThis.api={loadMeshApprovalOutbox,saveMeshApprovalOutbox,loadMeshLibraryLinks,saveMeshLibraryLinks,loadMeshVault,saveMeshVault,selectMeshStorage,clearEphemeralMeshVault,notifyLibraryLinked};',context);
- return {api:context.api,events};
+  '\nglobalThis.api={loadMeshApprovalOutbox,saveMeshApprovalOutbox,loadMeshLibraryLinks,saveMeshLibraryLinks,loadMeshVault,saveMeshVault,selectMeshStorage,clearEphemeralMeshVault,notifyLibraryLinked,recentMeshArt};',context);
+ return {api:context.api,context,events};
 }
 test('library request custody retains exact receipt and rejects stale replacement independently of account',async()=>{
  const {api}=platform();
@@ -63,4 +63,47 @@ test('Wasm None clears an empty journal without losing revision checks or siblin
   await save(2,undefined);
   assert.deepEqual(JSON.parse(await load()),{revision:3,value:null});
  }
+});
+
+test('private artwork is temporary, bounded and scoped to its library and account',async()=>{
+ const {api,context,events}=platform();
+ const slots=new Map();
+ function request(result) {
+  const op={result};
+  queueMicrotask(()=>op.onsuccess());
+  return op;
+ }
+ const vault={
+  get:key=>request(slots.get(key)),
+  put:(value,key)=>{slots.set(key,value);return request(key);}
+ };
+ context.indexedDB={open:()=>request({transaction:()=>({objectStore:()=>vault})})};
+ const makeKey=()=>webcrypto.subtle.generateKey({name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+ const owner={namespace:'test',libraryKey:await makeKey()};
+ context.bluefinConnectStorage=owner;
+ let now=100;
+ context.Date={now:()=>now};
+ const id='a'.repeat(64),other='aaaa'+'b'.repeat(60),bytes=Uint8Array.of(10,20,30);
+ await api.recentMeshArt(id,bytes);
+ assert.equal(slots.size,0);
+ await api.selectMeshStorage(true);
+ await api.recentMeshArt(id,new Uint8Array(160*1024+1));
+ assert.equal(slots.size,0);
+ await api.recentMeshArt(id,bytes);
+ assert.equal(slots.size,1);
+ assert.notDeepEqual(new Uint8Array([...slots.values()][0].bytes),bytes);
+ assert.deepEqual(await api.recentMeshArt(id),bytes);
+ assert.equal(await api.recentMeshArt(other),undefined);
+ context.bluefinConnectStorage={...owner,libraryKey:await makeKey()};
+ assert.equal(await api.recentMeshArt(id),undefined);
+ context.bluefinConnectStorage={...owner,temporary:true};
+ assert.equal(await api.recentMeshArt(id),undefined);
+ context.bluefinConnectStorage=owner;
+ await api.recentMeshArt(other,bytes);
+ assert.equal(slots.size,1);
+ assert.equal(await api.recentMeshArt(id),undefined);
+ assert.deepEqual(await api.recentMeshArt(other),bytes);
+ now+=3600000;
+ assert.equal(await api.recentMeshArt(other),undefined);
+ assert.equal(events.length,0);
 });

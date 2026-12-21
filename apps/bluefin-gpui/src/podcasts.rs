@@ -7,7 +7,12 @@ mod controls;
 pub(super) mod directory;
 pub(super) mod index;
 mod player;
+#[cfg(not(all(target_family="wasm",feature="static-site")))]
 mod shows;
+#[cfg(any(test,all(target_family="wasm",feature="static-site")))]
+mod open_feeds;
+#[cfg(all(target_family="wasm",feature="static-site"))]
+use open_feeds as shows;
 use controls::Control;
 use shows::SHOWS;
 
@@ -68,9 +73,9 @@ impl Show {
             source_url: String::new(),
             // These publishers serve the audio but disallow cross-origin
             // artwork reads. Use the local sleeve instead of a failed request.
-            preview: (!cfg!(target_family = "wasm")
+            preview: (!self.art.is_empty() && (!cfg!(target_family = "wasm")
                 || self.art.starts_with("https://www.eso.org/")
-                || self.art.starts_with("https://www3.nhk.or.jp/") && self.id != 1540884908)
+                || self.art.starts_with("https://www3.nhk.or.jp/") && self.id != 1540884908))
                 .then(|| self.art.into()),
             parent: None,
             action: Action::Browse,
@@ -82,6 +87,10 @@ impl Show {
     // Check raw bytes before any URL normalization. This excludes alternate
     // hosts, ports, credentials, escaped separators, dot segments and queries.
     fn allows_media(&self, url: &str) -> bool {
+        #[cfg(any(test,all(target_family="wasm",feature="static-site")))]
+        if self.directory.is_empty() {
+            return open_feeds::records(self.id).any(|row|row["media"]==url);
+        }
         let Some(mut file) = url.strip_prefix(self.directory) else {
             return false;
         };
@@ -258,6 +267,10 @@ pub(super) struct Library {
 }
 
 impl Library {
+    pub(super) fn page_loading(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn allows_preview(&self, url: &str) -> bool {
         self.show
             .as_ref()
@@ -276,7 +289,7 @@ impl Library {
         {
             *self = Self::default();
             if shelf == Shelf::Podcasts {
-                self.status = "Enable public libraries in Sources to browse podcasts.".into();
+                self.status = if cfg!(all(target_family = "wasm", feature = "static-site")) { "Enable Podcasts in Sources or add your own audio." } else { "Enable public libraries in Sources to browse podcasts." }.into();
             }
             return;
         }

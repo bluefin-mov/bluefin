@@ -42,6 +42,11 @@ struct Owner {
     protocols: Manager,
     attempt: Option<ClaimAttempt>,
     library_handoffs: Vec<library::LibraryHandoff>,
+    automatic_library: Option<uuid::Uuid>,
+    direct_resources: bool,
+    library_calls: tokio::task::JoinSet<()>,
+    next_contact: Instant,
+    contact_offset: usize,
     library_host: Option<bluefin_mesh_connect::native::library_link::LibraryLinkHost>,
 }
 
@@ -86,6 +91,10 @@ struct Saved {
     peer_routes: Vec<PeerRoute>,
     #[serde(default)]
     library_handoffs: Vec<library::LibraryHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_library: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    direct_resources: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -100,8 +109,13 @@ pub(crate) struct Snapshot {
     pending_phase: Option<Phase>,
     issuing: bool,
     protocols: ProtocolView,
+    auto_share_library: bool,
+    direct_resources: bool,
     library_pending: bool,
     library_status: &'static str,
+    recently_contacted: usize,
+    reachable_through_peers: usize,
+    verified_libraries: usize,
 }
 
 #[derive(Deserialize)]
@@ -292,6 +306,11 @@ impl Service {
             protocols: Manager::with_bind(bind),
             attempt: None,
             library_handoffs: saved.library_handoffs,
+            automatic_library: saved.automatic_library,
+            direct_resources: saved.direct_resources,
+            library_calls: tokio::task::JoinSet::new(),
+            next_contact: Instant::now(),
+            contact_offset: 0,
             library_host: None,
         };
         let view = Self::snapshot(&owner)?;
@@ -318,6 +337,8 @@ impl Service {
             mesh_paused: profile.mesh_paused,
             peer_routes: profile.peer_routes.clone(),
             library_handoffs: owner.library_handoffs.clone(),
+            automatic_library: owner.automatic_library,
+            direct_resources: owner.direct_resources,
         })
         .map_err(storage)?;
         if serialized.len() > MAX_BYTES {
@@ -593,6 +614,7 @@ impl Service {
             let _ = (&mut attempt.task).await;
         }
         owner.protocols.shutdown().await;
+        owner.library_calls.shutdown().await;
         if let Some(host) = owner.library_host.take() {
             host.retire().await;
         }
@@ -630,8 +652,19 @@ impl Service {
             pending_phase: owner.profile.pending.as_ref().map(|pending| pending.phase),
             issuing: owner.host.is_some(),
             protocols: owner.protocols.snapshot(),
+            auto_share_library: owner.automatic_library.is_some(),
+            direct_resources: owner.direct_resources,
             library_pending: library::pending(owner),
             library_status: library::status(owner),
+            recently_contacted: owner
+                .library_host
+                .as_ref()
+                .map_or(0, |h| h.recent_direct_contacts()),
+            reachable_through_peers: owner
+                .library_host
+                .as_ref()
+                .map_or(0, |h| h.reachable_neighbors()),
+            verified_libraries: library::verified(owner),
         };
         if let Some(pending) = &owner.profile.pending {
             view.can_cancel_pending = pending.phase == Phase::Preparing;
@@ -997,6 +1030,7 @@ pub(crate) fn routes() -> Router<AppState> {
                 bluefin_mesh_connect::protocol::DEVICE_CONTROL_MAX_BYTES,
             )),
         )
+        .route("/Bluefin/Connect/Storage", get(super::bluefin_mesh_accounts::managed_storage::membership))
         .route("/Bluefin/Connect/Devices/Code.png", get(code_image))
         .route(
             "/Bluefin/Connect/Devices/Scan",

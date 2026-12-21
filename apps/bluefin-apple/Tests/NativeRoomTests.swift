@@ -6,6 +6,47 @@ import XCTest
 #endif
 
 @MainActor final class NativeRoomTests: XCTestCase {
+    #if os(iOS) || os(tvOS)
+    func testRoomPolicyReadsTheSharedPreferenceBeforePlayback() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertTrue(RoomPolicy.useRooms(in: defaults, constrained: false))
+        XCTAssertFalse(RoomPolicy.useRooms(in: defaults, constrained: true))
+        for mode in ["off", "on", "auto"] {
+            #if os(tvOS)
+            defaults.set(try JSONEncoder().encode(["gpui_rooms": mode]), forKey: "bluefin.gpui.publicPreferences.v1")
+            #else
+            defaults.set(mode, forKey: "bluefin.sharedUI.bluefin.gpui.rooms")
+            #endif
+            XCTAssertEqual(RoomPolicy.useRooms(in: defaults, constrained: false), mode != "off")
+            XCTAssertEqual(RoomPolicy.useRooms(in: defaults, constrained: true), mode == "on")
+        }
+    }
+    #endif
+
+    func testStagedRoomsIncludeTunerReceiversAndAllSixReflectionMaps() throws {
+        // iOS keeps the staged folder. Xcode flattens the tvOS resources.
+        let geometry = Bundle.main.url(forResource: "furnishings", withExtension: "bin",
+                                       subdirectory: "GPUIWeb/dist") ??
+                       Bundle.main.url(forResource: "furnishings", withExtension: "bin")
+        #if !BLUEFIN_GPUI_TV
+        try XCTSkipIf(geometry == nil, "Optional room player is not staged")
+        #endif
+        let directory = try XCTUnwrap(geometry).deletingLastPathComponent()
+        func header(_ name: String) throws -> Data {
+            let file = try FileHandle(forReadingFrom: directory.appendingPathComponent(name))
+            defer { try? file.close() }
+            return try XCTUnwrap(file.read(upToCount: 12))
+        }
+        XCTAssertEqual(try header("fixtures.bin").prefix(4), Data("BFL3".utf8))
+        for id in 0..<6 {
+            let bytes = try header("radiance-\(id).webp")
+            XCTAssertEqual(bytes.prefix(4), Data("RIFF".utf8))
+            XCTAssertEqual(bytes.suffix(4), Data("WEBP".utf8))
+        }
+    }
+
     func testSharedRequestAndTimelineBoundaryUsesTheActualContract() throws {
         let request = NativeRoomRequest.ready(RoomFixture.group, RoomFixture.occurrence, 42, "2026-11-28T12:00:00.000Z", false)
         let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any])

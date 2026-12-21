@@ -118,7 +118,7 @@ impl Channel {
         mut send: impl FnMut() -> Option<(Vec<u8>, u64)>,
         mut receive: impl FnMut(&[u8]) -> bool,
     ) {
-        let (mut rx, mut tx) = tokio::io::split(&mut self.0.stream);
+        let (mut rx, mut tx) = tokio::io::split(self.0.stream.io());
         let read = async {
             let mut buf = vec![0u8; MAX];
             let mut start = now_ms().unwrap_or(0);

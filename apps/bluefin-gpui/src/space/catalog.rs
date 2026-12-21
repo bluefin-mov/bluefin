@@ -1,19 +1,50 @@
-pub(crate) const TV_ORDER: [usize; 11] = [0, 10, 2, 5, 4, 1, 6, 7, 8, 3, 9];
-
+// Persisted IDs also travel on the watch-together wire. One selectable
+// entry per interior, with the original IDs retained for incoming links.
+pub(crate) const TV_ORDER: [usize; 5] = [0, 10, 2, 4, 1];
+pub(crate) const AUDIO_ORDER: [usize; 5] = [0, 3, 1, 2, 9];
 pub(crate) const TELEVISIONS: [&str; 11] = [
     "Den",
-    "Hi-Fi · Flat screen",
+    "Listening room",
     "Theater",
-    "Hi-Fi · Wide",
+    "Listening room",
     "Studio loft",
-    "Parlor · CRT",
-    "Den · Pioneer",
-    "Parlor · Console",
-    "Loft · Space age",
-    "Hi-Fi · Aurora",
+    "Den",
+    "Den",
+    "Den",
+    "Studio loft",
+    "Listening room",
     "Penthouse",
 ];
+pub(crate) const RADIOS: [&str; 10] = [
+    "Den",
+    "Parlor",
+    "Studio loft",
+    "Penthouse",
+    "Den",
+    "Studio loft",
+    "Den",
+    "Parlor",
+    "Studio loft",
+    "Listening room",
+];
 
+pub(crate) fn order(screen: bool) -> &'static [usize] {
+    if screen { &TV_ORDER } else { &AUDIO_ORDER }
+}
+
+pub(crate) fn canonical(screen: bool, kind: usize) -> usize {
+    let ids: &[usize] = if screen {
+        &[0, 1, 2, 1, 4, 0, 0, 0, 4, 1, 10]
+    } else {
+        &[0, 1, 2, 3, 0, 2, 0, 1, 2, 9]
+    };
+    ids.get(kind).copied().unwrap_or(0)
+}
+
+pub(crate) const RADIANCE: [&str; 6] = [
+    "radiance-0.webp", "radiance-1.webp", "radiance-2.webp",
+    "radiance-3.webp", "radiance-4.webp", "radiance-5.webp",
+];
 pub(crate) const PLATES: [&str; 6] = [
     "moon-print.webp",
     "parlor-360.webp",
@@ -30,8 +61,15 @@ pub(crate) fn television_room(kind: usize) -> usize {
     }
 }
 
+// Measured centres of the illuminated glass in the two Den captures.
+// Keep the same physical display aspect when the viewport changes.
+const fn tunr(cx: f32, cy: f32, width: f32) -> [f32; 4] {
+    let height = width / super::geometry::TUNR_ASPECT;
+    [cx - width * 0.5, cy - height * 0.5, width, height]
+}
+
 const SCREENS: [[f32; 4]; TELEVISIONS.len()] = [
-    [575., 351., 354., 199.],
+    tunr(735.5, 527.5, 356.),
     [532., 285., 536., 301.],
     [378., 221., 844., 475.],
     [532., 285., 536., 301.],
@@ -45,7 +83,7 @@ const SCREENS: [[f32; 4]; TELEVISIONS.len()] = [
 ];
 
 const UPRIGHT: [[f32; 4]; TELEVISIONS.len()] = [
-    [158., 769., 388., 218.],
+    tunr(335., 961.5, 386.),
     [111., 696., 587., 331.],
     [66., 747., 678., 382.],
     [111., 696., 587., 331.],

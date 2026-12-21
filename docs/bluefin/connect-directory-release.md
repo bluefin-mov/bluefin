@@ -1,6 +1,10 @@
-# Ship the shared Connect directory
+# Optional Connect directory for managed deployments
 
-A release contains one trusted directory descriptor for Apple, Android, desktop, and browser clients. The descriptor contains a server endpoint, certificate pin, service, and approved relay routes. It contains no invitation, account, session, or device enrollment secret. A short code never supplies a new trust anchor.
+Standard Bluefin releases leave the directory asset empty. Device pairing
+uses the private code, QR or invitation link described in the
+[connection lifecycle](connection-lifecycle.md). No shared directory is needed.
+Do not distribute a personal library address as a default. The following
+procedure applies only to a deployment that explicitly provisions a directory.
 
 ## Prepare the release artifact
 
@@ -27,7 +31,7 @@ Read the validated file into the `BLUEFIN_CONNECT_DIRECTORY_JSON` environment va
 
 The native `meshConnectDirectoryDefault` operation exposes this compiled value to platform adapters. Browser adapters use the same shared configuration. Explicit deployment configuration remains validated and pinned through the normal typed admission path. No runtime HTTPS discovery is necessary for a shipped client to use its short-code directory.
 
-An absent or empty compiled value returns `None` for development and isolated tests. Invalid nonempty configuration returns an error. The shipping workflow must require a populated, validated descriptor for every supported client; QR fallback alone does not qualify the general short-code release.
+An absent or empty compiled value returns `None` for development and isolated tests. Invalid nonempty configuration returns an error. A managed release that advertises directory lookup must require a populated, validated descriptor for every supported client; QR fallback alone does not qualify the general short-code release.
 
 ## Verify and rotate
 
@@ -36,29 +40,12 @@ Verify a fresh installation publishes an eight-symbol code without an existing l
 A directory identity rotation is a release change. Obtain and review a new descriptor through an authenticated deployment export or the configured HTTPS origin, retain its new hash, and rebuild all client cores. Keep the preceding directory available while supported installed versions still pin it. Retain the preceding packages and descriptor together for rollback; clients must not silently replace their pins from a runtime response.
 
 
-## Maintained default for future builds
+## Keep the deployment separate
 
-The reviewed canonical public descriptor is committed at
-crates/mesh-connect/release/connect-directory.json. ConnectDirectory::compiled
-includes this file in all maintained Rust cores, so fresh Apple, Android, browser,
-TV browser, and desktop builds inherit the release directory without local
-environment or runtime configuration. Cargo tracks changes to the included asset.
-
-After obtaining a new authenticated deployment export, produce a fresh canonical
-file with the helper, review its public identity and approved relay routes, then
-copy those exact bytes into the release asset and commit it. Retain the helper
-hash and deployment receipt. The asset must contain no direct IPs or personal or
-account data. The same release commit is the input for every platform.
-
-BLUEFIN_CONNECT_DIRECTORY_JSON remains an explicit build override. An invalid
-override fails instead of falling back to the committed authority; an explicitly
-empty override is reserved for deliberately unconfigured development fixtures.
-An empty committed asset is also only a development placeholder. Neither may be
-used to qualify a shipping build. Before packaging, run the helper against the
-nonempty committed asset and require its canonical output hash to equal the
-committed file hash. Verify default discovery in fresh clients with the override
-absent, then record that asset hash with each signed package.
-
+Pass the validated descriptor as a build override only to participating
+instances. Keep the default release asset empty. The static site ignores
+local build overrides and excludes operator directory data from its source
+archive. Keep the device pairing and library approval flows separate.
 
 ## Verify the deployed pin before packaging
 

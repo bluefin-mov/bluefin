@@ -12,6 +12,11 @@ node tests/static-browser.mjs /tmp/bluefin-static
 node tests/graphics-backends.mjs /tmp/bluefin-static
 node tests/startup-recovery.mjs /tmp/bluefin-static
 node tests/tab-return.mjs /tmp/bluefin-static
+node --test tests/library-cards.test.mjs tests/library-access.test.mjs
+node tests/library-access-browser.mjs chromium /tmp/bluefin-static/assets/*
+node tests/library-access-browser.mjs webkit /tmp/bluefin-static/assets/*
+node tests/library-cards-browser.mjs chromium /tmp/bluefin-static/assets/*
+node tests/library-cards-browser.mjs webkit /tmp/bluefin-static/assets/*
 ```
 
 The integration test requires Playwright and Chromium. It intercepts the official
@@ -23,6 +28,15 @@ to a disposable local WebM clip to check playback, dock the video, scroll Home
 and tap the fixed toolbar. The preview must stay aligned with the floating
 controls and keep the same paused decoder throughout the scroll.
 
+For the camera motion check on a Linux host with Vulkan and WebGPU, set
+`BLUEFIN_TEST_ROOM_FRAMES=1` alongside `BLUEFIN_TEST_WEBM` for the static
+browser test. Supply a disposable clip long enough to keep playing during
+room setup and 5.6 seconds of zooming, for example 50 seconds at 6 fps.
+This check uses a 390 × 844 canvas at device scale 1 and counts copies from
+the video into GPU textures against presented video frame callbacks. It
+allows two frames at the sampling boundaries. Keep the standard test for
+high-density layout coverage.
+
 The static player uses passkeys exclusively and has no dependency on Apple
 signing or an Apple account. Packaging drops WebAssembly debug names and
 producer metadata and verifies the compressed player. Compare the byte
@@ -33,13 +47,40 @@ module on standard input and writes gzip to standard output. For example,
 a wrapper can run `libdeflate-gzip -12 -c`. Packaging checks the decoded
 bytes against the original module before writing the release.
 
+## Connect checks
+
+With Playwright and zxing-wasm installed, run these checks against a
+packaged site. Each uses disposable passkey profiles and the configured
+public relays. The nearby test substitutes the Bluetooth picker and
+characteristic read, then performs a real short-code connection.
+
+```sh
+node tests/standalone-connect.mjs /tmp/bluefin-static --photo
+node tests/standalone-connect.mjs /tmp/bluefin-static --image --screenshot
+node tests/standalone-connect.mjs /tmp/bluefin-static --image --resume
+node tests/standalone-connect.mjs /tmp/bluefin-static --short --decline
+node tests/standalone-connect.mjs /tmp/bluefin-static --nearby
+```
+
+A QR photo is read locally. The camera action uses the system photo
+picker. The site never opens a camera stream. Browsers with Web Bluetooth
+can read a six-character public locator from a nearby Apple mobile
+host after the user chooses the device. Both screens must still approve
+the comparison. Keep the comparison open until both sides have accepted.
+A suspended tab resumes saved work after it wakes.
+
 ## Incremental releases
 
 Set `BLUEFIN_PREVIOUS_WASM` to the previous public build’s
 `bluefin.wasm.bin` when building an update. The packager compares the
 decompressed modules, emits a compressed patch when it saves at least
 15%, and always ships the complete player for new installations and
-recovery. Run `node tests/atomic-update.mjs <previous-site> <new-site>`
+recovery. To support skipped upgrades, set `BLUEFIN_EARLIER_WASM` to a
+path-delimited list of earlier public binaries (eight bases total). Publish
+the entire output, including the integrity-checked recovery blocks. Only an
+interrupted transfer needs separate block requests.
+
+Run `node tests/atomic-update.mjs <previous-site> <new-site>`
 to check the upgrade, warm reload, and damaged patch fallback.
 
 Publish the index, manifest and versioned assets together. The app checks
@@ -85,11 +126,17 @@ Home-screen caches can keep the icon selected at installation.
 The browser follows changes to the system motion preference during a session.
 Rendering follows the browser’s animation callbacks. A visible canvas keeps
 the same device-pixel density during a gesture and at rest, subject to the
-device’s texture limits. GPUI prefers wgpu’s WebGPU backend in a secure
-context. It uses the browser’s preferred canvas format and power policy,
-with one storage buffer per shader stage and no optional device features.
-A rejected device request gets one fresh adapter with standard resolution
-limits. Bluefin validates the pipelines before attaching the window.
+device’s texture limits. GPUI requests hardware WebGPU in a secure context
+using the browser’s preferred canvas format and power policy. The same
+binding runs on the website, in packaged WebViews and in the portable
+desktop player. If the browser has no hardware adapter at the default
+feature level, Bluefin requests WebGPU compatibility mode. Both attempts
+share a startup deadline. The UI and 3D media rooms share the device.
+
+The normal WebGPU shader reads one vertex storage buffer. Restricted
+adapters can read a texture instead, still using WebGPU. A rejected device
+request gets one fresh adapter with standard resolution limits and texture
+instances. Bluefin validates the pipelines before attaching the window.
 A lost WebGPU device can be recreated on the same canvas with a fresh atlas.
 
 If WebGPU is unavailable, marked as software, or fails initialization, Bluefin
@@ -105,29 +152,81 @@ The graphics test uses a Chromium software adapter with controlled responses
 to exercise glass, startup, recovery and rotation. For hardware verification, check
 queue submissions and the adapter fallback flag on a real device.
 
+## Public starter library review
+
+This review covers only preloaded media on the hosted website. It does
+not grant distribution rights to private libraries or guarantee clearance
+in every territory. The web catalog filters reviewed records before
+building shelves. A saved preference cannot opt a feed back into the
+starter library. Recheck rights, terms, attribution and hosting before
+adding another source.
+
+- Films include [Big Buck Bunny](https://peach.blender.org/about/) and
+  [Sintel](https://durian.blender.org/sharing/) under CC BY 3.0 and
+  [Spring](https://studio.blender.org/projects/spring/pages/about/) under
+  CC BY 4.0. Preserve the production credits, original work and license
+  links. These licenses do not imply endorsement.
+- Music includes credited [Kevin MacLeod tracks](https://incompetech.com/music/royalty-free/faq.html)
+  marked CC BY 4.0. ccMixter listings open the publisher page only.
+- The US catalog includes two [Library of Congress](https://www.loc.gov/free-to-use/public-domain-films-from-the-national-film-registry/)
+  records, The Hitch-Hiker and The Great Train Robbery. The latter links
+  out. [LibriVox](https://librivox.org/pages/public-domain/) recordings
+  and [Project Gutenberg](https://www.gutenberg.org/policy/license.html)
+  public domain texts are limited to the US catalog. Keep full notices in
+  text copies. Use the mirror for reading and avoid fetching third-party
+  [Gutenberg covers](https://www.gutenberg.org/policy/linking.html).
+  A country selection cannot establish physical location or local rights.
+  The global web release excludes the US-only book covers and poster
+  even from its source download. Detail pages omit TMDB title artwork.
+- [Tears of Steel](https://mango.blender.org/about/) is a credited
+  Blender film under CC BY 3.0. Play the unmodified file from its host.
+- The [Storybooks Canada](https://www.storybookscanada.ca/downloads/)
+  selection pairs 29 English texts with corresponding narrations. Recheck
+  each work against the [audio licenses](https://github.com/global-asp/gsn-audio#license).
+  Text appears without illustrations. Keep the original source, contributors,
+  edition details and CC BY 3.0 or 4.0 link in the reader and player.
+- Science series include 25 ESO videos and 18 Hubblecast episodes. The ESO
+  reports also appear as video podcasts. Preserve each work’s full credits
+  and links under [ESO](https://www.eso.org/public/copyright/) and
+  [ESA/Hubble](https://esahubble.org/copyright/) terms. Use unedited
+  publisher files under CC BY 4.0. No endorsement or logo rights implied.
+- [Hacker Public Radio](https://hackerpublicradio.org/about.html) supplies
+  17 selected episodes. Its [feed](https://hackerpublicradio.org/hpr_mp3_rss.php)
+  specifies CC BY-SA 4.0. Show the author, publisher and license. Check new
+  episodes for exceptions. A public RSS address alone does not establish
+  redistribution rights. [Directory distribution](https://podcasters.apple.com/support/5108-how-apple-podcasts-distributes-your-shows-to-listeners)
+  can be disabled. External podcast searches require a separate click.
+- [The Indie Beat](https://tv.theindiebeat.fm/) publishes endpoints for
+  third-party players. Play from station hosts. The live stage can be off
+  air. [RetroStrange](https://live.retrostrange.com/) offers embedding and
+  is limited here to the US selection. Recheck before changing the playback
+  model or monetizing these placements. No recording, redistribution, ad
+  insertion or download grant is assumed. NASA, Europe by Satellite, DW,
+  France 24, BBC, Radio Paradise and [SomaFM](https://somafm.com/legal/tos.html)
+  open the stations’ websites.
+- Exclude arbitrary IPTV-org and Radio Browser streams, old podcast snapshots,
+  automatic Apple store listings and unreviewed Archive and DVIDS media.
+  See [Archive rights](https://archivesupport.zendesk.com/hc/en-us/articles/360014759692-Rights),
+  [EU terms](https://audiovisual.ec.europa.eu/en/conditions-of-use) and
+  [DVIDS restrictions](https://www.dvidshub.net/about/copyright).
+- Sports uses [OpenLigaDB](https://www.openligadb.de/en/license) under
+  [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The public
+  response retains the original match records and cites the source.
+  Do not fetch referenced logos. Volunteers supply the results and goal
+  timelines, which can be incomplete or delayed. Use official league pages
+  for other play logs and broadcast options. Exclude automated ESPN feeds
+  under the [provider terms](https://disneytermsofuse.com/english/).
+  No sports video rights are implied by data licenses.
+- Review date was 2026-12-21. Recheck new or changed files. See per-work
+  credits in [open-media.json](../assets/open-media.json) and [starter.rs](../src/starter.rs).
+- Explicit catalog searches, external links, personal files and authorized
+  connected services are separate from bundled media. The website does
+  not include any household's service configuration.
+
 ## Live TV
 
-Choose **Explore** for broadcaster regions and category rows, or **Expand**
-for a full-height guide. The suggested country comes first. **All channels**
-includes the other regions. Directory and category totals count distinct
-feeds before availability checks. The guide count reflects channels ready
-to view. Scroll down for more, swipe across the schedule to browse time,
-and tap **Now** to return without changing stations.
-
-Opening Live TV contacts the public directory and broadcasters directly.
-Bluefin checks up to four public streams at a time, following short HLS
-playlist chains and checking a small media prefix. It tries other published
-renditions of the same feed when available. A station can still go offline,
-use an unsupported codec, or restrict playback. Use Refresh to check again.
-Connected tuners retain their server's access controls and are not opened
-in the background. Guide data and captions depend on the broadcaster.
-
-Under **Explore → Options**, review and apply optional checks for HTTP
-listings, requested referring sites and player-specific listings. They
-start off. Each option covers its entire category. Bluefin only attempts
-HTTPS with its ordinary client identity. Hosts may see the viewer’s IP
-address and browser details. These options never send fabricated headers,
-downgrade transport or bypass the directory removal list.
+Add more Live TV through a linked library. Its permissions and tuner determine
+which stations, guide entries and recording controls are available.
 
 TV fills the available viewport. Tap to reveal or hide the controls.
 Playback controls fade while you watch. For videos with a duration, use
@@ -269,14 +368,36 @@ passkey controls are ready. If the old release has expired, the visible
 tab retries once when online. **Reopen Bluefin** returns to the current
 release if that retry fails. You may need to unlock your profile again.
 
-After unlocking the profile, the browser checks the size and SHA-256
-digest of a downloaded player or patch. Patched modules have a separate
-digest check before compilation. Cache Storage holds one verified player
+The sign-in page loads its controller modules in parallel. On a visible
+return visit it checks the size and SHA-256 digest of the local player.
+For an exact match it can load public bindings and compile the cached
+module in a temporary worker before the tap. A missing worker falls back
+to normal compilation. Downloads and updates still wait for the tap.
+Only a successful sign-in can instantiate the module or open the library.
+
+Downloads and patches also require size and SHA-256 checks. Patched
+modules have a separate digest check before compilation. Cache Storage holds one verified player
 and a separate set of public room assets keyed by name and verified by
 content digest. Every cache read is checked. No profiles, credentials or
 media enter these caches. Storage is optional.
 
-The download meter counts received bytes. After 12 seconds without data the
+For a returning library, the passkey screen stays up until the first
+verified Home rows arrive or the library returns an empty result. Browse
+now opens the public catalog during a slow reconnect. The regular Home
+renders the encrypted local snapshot after the library confirms access.
+Remembered profiles can reuse up to 96 encrypted images of at most 160 KiB
+each for one hour. Each image is bound to the account, connection, media ID
+and image variant. Temporary connections skip this store. A miss or failed
+decode uses the normal library request. Writes follow successful decoding
+and run independently of display. These images stay out of profile backups.
+
+The Home progress bar counts the three primary sections and recommendations,
+including sections that returned no matches. The speed measures response
+payloads on the active library connection, including artwork. No bandwidth
+probe or extra library request is required.
+
+The player meter counts completed bytes including recovered blocks. Speed
+counts only new response chunks. After 12 seconds without data the
 app retries once. Streaming compilation can fall back to buffered compilation
 before starting the app. Once started, the site waits for the GPUI canvas
 and keyboard input. A failed download can be retried in place. After a failed
@@ -291,28 +412,18 @@ restoration and missing pages under the packaged content security policy.
 
 ## Browse, availability and requests
 
-Home starts with recent activity and playable library titles. Explore shelves
-open the full paged catalogs for each medium. On unlock, Home shows an initial
-selection and requests current public topics and visible covers from enabled
-sources. Wikimedia and Apple can see the network address of these requests.
-The queries use public categories and storefront region, never library titles
-or playback history. Disable unwanted sources in Settings. New picks rotates
-topics. A failed refresh keeps the previous results in place.
+Home opens with the allowed starter items, device files and available
+linked libraries. Manage the public selection and content country under
+**Settings → Sources → Public libraries and live TV**. Country preferences
+change the catalog and do not override a provider’s rights checks.
 
-Explore browses public titles. My Library limits results to personal sources
-and followed podcasts. A film’s studio or a series’ original network is a
-browsing category. Open the title to check its current regional availability.
-
-Movies, TV Shows, Music and Podcasts load one page of public titles at a
-time from Wikipedia. Books and Audiobooks include store listings alongside
-the Internet Archive and playable or readable editions. Choosing a tab or
-a topic sends a fixed catalog query. Private filenames and server labels
-stay out of those queries. Public libraries can be disabled by source under
-**Settings → Sources → Public libraries and live TV**. Select a content
-country there to override the suggested market. When no country is saved,
-the hosted site asks its own edge for a two-letter country code as public
-browsing starts. The browser locale is the fallback. A country preference does not
-grant access or bypass territorial restrictions.
+In **Settings → Sources → Request website**, save the HTTPS base address
+of your own request service, including any path prefix. Use a service with
+TMDB-based movie and TV pages. Select a matching title and open its request
+link to sign in at the service. Bluefin stores the destination in the
+profile. Do not put secrets in the address. For in-app requests, use
+Connect to link a library configured with a compatible request service.
+Run any external programs on a machine you control.
 
 Open a title to check provider listings and comparison pages. An exact
 listing can be unavailable in the viewer’s region. A link marked Search
@@ -327,7 +438,7 @@ A library administrator can set up Seerr on desktop or the server-hosted
 dashboard under **Settings → Sources → Search & requests → Set up Seerr**.
 Configure any Radarr and Sonarr services separately in Seerr. Keep service
 credentials on the owning server. The public site and paired clients use
-that library's account grants. Select Request options on an eligible title,
+that library's account grants. Select Request from connected library on an eligible title,
 choose any required seasons, review the request and confirm to submit.
 
 Compatible browsers can save eligible publisher files and authorized files
@@ -341,17 +452,82 @@ On a standalone profile, typing filters the device library. Return or the
 labelled search control submits the term to the displayed public catalogs.
 A movie or person can open a Wikipedia article summary, attributed to its
 contributors under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
-The linked article identifies the source and the page image. Image rights
-vary by file. The credit links use Wikidata statements. Results depend on
-the English-language index and the available credits and artwork.
+The linked article identifies the contributors. The hosted search omits page
+images and TMDB artwork. Credit links use Wikidata statements. Country-specific
+comparison links go to the provider. Connected services may supply offers.
 
-Only the connected library can authorize private playback or issue a Seerr
-request. Public metadata has no such authority. The static browser can
-play supported podcast episodes from public HTTPS enclosures. Followed shows are stored in the profile. The web client can
-query gPodder when you explicitly search for publisher feeds in Podcasts.
-It accepts supported RSS hosts and checks audio hosts before playback. Some
-publishers limit browser access. Built-in shows also have reviewed snapshots.
-Downloads require a supported file picker and permission from the publisher.
+## Public library cards in the web player
+
+Open **More → Sources → Library cards** or **Settings → Sources → Library cards**.
+Add a service for each library you use. Search the US directory by branch, name,
+city or ZIP, or choose another country and enter a library name. Choose the
+service your library offers. For a website, use its public HTTPS homepage.
+Do not paste a private login link, card number, password or PIN.
+
+Search **Open Library** for public editions in the Internet Archive reader.
+Choose **Library of Congress** for early films, music, scanned books and
+newspapers. Search **Wellcome Collection** for public domain books. For
+another library, add **IIIF digital edition** with a compatible public
+domain manifest URL. **Save to My Library** keeps a title on its media shelf. Reopening
+a saved Library of Congress item checks the original record. Leaving its
+player saves the page or playback position. Zoom in to read a scan.
+
+Matched US libraries offer **More from this library** when other links are
+known. On Palace, choose **Library card options** for published registration
+links or **Browse catalog** to find books and availability. Use the title
+link to complete a hold or checkout with Palace. Other services have specific
+guidance and accept public title links. You can also use the following options.
+
+- Import a Libby tag’s Titles spreadsheet and review the list before saving.
+- Paste the official Kanopy embed code and choose **Open Kanopy player**.
+  Kanopy controls authentication and ticket use.
+- Select permitted Freegal downloads or BorrowBox MP3 transfers. Files stay
+  on the device. Delete borrowed files when the loan ends.
+- Browse compatible OPDS catalogs for samples and open access titles.
+  The built-in reader supports plain text and text from unencrypted EPUBs.
+  Audio and video support depends on the browser. For a synced OPDS loan,
+  Bluefin rechecks availability and expiry before opening a direct file.
+
+Sign in on the library or service website. It handles eligibility, borrowing,
+renewals, returns, holds and protected playback. Saving a link does not sign
+you in. Use **Track a loan, hold or pass** to enter a title and any deadline
+in your local time. Library cards shows the time left and lets you update a
+record after renewal. Calendar reminders omit the title and library. Calendar
+copies are independent and need updating when a deadline changes.
+
+For an **OPDS 2 bookshelf**, a library catalog or another digital service,
+choose **Sync or import a bookshelf**. Supply a complete JSON shelf export or
+a public catalog or authentication document URL on the saved origin. The
+catalog must advertise an OPDS shelf, and the browser must allow credentialed
+reads from this site. Check the preview before replacing imported items.
+Use **Update dates when I open this service** for automatic read-only
+updates of matching loans and holds. Review changes to the list with
+**Refresh saved bookshelf**. Your own entries stay on the list.
+No automatic requests go to a library on startup.
+
+Active titles appear on their media shelves. Select one to manage it at its
+source. Holds, pickups and elapsed deadlines remain in Library cards.
+Removing a record here does not change a library account. Entries use the
+current browser profile, including its encrypted backups. A temporary session
+keeps them in memory. Remove saved services before sharing an unlocked profile.
+
+The US directory uses the [IMLS FY 2024 survey](https://catalog.data.gov/dataset/public-libraries-survey-pls-fiscal-year-2024)
+and selected [Palace catalog links](https://catalog.thepalaceproject.org/).
+The directory downloads only when you search it. A listing cannot guarantee
+current service or access. See the directory generator for update instructions.
+
+## Personal files in the browser
+
+Use **Settings → Sources → Add media from this device** for compatible audio,
+video and UTF-8 plain text books up to 12 MiB for text. **Storage** shows
+site usage and estimated quota, retention settings, the download destination
+and local copy deletion. The default on a supported unlocked profile saves
+an encrypted local copy. Each file index and each 1 MiB block has its own
+authenticated encryption. The key is scoped to the unlocked profile. A
+user-selected external file is saved unencrypted. The browser can decline
+persistence, enforce its own quota or clear data. Keep original files.
+Browser copies do not follow a passkey to a different device. A closed
+browser cannot guarantee unattended downloads or continuous hosting.
 
 The profile stores up to 128 recent on-demand positions using item and
 parent identifiers. Files chosen in the browser use a fingerprint of sampled
@@ -364,14 +540,33 @@ chooses a different presentation mode.
 Upload the **contents** of the generated directory as Cloudflare Workers Static
 Assets. Use the custom domain `bluefin.mov`. The domain and scheme are part of
 the passkey identity. Local development is also allowed on localhost. Leave
-the admin feature disabled. The static files can run alone. For the hosted
-country hint, regional lookups and title artwork, deploy availability.mjs as an ES module
-alongside the assets, with asset precedence and no secrets or bindings.
-The handler accepts a country request, a movie or series ID for title artwork,
-or that ID and a country for availability. Rust validates the TMDB response
-as data. When artwork is available, Bluefin requests the matching title
-logo and backdrop directly from the TMDB image service. Missing logos fall
-back to the title in text. The page is never displayed or executed as HTML.
+the admin feature disabled. The static files can run alone. Keep `run_worker_first` false.
+Versioned assets are immutable for a year. The root document and update
+manifest revalidate. Preserve player verification and partial updates.
+
+Use `site/availability.mjs` for the coarse country suggestion, approved
+book editions and score rounds. The suggestion stays in the tab for 30 minutes.
+Never cache location at the edge. A public edition can be reused for a day
+by the reading browser, with a separate cache for the fixed upstream file.
+No media proxy, profile, credential or user query belongs in these caches.
+
+Deploy `site/league-cache.mjs` once as a private Worker without a route.
+Create `LeagueScores` via a `new_sqlite_classes` migration and bind `SCORES`
+in the public Worker to that class in the private script. Run
+`node --test tests/availability.test.mjs tests/league-cache.test.mjs`.
+Follow the [provider policy](https://openligadb.de/en/terms-of-use).
+Cache public matchdays by league in browser, edge and one SQLite object
+per league. The object coalesces cold reads and persists its retry deadline
+before upstream I/O. The Sports view checks active rounds every three minutes
+and stops on exit. Inactive rounds have up to six hours of cache time,
+shortened near kickoff. No scheduled job runs. Errors back off and old
+scores are labeled. Publisher links work independently of the score service.
+
+[Static asset requests](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/)
+are free. Worker invocations including misses, and [Durable Object usage](https://developers.cloudflare.com/durable-objects/platform/pricing/),
+have daily limits. Edge hits inside a Worker still count as Worker invocations.
+Check actual usage before increasing refresh frequency.
+
 Preserve the headers file and the paths under assets. The media service worker
 executes in the browser. It needs the root scope on a dedicated HTTPS origin.
 
@@ -395,7 +590,7 @@ The build rejects any file above the 25 MiB asset limit.
   Settings and connections stay in memory. A temporary session cannot
   open or replace a saved profile. If your existing profile needs PRF,
   choose the original passkey and a compatible provider.
-- There is no password sign-in, hosted account or recovery service.
+- There is no password sign-in or central Bluefin account database.
   Save a recovery file before clearing site data. A lost passkey cannot
   be replaced by a recovery file.
 - The origin holds the credential ID, random salt,
@@ -405,7 +600,7 @@ The build rejects any file above the 25 MiB asset limit.
 - Reload or choose Settings → Lock Bluefin to lock the profile again.
   This locks this browser tab. Connect device keys, library authorization,
   media grants and their storage follow the existing Connect protocol.
-  A local passkey does not grant any access to a private library.
+  A passkey can restore only access previously issued by that library.
 - There is no Bluefin tracking service. Hosting infrastructure receives file
   requests and network metadata. Opening Connect can contact configured
   relays. Enabling catalogs, searching or playing content can contact media
@@ -419,6 +614,7 @@ The build rejects any file above the 25 MiB asset limit.
 ## Back up a browser profile
 
 In Connect, open **Profile recovery** and choose **Save encrypted backup**.
+New backups use the .bf extension. Older .bluefin backups still import.
 Save the latest file somewhere private outside browser storage. Repeat after
 changes. **Protect against automatic cleanup** requests persistent storage
 where supported. Explicitly deleting site data still removes the local copy.
@@ -438,6 +634,14 @@ and discard out-of-date backups, which can contain older sharing decisions.
 
 ## Checking the hosted app
 
+The approved iroh relay identities use fully qualified DNS names with a
+final dot. When connecting to those hosts, the browser adapter removes
+that dot for the HTTPS ping and secure WebSocket. The invitation, relay
+policy and TLS verification are unchanged. Run
+`node tests/webkit-relay.mjs --live` to verify reciprocal enrollment
+with two isolated WebKit profiles through the deployed module. This
+opt-in test contacts the public site and the approved relays.
+
 After unlocking, open **bluefin Connect** from Home. Either browser can
 tap the fin on **Invite a device**. Set the expiry before creating the
 invitation. It defaults to 30 minutes and accepts 30 seconds through 24
@@ -453,28 +657,51 @@ approve. Each host authorizes its own grant. Open Connect to review devices,
 change outgoing shares or remove a link. Independent library permissions
 remain under the control of their issuing library.
 
-- **Short code**. Type or paste the eight characters on the other screen and
-  select **Connect**. Keep Connect open and online on both devices. Only
-  choose **They match** if the second set of characters matches on both
-  screens. The short code locates a temporary iroh listener. Both approvals
-  are required to deliver the invitation over that specific connection.
+- Choose **Copy** to copy the private single-use invitation. In Bluefin
+  choose **Paste** then **Connect**. The browser shows the six characters
+  from the invitation and submits the private link. Editing the code clears
+  that link. Choose **Copy six characters only** to copy the public locator.
+- Enter the six letters or numbers, or paste the code
+  with or without the dash. Select **Connect**. Only choose **They match**
+  if the comparison matches on both screens. The code is a public locator.
+- **Private link and legacy code**. Use a private link on a single phone.
+  The browser saves the accepted request in the local profile and retries
+  while both devices are reachable. A previously issued long private code
+  can still be pasted. **Check connection** wakes the saved request.
+  **Cancel saved code** clears an unresolved lookup. **Cancel request**
+  stops an unconfirmed invitation and returns to an empty code field.
+  Closing Connect keeps a saved request available for automatic retry.
+  Once confirmation has started, Bluefin keeps the receipt so both
+  devices can recover the same result.
 - **Image**. Use **Save QR** to download the PNG. Select **Open QR image or invitation file**
   on the other browser, choose the image, then select **Connect**. You can
   also drop or paste an image. The browser reads the image locally.
-- **File**. Expand **Invitation link and longer code**, then choose **Save
+- **File**. Expand **Private link and legacy code**, then choose **Save
   invitation file**. The recipient opens the text file in Connect and reviews
   the link before connecting. The file expires with the original invitation.
-- **Private invitation**. Use **Copy link**, or expand **Invitation link and
-  longer code** to select the link or copy the 26-character code. These and
+- **Private invitation**. Use **Copy link** to send the complete private invitation. These and
   the QR image can authorize a link. Keep them out of logs, reports and
   public screenshots. Use **Stop sharing** to withdraw an open invitation.
 
 A complete invitation can be saved while its issuer is offline. Unlock
 the same profiles before expiry so the devices can exchange receipts.
 After approval each new library session connects directly to its host.
-A device link alone grants no library access. The encrypted Connect stores
-belong to the browser profile. A synced passkey alone cannot recover a
-different browser's private grants.
+Connect asks before sharing by default. You can share with a linked device
+later, or enable **Share library automatically** for the selected library on
+this installation. This offers the library to existing and new links.
+Turning off automatic sharing keeps existing grants. Use **Stop sharing**
+to withdraw a grant. A trusted library host can also use a verified introduction
+through a paired peer when the owner enables network sharing. Introductions
+do not copy the owner's contact list or create another trusted introducer.
+
+**Use existing passkey** can restore a previously saved library from a reachable
+host. A persistent profile uses a second WebAuthn PRF result to encrypt its
+approved library session and derive separate discovery and authentication keys.
+The library stores the sealed session, a listener key and a verifier locally.
+A fresh browser uses its own device identity and does not inherit outgoing
+sharing rules. Revoking the library session invalidates its sealed copy.
+Recovery requires the same passkey, a compatible provider and the original
+web origin. Keep a profile backup to recover settings and device links.
 
 The [navigation inventory](../NAVIGATION.md) maps shared screens and actions.
 Set `BLUEFIN_QA_ROOMS=1` to test touch panning, cancellation, pinch zoom,
@@ -495,9 +722,38 @@ test logs. Run each case independently.
 
 | Flags | What the test exercises |
 | --- | --- |
-| `--short --type --continuous` | Type the eight characters without first reloading and confirm the match on both screens. |
+| `--short --type --continuous` | Type the six characters without first reloading and confirm the match on both screens. |
 | `--short --clipboard` | Use Chromium's in-memory clipboard on headless Linux. |
 | `--short --decline` | Declining on either screen prevents linking. |
 | `--image` | Download and decode the PNG, reject an invalid file, import the PNG and confirm. |
-| `--manual` or `--paste` | Type the longer code or paste an invitation link. |
+| `--manual --restart-recipient` | Close both profiles, restore the request on Home and verify reciprocal delivery without re-entry. |
+| `--manual` or `--paste` | Paste the longer code or an invitation link. |
+| `--paste --clipboard --continuous --replace-saved` | Restore a request with its issuer offline, cancel during a check, reload and pair with a different issuer. Set `BLUEFIN_UPGRADE_SITE` to a second build directory to exercise an upgrade. |
 | `--resume` | Save the request, reopen the original profile and finish linking from Home. |
+
+### Update and delivery checks
+
+The browser requests a patch only for a matching, verified player. The
+build aligns similar code and predicts renumbered Wasm call operands.
+Sparse byte corrections cover every remaining difference. Test the encoder
+and browser decoder together with `node tests/player-delta.mjs`. The final
+size and digest must match the full release before any patched code runs.
+
+Only release JavaScript and CSS opt into HTTP compression. Check with
+`Accept-Encoding: br, gzip` that those assets remain immutable and decode
+to the original files. Keep `no-transform` on HTML (including missing
+routes), the media worker, policy and binary downloads.
+
+The first Home rendering and visible art take priority. Once settled, the
+library reads one tab at a time, reusing any in-flight page when opened.
+Only first pages are prepared. Programme windows, playback and search are
+never started speculatively. Leaving a folder retains recent landing pages.
+A refresh or changed account retires the tab reads.
+
+Foreground pages share one elapsed-time tick. Unknown-length responses use
+an indeterminate bar. The audio and video notice appears after 800 ms of
+waiting and samples once per second until playback resumes or stops. It
+shows the contiguous buffer ahead of the playhead against a three-second
+window. This display never delays playback or changes the decoder settings.
+Mesh and managed stream rates come from existing payloads. When a browser
+only exposes time ranges, the fallback reports seconds buffered per second.

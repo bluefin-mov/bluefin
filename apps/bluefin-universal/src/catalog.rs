@@ -1,6 +1,6 @@
 //! Account-owned catalog queries shared by the canvas and semantic browser UI.
 use crate::protocol::{self, Item, Result, Session};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub const PAGE_SIZE: usize = 60;
@@ -109,7 +109,8 @@ impl Request {
                     ("UserId", user.to_string()),
                     (
                         "Fields",
-                        "Overview,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload".into(),
+                        "Overview,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload"
+                            .into(),
                     ),
                 ],
                 canonical_season: (item.kind == "Season").then_some(item.id),
@@ -271,6 +272,18 @@ pub fn search_requests(user: Uuid, term: &str, filters: &SearchFilters) -> Vec<(
                 request
                     .query
                     .retain(|(key, _)| !matches!(*key, "IncludeItemTypes" | "ParentId"));
+                if lane == Lane::Programs {
+                    request
+                        .query
+                        .push(("MinEndDate", chrono::Utc::now().to_rfc3339()));
+                    request.query.push(("SortBy", "StartDate".into()));
+                    request.query.push(("SortOrder", "Ascending".into()));
+                    if let Some((_, fields)) =
+                        request.query.iter_mut().find(|(key, _)| *key == "Fields")
+                    {
+                        fields.push_str(",ChannelInfo,Genres");
+                    }
+                }
             } else {
                 if let Some(studio) = filters.studio {
                     request.query.push(("StudioIds", studio.to_string()));
@@ -332,6 +345,11 @@ pub async fn search(
 }
 fn access_denied(error: &str) -> bool {
     error.starts_with("Account access denied")
+        || matches!(
+            error,
+            "The NAS did not authorize this request."
+                | "This account does not have permission for this action."
+        )
 }
 fn missing(error: &str) -> bool {
     matches!(
@@ -528,12 +546,53 @@ async fn recommendations(session: &Session) -> Result<(Vec<Shelf>, Option<u64>)>
     }
 }
 pub async fn home(session: &Session) -> Result<Home> {
+    home_with_progress(session, |_, _| {}).await
+}
+
+/// Deliver completed sections without waiting for the recommendation service.
+/// The final response retains the canonical order, regardless of response time.
+pub async fn home_with_progress(session: &Session, ready: impl Fn(&str, &[Item])) -> Result<Home> {
+    async fn section(
+        session: &Session,
+        path: &str,
+        query: &[(&str, String)],
+        title: &str,
+        ready: &impl Fn(&str, &[Item]),
+    ) -> Result<Vec<Item>> {
+        let read = || async {
+            protocol::items(
+                protocol::request(&session.base, &session.token, "GET", path, query, None).await?,
+            )
+        };
+        let result = read().await;
+        // A slow section used to disappear for the whole session if any
+        // other request succeeded. Retry just that read, never a refusal.
+        #[cfg(target_arch = "wasm32")]
+        let result = if crate::mesh::is_mesh(&session.token)
+            && result
+                .as_ref()
+                .is_err_and(|e| !access_denied(e) && !missing(e))
+        {
+            n0_future::time::sleep(std::time::Duration::from_millis(800)).await;
+            read().await
+        } else {
+            result
+        };
+        // Even a section with no matches has finished. A retry belongs
+        // to the same section and must not advance the count twice.
+        if result.as_ref().is_err_and(|e| access_denied(e)) {
+            return result;
+        }
+        ready(title, result.as_deref().unwrap_or(&[]));
+        result
+    }
     let user = session.user.to_string();
     let query = [
         ("Limit", "18".into()),
         (
             "Fields",
-            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload".into(),
+            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload"
+                .into(),
         ),
     ];
     let resume_path = format!("Users/{user}/Items/Resume");
@@ -543,43 +602,37 @@ pub async fn home(session: &Session) -> Result<Home> {
         ("Limit", "18".into()),
         (
             "Fields",
-            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload".into(),
+            "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload"
+                .into(),
         ),
     ];
-    let (resume, next, latest, recommendations) = futures_util::join!(
-        protocol::request(
-            &session.base,
-            &session.token,
-            "GET",
-            &resume_path,
-            &query,
-            None
-        ),
-        protocol::request(
-            &session.base,
-            &session.token,
-            "GET",
-            "Shows/NextUp",
-            &next_query,
-            None
-        ),
-        protocol::request(
-            &session.base,
-            &session.token,
-            "GET",
-            &latest_path,
-            &query,
-            None
-        ),
-        recommendations(session)
-    );
+    let resume = section(session, &resume_path, &query, "Continue watching", &ready);
+    let next = section(session, "Shows/NextUp", &next_query, "Up next", &ready);
+    let latest = section(session, &latest_path, &query, "Recently added", &ready);
+    let suggestions = recommendations(session);
+    // The browser already has a warm authenticated connection from Users/Me.
+    // Use it for the first visible shelf. Bound concurrent relay handshakes
+    // and let the other reads reuse these connections.
+    let (resume, next, latest, recommendations) =
+        if cfg!(target_arch = "wasm32") && crate::mesh::is_mesh(&session.token) {
+            let resume = resume.await;
+            if let Err(e) = &resume
+                && access_denied(e)
+            {
+                return Err(e.clone());
+            }
+            let (next, latest) = futures_util::join!(next, latest);
+            (resume, next, latest, suggestions.await)
+        } else {
+            futures_util::join!(resume, next, latest, suggestions)
+        };
     let mut result = Home::default();
     for (title, value) in [
         ("Continue watching", resume),
         ("Up next", next),
         ("Recently added", latest),
     ] {
-        match value.and_then(protocol::items) {
+        match value {
             Ok(items) => result.shelves.push(Shelf {
                 title: title.into(),
                 items,
@@ -610,8 +663,61 @@ pub async fn home(session: &Session) -> Result<Home> {
         .cloned();
     Ok(result)
 }
+fn upcoming_program(item: &Item, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let instant = |value: &Option<String>| {
+        value
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+    };
+    matches!(item.kind.as_str(), "Program" | "LiveTvProgram")
+        && !item.id.is_nil()
+        && item
+            .channel_id
+            .is_some_and(|id| !id.is_nil() && id != item.id)
+        && !item.name.trim().is_empty()
+        && matches!((instant(&item.start_date),instant(&item.end_date)), (Some(a),Some(b)) if a<b && b>now)
+}
+
+// A broadcast is an airing, not a station. Several games can use the same
+// station. Preserve the program ID for the DVR and the channel ID for tuning.
+fn broadcast(entry: &Value) -> Option<Item> {
+    let id = |key: &str| Uuid::parse_str(entry[key].as_str()?).ok();
+    let field = |key: &str| {
+        entry[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.chars().take(512).collect::<String>())
+    };
+    Some(Item {
+        id: id("item_id")?,
+        channel_id: Some(id("channel_id")?),
+        name: field("native_title")
+            .or_else(|| field("title"))
+            .or_else(|| {
+                entry["event"]["name"]
+                    .as_str()
+                    .map(|s| s.chars().take(512).collect())
+            })?,
+        kind: "Program".into(),
+        start_date: field("native_start").or_else(|| field("start")),
+        end_date: field("native_end").or_else(|| field("end")),
+        channel_name: field("channel_name"),
+        is_sports: Some(true),
+        ..Default::default()
+    })
+}
+
 pub async fn sports(session: &Session) -> Result<Page> {
-    let result = protocol::request(
+    sports_at(session, None).await
+}
+
+/// A game's guide window is independent of the first page of Sports.
+pub async fn sports_at(
+    session: &Session,
+    at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Page> {
+    let now = chrono::Utc::now();
+    let feed = protocol::request(
         &session.base,
         &session.token,
         "GET",
@@ -620,59 +726,79 @@ pub async fn sports(session: &Session) -> Result<Page> {
         None,
     )
     .await;
-    match result {
-        Err(error) if missing(&error) => {
-            page(
-                session,
-                &Request {
-                    canonical_season: None,
-                    path: "LiveTv/Programs".into(),
-                    query: vec![
-                        ("UserId", session.user.to_string()),
-                        ("IsSports", "true".into()),
-                    ],
-                },
-                0,
-            )
-            .await
-        }
-        Err(error) => Err(error),
-        Ok(value) => {
-            let mut items = vec![];
-            for entry in ["games", "local_broadcasts"]
-                .into_iter()
-                .flat_map(|key| value[key].as_array().into_iter().flatten())
-                .take(200)
+    let feed = match feed {
+        Ok(v) => Some(v),
+        Err(error) if access_denied(&error) => return Err(error),
+        Err(_) => None,
+    };
+    // The guide includes episode titles (often the team names) and can page
+    // beyond the Sports home window. Always keep the viewer on the request.
+    let mut req = Request {
+        path: "LiveTv/Programs".into(),
+        canonical_season: None,
+        query: vec![
+            ("UserId", session.user.to_string()),
+            ("IsSports", "true".into()),
+            ("MinEndDate", at.unwrap_or(now).max(now).to_rfc3339()),
+            ("SortBy", "StartDate".into()),
+            ("SortOrder", "Ascending".into()),
+            ("Fields", "ChannelInfo,Overview,Genres".into()),
+        ],
+    };
+    if let Some(at) = at {
+        req.query.push((
+            "MinStartDate",
+            (at - chrono::Duration::hours(1)).to_rfc3339(),
+        ));
+        req.query.push((
+            "MaxStartDate",
+            (at + chrono::Duration::seconds(1)).to_rfc3339(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    let mut start = 0;
+    for _ in 0..8 {
+        let part = match page(session, &req, start).await {
+            Ok(p) => p,
+            Err(error) if access_denied(&error) || feed.is_none() => return Err(error),
+            Err(_) => break,
+        };
+        let more = part.more();
+        let previous = seen.len();
+        start = part.next;
+        for mut item in part.items {
+            if item.is_sports != Some(false) && upcoming_program(&item, now) && seen.insert(item.id)
             {
-                let Some(channel) = entry["channel_id"]
-                    .as_str()
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .filter(|id| !id.is_nil())
-                else {
-                    continue;
-                };
-                let name = entry["event"]["name"]
-                    .as_str()
-                    .or(entry["title"].as_str())
-                    .unwrap_or("Sports broadcast");
-                if !items.iter().any(|item: &Item| item.id == channel) {
-                    items.push(Item {
-                        id: channel,
-                        kind: "TvChannel".into(),
-                        name: name.chars().take(512).collect(),
-                        ..Default::default()
-                    });
-                }
+                item.is_sports = Some(true);
+                items.push(item);
             }
-            let total = items.len();
-            Ok(Page {
-                items,
-                next: total,
-                total,
-            })
+        }
+        if !more || previous == seen.len() {
+            break;
         }
     }
+    if let Some(v) = feed.filter(|v| v["schema"] == 1 && v["presentation_only"] == true) {
+        for entry in ["games", "local_broadcasts"]
+            .into_iter()
+            .flat_map(|key| v[key].as_array().into_iter().flatten())
+            .take(400)
+        {
+            if let Some(item) = broadcast(entry) {
+                if upcoming_program(&item, now) && seen.insert(item.id) {
+                    items.push(item);
+                }
+            }
+        }
+    }
+    let total = items.len();
+    Ok(Page {
+        items,
+        next: total,
+        total,
+    })
 }
+
 pub async fn record_search(
     session: &Session,
     generation: u64,
@@ -709,6 +835,28 @@ pub async fn record_search(
 mod tests {
     use super::*;
     #[test]
+    fn sports_airings_keep_separate_programs_on_one_channel() {
+        let now = chrono::Utc::now();
+        let row = |n| {
+            serde_json::json!({"item_id":Uuid::from_u128(n).to_string(),"channel_id":Uuid::from_u128(8).to_string(),
+            "native_title":"Cup final","channel_name":"Arena","native_start":now.to_rfc3339(),
+            "native_end":(now+chrono::Duration::hours(1)).to_rfc3339()})
+        };
+        let first = broadcast(&row(1)).unwrap();
+        let next = broadcast(&row(2)).unwrap();
+        assert_ne!(first.id, next.id);
+        assert_eq!(first.channel_id, next.channel_id);
+        assert_eq!(first.channel_name.as_deref(), Some("Arena"));
+        assert!(upcoming_program(&first, now));
+        assert!(!upcoming_program(&first, now + chrono::Duration::hours(1)));
+        assert!(!upcoming_program(&broadcast(&row(8)).unwrap(), now));
+        let mut bad = row(3);
+        bad["native_start"] = Value::Null;
+        assert!(!upcoming_program(&broadcast(&bad).unwrap(), now));
+        bad["channel_id"] = Value::Null;
+        assert!(broadcast(&bad).is_none());
+    }
+    #[test]
     fn scopes_and_facets_are_applied_to_every_server_page() {
         let user = Uuid::from_u128(1);
         let studio = Uuid::from_u128(2);
@@ -739,11 +887,13 @@ mod tests {
             broad.iter().map(|(lane, _)| *lane).collect::<Vec<_>>(),
             [Lane::Library, Lane::Artists, Lane::Programs, Lane::Channels]
         );
-        assert!(!broad[0]
-            .1
-            .query
-            .iter()
-            .any(|(key, _)| *key == "IncludeItemTypes"));
+        assert!(
+            !broad[0]
+                .1
+                .query
+                .iter()
+                .any(|(key, _)| *key == "IncludeItemTypes")
+        );
     }
     #[test]
     fn artist_navigation_uses_credits_and_preserves_them_across_pages() {
@@ -814,11 +964,13 @@ mod http_tests {
                         .unwrap()
                         .unwrap();
                     assert!(second.url().starts_with("/Movies/Recommendations?"));
-                    assert!(second
-                        .headers()
-                        .iter()
-                        .any(|header| header.field.equiv("Authorization")
-                            && header.value.as_str().contains(r#"Token="catalog-test""#)));
+                    assert!(
+                        second
+                            .headers()
+                            .iter()
+                            .any(|header| header.field.equiv("Authorization")
+                                && header.value.as_str().contains(r#"Token="catalog-test""#))
+                    );
                     second
                         .respond(tiny_http::Response::from_string("[]"))
                         .unwrap();

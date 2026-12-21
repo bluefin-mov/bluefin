@@ -24,6 +24,7 @@ const FLOATING: &str = "picture-in-picture";
 
 pub(crate) fn inline_only(video: &HtmlVideoElement) {
     let _ = video.remove_attribute(PIP);
+    let _ = video.remove_attribute("autopictureinpicture");
     let _ = video.set_attribute(DISABLE_PIP, "");
 }
 
@@ -105,10 +106,17 @@ pub(crate) fn pip_event(video: &HtmlVideoElement, kind: &str) {
         }
         _ => return,
     }
-    if video.has_attribute(PIP) {
+    if video.has_attribute(PIP)
+        && video.ready_state() >= 2
+        && video.video_width() > 0
+        && video.video_height() > 0
+        && !video.ended()
+        && video.error().is_none()
+    {
         let _ = video.set_attribute(PIP, "active");
         return;
     }
+    inline_only(video);
     // Some hosts ignore disablepictureinpicture. Dismiss only this
     // element's unsolicited presentation, without pausing or reloading it.
     if mode(video).as_deref() == Some(FLOATING)

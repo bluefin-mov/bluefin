@@ -75,6 +75,7 @@ pub struct Viewer {
     pub user_id: Uuid,
     pub administrator: bool,
     session_authorization: Option<reqwest::header::HeaderValue>,
+    linked_device: bool,
 }
 
 impl Viewer {
@@ -83,6 +84,16 @@ impl Viewer {
             user_id,
             administrator,
             session_authorization: None,
+            linked_device: false,
+        }
+    }
+
+    /// The authenticated transport verified a device-bound library session.
+    /// Its bearer must never leave the transport.
+    pub fn linked(user_id: Uuid, administrator: bool) -> Self {
+        Self {
+            linked_device: true,
+            ..Self::new(user_id, administrator)
         }
     }
 
@@ -107,6 +118,7 @@ impl Viewer {
 #[derive(Clone)]
 struct Ticket {
     owner: Uuid,
+    linked_device: bool,
     audience: Audience,
     revision: u64,
     created: Instant,
@@ -129,6 +141,7 @@ enum TicketState {
 pub struct DiscoveryService {
     path: PathBuf,
     config: RwLock<StoredSettings>,
+    linked: Option<StoredSettings>,
     saves: Mutex<()>,
     tickets: Mutex<HashMap<Uuid, Ticket>>,
     submissions: Mutex<()>,
@@ -164,6 +177,12 @@ impl DiscoveryService {
         Ok(Arc::new(Self {
             path: path.to_owned(),
             config: RwLock::new(config::load(path)?),
+            // A session-only adapter cannot accept a device bearer. A second
+            // explicitly configured, mapped provider may serve linked devices.
+            // Failure to read it must not disable the ordinary catalog.
+            linked: config::load(&path.with_file_name("bluefin-linked-discovery.json"))
+                .ok()
+                .filter(|c| c.enabled && !c.session_catalog && c.api_key.is_some()),
             saves: Mutex::new(()),
             tickets: Mutex::new(HashMap::new()),
             submissions: Mutex::new(()),
@@ -213,24 +232,49 @@ impl DiscoveryService {
         .map_err(|_| Error::Storage)?
     }
 
-    fn grant(
-        config: &StoredSettings,
+    fn grant<'a>(
+        &'a self,
+        config: &'a StoredSettings,
         viewer: &Viewer,
         audience: Audience,
         request: bool,
-    ) -> Result<ViewerGrant> {
+    ) -> Result<(&'a StoredSettings, ViewerGrant)> {
         if !config.enabled || (audience == Audience::Client && !config.expose_to_clients) {
             return Err(Error::Unavailable);
         }
-        if config.session_catalog && viewer.session_authorization.is_none() {
-            return Err(Error::Forbidden);
-        }
-        config
+        let allowed =
+            |g: &&ViewerGrant| g.user_id == viewer.user_id && g.search && (!request || g.requests);
+        let mut grant = config
             .viewers
             .iter()
-            .find(|g| g.user_id == viewer.user_id && g.search && (!request || g.requests))
+            .find(allowed)
             .cloned()
-            .ok_or(Error::Forbidden)
+            .ok_or(Error::Forbidden)?;
+        if !config.session_catalog || viewer.session_authorization.is_some() {
+            return Ok((config, grant));
+        }
+        if !viewer.linked_device {
+            return Err(Error::Forbidden);
+        }
+        // Both viewer grants must agree. Never inherit another user's API
+        // identity or elevate search access to requests. A settings change
+        // invalidates the auxiliary mapping until it has been reconciled.
+        let linked = self
+            .linked
+            .as_ref()
+            .filter(|c| {
+                c.revision == config.revision
+                    && (audience != Audience::Client || c.expose_to_clients)
+            })
+            .ok_or(Error::Forbidden)?;
+        let mapped = linked
+            .viewers
+            .iter()
+            .find(allowed)
+            .filter(|g| g.upstream_user_id == grant.upstream_user_id)
+            .ok_or(Error::Forbidden)?;
+        grant.requests &= mapped.requests;
+        Ok((linked, grant))
     }
 
     pub async fn capabilities(
@@ -239,9 +283,9 @@ impl DiscoveryService {
         audience: Audience,
     ) -> Option<DiscoveryCapabilities> {
         let config = self.config.read().await;
-        Self::grant(&config, &viewer, audience, false)
+        self.grant(&config, &viewer, audience, false)
             .ok()
-            .map(|g| DiscoveryCapabilities {
+            .map(|(_, g)| DiscoveryCapabilities {
                 search: true,
                 requests: g.requests,
             })
@@ -249,13 +293,14 @@ impl DiscoveryService {
 
     async fn ticket(&self, id: Uuid, viewer: &Viewer, audience: Audience) -> Result<Ticket> {
         let config = self.config.read().await;
-        Self::grant(&config, viewer, audience, true)?;
+        self.grant(&config, viewer, audience, true)?;
         self.tickets
             .lock()
             .await
             .get(&id)
             .filter(|t| {
                 t.owner == viewer.user_id
+                    && t.linked_device == viewer.linked_device
                     && t.audience == audience
                     && t.revision == config.revision
                     && t.created.elapsed() < TICKET_LIFETIME
@@ -293,17 +338,17 @@ impl DiscoveryService {
         }
         let _network = self.network.try_acquire().map_err(|_| Error::Busy)?;
         let config = self.config.read().await.clone();
-        let grant = Self::grant(&config, &viewer, audience, false)?;
+        let (config, grant) = self.grant(&config, &viewer, audience, false)?;
         if scope == SearchScope::LiveTv || (scope == SearchScope::Music && !config.session_catalog)
         {
             return Err(Error::Unavailable);
         }
-        let permissions = self.upstream.identity(&config, &grant, &viewer).await?;
+        let permissions = self.upstream.identity(config, &grant, &viewer).await?;
         if scope == SearchScope::Music {
             let results = if page == 1 {
                 let response = self
                     .upstream
-                    .music(&config, &grant, &viewer, query.trim())
+                    .music(config, &grant, &viewer, query.trim())
                     .await?;
                 project_music(&response)?
             } else {
@@ -320,7 +365,7 @@ impl DiscoveryService {
         }
         let response = self
             .upstream
-            .search(&config, &grant, &viewer, query.trim(), page, scope)
+            .search(config, &grant, &viewer, query.trim(), page, scope)
             .await?;
         let entries = response["results"]
             .as_array()
@@ -330,7 +375,7 @@ impl DiscoveryService {
         if current.revision != config.revision {
             return Err(Error::Conflict);
         }
-        Self::grant(&current, &viewer, audience, false)?;
+        self.grant(&current, &viewer, audience, false)?;
         let mut tickets = self.tickets.lock().await;
         tickets.retain(|_, t| t.created.elapsed() < TICKET_LIFETIME);
         // Per-viewer and global bounds prevent retaining an unbounded catalog.
@@ -369,7 +414,9 @@ impl DiscoveryService {
                 {
                     results.push(DiscoveryItem {
                         id: Uuid::new_v4(),
-                        tmdb_id: entry["id"].as_u64().filter(|n| (1..=i32::MAX as u64).contains(n)),
+                        tmdb_id: entry["id"]
+                            .as_u64()
+                            .filter(|n| (1..=i32::MAX as u64).contains(n)),
                         title: text(name, 256),
                         overview: text(entry["knownForDepartment"].as_str().unwrap_or(""), 256),
                         year: None,
@@ -420,6 +467,7 @@ impl DiscoveryService {
                     action,
                     Ticket {
                         owner: viewer.user_id,
+                        linked_device: viewer.linked_device,
                         audience,
                         revision: config.revision,
                         created: Instant::now(),
@@ -470,8 +518,8 @@ impl DiscoveryService {
         let _network = self.network.try_acquire().map_err(|_| Error::Busy)?;
         let ticket = self.ticket(id, &viewer, audience).await?;
         let config = self.config.read().await.clone();
-        let grant = Self::grant(&config, &viewer, audience, true)?;
-        let permissions = self.upstream.identity(&config, &grant, &viewer).await?;
+        let (config, grant) = self.grant(&config, &viewer, audience, true)?;
+        let permissions = self.upstream.identity(config, &grant, &viewer).await?;
         if !upstream::can_request(permissions, ticket.movie) {
             return Err(Error::Forbidden);
         }
@@ -479,7 +527,7 @@ impl DiscoveryService {
             Vec::new()
         } else {
             self.upstream
-                .seasons(&config, &grant, &viewer, ticket.upstream_id)
+                .seasons(config, &grant, &viewer, ticket.upstream_id)
                 .await?
         };
         let current = self.config.read().await;
@@ -547,8 +595,8 @@ impl DiscoveryService {
         if config.revision != ticket.revision {
             return Err(Error::Conflict);
         }
-        let grant = Self::grant(&config, &viewer, audience, true)?;
-        let permissions = self.upstream.identity(&config, &grant, &viewer).await?;
+        let (config, grant) = self.grant(&config, &viewer, audience, true)?;
+        let permissions = self.upstream.identity(config, &grant, &viewer).await?;
         if !upstream::can_request(permissions, ticket.movie) {
             return Err(Error::Forbidden);
         }
@@ -563,7 +611,7 @@ impl DiscoveryService {
         let result = self
             .upstream
             .submit(
-                &config,
+                config,
                 &grant,
                 &viewer,
                 ticket.upstream_id,

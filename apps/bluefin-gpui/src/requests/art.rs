@@ -78,6 +78,7 @@ fn parse(
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 impl TitleArt {
     pub fn update(&mut self, identity: Option<CatalogId>, cx: &mut Context<Bluefin>) {
+        if cfg!(all(target_family="wasm",feature="static-site")) { return; }
         if !self.started {
             let (kind, id) = match identity {
                 Some(CatalogId::TmdbMovie(id)) => ("movie", id),

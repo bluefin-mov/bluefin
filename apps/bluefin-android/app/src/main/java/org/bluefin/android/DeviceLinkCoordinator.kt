@@ -47,7 +47,7 @@ internal data class DeviceLinkReply(val state: String, val peer: DeviceLinkPeer?
 }
 
 internal fun deviceLinkUsesRelays(operation: String) = operation in setOf("meshDeviceLinkIssue",
-    "meshDeviceLinkResolveManual",
+    "meshDeviceLinkResolveManual", "meshDeviceLinkMatchStart",
     "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge",
     "meshDeviceLinkStatus", "meshDeviceLinkRetire", "meshDeviceLinkPersisted")
 
@@ -57,6 +57,7 @@ internal fun deviceLinkRequestFields(operation: String, fields: JSONObject): JSO
         "meshInviteDecode" -> setOf("code")
         "meshInviteQr" -> setOf("code", "appearance")
         "meshDeviceLinkResolveManual" -> setOf("deviceSeed", "code")
+        "meshDeviceLinkMatchStart", "meshDeviceLinkMatchPoll", "meshDeviceLinkMatchStop" -> setOf("deviceSeed", "requestId")
         "meshDeviceLinkIssue", "meshDeviceLinkStatus", "meshDeviceLinkRetire" -> setOf("deviceSeed", "requestId")
         "meshDeviceLinkPersisted" -> setOf("deviceSeed", "requestId", "issuerState")
         "meshDeviceLinkClaimPrepare", "meshDeviceLinkClaimConfirm", "meshDeviceLinkClaimAcknowledge" ->
@@ -64,6 +65,8 @@ internal fun deviceLinkRequestFields(operation: String, fields: JSONObject): JSO
         else -> error("Unsupported device link operation.")
     }
     val optional = when (operation) {
+        "meshDeviceLinkMatchStart" -> setOf("code", "handle")
+        "meshDeviceLinkMatchPoll" -> setOf("comparison", "confirmed")
         "meshDeviceLinkIssue" -> setOf("lifetimeSeconds")
         "meshDeviceLinkStatus" -> setOf("issuerState")
         "meshDeviceLinkRetire" -> setOf("savedPeer", "issuerState")
@@ -90,6 +93,7 @@ internal enum class DeviceLinkCodeLifetime(val seconds: Int, val label: String) 
 
 /** Only this small adapter depends on the shared v2 operation spelling. */
 internal interface DeviceLinkPort {
+    fun match(operation: String, fields: JSONObject): JSONObject = error("Device matching is unavailable.")
     fun identity(): String
     fun inspect(code: String): DeviceLinkInspection
     fun resolveManual(seed: String, code: String): DeviceLinkInspection = error("Device code lookup is unavailable.")
@@ -104,6 +108,7 @@ internal interface DeviceLinkPort {
 }
 
 internal class NativeDeviceLinkPort(private val call: (String, JSONObject) -> JSONObject) : DeviceLinkPort {
+    override fun match(operation: String, fields: JSONObject) = call(operation, fields)
     override fun identity() = call("meshIdentityCreate", JSONObject()).getString("deviceSeed").also { require(deviceLinkHex(it)) }
     override fun inspect(code: String) = DeviceLinkInspection.parse(call("meshInviteDecode", JSONObject().put("code", code)))
     override fun resolveManual(seed: String, code: String) = DeviceLinkInspection.parse(
@@ -349,8 +354,46 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
         }
     }
 
-    suspend fun receiveManualCode(raw: String, stillCurrent: () -> Boolean = { true }): DeviceLinkView {
-        val code = requireNotNull(normalizeDeviceLinkManualCode(raw)) { "Check the connection code and try again." }
+    // MatchStart locates a public listener. Only a comparison accepted on
+    // both devices can produce an invitation for the normal claim journal.
+    private suspend fun matchDevice(seed: String, handle: String?, locator: String?,
+        publish: (String) -> Unit, review: suspend (String) -> Boolean): String? {
+        val request = nextRequest()
+        fun fields() = JSONObject().put("deviceSeed", seed).put("requestId", request)
+        try {
+            var reply = withContext(Dispatchers.IO) {
+                port.match("meshDeviceLinkMatchStart", fields().put("handle", handle).put("code", locator))
+            }
+            if (handle != null) publish(requireNotNull(normalizeDeviceLocator(reply.getString("locator"))))
+            while (reply.getString("state") == "waiting") {
+                val poll = fields()
+                if (!reply.isNull("comparison")) {
+                    val digits = reply.getString("comparison")
+                    poll.put("comparison", digits).put("confirmed", review(digits))
+                } else delay(300)
+                reply = withContext(Dispatchers.IO) { port.match("meshDeviceLinkMatchPoll", poll) }
+            }
+            check(reply.getString("state") == "matched")
+            return if (handle == null) reply.getString("code") else null
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { port.match("meshDeviceLinkMatchStop", fields()) }
+            }
+        }
+    }
+
+    suspend fun offerLocator(handle: String, publish: (String) -> Unit, review: suspend (String) -> Boolean) {
+        val seed = owned {
+            check(profile().outgoing?.invite?.handle == handle)
+            profile().seed
+        }
+        matchDevice(seed, handle, null, publish, review)
+    }
+
+    suspend fun receiveManualCode(raw: String, review: suspend (String) -> Boolean = { false },
+        stillCurrent: () -> Boolean = { true }): DeviceLinkView {
+        val locator = normalizeDeviceLocator(raw)
+        val code = requireNotNull(locator ?: normalizeDeviceLinkManualCode(raw)) { "Check the connection code and try again." }
         val consent = libraryConsentScope()
         val scopes = libraryConsentScopes?.invoke()
         val seed = owned(restore = false) {
@@ -360,7 +403,10 @@ internal class DeviceLinkCoordinator(private val ledger: DeviceLinkLedger, priva
             current.seed
         }
         // Discovery has no claim side effects. Leave the journal free while the peer is located.
-        val invite = withContext(Dispatchers.IO) { port.resolveManual(seed, code) }
+        val invite = if (locator != null) {
+            val capsule = requireNotNull(matchDevice(seed, null, locator, {}, review))
+            inspect(capsule)
+        } else withContext(Dispatchers.IO) { port.resolveManual(seed, code) }
         check(stillCurrent() && consent == libraryConsentScope() && scopes == libraryConsentScopes?.invoke()) {
             "The code or library selection changed. Connect again with the current selection."
         }

@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
-pub use crate::web_device_links::{ConnectScreen, wake};
+pub use crate::web_device_links::{ConnectScreen, check_connection, completed_checks, wake};
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use mesh_connect::device_link::Peer as LinkedPeer;
 
 #[derive(Default)]
 pub struct Devices {
@@ -22,6 +25,8 @@ pub fn invitation_seconds(seconds: u64) -> Option<u64> {
 }
 pub const DEFAULT_INVITE_SECONDS: u64 = mesh_connect::DEFAULT_CONNECT_WINDOW_SECONDS;
 pub enum Action {
+    #[cfg(not(target_arch = "wasm32"))]
+    DesktopSharing([u8; 32], Option<mesh_connect::device_link::Peer>, bool),
     Status,
     Show(u64),
     Hide,
@@ -29,9 +34,13 @@ pub enum Action {
     Resume,
     ClearExpired,
     #[cfg(target_arch = "wasm32")]
+    CancelPending,
+    #[cfg(target_arch = "wasm32")]
     StopSharing(String),
     #[cfg(target_arch = "wasm32")]
     LibraryAccess(String, String, bool),
+    #[cfg(target_arch = "wasm32")]
+    AutomaticSharing(String, bool),
     #[cfg(target_arch = "wasm32")]
     ShowDeviceOnly(u64),
     #[cfg(target_arch = "wasm32")]
@@ -69,6 +78,12 @@ pub struct Device {
 
 #[derive(Default)]
 pub struct View {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub share_scope: Option<[u8; 32]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unshared: Vec<(String, mesh_connect::device_link::Peer)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub automatic_enabled: bool,
     pub pending: bool,
     pub expired: bool,
     pub busy: bool,
@@ -78,13 +93,25 @@ pub struct View {
     #[cfg(target_arch = "wasm32")]
     pub phase: String,
     #[cfg(target_arch = "wasm32")]
+    pub resolving: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub awaiting_receipt: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub can_cancel: bool,
+    #[cfg(target_arch = "wasm32")]
     pub enrolling: bool,
+    #[cfg(target_arch = "wasm32")]
+    pub recent: usize,
+    #[cfg(target_arch = "wasm32")]
+    pub known: usize,
     pub reachable: usize,
     pub invitation: Option<ConnectInvite>,
     pub issuing: bool,
     pub short: Option<String>,
     pub message: String,
     pub libraries: Vec<(String, String)>,
+    #[cfg(target_arch = "wasm32")]
+    pub automatic: Option<String>,
     #[cfg(target_arch = "wasm32")]
     current: Option<String>,
 }
@@ -247,6 +274,9 @@ impl Devices {
             .ok_or("Device storage is unavailable.")?;
         match action {
             Action::Status => (),
+            Action::DesktopSharing(scope, target, enabled) => {
+                owner.send(Command::Sharing(scope, target, enabled))?
+            }
             Action::Show(lifetime_seconds) => owner.send(Command::Issue { lifetime_seconds })?,
             Action::Hide => owner.send(Command::Retire)?,
             Action::Claim(code) => owner.send(Command::Claim(device_code(&code)?))?,
@@ -255,7 +285,17 @@ impl Devices {
         };
         let state = owner.snapshot();
         let links = crate::desktop_library_links::status();
+        let share_scope = crate::mesh::library_authorizer()
+            .map(|a| crate::desktop_library_links::scope_id(&a.scope()));
         Ok(View {
+            share_scope,
+            automatic_enabled: share_scope.is_some() && links.automatic_scope == share_scope,
+            unshared: state
+                .peers
+                .iter()
+                .filter(|p| share_scope.is_some_and(|s| !links.grants.contains(&(s, **p))))
+                .map(|p| (label(p), *p))
+                .collect(),
             pending: state.pending.is_some(),
             expired: state.pending.as_ref().is_some_and(|(_, deadline)| {
                 crate::desktop_device_links::now_ms().is_ok_and(|now| now >= *deadline)
@@ -304,6 +344,9 @@ impl Devices {
         let command = match action {
             Action::Status => json!({"operation":"status"}),
             Action::Forget(id) => json!({"operation":"forget","id":id}),
+            Action::AutomaticSharing(route, enabled) => {
+                json!({"operation":"automaticSharing","route":route,"enabled":enabled})
+            }
             Action::LibraryAccess(id, route, grant) => {
                 json!({"operation":"libraryAccess","id":id,"route":route,"grant":grant})
             }
@@ -319,6 +362,7 @@ impl Devices {
             Action::Claim(code) => json!({"operation":"claim","code":device_code(&code)?}),
             Action::Resume => json!({"operation":"resume"}),
             Action::ClearExpired => json!({"operation":"clearExpired"}),
+            Action::CancelPending => json!({"operation":"cancelPending"}),
         };
         let state = crate::web_device_links::dispatch_for_screen(
             &command.to_string(),
@@ -328,8 +372,16 @@ impl Devices {
         .await?;
         let (links,devices) = crate::mesh::library_links::panel(&state).await
             .unwrap_or_else(|_| (json!({"progress":"Cannot read saved library access. Unlock this profile and retry."}), vec![]));
-        let phase = if state["retrying"] == true {
-            "Waiting for the other device or relay. Your saved request will retry automatically."
+        let resolving = state["pending"]["resolving"] == true;
+        let can_cancel = state["pending"]["phase"] == "preparing";
+        let phase = if resolving && state["retrying"] == true {
+            "Couldn’t reach the inviting device. Reopen Bluefin there or cancel the saved code and paste a fresh invitation link."
+        } else if resolving {
+            "Looking for the inviting device. Keep it reachable while Bluefin retries."
+        } else if state["retrying"] == true && can_cancel {
+            "No reply yet. Bluefin will retry automatically. Cancel this request to use a different invitation."
+        } else if state["retrying"] == true && !state["pending"].is_null() {
+            "Confirmation is underway. You can close Connect while Bluefin retries."
         } else {
             match state["pending"]["phase"].as_str() {
                 Some("preparing") => {
@@ -341,6 +393,9 @@ impl Devices {
             }
         };
         Ok(View {
+            resolving,
+            awaiting_receipt: state["pending"]["phase"] == "acknowledging",
+            can_cancel,
             phase: phase.into(),
             enrolling: links["enrolling"] == true,
             devices,
@@ -366,7 +421,10 @@ impl Devices {
                 .or_else(|| state["invitation"]["shortCode"].as_str())
                 .map(String::from),
             message: links["progress"].as_str().unwrap_or_default().to_owned(),
+            recent: links["recent"].as_u64().unwrap_or_default() as usize,
+            known: links["known"].as_u64().unwrap_or_default() as usize,
             reachable: links["reachable"].as_u64().unwrap_or_default() as usize,
+            automatic: links["automatic"].as_str().map(str::to_owned),
             libraries: library_list(&links),
             current: links["libraries"]
                 .as_array()
@@ -375,6 +433,11 @@ impl Devices {
                 .map(str::to_owned),
         })
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn open_library_account(id: &str) -> Result<(Session, serde_json::Value)> {
+    crate::mesh::library_links::open_account(id).await
 }
 
 pub async fn open_library(id: String) -> Result<Session> {
@@ -396,7 +459,15 @@ pub mod web_match {
     use mesh_connect::browser::{RelayPolicy, device_link::web_match as transport};
     use std::future::Future;
 
-    pub use transport::pairing_locator;
+    pub use transport::{normalize_locator, pairing_locator};
+
+    /// The label is derived locally from the validated invitation. It never
+    /// replaces the single-use capability in a pasted Connect request.
+    pub fn pasted_locator(input: &str) -> Option<String> {
+        let invite = crate::web_device_links::preview(input).ok()?;
+        pairing_locator(&invite).ok()
+    }
+
     async fn policy() -> Result<RelayPolicy> {
         RelayPolicy::allowlist(crate::web_device_links::relays().await?)
             .map_err(|_| "Connection relays unavailable.".into())
@@ -417,7 +488,7 @@ pub mod web_match {
             .await
             .and_then(|invite| invite.to_code())
             .map_err(|_| {
-                "Couldn’t match the two screens. Check the code and try again, or use the QR image."
+                "No match confirmed. For a typed code, compare both screens. On this phone, choose Copy for Bluefin in the app, then paste here."
                     .into()
             })
     }

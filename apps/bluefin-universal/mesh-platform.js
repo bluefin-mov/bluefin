@@ -203,6 +203,88 @@ export async function saveMeshLibraryLinks(expected, serialized = null) {
   if(memoryLibraryLinks.revision!==expected)throw Error('Library connections changed in this tab');
   memoryLibraryLinks={revision:expected+1,value:serialized};
 }
+// One encrypted, replaceable Home preview. It never participates in
+// profile backups, authorization, peer discovery or media grants.
+const homeRecord = 'recent-home', homeDomain = 'bluefin-local-home-v1'
+function readRecent(record,scope,now) {
+    if (!record.value) return
+    const saved = JSON.parse(record.value)
+    if (scope !== saved.scope || !Number.isSafeInteger(saved.at) ||
+        now < saved.at || now - saved.at >= 3600000) return
+    const rows = typeof saved.rows === 'string' ? JSON.parse(saved.rows) : saved.rows
+    if (!Array.isArray(rows) || !rows.length || rows.length > 128) return
+  return {rows, fresh: saved.complete === true && now - saved.at < 45000}
+}
+
+export async function recentMeshHome(scope, rows) {
+  if (storageMode !== 'persistent' || !profile()?.libraryKey || !/^[a-f0-9]{64}$/.test(scope)) return
+  const record = JSON.parse(await loadPersistentRecord(homeRecord, homeDomain))
+  if (rows === 'clear') {
+    if (record.value && JSON.parse(record.value).scope === scope) {
+      await savePersistentRecord(homeRecord, homeDomain, record.revision, null)
+    }
+    return
+  }
+  const now = Date.now()
+  if (rows === undefined) return JSON.stringify(readRecent(record,scope,now))
+  if (storageMode !== 'persistent' || typeof rows !== 'string') return
+  // Count UTF-8 bytes including the wrapper. A long synopsis used to
+  // silently prevent any Home data from being saved for a large library.
+  const snapshot = JSON.parse(rows)
+  if (!Array.isArray(snapshot.rows)) return
+  const items = snapshot.rows.slice(0,128)
+  let value
+  while (items.length) {
+    value = JSON.stringify({scope, at:now, rows:items,
+      complete:snapshot.complete === true && items.length === snapshot.rows.length})
+    const size = new TextEncoder().encode(value).byteLength
+    if (size <= journalLimit) break
+    items.length = Math.min(items.length-1,Math.max(1,Math.floor(items.length * journalLimit / size)))
+  }
+  if (!items.length) return
+  await savePersistentRecord(homeRecord, homeDomain, record.revision, value)
+}
+
+// Private, disposable image slots. Never write these to the public asset
+// cache, signal a journal change or include them in a recovery backup.
+// Bind the full library/item/variant digest and timestamp as authenticated
+// data. A collision in the fixed slot table is an ordinary miss.
+const artLimit = 160 * 1024
+async function artSlot(owner, digest, data) {
+  const db = await database()
+  const active = () => storageMode === 'persistent' && profile() === owner
+  if (!active()) return
+  const slot = 'art-' + (parseInt(digest.slice(0,4),16) % 96)
+  const params = (iv,at) => ({name:'AES-GCM',iv,
+    additionalData:new TextEncoder().encode('bluefin-recent-art-v1|' + digest + '|' + at)})
+  const now = Date.now()
+  if (data !== undefined) {
+    if (!(data instanceof Uint8Array) || !data.length || data.length > artLimit) return
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const bytes = await crypto.subtle.encrypt(params(iv,now),owner.libraryKey,data)
+    if (active()) await request(db.transaction('vault','readwrite').objectStore('vault').put({iv,bytes,at:now},slot))
+    return
+  }
+  const rec = await request(db.transaction('vault').objectStore('vault').get(slot))
+  if (!Number.isSafeInteger(rec?.at) || now < rec.at || now - rec.at >= 3600000 ||
+      !(rec.iv instanceof Uint8Array) || rec.iv.length !== 12 ||
+      !(rec.bytes instanceof ArrayBuffer) || rec.bytes.byteLength > artLimit + 16) return
+  const result = await crypto.subtle.decrypt(params(rec.iv,rec.at),owner.libraryKey,rec.bytes)
+  if (active()) return new Uint8Array(result)
+}
+
+export async function recentMeshArt(digest, data) {
+  const owner = profile()
+  if (storageMode !== 'persistent' || !owner?.libraryKey || owner.temporary || !/^[a-f0-9]{64}$/.test(digest)) return
+  let timer
+  try {
+    const work = artSlot(owner,digest,data)
+    if (data !== undefined) return await work
+    return await Promise.race([work,new Promise(resolve => {timer=setTimeout(resolve,100)})])
+  } catch { /* unavailable, expired or replaced */ }
+  finally {clearTimeout(timer)}
+}
+
 export function notifyLibraryLinked(){globalThis.dispatchEvent?.(new CustomEvent('bluefin-library-linked',{detail:{remembered:meshRemembered()}}));}
 export function takeMeshLaunch() {
   return globalThis.takeBluefinLaunch?.() || '';
@@ -294,7 +376,37 @@ export async function meshPasskey(serialized, expectedUserHandle) {
 
 let meshMediaHandler;
 const mediaStreams = new Set();
-export function setMeshMediaHandler(handler) { meshMediaHandler = handler; }
+export function setMeshMediaHandler(handler) {
+  meshMediaHandler = handler;
+  // Keep the authenticated stream inside the page. Rust checks the pinned
+  // origin and session, and the library enforces download access on this item.
+  globalThis.bluefinMeshDownload = async (handle, url) => {
+    if (!/^bluefin-mesh-v1:[a-f0-9]{64}$/.test(handle) ||
+        !/^\/Items\/[0-9a-f-]{36}\/Download$/.test(new URL(url).pathname)) throw Error();
+    const source = await handler(handle, 'GET', url, '');
+    let closed = false;
+    const close = () => {
+      if (!closed) { closed = true; source.cancel(); source.free(); }
+    };
+    try {
+      const head = JSON.parse(source.head());
+      if (head.status !== 200 || !Array.isArray(head.headers)) throw Error();
+      const headers = new Headers(head.headers);
+      const body = new ReadableStream({
+        async pull(controller) {
+          try {
+            const data = await source.next();
+            if (closed) return;
+            if (data === null) { close(); controller.close(); }
+            else controller.enqueue(data);
+          } catch (e) { close(); controller.error(e); }
+        },
+        cancel: close
+      });
+      return new Response(body, {headers});
+    } catch (e) { close(); throw e; }
+  };
+}
 navigator.serviceWorker?.addEventListener('message', async event => {
   if (event.data?.op !== 'bluefin-mesh-read') return;
   const port = event.ports?.[0];
@@ -312,6 +424,9 @@ navigator.serviceWorker?.addEventListener('message', async event => {
   }
   const operation = {};
   mediaStreams.add(operation);
+  const meter=document.querySelector?.('#media')?.__bluefinTransfer;
+  const measured=meter && typeof message.generation==='string' && meter.generation===message.generation;
+  if (measured) meter.measured=true;
   let stream,reading=false,closed=false,idle;
   const finish = () => {
     clearTimeout(idle);closed=true;stream?.cancel();
@@ -330,6 +445,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
       if (closed) return;
       if (bytes === null) {port.postMessage({type:'end'});finish();}
       else if (bytes instanceof Uint8Array && bytes.byteLength > 0 && bytes.byteLength <= 8192) {
+        if (measured && meter.generation===message.generation) meter.bytes+=bytes.byteLength;
         port.postMessage({type:'chunk',bytes},[bytes.buffer]);arm();
       } else {port.postMessage({type:'error'});finish();}
     } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
@@ -430,7 +546,7 @@ export function startMeshRecovery(handle,generation){
   if(recoveryPageRetired||typeof handle!=='string'||!/^bluefin-mesh-v1:[a-f0-9]{64}$/.test(handle)
       ||typeof generation!=='string'||!/^\d{1,20}$/.test(generation))return;
   const old=meshRecoveryOwners.get(handle);if(old)clearTimeout(old.timer);
-  const owner={handle,generation,timer:null,running:false,waking:false,pending:false,changed:true,blocked:false,failures:0,status:''};
+  const owner={handle,generation,timer:null,running:false,waking:false,pending:false,changed:false,blocked:false,failures:0,status:''};
   meshRecoveryOwners.set(handle,owner);
   if(!recoveryVisible())recoveryStatus(owner,navigator.onLine===false?'offline':'paused');
   else scheduleRecovery(owner,0);
@@ -480,3 +596,17 @@ export async function copyMeshCode(value) {
 }
 
 export function notifyLibraryProgress(message){if(typeof message!=="string"||message.length>240)return;globalThis.dispatchEvent?.(new CustomEvent("bluefin-library-progress",{detail:{message}}));}
+
+// The passkey never leaves the authenticator. The local profile supplies
+// separate derived material for the encrypted library return service.
+export function libraryReturnRequested() {
+  return !!profile()?.rejoin && globalThis.bluefinPreferences?.getItem('bluefin.gpui.findLibrary') === 'true'
+}
+export async function libraryReturnSeeds() { return profile()?.rejoin?.seeds() }
+export async function sealLibraryReturn(value) { return profile().rejoin.seal(value) }
+export async function openLibraryReturn(value) { return profile().rejoin.open(value) }
+export function libraryReturnReady() {
+  globalThis.bluefinPreferences.setItem('bluefin.gpui.rememberLinks','true')
+  globalThis.bluefinPreferences.setItem('bluefin.gpui.findLibrary','false')
+  notifyLibraryLinked()
+}

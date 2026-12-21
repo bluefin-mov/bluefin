@@ -29,7 +29,7 @@ pub struct Pairing {
     pub expanded: bool,
     pub preparing: bool,
     #[cfg(target_family = "wasm")]
-    pub device_only: bool,
+    pub device_only: Option<bool>,
     pub duration: Option<u64>,
     refresh_scheduled: bool,
     refresh: bool,
@@ -106,8 +106,12 @@ impl Pairing {
         self.error.clear();
         #[cfg(target_family = "wasm")]
         let action = match action {
-            Action::Show(t) if self.device_only => Action::ShowDeviceOnly(t),
-            Action::Claim(code) if self.device_only => Action::ClaimDeviceOnly(code),
+            Action::Show(t) if self.device_only.unwrap_or(self.view.automatic.is_none()) => {
+                Action::ShowDeviceOnly(t)
+            }
+            Action::Claim(code) if self.device_only.unwrap_or(self.view.automatic.is_none()) => {
+                Action::ClaimDeviceOnly(code)
+            }
             other => other,
         };
         let hiding = matches!(action, Action::Hide);
@@ -174,7 +178,7 @@ impl Pairing {
     pub fn close(&mut self) {
         #[cfg(target_family = "wasm")]
         {
-            self.device_only = false;
+            self.device_only = None;
             // A user-approved action queued behind a status read belongs to
             // the profile, not to this screen. A QR still being created must
             // never become a live invitation after its owner navigated away.
@@ -187,6 +191,8 @@ impl Pairing {
                         | Action::LibraryAccess(..)
                         | Action::Forget(_)
                         | Action::Resume
+                        | Action::CancelPending
+                        | Action::ClearExpired
                 )
             ) {
                 self.after_status =

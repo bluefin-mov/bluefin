@@ -161,8 +161,8 @@ async function exercise(page, name, shot) {
       const choose = async (index, id) => {
         await hit('picture')
         const rooms = room.locator('.room-list button')
-        assert.equal(await rooms.count(), 11)
-        assert.deepEqual((await rooms.allTextContents()).slice(0, 3), ['Den', 'Penthouse', 'Theater'])
+        assert.deepEqual(await rooms.allTextContents(),
+          ['Den', 'Penthouse', 'Theater', 'Studio loft', 'Listening room'])
         await hit('room-' + index)
         await page.locator('#bf-room[data-interior="' + id + '"]').waitFor()
         assert.equal(await button('room-' + index).getAttribute('aria-pressed'), 'true')
@@ -234,7 +234,7 @@ async function exercise(page, name, shot) {
         await show()
         assert.equal(await room.locator('.name').textContent(),expected,'Dragging must only move the camera')
         assert.equal(await room.locator('[data-key=flat],[data-key=den],[data-key=oled],select[data-key=choose]').count(), 0)
-        for (const [kind, interior] of [[0,0],[5,1],[4,2],[1,3],[2,4],[6,0],[7,1],[8,2],[3,3],[9,3],[10,5]]) {
+        for (const [kind, interior] of [[0,0],[4,2],[1,3],[2,4],[10,5]]) {
           await choose(kind, interior)
           assert(await decoder.evaluate(v => v.paused))
           assert.equal(await button('led-level').inputValue(), '65')
@@ -277,7 +277,7 @@ async function exercise(page, name, shot) {
         assert.equal(await room.locator('#room-lighting output').textContent(), '89%')
         assert.equal(await decoder.evaluate(m => m.currentTime), stamp)
         await hit('lighting')
-        for (const [index, interior, level] of [[0,0,65],[3,3,65],[10,5,89]]) {
+        for (const [index, interior, level] of [[0,0,65],[1,3,65],[10,5,89]]) {
           await choose(index,interior)
           assert.equal(await brightness.inputValue(), String(level))
         }
@@ -551,6 +551,38 @@ async function exercise(page, name, shot) {
     await page.waitForFunction(() => window.outputLevel?.() > 0.12)
     const level = () => page.evaluate(() => window.outputLevel())
     const full = await level()
+    const room=page.locator('#bf-room[data-ready]')
+    await room.waitFor({timeout:45000})
+    const change=async k=>room.locator('[data-key='+k+']').evaluate(b=>b.click())
+    if (process.env.BLUEFIN_QA_ROOMS) {
+      const styles=new Set()
+      for(const i of [0,3,1,2,9]){
+        if (await room.locator('[data-key=picture]').getAttribute('aria-expanded')!=='true') await change('picture')
+        assert.equal(await room.locator('.room-list button').count(),5)
+        await change('room-'+i)
+        await page.waitForFunction(i=>document.querySelector('#bf-room [data-key=room-'+i+']')?.getAttribute('aria-pressed')==='true',i)
+        const name=await room.locator('.name').textContent()
+        styles.add(name)
+        assert.equal(await room.locator('[data-key=receiver]').evaluate(b=>b.hidden),i===1)
+        await page.waitForTimeout(1300)
+        await room.evaluate(e=>e.setAttribute('data-idle',''))
+        await page.waitForTimeout(640)
+        await shot('radio-room-'+i)
+        if (i === 0) {
+          // Operate the two-way gain control on the Den's physical faceplate.
+          await drag(303, 447, 72)
+          assert(Math.abs((await level()) / full - .5) < .04, '3D volume control did not attenuate the audio')
+          await drag(303, 447, -72)
+          assert(Math.abs((await level()) / full - 1) < .04, '3D volume control did not restore the audio')
+        }
+        assert(await level()>0.001,'Radio stopped during a room change')
+      }
+      assert.equal(styles.size,5)
+    }
+    await change('close')
+    await room.waitFor({state:'detached'})
+    await page.waitForTimeout(500)
+    assert(await level()>0.001,'Radio stopped leaving room')
     await shot('radio')
     await tap(295, 762) // Disable the VU meters.
     await drag(93, 506, 72)
@@ -561,29 +593,6 @@ async function exercise(page, name, shot) {
     await tap(295, 762)
     assert(Math.abs((await level()) / full - 0.5) < 0.03, 'Unmute lost the gain setting')
     await shot('restored')
-    if (process.env.BLUEFIN_QA_ROOMS) {
-      await tap(238,763)
-      const room=page.locator('#bf-room[data-ready]')
-      await room.waitFor({timeout:18000})
-      const change=async k=>room.locator('[data-key='+k+']').tap()
-      if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(188,313)
-      const styles=new Set()
-      for(let i=0;i<10;i++){
-        if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(188,313)
-        await change('picture')
-        assert.equal(await room.locator('.room-list button').count(),10)
-        await change('room-'+i)
-        const name=await room.locator('.name').textContent()
-        styles.add(name)
-        await shot('radio-room-'+i)
-        assert(await level()>0.001,'Radio stopped during a room change')
-      }
-      assert.equal(styles.size,10)
-      if (await room.evaluate(e=>e.hasAttribute('data-idle'))) await tap(188,313)
-      await change('close')
-      await room.waitFor({state:'detached'})
-      assert(await level()>0.001,'Radio stopped leaving room')
-    }
     return
   }
 
@@ -736,7 +745,7 @@ const runs = process.argv.length > 3 ? process.argv.slice(3) : choices
 assert(runs.every(n => choices.includes(n)), 'Unknown media category')
 const browser = await chromium.launch({args:[
   ...(live && process.env.BLUEFIN_EDGE_IP ? ['--host-resolver-rules=MAP bluefin.mov ' + process.env.BLUEFIN_EDGE_IP] : []),
-  '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader','--enable-webgl',
+  '--enable-unsafe-swiftshader','--use-gl=angle',process.env.BLUEFIN_QA_VULKAN?'--use-angle=vulkan':'--use-angle=swiftshader','--enable-webgl',
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
 ]})
 try {
@@ -751,6 +760,11 @@ try {
     }
     try {
       await openApp(page)
+      // These paths assert the room controls. Automatic mode intentionally
+      // chooses direct playback on software renderers and constrained links.
+      if (['video','live','radio'].includes(name)) {
+        await page.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.rooms', 'on'))
+      }
       await exercise(page, name, shot)
       assert.deepEqual(errors, [])
       console.log('PASS', name)
