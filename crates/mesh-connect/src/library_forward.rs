@@ -50,6 +50,44 @@ impl Wire {
     }
 }
 impl PqcConnection {
+    /// Each ordinary response chunk keeps its own length, deadline, and
+    /// authorization check. A zero tag is an explicit end, never a short read.
+    pub async fn send_response_part(&mut self, binary: bool, data: Option<&[u8]>) -> Result<()> {
+        use crate::protocol::{RESPONSE_CHUNK_BYTES, response_chunk};
+        if data.is_some_and(|v| v.is_empty() || v.len() > RESPONSE_CHUNK_BYTES) {
+            return Err(Error::TooLarge);
+        }
+        if !binary {
+            return match data {
+                Some(v) => self.send(&response_chunk(v)).await,
+                None => self.send(&serde_json::json!({"version":1,"body":{"type":"response_end"}})).await,
+            };
+        }
+        let mut frame = Vec::with_capacity(1 + data.map_or(0, <[u8]>::len));
+        frame.push(u8::from(data.is_some()));
+        frame.extend_from_slice(data.unwrap_or_default());
+        self.send_frame(&frame).await
+    }
+
+    pub async fn receive_response_part(&mut self, binary: bool) -> Result<Option<Vec<u8>>> {
+        use crate::protocol::{Envelope, ResponsePart, RESPONSE_CHUNK_BYTES};
+        if !binary {
+            return self.receive::<Envelope<ResponsePart>>().await?.into_chunk();
+        }
+        let mut frame = self.receive_frame().await?;
+        match frame.as_slice() {
+            [0] => Ok(None),
+            [1, bytes @ ..] if (1..=RESPONSE_CHUNK_BYTES).contains(&bytes.len()) => {
+                frame.remove(0);
+                Ok(Some(frame))
+            }
+            _ => {
+                self.poison();
+                Err(Error::InvalidMessage)
+            }
+        }
+    }
+
     /// Bounded binary records on an already authenticated channel. Avoid
     /// serializing ciphertext as decimal arrays or one round trip per frame.
     pub async fn send_storage_block(&mut self, data: &[u8]) -> Result<()> {

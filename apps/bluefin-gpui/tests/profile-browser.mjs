@@ -142,12 +142,18 @@ try {
         function result(publicKey, create) {
           if (!create && publicKey.allowCredentials?.length && encode(publicKey.allowCredentials[0].id)!==encode(id)) throw Error('Wrong credential')
           const data = {origin:location.origin,type:create?'webauthn.create':'webauthn.get',challenge:encode(publicKey.challenge)}
-          return {rawId:id.buffer,response:{clientDataJSON:new TextEncoder().encode(JSON.stringify(data))},
+          return {rawId:id.buffer,response:{userHandle:create ? null : new Uint8Array([251,255]).buffer,clientDataJSON:new TextEncoder().encode(JSON.stringify(data))},
             getClientExtensionResults:()=>!create && supported ? {prf:{results:{first:new Uint8Array(32).fill(42).buffer}}} : {}}
         }
-        Object.defineProperty(window,'PublicKeyCredential',{configurable:true,value:class {}})
+        Object.defineProperty(window,'PublicKeyCredential',{configurable:true,value:class {
+          static signalCurrentUserDetails(details) {
+            sessionStorage.details = JSON.stringify(details)
+            return new Promise(() => {})
+          }
+        }})
         Object.defineProperty(navigator,'credentials',{configurable:true,value:{
           async create({publicKey}) {
+            sessionStorage.label = JSON.stringify([publicKey.user.name,publicKey.user.displayName,publicKey.user.id.byteLength])
             sessionStorage.creates = Number(sessionStorage.creates || 0) + 1
             return result(publicKey,true)
           },
@@ -177,6 +183,9 @@ try {
         await p.waitForSelector('#notice:not(:empty)')
         assert(!await p.isVisible('body > canvas'))
       }
+      assert.deepEqual(await p.evaluate(() => JSON.parse(sessionStorage.label)), ['Bluefin','Bluefin',32])
+      assert.deepEqual(await p.evaluate(() => JSON.parse(sessionStorage.details || 'null')),
+        supported ? {rpId:new URL(origin).hostname,userId:'-_8',name:'Bluefin',displayName:'Bluefin'} : null)
       assert.equal(await p.evaluate(() => sessionStorage.creates), '1')
       await p.context().close()
     }

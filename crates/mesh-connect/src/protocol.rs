@@ -482,6 +482,27 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| Error::InvalidMessage)
 }
 
+/// Sent as an Accept alternative so earlier servers still return their
+/// ordinary JSON response frames. The response must explicitly opt in too.
+pub const COMPACT_ACCEPT: &str = "*/*, application/vnd.bluefin.frames-v1;q=0.1";
+pub const FRAME_HEADER: &str = "x-bluefin-frames";
+pub const PLAYBACK_HEADER: &str = "x-bluefin-owner-playback";
+
+/// A proof is only valid for one channel, account session and exact playback
+/// operation. No signed command can be reused as a storage or device command.
+pub fn playback_message(
+    binding: &[u8; 32], session: &str, method: &str, path: &str, body: &[u8],
+) -> Vec<u8> {
+    let mut bytes = b"bluefin/owner-playback/1\0".to_vec();
+    bytes.extend_from_slice(binding);
+    for part in [session.as_bytes(), method.as_bytes(), path.as_bytes()] {
+        bytes.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(part);
+    }
+    bytes.extend_from_slice(&Sha256::digest(body));
+    bytes
+}
+
 /// V1 response bodies are JSON arrays of octets. Borrow the send buffer and
 /// deserialize directly into the receive buffer. An internally tagged enum
 /// would make serde buffer every array element before decoding the tag.

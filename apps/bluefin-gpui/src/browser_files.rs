@@ -11,6 +11,16 @@ extern "C" {
     fn open_libraries(focus: &str) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(js_name = bluefinLibraryRows)]
     fn library_rows() -> String;
+    #[wasm_bindgen(js_name = bluefinLibraryEnded)]
+    fn library_ended(handle: &str) -> js_sys::Promise;
+    #[wasm_bindgen(js_name = bluefinLibraryRelease)]
+    pub(super) fn release_library(handle: &str);
+    #[wasm_bindgen(catch, js_name = bluefinLibraryText)]
+    pub(super) fn take_text(handle: &str) -> Result<String, JsValue>;
+    #[wasm_bindgen(catch, js_name = bluefinLibraryMedia)]
+    pub(super) fn library_media(handle: &str) -> Result<String, JsValue>;
+    #[wasm_bindgen(catch, js_name = bluefinLibraryAttach)]
+    pub(super) fn attach_library(handle: &str, media: &web_sys::HtmlVideoElement) -> Result<(), JsValue>;
     #[wasm_bindgen(js_name = bluefinLibrarySummary)]
     pub fn library_summary() -> String;
 }
@@ -45,13 +55,17 @@ extern "C" {
 pub struct Files {
     pub rows: Vec<Tile>,
     pub loans: Vec<Tile>,
-    cards: Option<instance::Job<()>>,
+    cards: Option<instance::Job<Option<Launch>>>,
     deadline_tick: bool,
     pending: Option<instance::Job<Vec<Tile>>>,
     revision: u32,
     restored: bool,
     navigating: bool,
 }
+
+// The handle identifies one open session. Only the stable opaque ID is used
+// for progress. The page is a public attribution link, never a media URL.
+type Launch = (String, String, String, String, String, String, usize);
 
 type Selected = (String, String, bool, bool, String, bool);
 impl From<Selected> for Tile {
@@ -127,10 +141,66 @@ impl Bluefin {
         self.files.cards = Some(instance::run(async move {
             wasm_bindgen_futures::JsFuture::from(promise)
                 .await
-                .map(|_| ())
-                .map_err(|_| "Library cards could not be read.".into())
+                .map_err(|_| "Library cards could not be read.")?
+                .as_string()
+                .map(|data| serde_json::from_str::<Launch>(&data)
+                    .map_err(|_| "Could not open this library edition.".to_string()))
+                .transpose()
         }));
         self.data_pending = true;
+    }
+
+    fn launch_library(&mut self, launch: Launch, cx: &mut Context<Self>) {
+        let (handle, id, title, format, credit, page, pages) = launch;
+        let (shelf, category, kind) = match format.as_str() {
+            "text" | "scans" => (Shelf::Books, "Books", "book"),
+            "audiobook" => (Shelf::Audiobooks, "Audiobooks", "audiobook"),
+            "audio" => (Shelf::Music, "Audio", "audio"),
+            "movie" => (Shelf::Movies, "Videos", "movie"),
+            _ => { release_library(&handle); return; }
+        };
+        let reading = shelf == Shelf::Books;
+        let tile = Tile {
+            id, title, credit: credit.clone(), subtitle: credit.clone(),
+            description: String::new(), preview: None, parent: None, countries: vec![],
+            source_title: credit, source: CARD.into(), source_url: page,
+            category: category.into(), shelf,
+            action: if reading { Action::Read } else { Action::Play },
+            plan: serde_json::json!({"item":{"kind":kind},"libraryHandle":handle}),
+        };
+        self.close_detail();
+        self.searching = false;
+        self.error.clear();
+        let result = if reading {
+            self.open_library_edition(tile, pages)
+        } else {
+            super::host::Player::new(&tile).map(|player| {
+                self.player = Some(instance::Player::Public(player));
+                self.playing = Some(tile);
+            })
+        };
+        if let Err(error) = result {
+            release_library(&handle);
+            self.error = error;
+            return;
+        }
+        // The JS owner also stops the decoder synchronously on expiry.
+        // A late completion can only dismiss the session that created it.
+        let ended = wasm_bindgen_futures::JsFuture::from(library_ended(&handle));
+        cx.spawn(async move |this, cx| {
+            if ended.await.ok().and_then(|v|v.as_bool()) != Some(true) { return }
+            let _ = this.update(cx, |ui, cx| {
+                if ui.reader.as_ref().is_some_and(|r| r.library_handle() == Some(handle.as_str())) {
+                    ui.reader = None;
+                } else if ui.playing.as_ref().is_some_and(|t| t.plan["libraryHandle"] == handle) {
+                    ui.dismiss_video = true;
+                } else if !ui.end_docked_library(&handle) {
+                    return;
+                }
+                ui.error = "Library access ended. Check your loan before continuing.".into();
+                ui.changed(cx);
+            });
+        }).detach();
     }
 
     pub fn add_files(&mut self) {
@@ -181,8 +251,10 @@ impl Bluefin {
             job.notify_on_completion(cx);
             if let Some(result) = job.poll() {
                 self.files.cards = None;
-                if let Err(message) = result {
-                    self.error = message;
+                match result {
+                    Ok(Some(launch)) => self.launch_library(launch, cx),
+                    Ok(None) => {}
+                    Err(message) => self.error = message,
                 }
                 self.changed(cx);
             }

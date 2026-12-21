@@ -111,6 +111,19 @@ async function libraryReturn(secret, id) {
   })
 }
 
+// A saved passkey can still have the old random suffix in its account label.
+// Only the authenticator's user handle identifies that account. A provider
+// may omit it or ignore the signal. Never block unlocking on a label update.
+function refreshPasskeyLabel(rpId, response) {
+  const handle = response.userHandle
+  if (!handle?.byteLength) return
+  try {
+    void PublicKeyCredential.signalCurrentUserDetails?.({
+      rpId, userId: url64(new Uint8Array(handle)), name: 'Bluefin', displayName: 'Bluefin'
+    })?.catch(() => {})
+  } catch {}
+}
+
 export async function openProfile(onConflict, discover = false, backup = null) {
   const STORE = storeName()
   const previous = localStorage.getItem(STORE)
@@ -131,8 +144,8 @@ export async function openProfile(onConflict, discover = false, backup = null) {
   const id = saved ? decode(saved.id) : draft?.id
   const credential = creating
     ? await navigator.credentials.create({ publicKey: {
-        ...options, rp: { id: rpId, name: 'bluefin' },
-        user: { id: random(32), name: 'bluefin ' + url64(random(5)), displayName: 'bluefin' },
+        ...options, rp: { id: rpId, name: 'Bluefin' },
+        user: { id: random(32), name: 'Bluefin', displayName: 'Bluefin' },
         pubKeyCredParams: [-7, -257].map(alg => ({ type: 'public-key', alg })),
         authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
         attestation: 'none'
@@ -160,6 +173,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     if (!saved && enrolled?.spki && header.id === base64(enrolled.id) &&
         await verifySession(credential.response, enrolled) && localStorage.getItem(STORE) === null) {
       localStorage.setItem(PENDING, JSON.stringify({...header, spki:enrolled.spki, alg:enrolled.alg, temporary:true}))
+      refreshPasskeyLabel(rpId, credential.response)
       return temporaryProfile()
     }
     throw new DOMException('This credential did not return a profile key.', 'NotSupportedError')
@@ -224,6 +238,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     }
     records = backup = null
   } else if (!saved) await persist()
+  if (!creating) refreshPasskeyLabel(rpId, credential.response)
   localStorage.removeItem(PENDING)
   let pending = Promise.resolve()
   let failed = false

@@ -537,6 +537,16 @@ impl Player {
     }
     pub fn new(item: &Tile) -> Result<Self, String> {
         #[cfg(feature = "static-site")]
+        if item.source == super::browser_files::CARD {
+            let handle = item.plan["libraryHandle"].as_str().ok_or("Choose this title again.")?;
+            let url = super::browser_files::library_media(handle)
+                .map_err(|_| "Library access ended. Check your loan.")?;
+            let player = Self::with_source(item, &url)?;
+            super::browser_files::attach_library(handle, &player.0)
+                .map_err(|_| "This library session has ended.")?;
+            return Ok(player);
+        }
+        #[cfg(feature = "static-site")]
         if item.source == super::browser_files::SOURCE {
             let url = super::browser_files::open_file(&item.id)
                 .map_err(|_| "Choose this file again to play it.")?;
@@ -628,7 +638,7 @@ impl Player {
             &video,
             &item.title,
             &item.subtitle,
-            !needs_hls && src.starts_with("https://"),
+            !needs_hls && item.source != super::browser_files::CARD && src.starts_with("https://"),
         );
         #[cfg(feature="static-site")]
         if item.plan.get("creditLinks").is_some() {
