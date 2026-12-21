@@ -34,6 +34,27 @@ pub(crate) fn decode(value: &Value) -> Result<Head, Error> {
     Ok(Head { status, headers })
 }
 
+/// Preserve the existing uncompressed response limit. An invalid or
+/// truncated stream must not be interpreted as a partial catalog.
+pub(crate) fn inflate_catalog(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    let mut decoder = Decompress::new(true);
+    let mut output = Vec::new();
+    let mut block = [0; 8192];
+    loop {
+        let before = decoder.total_out();
+        let status = decoder.decompress(&bytes[decoder.total_in() as usize..], &mut block,
+            FlushDecompress::None).map_err(|_| Error::InvalidMessage)?;
+        let count = (decoder.total_out() - before) as usize;
+        if output.len().saturating_add(count) > limit { return Err(Error::TooLarge); }
+        output.extend_from_slice(&block[..count]);
+        if status == Status::StreamEnd && decoder.total_in() as usize == bytes.len() {
+            return Ok(output);
+        }
+        if count == 0 || status == Status::StreamEnd { return Err(Error::InvalidMessage); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,6 +63,21 @@ mod tests {
     fn head(status: u16) -> Value {
         json!({"version":1,"body":{"type":"response_head","status":status,
             "headers":[["content-type","application/json"]]}})
+    }
+
+    #[test]
+    fn catalog_limit_applies_to_inflated_bytes_and_requires_a_complete_stream() {
+        use std::io::Write;
+        let data = b"test".repeat(16384);
+        let mut writer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        writer.write_all(&data).unwrap();
+        let mut encoded = writer.finish().unwrap();
+        assert_eq!(inflate_catalog(&encoded, data.len()).unwrap(), data);
+        assert!(inflate_catalog(&encoded, data.len()-1).is_err());
+        encoded.push(0);
+        assert!(inflate_catalog(&encoded, data.len()).is_err());
+        encoded.truncate(encoded.len()-2);
+        assert!(inflate_catalog(&encoded, data.len()).is_err());
     }
 
     #[test]

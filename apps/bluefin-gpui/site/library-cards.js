@@ -361,7 +361,8 @@ function select(parent,label,entries,value) {
 const directoryURL = new URL('./libraries-us.json',import.meta.url)
 let directory, loadingDirectory
 
-export function libraryCards() {
+export function libraryCards(bridge) {
+  let launch,readerBack,fromShelf
   let cards, dialog, main, heading, status, revision=1, last='', generation=0, controller
   const read=()=>cards??=validate(JSON.parse(globalThis.bluefinPreferences.getItem(key)??'[]'))
   function save(next) {
@@ -621,6 +622,12 @@ export function libraryCards() {
       const existing=c.items.find(i=>i.reference?.manifest===c.portal)
       if(!existing)main.append(action('Read digital edition',()=>openScan(c,r,()=>detail(c)),'primary'))
       else main.append(action('Read digital edition',()=>openScan(c,existing.reference,()=>detail(c),existing),'primary'))
+      if(!existing&&bridge)main.append(action('Save to My Library',()=>attempt(()=>{
+        const entry={id:crypto.randomUUID(),title:c.library,kind:'Books',state:'saved',manual:true,reference:{page:c.portal,manifest:c.portal}}
+        const next={...c,items:[...c.items,entry]}
+        replace(next)
+        item(next,entry)
+      })))
     }
     explain(services[c.service][2])
     if(route) {
@@ -675,13 +682,19 @@ export function libraryCards() {
     if(i.state==='loan') explain('Check whether your library offers renewal or another hold. Follow its return instructions.')
     if(i.state==='ready') explain('Claim the hold with your library before the pickup deadline.')
     explain([i.kind,access[i.state],c.library,services[c.service][0]].join(' · '))
-    if(i.bookmark?.position>0&&canUse(i)) {
+    if(!bridge&&i.bookmark?.position>0&&canUse(i)) {
       const n=i.bookmark.position
       explain(i.bookmark.unit==='page'?'Resume at page or section '+(n+1):'Resume at '+Math.floor(n/60)+':'+String(n%60).padStart(2,'0'))
     }
     if(i.reference) {
       const data=restoreReference(c,i)
-      if(data) accessButtons(c,data,()=>item(c,i),i)
+      if(data) {
+        accessButtons(c,data,()=>item(c,i),i)
+        if(bridge&&!data.archive&&canUse(i)) {
+          const open=main.querySelector('button.primary')
+          if(open)open.dataset.libraryOpen='true'
+        }
+      }
     } else if(i.titleLink) {
       const url=titleLink(c,i.titleLink)
       if(c.service==='kanopy'&&kanopyEmbed(url)&&canUse(i)) {
@@ -734,7 +747,7 @@ export function libraryCards() {
       link.maxLength=2500
       if(c.service==='kanopy') form.append(element('p',policy.help))
     }
-    const kind=select(form,'Media type',kinds.map(k=>[k,k]),i?.kind??preset.kind??(c.service==='freegal'?'Music':'Books'))
+    const kind=select(form,'Media type',kinds.map(k=>[k,k]),i?.kind??preset.kind??(c.service==='freegal'?'Music':c.service==='borrowbox'?'Audiobooks':'Books'))
     const state=select(form,'Access',Object.entries(access),i?.state??(preset.kind?'saved':c.service==='freegal'?'keep':'loan'))
     const d=i?.until && new Date(i.until)
     const due=field(form,'Deadline in your local time','datetime-local',d?new Date(+d-d.getTimezoneOffset()*60000).toISOString().slice(0,16):'')
@@ -770,7 +783,7 @@ export function libraryCards() {
 
   // Back, Done, escape, and navigation all invalidate this operation. Never
   // render an old response into the current profile or leave media running.
-  async function present(title,back,load,entry) {
+  async function present(title,back,load,entry,source,record) {
     if(!canUse(entry)) {status.textContent='Check current access at the library.';return}
     show(title,back)
     dialog.dataset.reader='true'
@@ -786,6 +799,29 @@ export function libraryCards() {
       try {save(cards)} catch {entry.bookmark=old}
     }
     const controls=viewer({main,signal,element,action,status,bookmark:resumable?entry.bookmark:null,remember})
+    // The GPUI client owns its reader and transport. Only provider-hosted
+    // frames stay inside this dialog. A standalone catalog can still preview.
+    if(bridge&&source) {
+      const saved=entry&&source.items?.includes(entry)
+      const offer=(kind,payload)=>{
+        if(signal.aborted||!dialog?.open||!canUse(entry)||launch)return
+        const service=services[source.service][0]
+        const credit=[source.library,service,record?.author,record?.info].filter((s,i,a)=>s&&a.indexOf(s)===i).join(' · ')
+        if(!fromShelf&&(kind==='text'||kind==='scans'))readerBack=back
+        launch=bridge.offer({...payload,title:payload.title||title,credit,kind,
+          page:record?.page||source.portal,private:!!payload.files,
+          id:saved?source.id+'.'+entry.id:null,until:entry?.until?Date.parse(entry.until):null})
+        dialog.close()
+      }
+      const audioKind=(entry?.kind||record?.kind)==='Audiobooks'||source.service==='borrowbox'?'audiobook':'audio'
+      controls.player=(url,audio)=>offer(audio?audioKind:'movie',{url})
+      controls.tracks=files=>offer(audioKind,{files})
+      controls.scans=(scans,name)=>offer('scans',{scans,title:name})
+      controls.file=async blob=>{
+        if(/^(audio|video)\//.test(blob.type))offer(blob.type.startsWith('audio/')?audioKind:'movie',{files:[blob]})
+        else offer('text',{text:await bridge.libraryText(blob,signal)})
+      }
+    }
     const check=()=>{
       if(!signal.aborted&&!canUse(entry)) {
         session.abort()
@@ -835,6 +871,7 @@ export function libraryCards() {
       if(files.some(f=>!f.name.toLowerCase().endsWith('.mp3'))) {status.textContent='Choose MP3 files only.';return}
       let index=0
       const play=()=>present(i.title,()=>item(c,i),v=>{
+        if(v.tracks)return v.tracks(files)
         const src=URL.createObjectURL(files[index])
         const audio=v.player(src,true)
         if(files.length>1) {
@@ -843,7 +880,7 @@ export function libraryCards() {
           audio.onended=()=>{if(index+1<files.length&&audio.isConnected){index++;play()}}
         }
         audio.play().catch(()=>{})
-      },i)
+      },i,c)
       play()
     }
     explain('The files stay on your device. Bluefin keeps no copy.'+(c.service==='borrowbox'?' Delete loan files when the loan ends.':''))
@@ -867,7 +904,7 @@ export function libraryCards() {
       if(pick.until!==i.until) throw Error('Your loan dates changed. Refresh the bookshelf first.')
       const blob=await request(pick.href,signal,{credentials:'include',type:pick.type,max:128*1024*1024})
       if(!timing(i).ended) await v.file(blob)
-    },i)
+    },i,c)
   }
 
   function restoreReference(c,i) {
@@ -891,20 +928,20 @@ export function libraryCards() {
       if(signal.aborted)return
       const book=iiifPages(data,r.manifest)
       heading.textContent=book.title
-      v.scans(book.pages)
+      v.scans(book.pages,book.title)
       main.append(external(c.library+' · '+(book.rights.includes('/zero/')?'CC0':'Public Domain Mark'),book.rights))
-      if(c.service==='iiif'&&!entry)main.append(action('Save to My Library',()=>attempt(()=>{
+      if(!bridge&&c.service==='iiif'&&!entry)main.append(action('Save to My Library',()=>attempt(()=>{
         const reference={page:c.portal,manifest:c.portal}
         const itemData={id:crypto.randomUUID(),title:book.title,kind:'Books',state:'saved',manual:true,reference}
         const next={...c,items:[...c.items,itemData]}
         replace(next)
         item(next,itemData)
       })))
-    },entry)
+    },entry,c,{...r,info:'Public domain · IIIF'})
   }
 
   function accessButtons(c,r,back,entry) {
-    const go=fn=>present(r.title,back,fn,entry)
+    const go=fn=>present(r.title,back,fn,entry,c,r)
     if(canUse(entry)) {
       if(entry&&r.publication) {
         const play=['Movies','TV Shows','Music','Audiobooks'].includes(r.kind)
@@ -976,7 +1013,7 @@ export function libraryCards() {
         for(;shown<end;shown++) {
           const r=records[shown]
           const b=action(r.title,()=>{
-            state.scroll=main.scrollTop
+            if(b.isConnected)state.scroll=main.scrollTop
             state.shown=shown
             const ret=()=>catalog(c,back,state)
             show('Title details',ret)
@@ -1163,6 +1200,11 @@ export function libraryCards() {
 
   function open(focus='') {
     if(dialog) return Promise.resolve()
+    const resume=focus==='return-from-reader'?readerBack:null
+    readerBack=undefined
+    if(focus==='return-from-reader'&&!resume)return Promise.resolve()
+    fromShelf=!!focus&&!resume
+    launch=undefined
     dialog=element('dialog')
     dialog.id='library-cards'
     dialog.setAttribute('aria-labelledby','cards-heading')
@@ -1179,7 +1221,8 @@ export function libraryCards() {
       const [cardId,itemId]=focus.split('.')
       const c=read().find(c=>c.id===cardId)
       const i=c?.items.find(i=>i.id===itemId)
-      if (i) item(c,i)
+      if(resume)resume()
+      else if (i) item(c,i)
       else home()
     } catch {
       show('Library cards')
@@ -1203,6 +1246,9 @@ export function libraryCards() {
     const timer=setInterval(tick,30000)
     document.addEventListener('visibilitychange',tick)
     return new Promise(resolve=>{
+      // Opening a saved public title from a Bluefin media shelf counts as
+      // the user's selection. Loans and external players keep their prompt.
+      if(fromShelf&&bridge)main.querySelector('[data-library-open]')?.click()
       dialog.onclose=()=>{
         generation++
         controller?.abort()
@@ -1213,7 +1259,8 @@ export function libraryCards() {
         dialog.remove()
         dialog=main=status=heading=controller=null
         last=''
-        resolve()
+        resolve(launch)
+        launch=undefined
       }
     })
   }

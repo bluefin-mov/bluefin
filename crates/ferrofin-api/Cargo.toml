@@ -19,6 +19,7 @@ workspace = true
 test-util = []
 
 [dependencies]
+flate2 = { workspace = true, default-features = true }
 bluefin-catalog = { workspace = true, features = ["http"] }
 bluefin-mesh-connect = { workspace = true, default-features = true, features = ["images", "native", "mesh-protocols", "lan-discovery"] }
 base64-022 = { workspace = true, default-features = true }
@@ -109,7 +110,6 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-subscriber.workspace = true
 # Response-compression tests decode what the layer encoded, to prove the
 # decompressed bytes are byte-identical to the uncompressed response.
-flate2 = { workspace = true, default-features = true }
 brotli.workspace = true
 # Upstream xUnit `[Theory]/[InlineData]` cases transliterate to `#[case]`.
 rstest.workspace = true

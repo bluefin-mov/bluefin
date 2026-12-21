@@ -101,6 +101,47 @@ fn proof(r: &Command, policy: &Policy) -> bool {
     );
     verify_device_signature(&r.key, message.as_bytes(), &r.signature).is_ok()
 }
+/// Opt-in only for an operator-pinned passkey on the same library account.
+/// A peer introduction or a stored public verifier cannot confer this right.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlaybackProof {
+    key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+impl PlaybackProof {
+    pub(crate) fn verifies(&self, verifier: &str, message: &[u8]) -> bool {
+        use bluefin_mesh_connect::protocol::{ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES};
+        self.key.len() == ML_DSA_65_PUBLIC_KEY_BYTES
+            && self.signature.len() == ML_DSA_65_SIGNATURE_BYTES
+            && hex(&digest(&self.key)) == verifier
+            && verify_device_signature(&self.key, message, &self.signature).is_ok()
+    }
+}
+
+impl Service {
+    /// Called only after normal peer authorization and handoff revocation
+    /// checks. Recheck the local pin for each signed request, including seeks.
+    pub(crate) async fn playback_pin(&self, session: &str) -> Option<String> {
+        if std::env::var_os("BLUEFIN_OWNER_PLAYBACK").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return None;
+        }
+        let (policy, _) = Policy::load().ok()?;
+        let user: String = sqlx::query_scalar(
+            "SELECT s.UserId FROM BluefinMeshSessions s
+             JOIN BluefinPasskeyLibraries b ON b.SessionId=s.Id
+             JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
+             JOIN BluefinDeviceLinkState d ON d.Id=1
+             JOIN json_each(d.Peers,'$.library_handoffs') h
+               ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
+             WHERE s.Id=?1 AND s.Revoked=0 AND a.ParentSessionId IS NULL
+               AND lower(hex(b.Verifier))=?2 AND json_extract(h.value,'$.introducedBy') IS NOT NULL"
+        ).bind(session).bind(&policy.verifier).fetch_optional(self.db.pool()).await.ok()??;
+        (Uuid::parse_str(&user).ok()? == policy.account).then_some(policy.verifier)
+    }
+}
+
 fn endpoint(s: &str) -> Result<[u8; 32], ApiError> {
     if !id_valid(s) {
         return Err(failed());
@@ -461,6 +502,26 @@ fn member_path(root: &Path, p: &Policy, item: &Value) -> Result<PathBuf, ApiErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_playback_requires_the_pin_and_exact_authenticated_operation() {
+        use bluefin_mesh_connect::{native::DeviceIdentity, protocol::playback_message};
+        let identity = DeviceIdentity::generate().unwrap();
+        let key = identity.public_key();
+        let verifier = hex(&digest(&key));
+        let message = playback_message(&[1;32], "session", "POST", "/play", b"{}");
+        let signature = identity.sign(&message).unwrap();
+        let proof = PlaybackProof { key, signature };
+        assert!(proof.verifies(&verifier, &message));
+        assert!(!proof.verifies(&"0".repeat(64), &message));
+        for other in [
+            playback_message(&[2;32], "session", "POST", "/play", b"{}"),
+            playback_message(&[1;32], "other", "POST", "/play", b"{}"),
+            playback_message(&[1;32], "session", "GET", "/play", b"{}"),
+            playback_message(&[1;32], "session", "POST", "/different", b"{}"),
+            playback_message(&[1;32], "session", "POST", "/play", b"[]"),
+        ] { assert!(!proof.verifies(&verifier, &other)); }
+    }
+
     #[test]
     fn store_is_scoped_sequential_and_quota_bound() {
         let root = tempfile::tempdir().unwrap();

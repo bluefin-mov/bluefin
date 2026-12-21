@@ -71,6 +71,14 @@ pub fn remember(handle: String) {
         STATE.with(|v| v.set("unsaved"));
     });
 }
+// Same passkey-derived signer as library recovery. Its seed and private
+// key never go into the request. The NAS separately checks its local pin.
+pub(super) async fn sign_playback(message: &[u8]) -> Result<Value> {
+    let (_, reader) = identity().await?;
+    let signature = reader.sign(message).map_err(|_| failure())?;
+    Ok(json!({"key":reader.public_key(), "signature":signature}))
+}
+
 async fn publish(session: &Connected, seed: &[u8; 32], reader: &DeviceIdentity) -> Result<()> {
     ensure_current(session).await?;
     validate_descriptor(&session.descriptor)?;

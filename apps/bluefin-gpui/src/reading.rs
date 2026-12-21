@@ -1,5 +1,7 @@
 //! Complete public texts. Keep one verified copy and index the pages into it.
 use super::*;
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+mod scans;
 mod binding;
 mod leaf;
 mod turn;
@@ -8,6 +10,8 @@ use leaf::Gesture;
 use turn::Turn;
 
 pub(super) struct Reader {
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    edition: Option<scans::Edition>,
     tile: Tile,
     bookmark: progress::Key,
     pub(super) pending: Option<host::Pending>,
@@ -295,6 +299,8 @@ impl Reader {
         let bookmark = progress::Key::new(&tile);
         let anchor = bookmark.position() as usize;
         Self {
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            edition: None,
             bookmark,
             jacket: None,
             cover,
@@ -320,6 +326,12 @@ impl Reader {
     }
 
     pub(super) fn synchronize(&mut self, prefs: &Availability, cx: &mut Context<Bluefin>) {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if self.edition.is_some() {
+            // Access is governed by a live grant, independent of the public
+            // starter catalog. The grant owner also handles expiry.
+            return;
+        }
         if !prefs.permits(&self.tile) {
             self.pending = None;
             self.jacket = None;
@@ -371,6 +383,15 @@ impl Reader {
     }
 
     fn reflow(&mut self, layout: PageLayout, cx: &App) {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if self.is_scan() {
+            if self.layout != Some(layout) {
+                self.page = layout.first(self.anchor.min(self.pages.len()-1));
+                self.layout = Some(layout);
+                self.reset_scroll();
+            }
+            return;
+        }
         if self.text.is_empty() || self.layout == Some(layout) {
             return;
         }
@@ -396,6 +417,11 @@ impl Reader {
     }
 
     fn checkpoint(&self) {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if self.is_scan() {
+            self.bookmark.save(self.anchor as u64, self.pages.len() as u64);
+            return;
+        }
         if self.text.is_empty() {
             return;
         }
@@ -512,7 +538,14 @@ impl Bluefin {
                 reader.credits = false;
                 reader.layout = None;
             }
-            "escape" | "back" if !reader.credits => self.reader = None,
+            "escape" | "back" if !reader.credits => {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                if reader.library_handle().is_some() {
+                    reader.release_scans(_w);
+                    self.library_cards("return-from-reader");
+                }
+                self.reader = None;
+            }
             "escape" | "back" | "i" | "info" => {
                 reader.credits = !reader.credits;
                 reader.reset_scroll();
@@ -560,6 +593,10 @@ impl Bluefin {
         let reader = self.reader.as_mut().unwrap();
         let l = PageLayout::new(area.size, tv, reader.zoom);
         reader.reflow(l, cx);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if reader.is_scan() {
+            reader.update_scans(l, w, cx);
+        }
         let reader = self.reader.as_ref().unwrap();
         let narrow = area.size.width < px(360.) || (l.short && area.size.width < px(690.));
         let control = |id, label: &'static str, key| {

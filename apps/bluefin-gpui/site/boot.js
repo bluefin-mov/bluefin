@@ -6,7 +6,9 @@ import { startStream, stopStream } from './streams.js'
 
 import { controls } from './playback.js'
 import { libraryCards } from './library-cards.js'
-const libraries = libraryCards()
+import { libraryPlayer, libraryText } from './library-player.js'
+const libraryPlayback = libraryPlayer()
+const libraries = libraryCards({...libraryPlayback,libraryText})
 globalThis.bluefinOpenLibraries = libraries.open
 globalThis.bluefinLibraryRows = libraries.poll
 globalThis.bluefinLibrarySummary = libraries.summary
@@ -45,6 +47,7 @@ globalThis.bluefinCredits = (media, record) => {
   activeCredit = {media,panel}
 }
 globalThis.bluefinStopped = media => {
+  libraryPlayback.stopped(media)
   if (activeCredit?.media === media) {
     activeCredit.panel.remove()
     activeCredit = undefined

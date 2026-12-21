@@ -4,7 +4,7 @@ use crate::protocol::{self, Result, Session};
 use mesh_connect::{
     ConnectInvite, InviteIntent, ServerAddress,
     browser::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy, now_ms},
-    protocol::{Envelope, Request, Response, ResponsePart},
+    protocol::{Envelope, Request, Response, ResponsePart, COMPACT_ACCEPT, FRAME_HEADER, PLAYBACK_HEADER},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1062,6 +1062,7 @@ struct Connected {
     waiting: RefCell<Vec<(u64, usize, std::task::Waker)>>,
     next_waiter: Cell<u64>,
     received: Cell<u64>,
+    owner_playback: Cell<bool>,
     payload_rate: Cell<Option<(u64, u64)>>,
     last_reply: Cell<Option<(u64, bool)>>,
     installed_at: u64,
@@ -1136,6 +1137,7 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
         waiting: RefCell::default(),
         next_waiter: Cell::new(0),
         received: Cell::new(0),
+        owner_playback: Cell::new(false),
         payload_rate: Cell::new(None),
         last_reply: Cell::new(None),
         installed_at: now_ms().map_err(|_| failure())?,
@@ -1692,6 +1694,24 @@ fn response_mime(headers: &[(String, String)]) -> &str {
         .unwrap_or("")
 }
 
+#[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+fn playback_request(method: &str, path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    match method {
+        "POST" => path.ends_with("/playbackinfo") || path.starts_with("/sessions/playing"),
+        "DELETE" => path == "/videos/activeencodings",
+        "HEAD" | "GET" => (path.starts_with("/videos/") &&
+            (path.ends_with(".m3u8") || path.ends_with(".ts"))) ||
+            (path.starts_with("/audio/") && path.contains("/stream")),
+        _ => false,
+    }
+}
+
+fn wire_mode(headers: &mut Vec<(String, String)>) -> Option<String> {
+    let i = headers.iter().position(|(k,_)| k == FRAME_HEADER)?;
+    Some(headers.remove(i).1)
+}
+
 async fn open_request_once(
     session: &Connected,
     method: &str,
@@ -1723,6 +1743,12 @@ async fn open_request_once(
     } else {
         None
     };
+    // Compatibility negotiation lives inside the authenticated channel.
+    // Older servers accept ordinary Accept headers and return JSON frames.
+    let mut headers = headers.to_vec();
+    if compact_limit.is_none() {
+        headers.push(("accept".into(), COMPACT_ACCEPT.into()));
+    }
     let request = if let Some(limit) = compact_limit {
         if body.len() > limit {
             return Err(Local("Control request size limit.".into()));
@@ -1738,16 +1764,27 @@ async fn open_request_once(
     };
     let mut connection = acquire_connection(session).await?;
     ensure_transport(session)?;
-    connection
-        .send(&json!({"version":1,"body":{
-            "type":if media { "media" } else { "control" }, "session_id":session.descriptor.id,
-            "binding":connection.binding(), "request":request
-        }}))
-        .await
-        .map_err(Transport)?;
+    let binding = connection.binding();
+    let mut control = json!({
+        "type":if media { "media" } else { "control" }, "session_id":session.descriptor.id,
+        "binding":binding, "request":request
+    });
+    #[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+    if session.owner_playback.get() && playback_request(method, url.path()) {
+        let message = mesh_connect::protocol::playback_message(
+            &binding, &session.descriptor.id, method, &path, body,
+        );
+        control["playback"] = library_return::sign_playback(&message).await.map_err(Local)?;
+        ensure_transport(session)?;
+    }
+    connection.send(&json!({"version":1,"body":control})).await.map_err(Transport)?;
     let head: Value = connection.receive().await.map_err(Transport)?;
     ensure_transport(session)?;
-    let head = crate::mesh_response::decode(&head).map_err(Transport)?;
+    let mut head = crate::mesh_response::decode(&head).map_err(Transport)?;
+    if !media && method == "GET" {
+        session.owner_playback.set(head.headers.iter().any(|(k,v)| k == PLAYBACK_HEADER && v == "1"));
+    }
+    head.headers.retain(|(k,_)| k != PLAYBACK_HEADER);
     Ok((connection, head.status, head.headers))
 }
 async fn open_request(
@@ -1783,14 +1820,15 @@ async fn fetch_once(
 ) -> std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), RequestFailure> {
     use RequestFailure::Transport;
     let started = now_ms().ok();
-    let (mut connection, status, headers) =
+    let (mut connection, status, mut headers) =
         open_request_once(session, method, url, headers, body, media).await?;
     let result = n0_future::time::timeout(Duration::from_secs(45), async {
+        let mode = wire_mode(&mut headers);
         let mut bytes = Vec::new();
         loop {
-            let frame: Envelope<ResponsePart> = connection.receive().await.map_err(Transport)?;
+            let frame = connection.receive_response_part(mode.is_some()).await.map_err(Transport)?;
             ensure_transport(session)?;
-            let Some(chunk) = frame.into_chunk().map_err(Transport)? else {
+            let Some(chunk) = frame else {
                 break;
             };
             if bytes.len().saturating_add(chunk.len()) > limit {
@@ -1801,7 +1839,7 @@ async fn fetch_once(
                 .set(session.received.get().saturating_add(chunk.len() as u64));
             bytes.extend_from_slice(&chunk);
         }
-        Ok((status, headers, bytes))
+        Ok((status, headers, bytes, mode))
     })
     .await
     .unwrap_or(Err(Transport(mesh_connect::Error::Timeout)));
@@ -1817,6 +1855,17 @@ async fn fetch_once(
             } else if matches!(response.0, 401 | 403) {
                 session.last_reply.set(None);
             }
+            // Sample the actual transfer above, before expanding catalog JSON.
+            let (status, mut headers, mut bytes, mode) = response;
+            if mode.as_deref() == Some("zlib-v1") {
+                if media || method != "GET" || response_mime(&headers) != "application/json" {
+                    return Err(Transport(mesh_connect::Error::InvalidMessage));
+                }
+                bytes = crate::mesh_response::inflate_catalog(&bytes, limit).map_err(Transport)?;
+                headers.retain(|(k,_)| k != "content-length");
+                headers.push(("content-length".into(), bytes.len().to_string()));
+            }
+            let response = (status, headers, bytes);
             reuse_connection(session, connection);
             Ok(response)
         }
@@ -2066,6 +2115,7 @@ struct MediaStream {
     connection: RefCell<Option<PqcConnection>>,
     cancel: RefCell<Option<mesh_connect::browser::CancelHandle>>,
     head: String,
+    binary: bool,
     started: Option<u64>,
     bytes: Cell<usize>,
     closed: Cell<bool>,
@@ -2097,9 +2147,8 @@ impl MeshMediaStream {
             .take()
             .ok_or_else(|| JsValue::from_str("A media read is already active"))?;
         let result = connection
-            .receive::<Envelope<ResponsePart>>()
+            .receive_response_part(stream.binary)
             .await
-            .and_then(Envelope::into_chunk)
             .and_then(|chunk| {
                 if chunk.as_ref().is_some_and(Vec::is_empty) {
                     Err(mesh_connect::Error::TooLarge)
@@ -2267,8 +2316,9 @@ pub(crate) async fn open_media(
     } else {
         vec![("range".into(), range)]
     };
-    let (connection, status, headers) =
+    let (connection, status, mut headers) =
         open_request(&session, &method, &url, &headers, vec![], true).await?;
+    let binary = wire_mode(&mut headers).as_deref() == Some("binary-v1");
     let cancel = connection.cancel_handle();
     let head = json!({"status":status,"headers":headers}).to_string();
     Ok(MeshMediaStream {
@@ -2278,6 +2328,7 @@ pub(crate) async fn open_media(
             connection: RefCell::new(Some(connection)),
             cancel: RefCell::new(Some(cancel)),
             head,
+            binary,
             started: now_ms().ok(),
             bytes: Cell::new(0),
             closed: Cell::new(false),

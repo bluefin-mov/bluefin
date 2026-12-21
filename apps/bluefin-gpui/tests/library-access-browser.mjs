@@ -30,6 +30,11 @@ const browser=await createRequire(import.meta.url)('playwright')[engine].launch(
 try {
   const ctx=await browser.newContext({viewport:{width:375,height:740},isMobile:true,hasTouch:true,reducedMotion:'reduce'})
   const page=await ctx.newPage(),errors=[],seen=[]
+  const pixel=Buffer.from(await page.evaluate(()=>{
+    const canvas=document.createElement('canvas')
+    canvas.width=canvas.height=1
+    return canvas.toDataURL().split(',')[1]
+  }),'base64')
   let revoked=false
   const until=new Date(Date.now()+86400000).toISOString()
   const shelf={publications:[{metadata:{identifier:'urn:test:1',title:'Loaned book'},links:[{
@@ -43,7 +48,7 @@ try {
     if(u.origin===origin) {
       if(u.pathname==='/') return route.fulfill({contentType:'text/html',headers:{'content-security-policy':policy},
         body:'<meta name="viewport" content="width=device-width"><link rel="stylesheet" href="/style.css">'})
-      if(/^\/(library-(?:reader|access|cards)\.js|style\.css|libraries-us\.json)$/.test(u.pathname)) return route.fulfill({
+      if(/^\/(library-(?:reader|access|cards|player)\.js|style\.css|libraries-us\.json)$/.test(u.pathname)) return route.fulfill({
         body:readFileSync(join(dir,u.pathname)),contentType:u.pathname.endsWith('.js')?'text/javascript':u.pathname.endsWith('.css')?'text/css':'application/json'})
       return route.abort()
     }
@@ -67,7 +72,7 @@ try {
       const files=[1,2].map(i=>[{mimetype:'image/jpeg',width:1600,url:'https://tile.loc.gov/storage-services/'+i+'.jpg'}])
       return route.fulfill({headers,json:u.pathname.includes('/item/')?{item,resources:[{files}]}:{results:[item]}})
     }
-    if(u.hostname==='tile.loc.gov')return route.fulfill({headers,contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64')})
+    if(u.hostname==='tile.loc.gov')return route.fulfill({headers,contentType:'image/png',body:pixel})
     if(req.url()===palace+'groups/')return route.fulfill({headers,contentType:'application/atom+xml',
       body:'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog"><entry><title>Island</title><author><name>Writer</name></author><link rel="alternate" href="'+palace+'works/ISBN/9780000000000"/><link rel="'+acquisition+'/borrow" href="/never"><opds:availability status="available"/><opds:copies available="3"/></link></entry></feed>'})
     if(u.hostname==='openlibrary.org')return route.fulfill({headers,json:{numFound:1,docs:[{title:'Tiny book',editions:{docs:[{key:'/books/OL1M',ebook_access:'public',ia:['tinybook']}]}}]}})
@@ -213,6 +218,55 @@ try {
   await d.getByAltText('Page 2').waitFor()
   assert.doesNotMatch(await page.evaluate(()=>window.stored),/tile.loc.gov|secret|private/)
   await page.evaluate(()=>window.dispatchEvent(new Event('bluefin-retire-media')))
+  await d.waitFor({state:'detached'})
+  // Exercise the production handoff as well as the standalone catalog.
+  const selected=await page.evaluate(async()=>{
+    const {libraryCards}=await import('/library-cards.js')
+    const {libraryPlayer,libraryText}=await import('/library-player.js')
+    window.cards=libraryCards({...libraryPlayer(),libraryText})
+    const card=JSON.parse(window.stored).find(s=>s.service==='opds')
+    const key=card.id+'.'+card.items.find(i=>i.title==='Open book').id
+    const [handle,id,,format]=JSON.parse(await cards.open(key))
+    const text=bluefinLibraryText(handle)
+    bluefinLibraryRelease(handle)
+    return {same:id===key,format,text}
+  })
+  assert(selected.same&&selected.format==='text')
+  assert.match(selected.text,/Chapter one[\s\S]*Next page/)
+  assert.doesNotMatch(selected.text,/unsafe/)
+  revoked=false
+  await page.evaluate(()=>{window.transfer=cards.open()})
+  await click(/Loaned book/)
+  await click('Check library for reading')
+  await d.waitFor({state:'detached'})
+  const result=await page.evaluate(async until=>{
+    const message=await window.transfer
+    const [key]=JSON.parse(message)
+    const text=bluefinLibraryText(key)
+    const expired=bluefinLibraryEnded(key)
+    const clock=Date.now
+    Date.now=()=>Date.parse(until)+1
+    document.dispatchEvent(new Event('visibilitychange'))
+    Date.now=clock
+    return {text,expired:await expired,message}
+  },until)
+  assert.equal(result.text,'Only with a fresh loan.')
+  assert(result.expired)
+  assert.doesNotMatch(result.message,/secret|private|\/loan|urn:test/)
+  await page.evaluate(()=>{window.transfer=cards.open()})
+  await click(/Scanned pages/)
+  await click('Read in Bluefin')
+  await d.waitFor({state:'detached'})
+  const scan=await page.evaluate(async()=>{
+    const [key,,,format,,,count]=JSON.parse(await window.transfer)
+    const bytes=await bluefinLibraryPage(key,0)
+    bluefinLibraryRelease(key)
+    return [format,count,bytes.length]
+  })
+  assert.deepEqual(scan,['scans',2,12])
+  await page.evaluate(()=>{window.transfer=cards.open('return-from-reader')})
+  await expectText(/Scanned pages/)
+  await click('Done')
   await d.waitFor({state:'detached'})
   assert.deepEqual(errors,[])
   console.log(engine,'catalog, EPUB, fresh loan, expiry, revocation, Kanopy, Palace registration, Libby, hosted reader and page resume checks passed')

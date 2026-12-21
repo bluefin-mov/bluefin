@@ -7,6 +7,7 @@ pub(super) struct Gesture {
     fingers: Vec<(u64, Point<Pixels>)>,
     start: Point<Pixels>,
     scroll: Pixels,
+    horizontal: Pixels,
     pub(super) drag: f32,
     pub(super) scale: Option<f32>,
     initial: f32,
@@ -39,6 +40,10 @@ impl Reader {
         } else {
             &self.scroll
         };
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let pan = self.is_scan() && scroll.max_offset().x > px(0.);
+        #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+        let pan = false;
         let g = &mut self.touch;
         if phase == Started {
             if !bounds.contains(&position) || self.credits || !self.error.is_empty() {
@@ -47,6 +52,7 @@ impl Reader {
             if g.fingers.is_empty() {
                 g.start = position;
                 g.scroll = scroll.offset().y;
+                g.horizontal = scroll.offset().x;
                 self.turn_animation = None;
             }
             if g.fingers.len() == 1 {
@@ -84,13 +90,13 @@ impl Reader {
         let width = f32::from(bounds.size.width).max(1.);
         let dx = f32::from(position.x - g.start.x);
         let dy = f32::from(position.y - g.start.y);
-        if dx.abs() > dy.abs() * 1.15 {
+        if !pan && dx.abs() > dy.abs() * 1.15 {
             g.drag = (dx / width).clamp(-1., 1.);
         } else {
             g.drag = 0.;
             if !self.closed {
                 scroll.set_offset(gpui::point(
-                    px(0.),
+                    if pan { (g.horizontal + px(dx)).clamp(-scroll.max_offset().x, px(0.)) } else { px(0.) },
                     (g.scroll + px(dy)).max(-scroll.max_offset().y).min(px(0.)),
                 ));
             }
@@ -237,6 +243,10 @@ impl Reader {
         // While pinching, resize just the two visible pages. Paginate the whole
         // book only on release, using the same pinned byte position.
         let scale = self.touch.scale.or(self.touch.wheel).unwrap_or(self.zoom) / self.zoom;
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if self.is_scan() {
+            return frame.child(self.scan_leaf(l, index, handle, live));
+        }
         let (copy, styled) = self.typeset(index);
         let id = if live {
             gpui::ElementId::from(if second {

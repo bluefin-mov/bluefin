@@ -449,6 +449,17 @@ impl Bluefin {
     pub(crate) fn docked_player(&self) -> Option<&instance::Player> {
         self.music.dock.as_deref().map(|d| &d.player)
     }
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    pub(crate) fn end_docked_library(&mut self, handle: &str) -> bool {
+        if !self.music.dock.as_ref().is_some_and(|d| d.tile.plan["libraryHandle"] == handle) {
+            return false;
+        }
+        self.music = Music::default();
+        self.sing = Panel::default();
+        self.library_video = None;
+        true
+    }
+
     fn expand_music(&mut self) {
         if let Some(dock) = self.music.dock.take() {
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -601,6 +612,16 @@ impl Bluefin {
                 };
                 service.send(Command::Play(Box::new(item), Default::default(), None));
                 self.music.switching = true;
+            }
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            instance::Player::Public(p) if tile.source == browser_files::CARD => {
+                // Replaying this edition must not create a second owner for
+                // the first decoder's temporary grant or object URL.
+                if tile.id == track.id {
+                    p.0.set_current_time(0.);
+                    if p.0.paused() { p.toggle(); }
+                }
+                return;
             }
             instance::Player::Public(_) => {
                 let matches =

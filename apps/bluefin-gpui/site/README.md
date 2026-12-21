@@ -12,7 +12,7 @@ node tests/static-browser.mjs /tmp/bluefin-static
 node tests/graphics-backends.mjs /tmp/bluefin-static
 node tests/startup-recovery.mjs /tmp/bluefin-static
 node tests/tab-return.mjs /tmp/bluefin-static
-node --test tests/library-cards.test.mjs tests/library-access.test.mjs
+node --test tests/library-cards.test.mjs tests/library-access.test.mjs tests/library-player.test.mjs
 node tests/library-access-browser.mjs chromium /tmp/bluefin-static/assets/*
 node tests/library-access-browser.mjs webkit /tmp/bluefin-static/assets/*
 node tests/library-cards-browser.mjs chromium /tmp/bluefin-static/assets/*
@@ -471,6 +471,15 @@ another library, add **IIIF digital edition** with a compatible public
 domain manifest URL. **Save to My Library** keeps a title on its media shelf. Reopening
 a saved Library of Congress item checks the original record. Leaving its
 player saves the page or playback position. Zoom in to read a scan.
+
+Bluefin opens compatible text and EPUB chapters in its book reader. Public
+scans use the same reader, page turns, zoom, two-page layout and bookmarks.
+Select a saved public edition on its media shelf to open it directly.
+Eligible films, recordings and audiobooks use the regular Bluefin controls,
+including pause, seek and the mini-player. A time-limited grant also expires
+while docked. An opaque session handle links the reader or player to the
+current tab. Closing the player or locking the profile releases the grant.
+Kanopy and Internet Archive keep their hosted viewers and access checks.
 
 Matched US libraries offer **More from this library** when other links are
 known. On Palace, choose **Library card options** for published registration

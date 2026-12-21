@@ -33,6 +33,9 @@ reader.prepareZXingModule({ overrides: {
 
 const env = process.env
 const bridge = env.BLUEFIN_TEST_AUTO_NETWORK === '1'
+// With BLUEFIN_TEST_AUTO_NETWORK=1, exercise the passkey owner's actual
+// introduced grant, including a container that requires a browser transcode.
+const ownerPlayback = bridge && env.BLUEFIN_TEST_OWNER_PLAYBACK === '1'
 const earlyReload = bridge && env.BLUEFIN_TEST_EARLY_RELOAD === '1'
 const live = env.BLUEFIN_LIVE_RELEASE === '1'
 // The fixture owner always supplies the first full enrollment invitation.
@@ -115,7 +118,8 @@ async function startFixture() {
   server = spawn(candidate, [], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], env: {
     ...(selected ? { BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT:selected,
       BLUEFIN_LOCAL_CONNECT_SOCKET:join(root, 'identity/control.sock') } : {}),
-    ...(env.BLUEFIN_TEST_STORAGE ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
+    ...(ownerPlayback ? {BLUEFIN_OWNER_PLAYBACK:'1'} : {}),
+    ...(env.BLUEFIN_TEST_STORAGE || ownerPlayback ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
     PATH: env.PATH, TMPDIR: root, FERROFIN_BIND_ADDR: '127.0.0.1', FERROFIN_PORT: String(port),
     FERROFIN_DATA_DIR: join(root, 'data'), FERROFIN_CONFIG_DIR: join(root, 'config'),
     FERROFIN_CACHE_DIR: join(root, 'cache'), FERROFIN_WEB_DIR: join(root, 'web'),
@@ -150,7 +154,10 @@ async function startFixture() {
   }
   db = new DatabaseSync(join(root, 'data/ferrofin.db'), { readOnly: true, timeout: 2000 })
   stage = 'fixture library scan'
-  copyFileSync(fixture, join(root, 'movies/Bluefin Relay Fixture.mp4'))
+  if (ownerPlayback) {
+    execFileSync(env.BLUEFIN_TEST_FFMPEG, ['-loglevel','error','-nostdin','-i',fixture.pathname,
+      '-c','copy',join(root,'movies/Bluefin Relay Fixture.mkv')])
+  } else copyFileSync(fixture, join(root, 'movies/Bluefin Relay Fixture.mp4'))
   const query = new URLSearchParams({
     name: 'Relay Fixture', collectionType: 'movies', paths: join(root, 'movies'), refreshLibrary: 'true'
   })
@@ -372,7 +379,7 @@ async function receive(name, code, count, issuer) {
   checkGrants(count)
   // Allow the automatic GPUI source selection to settle before a second open.
   await wait(4000)
-  if (env.BLUEFIN_TEST_LIBRARY_PLAYBACK !== '1') await verifyMedia(page, name)
+  if (!ownerPlayback && env.BLUEFIN_TEST_LIBRARY_PLAYBACK !== '1') await verifyMedia(page, name)
   return page
 }
 
@@ -566,11 +573,16 @@ async function freshSession(page, expected) {
   assert.equal(await page.evaluate(async () => JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true)).peers.length),0)
 }
 
-async function storageTest(b,c) {
+async function pinIntroducedOwner() {
   stage = 'Managed storage with explicit OS pin for the introduced owner only'
   const binding = () => db.prepare("SELECT lower(hex(v.Verifier)) verifier, s.UserId account FROM BluefinPasskeyLibraries v JOIN BluefinMeshSessions s ON v.SessionId=s.Id JOIN BluefinDeviceAccess a ON a.SessionId=s.Id JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id)) WHERE json_extract(h.value,'$.introducedBy') IS NOT NULL").get()
   await until(()=>!!binding(),30000)
   writeFileSync(join(root,'data/policy.json'),JSON.stringify({...binding(),quota:8*1048576}),{mode:0o600})
+  return binding()
+}
+
+async function storageTest(b,c) {
+  const ownerPin = await pinIntroducedOwner()
   const assets = '/assets/' + readdirSync(join(site,'assets'))[0]
   const snippet = readdirSync(join(site,assets,'snippets')).find(dir=>dir.startsWith('bluefin-gpui-'))
   async function open(page) {
@@ -632,7 +644,7 @@ async function storageTest(b,c) {
   })
   await open(b)
   await box.getByText(/private-example/).first().waitFor()
-  const remoteDir=join(root,'data',binding().verifier)
+  const remoteDir=join(root,'data',ownerPin.verifier)
   const file = ext=>readFileSync(join(remoteDir,readdirSync(remoteDir).find(f=>f.endsWith(ext))))
   assert(!file('.data').includes(Buffer.alloc(100,123)))
   assert(!file('.index').includes('private-example'))
@@ -677,28 +689,39 @@ try {
     assert(await a.evaluate(async () => (await platform.recentMeshHome('0'.repeat(64))) === undefined))
     console.log('Protected Home metadata saved. Different account scope returned no rows.')
   }
-  if (env.BLUEFIN_TEST_LIBRARY_PLAYBACK === '1') {
+  if (env.BLUEFIN_TEST_LIBRARY_PLAYBACK === '1' || ownerPlayback) {
+    let viewer = a
+    if (ownerPlayback) {
+      viewer = await receive('B', await issue(a,'A'), 2, a)
+      await pinIntroducedOwner()
+      await a.context().close()
+    }
     stage = 'Play a connected library movie from Home after reopening'
-    await a.reload()
-    await unlock(a)
-    await until(() => a.evaluate(async () => (await sources()).length === 1), 30000)
+    await viewer.reload()
+    await unlock(viewer)
+    await until(() => viewer.evaluate(async () => (await sources()).length === 1), 30000)
     await wait(4200)
     const responses = []
-    a.on('response', res => {
+    viewer.on('response', res => {
       if (new URL(res.url()).pathname.startsWith('/bluefin-media/')) responses.push(res.status())
     })
     // In this 390 x 844 fixture the only library title is the Home hero.
-    await a.touchscreen.tap(95, 340)
-    await a.waitForFunction(() => {
+    await viewer.touchscreen.tap(95, 340)
+    await viewer.waitForFunction(() => {
       const video = document.querySelector('#media')
       return video && video.videoWidth && !video.paused && video.readyState >= 2
     }, null, {timeout:20000})
-    const start = await a.evaluate(() => document.querySelector('#media').currentTime)
-    await a.waitForFunction(t => {
+    const start = await viewer.evaluate(() => document.querySelector('#media').currentTime)
+    await viewer.waitForFunction(t => {
       const video = document.querySelector('#media')
       return video && !video.paused && video.currentTime > t + 4 && video.getVideoPlaybackQuality().totalVideoFrames > 1
     }, start, {timeout:12000})
     assert(responses.some(code => code === 200 || code === 206))
+    if (ownerPlayback) {
+      assert(db.prepare("SELECT count(*) n FROM FerrofinPlaybackSessions WHERE Container='mkv' AND TargetContainer='ts'").get().n > 0)
+      checkGrants(2)
+      console.log('Introduced owner passkey played MKV via HLS after the introducing device closed')
+    }
     assert.deepEqual(failures, [])
     console.log('Home Play decoded moving library video for four seconds after reopening')
   } else if (env.BLUEFIN_TEST_OPENING === '1') {

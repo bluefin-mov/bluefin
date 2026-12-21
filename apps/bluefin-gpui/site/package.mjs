@@ -29,7 +29,7 @@ rmSync(join(stage, 'README.md'))
 const interiors = [...Array.from({length:6}, (_,i) => 'radiance-'+i+'.webp'), ...Array.from({length:11}, (_,i) => ['seat-'+i+'.webp','upright-'+i+'.webp']).flat(), 'walnut.webp', 'amplifier.webp', 'heritage.webp', 'den-360.webp', 'moon-print.webp', 'parlor-360.webp', 'loft-360.webp', 'cinema-360.webp', 'auditorium-360.webp', 'oled-360.webp', 'waterfront.webp', 'bay.bin', 'lunar.bin', 'still-life.webp', 'textiles.webp', 'coast.webp', 'den.webp', 'parlor.webp', 'loft.webp', 'cinema.webp', 'nocturne.webp', 'furnishings.bin', 'fixtures.bin', 'heritage.bin']
 for (const name of interiors) renameSync(join(stage, name), join(build, name))
 for (const name of ['snippets', 'bluefin_gpui.js', 'room-mic.js']) renameSync(join(stage, name), join(build, name))
-for (const name of ['vault.js', 'recovery.js', 'startup.js', 'style.css', 'streams.js', 'library-cards.js', 'library-access.js', 'library-reader.js', 'libraries-us.json', 'install.js', 'playback.js', 'release.js']) copyFileSync(join('site', name), join(build, name))
+for (const name of ['vault.js', 'recovery.js', 'startup.js', 'style.css', 'streams.js', 'library-cards.js', 'library-access.js', 'library-reader.js', 'library-player.js', 'libraries-us.json', 'install.js', 'playback.js', 'release.js']) copyFileSync(join('site', name), join(build, name))
 for (const name of ['navy', 'silver', 'periwinkle']) {
   copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
 }

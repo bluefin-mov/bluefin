@@ -10,7 +10,7 @@ use axum::{
     http::{HeaderName, HeaderValue, Method, Request, Uri, header},
 };
 use bluefin_mesh_connect::native::{PqcConnection, PqcEndpoint};
-use bluefin_mesh_connect::protocol::{RESPONSE_CHUNK_BYTES as CHUNK, response_chunk};
+use bluefin_mesh_connect::protocol::{RESPONSE_CHUNK_BYTES as CHUNK, COMPACT_ACCEPT, FRAME_HEADER, PLAYBACK_HEADER, playback_message};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -85,6 +85,8 @@ struct Control {
     session_id: String,
     binding: [u8; 32],
     request: HttpRequest,
+    #[serde(default)]
+    playback: Option<crate::handlers::bluefin_mesh_accounts::managed_storage::PlaybackProof>,
 }
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -669,6 +671,45 @@ fn indirect_library_is_read_only_even_when_the_transport_is_direct() {
     }
 }
 
+/// Limit the additional permission to VOD playback. The router still checks
+/// the selected account, item visibility, codecs and transcoding policy.
+fn playback_operation(method: &Method, uri: &Uri) -> bool {
+    let path = uri.path().to_ascii_lowercase();
+    let parts: Vec<_> = path[1..].split('/').collect();
+    let id = |s: &str| uuid::Uuid::parse_str(s).is_ok();
+    match (method, parts.as_slice()) {
+        (&Method::POST, ["items", item, "playbackinfo"]) => id(item) && uri.query().is_none(),
+        (&Method::POST, ["sessions","playing"] | ["sessions","playing","progress" | "stopped"]) =>
+            uri.query().is_none(),
+        (&Method::GET | &Method::HEAD, ["videos", item, "master.m3u8" | "main.m3u8"])
+        | (&Method::GET | &Method::HEAD, ["audio", item, "stream" | "stream.mp3"]) => id(item),
+        (&Method::GET | &Method::HEAD, ["videos", item, "hls1","main", file]) => id(item)
+            && file.strip_suffix(".ts").is_some_and(|s| s.parse::<u32>().is_ok()),
+        (&Method::DELETE, ["videos", "activeencodings"]) => {
+            let query = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                .collect::<Vec<_>>();
+            query.len() == 2 && query.iter().any(|(k,v)| k == "playSessionId" && id(v))
+                && query.iter().any(|(k,v)| k == "deviceId" && id(v))
+        }
+        _ => false,
+    }
+}
+
+fn compact_catalog(bytes: Vec<u8>) -> (Vec<u8>, &'static str) {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+    if bytes.len() >= 1024 {
+        let mut writer = ZlibEncoder::new(Vec::new(), Compression::fast());
+        if writer.write_all(&bytes).is_ok()
+            && let Ok(smaller) = writer.finish()
+            && smaller.len() < bytes.len()
+        {
+            return (smaller, "zlib-v1");
+        }
+    }
+    (bytes, "binary-v1")
+}
+
 async fn forward(
     connection: &mut PqcConnection,
     state: &AppState,
@@ -683,9 +724,36 @@ async fn forward(
         .authorization(state, peer, &control.session_id, origin)
         .await?;
     let (method, uri) = validate_request(&control.request, control.kind == ControlKind::Media)?;
-    if service.library_read_only(&control.session_id).await? {
-        read_only_request(&mut control.request, &method, &uri)?;
+    let binary = control.request.headers.iter().any(|(k,v)| k == "accept" && v == COMPACT_ACCEPT);
+    if binary {
+        control.request.headers.retain(|(k,v)| k != "accept" || v != COMPACT_ACCEPT);
     }
+    let read_only = service.library_read_only(&control.session_id).await?;
+    let advertise = binary && control.kind == ControlKind::Control && method == Method::GET;
+    let pin = if read_only && (advertise || control.playback.is_some()) {
+        service.playback_pin(&control.session_id).await
+    } else { None };
+    if read_only {
+        let signed = if let Some(proof) = &control.playback {
+            if !playback_operation(&method, &uri) || !proof.verifies(
+                pin.as_deref().ok_or_else(denied)?,
+                &playback_message(&control.binding, &control.session_id,
+                    &control.request.method, &control.request.path, &control.request.body),
+            ) { return Err(denied()); }
+            true
+        } else { false };
+        if !signed {
+            read_only_request(&mut control.request, &method, &uri)?;
+        } else if uri.path().to_ascii_lowercase().ends_with("/playbackinfo") {
+            let mut body: Value = serde_json::from_slice(&control.request.body).map_err(|_| malformed())?;
+            let fields = body.as_object_mut().ok_or_else(malformed)?;
+            fields.insert("AutoOpenLiveStream".into(), Value::Bool(false));
+            control.request.body = serde_json::to_vec(&body).map_err(|_| malformed())?;
+        }
+    }
+    let catalog = binary && method == Method::GET && control.kind == ControlKind::Control
+        && matches!(uri.path().split('/').nth(1), Some("Items" | "Users" | "UserViews" |
+            "Shows" | "Movies" | "Genres" | "Artists" | "MusicGenres" | "Studios" | "Years" | "LiveTv"));
     if method == Method::POST
         && uri.path().starts_with("/Items/")
         && uri.path().ends_with("/PlaybackInfo")
@@ -718,6 +786,9 @@ async fn forward(
     {
         return Err(denied());
     }
+    if advertise && pin.is_some() {
+        headers.push((PLAYBACK_HEADER.into(), "1".into()));
+    }
     let manifest =
         uri.path().to_ascii_lowercase().ends_with(".m3u8") || content_type.contains("mpegurl");
     let buffered =
@@ -732,6 +803,10 @@ async fn forward(
                 && uri.path() == bluefin_mesh_connect::protocol::DEVICE_CONTROL_PATH,
         )
         .await?;
+        let (bytes, mode) = if catalog && status == 200 && content_type.contains("json") {
+            compact_catalog(bytes)
+        } else { (bytes, "binary-v1") };
+        if binary { headers.push((FRAME_HEADER.into(), mode.into())); }
         headers.retain(|(k, _)| k != "content-length");
         headers.push(("content-length".into(), bytes.len().to_string()));
         connection.send(&json!({"version":1,"body":{"type":"response_head","status":status,"headers":headers}})).await.map_err(transport)?;
@@ -741,11 +816,12 @@ async fn forward(
                 .authorization(state, peer, &control.session_id, origin)
                 .await?;
             connection
-                .send(&response_chunk(chunk))
+                .send_response_part(binary, Some(chunk))
                 .await
                 .map_err(transport)?;
         }
     } else {
+        if binary { headers.push((FRAME_HEADER.into(), "binary-v1".into())); }
         connection.send(&json!({"version":1,"body":{"type":"response_head","status":status,"headers":headers}})).await.map_err(transport)?;
         let secret = authorization.token.expose().as_bytes();
         let mut pending = Vec::with_capacity(CHUNK + secret.len());
@@ -768,7 +844,7 @@ async fn forward(
                         .authorization(state, peer, &control.session_id, origin)
                         .await?;
                     connection
-                        .send(&response_chunk(&pending[..send_len]))
+                        .send_response_part(binary, Some(&pending[..send_len]))
                         .await
                         .map_err(transport)?;
                     pending.drain(..send_len);
@@ -781,13 +857,13 @@ async fn forward(
                 .authorization(state, peer, &control.session_id, origin)
                 .await?;
             connection
-                .send(&response_chunk(&pending))
+                .send_response_part(binary, Some(&pending))
                 .await
                 .map_err(transport)?;
         }
     }
     connection
-        .send(&json!({"version":1,"body":{"type":"response_end"}}))
+        .send_response_part(binary, None)
         .await
         .map_err(transport)
 }
@@ -900,6 +976,38 @@ fn sanitize_manifest(bytes: &[u8], secret: &str) -> Result<Vec<u8>, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn owner_playback_is_narrower_than_a_resource_grant() {
+        let id = uuid::Uuid::new_v4();
+        for (method, path, allowed) in [
+            ("POST", format!("/Items/{id}/PlaybackInfo"), true),
+            ("GET", format!("/Videos/{id}/hls1/main/34.ts?runtimeTicks=0"), true),
+            ("GET", format!("/Videos/{id}/hls1/main/oops.ts"), false),
+            ("POST", "/Sessions/Playing/Progress".into(), true),
+            ("DELETE", format!("/Videos/ActiveEncodings?deviceId={id}&playSessionId={id}"), true),
+            ("DELETE", "/Videos/ActiveEncodings".into(), false),
+            ("DELETE", format!("/Items/{id}"), false),
+            ("GET", format!("/Items/{id}/Download"), false),
+            ("POST", "/LiveTv/Timers".into(), false),
+            ("POST", "/Bluefin/Connect/Devices".into(), false),
+        ] {
+            assert_eq!(playback_operation(&method.parse().unwrap(), &path.parse().unwrap()), allowed);
+        }
+    }
+
+    #[test]
+    fn catalog_compression_skips_short_replies_and_round_trips_lists() {
+        use std::io::Read;
+        let small = b"{}".to_vec();
+        assert_eq!(compact_catalog(small.clone()), (small, "binary-v1"));
+        let raw = br#"{"Name":"Relay Fixture","Type":"Episode"}"#.repeat(1024);
+        let (compressed, mode) = compact_catalog(raw.clone());
+        assert_eq!(mode, "zlib-v1");
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(&compressed[..]).read_to_end(&mut decoded).unwrap();
+        assert_eq!(raw, decoded);
+    }
+
     #[test]
     fn mesh_playback_budgets_automatic_quality_only() {
         for (relay, rtt, estimate, loss, original, expected) in [
