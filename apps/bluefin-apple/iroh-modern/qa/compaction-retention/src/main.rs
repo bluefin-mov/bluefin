@@ -43,14 +43,14 @@ unsafe impl GlobalAlloc for Meter {
 #[global_allocator]
 static ALLOCATOR: Meter = Meter;
 
-#[path = "../../../vendor/noq-proto-1.4.0/src/range_set/mod.rs"]
+#[path = "../../../vendor/noq-proto-1.7.0/src/range_set/mod.rs"]
 mod range_set;
 
 mod connection {
     mod assembler {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../vendor/noq-proto-1.4.0/src/connection/assembler.rs"
+            "/../../vendor/noq-proto-1.7.0/src/connection/assembler.rs"
         ));
 
         fn packet(size: usize) -> Bytes {

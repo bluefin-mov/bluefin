@@ -21,8 +21,8 @@ export CARGO_TARGET_DIR
 # Select the target archiver before Cargo builds ring and other C dependencies.
 . "$root/scripts/bluefin-wasm-toolchain.sh"
 
-if [ "$(wasm-bindgen --version)" != "wasm-bindgen 0.2.126" ]; then
-    echo "Install wasm-bindgen CLI 0.2.126 to match the browser crate lockfile." >&2
+if [ "$(wasm-bindgen --version)" != "wasm-bindgen 0.2.130" ]; then
+    echo "Install wasm-bindgen CLI 0.2.130 to match the browser crate lockfile." >&2
     exit 2
 fi
 cargo build --manifest-path "$app/Cargo.toml" --locked --release \

@@ -19,5 +19,5 @@ test = false
 bench = false
 
 [dependencies]
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 tinyvec = { version = "=1.13.3", features = ["alloc"] }

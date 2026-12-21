@@ -22,7 +22,7 @@ const TOOLS = Object.freeze({
   babel: '7.29.13',
   presetEnv: '7.29.7',
   acorn: '8.19.0',
-  packageLockSha256: '1ce287e10902059543f62e053bb88a17eb341f73744c8a2e37855070c825cfd3',
+  packageLockSha256: 'ff7dd0acd95433ab8d945802336f10de317220f4f6ec6a24ed1575dc819b810b',
 });
 const TOOL_PACKAGES = Object.freeze([
   ['@babel/core', TOOLS.babel,
@@ -40,7 +40,7 @@ const MAX_MANIFEST = 1024 * 1024;
 const MAX_TOTAL = 256 * 1024 * 1024;
 const MAX_SCRIPTS = 64;
 const HASH = /^[0-9a-f]{64}$/;
-const HLS_INTEGRITY = 'sha512-3GlxGdPvT2YHvQYOt+yOzT/DEior/qJVNIylHA77kgeoBTdQQqi70GwefNEUmHQeNGyjC8U62+bruqW/Tpm+tg==';
+const HLS_INTEGRITY = 'sha512-QeE7+eC4fQ5LoeUbfg86tf6M5Nr9LMPMtRCRN42SsKM7AAKGjNULFFlWfKlNZDtBbFBmwQ8VM/pKIcx7TvNE5g==';
 const ROW_KEYS = ['path', 'inputKind', 'sourcePath', 'sourceBytes', 'sourceSha256',
   'outputPath', 'bytes', 'sha256'];
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
@@ -181,17 +181,17 @@ function engineInput(engine, repo, sourceInput = regular) {
     'packageLockSha256', 'dependencies', 'requiredExports', 'inputs', 'sourceInputs', 'transformed', 'explicitWasmLocatorReplacements', 'files'],
   'The original engine manifest');
   if (manifest.schema !== 1 || manifest.kind !== 'bluefin-tv-device-engine' ||
-      manifest.feature !== 'tv-web-host' || manifest.wasmBindgen !== '0.2.126' ||
+      manifest.feature !== 'tv-web-host' || manifest.wasmBindgen !== '0.2.130' ||
       manifest.format !== 'classic' || manifest.explicitWasmLocatorReplacements !== 1)
     throw Error('Use the qualified classic TV engine.');
-  same(manifest.tools, { metro: '0.83.8', babel: TOOLS.babel, hls: '1.7.4' }, 'Engine tools');
+  same(manifest.tools, { metro: '0.83.8', babel: TOOLS.babel, hls: '1.7.5' }, 'Engine tools');
   if (manifest.packageLockSha256 !== TOOLS.packageLockSha256)
     throw Error('The engine npm lock does not match its binding.');
   if (!Array.isArray(manifest.dependencies) || manifest.dependencies.length !== 1)
     throw Error('The engine HLS dependency inventory is invalid.');
   const dependency = manifest.dependencies[0];
   exactKeys(dependency, ['name', 'version', 'integrity', 'entry', 'entrySha256', 'licenseSha256'], 'The engine HLS dependency');
-  if (dependency.name !== 'hls.js' || dependency.version !== '1.7.4' ||
+  if (dependency.name !== 'hls.js' || dependency.version !== '1.7.5' ||
       dependency.integrity !== HLS_INTEGRITY || dependency.entry !== 'dist/hls.light.js' ||
       !HASH.test(dependency.entrySha256) || !HASH.test(dependency.licenseSha256))
     throw Error('The engine HLS dependency does not match its binding.');

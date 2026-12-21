@@ -7,8 +7,8 @@
 //! The sender of a forwarded notice is not its original publisher.
 //!
 //! Every peer has a bounded independent queue. A slow connection cannot stall
-//! the state machine, other topics or healthy peers. Upstream's SendDropped and
-//! timer inputs retain its repair behavior. Rejoining also emits NeighborUp so
+//! the state machine, other topics or healthy peers. Dropped queue entries are returned
+//! directly to the upstream state machine for repair. Rejoining also emits NeighborUp so
 //! the application can reconcile authoritative durable state after an outage.
 
 use super::mesh_protocol_platform::{
@@ -21,7 +21,7 @@ use iroh_gossip::proto::{self, topic};
 use rand::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, RwLock, Weak},
 };
@@ -100,7 +100,7 @@ struct Wire {
     message: topic::Message<PeerId>,
 }
 
-// The pinned 0.102.0 sans-I/O API exposes Message::kind but keeps payload
+// The pinned 0.103.0 sans-I/O API exposes Message::kind but keeps payload
 // fields private. This minimal serde view checks its public wire encoding
 // before the state machine can cache or forward a data message. The real
 // three-node conformance test exercises this view against upstream output.
@@ -164,10 +164,6 @@ enum Input {
     Disconnected {
         peer: PeerId,
         topic: Topic,
-    },
-    Dropped {
-        peer: PeerId,
-        wire: Wire,
     },
 }
 
@@ -315,6 +311,92 @@ struct Actor {
     traffic: BTreeMap<PeerId, (Instant, usize)>,
 }
 
+// Gossip 0.103 asks for synchronous queue feedback. The callbacks borrow
+// disjoint actor fields and never block the state machine on network I/O.
+struct TopicIo<'a> {
+    topic: Topic,
+    epoch: u64,
+    endpoint: &'a PqcEndpoint,
+    policies: &'a Policies,
+    input: &'a mpsc::Sender<Input>,
+    events: &'a broadcast::Sender<Event>,
+    outbound: &'a mut BTreeMap<PeerId, Outbound>,
+    timers: &'a mut Vec<(Instant, Topic, u64, topic::Timer<PeerId>)>,
+    timer_count: usize,
+    overflow: bool,
+}
+
+impl topic::IO<PeerId> for TopicIo<'_> {
+    fn send(
+        &mut self,
+        peer: PeerId,
+        message: impl Into<topic::Message<PeerId>>,
+    ) -> Option<topic::Message<PeerId>> {
+        if self.overflow || permitted(self.policies, self.topic, peer).is_none() {
+            return None;
+        }
+        let queue = self.outbound.entry(peer).or_insert_with(|| {
+            let (sender, receiver) = mpsc::channel(PEER_QUEUE);
+            let worker = spawn(send_peer(
+                peer,
+                receiver,
+                self.endpoint.clone(),
+                self.policies.clone(),
+                self.input.clone(),
+                self.events.clone(),
+            ));
+            Outbound { sender, worker }
+        });
+        let wire = Wire {
+            topic: self.topic,
+            message: message.into(),
+        };
+        queue.sender.try_send(wire).err().map(|error| {
+            let _ = self.events.send(Event::Lagged { topic: self.topic });
+            error.into_inner().message
+        })
+    }
+
+    fn emit(&mut self, event: proto::Event<PeerId>) {
+        if self.overflow {
+            return;
+        }
+        let topic = self.topic;
+        let event = match event {
+            proto::Event::NeighborUp(peer) => Some(Event::NeighborUp { topic, peer }),
+            proto::Event::NeighborDown(peer) => Some(Event::NeighborDown { topic, peer }),
+            proto::Event::Received(event) => postcard::from_bytes::<Notice>(&event.content)
+                .ok()
+                .filter(|notice| notice.generation != 0)
+                .map(|notice| Event::Notice {
+                    topic,
+                    via: event.delivered_from,
+                    notice,
+                }),
+            _ => None,
+        };
+        if let Some(event) = event {
+            let _ = self.events.send(event);
+        }
+    }
+
+    fn schedule(&mut self, delay: Duration, timer: impl Into<topic::Timer<PeerId>>) {
+        if self.timer_count >= MAX_TIMERS_PER_TOPIC || self.timers.len() >= MAX_TIMERS {
+            // Upstream has marked this timer as armed. Discard the affected
+            // state after the callback instead of silently losing the timer.
+            self.overflow = true;
+            return;
+        }
+        self.timers
+            .push((Instant::now() + delay, self.topic, self.epoch, timer.into()));
+        self.timer_count += 1;
+    }
+
+    fn peer_data(&mut self, _peer: PeerId, _data: proto::PeerData) {
+        // Advertised addresses never grant access or change the trusted routes.
+    }
+}
+
 impl Actor {
     async fn run(mut self) {
         let mut clock = interval(Duration::from_millis(100));
@@ -403,9 +485,6 @@ impl Actor {
             }
             Input::Disconnected { peer, topic } => {
                 self.drive(topic, topic::InEvent::PeerDisconnected(peer))
-            }
-            Input::Dropped { peer, wire } => {
-                self.drive(wire.topic, topic::InEvent::SendDropped(peer, wire.message))
             }
         }
     }
@@ -501,97 +580,34 @@ impl Actor {
     }
 
     fn drive(&mut self, topic: Topic, input: topic::InEvent<PeerId>) {
-        let Some(state) = self.topics.get_mut(&topic) else {
-            return;
-        };
-        let epoch = state.epoch;
-        let output = state.state.handle(input, Instant::now()).collect();
-        if !self.deliver_output(topic, epoch, output) {
+        if !self.try_drive(topic, input) {
             self.recover_topic_after_timer_overflow(topic);
         }
     }
 
-    fn deliver_output(
-        &mut self,
-        topic: Topic,
-        epoch: u64,
-        mut output: VecDeque<topic::OutEvent<PeerId>>,
-    ) -> bool {
-        let mut topic_timers = self
+    fn try_drive(&mut self, topic: Topic, input: topic::InEvent<PeerId>) -> bool {
+        let Some(state) = self.topics.get_mut(&topic) else {
+            return true;
+        };
+        let timer_count = self
             .timers
             .iter()
             .filter(|(_, id, _, _)| *id == topic)
             .count();
-        while let Some(event) = output.pop_front() {
-            match event {
-                topic::OutEvent::SendMessage(peer, message) => {
-                    if permitted(&self.policies, topic, peer).is_none() {
-                        continue;
-                    }
-                    if !self.outbound.contains_key(&peer) {
-                        let (sender, receiver) = mpsc::channel(PEER_QUEUE);
-                        let worker = spawn(send_peer(
-                            peer,
-                            receiver,
-                            self.endpoint.clone(),
-                            self.policies.clone(),
-                            self.input.clone(),
-                            self.events.clone(),
-                        ));
-                        self.outbound.insert(peer, Outbound { sender, worker });
-                    }
-                    let wire = Wire { topic, message };
-                    if let Err(error) = self.outbound[&peer].sender.try_send(wire) {
-                        let wire = error.into_inner();
-                        if let Some(state) = self.topics.get_mut(&topic) {
-                            output.extend(state.state.handle(
-                                topic::InEvent::SendDropped(peer, wire.message),
-                                Instant::now(),
-                            ));
-                        }
-                        let _ = self.events.send(Event::Lagged { topic });
-                    }
-                }
-                topic::OutEvent::EmitEvent(event) => {
-                    let event = match event {
-                        proto::Event::NeighborUp(peer) => Some(Event::NeighborUp { topic, peer }),
-                        proto::Event::NeighborDown(peer) => {
-                            Some(Event::NeighborDown { topic, peer })
-                        }
-                        proto::Event::Received(event) => {
-                            postcard::from_bytes::<Notice>(&event.content)
-                                .ok()
-                                .filter(|notice| notice.generation != 0)
-                                .map(|notice| Event::Notice {
-                                    topic,
-                                    via: event.delivered_from,
-                                    notice,
-                                })
-                        }
-                        _ => None,
-                    };
-                    if let Some(event) = event {
-                        let _ = self.events.send(event);
-                    }
-                }
-                topic::OutEvent::ScheduleTimer(delay, timer) => {
-                    if topic_timers < MAX_TIMERS_PER_TOPIC && self.timers.len() < MAX_TIMERS {
-                        self.timers
-                            .push((Instant::now() + delay, topic, epoch, timer));
-                        topic_timers += 1;
-                    } else {
-                        // Upstream has already set its scheduled flags and
-                        // retained state for this timer. Never leave that
-                        // state alive with a silently discarded timer.
-                        return false;
-                    }
-                }
-                // These are protocol suggestions, never new policy or routes.
-                topic::OutEvent::PeerData(_, _) | topic::OutEvent::DisconnectPeer(_) => {}
-                _ => {}
-            }
-        }
-        true
+        let mut io = TopicIo {
+            topic,
+            epoch: state.epoch,
+            timer_count,
+            overflow: false,
+            endpoint: &self.endpoint,
+            policies: &self.policies,
+            input: &self.input,
+            events: &self.events,
+            outbound: &mut self.outbound,
+            timers: &mut self.timers,
+        };
+        state.state.handle(input, Instant::now(), &mut io);
+        !io.overflow
     }
 
     fn recover_topic_after_timer_overflow(&mut self, topic: Topic) {
@@ -613,23 +629,17 @@ impl Actor {
             getrandom::fill(&mut seed).map_err(|_| Error::Randomness)?;
             self.next_epoch = self.next_epoch.checked_add(1).ok_or(Error::TooLarge)?;
             let epoch = self.next_epoch;
-            let mut state = topic::State::with_rng(
+            let state = topic::State::with_rng(
                 self.me,
                 Some(proto::PeerData::default()),
                 proto::Config::default(),
                 StdRng::from_seed(seed),
             );
-            let output = state
-                .handle(
-                    topic::InEvent::Command(proto::Command::Join(peers)),
-                    Instant::now(),
-                )
-                .collect();
             self.topics.insert(topic, TopicState { epoch, state });
             // Attempt recovery once, without recursively resetting if even
             // the bounded initial roster cannot fit. Existing queued notices
             // remain hints only and use the same unchanged admission policy.
-            Ok(self.deliver_output(topic, epoch, output))
+            Ok(self.try_drive(topic, topic::InEvent::Command(proto::Command::Join(peers))))
         })();
         if !matches!(restarted, Ok(true)) {
             self.topics.remove(&topic);
@@ -732,9 +742,9 @@ async fn send_peer(
                 conn.abort();
             }
             let topic = wire.topic;
-            if input.send(Input::Dropped { peer, wire }).await.is_err() {
-                break;
-            }
+            // A transport failure happens after admission to the local queue.
+            // Invalidate the hint stream and rejoin through normal peer policy.
+            let _ = events.send(Event::Lagged { topic });
             if input
                 .send(Input::Disconnected { peer, topic })
                 .await
@@ -1000,6 +1010,13 @@ mod tests {
             ),
         );
         assert!(actor.topics[&busy].state.has_active_peers());
+        // 0.103 starts a shared maintenance timer on the first announcement.
+        // Prime it with a different hash so the delta measures only the repair
+        // of a hash which was outstanding before the overflow.
+        actor.drive(
+            busy,
+            topic::InEvent::RecvMessage(peer, missing_notices(10_000, 1)),
+        );
         let before = actor.timers.len();
         actor.drive(
             busy,
@@ -1010,6 +1027,11 @@ mod tests {
             before + 1,
             "the recovered state still believed a missing hash had a timer"
         );
+        actor.drive(
+            busy,
+            topic::InEvent::RecvMessage(peer, missing_notices(1, 1)),
+        );
+        assert_eq!(actor.timers.len(), before + 1, "duplicate repair timer");
         actor.endpoint.close().await;
     }
 

@@ -55,10 +55,10 @@ mhr-gpui-web = { path = "vendor/mhr-gpui-web-0.2.1" }
 mhr-gpui-wgpu = { path = "vendor/mhr-gpui-wgpu-0.2.1" }
 mhr-gpui = { path = "vendor/mhr-gpui-0.2.1" }
 # One reviewed Iroh source supplies relay recovery on every client platform.
-iroh = { path = "../../vendor/iroh-server-1.4.2" }
-noq-proto = { path = "../bluefin-apple/iroh-modern/vendor/noq-proto-1.4.0" }
-netdev = { path = "../bluefin-apple/iroh-modern/vendor/netdev-0.47.0" }
-netwatch = { path = "../bluefin-apple/iroh-modern/vendor/netwatch-0.20.2" }
+iroh = { path = "../../vendor/iroh-server-1.7.0" }
+noq-proto = { path = "../bluefin-apple/iroh-modern/vendor/noq-proto-1.7.0" }
+netdev = { path = "../bluefin-apple/iroh-modern/vendor/netdev-0.48.1" }
+netwatch = { path = "../bluefin-apple/iroh-modern/vendor/netwatch-0.20.3" }
 
 [profile.web-release]
 inherits = "release"

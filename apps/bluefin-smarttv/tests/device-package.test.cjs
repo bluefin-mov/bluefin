@@ -21,8 +21,8 @@ function fixture(t){
  const files=[{path:'bluefin-device-engine.js',bytes:Buffer.from('classic fixture')},{path:'bluefin_universal_bg.wasm',bytes:binary}];
  for(const file of files)fs.writeFileSync(path.join(engine,file.path),file.bytes);
  const manifest={schema:1,kind:'bluefin-tv-device-engine',feature:'tv-web-host',format:'classic',
-  tools:{hls:'1.7.4'},requiredExports:require('../tools/bundle-device-engine.cjs').REQUIRED,
-  dependencies:[{name:'hls.js',version:'1.7.4',licenseSha256:sha('retained HLS license fixture')}],
+  tools:{hls:'1.7.5'},requiredExports:require('../tools/bundle-device-engine.cjs').REQUIRED,
+  dependencies:[{name:'hls.js',version:'1.7.5',licenseSha256:sha('retained HLS license fixture')}],
   files:files.map(x=>({path:x.path,bytes:x.bytes.length,sha256:sha(x.bytes)}))};
  fs.writeFileSync(path.join(engine,'device-engine.json'),JSON.stringify(manifest));
  return {temp,repo,engine,out,wasm};

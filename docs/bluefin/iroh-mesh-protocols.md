@@ -6,18 +6,20 @@ Reviewed 2026-12-01. Source integration and qualification are separate below.
 
 | Component | Pinned crate | Published source commit | Selected surface |
 | --- | --- | --- | --- |
-| Iroh | 1.4.2 | `2131f266da11d37700e7afb6b6b59925cdaa7037` + retained Bluefin patches | Shared installation endpoint, direct/admitted-relay routes |
+| Iroh | 1.7.0 | `21eba9a79aacee3542db5ca2e820c8414e36f26f` + retained Bluefin patches | Shared installation endpoint, direct/admitted-relay routes |
 | Iroh Blobs | 0.105.0 | `7a7c410f31c9da90854099f4a5d5fdf20da840c3` | Memory/store API and verified Bao range codecs |
-| Iroh Gossip | 0.102.0 | `a16f016cf1397e9924ab5690d9dfa080cb0f80b3` | Sans-I/O HyParView/Plumtree topic state machine |
+| Iroh Gossip | 0.103.0 | `e135cf36bc7eeba1a3a6e3054ba6d4f2aabc7106` | Sans-I/O HyParView/Plumtree topic state machine |
 
-Blobs and Gossip have their default features disabled. Both permit Iroh 1.x;
-the application's exact 1.4.2 transport and existing source patch remain
+Blobs and Gossip have their default features disabled. Gossip 0.103 requires
+`experimental-proto-internals` for its state machine. Keep the exact pin and
+repeat wire compatibility tests for each update. Both permit Iroh 1.x.
+The application's exact 1.7.0 transport and existing source patch remain
 selected. These additions do not register either stock network handler.
 
 Primary source records:
 
 - [Blobs 0.105.0 source](https://docs.rs/crate/iroh-blobs/0.105.0/source/), particularly `src/api/blobs.rs`, `src/store/mem.rs`, `src/protocol.rs` and `src/provider.rs`.
-- [Gossip 0.102.0 source](https://docs.rs/crate/iroh-gossip/0.102.0/source/), particularly `src/proto/topic.rs`, `src/proto/plumtree.rs`, `src/proto/hyparview.rs` and `src/net.rs`.
+- [Gossip 0.103.0 source](https://docs.rs/crate/iroh-gossip/0.103.0/source/), particularly `src/proto/topic.rs`, `src/proto/plumtree.rs`, `src/proto/hyparview.rs` and `src/net.rs`.
 - [Upstream Blobs push authorization correction](https://www.iroh.computer/blog/iroh-blobs-push-fix): a Get check does not authorize Push, GetMany or Observe; older EventMask configurations could bypass push authorization.
 - [Upstream Gossip progress toward 1.0](https://www.iroh.computer/blog/iroh-gossip-road-to-1-0): 0.102 addresses slow-peer progress; topic authorization remains application work at this selected version.
 - The upstream protocol documentation identifies the [HyParView paper](https://asc.di.fct.unl.pt/~jleitao/pdf/dsn07-leitao.pdf) and [Plumtree paper](https://asc.di.fct.unl.pt/~jleitao/pdf/srds07-leitao.pdf).
@@ -62,9 +64,10 @@ as catalog contents, grants, receipts, or proof of the original publisher.
 The reported `via` peer is the immediately preceding hop. NeighborUp and queue
 gaps also require an authoritative refresh after reconnection.
 
-Every peer has an independent bounded outgoing queue. The adapter feeds
-SendDropped, PeerDisconnected and timer events back into upstream's state
-machine. Removing topic membership gates new inbound admission and queued
+Every peer has an independent bounded outgoing queue. When the queue fills,
+the adapter returns the dropped message to the state machine through the
+synchronous send callback for repair. A later transport failure signals a
+gap and a peer disconnect. Timer overflow restarts only the affected topic. Removing topic membership gates new inbound admission and queued
 outbound messages, including a second check after a slow connection attempt.
 A packet already admitted to a send may still arrive after a roster change.
 Inbound gossip admission reserves at most two channels per outer peer key,

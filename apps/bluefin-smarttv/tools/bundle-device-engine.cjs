@@ -102,15 +102,15 @@ async function bundle(bindings,vegaDependencies,work,out){
  }
  if(work===out||work.startsWith(out+path.sep)||out.startsWith(work+path.sep))throw Error('Keep work and output separate.');
  const runtime=createRequire(path.join(vegaDependencies,'package.json'));
- for(const [name,version] of [['metro','0.83.8'],['metro-config','0.83.8'],['@babel/core','7.29.13'],['hls.js','1.7.4']])
+ for(const [name,version] of [['metro','0.83.8'],['metro-config','0.83.8'],['@babel/core','7.29.13'],['hls.js','1.7.5']])
   if(runtime(name+'/package.json').version!==version)throw Error('Use the exact locked Metro/Babel toolchain.');
  const babel=runtime('@babel/core'),Metro=runtime('metro'),configuration=runtime('metro-config');
  const lockBytes=read(path.join(vegaDependencies,'package-lock.json'),4*1024*1024);
  const lock=JSON.parse(lockBytes),hlsLock=lock.packages?.['node_modules/hls.js'];
- if(hlsLock?.version!=='1.7.4'||typeof hlsLock.integrity!=='string'||!hlsLock.integrity.startsWith('sha512-'))throw Error('Missing locked HLS dependency.');
+ if(hlsLock?.version!=='1.7.5'||typeof hlsLock.integrity!=='string'||!hlsLock.integrity.startsWith('sha512-'))throw Error('Missing locked HLS dependency.');
  const hlsRoot=path.dirname(runtime.resolve('hls.js/package.json'));
  const hlsEntry=read(runtime.resolve('hls.js/dist/hls.light.js'),4*1024*1024),hlsLicense=read(path.join(hlsRoot,'LICENSE'),65536);
- const dependencies=[{name:'hls.js',version:'1.7.4',integrity:hlsLock.integrity,
+ const dependencies=[{name:'hls.js',version:'1.7.5',integrity:hlsLock.integrity,
   entry:'dist/hls.light.js',entrySha256:sha(hlsEntry),licenseSha256:sha(hlsLicense)}];
  const before=inputs(bindings),sourceRoot=directory(path.resolve(__dirname,'../../bluefin-universal'));
  const {records:admitted,sourceInputs}=companionInputs(before,sourceRoot),available=new Set(admitted.map(x=>x.path));
@@ -154,8 +154,8 @@ async function bundle(bindings,vegaDependencies,work,out){
  for(const record of sourceInputs)if(sha(read(path.join(sourceRoot,path.posix.basename(record.path)),1024*1024))!==record.sha256)
   throw Error('The qualified repository companion changed during bundling.');
  fs.writeFileSync(path.join(out,'bluefin_universal_bg.wasm'),wasm.bytes,{flag:'wx',mode:0o600});
- const manifest={schema:1,kind:'bluefin-tv-device-engine',feature:'tv-web-host',wasmBindgen:'0.2.126',
-  tools:{metro:'0.83.8',babel:'7.29.13',hls:'1.7.4'},packageLockSha256:sha(lockBytes),dependencies,format:'classic',requiredExports:REQUIRED,
+ const manifest={schema:1,kind:'bluefin-tv-device-engine',feature:'tv-web-host',wasmBindgen:'0.2.130',
+  tools:{metro:'0.83.8',babel:'7.29.13',hls:'1.7.5'},packageLockSha256:sha(lockBytes),dependencies,format:'classic',requiredExports:REQUIRED,
   inputs:before.map(({path,sha256,bytes})=>({path,sha256,bytes:bytes.length})),sourceInputs,
   transformed,explicitWasmLocatorReplacements:replacements,
   files:[{path:'bluefin-device-engine.js',sha256:sha(code),bytes:code.length},

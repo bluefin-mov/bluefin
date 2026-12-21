@@ -13,7 +13,7 @@ CRATES = ["crates/" + name for name in
           ("bluefin-catalog", "bluefin-contract", "bluefin-sync-play", "mesh-connect")]
 INPUTS = [
     "LICENSE", "Cargo.toml", *CRATES, CLIENT,
-    "vendor/iroh-server-1.4.2", "vendor/rustls-provider-rustcrypto-pq",
+    "vendor/iroh-server-1.7.0", "vendor/rustls-provider-rustcrypto-pq",
     "apps/bluefin-apple/iroh-modern/Cargo.toml", "apps/bluefin-apple/iroh-modern/src",
     "apps/bluefin-apple/iroh-modern/vendor", "apps/bluefin-universal/src",
     "apps/bluefin-universal/Cargo.toml", "apps/bluefin-universal/assets",

@@ -55,10 +55,10 @@ function fixture(t) {
       bytes: body.length, sha256: sha(body)};
   });
   const original = {
-    schema: 1, kind: 'bluefin-tv-device-engine', feature: 'tv-web-host', wasmBindgen: '0.2.126',
-    tools: { metro: '0.83.8', babel: '7.29.13', hls: '1.7.4' }, format: 'classic',
+    schema: 1, kind: 'bluefin-tv-device-engine', feature: 'tv-web-host', wasmBindgen: '0.2.130',
+    tools: { metro: '0.83.8', babel: '7.29.13', hls: '1.7.5' }, format: 'classic',
     packageLockSha256:sha(lock),
-    dependencies:[{name:'hls.js',version:'1.7.4',integrity:JSON.parse(lock).packages['node_modules/hls.js'].integrity,entry:'dist/hls.light.js',entrySha256:sha('fixture HLS source'),licenseSha256:sha(hlsLicense)}],
+    dependencies:[{name:'hls.js',version:'1.7.5',integrity:JSON.parse(lock).packages['node_modules/hls.js'].integrity,entry:'dist/hls.light.js',entrySha256:sha('fixture HLS source'),licenseSha256:sha(hlsLicense)}],
     requiredExports: ['webTVDeviceContext', 'webDeviceLinks', 'webDeviceLinkCheck', 'webDeviceLinkImage',
       'webDeviceLinkPageExit', 'webQrImage', 'webPeerAudioShare', 'webPeerAudioClose',
       'webPeerAudioCancelPending', 'webTVPeerAudioStream', 'webPeerAudioRegister',

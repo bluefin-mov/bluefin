@@ -1,0 +1,24 @@
+Bluefin changes to iroh 1.7.0
+
+Updated on 2026-12-21 from https://static.crates.io/crates/iroh/iroh-1.7.0.crate
+Archive SHA-256 1a77268a1eee8cc08d4379f5ec1fb141ed801e8d3b002cd2eaa339505dcb0359
+Upstream commit 21eba9a79aacee3542db5ca2e820c8414e36f26f at iroh
+License MIT OR Apache-2.0
+
+Keep fixed paths for streams with address-specific grants and the bounded relay recovery signal. The other BLUEFIN files describe the prior ports. Retain the MIT and Apache license texts and the BSD notice.
+
+The patch set was ported from Bluefin's modified iroh 1.4.2. Files differing from the published crate include this notice.
+
+- BLUEFIN-RELAY-RECOVERY.txt
+- BLUEFIN-SECURITY-UPDATE.txt
+- BLUEFIN-SERVER-PATCH.txt
+- BLUEFIN-UPDATE.txt
+- LICENSE-APACHE
+- LICENSE-MIT
+- src/endpoint/quic.rs
+- src/socket.rs
+- src/socket/remote_map/remote_state.rs
+- src/socket/transports/relay/actor.rs
+- src/socket/transports/relay/actor/retry_signal.rs
+
+Agent OpenAI Codex, GPT-6.3 Astra, Codex harness in T3 Code.
