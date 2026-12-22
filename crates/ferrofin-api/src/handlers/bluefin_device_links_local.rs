@@ -34,6 +34,7 @@ pub struct LocalControl {
 #[serde(untagged)]
 enum Reply {
     View(super::Snapshot),
+    LocalProfiles(serde_json::Value),
     LibraryCode {
         code: String,
         #[serde(rename = "expiresAtUnixMs")]
@@ -54,6 +55,8 @@ enum Request {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum LibraryCommand {
+    AccountLinks,
+    LinkAccount { account: String },
     ShareLibrary { endpoint: [u8; 32] },
     GrantLibrary { endpoint: [u8; 32] },
     AutoShareLibrary { enabled: bool },
@@ -141,6 +144,16 @@ impl LocalControl {
         }
         let request: Request = serde_json::from_slice(&bytes)?;
         let result = match request {
+            Request::Library(command @ (LibraryCommand::AccountLinks | LibraryCommand::LinkAccount { .. })) => {
+                let confirm = match &command {
+                    LibraryCommand::LinkAccount { account } => Some(account.as_str()),
+                    _ => None,
+                };
+                match (self.media_account, state.mesh_accounts()) {
+                    (Some(library), Some(mesh)) => mesh.local_profiles(library, confirm).await.map(Reply::LocalProfiles),
+                    _ => Err(unavailable()),
+                }
+            }
             Request::Device(command) => match (self.media_account, command) {
                 (Some(account), Command::Issue { lifetime_seconds }) => service
                     .clone()

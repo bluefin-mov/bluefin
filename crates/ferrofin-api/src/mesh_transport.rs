@@ -21,6 +21,9 @@ use tokio::{
 };
 use tower::ServiceExt;
 
+#[path = "mesh_viewer.rs"]
+mod mesh_viewer;
+
 const MAX_CONTROL_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
@@ -728,7 +731,8 @@ async fn forward(
     if binary {
         control.request.headers.retain(|(k,v)| k != "accept" || v != COMPACT_ACCEPT);
     }
-    let read_only = service.library_read_only(&control.session_id).await?;
+    let read_only = service.library_read_only(&control.session_id).await?
+        && !authorization.viewer.is_some_and(|v| v.personal(&method, &uri));
     let advertise = binary && control.kind == ControlKind::Control && method == Method::GET;
     let pin = if read_only && (advertise || control.playback.is_some()) {
         service.playback_pin(&control.session_id).await
@@ -762,6 +766,10 @@ async fn forward(
             apply_automatic_quality(&mut control.request, relay, rtt, estimate, loss);
         }
     }
+    let uri = match authorization.viewer {
+        Some(viewer) => viewer.route(&mut control.request, &uri)?,
+        None => uri,
+    };
     let mut request = forwarded_request(control.request, method, &uri, &authorization, origin)?;
     request.extensions_mut().insert(GrantParent(control.session_id.clone()));
     let response = app
@@ -803,6 +811,10 @@ async fn forward(
                 && uri.path() == bluefin_mesh_connect::protocol::DEVICE_CONTROL_PATH,
         )
         .await?;
+        let bytes = if status == 200 && uri.path().eq_ignore_ascii_case("/Users/Me")
+            && let Some(viewer) = authorization.viewer {
+            viewer.me(&bytes)?
+        } else { bytes };
         let (bytes, mode) = if catalog && status == 200 && content_type.contains("json") {
             compact_catalog(bytes)
         } else { (bytes, "binary-v1") };

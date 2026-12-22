@@ -35,7 +35,8 @@ impl Service {
             .map_err(storage)?;
         self.live_tx(&mut tx).await?;
         let session = sqlx::query(
-            "SELECT UserId,DeviceId FROM BluefinMeshSessions WHERE Id=? AND DevicePublicKey=?",
+            "SELECT COALESCE(v.ViewerId,s.UserId) AS UserId,s.DeviceId FROM BluefinMeshSessions s
+             LEFT JOIN BluefinSessionViewers v ON v.SessionId=s.Id WHERE s.Id=? AND s.DevicePublicKey=?",
         )
         .bind(session_id)
         .bind(peer)
@@ -105,7 +106,8 @@ impl Service {
                 .strip_prefix("bluefin-mesh:")
                 .is_some_and(id_valid);
             let row = if valid {
-                sqlx::query("SELECT UserId FROM BluefinMeshSessions WHERE DeviceId=?")
+                sqlx::query("SELECT COALESCE(v.ViewerId,s.UserId) AS UserId FROM BluefinMeshSessions s
+                     LEFT JOIN BluefinSessionViewers v ON v.SessionId=s.Id WHERE s.DeviceId=?")
                     .bind(device_id)
                     .fetch_optional(&mut *tx)
                     .await

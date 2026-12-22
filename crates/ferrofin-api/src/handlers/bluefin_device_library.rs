@@ -367,6 +367,7 @@ impl Service {
                 "device":p.endpoint_id.iter().map(|b|format!("{b:02x}")).collect::<String>(),
                 "direct":direct, "active":h.approved && h.notice.is_some(),
                 "registration":h.operation.iter().map(|b|format!("{b:02x}")).collect::<String>(),
+                "enrollment":h.notice.as_ref().map(|n| n.registration_id.clone()),
                 "custom":h.resources.is_some(),
                 "enabled":direct && h.resources.unwrap_or(owner.direct_resources)
             }));

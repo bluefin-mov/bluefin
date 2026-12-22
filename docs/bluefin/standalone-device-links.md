@@ -206,3 +206,46 @@ Passkey recovery restores an existing, sealed library session when available.
 Device names, relay addresses and referral paths do not prove common ownership.
 Forwarding protects the payload. A transport peer may observe network
 addresses, packet sizes and timing.
+
+## Personal accounts and shared libraries
+
+Unlock Bluefin with your own passkey. Use **Use existing passkey** on another
+browser to restore a saved library. A personal device can also sign in through
+the account approval flow. Sharing a library gives a different person their own
+viewer. The library can authorize requests and encrypted storage separately.
+Removing a link withdraws that route to the library.
+
+On an owner-managed library, use **Connect settings → Access → Mark as my device**
+only for your own directly linked hardware. This gives the device access to your
+history, Continue Watching, favorites and preferences. Share the library with
+friends without marking their devices as yours. A browser that already has
+another passkey cannot be moved into your account with this switch.
+
+Each host stores its own viewing and request records. Restoring a sealed session
+or proving the same passkey on another approved link to that host reopens the
+personal viewer. This does not copy media, browser-only files or history between
+independent servers. Existing mixed history stays with its original account.
+
+### First sign-in for a headless library
+
+On a Unix installation configured with the private Connect socket and a
+non-administrator media account described above, run the following from the
+Bluefin checkout as the service user. Python 3 is required.
+
+```sh
+python3 scripts/bluefin-link-account.py --check
+python3 scripts/bluefin-link-account.py
+```
+
+Use `--socket` with the service's socket path if the environment variable is
+only set inside the service. The check is read-only. The second command issues
+a five-minute library invitation. Keep it private. Open **Connect** in your
+unlocked browser, enter the invitation, open the library and choose **Connect
+settings**. Confirm **LINK** in the terminal only if you just connected that
+browser. Reopen the library to load your profile. If you stop before confirming,
+remove the device in Connect to withdraw any library access already granted.
+
+First-time enrollment needs a fresh direct connection and a signed account
+check. It cannot replace an existing account or transfer a viewer's history.
+The installer contains no account credentials. Your passkey stays with your
+authenticator.

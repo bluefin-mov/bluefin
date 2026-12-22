@@ -747,13 +747,33 @@ async fn preview(
     ))
 }
 
+// Delegation always carries the original library grant, never the
+// viewer account. Only the authenticated transport supplies GrantParent.
+async fn grant_account(
+    state: &AppState,
+    auth: &ferrofin_traits::options::AuthorizationInfo,
+    parent: Option<&axum::Extension<crate::mesh_transport::GrantParent>>,
+) -> Result<Uuid, ApiError> {
+    let user = own_account(auth)?;
+    let Some(session) = parent else { return Ok(user) };
+    let library: String = sqlx::query_scalar(
+        "SELECT s.UserId FROM BluefinMeshSessions s
+         LEFT JOIN BluefinSessionViewers v ON v.SessionId=s.Id
+         WHERE s.Id=? AND s.Revoked=0 AND s.Expires>?
+         AND CASE WHEN v.SessionId IS NULL THEN s.UserId ELSE v.ViewerId END=?",
+    )
+    .bind(&session.0.0).bind(now()).bind(guid_to_db(user))
+    .fetch_optional(owner(state)?.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
+    Uuid::parse_str(&library).map_err(|_| failed())
+}
+
 async fn approve(
     State(state): State<AppState>,
     parent: Option<axum::Extension<crate::mesh_transport::GrantParent>>,
     RequireAuth(auth): RequireAuth,
     Json(input): Json<ApproveInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let user = own_account(&auth)?;
+    let user = grant_account(&state, &auth, parent.as_ref()).await?;
     Ok(Json(
         owner(&state)?.approve_access(&state, user, parent.as_ref().map(|p| p.0.0.as_str()), input).await?,
     ))
