@@ -154,45 +154,56 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
 
 @_silgen_name("bluefin_gpui_input") private func commitText(_ value: UnsafePointer<CChar>?)
 
-private struct GPUIKeyboard: View {
-    @Environment(\.dismiss) private var dismiss
-    @FocusState private var editing: Bool
-    @State private var submitted = false
-    @State var text: String
-    let secure: Bool
+// Give tvOS an actual first responder on the existing window. The system
+// owns the full-screen keyboard, dictation, paired phone input and dismissal.
+@MainActor private final class GPUIKeyboard: NSObject, UITextFieldDelegate {
+    private let field = UITextField()
+    private var submitted = false
+    private var finish: ((String?) -> Void)?
 
-    private func submit() {
-        guard !submitted else { return }
-        submitted = true
-        text.withCString { commitText($0) }
-        dismiss()
+    func start(in window: UIWindow, text: String, secure: Bool, search: Bool,
+               finish: @escaping (String?) -> Void) -> Bool {
+        self.finish = finish
+        field.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+        field.clipsToBounds = true
+        field.text = text
+        field.placeholder = secure ? "Password" : search ? "Search Bluefin" : "Enter text"
+        field.isSecureTextEntry = secure
+        field.autocorrectionType = .no
+        field.autocapitalizationType = .none
+        field.returnKeyType = search ? .search : .done
+        field.delegate = self
+        guard let view = window.rootViewController?.view else { return false }
+        view.addSubview(field)
+        // Finish dispatching the Select press before UIKit takes focus.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.field.becomeFirstResponder() else { return }
+            self.field.removeFromSuperview()
+            self.finish?(nil)
+            self.finish = nil
+        }
+        return true
     }
 
-    var body: some View {
-        VStack(spacing: 32) {
-            Group {
-                if secure { SecureField("Password", text: $text) }
-                else { TextField("Enter text", text: $text) }
-            }
-            .focused($editing)
-            .autocorrectionDisabled()
-            .textInputAutocapitalization(.never)
-            .onSubmit(submit)
-            HStack {
-                Button("Cancel") { dismiss() }
-                Button("Done",action:submit)
-            }
-        }
-        .frame(maxWidth: 900)
-        .onAppear { editing = true }
-        .onDisappear { if !submitted { commitText(nil) } }
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        submitted = true
+        textField.resignFirstResponder()
+        return true
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField, reason: UITextField.DidEndEditingReason) {
+        let value = submitted || reason == .committed ? textField.text : nil
+        textField.delegate = nil
+        textField.removeFromSuperview()
+        let callback = finish
+        finish = nil
+        callback?(value)
     }
 }
 
 @_cdecl("bluefin_tv_keyboard")
-@MainActor func showTVKeyboard(_ raw: UnsafePointer<CChar>, _ secure: Bool) -> Bool {
-    let text = String(cString:raw)
-    return GPUITelevision.shared.present { GPUIKeyboard(text:text, secure:secure) }
+@MainActor func showTVKeyboard(_ raw: UnsafePointer<CChar>, _ secure: Bool, _ search: Bool) -> Bool {
+    GPUITelevision.shared.edit(String(cString: raw), secure: secure, search: search)
 }
 
 @_cdecl("bluefin_tv_connect")
@@ -280,6 +291,11 @@ private struct GPUIKeyboard: View {
             item.backgroundColor = .clear
             items.append(item)
             addSubview(item)
+        }
+        // Keep the actual focused UIView as rows enter and leave the
+        // viewport. Moving focus by hand here interrupts tvOS momentum.
+        if let active = items.firstIndex(where: { $0.isFocused }), active != selected {
+            items.swapAt(active, selected)
         }
         for i in 0..<count {
             let k = i * 5
@@ -448,6 +464,28 @@ struct GPUITelevisionRoot: View {
     fileprivate var library: GPUILibrary?
     private weak var store: LibraryStore?
     private weak var nearby: MeshNearbyBrowser?
+    private var keyboard: GPUIKeyboard?
+
+    fileprivate func edit(_ text: String, secure: Bool, search: Bool) -> Bool {
+        guard let surface, surface.isKeyWindow, keyboard == nil, sheet == nil, playback == nil,
+              surface.rootViewController?.presentedViewController == nil else { return false }
+        let input = GPUIKeyboard()
+        keyboard = input
+        remote.setActive(false)
+        guard input.start(in: surface, text: text, secure: secure, search: search, finish: { [weak self] value in
+            guard let self else { return }
+            self.keyboard = nil
+            if let value { value.withCString { commitText($0) } }
+            else { commitText(nil) }
+            self.remote.setActive(true)
+        }) else {
+            keyboard = nil
+            remote.setActive(true)
+            return false
+        }
+        return true
+    }
+
     private var sheet: UIViewController?
     private var showingLibraryPlayer = false
     private var openedBefore = false

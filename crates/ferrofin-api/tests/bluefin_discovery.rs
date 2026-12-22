@@ -222,6 +222,16 @@ mod acquisition {
             "mediaInfo":{"status":p.status.load(Ordering::SeqCst)}
         }]}))
     }
+    async fn progress(State(p): State<Arc<Provider>>, headers: HeaderMap) -> Json<Value> {
+        p.scoped(&headers);
+        let status = p.status.load(Ordering::SeqCst);
+        Json(json!({"id":TMDB, "mediaInfo":{"status":status, "requests":[
+            {"id":5,"requestedBy":{"id":7},"status":if status==2 {1} else {2}},
+            {"id":6,"requestedBy":{"id":8},"status":3}],
+            "downloadStatus":[{"status":"downloading","size":1000,"sizeLeft":300,
+                "timeLeft":"00:00:30","downloadId":"fixture-private"}]}}))
+    }
+
     async fn request(
         State(p): State<Arc<Provider>>,
         headers: HeaderMap,
@@ -447,6 +457,7 @@ mod acquisition {
             Router::new()
                 .route("/api/v1/auth/me", get(identity))
                 .route("/api/v1/search", get(catalog))
+                .route("/api/v1/movie/{id}", get(progress))
                 .route("/api/v1/request", post(request))
                 .route("/api/v1/request/77/approve", post(approve))
                 .route("/api/v3/movie", post(arr_add))
@@ -560,6 +571,7 @@ mod acquisition {
         )
         .await;
         let request_url = format!("{}/Bluefin/Discovery/Requests", client_host.base);
+        let status_url = format!("{request_url}/movie/{TMDB}");
         let mut body = json!({"actionId":action,"selections":[],"authorizedUseConfirmed":false});
         assert_eq!(
             client
@@ -600,6 +612,13 @@ mod acquisition {
             json_response(client.get(&discover).send().await.unwrap(), StatusCode::OK).await;
         assert_eq!(pending["results"][0]["availability"], "requested");
         assert_eq!(pending["results"][0]["actions"], json!([]));
+        let report = json_response(
+            client.get(&status_url).send().await.unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(report["stage"], "pending");
+        assert!(report["percent"].is_null());
 
         json_response(
             client
@@ -611,6 +630,15 @@ mod acquisition {
             StatusCode::OK,
         )
         .await;
+        let report = json_response(
+            client.get(&status_url).send().await.unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(report["stage"], "downloading");
+        assert_eq!(report["percent"], 70.0);
+        assert_eq!(report["secondsRemaining"], 30);
+        assert!(!report.to_string().contains("fixture-private"));
         assert_eq!(p.arr.lock().await.len(), 1);
         assert_eq!(p.downloads.load(Ordering::SeqCst), 1);
         assert_eq!(tokio::fs::read(p.movie()).await.unwrap(), ORIGINAL);
@@ -678,6 +706,12 @@ mod acquisition {
         // production search now contains the imported file; download alone did
         // not establish it. The sync service itself remains a fixture boundary.
         p.status.store(5, Ordering::SeqCst);
+        let report = json_response(
+            client.get(&status_url).send().await.unwrap(),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(report["stage"], "ready");
         let available =
             json_response(client.get(&discover).send().await.unwrap(), StatusCode::OK).await;
         assert_eq!(available["results"][0]["availability"], "available");

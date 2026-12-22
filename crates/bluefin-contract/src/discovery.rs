@@ -72,3 +72,45 @@ pub struct ActionReceipt {
     pub status: String,
     pub message: String,
 }
+
+/// The connected account's request for a single movie or series. The
+/// server never forwards provider text, release names or transfer identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestStage {
+    #[default]
+    Unknown,
+    Pending,
+    Approved,
+    Searching,
+    NoSources,
+    SourcesFound,
+    WaitingForRelease,
+    Queued,
+    Downloading,
+    WaitingForPeers,
+    Paused,
+    Importing,
+    ImportBlocked,
+    Denied,
+    Failed,
+    Ready,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RequestProgress {
+    pub stage: RequestStage,
+    pub percent: Option<f64>,
+    pub bytes_per_second: Option<u64>,
+    pub seconds_remaining: Option<u64>,
+    pub estimated_completion_time: Option<String>,
+    pub queue_ahead: Option<u32>,
+    pub sources: Option<u32>,
+    pub active_downloads: Option<u32>,
+    pub queued_downloads: Option<u32>,
+    pub episodes_ready: Option<u32>,
+    pub episodes_total: Option<u32>,
+    pub bytes_total: Option<u64>,
+    pub bytes_remaining: Option<u64>,
+}

@@ -6,6 +6,12 @@ Standalone nested workspace for the native Apple client of [Bluefin](https://git
 
 ## FFI contract
 
+The `serverDiscoveryProgress` operation reads one title for the signed-in viewer
+through `GET /Bluefin/Discovery/Requests/{kind}/{id}`. Use `movie` or `tv`
+and a positive TMDB ID. Its typed response contains a stage and optional
+transfer and episode counters. An unknown stage gives no information about
+approval. A shared catalog badge alone cannot establish who requested a title.
+
 Expanded video capabilities are observations supplied in `videoCapabilities`,
 schemaVersion1. HEVC and AV1 hardware observations plus `nativeProbeSupported`
 allow bounded direct-play candidates beyond the legacy H264 SDR profile. The

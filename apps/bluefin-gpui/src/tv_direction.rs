@@ -26,7 +26,26 @@ pub(super) fn reveal_axis(
     (pos + adjust).clamp(-limit, px(0.))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Default)]
+pub(super) struct Cadence(Option<(Direction, std::time::Instant)>);
+
+impl Cadence {
+    // Observe the focus engine's actual pace. Never synthesize an extra
+    // direction, predict swipe velocity or continue once the remote stops.
+    pub fn step(&mut self, direction: Direction, now: std::time::Instant) -> bool {
+        let previous = self.0.take();
+        if !direction.vertical() {
+            return false;
+        }
+        self.0 = Some((direction, now));
+        previous.is_some_and(|(key, at)| {
+            key == direction
+                && now.saturating_duration_since(at) < std::time::Duration::from_millis(170)
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Direction {
     Left,
     Right,
@@ -90,6 +109,23 @@ impl Direction {
 mod tests {
     use super::*;
     use gpui::{point, px, size};
+
+    #[test]
+    fn fast_vertical_navigation_stops_on_pause_reversal_or_horizontal_input() {
+        let mut cadence = Cadence::default();
+        let start = std::time::Instant::now();
+        let mut press = |d, ms| cadence.step(d, start + std::time::Duration::from_millis(ms));
+        use Direction::*;
+        assert!(!press(Down, 0));
+        assert!(!press(Down, 240));
+        assert!(press(Down, 360));
+        assert!(press(Down, 440));
+        assert!(!press(Up, 520));
+        assert!(press(Up, 630));
+        assert!(!press(Left, 725));
+        assert!(!press(Up, 805));
+        assert!(!press(Up, 1090));
+    }
 
     fn rect(x: f32, y: f32, w: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(70.)))

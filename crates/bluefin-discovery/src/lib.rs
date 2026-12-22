@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod config;
 /// Portable catalog request and response contracts.
 pub use bluefin_catalog as catalog_types;
+mod progress;
 mod upstream;
 
 /// Seerr expects RFC 3986 space encoding in both its read-only and authenticated APIs.

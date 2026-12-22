@@ -8,6 +8,7 @@ mod franchises;
 mod listings;
 mod open;
 mod radio;
+mod status;
 mod world;
 use crate::availability::{Kind, Link};
 use bluefin_catalog::CountryCode;
@@ -258,9 +259,15 @@ pub struct Directory {
 impl Directory {
     pub(super) fn loading_title(&self) -> bool {
         self.panel.as_ref().is_none_or(|p| {
-            p.owned.is_some() || p.matching.is_some() || p.detail.is_some()
-                || p.access.is_some() || p.regional.is_some() || p.article.is_some()
-                || p.related.is_some() || p.loading.is_some() || p.sending.is_some()
+            p.owned.is_some()
+                || p.matching.is_some()
+                || p.detail.is_some()
+                || p.access.is_some()
+                || p.regional.is_some()
+                || p.article.is_some()
+                || p.related.is_some()
+                || p.loading.is_some()
+                || p.sending.is_some()
         })
     }
 }
@@ -295,6 +302,7 @@ struct Panel {
     loading: Option<instance::Job<ActionForm>>,
     ticket: Option<Uuid>,
     sending: Option<instance::Job<ActionReceipt>>,
+    progress: status::Status,
     choosing: bool,
     confirmed: bool,
     selections: BTreeSet<String>,
@@ -478,6 +486,12 @@ impl Panel {
                     },
                     choice.label
                 ))
+            }
+            if cfg!(target_os = "tvos") {
+                if !form.requires_selection || !self.selections.is_empty() {
+                    labels.push("Confirm authorized use and submit request".into());
+                }
+                return labels;
             }
             labels.push(format!(
                 "{} I’m authorized to request this title",
@@ -835,8 +849,9 @@ impl Bluefin {
                 p.cursor = 0;
                 p.scroll.scroll_to_item(0);
                 match reply {
-                    Ok(r) if r.status == "submitted" => {
-                        p.note = r.message.chars().take(800).collect();
+                    Ok(r) if matches!(r.status.as_str(), "submitted" | "alreadyRequested") => {
+                        p.progress.submitted(r.status == "alreadyRequested");
+                        p.note.clear();
                         if let Some(row) = state.rows.iter_mut().find(|r| {
                             r.id == p.id
                                 || p.ticket
@@ -851,6 +866,22 @@ impl Bluefin {
                             .into()
                     }
                 }
+            }
+        }
+        if let Some(owner) = &state.owner
+            && let Some(item) = &self.detail
+            && let Some(id) = catalog::identity(item).or(p.comparison.video)
+            && !p.choosing
+            && p.sending.is_none()
+        {
+            // The connected catalog supplies a ticket key even for a title
+            // already requested. Public metadata alone has no such key.
+            if p.progress.visible()
+                || state.rows.iter().any(|row| {
+                    catalog::identity(row) == Some(id) && row.plan.get("ticket").is_some()
+                })
+            {
+                p.progress.poll(id, owner, cx);
             }
         }
     }
@@ -999,15 +1030,19 @@ impl Bluefin {
                 panel.selections.insert(choice.id.clone());
             }
             panel.confirmed = false;
-        } else if index == form.choices.len() + 1 {
+        } else if !cfg!(target_os = "tvos") && index == form.choices.len() + 1 {
             panel.confirmed = !panel.confirmed;
-        } else if index == form.choices.len() + 2
-            && let Some(input) = panel.submission()
-            && let Some(owner) = state.owner.clone()
-        {
-            panel.sending = Some(instance::run(async move { owner.submit(input).await }));
+        } else if index == form.choices.len() + if cfg!(target_os = "tvos") { 1 } else { 2 } {
+            if cfg!(target_os = "tvos") {
+                panel.confirmed = true;
+            }
+            if let Some(input) = panel.submission()
+                && let Some(owner) = state.owner.clone()
+            {
+                panel.sending = Some(instance::run(async move { owner.submit(input).await }));
+                panel.cursor = 0;
+            }
             panel.confirmed = false;
-            panel.cursor = 0;
         }
     }
     pub(super) fn request_key(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -1121,7 +1156,8 @@ impl Bluefin {
             .gap_2()
             .when(!landscape, |d| d.flex_1());
         let mut show_synopsis = !p.choosing && !synopsis.is_empty();
-        let mut show_byline = !byline.is_empty();
+        // A result's availability label predates the live request status.
+        let mut show_byline = !byline.is_empty() && (!p.byline.is_empty() || !p.progress.visible());
         if let Some(url) = art {
             let mut frame = div()
                 .relative()
@@ -1422,6 +1458,9 @@ impl Bluefin {
             }
             row = row.child(button);
             if i == 0 {
+                if !p.choosing {
+                    row = row.children(p.progress.view(ink));
+                }
                 row = row.child(intro.take().unwrap().w_full());
             }
             view = view.child(row);

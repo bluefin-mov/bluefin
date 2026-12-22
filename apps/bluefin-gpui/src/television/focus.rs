@@ -16,6 +16,8 @@ struct Map {
     page: Option<Page>,
     parents: Vec<(Page, GlobalElementId)>,
     visible: bool,
+    holding_heading: bool,
+    cadence: crate::tv_direction::Cadence,
     last_body: Option<GlobalElementId>,
     frames: Vec<[f32; 5]>,
     last_poster: Option<gpui::Point<Pixels>>,
@@ -102,6 +104,16 @@ fn reveal(c: &TvControl, show_top: bool) -> bool {
         let view = handle.bounds();
         let old = handle.offset();
         let max = handle.max_offset();
+        // Leave the next row inside UIKit's visible focus area. Ending
+        // every move at the last pixel forces a failed movement and breaks
+        // tvOS momentum. Reserve space only on pages that can scroll.
+        let inset = if max.y > px(0.) && (card(c) || card_button(c) || label(c) == "shelf-heading")
+        {
+            ((view.size.height - bounds.size.height - px(16.)) * 0.5)
+                .clamp(px(0.), view.size.height * 0.23)
+        } else {
+            px(0.)
+        };
         let next = gpui::point(
             reveal_axis(
                 bounds.left(),
@@ -115,8 +127,8 @@ fn reveal(c: &TvControl, show_top: bool) -> bool {
             reveal_axis(
                 bounds.top(),
                 bounds.bottom(),
-                view.top(),
-                view.bottom(),
+                view.top() + inset,
+                view.bottom() - inset,
                 old.y,
                 max.y,
                 show_top,
@@ -142,6 +154,7 @@ impl Map {
         if self.page.as_ref() == Some(&page) {
             return;
         }
+        self.cadence = Default::default();
         self.last_body = None;
         let previous = self.page.replace(page.clone());
         let old = self.current.take();
@@ -233,6 +246,7 @@ impl Map {
         scope: search::Scope,
         native: Option<usize>,
     ) -> Option<TvControl> {
+        let fast = self.cadence.step(direction, std::time::Instant::now());
         let current = self.current()?;
         let mut aim = self.aim.unwrap_or_else(|| {
             // The shelf heading stretches across several columns. After
@@ -244,8 +258,25 @@ impl Map {
                 current.bounds.center().x.into()
             }
         });
-        // A full-width search box has no meaningful column. Enter the
-        // selected filter, then keep its column going into the grid.
+        // Go straight to the first result after typing. Up from that row
+        // still reaches the filters. With no results, use the active filter.
+        if matches!(direction, Direction::Down)
+            && label(current) == "search-field"
+            && self
+                .page
+                .as_ref()
+                .is_some_and(|page| page.shelf == Shelf::Search)
+            && let Some(first) = self
+                .controls
+                .iter()
+                .find(|c| label(c) == "title" && index(c, "title") == Some(0))
+                .cloned()
+        {
+            self.aim = None;
+            self.current = Some(first.id.clone());
+            self.visible = !self.reveal(&first);
+            return Some(first);
+        }
         if matches!(direction, Direction::Down)
             && label(current) == "search-field"
             && let Some(i) = search::FACETS.iter().position(|(s, _)| *s == scope)
@@ -284,12 +315,30 @@ impl Map {
                 && !card_button(c)
                 && direction.score(current.bounds, c.bounds, aim).is_some()
         });
+        // While UIKit is repeating, move by content row. The first step
+        // still reaches every heading and Info button. Reversal, a pause
+        // or a new button press restores precision immediately.
+        let rapid_row = (fast
+            && (card(current) || card_button(current) || label(current) == "shelf-heading"))
+            .then(|| {
+                self.controls
+                    .iter()
+                    .filter(|c| card(c))
+                    .filter_map(|c| {
+                        direction
+                            .score(current.bounds, c.bounds, aim)
+                            .map(|score| (score, c))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, c)| c)
+            });
         let next = self
             .controls
             .iter()
             .filter(|c| !menu(c))
             .filter_map(|c| {
                 let score = match direction {
+                    _ if rapid_row.flatten().is_some_and(|r| std::ptr::eq(c, r)) => -2.,
                     Direction::Right if trailing(current, c) => -1.,
                     Direction::Left if trailing(c, current) => -1.,
                     Direction::Down if secondary(current, c) => -1.,
@@ -419,14 +468,6 @@ impl Map {
                 gpui::fill(rect, rgba((PERIWINKLE << 8) | 95))
                     .corner_radii(gpui::Corners::all(radius)),
             );
-            let width = (rect.size.width * 0.65).min(px(96.));
-            let marker = Bounds::new(
-                gpui::point(rect.center().x - width * 0.5, rect.bottom() - px(4.)),
-                gpui::size(width, px(4.)),
-            );
-            w.paint_quad(
-                gpui::fill(marker, rgb(PERIWINKLE)).corner_radii(gpui::Corners::all(px(2.))),
-            );
         }
     }
 }
@@ -438,12 +479,13 @@ impl Bluefin {
         let selected = self.selected;
         let slot = self.in_menu.then(|| {
             let size = visible_area(w).size;
-            let nav = Layout::new(
+            let mut nav = Layout::new(
                 &self.order,
                 size.width.into(),
                 size.height.into(),
                 self.television,
             );
+            self.sidebar.apply(&mut nav);
             self.menu_slot
                 .unwrap_or_else(|| nav.current(self.shelf))
                 .min(nav.entries.len() - 1)
@@ -497,6 +539,9 @@ impl Bluefin {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Dispatch {
+        if self.in_menu || !matches!(key, "up" | "down") {
+            self.tv_focus.0.borrow_mut().cadence = Default::default();
+        }
         if self.reader.is_some() || self.player.is_some() || self.searching {
             return Dispatch::Key;
         }
@@ -504,17 +549,21 @@ impl Bluefin {
             return Dispatch::Handled;
         }
         let layout = visible_area(w).size;
-        let nav = Layout::new(
+        let mut nav = Layout::new(
             &self.order,
             layout.width.into(),
             layout.height.into(),
             self.television,
         );
+        self.sidebar.apply(&mut nav);
         if self.in_menu {
             let i = self
                 .menu_slot
                 .unwrap_or_else(|| nav.current(self.shelf))
                 .min(nav.entries.len() - 1);
+            if self.move_sidebar_key(key, i, &nav) {
+                return Dispatch::Handled;
+            }
             if key == "escape" {
                 if i == nav.current(self.shelf) && self.shelf == Shelf::Home {
                     return Dispatch::Exit;
@@ -548,6 +597,9 @@ impl Bluefin {
             // Moving out of the sidebar never opens the row under the cursor.
             // Keep the current page, scroll offsets and last focused control.
             if key == "right" || key == "enter" && nav.entries[i] == Entry::Page(self.shelf) {
+                if key == "enter" && self.shelf == Shelf::Search && self.detail.is_none() {
+                    self.searching = true;
+                }
                 self.in_menu = false;
                 self.menu_slot = None;
                 return Dispatch::Handled;
@@ -585,6 +637,7 @@ impl Bluefin {
                 // Sources can also be opened from an empty personal library.
                 // Restore its mode before matching the saved control.
                 self.browse(parent);
+                self.searching = false;
                 self.all_titles = library;
                 self.changed(cx);
                 return Dispatch::Handled;
@@ -627,6 +680,7 @@ impl Bluefin {
         if !self.tv_focus.0.borrow().visible {
             return Dispatch::Handled;
         }
+        self.tv_focus.0.borrow_mut().holding_heading = key == "i" && label(&c) == "shelf-heading";
         if key == "i" && label(&c) == "shelf-heading" {
             return Dispatch::Activate(c);
         }
@@ -684,6 +738,10 @@ pub(super) enum Dispatch {
 }
 
 impl Focus {
+    pub(crate) fn holding_heading(&self) -> bool {
+        self.0.borrow().holding_heading
+    }
+
     // Edit changes the row index. Keep the arrow attached to the section
     // the viewer moved, falling back to its title at a list boundary.
     pub(crate) fn follow_section(&self, row: usize) {
@@ -746,7 +804,7 @@ impl Focus {
                 "submenu"
             } else if ui.guide.expanded {
                 "expanded"
-            } else if ui.shelves.moving() {
+            } else if ui.shelves.moving() || ui.sidebar.moving() {
                 "moving"
             } else if ui.editing_menu {
                 "editing"

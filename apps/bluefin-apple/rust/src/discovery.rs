@@ -39,6 +39,23 @@ pub(super) fn call(api: &Api<'_>, operation: &str) -> Result<Value> {
             }
             serde_json::to_value(page).map_err(|_| err("Invalid discovery response"))
         }
+        "serverDiscoveryProgress" => {
+            let kind = text(api.v, "kind")?;
+            let id = api.v["tmdbId"]
+                .as_u64()
+                .filter(|n| (1..=i32::MAX as u64).contains(n))
+                .ok_or_else(|| err("Invalid title"))?;
+            if !matches!(kind, "movie" | "tv") {
+                return Err(err("Invalid title type"));
+            }
+            let progress: bluefin_contract::discovery::RequestProgress =
+                serde_json::from_value(api.get(
+                    &["Bluefin", "Discovery", "Requests", kind, &id.to_string()],
+                    vec![],
+                )?)
+                .map_err(|_| err("Invalid request status"))?;
+            serde_json::to_value(progress).map_err(|_| err("Invalid request status"))
+        }
         "serverDiscoveryAction" => {
             let input:SubmitAction=serde_json::from_value(json!({"actionId":api.v["actionId"],"selections":[],"authorizedUseConfirmed":false}))
                 .map_err(|_|err("Invalid action"))?;
