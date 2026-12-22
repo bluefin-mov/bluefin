@@ -145,6 +145,20 @@ final class GPUIRemoteInputTests: XCTestCase {
         XCTAssertEqual(pan.update(.began, translation: motion, velocity: .zero), .right)
     }
 
+    @MainActor func testPageTurnsAreSilentAndBrowsingRecoversItsNormalSound() {
+        let remote = GPUIRemoteView(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
+        let frames: [Float] = [0, 0, 0, 0.5, 1, 1, 0.5, 0, 0.5, 1]
+        remote.stageFrames(frames, count: 2, current: 0)
+        remote.applyFrames()
+        XCTAssertNil(remote.focusSound)
+        remote.stageFrames(frames, count: 2, current: 0, reading: true)
+        remote.applyFrames()
+        XCTAssertEqual(remote.focusSound, UIFocusSoundIdentifier.none)
+        remote.stageFrames(frames, count: 2, current: 1)
+        remote.applyFrames()
+        XCTAssertNil(remote.focusSound)
+    }
+
     @MainActor func testRemoteSeparatesTouchesFromButtonsAndYieldsToNativeControls() throws {
         let remote = GPUIRemoteView(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
         let inputs = try XCTUnwrap(remote.gestureRecognizers)

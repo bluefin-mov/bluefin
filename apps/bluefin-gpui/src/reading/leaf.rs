@@ -308,6 +308,17 @@ impl Reader {
             )
     }
 
+    // Keep the gesture surface fixed while the visible book changes width.
+    pub(super) fn closed_book(&self, l: PageLayout) -> Div {
+        let board = l.closed();
+        board.volume()
+            .absolute()
+            .top_0()
+            .left((l.book_width() - board.book_width()) * 0.5)
+            .child(binding::case(board, 0.))
+            .child(self.cover(l, 1.))
+    }
+
     pub(super) fn open_book(&self, l: PageLayout, page: usize) -> Div {
         let facing = l.columns == 2;
         let current = !self.closed && self.page == page;
@@ -327,13 +338,13 @@ impl Reader {
     pub(super) fn spread(&self, l: PageLayout, w: &mut Window, cx: &Context<Bluefin>) -> Div {
         let turn = self.transition(w, cx);
         let progress = self.page as f32 / self.pages.len().max(1) as f32;
-        let mut scene = l.volume().child(binding::case(l, progress));
-        scene = if let Some((from, to, t)) = turn {
-            scene.child(self.turning(l, from, to, t))
-        } else if self.closed {
-            scene.cursor_pointer().child(self.cover(l, 1.))
-        } else {
-            scene.child(self.open_book(l, self.page))
+        let mut scene = match turn {
+            Some((None, to, t)) if l.columns == 2 => l.volume().child(self.opening(l, to, t)),
+            None if self.closed => l.volume().cursor_pointer().child(self.closed_book(l)),
+            _ => l.volume().child(binding::case(l, progress)).child(match turn {
+                Some((from, to, t)) => self.turning(l, from, to, t),
+                None => self.open_book(l, self.page),
+            }),
         };
         if let Some(zoom) = self
             .touch

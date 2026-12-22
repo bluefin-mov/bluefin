@@ -26,6 +26,28 @@ impl Turn {
     }
 }
 
+// An orthographic view of a rigid front board moving through 180 degrees.
+// Positive projection shows the jacket, negative shows the inside left page.
+// The spine travels half a leaf from the centered closed book to the gutter.
+struct Opening {
+    spine: Pixels,
+    left: Pixels,
+    projection: f32,
+    lift: f32,
+}
+
+impl Opening {
+    fn at(l: PageLayout, t: f32) -> Self {
+        let (lift, projection) = (std::f32::consts::PI * t.clamp(0., 1.)).sin_cos();
+        Self {
+            spine: px(EDGE) + l.leaf * (0.75 - 0.25 * projection),
+            left: l.leaf * (-projection).max(0.),
+            projection,
+            lift: lift.max(0.),
+        }
+    }
+}
+
 impl Reader {
     pub(super) fn transition(
         &self,
@@ -42,8 +64,11 @@ impl Reader {
         } else {
             let turn = self.turn_animation?;
             let end = if turn.retreat { 0. } else { 1. };
-            let time =
-                (motion::now() - turn.started) as f32 / (65. + 165. * (end - turn.fraction).abs());
+            let opening = self.stride() == 2
+                && (turn.from.is_none() || (!turn.forward && turn.from == Some(0)));
+            let travel = if opening { 395. } else { 165. };
+            let time = (motion::now() - turn.started) as f32
+                / (65. + travel * (end - turn.fraction).abs());
             if time >= 1. {
                 return None;
             }
@@ -66,6 +91,94 @@ impl Reader {
             let page = from?;
             Some((page.checked_sub(self.stride()), page, 1. - progress))
         }
+    }
+
+    pub(super) fn opening(&self, l: PageLayout, to: usize, t: f32) -> Div {
+        let Opening {
+            spine,
+            left,
+            projection,
+            lift,
+        } = Opening::at(l, t);
+        let e = px(EDGE);
+        let board = l.closed();
+        let hinge = spine - e;
+        let mut scene = div()
+            .absolute()
+            .inset_0()
+            .child(
+                binding::case(l, 0.)
+                    .left(hinge - left)
+                    .w(board.book_width() + left),
+            )
+            .child(self.page_leaf(l, to + 1, false, false).left(spine));
+
+        // Cast the moving edge onto the stationary page block.
+        let edge = spine + (board.book_width() - e - px(3.)) * projection.max(0.);
+        let shadow = (l.leaf * 0.21).min(px(125.)) * lift;
+        if shadow > px(0.5) {
+            scene = scene.child(
+                div()
+                    .absolute()
+                    .top(e)
+                    .bottom(e)
+                    .left(edge.max(spine))
+                    .w(shadow.min((spine + l.leaf - edge).max(px(0.))))
+                    .bg(wash(90., 0x26160573, 0x26160500)),
+            );
+        }
+        if board.book_width() * projection > px(0.5) {
+            scene = scene.child(self.cover(l, projection).left(spine - e * projection));
+        } else if left > px(0.5) {
+            // Keep the typeset page fixed to the gutter throughout the turn.
+            // Never rewrap its text to the transient projected width.
+            let ink = ((-projection - 0.70) / 0.30).clamp(0., 1.);
+            scene = scene
+                .child(
+                    div()
+                        .absolute()
+                        .top(e)
+                        .bottom(e)
+                        .left(spine - left)
+                        .w(left)
+                        .overflow_hidden()
+                        .child(binding::sheet(true)),
+                )
+                .when(ink > 0., |d| {
+                    d.child(
+                        clip(
+                            spine - left,
+                            left,
+                            self.page_leaf(l, to, true, false).left(left - l.leaf),
+                        )
+                        .opacity(ink),
+                    )
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top(e)
+                        .bottom(e)
+                        .left(spine - left)
+                        .w(left)
+                        .opacity(lift)
+                        .bg(wash(90., 0x58321368, 0x58321312)),
+                );
+        }
+        if lift > 0. {
+            let outer = if projection > 0. { edge } else { spine - left };
+            scene = scene.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom(px(4.))
+                    .left(outer - px(2.) * lift)
+                    .w(px(4.) * lift)
+                    .rounded(px(1.))
+                    .bg(wash(90., 0x452c1bff, 0xc8a575ff)),
+            );
+        }
+        scene
     }
 
     pub(super) fn turning(&self, l: PageLayout, from: Option<usize>, to: usize, t: f32) -> Div {
@@ -216,4 +329,37 @@ fn curl(x: Pixels, width: Pixels, height: Pixels, lift: f32, skew: f32) -> impl 
     .top(px(EDGE))
     .w(width)
     .h(height)
+}
+
+#[test]
+fn cover_occupies_one_leaf_and_the_reverse_lands_on_the_left() {
+    for (width, height, tv) in [
+        (1920., 1080., true),
+        (1280., 720., true),
+        (844., 390., false),
+        (1180., 800., false),
+    ] {
+        let l = PageLayout::new(gpui::size(px(width), px(height)), tv, 1.);
+        let margin = px(EDGE);
+        let board = l.closed();
+        assert_eq!(board.book_width(), l.leaf + margin * 2.);
+        assert_eq!(board.book_height(), l.book_height());
+        let start = Opening::at(l, 0.);
+        assert_eq!(start.projection, 1.);
+        assert_eq!(
+            start.spine - margin,
+            (l.book_width() - board.book_width()) * 0.5
+        );
+        let edge = Opening::at(l, 0.5);
+        assert!(edge.projection.abs() < 0.0001 && edge.lift > 0.999);
+        let end = Opening::at(l, 1.);
+        assert_eq!(end.spine, margin + l.leaf);
+        assert_eq!(end.spine - end.left, margin);
+        assert_eq!(end.spine + l.leaf, l.book_width() - margin);
+        for i in 0..=100 {
+            let frame = Opening::at(l, i as f32 / 100.);
+            assert!(frame.spine - frame.left >= margin - px(0.01));
+            assert!(frame.spine + l.leaf <= l.book_width() - margin + px(0.01));
+        }
+    }
 }

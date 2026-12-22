@@ -5,6 +5,14 @@ use crate::tv_direction::{Direction, reveal_axis};
 use gpui::{BorderStyle, ElementId, GlobalElementId, Pixels, TvControl};
 use std::rc::Rc;
 
+fn send_frames(frames: &[[f32; 5]], current: usize, reading: bool) {
+    unsafe extern "C" {
+        fn bluefin_tv_focus_frames(data: *const f32, count: usize, current: usize, reading: bool);
+    }
+    // Swift copies the five floats per item before the call returns.
+    unsafe { bluefin_tv_focus_frames(frames.as_ptr().cast(), frames.len(), current, reading) }
+}
+
 #[derive(Default)]
 pub(crate) struct Focus(Rc<RefCell<Map>>);
 
@@ -370,9 +378,6 @@ impl Map {
     // UIKit needs real focus regions for its directional search, swipes and
     // held-button repeat. Send only visible geometry, never library metadata.
     fn publish_frames(&mut self, w: &Window, focus: &TvControl) {
-        unsafe extern "C" {
-            fn bluefin_tv_focus_frames(data: *const f32, count: usize, current: usize);
-        }
         let screen = visible_area(w);
         let mut current = None;
         self.frames.clear();
@@ -399,10 +404,7 @@ impl Map {
             ]);
         }
         if let Some(current) = current {
-            // Swift copies the five floats per item before the call returns.
-            unsafe {
-                bluefin_tv_focus_frames(self.frames.as_ptr().cast(), self.frames.len(), current)
-            }
+            send_frames(&self.frames, current, false);
         }
     }
 
@@ -490,11 +492,23 @@ impl Bluefin {
                 .unwrap_or_else(|| nav.current(self.shelf))
                 .min(nav.entries.len() - 1)
         });
-        let hidden = self.reader.is_some() || self.player.is_some();
+        let reading = self.reader.is_some();
+        let playing = self.player.is_some();
         gpui::canvas(
             |_, _, _| (),
             move |_, _, w, _| {
-                if !hidden {
+                if reading {
+                    // Give UIKit a quiet target in each direction instead of
+                    // moving among the hidden controls behind the book.
+                    const READER: [[f32; 5]; 5] = [
+                        [0., 0.4, 0.4, 0.2, 0.2],
+                        [1., 0.1, 0.4, 0.2, 0.2],
+                        [2., 0.7, 0.4, 0.2, 0.2],
+                        [3., 0.4, 0.1, 0.2, 0.2],
+                        [4., 0.4, 0.7, 0.2, 0.2],
+                    ];
+                    send_frames(&READER, 0, true);
+                } else if !playing {
                     map.borrow_mut().paint(w, page, slot, selected);
                 }
             },
@@ -759,8 +773,8 @@ impl Focus {
         let map = self.0.borrow();
         let kind = if ui.player.is_some() {
             "player".into()
-        } else if ui.reader.is_some() {
-            "reader".into()
+        } else if let Some(reader) = &ui.reader {
+            reader.focus_description().into()
         } else if let Some(c) = map.current() {
             let (name, number) = part(c.id.last().unwrap());
             if let Some(i) = index(c, "nav") {
