@@ -29,9 +29,10 @@ playback.
 
 **Navigate on Apple TV.** In the [GPUI app](apps/bluefin-gpui/tvos/README.md),
 press Left from the first item in a row to reach the sidebar. Back from a
-main page also reaches it, even after scrolling through many rows. Press
-Right to return to your spot. Moving Up to the featured title brings its
-artwork back into view.
+main page also reaches it, even after scrolling through many rows. Use Up
+and Down to highlight a section and click the center button to open it.
+Right always returns to your spot on the current page. Moving Up to the
+featured title brings its artwork back into view.
 
 **Find something.** Search across the sources you have enabled. On Apple,
 open **Advanced search** to narrow by year, type or library. A channel can

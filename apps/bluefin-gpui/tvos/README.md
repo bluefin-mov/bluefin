@@ -12,10 +12,12 @@ script checks the SHA-256 of each downloaded crate, then applies the patches
 in an isolated directory. The changes adapt the Apple target guards, embed
 the event loop in the existing scene, remove unsupported mobile-only APIs,
 and scale logical layout units for a TV while keeping native drawable size.
-UIKit sends button and gesture events to a single focusable view. The
-tvOS-only GPUI patch records button bounds, actions and enclosing scroll
-handles during paint. The focus highlight, directional movement and Select
-use the same set of controls. The Metal view ignores indirect touches.
+The tvOS GPUI patch records button bounds, actions and enclosing scroll
+handles during paint. The host mirrors visible buttons as UIKit focus items.
+The [tvOS focus engine](https://developer.apple.com/documentation/uikit/about-focus-interactions-for-apple-tv)
+handles swipes, momentum and held directions. GPUI keeps the previous column
+across shelves, handles nested buttons and reveals offscreen targets at the
+edge of the viewport. The Metal renderer draws the focus highlight.
 
 ## Build on an Apple silicon Mac
 
@@ -69,21 +71,23 @@ preference defaults to off.
 
 ### Test navigation and playback
 
-Use Up and Down in the sidebar. Right or Select opens a section. From
-the first item in a row press Left for the sidebar. Right from the current
-section returns to the same item. Moving Up to the feature restores the
-top of the page. Left and Right reach its actions and carousel arrows.
-A short direction press takes one step. Hold to repeat and release to stop.
-Reduce Motion disables continued movement after lifting a finger. Select
-opens the highlighted control. For details, hold Select on a poster or
-press Down and select its information button when present. To move a
-section, open More, choose Edit and select the arrows. Back leaves Edit.
+Use Up and Down to highlight sidebar entries. Only Select opens the
+highlighted entry. From the first item in a row press Left for the sidebar.
+Press Right from any sidebar entry to resume the current page at the same
+control. Moving Up to the feature restores the top of the page. Left and
+Right reach its actions and carousel arrows. For details, hold Select on
+a poster or press Down and select its information button when present.
+
+Select a shelf heading to pick it up. Move with Up or Down, then Select
+again to drop it. Back cancels. The row count buttons remain available.
+To move a sidebar section, open More, choose Edit and select the arrows. Back leaves Edit.
 
 The Debug UI tests use XCUIRemote and check UIKit focus and the actual
 painted control on each page. They cover every section in More, returning
 to scrolled rows, the page offset after Up, the Guide toolbar, keyboard
 dismissal, Connect and returning from the system Home Screen. The input
-tests also supply touch samples for swipes and cancellation. Enable the
+tests check the native focus views, handoff to presented controllers and
+separate room gestures. Enable the
 test scheme environment variable `BLUEFIN_LIVE_PLAYBACK=1` to check that
 a public video plays, pauses, resumes and returns to the original button.
 

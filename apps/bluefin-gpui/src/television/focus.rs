@@ -17,6 +17,7 @@ struct Map {
     parents: Vec<(Page, GlobalElementId)>,
     visible: bool,
     last_body: Option<GlobalElementId>,
+    frames: Vec<[f32; 5]>,
     last_poster: Option<gpui::Point<Pixels>>,
 }
 
@@ -163,6 +164,14 @@ impl Map {
         if let Some(c) = self.current().filter(|c| !menu(c)) {
             return Some(c);
         }
+        // Moving a shelf changes the index of its parent. Keep focus on
+        // the same title through preview, cancellation and drop.
+        if let Some(id) = self.current.as_ref().and_then(|id| id.last())
+            && part(id).0 == "shelf-heading"
+            && let Some(heading) = body().find(|c| c.id.last() == Some(id))
+        {
+            return Some(heading);
+        }
         // Async updates can move a poster to a different shelf. Prefer
         // its stable media identity to the first button on the page.
         if let Some(id) = self.current.as_ref().and_then(|id| id.last())
@@ -218,13 +227,18 @@ impl Map {
         reveal(c, header)
     }
 
-    fn step(&mut self, direction: Direction, scope: search::Scope) -> Option<TvControl> {
+    fn step(
+        &mut self,
+        direction: Direction,
+        scope: search::Scope,
+        native: Option<usize>,
+    ) -> Option<TvControl> {
         let current = self.current()?;
         let mut aim = self.aim.unwrap_or_else(|| {
             // The shelf heading stretches across several columns. After
             // visiting its layout buttons, Down should start at the first
             // poster under the label, not in the middle of the shelf.
-            if label(current) == "collapse" || index(current, "section").is_some() {
+            if label(current) == "shelf-heading" || index(current, "section").is_some() {
                 current.bounds.left().into()
             } else {
                 current.bounds.center().x.into()
@@ -254,6 +268,22 @@ impl Map {
         // The carousel arrows and the action pills can sit at different
         // heights when a feature switches between video and cover art.
         let feature_row = feature(current) && !direction.vertical();
+        // Prefer UIKit's target for ordinary movement. Virtualized rows,
+        // nested buttons and the jump between a title and its first poster
+        // need the full painted tree and the remembered horizontal aim.
+        let retain_column = direction.vertical()
+            && (self.aim.is_some()
+                || label(current) == "shelf-heading"
+                || index(current, "section").is_some()
+                || label(current) == "search-field"
+                || feature(current));
+        let proposed = native.and_then(|i| self.controls.get(i)).filter(|c| {
+            !retain_column
+                && !feature_row
+                && !menu(c)
+                && !card_button(c)
+                && direction.score(current.bounds, c.bounds, aim).is_some()
+        });
         let next = self
             .controls
             .iter()
@@ -266,6 +296,7 @@ impl Map {
                     Direction::Up if secondary(c, current) => -1.,
                     _ if card_button(c) => return None,
                     _ if feature_row && !feature(c) => return None,
+                    _ if proposed.is_some_and(|target| std::ptr::eq(c, target)) => -0.5,
                     Direction::Right
                         if feature_row && c.bounds.left() >= current.bounds.right() =>
                     {
@@ -287,9 +318,48 @@ impl Map {
         Some(next)
     }
 
+    // UIKit needs real focus regions for its directional search, swipes and
+    // held-button repeat. Send only visible geometry, never library metadata.
+    fn publish_frames(&mut self, w: &Window, focus: &TvControl) {
+        unsafe extern "C" {
+            fn bluefin_tv_focus_frames(data: *const f32, count: usize, current: usize);
+        }
+        let screen = visible_area(w);
+        let mut current = None;
+        self.frames.clear();
+        for (index, c) in self.controls.iter().enumerate() {
+            if !screen.intersects(&c.bounds) {
+                continue;
+            }
+            let rect = c
+                .scroll
+                .iter()
+                .fold(c.bounds.intersect(&screen), |r, h| r.intersect(&h.bounds()));
+            if rect.size.width < px(8.) || rect.size.height < px(8.) {
+                continue;
+            }
+            if c.id == focus.id {
+                current = Some(self.frames.len());
+            }
+            self.frames.push([
+                index as f32,
+                f32::from(rect.left() - screen.left()) / f32::from(screen.size.width),
+                f32::from(rect.top() - screen.top()) / f32::from(screen.size.height),
+                f32::from(rect.size.width) / f32::from(screen.size.width),
+                f32::from(rect.size.height) / f32::from(screen.size.height),
+            ]);
+        }
+        if let Some(current) = current {
+            // Swift copies the five floats per item before the call returns.
+            unsafe {
+                bluefin_tv_focus_frames(self.frames.as_ptr().cast(), self.frames.len(), current)
+            }
+        }
+    }
+
     fn paint(&mut self, w: &mut Window, page: Page, slot: Option<usize>, selected: usize) {
         self.enter(page.clone());
-        // Right from the active sidebar row returns to the saved control.
+        // Right from any sidebar row returns to the saved control.
         // Resolve it before replacing the previous frame's controls.
         if slot.is_none() && self.current().is_some_and(menu) {
             self.current = self.last_body.take();
@@ -325,6 +395,9 @@ impl Map {
             .iter()
             .fold(visible_area(w), |b, s| b.intersect(&s.bounds()));
         self.visible = visible.contains(&bounds.center());
+        if self.visible {
+            self.publish_frames(w, &focus);
+        }
         // The sidebar paints its own solid selection. Never draw a second
         // focus outline over that selection or over the glass button rims.
         if menu(&focus) || !self.visible {
@@ -417,9 +490,18 @@ impl Bluefin {
         };
     }
 
-    pub(super) fn remote(&mut self, key: &str, w: &mut Window, cx: &mut Context<Self>) -> Dispatch {
+    pub(super) fn remote(
+        &mut self,
+        key: &str,
+        native: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Dispatch {
         if self.reader.is_some() || self.player.is_some() || self.searching {
             return Dispatch::Key;
+        }
+        if self.move_shelf_key(key, cx) {
+            return Dispatch::Handled;
         }
         let layout = visible_area(w).size;
         let nav = Layout::new(
@@ -463,16 +545,16 @@ impl Bluefin {
                 }
                 return Dispatch::Handled;
             }
-            if matches!(key, "enter" | "right") {
+            // Moving out of the sidebar never opens the row under the cursor.
+            // Keep the current page, scroll offsets and last focused control.
+            if key == "right" || key == "enter" && nav.entries[i] == Entry::Page(self.shelf) {
+                self.in_menu = false;
+                self.menu_slot = None;
+                return Dispatch::Handled;
+            }
+            if key == "enter" {
                 if nav.entries[i] == Entry::Connect {
-                    if key == "enter" {
-                        self.open_instance();
-                    }
-                    return Dispatch::Handled;
-                }
-                if nav.entries[i] == Entry::Page(self.shelf) {
-                    self.in_menu = false;
-                    self.menu_slot = None;
+                    self.open_instance();
                 } else {
                     self.tv_focus.0.borrow_mut().parents.clear();
                     self.go_to(nav.entries[i]);
@@ -518,7 +600,7 @@ impl Bluefin {
                 .tv_focus
                 .0
                 .borrow_mut()
-                .step(direction, self.finder.scope);
+                .step(direction, self.finder.scope, native);
             if let Some(c) = next {
                 self.track_control(&c);
             } else if self.detail.is_none()
@@ -544,6 +626,9 @@ impl Bluefin {
         };
         if !self.tv_focus.0.borrow().visible {
             return Dispatch::Handled;
+        }
+        if key == "i" && label(&c) == "shelf-heading" {
+            return Dispatch::Activate(c);
         }
         if key == "i" {
             if let Some(tile) = self.focused_card(&c).or_else(|| {
@@ -622,6 +707,14 @@ impl Focus {
             let (name, number) = part(c.id.last().unwrap());
             if let Some(i) = index(c, "nav") {
                 format!("menu-{i}")
+            } else if name == "shelf-heading" {
+                let row = map
+                    .controls
+                    .iter()
+                    .filter(|v| label(v) == name)
+                    .position(|v| v.id == c.id)
+                    .unwrap_or_default();
+                format!("shelf-heading-{row}")
             } else if card(c) {
                 let i = map
                     .controls
@@ -653,6 +746,8 @@ impl Focus {
                 "submenu"
             } else if ui.guide.expanded {
                 "expanded"
+            } else if ui.shelves.moving() {
+                "moving"
             } else if ui.editing_menu {
                 "editing"
             } else if ui.all_titles {

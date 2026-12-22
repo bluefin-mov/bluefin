@@ -2,7 +2,9 @@
 //! A layout entry contains only a stable numeric key and a display mode.
 //! Never put titles, source names, account IDs or URLs in preferences.
 use super::*;
-use gpui::{DispatchPhase, MouseButton, Pixels, Point, TouchPhase};
+use gpui::Pixels;
+#[cfg(not(target_os = "tvos"))]
+use gpui::{DispatchPhase, MouseButton, Point, TouchPhase};
 use std::{cell::Cell, rc::Rc};
 
 type Key = u64;
@@ -15,8 +17,33 @@ fn key(label: &str) -> Key {
 pub(super) struct Layout {
     saved: Vec<(Key, Key, u8)>,
     drag: Option<Drag>,
+    #[cfg(any(target_os = "tvos", test))]
+    moving: Option<Move>,
 }
+// Keep the preview separate from saved layout until the viewer drops the row.
+#[cfg(any(target_os = "tvos", test))]
+struct Move {
+    page: Key,
+    row: Key,
+    order: Vec<Key>,
+}
+
+#[cfg(any(target_os = "tvos", test))]
+impl Move {
+    fn step(&mut self, down: bool) {
+        if let Some(i) = self.order.iter().position(|k| *k == self.row) {
+            let next = if down {
+                (i + 1).min(self.order.len() - 1)
+            } else {
+                i.saturating_sub(1)
+            };
+            self.order.swap(i, next);
+        }
+    }
+}
+
 struct Drag {
+    #[cfg(not(target_os = "tvos"))]
     id: Option<u64>,
     from: Key,
     to: Key,
@@ -59,7 +86,10 @@ impl Layout {
                 saved.push((page, item, mode));
             }
         }
-        Self { saved, drag: None }
+        Self {
+            saved,
+            ..Self::default()
+        }
     }
     fn values(&self) -> Vec<String> {
         self.saved
@@ -68,21 +98,51 @@ impl Layout {
             .collect()
     }
     pub fn dragging(&self, name: &str) -> bool {
+        #[cfg(target_os = "tvos")]
+        if self.moving.as_ref().is_some_and(|m| m.row == key(name)) {
+            return true;
+        }
         self.drag.as_ref().is_some_and(|d| d.from == key(name))
     }
     pub fn reset(&mut self) {
         self.drag = None;
+        #[cfg(any(target_os = "tvos", test))]
+        {
+            self.moving = None;
+        }
     }
     fn get(&self, page: Key, item: Key) -> u8 {
-        self.saved
+        let mode = self
+            .saved
             .iter()
             .find(|&&(p, i, _)| p == page && i == item)
-            .map_or(1, |e| e.2)
+            .map_or(1, |e| e.2);
+        // A previously collapsed shelf must remain reachable after the upgrade.
+        if cfg!(target_os = "tvos") {
+            mode.max(1)
+        } else {
+            mode
+        }
     }
     pub fn mode(&self, shelf: Shelf, name: &str) -> u8 {
         self.get(key(shelf.title()), key(name))
     }
     pub fn sort<T>(&self, shelf: Shelf, groups: &mut [T], name: impl Fn(&T) -> &str) {
+        #[cfg(any(target_os = "tvos", test))]
+        if let Some(m) = self
+            .moving
+            .as_ref()
+            .filter(|m| m.page == key(shelf.title()))
+        {
+            groups.sort_by_cached_key(|g| {
+                let item = key(name(g));
+                m.order
+                    .iter()
+                    .position(|&k| k == item)
+                    .unwrap_or(usize::MAX)
+            });
+            return;
+        }
         if self.saved.is_empty() {
             return;
         }
@@ -126,7 +186,33 @@ impl Layout {
     }
 }
 
+#[cfg(target_os = "tvos")]
+impl Layout {
+    pub(super) fn moving(&self) -> bool {
+        self.moving.is_some()
+    }
+}
+
 impl Bluefin {
+    #[cfg(target_os = "tvos")]
+    pub(super) fn move_shelf_key(&mut self, input: &str, cx: &mut Context<Self>) -> bool {
+        let Some(m) = self.shelves.moving.as_mut() else {
+            return false;
+        };
+        match input {
+            "up" | "down" => m.step(input == "down"),
+            "enter" | "i" => {
+                let m = self.shelves.moving.take().unwrap();
+                self.edit_shelf(m.order, m.row, m.row, None, cx);
+            }
+            "escape" => self.shelves.reset(),
+            _ => return true,
+        }
+        self.rails.invalidate();
+        cx.notify();
+        true
+    }
+
     fn edit_shelf(
         &mut self,
         order: Vec<Key>,
@@ -160,8 +246,11 @@ impl Bluefin {
         let scroll = deck.scroll.clone();
         let active = self.shelves.drag.as_ref().is_some_and(|d| d.from == id);
         let target = self.shelves.drag.as_ref().is_some_and(|d| d.to == id);
+        #[cfg(not(target_os = "tvos"))]
         let owner = cx.weak_entity();
+        #[cfg(not(target_os = "tvos"))]
         let positions = lines.clone();
+        #[cfg(not(target_os = "tvos"))]
         let grip=div().size(px(44.)).flex_none().cursor_grab().flex().items_center().justify_center()
             .child(gpui::svg().size(px(21.)).text_color(rgba((ink<<8)|180)).data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1" stroke="black" stroke-width="3.6" stroke-linecap="round"/></svg>"#))
             .relative().child(gpui::canvas(move|bounds,w,_|{
@@ -222,9 +311,48 @@ impl Bluefin {
             .rounded(px(17.))
             .when(active || target, |d| {
                 d.bg(rgba((PERIWINKLE << 8) | if target { 118 } else { 48 }))
-            })
-            .child(grip)
-            .child(
+            });
+        #[cfg(target_os = "tvos")]
+        {
+            let moving = self.shelves.moving.as_ref().is_some_and(|m| m.row == id);
+            row = row.child(
+                div()
+                    .id(("shelf-heading", id as usize))
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .when(moving, |d| {
+                        d.child(
+                            div()
+                                .text_sm()
+                                .child("Move with Up or Down · Select to drop · Back to cancel"),
+                        )
+                    })
+                    .on_click(cx.listener(move |ui, _, _, cx| {
+                        if items.len() > 1 {
+                            ui.shelves.moving = Some(Move {
+                                page: key(page.title()),
+                                row: id,
+                                order: items.iter().map(|entry| entry.0).collect(),
+                            });
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        #[cfg(not(target_os = "tvos"))]
+        {
+            row = row.child(grip).child(
                 div()
                     .id("collapse")
                     .cursor_pointer()
@@ -252,6 +380,7 @@ impl Bluefin {
                         );
                     })),
             );
+        }
         let mut toggle = div()
             .flex()
             .flex_none()
@@ -369,6 +498,38 @@ fn destination(lines: &[(Key, Cell<Pixels>)], y: Pixels) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_reordering_previews_then_drops_or_cancels() {
+        let mut layout = Layout::default();
+        let page = key(Shelf::Movies.title());
+        let names = ["Drama", "Comedy", "Family"];
+        let row = key(names[0]);
+        let begin = || Move {
+            page,
+            row,
+            order: names.map(key).to_vec(),
+        };
+        let mut preview = begin();
+        for down in [false, true, true, true, false] {
+            preview.step(down);
+        }
+        layout.moving = Some(preview);
+        let mut items = names;
+        layout.sort(Shelf::Movies, &mut items, |s| s);
+        assert_eq!(items, ["Comedy", "Drama", "Family"]);
+        assert!(layout.values().is_empty());
+        layout.reset();
+        let mut restored = names;
+        layout.sort(Shelf::Movies, &mut restored, |s| s);
+        assert_eq!(restored, names);
+        let mut movement = begin();
+        movement.step(true);
+        layout.change(page, movement.order, row, row, None);
+        let saved = Layout::from_values(layout.values());
+        saved.sort(Shelf::Movies, &mut restored, |s| s);
+        assert_eq!(restored, items);
+    }
+
     #[test]
     fn moves_and_sizes_are_stable_and_isolated() {
         let mut l = Layout::default();

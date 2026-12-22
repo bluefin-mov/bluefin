@@ -4,23 +4,6 @@ import XCTest
 @testable import BluefinTV
 
 final class GPUIRemoteInputTests: XCTestCase {
-    func testOnlyHeldDirectionsRepeatAndNeverCatchUpAfterAStall() {
-        var hold = GPUIRemoteRepeat()
-        for key: GPUIRemoteKey in [.select, .menu, .playPause, .details] {
-            hold.begin(key, at: 0)
-            XCTAssertNil(hold.advance(at: 1))
-        }
-        for key: GPUIRemoteKey in [.left, .right, .up, .down] {
-            hold.begin(key, at: 0)
-            XCTAssertNil(hold.advance(at: 0.39))
-            XCTAssertEqual(hold.advance(at: 0.5), key)
-            XCTAssertEqual(hold.advance(at: 3.0), key)
-            XCTAssertNil(hold.advance(at: 3.01))
-            hold.end(key)
-            XCTAssertNil(hold.advance(at: 4))
-        }
-    }
-
     func testReduceMotionAndCancellationStopTravelAtLift() {
         let travel = CGPoint(x: 590, y: 3)
         let flick = CGPoint(x: 3200, y: 0)
@@ -165,27 +148,26 @@ final class GPUIRemoteInputTests: XCTestCase {
     @MainActor func testRemoteSeparatesTouchesFromButtonsAndYieldsToNativeControls() throws {
         let remote = GPUIRemoteView(frame: CGRect(x: 0, y: 0, width: 1920, height: 1080))
         let inputs = try XCTUnwrap(remote.gestureRecognizers)
-        let pans = inputs.compactMap { $0 as? UIPanGestureRecognizer }
-        XCTAssertEqual(pans.count, 1)
-        XCTAssertFalse(inputs.contains { $0 is UISwipeGestureRecognizer })
-        let pan = try XCTUnwrap(pans.first)
-        XCTAssertEqual(pan.allowedTouchTypes, [NSNumber(value: UITouch.TouchType.indirect.rawValue)])
-        XCTAssertTrue(pan.allowedPressTypes.isEmpty)
-        let buttons = inputs.filter { $0 !== pan }
-        XCTAssertTrue(buttons.allSatisfy { $0.allowedTouchTypes.isEmpty })
+        XCTAssertTrue(inputs.allSatisfy { $0.allowedTouchTypes.isEmpty })
+        XCTAssertFalse(inputs.contains { $0 is UIPanGestureRecognizer || $0 is UISwipeGestureRecognizer })
         for press in [UIPress.PressType.upArrow, .downArrow, .leftArrow, .rightArrow] {
-            let matching = buttons.filter { $0.allowedPressTypes == [NSNumber(value: press.rawValue)] }
-            XCTAssertEqual(matching.count, 1)
-            XCTAssertEqual((matching.first as? UILongPressGestureRecognizer)?.minimumPressDuration, 0)
+            XCTAssertFalse(inputs.contains { $0.allowedPressTypes.contains(NSNumber(value: press.rawValue)) })
         }
-        XCTAssertTrue(remote.canBecomeFocused)
+        let frames: [Float] = [0, 0, 0.1, 0.2, 0.3, 1, 0.2, 0.1, 0.5, 0.5]
+        remote.stageFrames(frames, count: 2, current: 0)
+        remote.applyFrames()
+        XCTAssertEqual(remote.subviews.count, 2)
+        XCTAssertTrue(remote.preferredFocusEnvironments.first === remote.subviews[0])
+        XCTAssertEqual(remote.subviews[0].frame.width, 384, accuracy: 0.01)
+        XCTAssertTrue(remote.subviews.allSatisfy { $0.canBecomeFocused })
         remote.setActive(false)
-        XCTAssertFalse(remote.canBecomeFocused)
+        XCTAssertTrue(remote.subviews.allSatisfy { !$0.canBecomeFocused })
         XCTAssertTrue(inputs.allSatisfy { !$0.isEnabled })
         remote.setActive(true)
-        XCTAssertTrue(remote.canBecomeFocused)
+        remote.stageFrames(frames, count: 1, current: 0)
+        remote.applyFrames()
+        XCTAssertEqual(remote.subviews.count, 1)
         XCTAssertTrue(inputs.allSatisfy { $0.isEnabled })
-        XCTAssertEqual(inputs.count, remote.gestureRecognizers?.count)
     }
 }
 #endif
