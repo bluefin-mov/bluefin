@@ -252,6 +252,8 @@ struct Bluefin {
     selected: usize,
     #[cfg(target_os = "tvos")]
     tv_focus: television::Focus,
+    #[cfg(target_os = "tvos")]
+    sidebar: navigation::Sidebar,
     in_menu: bool,
     menu_slot: Option<usize>,
     television: bool,
@@ -363,6 +365,8 @@ impl Bluefin {
             selected: 0,
             #[cfg(target_os = "tvos")]
             tv_focus: Default::default(),
+            #[cfg(target_os = "tvos")]
+            sidebar: navigation::Sidebar::load(),
             in_menu: false,
             menu_slot: None,
             scroll: ScrollHandle::new(),
@@ -485,9 +489,8 @@ impl Bluefin {
         self.marked = None;
         // On a touch screen, opening Search is also how people browse.
         // Enter editing only for a field tap or an explicit typing shortcut.
-        self.searching = shelf == Shelf::Search
-            && !cfg!(target_os = "tvos")
-            && !search_input::touch_first();
+        self.searching =
+            shelf == Shelf::Search && (cfg!(target_os = "tvos") || !search_input::touch_first());
         self.reset_scroll();
     }
     fn up_folder(&mut self) {
@@ -747,6 +750,8 @@ impl Bluefin {
             self.television,
         );
         self.strip.apply(&mut nav, &self.order);
+        #[cfg(target_os = "tvos")]
+        self.sidebar.apply(&mut nav);
         let side = nav.side;
         if self.guide.edit_checks.is_some() && self.shelf == Shelf::Live {
             if matches!(key, "back" | "escape") {
@@ -1255,7 +1260,21 @@ impl Bluefin {
                 ),
                 Entry::Connect => (fin(24., color).into_any_element(), "Connect"),
             };
-            if nav.side && matches!(entry, Entry::Page(Shelf::More)) {
+            #[cfg(target_os = "tvos")]
+            let moving = solid && self.sidebar.moving();
+            #[cfg(target_os = "tvos")]
+            let label = if moving {
+                format!("↕ {label}")
+            } else {
+                label.to_owned()
+            };
+            if nav.side
+                && if tv {
+                    i + 3 == nav.entries.len()
+                } else {
+                    matches!(entry, Entry::Page(Shelf::More))
+                }
+            {
                 rail = rail.child(div().flex_1().min_h_0());
             }
             rail = rail.child(
@@ -1361,7 +1380,7 @@ impl Bluefin {
             {
                 format!("Search my library by {facet}")
             } else if cfg!(target_os = "tvos") {
-                "Press Play/Pause to search".to_owned()
+                "Search by voice or keyboard".to_owned()
             } else if self.shelf == Shelf::Radio {
                 "Station, call sign or frequency".to_owned()
             } else if self.shelf == Shelf::YouTube {
@@ -1411,7 +1430,10 @@ impl Bluefin {
                 gpui::canvas(
                     |_, _, _| (),
                     move |bounds, _, w, cx| {
-                        w.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                        // tvOS uses the native field for dictation and the system keyboard.
+                        if !cfg!(target_os = "tvos") {
+                            w.handle_input(&focus, ElementInputHandler::new(bounds, entity), cx);
+                        }
                     },
                 )
                 .absolute()
@@ -2160,10 +2182,21 @@ impl Bluefin {
                 .gap(px(11.));
             let section = if let Some(head) = head {
                 section.child(head)
-            } else if distant && heading.get() > px(0.) {
+            } else if distant && heading.get() > px(0.) && !cfg!(target_os = "tvos") {
                 section.child(div().flex_none().h(heading.get()))
             } else {
-                section.on_children_prepainted(move |bounds, _, _| {
+                #[cfg(target_os = "tvos")]
+                let section = section.child(self.home_heading(
+                    &deck,
+                    index,
+                    title,
+                    compact,
+                    destination,
+                    personal,
+                    cx,
+                ));
+                #[cfg(not(target_os = "tvos"))]
+                let section = section.on_children_prepainted(move |bounds, _, _| {
                     if let Some(title) = bounds.first() {
                         heading.set(title.size.height);
                     }
@@ -2173,7 +2206,8 @@ impl Bluefin {
                     .child(title)
                     .when_some(destination, |d,shelf| d.cursor_pointer().hover(|d| d.opacity(0.78))
                         .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#).size(px(18.)).text_color(rgb(ink)))
-                        .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.all_titles = personal && shelf.has_library();this.changed(cx);}))))
+                        .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.all_titles = personal && shelf.has_library();this.changed(cx);}))));
+                section
             };
             let section = section
                 .id(format!("category-{index}"))
@@ -3665,6 +3699,8 @@ impl Bluefin {
             self.television,
         );
         self.strip.apply(&mut nav, &self.order);
+        #[cfg(target_os = "tvos")]
+        self.sidebar.apply(&mut nav);
         let expanded_guide =
             self.shelf == Shelf::Guide && self.guide.expanded && !playing && self.detail.is_none();
         if expanded_guide {

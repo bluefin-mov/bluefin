@@ -1127,7 +1127,10 @@ pub fn call(v: &Value) -> Result<Value> {
     }
     if matches!(
         op,
-        "serverDiscoverySearch" | "serverDiscoveryAction" | "submitServerAction"
+        "serverDiscoverySearch"
+            | "serverDiscoveryAction"
+            | "submitServerAction"
+            | "serverDiscoveryProgress"
     ) {
         return discovery::call(&api, op);
     }

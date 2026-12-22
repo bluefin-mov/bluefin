@@ -71,6 +71,13 @@ import UIKit
     private var programKeys: [String: UUID] = [:]
     private var scheduled = Set<UUID>()
     private var scheduling = Set<UUID>()
+    private struct ProgressReport: Codable, Sendable {
+        let stage: String
+        let percent: Double?
+        let bytesPerSecond, secondsRemaining, bytesTotal, bytesRemaining: UInt64?
+        let estimatedCompletionTime: String?
+        let queueAhead, sources, activeDownloads, queuedDownloads, episodesReady, episodesTotal: UInt32?
+    }
     private var tickets: [UUID:String] = [:]
     private var forms: [UUID:ServerActionForm] = [:]
     private var discoveryGeneration = UUID()
@@ -549,6 +556,13 @@ import UIKit
             guard current else { throw CancellationError() }
             response = try JSONEncoder().encode(value)
         case "discover": response = try await discover(input,store)
+        case "requestProgress":
+            guard let kind = input["kind"] as? String, ["movie", "tv"].contains(kind),
+                  let id = input["tmdbId"] as? Int, (1...Int(Int32.max)).contains(id) else { throw CancellationError() }
+            let progress: ProgressReport = try await store.authenticated("serverDiscoveryProgress",
+                fields: ["kind": kind, "tmdbId": id])
+            guard current else { throw CancellationError() }
+            response = try JSONEncoder().encode(progress)
         case "requestForm", "sendRequest":
             response = try await requestAction(input,store,submit:operation == "sendRequest")
         case "public": response = try await publicRead(input)

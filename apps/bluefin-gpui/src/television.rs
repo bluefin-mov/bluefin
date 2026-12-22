@@ -224,6 +224,7 @@ pub extern "C" fn bluefin_gpui_refresh(reset: bool) {
             let _ = window.update(cx, |ui, _, cx| {
                 if reset {
                     ui.attached = Default::default();
+                    ui.requests = Default::default();
                     ui.previews = Default::default();
                     ui.tv_focus = Default::default();
                     ui.browse(Shelf::Home);
@@ -239,7 +240,7 @@ pub extern "C" fn bluefin_gpui_refresh(reset: bool) {
 
 fn present_input(ui: &Bluefin) -> bool {
     unsafe extern "C" {
-        fn bluefin_tv_keyboard(value: *const std::ffi::c_char, secure: bool) -> bool;
+        fn bluefin_tv_keyboard(value: *const std::ffi::c_char, secure: bool, search: bool) -> bool;
     }
     let Ok(value) = std::ffi::CString::new(ui.query.as_str()) else {
         return false;
@@ -248,6 +249,7 @@ fn present_input(ui: &Bluefin) -> bool {
         bluefin_tv_keyboard(
             value.as_ptr(),
             ui.shelf == Shelf::Settings && ui.settings.secret(),
+            ui.shelf != Shelf::Settings,
         )
     }
 }

@@ -78,14 +78,29 @@ control. Moving Up to the feature restores the top of the page. Left and
 Right reach its actions and carousel arrows. For details, hold Select on
 a poster or press Down and select its information button when present.
 
-Select a shelf heading to pick it up. Move with Up or Down, then Select
-again to drop it. Back cancels. The row count buttons remain available.
-To move a sidebar section, open More, choose Edit and select the arrows. Back leaves Edit.
+Move slowly to stop at a heading or an information button. During rapid
+vertical movement the focus engine can move directly between rows of posters.
+Hold Select on a shelf heading or sidebar item to pick it up. Use Up and Down
+to move it, Select to drop it or Back to cancel. This also works on Search,
+More and Connect. A short press on a linked Home heading opens its section.
+
+Select Search to open the system keyboard immediately. Type or use the
+remote’s dictation button, then submit with Search. Down from the field
+goes to the first result when present. Up from the results reaches the
+filters. Back dismisses the keyboard without submitting.
+
+On a connected catalog title, choose Request, select any required seasons,
+then confirm authorized use and submit. Leave the detail open to follow the
+request, or reopen it later. The TV refreshes every five seconds during a
+download or import and every fifteen seconds while waiting. The service
+may omit queue position, source count, speed or ETA. If only byte counters
+are available, the app estimates speed from consecutive samples. Back leaves Edit.
 
 The Debug UI tests use XCUIRemote and check UIKit focus and the actual
 painted control on each page. They cover every section in More, returning
 to scrolled rows, the page offset after Up, the Guide toolbar, keyboard
-dismissal, Connect and returning from the system Home Screen. The input
+entry and dismissal, shelf and sidebar reordering, held vertical movement,
+Connect and returning from the system Home Screen. The input
 tests check the native focus views, handoff to presented controllers and
 separate room gestures. Enable the
 test scheme environment variable `BLUEFIN_LIVE_PLAYBACK=1` to check that

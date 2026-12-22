@@ -14,6 +14,132 @@ pub struct Layout {
     pub entries: Vec<Entry>,
 }
 
+#[cfg(any(target_os = "tvos", test))]
+const TOOLS: [Entry; 3] = [
+    Entry::Page(Shelf::More),
+    Entry::Page(Shelf::Search),
+    Entry::Connect,
+];
+
+#[cfg(any(target_os = "tvos", test))]
+#[derive(Default)]
+pub(super) struct Sidebar {
+    tools: Vec<usize>,
+    preview: Option<(usize, Vec<Entry>)>,
+}
+
+#[cfg(any(target_os = "tvos", test))]
+impl Sidebar {
+    pub fn moving(&self) -> bool {
+        self.preview.is_some()
+    }
+
+    // The primary section order is also edited in More. Keep utility positions
+    // separately so moving Search or Connect never evicts a library section.
+    pub fn apply(&self, nav: &mut Layout) {
+        if let Some((_, entries)) = &self.preview {
+            nav.entries.clone_from(entries);
+            return;
+        }
+        if self.tools.len() != TOOLS.len() || !TOOLS.iter().all(|e| nav.entries.contains(e)) {
+            return;
+        }
+        let mut slots: Vec<_> = self.tools.iter().copied().zip(TOOLS).collect();
+        slots.sort_by_key(|&(i, _)| i);
+        if slots.iter().any(|&(i, _)| i >= nav.entries.len())
+            || slots.windows(2).any(|p| p[0].0 == p[1].0)
+        {
+            return;
+        }
+        nav.entries.retain(|e| !TOOLS.contains(e));
+        for (i, tool) in slots {
+            nav.entries.insert(i, tool);
+        }
+    }
+
+    fn drop_order(entries: &[Entry], order: &[Shelf]) -> (Vec<Shelf>, Vec<usize>) {
+        let tools = TOOLS
+            .iter()
+            .filter_map(|e| entries.iter().position(|v| v == e))
+            .collect();
+        let mut visible = entries.iter().filter_map(|e| match e {
+            Entry::Page(s) if !TOOLS.contains(e) => Some(*s),
+            _ => None,
+        });
+        let mut next = order.to_vec();
+        for slot in &mut next {
+            let entry = Entry::Page(*slot);
+            if !TOOLS.contains(&entry) && entries.contains(&entry) {
+                *slot = visible.next().unwrap();
+            }
+        }
+        (next, tools)
+    }
+}
+
+#[cfg(target_os = "tvos")]
+impl Sidebar {
+    pub fn load() -> Self {
+        Self {
+            tools: television::load_preferences()
+                .map(|p| p.gpui_tv_tools)
+                .unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+}
+
+#[cfg(target_os = "tvos")]
+impl Bluefin {
+    pub(super) fn move_sidebar_key(&mut self, input: &str, slot: usize, nav: &Layout) -> bool {
+        let Some((origin, entries)) = &mut self.sidebar.preview else {
+            if input != "i" {
+                return false;
+            }
+            self.sidebar.preview = Some((slot, nav.entries.clone()));
+            self.menu_slot = Some(slot);
+            return true;
+        };
+        match input {
+            "up" | "down" => {
+                let to = if input == "up" {
+                    slot.saturating_sub(1)
+                } else {
+                    (slot + 1).min(entries.len() - 1)
+                };
+                entries.swap(slot, to);
+                self.menu_slot = Some(to);
+            }
+            "escape" => {
+                self.menu_slot = Some(*origin);
+                self.sidebar.preview = None;
+            }
+            "enter" | "i" => {
+                let (next, tools) = Sidebar::drop_order(entries, &self.order);
+                let result = television::load_preferences().and_then(|mut prefs| {
+                    prefs.tab_order = next.iter().map(|s| s.title().to_owned()).collect();
+                    prefs.gpui_tv_tools = tools.clone();
+                    television::save_preferences(&prefs)
+                });
+                match result {
+                    Ok(()) => {
+                        self.sidebar.tools = tools;
+                        self.order = next;
+                        self.error.clear();
+                    }
+                    Err(e) => {
+                        self.menu_slot = Some(*origin);
+                        self.error = e;
+                    }
+                }
+                self.sidebar.preview = None;
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
 impl Layout {
     pub fn new(order: &[Shelf], width: f32, height: f32, top_bar: bool) -> Self {
         Self::for_device(order, width, height, top_bar, cfg!(target_os = "tvos"))
@@ -250,6 +376,30 @@ impl Bluefin {
 mod tests {
     use super::*;
     use crate::catalog::ordered;
+
+    #[test]
+    fn moving_sidebar_tools_and_pages_preserves_overflow_and_saved_order() {
+        let order = ordered(&[]);
+        let mut layout = Layout::for_device(&order, 1920., 1080., false, true);
+        let mut desired = layout.entries.clone();
+        let connect = desired.pop().unwrap();
+        desired.insert(1, connect);
+        desired.swap(0, 3);
+        let (next, tools) = Sidebar::drop_order(&desired, &order);
+        let sidebar = Sidebar {
+            tools,
+            preview: None,
+        };
+        assert!(!sidebar.moving());
+        assert_eq!(&next[8..], &order[8..]);
+        layout = Layout::for_device(&next, 1920., 1080., false, true);
+        sidebar.apply(&mut layout);
+        assert_eq!(layout.entries, desired);
+        assert_eq!(layout.current(Shelf::Home), 3);
+        let mut smaller = Layout::for_device(&next, 720., 420., false, true);
+        sidebar.apply(&mut smaller);
+        assert!(smaller.entries.contains(&Entry::Connect));
+    }
 
     #[test]
     fn apple_tv_keeps_the_sidebar_on_resize_and_after_a_saved_layout_change() {

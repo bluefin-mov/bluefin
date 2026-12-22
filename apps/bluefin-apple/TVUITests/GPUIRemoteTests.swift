@@ -37,7 +37,7 @@ import XCTest
             }
             Thread.sleep(forTimeInterval: 0.08)
         } while Date() < deadline
-        print("Unexpected focus", prefix, state)
+        print("Unexpected focus", prefix, state, input.value as? String ?? "")
         XCTFail("Expected visible focus on \(prefix), found \(state)", file: file, line: line)
         return state
     }
@@ -138,6 +138,7 @@ import XCTest
             press(.right)
             expect(row)
             press(.select)
+            if page == "Search" { dismissSearch() }
             expect("\(page) page ")
             press(.right)
             press(.down)
@@ -202,6 +203,60 @@ import XCTest
         expect("Music page ")
         press(.menu)
         expect("Music page menu-4")
+    }
+
+    func testHoldReordersSidebarWithoutSwitchingPages() {
+        launch()
+        press(.down, 4)
+        remote.press(.select, forDuration: 0.8)
+        expect("Home moving menu-4")
+        press(.up)
+        expect("Home moving menu-3")
+        press(.menu)
+        expect("Home page menu-4")
+        remote.press(.select, forDuration: 0.8)
+        press(.down, 5)
+        expect("Home moving menu-9")
+        press(.select)
+        expect("Home page menu-9")
+        press(.select)
+        expect("Music page feature-start")
+        press(.menu)
+        expect("Music page menu-9")
+    }
+
+    func testHomeHeadingLongPressMovesAndCancels() {
+        launch()
+        press(.right)
+        for _ in 0..<8 {
+            press(.down)
+            if expect("Home page ").contains("shelf-heading-") { break }
+        }
+        expect("Home page shelf-heading-0")
+        remote.press(.select, forDuration: 0.8)
+        expect("Home moving shelf-heading-0")
+        press(.down)
+        expect("Home moving shelf-heading-1")
+        press(.menu)
+        expect("Home page shelf-heading-0")
+        remote.press(.select, forDuration: 0.8)
+        press(.down)
+        press(.select)
+        expect("Home page shelf-heading-1")
+    }
+
+    func testHoldScrollsHomeAndStopsWhenReleased() {
+        launch()
+        press(.right)
+        expect("Home page feature-start")
+        remote.press(.down, forDuration: 2.2)
+        let landing = expect("Home page ", atTop: false)
+        let keys = input.value as? String ?? ""
+        print("Home held movement", keys, landing)
+        XCTAssertGreaterThanOrEqual(keys.filter { $0 == "1" }.count, 6)
+        Thread.sleep(forTimeInterval: 0.45)
+        XCTAssertEqual(input.value as? String, keys)
+        expect(landing, atTop: false)
     }
 
     func testReorderShelfWithoutCollapsingIt() {
@@ -341,16 +396,42 @@ import XCTest
         expect("Movies page card-0")
     }
 
+    private func dismissSearch() {
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.buttons["Cancel"].exists)
+        press(.menu)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 6))
+    }
+
+    func testSearchAcceptsTextOnFirstSelect() {
+        launch()
+        press(.down, 9)
+        press(.select)
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 6))
+        capture("Native search keyboard")
+        // Enter two letters on the system keyboard and submit with its
+        // Search key. The test catalog has no connected library.
+        press(.select)
+        press(.right)
+        press(.select)
+        XCTAssertEqual(app.textFields.firstMatch.value as? String, "ab")
+        press(.down, 3)
+        press(.select)
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 6))
+        expect("Search page search-field")
+        press(.right)
+        expect("Search page clear-search")
+    }
+
     func testSearchKeyboardFiltersAndCategories() {
         launch()
         press(.down, 9)
         press(.select)
+        dismissSearch()
         expect("Search page search-field")
         press(.select)
-        let field = app.textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 6))
-        press(.menu)
-        XCTAssertTrue(field.waitForNonExistence(timeout: 6))
+        dismissSearch()
         expect("Search page search-field")
         press(.down)
         expect("Search page finder-0")

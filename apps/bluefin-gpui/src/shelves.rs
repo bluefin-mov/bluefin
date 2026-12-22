@@ -213,6 +213,56 @@ impl Bluefin {
         true
     }
 
+    #[cfg(target_os = "tvos")]
+    pub(super) fn home_heading(
+        &self,
+        deck: &Deck,
+        index: usize,
+        title: String,
+        compact: bool,
+        destination: Option<Shelf>,
+        personal: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let lines = deck.lines.clone();
+        let id = lines[index].0;
+        div()
+            .id(("shelf-heading", id as usize))
+            .flex()
+            .items_center()
+            .gap_4()
+            .text_size(px(if compact { 22. } else { 26. }))
+            .line_height(px(32.))
+            .font_weight(FontWeight::BOLD)
+            .child(div().min_w_0().truncate().child(title))
+            .when(
+                self.shelves.moving.as_ref().is_some_and(|m| m.row == id),
+                |d| {
+                    d.child(
+                        div()
+                            .text_sm()
+                            .child("Up or Down to move · Select to drop · Back to cancel"),
+                    )
+                },
+            )
+            .on_click(cx.listener(move |ui, _, _, cx| {
+                if !ui.tv_focus.holding_heading()
+                    && let Some(shelf) = destination
+                {
+                    ui.browse(shelf);
+                    ui.all_titles = personal && shelf.has_library();
+                    ui.changed(cx);
+                } else if lines.len() > 1 {
+                    ui.shelves.moving = Some(Move {
+                        page: key(Shelf::Home.title()),
+                        row: id,
+                        order: lines.iter().map(|entry| entry.0).collect(),
+                    });
+                    cx.notify();
+                }
+            }))
+    }
+
     fn edit_shelf(
         &mut self,
         order: Vec<Key>,

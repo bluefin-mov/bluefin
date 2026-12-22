@@ -134,6 +134,19 @@ action_handler!(web_action, Audience::Web);
 submit_handler!(client_submit, Audience::Client);
 submit_handler!(web_submit, Audience::Web);
 
+async fn request_progress(
+    State(state): State<AppState>,
+    RequireAuth(auth): RequireAuth,
+    Path((kind, id)): Path<(String, u64)>,
+) -> Result<Json<bluefin_contract::discovery::RequestProgress>, ApiError> {
+    Ok(Json(
+        service(&state)?
+            .progress(&viewer(&auth)?, Audience::Client, &kind, id)
+            .await
+            .map_err(error)?,
+    ))
+}
+
 async fn settings(
     State(state): State<AppState>,
     _admin: RequireAdmin,
@@ -153,6 +166,10 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/Bluefin/Discovery/Search", get(client_search))
         .route("/Bluefin/Discovery/Actions/{id}", get(client_action))
+        .route(
+            "/Bluefin/Discovery/Requests/{kind}/{id}",
+            get(request_progress),
+        )
         .route(
             "/Bluefin/Discovery/Requests",
             post(client_submit).layer(DefaultBodyLimit::max(16_384)),

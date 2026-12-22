@@ -28,7 +28,7 @@ impl Upstream {
         })
     }
 
-    async fn request(
+    pub(super) async fn request(
         &self,
         config: &StoredSettings,
         grant: &ViewerGrant,
@@ -42,7 +42,9 @@ impl Upstream {
         {
             let mut segments = url.path_segments_mut().map_err(|()| Error::Unavailable)?;
             segments.pop_if_empty();
-            if config.session_catalog && path == ["music", "search"] {
+            if config.session_catalog
+                && (path == ["music", "search"] || path == ["library", "progress"])
+            {
                 segments.extend(["JellyfinEnhanced", "jellyseerr"]);
             } else if config.session_catalog {
                 segments.extend(["Moonfin", "Seerr", "Api"]);

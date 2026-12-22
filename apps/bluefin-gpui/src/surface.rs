@@ -196,7 +196,11 @@ impl Bluefin {
     // Empty slots reserve space while a page loads, but are never focus targets.
     pub(super) fn display_groups<'a>(&'a self, tiles: &[&'a Tile]) -> Vec<(String, Vec<&'a Tile>)> {
         if self.home_root() {
-            return self.home_groups(tiles);
+            let mut groups = self.home_groups(tiles);
+            if cfg!(target_os = "tvos") {
+                self.shelves.sort(self.shelf, &mut groups, |g| &g.0);
+            }
+            return groups;
         }
         let mut groups = crate::catalog::shelves(tiles, self.shelf);
         if let Some(i) = groups.iter().position(|(_, rows)| {
