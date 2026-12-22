@@ -109,7 +109,12 @@ pub struct MeshAuthorization {
     pub token: Secret,
     /// Authenticated mesh device identity supplied to the server router.
     pub device_id: String,
+    pub(crate) viewer: Option<viewer::Viewer>,
 }
+
+#[path = "bluefin_mesh_viewer.rs"]
+pub(crate) mod viewer;
+
 impl Service {
     /// Scope the authenticated session by the owner's persisted handoff, never
     /// by the transport hop. Independent logins keep their own account policy.
@@ -1976,6 +1981,8 @@ impl Service {
             .bind(session_id).bind(peer).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
         let user = Uuid::parse_str(&row.get::<String, _>("UserId")).map_err(|_| failed())?;
         self.account_allowed(state, user).await?;
+        let viewer = self.session_viewer(state, session_id, user).await?;
+        let user = viewer.map_or(user, |v| v.user);
         let device_id: String = row.get("DeviceId");
         let token:Option<String>=sqlx::query_scalar("SELECT AccessToken FROM Devices WHERE DeviceId=? AND lower(UserId)=lower(?) ORDER BY Id LIMIT 1")
             .bind(&device_id).bind(guid_to_db(user)).fetch_optional(self.db.pool()).await.map_err(storage)?;
@@ -1997,7 +2004,7 @@ impl Service {
                     .access_token
             }
         };
-        Ok(MeshAuthorization { token, device_id })
+        Ok(MeshAuthorization { token, device_id, viewer })
     }
 }
 #[derive(Deserialize)]

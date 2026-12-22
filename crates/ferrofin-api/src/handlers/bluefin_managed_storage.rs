@@ -26,6 +26,7 @@ pub(crate) struct Command {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Action {
+    Account {},
     Status {},
     Resources {
         device: Option<String>,
@@ -70,6 +71,15 @@ struct Policy {
     verifier: String,
     quota: u64,
 }
+pub(super) fn owner_pin() -> Result<Option<String>, ApiError> {
+    if std::env::var_os("BLUEFIN_MANAGED_STORAGE").is_none() { return Ok(None); }
+    Policy::load().map(|(p,_)| Some(p.verifier))
+}
+
+fn viewer_space(user: Uuid) -> String {
+    hex(&Sha256::new().chain_update(b"bluefin/storage/viewer/1").chain_update(user.as_bytes()).finalize())
+}
+
 impl Policy {
     fn load() -> Result<(Self, PathBuf), ApiError> {
         let root = PathBuf::from(std::env::var_os("BLUEFIN_MANAGED_STORAGE").ok_or_else(failed)?);
@@ -88,8 +98,12 @@ impl Policy {
         Ok((p, root))
     }
 }
+#[cfg(test)]
 fn proof(r: &Command, policy: &Policy) -> bool {
-    if r.key.len() != 1952 || hex(&digest(&r.key)) != policy.verifier {
+    storage_signature(r) && hex(&digest(&r.key)) == policy.verifier
+}
+fn storage_signature(r: &Command) -> bool {
+    if r.key.len() != 1952 {
         return false;
     }
     let message = format!(
@@ -352,10 +366,24 @@ impl Service {
         if (r.length != 0) != matches!(op, Action::Append { .. } | Action::Finish { .. }) {
             return Err(failed());
         }
-        let (policy, root) = Policy::load()?;
-        let admin = proof(&r, &policy);
-        let check = || async {
+        let signed = storage_signature(&r);
+        if matches!(op, Action::Account {}) && !signed { return Err(failed()); }
+        if signed && matches!(op, Action::Status {} | Action::Account {}) {
             self.authorization(state, peer, &r.session, origin).await?;
+            self.library_read_only(&r.session).await?;
+            self.prove_viewer(&r.session, peer, &digest(&r.key)).await?;
+            if matches!(op, Action::Account {}) {
+                return conn.send(&json!({"confirmed":true,"length":0})).await.map_err(storage);
+            }
+            if std::env::var_os("BLUEFIN_MANAGED_STORAGE").is_none() {
+                return conn.send(&json!({"writable":false,"length":0,"access":null})).await.map_err(storage);
+            }
+        }
+        let (policy, root) = Policy::load()?;
+        let verifier = hex(&digest(&r.key));
+        let admin = signed && verifier == policy.verifier;
+        let check = || async {
+            let auth = self.authorization(state, peer, &r.session, origin).await?;
             let read_only = self.library_read_only(&r.session).await?;
             let row=sqlx::query("SELECT s.UserId, json_extract(h.value,'$.introducedBy') IS NULL AS direct,
              EXISTS(SELECT 1 FROM BluefinPasskeyLibraries b WHERE b.SessionId=s.Id AND lower(hex(b.Verifier))=?2) AS bound
@@ -367,13 +395,23 @@ impl Service {
             if Uuid::parse_str(&row.get::<String, _>("UserId")).ok() != Some(policy.account) {
                 return Err(failed());
             }
-            let owner = admin && row.get::<bool, _>("bound");
-            Ok::<_, ApiError>((owner, owner || (!read_only && row.get::<bool, _>("direct"))))
+            let owner = admin && row.get::<bool, _>("bound") && auth.viewer.is_none_or(|v| v.user == policy.account);
+            let personal = if signed && let Some(v) = auth.viewer
+                && v.storage  {
+                let confirmed:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM BluefinSessionViewers
+                    WHERE SessionId=? AND ViewerId=? AND VerifiedKey=? AND CanStore=1)")
+                    .bind(&r.session).bind(guid_to_db(v.user)).bind(digest(&r.key).as_slice())
+                    .fetch_one(self.db.pool()).await.map_err(storage)?;
+                confirmed.then_some(v.user)
+            } else {None};
+            Ok::<_, ApiError>((owner, owner || personal.is_some() || (!read_only && row.get::<bool, _>("direct")), personal))
         };
-        let (owner, writer) = check().await?;
+        let (owner, writer, personal) = check().await?;
         let links = state.device_links().ok_or_else(failed)?;
         let space = if owner {
             policy.verifier.clone()
+        } else if let Some(user) = personal {
+            viewer_space(user)
         } else {
             hex(&Sha256::new()
                 .chain_update(b"bluefin/storage/writer/1")
@@ -422,6 +460,8 @@ impl Service {
                     .find(|d| d["direct"] == true && d["device"] == device && d["active"] == true)
                     .ok_or_else(failed)?;
                 let path = member_path(&root, &policy, entry)?;
+                let enrollment = entry["enrollment"].as_str().ok_or_else(failed)?;
+                self.enroll_viewer(policy.account, enrollment, enabled).await?;
                 if enabled {
                     if !path.exists() {
                         write_new(&path, b"1").map_err(storage)?
@@ -456,7 +496,7 @@ impl Service {
                 .await
                 .map_err(|_| failed())?
                 .map_err(storage)?;
-                if check().await? != (owner, true) {
+                if check().await? != (owner, true, personal) {
                     return Err(failed());
                 }
                 body
@@ -464,7 +504,7 @@ impl Service {
                 Vec::new()
             };
             let lock = WRITER.lock().await;
-            if check().await? != (owner, true) {
+            if check().await? != (owner, true, personal) {
                 return Err(failed());
             }
             tokio::task::spawn_blocking(move || {

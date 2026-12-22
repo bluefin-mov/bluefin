@@ -1351,3 +1351,160 @@ async fn mesh_device_access_onward_grant_is_read_only_and_revoked_with_parent() 
     assert!(sqlx::query_scalar::<_,bool>("SELECT Revoked FROM BluefinMeshSessions WHERE Id=?")
         .bind(child_id).fetch_one(f.db.pool()).await.unwrap());
 }
+
+#[tokio::test]
+async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_route() {
+    let mut f = Fixture::new().await;
+    let (server, address) = configure_real_mesh_router(&mut f).await;
+    let owner = account(&f, "library_user").await;
+    let device = DeviceIdentity::from_seed([190; 32]).unwrap();
+    let request = registered(&f, &device, 191).await;
+    approved_access(&f, &device, owner, &request, 192).await;
+    let result = f
+        .service
+        .handle(
+            &f.state,
+            &device.public_key(),
+            resolve_request(&request, 191),
+        )
+        .await
+        .unwrap();
+    let session = result["body"]["session"]["id"].as_str().unwrap();
+    let peer = paired_peer(&device);
+    let profile = json!({"peers":[peer],"library_handoffs":[{
+        "peer":peer,"approved":true,"removed":false,"withdrawn":false,
+        "notice":{"registrationId":hex(&registration_id(&request))}
+    }]});
+    sqlx::query("INSERT INTO BluefinDeviceLinkState(Id,Endpoint,Revision,Peers) VALUES(1,?,0,?)")
+        .bind(vec![1u8; 32])
+        .bind(profile.to_string())
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    let viewer = f
+        .service
+        .session_viewer(&f.state, session, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(viewer.user, owner);
+    assert!(!viewer.requests && !viewer.storage);
+    assert_eq!(
+        f.service
+            .session_viewer(&f.state, session, owner)
+            .await
+            .unwrap()
+            .unwrap()
+            .user,
+        viewer.user
+    );
+    let principal = guid_to_db(viewer.user);
+    let stamp = chrono::Utc::now().to_rfc3339();
+    for user in [owner, viewer.user] {
+        let mint=sqlx::query("INSERT INTO Devices(AccessToken,AppName,AppVersion,DateCreated,DateLastActivity,DateModified,DeviceId,DeviceName,IsActive,UserId)
+            VALUES('synthetic-viewer-token','Bluefin','1',?,?,?,?,'Test',1,?)")
+            .bind(&stamp).bind(&stamp).bind(&stamp).bind(format!("bluefin-mesh:{session}"))
+            .bind(guid_to_db(user)).execute(f.db.writer()).await;
+        assert_eq!(mint.is_ok(), user == viewer.user);
+    }
+    let key = DeviceIdentity::from_seed([193; 32]).unwrap();
+    let public = key.public_key();
+    let verifier = digest(&public);
+    sqlx::query(
+        "INSERT INTO BluefinPasskeyLibraries(SessionId,Listener,Verifier,Sealed) VALUES(?,?,?,?)",
+    )
+    .bind(session)
+    .bind(vec![14u8; 32])
+    .bind(verifier.as_slice())
+    .bind("a".repeat(100))
+    .execute(f.db.writer())
+    .await
+    .unwrap();
+    assert!(
+        f.service.local_profiles(owner, None).await.unwrap()["profiles"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let library = Arc::new(AccessLibraryFixture { user: viewer.user });
+    let mut inner = (*f.state).clone();
+    inner.user_views = library.clone();
+    inner.dto = library;
+    let state = AppState::from_inner(inner).with_mesh_accounts(f.service.clone());
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        crate::mesh_transport::run(server, state.clone(), crate::create_router(state), stopping)
+            .await
+            .unwrap();
+    });
+    let client = PqcEndpoint::client(&device).await.unwrap();
+    let me = protected_get(&client, &address, session, "/Users/Me").await;
+    assert_eq!(me.0, 200);
+    assert_eq!(me.1["Id"], owner.simple().to_string());
+    assert_ne!(me.1["Name"], "library_user");
+    assert_eq!(me.1["BluefinViewerCheck"], 1);
+    assert_eq!(me.1["Policy"]["IsAdministrator"], false);
+    let views = protected_get(&client, &address, session, &format!("/Users/{owner}/Views")).await;
+    assert_eq!(views.0, 200);
+    assert_eq!(views.1["Items"][0]["Name"], "Personal movies");
+    let mut channel = client.connect_server(&address).await.unwrap();
+    let command = r#"{"op":"account"}"#;
+    let binding = channel.binding();
+    let payload = format!(
+        "bluefin/storage/1\n{}\n{session}\n0\n{command}",
+        hex(&binding)
+    );
+    let proof = key.sign(payload.as_bytes()).unwrap();
+    channel.send(&json!({"version":1,"body":{"type":"managed_storage","binding":binding,"session":session,
+        "length":0,"command":command,"key":public,"signature":proof}})).await.unwrap();
+    let verified: Value = channel.receive().await.unwrap();
+    assert_eq!(verified["confirmed"], true);
+    channel.close().await;
+    let known: String =
+        sqlx::query_scalar("SELECT ViewerId FROM BluefinPasskeyViewers WHERE Verifier=?")
+            .bind(verifier.as_slice())
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(known, principal);
+    let profiles = f.service.local_profiles(owner, None).await.unwrap();
+    let label = profiles["profiles"][0]["account"].as_str().unwrap();
+    assert!(
+        f.service
+            .local_profiles(owner, Some("other"))
+            .await
+            .is_err()
+    );
+    assert!(
+        f.service
+            .prove_viewer(session, &device.public_key(), &[55; 32])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.service.local_profiles(owner, Some(label)).await.unwrap()["linked"],
+        true
+    );
+    assert!(
+        f.service
+            .session_viewer(&f.state, session, owner)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM Devices WHERE DeviceId=?")
+        .bind(format!("bluefin-mesh:{session}"))
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let revoked: bool = sqlx::query_scalar("SELECT Revoked FROM BluefinMeshSessions WHERE Id=?")
+        .bind(session)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    assert!(!revoked);
+    client.close().await;
+    stop.send(true).unwrap();
+    task.await.unwrap();
+}

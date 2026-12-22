@@ -64,6 +64,9 @@ pub fn remember(handle: String) {
                 return;
             };
             if publish(&session, &seed, &reader).await.is_ok() {
+                // Registration stores ciphertext only. Prove ownership of the
+                // separate passkey identity on this authenticated connection.
+                let _ = confirm_viewer(&handle).await;
                 STATE.with(|v| v.set("saved"));
                 return;
             }
@@ -131,6 +134,20 @@ pub fn storage_handler(handle: String) -> JsValue {
         });
     callback.into_js_value()
 }
+pub(super) async fn confirm_viewer(handle: &str) -> Result<bool> {
+    if !remembered_storage() || identity().await.is_err() {
+        return Ok(false);
+    }
+    let reply = storage_exchange(handle, r#"{"op":"account"}"#.to_string(),
+        js_sys::Uint8Array::new_with_length(0)).await?;
+    let value: Value = serde_json::from_str(&reply.as_string().ok_or_else(failure)?)
+        .map_err(|_| failure())?;
+    if value["confirmed"] != true {
+        return Err("The library could not verify this profile.".into());
+    }
+    Ok(true)
+}
+
 async fn storage_exchange(handle:&str,command:String,bytes:js_sys::Uint8Array)->Result<JsValue>{
     if command.len()>1024 || bytes.length()>1_048_604 {return Err(failure())}
     let session=connected(handle)?;

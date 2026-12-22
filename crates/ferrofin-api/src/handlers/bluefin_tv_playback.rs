@@ -1451,6 +1451,7 @@ mod permission_router_tests {
             &super::super::bluefin_mesh_accounts::MeshAuthorization {
                 token: token.into(),
                 device_id: (*device).into(),
+                viewer: None,
             },
             endpoint,
             media,

@@ -1541,10 +1541,22 @@ pub async fn request(
         _ => {}
     }
     if bytes.is_empty() {
-        Ok(Value::Null)
-    } else {
-        serde_json::from_slice(&bytes).map_err(|_| "Invalid peer response.".into())
+        return Ok(Value::Null);
     }
+    let response: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid peer response.")?;
+    #[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+    if method == "GET" && path == "Users/Me" && response["BluefinViewerCheck"] == 1
+        && library_return::confirm_viewer(handle).await? {
+        // The same passkey may have an established viewer on another link.
+        // Check the resolved account before loading any personalized content.
+        ensure_current(&session).await?;
+        let (code, _, bytes) = fetch(&session, method, &url, &headers, Vec::new(),
+            false, protocol::MAX_RESPONSE).await?;
+        ensure_current(&session).await?;
+        if code != 200 { return Err("The library could not confirm this account.".into()); }
+        return serde_json::from_slice(&bytes).map_err(|_| "Invalid peer response.".into());
+    }
+    Ok(response)
 }
 
 /// Artwork uses the same device proof and peer pin; no bearer or image URL
