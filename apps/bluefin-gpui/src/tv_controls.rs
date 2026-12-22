@@ -348,6 +348,10 @@ pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
             .is_some_and(|b| b.has_attribute("data-opaque"));
     flag(root, "data-glass", glass);
     let mut transport = include_str!("../assets/transport.html").to_owned();
+    #[cfg(feature = "static-site")]
+    {
+        transport = transport.replace("<button data-action=\"cc\"", r#"<button data-action="tracks" aria-label="Audio &amp; subtitles" title="Audio &amp; subtitles"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3zM7 11h2m4 0h4M7 15h5m3 0h2"/></svg></button><button data-action="cc""#);
+    }
     if room {
         transport = transport
             .replace("data-action", "data-key")
@@ -733,6 +737,8 @@ impl Controls {
                         playback_state(&panel, &v);
                         Update::State
                     }
+                    #[cfg(feature = "static-site")]
+                    "tracks" => Update::Tracks,
                     "cc" => {
                         super::captions::toggle(&v);
                         Update::State

@@ -1583,6 +1583,12 @@ impl Scene {
                     }
                     television::expand(&self.video);
                 }
+                #[cfg(feature = "static-site")]
+                "tracks" => {
+                    if let Ok(event) = web_sys::Event::new("bluefin-tracks") {
+                        let _ = self.video.dispatch_event(&event);
+                    }
+                }
                 "cc" => television::captions(&self.video),
                 "pip" => television::pip(&self.video, &self.root),
                 "rewind" | "forward" if !self.follower() && self.video.duration().is_finite() => {

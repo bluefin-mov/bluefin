@@ -10,6 +10,7 @@ export async function startStream(video, source) {
   function failed() {
     if (players.get(video) !== owner) return
     players.delete(video)
+    delete video.__bluefinHls
     owner.hls?.destroy()
     video.removeAttribute('data-hls-managed')
     video.setAttribute("data-stream-failed", "")
@@ -50,7 +51,9 @@ export async function startStream(video, source) {
         try { hls.recoverMediaError() } catch { failed() }
       } else failed()
     })
+    video.__bluefinHls = hls
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (players.get(video) === owner) video.dispatchEvent(new Event('bluefin-audio-ready'))
       if (players.get(video) === owner) video.play().catch(() => {}) // Native controls stay available.
     })
     hls.on(Hls.Events.FRAG_CHANGED, (_, {frag}) => {
@@ -69,6 +72,7 @@ export async function startStream(video, source) {
 export function stopStream(video) {
   const owner = players.get(video)
   players.delete(video)
+  delete video.__bluefinHls
   owner?.hls?.destroy()
   video.removeAttribute('data-hls-managed')
   video.removeAttribute('data-stream-failed')

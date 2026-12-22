@@ -103,6 +103,17 @@ impl Bluefin {
                     .child(tile.title.clone()),
             );
         let end = output_buttons();
+        let end_width = output_width();
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let (end, end_width) = if tile.screen_media() {
+            let tracks = round("video-tracks")
+                .role(gpui::Role::Button)
+                .aria_label("Audio & subtitles")
+                .child(gpui::svg().size(px(23.)).text_color(rgb(material::PAPER)).data(
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM6 12h2m4 0h6M6 16h7m3 0h2" stroke="black" stroke-width="1.9" stroke-linecap="round" fill="none"/></svg>"#
+                )).on_click(cx.listener(|ui, _, _, cx| ui.video_tracks(cx)));
+            (end.child(tracks), end_width + 44.)
+        } else { (end, end_width) };
         let quality = self
             .player
             .as_ref()
@@ -126,7 +137,7 @@ impl Bluefin {
             .child(
                 div()
                     .flex_none()
-                    .w(px(output_width().max(44.)))
+                    .w(px(44.))
                     .flex()
                     .items_center()
                     .child(close),
@@ -135,7 +146,7 @@ impl Bluefin {
             .child(
                 div()
                     .flex_none()
-                    .w(px(output_width().max(44.)))
+                    .w(px(end_width.max(44.)))
                     .flex()
                     .justify_end()
                     .items_center()

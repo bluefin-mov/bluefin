@@ -194,6 +194,7 @@ export function controls(browser, localQuality) {
     if (active) clear(active.video)
     const events = new AbortController()
     const owner = active = {video, events, shareable, title}
+    browser.bluefinWatchVideo?.(video,events.signal)
     if (video.setAttribute) inline(video)
     async function inspect() {
       const src = video.currentSrc

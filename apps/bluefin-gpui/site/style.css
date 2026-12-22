@@ -328,7 +328,7 @@ body #connect-dialog::backdrop {background:transparent;backdrop-filter:none}
 /* Use one reading surface, including on Safari where the backdrop of a
    second modal may contain the first one without any blur. */
 body:has(> #media-storage[open]) #connect-dialog {visibility:hidden;pointer-events:none}
-:where(#connect-dialog,#media-storage,#request-site,#library-cards,#privacy,#install-guide) {
+:where(#connect-dialog,#media-storage,#request-site,#library-cards,#privacy,#install-guide,#video-settings) {
   --tint:#c0cbff;
   --faded:#bbc8d9;
   --danger:#ffb0aa;
@@ -340,14 +340,14 @@ body:has(> #media-storage[open]) #connect-dialog {visibility:hidden;pointer-even
   overflow-wrap:anywhere;
 }
 @media (prefers-color-scheme:light) {
-  :where(#connect-dialog,#media-storage,#request-site,#library-cards,#privacy,#install-guide) {
+  :where(#connect-dialog,#media-storage,#request-site,#library-cards,#privacy,#install-guide,#video-settings) {
     --tint:#34467e;--faded:#34445a;--danger:#982a32;--panel:#f2f5fa;--tile:#44568b10;--ring:#44568b42
   }
 }
-:is(#media-storage,#request-site,#library-cards,#privacy,#install-guide) {
+:is(#media-storage,#request-site,#library-cards,#privacy,#install-guide,#video-settings) {
   background:var(--panel);border:1px solid var(--ring);border-radius:22px;
 }
-:is(#media-storage,#request-site,#library-cards,#privacy,#install-guide)::backdrop {
+:is(#media-storage,#request-site,#library-cards,#privacy,#install-guide,#video-settings)::backdrop {
   background:#020c18a8;backdrop-filter:none
 }
 :is(#connect-dialog,#media-storage,#request-site):focus,
@@ -398,7 +398,11 @@ body:has(> #media-storage[open]) #connect-dialog {visibility:hidden;pointer-even
 #connect-dialog #pair-policy,#pair-recovery {border-top:1px solid var(--ring)}
 #connect-dialog #pair-policy {padding-top:1rem}
 #connect-dialog #pair-devices article {background:var(--tile);border-radius:15px;padding:14px;margin-top:10px}
-#connect-dialog #pair-receive h3 {margin-bottom:.45rem}
+#connect-dialog #pair-receive h3 {margin-bottom:0}
+#connect-dialog .join-label {display:flex;align-items:center;justify-content:space-between;gap:6px}
+#connect-dialog .join-label label {margin:0}
+#connect-dialog #pair-paste {width:auto;margin:0;min-height:44px;padding:8px 4px 8px 12px;background:none;border:none;color:var(--accent);font-size:.9rem}
+#connect-dialog #pair-submit:disabled {opacity:.6;cursor:default}
 @media (min-width:690px) {
   #connect-dialog:has(#pair-start:not([hidden])) {width:min(44rem,100% - var(--left) - var(--right))}
   #pair-main:not([hidden]):has(#pair-start:not([hidden])) {
@@ -664,3 +668,15 @@ body[data-player-docked] #work-credit { display:none }
   #library-cards[data-reader] {padding:.35rem .65rem;gap:.25rem;height:99dvh;max-height:99dvh}
   #library-cards[data-reader] :is(video,.card-film) {height:100%}
 }
+
+#video-settings {width:min(440px,calc(100vw - 24px));max-height:calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom));margin:auto;padding:0 20px 18px;color:inherit;overflow:auto;overscroll-behavior:contain}
+#video-settings[open] {animation:none}
+#video-settings header {display:flex;align-items:center;justify-content:space-between;gap:8px;position:sticky;top:0;background:var(--panel);padding:10px 0;z-index:1}
+#video-settings h2 {font-size:1.23rem;letter-spacing:-.035em;margin:0}
+#video-settings button {border:none;background:none;color:var(--tint);font:inherit;font-weight:650;min-height:44px;padding:6px;cursor:pointer}
+#video-settings section {display:grid;gap:16px}
+#video-settings label {display:grid;gap:7px;font-size:.88rem;font-weight:600;min-width:0}
+#video-settings select {font:inherit;font-size:16px;font-weight:500;color:inherit;width:100%;min-width:0;min-height:48px;border:1px solid var(--ring);border-radius:13px;padding:10px 12px;background:var(--tile);text-overflow:ellipsis}
+#video-settings option {color:CanvasText;background:Canvas}
+#video-settings select:disabled {opacity:.74}
+#video-settings p {margin:14px 0 0;color:var(--faded);font-size:.87rem;line-height:1.45}

@@ -2,13 +2,6 @@ use super::*;
 
 impl View<'_, '_> {
     fn round_view(&mut self) {
-        let mut actions = div().flex().flex_none().flex_wrap().gap_2()
-            .child(self.pill(Command::Search, "Search sports"));
-        for &(name, url) in rounds::OFFICIAL {
-            actions = actions.child(self.pill(Command::Publisher(url), name));
-        }
-        self.heading("Scores and plays from the leagues");
-        self.add(actions);
         if self.app.preferences.source_enabled("open-scores") {
             let s = &self.app.sports;
             let board = &s.page.base;
@@ -24,7 +17,7 @@ impl View<'_, '_> {
                 "Data from OpenLigaDB · ODbL 1.0 ↗");
             self.add(credit);
             if s.failed || board["stale"] == true {
-                self.message(if board.is_null() { "Scores unavailable. Use the league links above." }
+                self.message(if board.is_null() { "Scores unavailable. Use the league links below." }
                     else { "Update unavailable. Scores may be out of date." });
             } else if board.is_null() {
                 self.message("Checking scores…");
@@ -44,6 +37,13 @@ impl View<'_, '_> {
                 self.read(card);
             }
         }
+        let mut actions = div().flex().flex_none().flex_wrap().gap_2()
+            .child(self.pill(Command::Search, "Search sports"));
+        for &(name, url) in rounds::OFFICIAL {
+            actions = actions.child(self.pill(Command::Publisher(url), name));
+        }
+        self.heading("League sites");
+        self.add(actions);
         self.broadcasts();
     }
 }
@@ -193,6 +193,7 @@ struct View<'a, 'cx> {
     cx: &'a mut Context<'cx, Bluefin>,
     ink: u32,
     wide: bool,
+    width: f32,
     rows: Vec<gpui::AnyElement>,
     commands: Vec<Vec<Command>>,
     current: Vec<Command>,
@@ -268,7 +269,7 @@ impl View<'_, '_> {
         );
     }
     fn message(&mut self, message: impl Into<gpui::SharedString>) {
-        self.add(div().flex_none().text_sm().child(message.into()));
+        self.add(div().flex_none().text_sm().text_color(rgb(material::secondary(self.ink))).child(message.into()));
     }
     fn toolbar(&mut self) {
         let s = &self.app.sports;
@@ -364,15 +365,36 @@ impl View<'_, '_> {
         let root = p.request["sport"].is_null();
         if root {
             if !s.favorites.is_empty() {
-                let edit = self.pill(
-                    Command::Edit,
-                    if p.editing {
-                        "Done".to_string()
-                    } else {
-                        format!("Edit favorites ({})", s.favorites.len())
-                    },
-                );
-                self.add(edit);
+                let edit = self.pill(Command::Edit, if p.editing { "Done" } else { "Edit" });
+                self.add(div().flex().flex_none().items_center().justify_between()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Favorites"))
+                    .child(edit));
+                if !p.editing {
+                    let columns = (self.width / 116.).floor().clamp(2., 6.) as usize;
+                    for group in s.favorites.chunks(columns) {
+                        let mut row = div().flex().flex_none().gap_2();
+                        for id in group {
+                            let label = match id.as_str() {
+                                "espn:soccer:eng.1" => "EPL".to_owned(),
+                                "espn:football:college-football" => "NCAAF".to_owned(),
+                                "espn:basketball:mens-college-basketball" => "Men’s CBB".to_owned(),
+                                "espn:basketball:womens-college-basketball" => "Women’s CBB".to_owned(),
+                                _ => s.label(id),
+                            };
+                            row = row.child(self.button(Command::League(id.clone()))
+                                .flex_1().min_w_0().px_1().justify_center().text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(rgba((PERIWINKLE << 8) | 46))
+                                .role(gpui::Role::Button)
+                                .aria_label(s.label(id))
+                                .child(div().min_w_0().truncate().child(label)));
+                        }
+                        for _ in group.len()..columns {
+                            row = row.child(div().min_w_0().flex_1());
+                        }
+                        self.add(row);
+                    }
+                }
             }
             if p.editing {
                 for (i, id) in s.favorites.iter().enumerate() {
@@ -403,18 +425,20 @@ impl View<'_, '_> {
                     self.add(row);
                 }
             }
-            self.heading("All sports");
-            let columns = if self.wide { 3 } else { 1 };
+            self.heading("Browse by sport");
+            let columns = (self.width / 160.).floor().clamp(1., 4.) as usize;
             for group in list(&p.base, "items").chunks(columns) {
                 let mut row = div().flex().flex_none().gap_2();
                 for sport in group {
                     row = row.child(
                         self.button(Command::Sport(text(sport, "sport").into()))
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().flex_1().child(sport_name(text(sport, "name"))))
-                            .child("›"),
+                            .flex_1().min_w_0().text_sm().rounded(px(12.))
+                            .child(div().min_w_0().flex_1().child(sport_name(text(sport, "name"))))
+                            .child(material::chevron(self.ink)),
                     );
+                }
+                for _ in group.len()..columns {
+                    row = row.child(div().min_w_0().flex_1());
                 }
                 self.add(row);
             }
@@ -955,7 +979,7 @@ impl View<'_, '_> {
                 self.message(t.description.chars().take(220).collect::<String>());
             }
         }
-        if !matched && (connected || !providers.is_empty()) {
+        if !matched && providers.is_empty() && connected {
             self.heading("Where to watch");
         }
         if connected && !matched {
@@ -980,10 +1004,10 @@ impl View<'_, '_> {
         }
         if !providers.is_empty() {
             self.heading(region.map_or_else(
-                || "TV & streaming".to_string(),
-                |c| format!("TV & streaming · {c}"),
+                || "Where to watch".to_string(),
+                |c| format!("Where to watch · {c}"),
             ));
-            self.message("Local coverage and blackouts are unconfirmed. Providers may require a subscription.");
+            self.message("Coverage varies by location. A subscription may be required.");
             for link in providers {
                 let button = self
                     .button(Command::Provider(link.clone()))
@@ -1154,6 +1178,7 @@ impl Bluefin {
             cx,
             ink,
             wide: width >= 940.,
+            width,
             rows: vec![],
             commands: vec![],
             current: vec![],
