@@ -7,6 +7,8 @@ pub const CARD: &str = "library-card";
 
 #[wasm_bindgen]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = bluefinVideoSettings)]
+    pub fn video_settings(video: Option<web_sys::HtmlVideoElement>, library: &str) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(catch, js_name = bluefinOpenLibraries)]
     fn open_libraries(focus: &str) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(js_name = bluefinLibraryRows)]
@@ -320,5 +322,45 @@ impl Bluefin {
             Err(message) => self.error = message,
             _ => (),
         }
+    }
+}
+
+impl Bluefin {
+    pub(super) fn video_tracks(&mut self, cx: &mut Context<Self>) {
+        use bluefin_universal::{playback::Selection, service::Command};
+        let Some(video) = self.video_element() else { return };
+        let mut session = None;
+        let mut descriptor = String::new();
+        if let Some(instance::Player::Library(service, _)) = &self.player
+            && let Some(plan) = service.snapshot().plan
+            && !plan.live && !matches!(plan.method.as_str(), "LocalPlayback" | "ReadOnly")
+        {
+            // Only the titles and indices belong in the menu. Never pass the plan URL.
+            let audio = plan.selection.audio.or_else(|| plan.tracks.iter()
+                .find(|t| t.kind == "Audio" && t.is_default == Some(true)).map(|t| t.index));
+            descriptor = serde_json::json!({"tracks":plan.tracks, "audio":audio,
+                "subtitle":plan.selection.subtitle.unwrap_or(-1)}).to_string();
+            session = Some((plan.item.id, plan.play_session));
+        }
+        let Ok(dialog) = video_settings(Some(video.clone()), &descriptor) else { return };
+        cx.spawn(async move |owner, cx| {
+            let Some(raw) = wasm_bindgen_futures::JsFuture::from(dialog).await.ok().and_then(|v| v.as_string()) else {return};
+            let Ok((audio, subtitle)) = serde_json::from_str::<(Option<i32>,i32)>(&raw) else { return };
+            let _ = owner.update(cx, |ui, cx| {
+                if ui.video_element().as_ref() != Some(&video) {return}
+                let Some(instance::Player::Library(service,_)) = &ui.player else {return};
+                let current = service.snapshot();
+                let Some(plan) = current.plan else {return};
+                let valid = |kind:&str, index:i32| plan.tracks.iter().any(|t|t.kind==kind && t.index==index);
+                if current.busy || current.finished || plan.live
+                    || session != Some((plan.item.id, plan.play_session.clone()))
+                    || audio.is_some_and(|i|!valid("Audio", i))
+                    || (subtitle != -1 && !valid("Subtitle", subtitle)) {return}
+                let selection = Selection { audio, subtitle:Some(subtitle),
+                    position:current.position, start_paused:current.paused };
+                service.send(Command::Play(Box::new(plan.item), selection, None));
+                cx.notify();
+            });
+        }).detach();
     }
 }

@@ -294,6 +294,13 @@ fn relay_profile(profile: &mut Value, audio: bool, budget: u64) {
     ]);
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/web-player.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = preferredVideoStreams)]
+    fn preferred_video_streams(descriptor: &str) -> std::result::Result<String, wasm_bindgen::JsValue>;
+}
+
 pub async fn negotiate(
     session: &Session,
     item: Item,
@@ -334,6 +341,10 @@ pub async fn negotiate(
         "AudioStreamIndex":selection.audio, "SubtitleStreamIndex":selection.subtitle,
         "StartTimeTicks":ticks(selection.position), "MaxStreamingBitrate":budget, "DeviceProfile":device
     });
+    // The server applies stream indices only for a named media source.
+    if selection.audio.is_some() || selection.subtitle.is_some() {
+        request["MediaSourceId"] = json!(item.id.simple().to_string());
+    }
     if relay && item.kind != "Audio" {
         request["AllowVideoStreamCopy"] = json!(false);
         request["AllowAudioStreamCopy"] = json!(false);
@@ -347,6 +358,39 @@ pub async fn negotiate(
         Some(request),
     )
     .await?;
+    // A manual choice is scoped to this play. Only renegotiate a movie or
+    // episode when the host actually needs a different audio mix or captions.
+    #[cfg(target_arch = "wasm32")]
+    if matches!(platform, Platform::Browser) && matches!(item.kind.as_str(), "Movie" | "Episode" | "Video")
+        && selection.audio.is_none() && selection.subtitle.is_none()
+        && let Some(sources) = info["MediaSources"].as_array()
+        && info["BluefinReadOnly"] != true
+        && let Some(source) = sources.iter().find(|s| {
+            s["SupportsDirectPlay"] == true || s["TranscodingUrl"].is_string()
+        })
+        && source["LiveStreamId"].is_null()
+        && let Some(streams) = source["MediaStreams"].as_array().filter(|t| t.len() <= 256)
+    {
+        let tracks = streams.iter().map(|t| json!({
+            "Language":t["Language"], "Index":t["Index"], "Type":t["Type"],
+            "DisplayTitle":t["DisplayTitle"], "IsDefault":t["IsDefault"], "IsForced":t["IsForced"],
+            "IsOriginal":t["IsOriginal"]
+        })).collect::<Vec<_>>();
+        let descriptor = json!({"tracks":tracks, "direct":source["SupportsDirectPlay"]==true,
+            "audio":source["DefaultAudioStreamIndex"],"subtitle":source["DefaultSubtitleStreamIndex"]});
+        if let Ok(raw) = preferred_video_streams(&descriptor.to_string())
+            && let Ok(choice) = serde_json::from_str::<Value>(&raw)
+            && let Some(subtitle) = choice["subtitle"].as_i64().filter(|i|(-1..=1024).contains(i))
+        {
+            let audio = choice["audio"].as_i64().filter(|i|(0..=1024).contains(i));
+            let valid = |kind:&str,i:i64| streams.iter().any(|t|t["Type"]==kind && t["Index"]==i);
+            if audio.is_none_or(|i|valid("Audio",i)) && (subtitle == -1 || valid("Subtitle",subtitle)) {
+                release_info(session, &info).await?;
+                let chosen = Selection { audio:audio.map(|i|i as i32),subtitle:Some(subtitle as i32),..selection };
+                return Box::pin(negotiate(session,item,chosen,platform)).await;
+            }
+        }
+    }
     match plan(session, item, selection, &info) {
         Ok(plan) => {
             // AutoOpenLiveStream may prepare more than one source. Release only
@@ -441,6 +485,11 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         })?;
         (url, "Transcode")
     };
+    #[cfg(target_arch = "wasm32")]
+    let selection = if method == "Transcode" && selection.subtitle.is_none() {
+        Selection {subtitle:source["DefaultSubtitleStreamIndex"].as_i64()
+            .filter(|i|(-1..=1024).contains(i)).map(|i|i as i32), ..selection}
+    } else {selection};
     let hls = url.path().ends_with(".m3u8");
     let offset = timeline_offset(&url, hls, method, item.kind == "Audio")?;
     let mut tracks: Vec<Track> =

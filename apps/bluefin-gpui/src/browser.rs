@@ -217,6 +217,8 @@ pub(crate) mod presentation;
 pub(crate) mod television;
 
 enum Update {
+    #[cfg(feature = "static-site")]
+    Tracks,
     Room,
     Light(crate::room::Light),
     Turn(f32, f32),
@@ -251,6 +253,7 @@ struct Checkpoint {
 }
 impl Checkpoint {
     const EVENTS: &'static [&'static str] = &[
+        "bluefin-tracks",
         "loadedmetadata",
         "resize",
         "waiting",
@@ -330,6 +333,11 @@ impl Checkpoint {
             wasm_bindgen::closure::Closure::wrap(Box::new(move |event: web_sys::Event| {
                 let position = video.current_time() as u64;
                 let kind = event.type_();
+                #[cfg(feature = "static-site")]
+                if kind == "bluefin-tracks" {
+                    let _ = tx.unbounded_send(Update::Tracks);
+                    return;
+                }
                 presentation::pip_event(&video, &kind);
                 // Packaged hosts publish a local output scalar only on volume
                 // changes. Never poll the device or read it on the public web.
@@ -1281,6 +1289,8 @@ impl Checkpoint {
                                 ui.guide.directory.reject(&t.id);
                             }
                             match update {
+                                #[cfg(feature = "static-site")]
+                                Update::Tracks => ui.video_tracks(cx),
                                 Update::State => (),
                                 Update::Room => ui.enter_room(cx),
                                 Update::Light(key) => ui.room.adjust(key),

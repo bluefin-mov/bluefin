@@ -1,4 +1,7 @@
 // Platform binding only. PlaybackInfo, reporting and queue policy live in Rust.
+export function preferredVideoStreams(descriptor) {
+  return globalThis.bluefinPreferredStreams?.(descriptor) || ''
+}
 let current = null;
 let revision = 0, transition = Promise.resolve();
 const retirements = new WeakMap();

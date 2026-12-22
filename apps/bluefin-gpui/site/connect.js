@@ -22,6 +22,7 @@ let checking, checkTimer, pastedLocator, invitation
 function clearEntry() {
   invitation = undefined
   codeField().value = ''
+  get('submit').disabled = true
 }
 function finishCheck(message = '') {
   clearTimeout(checkTimer)
@@ -188,8 +189,7 @@ async function importFile(file) {
 function fieldChanged() {
   edit++
   note()
-  get('submit').disabled = false
-  visible('submit', !!codeField().value.trim())
+  get('submit').disabled = !codeField().value.trim()
   requestAnimationFrame(revealField)
   if (state?.error) send('reset')
 }
@@ -319,9 +319,8 @@ export function installConnect(action, format) {
       </div>
       <div id="pair-receive">
         <h3>Join with a code</h3>
-        <label for="pair-entry">Connection code or invitation link</label>
-        <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="XXX-XXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-paste">Paste</button></div>
-        <button id="pair-submit" class="primary" hidden>Connect</button>
+        <div class="join-label"><label for="pair-entry">Code or invitation link</label><button id="pair-paste">Paste</button></div>
+        <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="XXX-XXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-submit" class="primary" disabled>Connect</button></div>
         <input id="pair-image" type="file" accept="image/png,image/jpeg,image/heic,image/heif,image/webp,text/plain,.txt" hidden>
         <button id="pair-nearby" hidden>Find nearby</button>
         <input id="pair-photo" type="file" accept="image/*" capture="environment" hidden>
@@ -554,7 +553,7 @@ export function installConnect(action, format) {
       event.preventDefault()
       if (!get('ready').hidden) get('accept').click()
       else if (codeField().value.trim() && !get('receive').hidden) get('submit').click()
-      else if (!get('start').hidden) get('show').click()
+      else if (event.target !== codeField() && !get('start').hidden) get('show').click()
     }
   })
   dialog.addEventListener('paste', event => {
@@ -830,8 +829,7 @@ export function updateConnect(raw) {
     get('devices').replaceChildren(title,...(next.devices || []).map(deviceRow))
   }
   visible('receive', idle && !next.received && !success)
-  get('submit').disabled = false
-  visible('submit', !!codeField().value.trim())
+  get('submit').disabled = !codeField().value.trim()
   visible('ready', idle && next.received)
   if (next.received) text('review','Invitation ready. Connect only if you trust the sender.')
   visible('share',hasQR)

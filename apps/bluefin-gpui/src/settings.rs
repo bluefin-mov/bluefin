@@ -144,6 +144,8 @@ enum Op {
     LibraryCards,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     RequestWebsite,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    VideoSettings,
     Rooms,
     SelectRooms(RoomMode),
     #[cfg(target_family="wasm")]
@@ -161,6 +163,8 @@ fn setting_icon(op: Option<&Op>) -> gpui::Svg {
         Some(Op::Sources | Op::PublicSources) => return nav_icon(Shelf::Sources),
         Some(Op::Discovery) => return nav_icon(Shelf::Search),
         Some(Op::Server) => "M4 3h16v7H4zM4 14h16v7H4zM7 6.5h1M7 17.5h1M15 6.5h2M15 17.5h2",
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Some(Op::VideoSettings) => "M3 4h18v14H3zM8 21h8M7 14h4m2 0h4",
         Some(Op::Rooms) => "M12 2 3 7v10l9 5 9-5V7L12 2ZM3 7l9 5 9-5M12 12v10",
         Some(Op::ToggleGlass) => {
             "M12 2c2 4 8 9 8 12a8 8 0 0 1-16 0c0-3 6-8 8-12ZM8 14a4 4 0 0 0 4 4"
@@ -680,6 +684,8 @@ impl Settings {
                     rows.push(Row::text(&self.label, &self.name));
                     rows.push(Row::action("Refresh library", "", Op::Refresh));
                 }
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                rows.push(Row::action("Video settings", "Audio, subtitles & closed captions", Op::VideoSettings));
                 rows.push(Row::action("3D Rooms", rooms.label(), Op::Rooms));
                 if !cfg!(target_os = "tvos") {
                     rows.push(Row::action(
@@ -1096,6 +1102,9 @@ impl Settings {
         let mut app_section = Some("App & account");
         for row in &mut rows {
             row.section = match (self.page, &row.op) {
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                (Page::Overview, Some(Op::VideoSettings)) => Some("Appearance & playback"),
+                #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
                 (Page::Overview, Some(Op::Rooms)) => Some("Appearance & playback"),
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 (Page::Overview, Some(Op::InstallBrowser | Op::LockBrowser)) => app_section.take(),
@@ -1936,6 +1945,8 @@ impl Bluefin {
             Op::LibraryCards => self.library_cards(""),
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Op::RequestWebsite => super::browser_files::request_settings(),
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Op::VideoSettings => { let _ = super::browser_files::video_settings(None, ""); }
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
             Op::LockBrowser | Op::InstallBrowser => {
                 let name = if matches!(op, Op::LockBrowser) {

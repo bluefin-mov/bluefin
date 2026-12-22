@@ -5,6 +5,10 @@ import { openProfile, profileState, profileChanged, readBackup } from './vault.j
 import { startStream, stopStream } from './streams.js'
 
 import { controls } from './playback.js'
+import { videoSettings, watchVideo, preferredStreams } from './video-settings.js'
+globalThis.bluefinVideoSettings = videoSettings
+globalThis.bluefinPreferredStreams = preferredStreams
+globalThis.bluefinWatchVideo = watchVideo
 import { libraryCards } from './library-cards.js'
 import { libraryPlayer, libraryText } from './library-player.js'
 const libraryPlayback = libraryPlayer()
