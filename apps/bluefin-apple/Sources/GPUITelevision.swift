@@ -96,8 +96,12 @@ private let settingsKey = "bluefin.gpui.publicPreferences.v1"
 private let testingRemote = ProcessInfo.processInfo.arguments.contains {
     ["--gpui-remote-test", "--gpui-poster-check", "--gpui-navigation-check"].contains($0)
 }
-private var testPreferences: Data? = ProcessInfo.processInfo.arguments.contains("--gpui-legacy-top-bar")
-    ? Data(#"{"gpui_top_bar":true,"gpui_glass":false}"#.utf8) : nil
+private var testPreferences: Data? = {
+    let args = ProcessInfo.processInfo.arguments
+    if args.contains("--gpui-legacy-top-bar") { return Data(#"{"gpui_top_bar":true,"gpui_glass":false}"#.utf8) }
+    if args.contains("--gpui-reader-test") { return Data(#"{"country":"US","sources":{"gutenberg":true}}"#.utf8) }
+    return nil
+}()
 @_silgen_name("bluefin_gpui_focus") private func readFocus(_ bytes: UnsafeMutablePointer<UInt8>, _ count: Int) -> Int
 #endif
 
@@ -244,12 +248,16 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
 // GPUI paints the controls. Mirror their clipped frames in UIKit so tvOS
 // handles directional presses, swipe velocity, momentum and cancellation.
 @_cdecl("bluefin_tv_focus_frames")
-@MainActor func receiveFocusFrames(_ data: UnsafePointer<Float>, _ count: Int, _ current: Int) {
-    GPUITelevision.shared.remote.stageFrames(data, count: count, current: current)
+@MainActor func receiveFocusFrames(_ data: UnsafePointer<Float>, _ count: Int, _ current: Int, _ reading: Bool) {
+    GPUITelevision.shared.remote.stageFrames(data, count: count, current: current, reading: reading)
 }
 
 @MainActor private final class GPUIFocusItem: UIView {
     override var canBecomeFocused: Bool { superview?.isUserInteractionEnabled == true }
+
+    override func soundIdentifierForFocusUpdate(in context: UIFocusUpdateContext) -> UIFocusSoundIdentifier? {
+        (superview as? GPUIRemoteView)?.focusSound
+    }
 }
 
 @MainActor final class GPUIRemoteView: UIView {
@@ -259,6 +267,8 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
     private var pending = false
     private var selected = 0
     private var reconciling = false
+    // nil lets the parent choose its normal sound. Explicit .none silences UIKit.
+    private(set) var focusSound: UIFocusSoundIdentifier?
     private(set) var proposedControl: Int?
     override var preferredFocusEnvironments: [UIFocusEnvironment] {
         if let preferred, isUserInteractionEnabled { return [preferred] }
@@ -268,8 +278,9 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
 
     // Defer UIKit layout until the Rust paint callback has returned. Focus
     // updates can synchronously call back into the application.
-    func stageFrames(_ data: UnsafePointer<Float>, count: Int, current: Int) {
+    func stageFrames(_ data: UnsafePointer<Float>, count: Int, current: Int, reading: Bool = false) {
         guard count > 0, (0..<count).contains(current) else { return }
+        focusSound = reading ? UIFocusSoundIdentifier.none : nil
         let input = UnsafeBufferPointer(start: data, count: count * 5)
         guard selected != current || !frames.elementsEqual(input) else { return }
         selected = current

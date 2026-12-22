@@ -186,7 +186,7 @@ impl Reader {
             .map_or(&self.tile.title, |p| p.0)
     }
 
-    fn cloth(&self, width: Pixels) -> Div {
+    fn cloth(&self, width: Pixels, base: Pixels, projection: f32) -> Div {
         let title = self.title();
         let author = self
             .tile
@@ -198,21 +198,24 @@ impl Reader {
         } else {
             0.099
         };
-        let font = (width * factor).clamp(px(13.), px(52.));
-        let margin = width * 0.066;
+        // Reserve room for the ornament and author on short screens. Scale
+        // the lettering with the board so it won't wrap into extra lines.
+        let font = (base * factor).clamp(px(13.), px(52.));
+        let margin = base * 0.066;
+        let projected = |v: Pixels| (v * projection).max(px(1.));
         div().size_full().relative().bg(wash(140., 0x28514aff, 0x102925ff))
             .child(div().absolute().inset_0().opacity(0.045).child(texture::layer(stock(), 0.)))
-            .child(div().absolute().top(margin).bottom(margin).left(margin * 1.45).right(margin)
+            .child(div().absolute().top(margin).bottom(margin).left(margin * (1.45 * projection)).right(margin * projection)
                 .border_1().border_color(rgba(0xe3c18aa8)).p(px(4.)).child(
                     div().size_full().border_1().border_color(rgba(0xe3c18a59))
                         .flex().flex_col().justify_center().items_center().gap(margin)
                         .font_family(typeface()).text_center().text_color(rgb(BRASS))
-                        .px(width * 0.057).overflow_hidden()
-                        .child(div().text_size(font).line_height(font * 1.18).line_clamp(5)
+                        .px(width * (0.057 * projection)).overflow_hidden().opacity((projection * 5. - 0.5).clamp(0., 1.))
+                        .child(div().text_size(projected(font)).line_height(font * 1.18).line_clamp(5)
                             .text_color(rgb(0xffedc3)).child(title.to_owned()))
                         .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 48"><g fill="none" stroke="black" stroke-width="1.1"><path d="M0 24h120M36 24Q60 19 60 1Q60 19 84 24Q60 29 60 47Q60 29 36 24Z"/><path d="M25 24Q28 12 43 12Q29 13 25 24Q28 36 43 36Q29 35 25 24M95 24Q92 12 77 12Q91 13 95 24Q92 36 77 36Q91 35 95 24"/><path d="M60 12 66 24 60 36 54 24Z" fill="black"/></g></svg>"#)
-                            .w(width * 0.33).h(width * 0.132).text_color(rgb(BRASS)))
-                        .child(div().text_size((width * 0.052).max(px(11.))).line_height(width * 0.072)
+                            .w(base * (0.33 * projection)).h(base * 0.132).text_color(rgb(BRASS)))
+                        .child(div().text_size(projected((base * 0.052).max(px(11.)))).line_height(base * 0.072)
                             .line_clamp(2).child(author.to_owned())),
                 ))
     }
@@ -220,7 +223,7 @@ impl Reader {
     // The front board rotates about the left hinge. Project its illustration
     // and every piece of trim by the same amount, never refit a moving image.
     pub(super) fn cover(&self, layout: PageLayout, projection: f32) -> Div {
-        let width = layout.book_width() - px(3.);
+        let width = layout.closed().book_width() - px(3.);
         let height = layout.book_height() - px(4.);
         let crease = (width * 0.052).clamp(px(10.), px(29.));
         let rim = (width.min(height) * 0.032).clamp(px(7.), px(18.));
@@ -307,7 +310,11 @@ impl Reader {
                     ),
             );
         } else {
-            board = board.child(self.cloth(width));
+            board = board.child(if layout.columns == 2 {
+                self.cloth(width, width.min(height * 0.83), projection)
+            } else {
+                self.cloth(width, width, 1.)
+            });
         }
         // Raised, rounded spine and the pressed groove where the board bends.
         for (x, span, a, b) in [

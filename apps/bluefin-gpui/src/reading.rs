@@ -118,6 +118,10 @@ impl PageLayout {
         }
     }
 
+    fn closed(self) -> Self {
+        Self { columns: 1, ..self }
+    }
+
     fn book_width(self) -> Pixels {
         self.leaf * self.columns as f32 + px(2. * EDGE)
     }
@@ -286,6 +290,21 @@ fn typeset_emphasis(raw: String) -> (String, Vec<Range<usize>>) {
 }
 
 impl Reader {
+    #[cfg(target_os = "tvos")]
+    pub(super) fn focus_description(&self) -> &'static str {
+        if !self.error.is_empty() {
+            "reader-error"
+        } else if self.pages.is_empty() {
+            "reader-loading"
+        } else if self.closed {
+            "reader-cover"
+        } else if self.page == 0 {
+            "reader-first"
+        } else {
+            "reader-spread"
+        }
+    }
+
     #[cfg(not(target_os = "tvos"))]
     pub(super) fn at_top(&self) -> bool {
         self.scroll.offset().y >= px(-0.5) && self.right_scroll.offset().y >= px(-0.5)
@@ -556,6 +575,10 @@ impl Bluefin {
                 self.open_reader(tile);
             }
             "enter" | "space" | "right" | "down" | "pagedown" => reader.turn(true),
+            // A leftward flick can also lift the front cover on the remote.
+            "left" if cfg!(target_os = "tvos") && reader.closed && !reader.credits => {
+                reader.turn(true)
+            }
             "left" | "up" | "pageup" => reader.turn(false),
             "home" | "end" if !reader.credits => {
                 reader.closed = false;
@@ -689,11 +712,7 @@ impl Bluefin {
             }
             footer = footer.child(source());
         } else if reader.pending.is_some() || reader.pages.is_empty() {
-            body = body.child(
-                l.volume()
-                    .child(binding::case(l, 0.))
-                    .child(reader.cover(l, 1.)),
-            );
+            body = body.child(l.volume().child(reader.closed_book(l)));
             footer = footer.justify_center().children(self.page_progress(_ink, cx));
         } else {
             let total = reader.pages.len();
@@ -1035,8 +1054,26 @@ mod tests {
             };
             draw(&mut app, window);
             assert_eq!(page(&mut app), None);
-            if name == "phone" || name == "desktop" {
-                capture(&mut app, "cover");
+            capture(&mut app, "cover");
+            if stride == 2 {
+                let y = height * 0.5;
+                let x = width * 0.65;
+                let volume = f32::from(PageLayout::new(size(px(width), px(height)), tv, 1.).book_width());
+                touch(&mut app, window, 1, Started, x, y);
+                for (phase, offset) in [("lifting", 0.25), ("spine", 0.50), ("opening", 0.75)] {
+                    touch(&mut app, window, 1, Moved, x - volume * offset, y);
+                    window
+                        .update(&mut app, |root, w, cx| {
+                            let (old, next, fraction) =
+                                root.reader.as_ref().unwrap().transition(w, cx).unwrap();
+                            assert_eq!((old, next), (None, 0));
+                            assert!((fraction - offset).abs() < 0.002);
+                        })
+                        .unwrap();
+                    capture(&mut app, phase);
+                }
+                touch(&mut app, window, 1, Cancelled, x - volume * 0.75, y);
+                assert_eq!(page(&mut app), None);
             }
             let y = height * 0.5;
             let x = width * 0.76;
@@ -1098,6 +1135,13 @@ mod tests {
             }
             key(&mut app, window, "left");
             assert_eq!(page(&mut app), None);
+            key(&mut app, window, "enter");
+            assert_eq!(page(&mut app), Some(0));
+            window
+                .update(&mut app, |root, w, cx| {
+                    assert!(root.reader.as_ref().unwrap().transition(w, cx).is_none());
+                })
+                .unwrap();
         }
     }
 

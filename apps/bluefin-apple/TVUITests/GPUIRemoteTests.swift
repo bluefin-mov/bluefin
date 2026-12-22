@@ -6,9 +6,10 @@ import XCTest
     private let remote = XCUIRemote.shared
     private var input: XCUIElement { app.descendants(matching: .any)["bluefinGPUIRemote"] }
 
-    private func launch(legacyTopBar: Bool = false) {
+    private func launch(legacyTopBar: Bool = false, reader: Bool = false) {
         continueAfterFailure = false
         app.launchArguments = ["--gpui-remote-test"]
+        if reader { app.launchArguments.append("--gpui-reader-test") }
         if legacyTopBar { app.launchArguments.append("--gpui-legacy-top-bar") }
         app.launch()
         XCTAssertTrue(input.waitForExistence(timeout: 15))
@@ -74,6 +75,35 @@ import XCTest
             expect(previous)
             app.terminate()
         }
+    }
+
+    func testReaderCoverAndSpread() throws {
+        guard ProcessInfo.processInfo.environment["BLUEFIN_LIVE_PLAYBACK"] == "1" else {
+            throw XCTSkip("Opt in to loading a public book")
+        }
+        launch(reader: true)
+        press(.down, 6)
+        press(.select)
+        let start = expect("Books page feature-start")
+        press(.select)
+        XCTAssertTrue(input.wait(for: \.label, toEqual: "Books page reader-cover top visible", timeout: 25))
+        capture("Book closed")
+        press(.select)
+        expect("Books page reader-first")
+        Thread.sleep(forTimeInterval: 0.55)
+        capture("Book open")
+        press(.right)
+        expect("Books page reader-spread")
+        press(.left)
+        expect("Books page reader-first")
+        press(.left)
+        expect("Books page reader-cover")
+        Thread.sleep(forTimeInterval: 0.55)
+        capture("Book closed again")
+        press(.left)
+        expect("Books page reader-first")
+        press(.menu)
+        expect(start)
     }
 
     func testRemote() {
