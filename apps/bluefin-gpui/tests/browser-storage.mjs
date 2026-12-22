@@ -146,6 +146,99 @@ try {
   const [book] = await unlock('one')
   assert.equal(book[5],true)
   assert.equal(await page.evaluate(id=>files.readTextFile(id),book[0]),'chapter')
+  // The same three libraries are visible from three profiles. Only fresh
+  // write grants count. No probes carry filenames, media, or account keys.
+  for (const person of ['A','B','C']) {
+    await unlock('profile-'+person,person.charCodeAt(0))
+    await page.evaluate(person=>{
+      const GiB = 1024**3
+      Object.defineProperty(navigator.storage,'estimate',{value:async()=>({quota:10*GiB,usage:GiB})})
+      const reports = window.reports = {
+        A:{available:14*1024*GiB,populated:true,writable:person!=='C'},
+        B:{available:24*GiB,populated:true,writable:true},
+        C:{available:30*GiB,populated:false,writable:person!=='A'}
+      }
+      const log = window.log = []
+      const host = id => async (command,bytes) => {
+        const {op} = JSON.parse(command)
+        log.push([id,op])
+        const report = reports[id]
+        if (op==='status') return JSON.stringify({...report,used:0,unlimited:true,items:[]})
+        if (op==='capacity') {
+          if (command!==JSON.stringify({op:'capacity'}) || bytes.length) throw Error('unexpected probe data')
+          if (report.offline) throw Error('offline')
+          return JSON.stringify(report)
+        }
+        if (!report.writable || op===report.reject) throw Error('revoked')
+        if (new TextDecoder().decode(bytes).includes('private test')) throw Error('cleartext')
+        return JSON.stringify({})
+      }
+      files.setStorageHost(host('B'),'b'.repeat(64),async()=>['A','B','C'].map(id=>[
+        id.toLowerCase().repeat(64),'Library '+id,host(id)
+      ]))
+      window.save = plan=>bluefinLocalDownloads.save(new Response('private test',{
+        headers:{'content-type':'text/plain','content-length':'12'}
+      }),'private test.txt',plan)
+      window.openStorage = ()=>{ window.done = files.storageSettings() }
+      openStorage()
+    },person)
+    const expected = person==='C' ? 'B' : 'A'
+    const selector = page.getByLabel('Download media to')
+    assert.equal(await selector.inputValue(),'auto')
+    await page.locator('#download-location').filter({hasText:'Library '+expected}).waitFor()
+    await page.getByText(/No Bluefin limit/).waitFor()
+    await page.getByText('Done',{exact:true}).click()
+    const writes = () => page.evaluate(()=>log.filter(([,op])=>!['capacity','status'].includes(op)))
+    await page.evaluate(async()=>{await done;log.length=0;await save()})
+    assert.deepEqual(await writes(),['start','append','finish'].map(op=>[expected,op]))
+    assert.equal(await page.evaluate(()=>files.fileRows()),'[]')
+    if(person!=='B') continue
+    await page.evaluate(async()=>{log.length=0;reports.A.offline=true;await save()})
+    assert.deepEqual(await writes(),['start','append','finish'].map(op=>['B',op]))
+    await page.evaluate(async()=>{
+      log.length=0
+      reports.A.offline=false
+      reports.A.available=20
+      reports.B.writable=false
+      reports.C.available=-1
+      await save()
+    })
+    assert.deepEqual(await writes(),[])
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),1)
+    await page.evaluate(async()=>{
+      log.length=0
+      reports.B.writable=true
+      reports.B.reject='start'
+      await save()
+    })
+    assert.deepEqual(await writes(),[['B','start']])
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),2)
+    assert.equal(await page.evaluate(async()=>{
+      log.length=0
+      reports.B.reject='append'
+      return save().then(()=>false,()=>true)
+    }),true)
+    assert.deepEqual(await writes(),['start','append','delete'].map(op=>['B',op]))
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),2)
+    await page.evaluate(()=>{delete reports.B.reject;openStorage()})
+    await selector.selectOption('local')
+    await page.getByText('Done',{exact:true}).click()
+    await page.evaluate(async()=>{await done;log.length=0;await save()})
+    assert.deepEqual(await page.evaluate(()=>log),[])
+    await page.evaluate(()=>openStorage())
+    assert.equal(await selector.inputValue(),'local')
+    await selector.selectOption('remote')
+    await page.getByText('Done',{exact:true}).click()
+    await page.evaluate(async()=>{await done;log.length=0;reports.A.available=2**42;await save()})
+    assert.deepEqual(await writes(),['start','append','finish'].map(op=>['B',op]))
+    assert.equal(await page.evaluate(async()=>{
+      const plan=bluefinLocalDownloads.plan()
+      files.setStorageHost(null,'')
+      return save(plan).then(()=>false,()=>true)
+    }),true)
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),3)
+  }
+  console.log(engine,'automatic storage, private profile grants, fallback, revocation, and pinned destinations passed')
   assert.deepEqual(errors,[])
   assert.deepEqual(unexpected,[])
   console.log(engine,'encrypted import, isolated restore, HEAD/ranges, playback, deletion, site validation, simulated mesh download and book restore passed')

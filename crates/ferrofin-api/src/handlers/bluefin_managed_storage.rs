@@ -8,8 +8,28 @@ use std::{
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
 };
+#[path = "bluefin_storage_capacity.rs"]
+mod capacity;
+
 const BLOCK: u64 = 1_048_604; // AES-GCM media block including nonce and tag
 const MAX_FILES: usize = 128;
+const MAX_SAFE_BYTES: u64 = 9_007_199_254_740_991;
+const UNLIMITED: u64 = u64::MAX;
+
+// Only an explicit operator policy can remove the limit. Missing, malformed
+// or out-of-range numeric values must not turn a capped host into an open one.
+fn read_quota<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    match Value::deserialize(d)? {
+        Value::String(v) if v == "unlimited" => Ok(UNLIMITED),
+        v => v.as_u64().filter(|n| (BLOCK..=MAX_SAFE_BYTES).contains(n))
+            .ok_or_else(|| serde::de::Error::custom("invalid download quota")),
+    }
+}
+
+fn quota_value(n: u64) -> Option<u64> {
+    (n != UNLIMITED).then_some(n)
+}
+
 static WRITER: Mutex<()> = Mutex::const_new(());
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +47,8 @@ pub(crate) struct Command {
 #[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
 enum Action {
     Account {},
+    Capacity {},
+    Copies { after: Uuid },
     Status {},
     Resources {
         device: Option<String>,
@@ -69,6 +91,7 @@ enum Action {
 struct Policy {
     account: Uuid,
     verifier: String,
+    #[serde(deserialize_with = "read_quota")]
     quota: u64,
 }
 pub(super) fn owner_pin() -> Result<Option<String>, ApiError> {
@@ -90,8 +113,6 @@ impl Policy {
             .map_err(storage)?;
         if !id_valid(&p.verifier)
             || p.account.is_nil()
-            || p.quota < BLOCK
-            || p.quota > 9_007_199_254_740_991
         {
             return Err(failed());
         }
@@ -229,7 +250,7 @@ fn record(
         return Err(failed());
     }
     let quota = match &op {
-        Action::Limit { bytes } if (BLOCK..=quota).contains(bytes) => {
+        Action::Limit { bytes } if quota != UNLIMITED && (BLOCK..=quota).contains(bytes) => {
             let temp = root.join(format!("download-limit-{}", Uuid::new_v4()));
             write_new(&temp, bytes.to_string().as_bytes()).map_err(storage)?;
             if let Err(e) = fs::rename(&temp, root.join("download-limit")) {
@@ -241,7 +262,10 @@ fn record(
         Action::Limit { .. } => return Err(failed()),
         _ => limit(root, quota)?,
     };
-    let (used, items) = match &op {
+    let (used, mut items) = match &op {
+        // An uncapped block upload must not walk the entire shared store.
+        Action::Append { .. } | Action::Finish { .. } | Action::Start { .. }
+            if quota == UNLIMITED => (0, Vec::new()),
         Action::Read { .. } | Action::Index { .. } | Action::Delete { .. } => (0, Vec::new()),
         _ => inventory(root, &own).map_err(storage)?,
     };
@@ -252,8 +276,17 @@ fn record(
     }
     let mut result = Vec::new();
     match op {
-        Action::Status {} | Action::Limit { .. } => {
-            return Ok((json!({"used":used,"quota":quota,"items":items}), result));
+        Action::Status {} | Action::Limit { .. } | Action::Copies { .. } => {
+            // A bounded response, even on a host without a file count limit.
+            items.sort_unstable_by(|a,b| a["id"].as_str().cmp(&b["id"].as_str()));
+            if let Action::Copies { after } = op {
+                let cursor = after.to_string();
+                items.retain(|item| item["id"].as_str() > Some(cursor.as_str()));
+            }
+            let more = items.len() > MAX_FILES;
+            items.truncate(MAX_FILES);
+            return Ok((json!({"used":used,"quota":quota_value(quota),"unlimited":quota==UNLIMITED,
+                "items":items,"more":more}), result));
         }
         Action::Start { id } if items.len() < MAX_FILES && !meta(id).exists() => {
             write_new(&file(id), &[]).map_err(storage)?
@@ -342,7 +375,7 @@ pub(crate) async fn membership(
     )?;
     Ok(axum::Json(
         json!({"label":&device[..12],"direct":direct,"owned":direct&&member.is_file(),
-        "resources":direct&&!read_only,"quota":limit(&root,policy.quota)?}),
+        "resources":direct&&!read_only,"quota":quota_value(limit(&root,policy.quota)?)}),
     ))
 }
 
@@ -367,8 +400,8 @@ impl Service {
             return Err(failed());
         }
         let signed = storage_signature(&r);
-        if matches!(op, Action::Account {}) && !signed { return Err(failed()); }
-        if signed && matches!(op, Action::Status {} | Action::Account {}) {
+        if matches!(op, Action::Account {} | Action::Capacity {}) && !signed { return Err(failed()); }
+        if signed && matches!(op, Action::Status {} | Action::Account {} | Action::Capacity {}) {
             self.authorization(state, peer, &r.session, origin).await?;
             self.library_read_only(&r.session).await?;
             self.prove_viewer(&r.session, peer, &digest(&r.key)).await?;
@@ -418,6 +451,19 @@ impl Service {
                 .chain_update(peer)
                 .finalize())
         };
+        if matches!(op, Action::Capacity {}) {
+            // Use the exact same authorization and private namespace as a write.
+            // A relayed catalog alone never grants disk space.
+            let reply = if writer {
+                let media = true;
+                let info = capacity::report(self, root, space, policy.quota, media).await?;
+                if check().await? != (owner, true, personal) { return Err(failed()); }
+                info
+            } else {
+                json!({"writable":false,"length":0})
+            };
+            return conn.send(&reply).await.map_err(storage);
+        }
         let mut extra = Value::Null;
         let op = match op {
             Action::Resources { device, enabled } if owner => {
@@ -478,7 +524,7 @@ impl Service {
         };
         if matches!(op, Action::Status {} | Action::Limit { .. }) && owner {
             extra = links.storage_devices(policy.account).await?;
-            extra["ceiling"] = json!(policy.quota);
+            extra["ceiling"] = json!(quota_value(policy.quota));
             for item in extra["devices"].as_array_mut().ok_or_else(failed)? {
                 item["owned"] =
                     json!(item["direct"] == true && member_path(&root, &policy, item)?.is_file());
@@ -560,6 +606,36 @@ mod tests {
             playback_message(&[1;32], "session", "POST", "/different", b"{}"),
             playback_message(&[1;32], "session", "POST", "/play", b"[]"),
         ] { assert!(!proof.verifies(&verifier, &other)); }
+    }
+
+    #[test]
+    fn mesh_unlimited_is_opt_in_and_copies_paginate_in_the_viewer_space() {
+        let root = tempfile::tempdir().unwrap();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let policy = |quota:Value| serde_json::from_value::<Policy>(json!({
+            "account":Uuid::new_v4(), "verifier":a, "quota":quota
+        }));
+        assert_eq!(policy(json!("unlimited")).unwrap().quota, UNLIMITED);
+        assert_eq!(policy(json!(BLOCK)).unwrap().quota, BLOCK);
+        for v in [json!(null),json!(0),json!("0"),json!(u64::MAX)] {
+            assert!(policy(v).is_err());
+        }
+        let run = |who: &str, op:Action| record(root.path(), who, UNLIMITED, op, &[]).unwrap().0;
+        for _ in 0..=MAX_FILES {
+            run(&a, Action::Start { id:Uuid::new_v4() });
+        }
+        let page = run(&a, Action::Status {});
+        assert_eq!(page["unlimited"], true);
+        assert!(page["quota"].is_null());
+        assert_eq!(page["items"].as_array().unwrap().len(), MAX_FILES);
+        assert_eq!(page["more"], true);
+        let after = serde_json::from_value(page["items"][MAX_FILES-1]["id"].clone()).unwrap();
+        let tail = run(&a, Action::Copies { after });
+        assert_eq!(tail["items"].as_array().unwrap().len(), 1);
+        assert_eq!(tail["more"], false);
+        assert_eq!(run(&b, Action::Copies { after })["items"], json!([]));
+        assert!(record(root.path(), &a, BLOCK*2, Action::Start { id:Uuid::new_v4() }, &[]).is_err());
     }
 
     #[test]

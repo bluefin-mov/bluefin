@@ -2282,29 +2282,7 @@ async fn check_account(session: &Session) -> Result<Value> {
     }
     Ok(user)
 }
-pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
-    open_account(route_id).await.map(|(session, _)| session)
-}
-pub(crate) async fn open_account(route_id: &str) -> Result<(Session, Value)> {
-    if !valid_id(route_id) {
-        return Err("Invalid saved library source.".into());
-    }
-    let stamp = generation();
-    if let Some((session, _)) = restore_source(route_id).await? {
-        current(stamp)?;
-        let user = check_account(&session).await?;
-        current(stamp)?;
-        let mut store = Store::load().await?;
-        current(stamp)?;
-        // Concurrent reads of the current route (including automatic restore)
-        // must not invalidate a second verified open, or withdraw peer offers.
-        if store.journal.selected_route.as_deref() != Some(route_id) {
-            store.journal.selected_route = Some(route_id.to_owned());
-            store.save().await?;
-            account_changed();
-        }
-        return Ok((session, user));
-    }
+async fn primary_source(route_id: &str) -> Result<Session> {
     let vault = Vault::load().await?;
     let Some(saved) = vault.saved else {
         return Err("This library source is no longer available.".into());
@@ -2332,6 +2310,57 @@ pub(crate) async fn open_account(route_id: &str) -> Result<(Session, Value)> {
     } else {
         install(saved, descriptor, PAIRING_GENERATION.with(Cell::get)).await?
     };
+    Ok(session)
+}
+
+// Only the primary and already accepted libraries can offer storage. Restoring
+// their transport does not select a source, publish a share or change consent.
+#[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+pub(super) async fn storage_sources() -> Result<Vec<(String, String)>> {
+    let stamp = generation();
+    let list = sources().await?;
+    let mut result = Vec::new();
+    for entry in list["libraries"].as_array().ok_or_else(failure)? {
+        current(stamp)?;
+        let id = entry["id"].as_str().ok_or_else(failure)?;
+        let label = entry["label"].as_str().ok_or_else(failure)?;
+        let restored = match restore_source(id).await {
+            Ok(Some((session, _))) => Ok(session),
+            Ok(None) => primary_source(id).await,
+            Err(_) => continue,
+        };
+        if let Ok(session) = restored {
+            result.push((session.token, label.to_owned()));
+        }
+    }
+    current(stamp)?;
+    Ok(result)
+}
+
+pub(crate) async fn open_source(route_id: &str) -> Result<Session> {
+    open_account(route_id).await.map(|(session, _)| session)
+}
+pub(crate) async fn open_account(route_id: &str) -> Result<(Session, Value)> {
+    if !valid_id(route_id) {
+        return Err("Invalid saved library source.".into());
+    }
+    let stamp = generation();
+    if let Some((session, _)) = restore_source(route_id).await? {
+        current(stamp)?;
+        let user = check_account(&session).await?;
+        current(stamp)?;
+        let mut store = Store::load().await?;
+        current(stamp)?;
+        // Concurrent reads of the current route (including automatic restore)
+        // must not invalidate a second verified open, or withdraw peer offers.
+        if store.journal.selected_route.as_deref() != Some(route_id) {
+            store.journal.selected_route = Some(route_id.to_owned());
+            store.save().await?;
+            account_changed();
+        }
+        return Ok((session, user));
+    }
+    let session = primary_source(route_id).await?;
     let user = check_account(&session).await?;
     current(stamp)?;
     let mut store = Store::load().await?;

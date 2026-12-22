@@ -122,6 +122,30 @@ async fn publish(session: &Connected, seed: &[u8; 32], reader: &DeviceIdentity) 
 pub fn storage_scope(handle:&str)->String{
     connected(handle).map(|s|library_links::hex(&Sha256::new().chain_update(b"bluefin/save-target/1").chain_update(s.descriptor.server.identity()).chain_update(&s.descriptor.user_id).finalize())).unwrap_or_default()
 }
+// Keep session handles in Rust. Each callback checks its own saved grant
+// again at the start of every operation, including each encrypted block.
+pub fn storage_discovery() -> JsValue {
+    let callback = Closure::<dyn Fn() -> js_sys::Promise>::new(|| {
+        wasm_bindgen_futures::future_to_promise(async {
+            let sources = library_links::storage_sources().await.map_err(|_| JsValue::NULL)?;
+            let result = js_sys::Array::new();
+            for (handle, label) in sources {
+                let scope = storage_scope(&handle);
+                if !scope.is_empty() {
+                    let source = js_sys::Array::of3(
+                        &JsValue::from_str(&scope),
+                        &JsValue::from_str(&label),
+                        &storage_handler(handle),
+                    );
+                    result.push(&source);
+                }
+            }
+            Ok(result.into())
+        })
+    });
+    callback.into_js_value()
+}
+
 pub fn storage_handler(handle: String) -> JsValue {
     let callback=Closure::<dyn Fn(String,js_sys::Uint8Array)->js_sys::Promise>::new(
         move |command:String,bytes:js_sys::Uint8Array| {

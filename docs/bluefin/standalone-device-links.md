@@ -156,13 +156,33 @@ connect directly to the library and can reopen it without that peer.
 
 ## Browser storage and permissions
 
-On the website, choose **Settings → Sources → Storage** to see estimated site
-usage and the persistence decision. The encrypted destination keeps media
-in this browser profile. A file picker, when available, exports an unencrypted
-copy instead. A .bf recovery file contains profile settings and settled
-connections. Back up original media separately. Clearing site data removes
-the browser copies. Access to another library never grants permission to
-write into this browser.
+On the website, choose **Connect settings → Storage** or **Settings → Sources →
+Storage**. **Automatic** is the default for new downloads. An existing choice
+of browser, linked library or file picker takes precedence. Adding your own
+files from the browser keeps them local. Changing the download destination
+leaves all existing copies where they are.
+
+For each automatic save, Bluefin asks the account’s approved libraries which
+ones can accept an encrypted download. Each library checks the live grant
+before reporting usable space. It reports a broad indication of whether it
+already holds media. This check sends no title or file data. A read-only
+library, a full destination and a library that does not respond in time are
+skipped. Bluefin compares remaining space, favoring established libraries
+over similarly sized empty stores. If no suitable grant is available, the
+encrypted copy stays in the browser.
+
+For example, if A offers B storage and B shares A’s library with C, C can
+read permitted media from A. C can save a private copy on B if B offers
+storage. C needs a separate storage grant to write to A. A network hop or
+a device name never counts as a grant. The same rules apply in reverse.
+Grant checks continue through the transfer. A failed partial transfer stops
+without replaying the file on a different host.
+
+Open the destination library and choose **Storage → Your encrypted copies**
+to copy a download back to the browser or delete it. The file picker exports
+an unencrypted file. A .bf recovery file contains profile settings and
+settled connections. Back up original media separately. Clearing site data
+removes browser copies.
 
 **Settings → Sources → Request website** accepts a personal HTTPS base URL.
 Only an explicit click opens the corresponding movie or show by TMDB ID.
@@ -171,6 +191,15 @@ and account permissions. Requests and recordings run on that installation
 and follow its configured storage paths and limits.
 
 ## Resource policy for an unattended installation
+
+For a library with managed storage, mount a private, writable directory
+outside all scanned media folders. Point `BLUEFIN_MANAGED_STORAGE` at it.
+The host’s existing `policy.json` binds the account and owner verifier.
+Set `quota` to a byte count or explicitly set `"quota": "unlimited"` to use
+the pool’s available space without a Bluefin byte or file count limit.
+A lower `download-limit` file still takes precedence. Uncapped storage
+continues to enforce signed account permissions and filesystem limits.
+Only the operator can opt in to uncapped storage.
 
 The local OS owner can send the following JSON commands through the same
 private control socket as automatic sharing. These commands apply to

@@ -90,6 +90,7 @@ export async function saveMedia(url, authorization, suggestedName) {
     const mesh = authorization.startsWith('bluefin-mesh-v1:')
     if (mesh && !/^bluefin-mesh-v1:[a-f0-9]{64}$/.test(authorization)) throw Error()
     const local = window.bluefinLocalDownloads?.enabled()
+    const plan = local ? window.bluefinLocalDownloads.plan?.() : undefined
     const file = local ? null : await window.showSaveFilePicker({ suggestedName })
     // A mesh handle must never enter the browser's HTTP stack.
     const response = mesh ? await window.bluefinMeshDownload(authorization, target.href) : await fetch(target, {
@@ -101,7 +102,7 @@ export async function saveMedia(url, authorization, suggestedName) {
       await response.body?.cancel()
       throw Error()
     }
-    if (local) return await window.bluefinLocalDownloads.save(response, suggestedName)
+    if (local) return await window.bluefinLocalDownloads.save(response, suggestedName, plan)
     let stream
     try { stream = await file.createWritable() }
     catch (error) { await response.body.cancel(); throw error }

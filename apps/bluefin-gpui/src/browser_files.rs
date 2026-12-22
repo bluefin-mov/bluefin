@@ -42,7 +42,7 @@ extern "C" {
     #[wasm_bindgen(js_name = requestSettings)]
     pub fn request_settings();
     #[wasm_bindgen(js_name = setStorageHost)]
-    fn set_storage_host(handler:JsValue,scope:&str);
+    fn set_storage_host(handler: JsValue, scope: &str, discover: JsValue);
     #[wasm_bindgen(catch, js_name = storageSettings)]
     fn storage_settings() -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(catch, js_name = chooseFiles)]
@@ -221,9 +221,15 @@ impl Bluefin {
     }
     pub(super) fn bind_storage_host(session: Option<&bluefin_universal::protocol::Session>) {
         use bluefin_universal::mesh;
-        if let Some(s)=session.filter(|s|mesh::is_mesh(&s.token)){
-            set_storage_host(mesh::library_return::storage_handler(s.token.clone()), &mesh::library_return::storage_scope(&s.token));
-        }else{set_storage_host(JsValue::NULL,"");}
+        if let Some(s) = session.filter(|s| mesh::is_mesh(&s.token)) {
+            set_storage_host(
+                mesh::library_return::storage_handler(s.token.clone()),
+                &mesh::library_return::storage_scope(&s.token),
+                mesh::library_return::storage_discovery(),
+            );
+        } else {
+            set_storage_host(JsValue::NULL, "", JsValue::NULL);
+        }
     }
     pub fn browser_storage(&mut self) {
         if self.files.pending.is_some() {
