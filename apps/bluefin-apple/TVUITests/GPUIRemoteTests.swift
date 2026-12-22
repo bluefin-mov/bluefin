@@ -85,7 +85,7 @@ import XCTest
         press(.select)
         expect("Movies page feature-start")
         press(.down)
-        expect("Movies page collapse")
+        expect("Movies page shelf-heading-0")
         press(.down)
         expect("Movies page card-0")
         press(.right)
@@ -182,11 +182,54 @@ import XCTest
         expect("Home page ")
     }
 
+    func testRightLeavesEverySidebarRowWithoutOpeningIt() {
+        launch()
+        for i in [4, 1, 2, 3, 5, 6, 7, 8, 9, 10, 0] {
+            press(.down, i)
+            expect("Home page menu-\(i)")
+            press(.right)
+            expect("Home page feature-start")
+            press(.left)
+            expect("Home page menu-0")
+        }
+        press(.down, 4)
+        press(.select)
+        expect("Music page ")
+        press(.menu)
+        expect("Music page menu-4")
+        press(.up, 4)
+        press(.right)
+        expect("Music page ")
+        press(.menu)
+        expect("Music page menu-4")
+    }
+
+    func testReorderShelfWithoutCollapsingIt() {
+        launch()
+        press(.down)
+        press(.select)
+        press(.down)
+        expect("Movies page shelf-heading-0")
+        capture("Movies shelf title")
+        press(.select)
+        expect("Movies moving shelf-heading-0")
+        press(.down)
+        expect("Movies moving shelf-heading-1")
+        press(.menu)
+        expect("Movies page shelf-heading-0")
+        press(.select)
+        press(.down)
+        press(.select)
+        expect("Movies page shelf-heading-1")
+        press(.down)
+        expect("Movies page card-")
+    }
+
     func testLegacyLayoutUsesSidebarAndFeatureButtons() {
         launch(legacyTopBar: true)
         press(.down)
         expect("Home page menu-1")
-        press(.right)
+        press(.select)
         expect("Movies page feature-start", atTop: true)
         press(.right)
         expect("Movies page feature-info", atTop: true)
@@ -195,7 +238,7 @@ import XCTest
         press(.left)
         expect("Movies page menu-1")
         press(.up)
-        press(.right)
+        press(.select)
         expect("Home page feature-start")
         press(.right)
         // A listing already opens its details, so it has no Details pill.
@@ -233,6 +276,8 @@ import XCTest
         capture("Scrolled Home")
         press(.menu)
         expect("Home page menu-0", atTop: false)
+        press(.down, 4)
+        expect("Home page menu-4", atTop: false)
         capture("Sidebar from deep Home")
         press(.right)
         expect(deep, atTop: false)
@@ -250,15 +295,15 @@ import XCTest
     func testShelfButtonsAndLeftEdgeFromScrolledMovies() {
         launch()
         press(.down)
-        press(.right)
+        press(.select)
         press(.down)
-        expect("Movies page collapse")
+        expect("Movies page shelf-heading-0")
         for name in ["one", "two", "all"] {
             press(.right)
             expect("Movies page " + name)
         }
         press(.left, 3)
-        expect("Movies page collapse")
+        expect("Movies page shelf-heading-0")
         press(.down)
         expect("Movies page card-0", atTop: false)
         press(.left)
@@ -273,8 +318,13 @@ import XCTest
     func testPosterInfoCanBeSelectedWithoutAHold() {
         launch()
         press(.down)
-        press(.right)
-        press(.down, 2)
+        press(.select)
+        // The public catalog can insert a shelf ahead of Watch Now during
+        // launch. Check each actual landing before using poster indices.
+        expect("Movies page feature-start", atTop: true)
+        press(.down)
+        expect("Movies page shelf-heading-0")
+        press(.down)
         expect("Movies page card-0")
         press(.right)
         expect("Movies page card-1")
@@ -345,7 +395,7 @@ import XCTest
     func testLibraryAndFeatureDetails() {
         launch()
         press(.down)
-        press(.right)
+        press(.select)
         press(.up)
         expect("Movies page discover-mode")
         press(.right)
@@ -376,7 +426,7 @@ import XCTest
         }
         launch()
         press(.down)
-        press(.right)
+        press(.select)
         expect("Movies page feature-start")
         press(.playPause)
         let player = app.descendants(matching: .any)["bluefinPublicPlayback"]

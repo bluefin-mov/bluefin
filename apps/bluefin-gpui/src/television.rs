@@ -42,6 +42,15 @@ pub extern "C" fn bluefin_gpui_draw() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn bluefin_gpui_press(code: i32) -> bool {
+    dispatch(code, None)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bluefin_gpui_move(code: i32, target: usize) -> bool {
+    dispatch(code, Some(target))
+}
+
+fn dispatch(code: i32, native: Option<usize>) -> bool {
     let key = match code {
         0 => "up",
         1 => "down",
@@ -63,7 +72,7 @@ pub extern "C" fn bluefin_gpui_press(code: i32) -> bool {
                 let Ok(root) = root.downcast::<Bluefin>() else {
                     return false;
                 };
-                let dispatch = root.update(cx, |ui, cx| ui.remote(key, w, cx));
+                let dispatch = root.update(cx, |ui, cx| ui.remote(key, native, w, cx));
                 match dispatch {
                     Dispatch::Exit => return false,
                     Dispatch::Activate(control) => control.activate(w, cx),

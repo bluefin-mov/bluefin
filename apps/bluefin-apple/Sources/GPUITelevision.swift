@@ -228,42 +228,127 @@ private struct GPUIKeyboard: View {
 @_silgen_name("bluefin_gpui_show") private func showWindow() -> UnsafeMutableRawPointer?
 @_silgen_name("bluefin_gpui_draw") private func drawFrame()
 @_silgen_name("bluefin_gpui_press") private func pressKey(_ key: Int32) -> Bool
+@_silgen_name("bluefin_gpui_move") private func moveFocus(_ key: Int32, _ target: Int) -> Bool
 
-// A press moves once immediately. Holds run on the display clock and never
-// catch up missed frames with a burst after a transition.
-struct GPUIRemoteRepeat {
-    private var held: GPUIRemoteKey?
-    private var next: CFTimeInterval = 0
-
-    mutating func begin(_ key: GPUIRemoteKey, at time: CFTimeInterval) {
-        switch key {
-        case .up, .down, .left, .right: held = key
-        default: held = nil
-        }
-        next = time + 0.46
-    }
-
-    mutating func end(_ key: GPUIRemoteKey) {
-        if held == key { held = nil }
-    }
-
-    mutating func advance(at time: CFTimeInterval) -> GPUIRemoteKey? {
-        guard let held, time >= next else { return nil }
-        next = time + 0.15
-        return held
-    }
+// GPUI paints the controls. Mirror their clipped frames in UIKit so tvOS
+// handles directional presses, swipe velocity, momentum and cancellation.
+@_cdecl("bluefin_tv_focus_frames")
+@MainActor func receiveFocusFrames(_ data: UnsafePointer<Float>, _ count: Int, _ current: Int) {
+    GPUITelevision.shared.remote.stageFrames(data, count: count, current: current)
 }
 
-// GPUI draws its own focus highlight. Give UIKit one actual focus target inside
-// the Metal view so the Siri Remote's indirect touches have a destination.
+@MainActor private final class GPUIFocusItem: UIView {
+    override var canBecomeFocused: Bool { superview?.isUserInteractionEnabled == true }
+}
+
 @MainActor final class GPUIRemoteView: UIView {
-    override var canBecomeFocused: Bool { isUserInteractionEnabled }
+    private var items: [GPUIFocusItem] = []
+    private var preferred: GPUIFocusItem?
+    private var frames: [Float] = []
+    private var pending = false
+    private var selected = 0
+    private var reconciling = false
+    private(set) var proposedControl: Int?
+    override var preferredFocusEnvironments: [UIFocusEnvironment] {
+        if let preferred, isUserInteractionEnabled { return [preferred] }
+        return super.preferredFocusEnvironments
+    }
+    var ownsFocus: Bool { preferred?.isFocused == true || items.contains { $0.isFocused } }
+
+    // Defer UIKit layout until the Rust paint callback has returned. Focus
+    // updates can synchronously call back into the application.
+    func stageFrames(_ data: UnsafePointer<Float>, count: Int, current: Int) {
+        guard count > 0, (0..<count).contains(current) else { return }
+        let input = UnsafeBufferPointer(start: data, count: count * 5)
+        guard selected != current || !frames.elementsEqual(input) else { return }
+        selected = current
+        frames = Array(input)
+        pending = true
+    }
+
+    func applyFrames() {
+        guard !frames.isEmpty, isUserInteractionEnabled else { return }
+        // A sheet can finish dismissing after the first active frame.
+        // Restore the native item even when the painted page did not change.
+        guard pending || preferred?.isFocused != true else { return }
+        pending = false
+        reconciling = true
+        defer { reconciling = false }
+        let count = frames.count / 5
+        while items.count < count {
+            let item = GPUIFocusItem()
+            item.backgroundColor = .clear
+            items.append(item)
+            addSubview(item)
+        }
+        for i in 0..<count {
+            let k = i * 5
+            let item = items[i]
+            item.tag = Int(frames[k])
+            let frame = CGRect(x: CGFloat(frames[k+1]) * bounds.width, y: CGFloat(frames[k+2]) * bounds.height,
+                               width: CGFloat(frames[k+3]) * bounds.width, height: CGFloat(frames[k+4]) * bounds.height)
+            if item.frame != frame { item.frame = frame }
+        }
+        let old = preferred
+        preferred = items[selected]
+        while items.count > count { items.removeLast().removeFromSuperview() }
+        #if DEBUG
+        if testingRemote, old !== preferred {
+            old?.isAccessibilityElement = false
+            old?.accessibilityIdentifier = nil
+            preferred?.isAccessibilityElement = true
+            preferred?.accessibilityIdentifier = "bluefinGPUIRemote"
+        }
+        #endif
+        if preferred?.isFocused != true, window?.isKeyWindow == true {
+            let system = UIFocusSystem.focusSystem(for: self)
+            system?.requestFocusUpdate(to: self)
+            system?.updateFocusIfNeeded()
+        }
+    }
+
+    #if DEBUG
+    func report(_ label: String) {
+        preferred?.accessibilityLabel = label
+        preferred?.accessibilityValue = accessibilityValue
+    }
+    #endif
+
+    private func move(_ context: UIFocusUpdateContext) {
+        guard !reconciling, isUserInteractionEnabled, window?.isKeyWindow == true,
+              let prior = context.previouslyFocusedView as? GPUIFocusItem, prior.superview === self else { return }
+        let key: GPUIRemoteKey
+        switch context.focusHeading {
+        case .up: key = .up
+        case .down: key = .down
+        case .left: key = .left
+        case .right: key = .right
+        default: return
+        }
+        proposedControl = (context.nextFocusedView as? GPUIFocusItem)?.tag
+        defer { proposedControl = nil }
+        pending = true
+        onKey?(key)
+    }
+
+    override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
+        super.didUpdateFocus(in: context, with: coordinator)
+        guard context.nextFocusedView?.superview === self else { return }
+        move(context)
+    }
+
+    // The next row can be outside the painted viewport. Let GPUI reveal
+    // that row when UIKit reaches the edge of the visible focus regions.
+    @objc private func atEdge(_ note: Notification) {
+        guard let context = note.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext else { return }
+        move(context)
+    }
+
     var onKey: ((GPUIRemoteKey) -> Void)?
     var onBack: (() -> Bool)?
     private var handledBack = false
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        cancelMotion()
         if presses.contains(where: { $0.type == .menu }) {
             handledBack = onBack?() == true
         }
@@ -278,24 +363,19 @@ struct GPUIRemoteRepeat {
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        cancelMotion()
         let other = presses.filter { $0.type != .menu || !handledBack }
         if presses.contains(where: { $0.type == .menu }) { handledBack = false }
         if !other.isEmpty { super.pressesCancelled(other, with: event) }
     }
 
-    private var repeating = GPUIRemoteRepeat()
-    private var pan = GPUIRemotePan()
     private var buttons: [UIGestureRecognizer: GPUIRemoteKey] = [:]
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
         backgroundColor = .clear
-        let motion = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
-        motion.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
-        motion.allowedPressTypes = []
-        addGestureRecognizer(motion)
+        NotificationCenter.default.addObserver(self, selector: #selector(atEdge(_:)),
+                                               name: UIFocusSystem.movementDidFailNotification, object: nil)
 
         func bind(_ input: UIGestureRecognizer, _ button: UIPress.PressType, _ key: GPUIRemoteKey) {
             input.allowedTouchTypes = []
@@ -303,16 +383,6 @@ struct GPUIRemoteRepeat {
             input.addTarget(self, action: #selector(pressed(_:)))
             buttons[input] = key
             addGestureRecognizer(input)
-        }
-        // A tap recognizer can time out on a deliberate directional press.
-        // Only directions can repeat. Release and cancellation stop the hold.
-        let arrows: [(UIPress.PressType, GPUIRemoteKey)] = [
-            (.upArrow, .up), (.downArrow, .down), (.leftArrow, .left), (.rightArrow, .right)
-        ]
-        for (button, key) in arrows {
-            let arrow = UILongPressGestureRecognizer()
-            arrow.minimumPressDuration = 0
-            bind(arrow, button, key)
         }
         let select = UITapGestureRecognizer()
         let hold = UILongPressGestureRecognizer()
@@ -325,44 +395,17 @@ struct GPUIRemoteRepeat {
     required init?(coder: NSCoder) { fatalError("GPUIRemoteView is created in code") }
 
     func setActive(_ active: Bool) {
-        cancelMotion()
         isUserInteractionEnabled = active
         for input in gestureRecognizers ?? [] { input.isEnabled = active }
-        if active { window?.rootViewController?.setNeedsFocusUpdate() }
-    }
-
-    func cancelMotion() {
-        pan = GPUIRemotePan()
-        repeating = GPUIRemoteRepeat()
-    }
-    func advance(at time: CFTimeInterval) {
-        if let key = repeating.advance(at: time) ?? pan.advance(at: time) { onKey?(key) }
-    }
-
-    @objc private func moved(_ motion: UIPanGestureRecognizer) {
-        if motion.state == .began { repeating = GPUIRemoteRepeat() }
-        if let key = pan.update(motion.state, translation: motion.translation(in: self),
-                                velocity: motion.velocity(in: self),
-                                reduceMotion: UIAccessibility.isReduceMotionEnabled) {
-            onKey?(key)
-        }
+        if active { pending = true }
     }
 
     @objc private func pressed(_ input: UIGestureRecognizer) {
-        guard let key = buttons[input] else { return }
+        guard let key = buttons[input], ownsFocus else { return }
         if input is UILongPressGestureRecognizer {
-            switch input.state {
-            case .began:
-                cancelMotion()
-                repeating.begin(key, at: CACurrentMediaTime())
-            case .ended, .cancelled, .failed:
-                repeating.end(key)
-                return
-            default: return
-            }
+            guard input.state == .began else { return }
         } else {
             guard input.state == .ended else { return }
-            cancelMotion()
         }
         onKey?(key)
     }
@@ -399,7 +442,7 @@ struct GPUITelevisionRoot: View {
     private weak var previous: UIWindow?
     private weak var surface: UIWindow?
     private var clock: CADisplayLink?
-    private let remote = GPUIRemoteView(frame: .zero)
+    fileprivate let remote = GPUIRemoteView(frame: .zero)
     private var opening = false
 
     fileprivate var library: GPUILibrary?
@@ -473,8 +516,6 @@ struct GPUITelevisionRoot: View {
         #if DEBUG
         // UI tests can count actual dispatches even as artwork animates.
         if testingRemote {
-            remote.isAccessibilityElement = true
-            remote.accessibilityIdentifier = "bluefinGPUIRemote"
             remote.accessibilityValue = ""
         }
         #endif
@@ -490,7 +531,7 @@ struct GPUITelevisionRoot: View {
         if ProcessInfo.processInfo.arguments.contains("--gpui-poster-check") {
             Task { @MainActor in
                 let keys: [GPUIRemoteKey] = ProcessInfo.processInfo.arguments.contains("--gpui-feature-check")
-                    ? [.down, .right, .details] : [.down, .right, .down, .down, .right, .details]
+                    ? [.down, .select, .details] : [.down, .select, .down, .down, .right, .details]
                 for key in keys {
                     try? await Task.sleep(nanoseconds: key == .down ? 4_000_000_000 : 650_000_000)
                     guard self.clock === link, self.remote.isUserInteractionEnabled else { return }
@@ -501,7 +542,7 @@ struct GPUITelevisionRoot: View {
             Task { @MainActor in
                 // Enter Movies, visit the first rail, inspect a poster, then
                 // return to Home. Never press Select on a media action.
-                for key: GPUIRemoteKey in [.down, .right, .down, .down, .right, .details, .menu, .menu, .menu] {
+                for key: GPUIRemoteKey in [.down, .select, .down, .down, .right, .details, .menu, .menu, .menu] {
                     try? await Task.sleep(nanoseconds: 400_000_000)
                     guard self.clock === link, self.remote.isUserInteractionEnabled else { return }
                     self.receive(key)
@@ -683,13 +724,14 @@ struct GPUITelevisionRoot: View {
 
     private func drawLibrary() {
         if surface?.isKeyWindow == true && UIApplication.shared.applicationState == .active {
-            remote.advance(at: CACurrentMediaTime())
             drawFrame()
+            remote.applyFrames()
             #if DEBUG
             if testingRemote {
                 var buffer = [UInt8](repeating: 0, count: 160)
                 let count = readFocus(&buffer, buffer.count)
                 let label = String(decoding: buffer.prefix(count), as: UTF8.self)
+                remote.report(label)
                 if remote.accessibilityLabel != label {
                     remote.accessibilityLabel = label
                     // A paired device can run this walk without provisioning
@@ -698,7 +740,7 @@ struct GPUITelevisionRoot: View {
                 }
             }
             #endif
-        } else { remote.cancelMotion() }
+        }
     }
 
     @discardableResult
@@ -717,6 +759,7 @@ struct GPUITelevisionRoot: View {
             self.surface?.isHidden = true
             self.previous?.makeKeyAndVisible()
         }) { return true }
+        if let target = remote.proposedControl { return moveFocus(key.rawValue, target) }
         return pressKey(key.rawValue)
     }
 }

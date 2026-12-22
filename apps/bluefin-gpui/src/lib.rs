@@ -899,7 +899,8 @@ impl Bluefin {
                 }
                 "tab" | "escape" | "back" | "down" | "right" | "up" => {
                     // Crossing from the rail into a new tab activates only that page.
-                    if self.menu_slot.is_some()
+                    if !cfg!(target_os = "tvos")
+                        && self.menu_slot.is_some()
                         && !matches!(nav.entries[current],Entry::Page(shelf) if shelf == self.shelf)
                         && matches!(key, "down" | "right" | "up")
                         && matches!(nav.entries[current], Entry::Page(_))
@@ -1294,7 +1295,7 @@ impl Bluefin {
                             .text_color(rgb(NAVY))
                             .when(!tv, |d| d.child(texture::layer(&self.selection, 1000.)))
                     })
-                    .when(tv && selected && !self.in_menu, |d| {
+                    .when(tv && i == active && !solid, |d| {
                         d.bg(rgba((PERIWINKLE << 8) | 42))
                     })
                     .when(!tv && selected && self.preferences.glass, |d| {

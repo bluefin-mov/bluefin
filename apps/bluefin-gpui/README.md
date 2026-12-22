@@ -55,9 +55,11 @@ by collection, artist or genre. Artist cards open the connected artist's albums.
 cards open their complete chapter list. All titles keeps the sorted, filterable
 list available on every media page. Portrait layouts pin four sections.
 Apple TV keeps More, Search and Connect in a fixed sidebar. Press Left
-from the start of a row or Back from a main page to reach it. Right
-returns to the previous control in the current section. To reorder
-sections, choose **More → Edit** and select an arrow. The order is saved
+from the start of a row or Back from a main page to reach it. Select
+opens the highlighted section. Right always returns to the previous control
+on the current page. To move a shelf, select its heading, move it with Up
+or Down and select it again to drop it. Back cancels the move. To reorder
+sidebar sections, choose **More → Edit** and select an arrow. The order is saved
 on this device. Other landscape clients can switch between a sidebar
 and top bar in Settings.
 
