@@ -583,14 +583,12 @@ async function pinIntroducedOwner() {
 
 async function storageTest(b,c) {
   const ownerPin = await pinIntroducedOwner()
-  const assets = '/assets/' + readdirSync(join(site,'assets'))[0]
-  const snippet = readdirSync(join(site,assets,'snippets')).find(dir=>dir.startsWith('bluefin-gpui-'))
   async function open(page) {
-    await page.evaluate(async url=>{
-      const f=await import(url)
-      window.doneStorage=f.storageSettings()
-    }, assets+'/snippets/'+snippet+'/site/files.js')
+    if (!await page.locator('#connect-dialog').isVisible()) await page.touchscreen.tap(307,29)
+    await page.locator('#pair-storage').tap({timeout:15000})
+    await page.locator('#media-storage[open]').waitFor({timeout:10000})
   }
+  const tab = (dialog,name) => dialog.getByRole('button',{name,exact:true}).click()
   await open(b)
   const box=b.locator('#media-storage')
   await box.getByText(/Owner verified/).waitFor({timeout:30000})
@@ -601,10 +599,13 @@ async function storageTest(b,c) {
   assert.equal(await guest.locator('option[value=remote]').isDisabled(),true)
   stage = 'Enable direct storage, verify scope, then revoke'
   b.on('dialog', dialog=>dialog.accept())
+  await box.getByText('Sharing defaults',{exact:true}).click()
   await box.getByText('Allow direct links',{exact:true}).click()
   await box.getByText(/New direct links can use/).waitFor()
-  await guest.getByText('Refresh linked storage').click()
+  await tab(guest,'Refresh access')
+  await tab(guest,'Storage')
   await guest.getByText('Your encrypted copies').waitFor()
+  await tab(guest,'Access')
   assert.equal(await guest.getByText(/Owner verified/).count(),0)
   stage = 'Check native membership on the existing authenticated session'
   const membership = () => c.evaluate(async () => {
@@ -615,8 +616,9 @@ async function storageTest(b,c) {
   const initial = await membership()
   assert(initial.direct && !initial.owned && initial.resources && initial.label.length === 12)
   console.log('Authenticated device reported direct membership and storage permission')
-  const device = box.locator('p').filter({hasText: 'Bluefin '+initial.label})
-  await device.locator('xpath=following-sibling::button[2]').click()
+  const device = box.locator('article').filter({hasText: 'Bluefin '+initial.label})
+  await device.locator('.device-permissions summary').click()
+  await device.getByText('Mark as my device',{exact:true}).click()
   await box.getByText(/Your device/).waitFor()
   assert((await membership()).owned)
   stage = 'Passkey group controls and operator storage ceiling'
@@ -626,16 +628,20 @@ async function storageTest(b,c) {
   await box.getByText('Allow resources on my devices',{exact:true}).click()
   await box.getByText('Make my devices read only',{exact:true}).waitFor()
   assert((await membership()).resources)
+  await tab(box,'Storage')
   const limit = box.getByLabel('Space for encrypted downloads')
   await limit.selectOption('4194304')
   await box.getByText('Apply limit',{exact:true}).click()
-  await box.getByText(/of 4.0 MB used/).waitFor()
+  await box.getByText(/of 4.0 MiB used/).waitFor()
   assert.equal((await membership()).quota,4194304)
-  await box.getByText('Remove from my devices').click()
+  await tab(box,'Access')
+  await device.locator('.device-permissions summary').click()
+  await device.getByText('Remove from my devices').click()
   await box.getByText('Remove from my devices').waitFor({state:'detached'})
   await device.waitFor()
   assert(!(await membership()).owned)
   stage = 'Cross-block remote download and restore'
+  await tab(box,'Storage')
   await box.getByLabel('Download media to').selectOption('remote')
   await box.getByText('Done',{exact:true}).click()
   await b.evaluate(async()=>{
@@ -643,6 +649,7 @@ async function storageTest(b,c) {
     await window.bluefinLocalDownloads.save(new Response(sample,{headers:{'content-type':'text/plain'}}),'private-example.txt')
   })
   await open(b)
+  await tab(box,'Storage')
   await box.getByText(/private-example/).first().waitFor()
   const remoteDir=join(root,'data',ownerPin.verifier)
   const file = ext=>readFileSync(join(remoteDir,readdirSync(remoteDir).find(f=>f.endsWith(ext))))
@@ -653,9 +660,11 @@ async function storageTest(b,c) {
   await box.getByText('Delete linked copy').click()
   await box.getByText('No copies saved here yet.').waitFor()
   assert.equal(readdirSync(remoteDir).length,0)
+  await tab(box,'Access')
+  await box.getByText('Sharing defaults',{exact:true}).click()
   await box.getByText('Turn off for all direct links').click()
   await box.getByText(/New direct links cannot/).waitFor()
-  await guest.getByText('Refresh linked storage').click()
+  await tab(guest,'Refresh access')
   await guest.getByText(/Read only/).first().waitFor()
   assert(!(await membership()).resources)
   for(const dialog of [box,guest])await dialog.getByText('Done',{exact:true}).click()

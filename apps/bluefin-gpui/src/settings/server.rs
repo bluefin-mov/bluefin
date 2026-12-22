@@ -261,13 +261,13 @@ impl Panel {
         if !connected || !admin {
             rows.push(Row::text(
                 if connected {
-                    "This account can’t manage the server."
+                    "Administrator access required"
                 } else {
-                    "Connect a library to manage its server."
+                    "No library connected"
                 },
-                "Sign in with an administrator account.",
+                "Sign in as a library administrator to manage this server.",
             ));
-            rows.push(Row::action("bluefin Connect", "Link a library", Op::Pair));
+            rows.push(Row::action("Bluefin Connect", "Link a library", Op::Pair));
             if !pairing::native_handoff() {
                 rows.push(Row::action("Sources", "Manual sign-in", Op::Sources));
             }

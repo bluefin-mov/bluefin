@@ -237,7 +237,13 @@ function progress(title) {
       (now - start >= 500 ? ' · ' + size(bytes * 1000 / (now - start)) + '/s' : '')
   }
 }
-const size = n => n >= 1073741824 ? (n / 1073741824).toFixed(2)+' GiB' : n < 1024 * 1024 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB'
+function size(n) {
+  if (!Number.isFinite(n) || n < 0) return 'Not reported'
+  if (n < 1024) return n+' B'
+  if (n < 1048576) return (n/1024).toFixed(1)+' KiB'
+  if (n < 1073741824) return (n/1048576).toFixed(1)+' MiB'
+  return (n/1073741824).toFixed(2)+' GiB'
+}
 
 let storageHost
 export function setStorageHost(call, scope) {
@@ -423,66 +429,352 @@ async function restoreRemote(host, info) {
   files.set(local,entry)
   revision++
 }
-function linkedSettings(dialog,destination) {
+// Keep the title and navigation outside the scrolling content. WebKit can
+// shrink just the visual viewport while the keyboard covers the layout.
+function showSettings(dialog) {
+  const view = window.visualViewport
+  const fit = () => {
+    if (!view || !dialog.open) return
+    dialog.style.setProperty('--view-height', view.height+'px')
+    dialog.style.setProperty('--view-top', view.offsetTop+'px')
+    const field = document.activeElement
+    if (dialog.contains(field) && field.matches('input,select')) {
+      field.scrollIntoView({block:'nearest'})
+    }
+  }
+  dialog.showModal()
+  view?.addEventListener('resize',fit)
+  view?.addEventListener('scroll',fit)
+  dialog.addEventListener('close',()=>{
+    view?.removeEventListener('resize',fit)
+    view?.removeEventListener('scroll',fit)
+  },{once:true})
+  fit()
+}
+
+function connectSettings(dialog, connect) {
+  const header = dialog.querySelector('header')
+  const body = dialog.querySelector('.settings-body')
+  dialog.querySelector('h2').textContent = 'Bluefin Connect'
+  const navigation = document.createElement('nav')
+  navigation.setAttribute('aria-label','Connect settings')
+  const devices = document.createElement('section')
+  const activity = document.createElement('section')
+  const storage = document.createElement('section')
+  devices.innerHTML = '<div class="link-actions"><button class="add-device">Link a device</button></div>'+
+    '<details class="network-links"><summary>Links on this browser</summary><p></p>'+
+    '<label hidden><input role="switch" type="checkbox"> Share automatically</label><small></small>'+
+    '<div class="network-list"></div></details>'
+  add(activity,'h3','Library activity')
+  add(activity,'p','Open a linked library with its owner passkey to see activity.')
+  storage.append(...body.children)
+  const panels = {Access:devices,Activity:activity,Storage:storage}
+  const choose = active => {
+    for (const [key,panel] of Object.entries(panels)) panel.hidden = active !== key
+    for (const item of navigation.children) item.setAttribute('aria-pressed',String(item.textContent===active))
+    body.scrollTop = 0
+  }
+  for (const [name,panel] of Object.entries(panels)) {
+    const item = document.createElement('button')
+    panel.id = 'connect-'+name.toLowerCase()
+    panel.setAttribute('aria-label',name)
+    item.setAttribute('aria-controls',panel.id)
+    item.textContent = name
+    item.onclick = () => choose(name)
+    navigation.append(item)
+    body.append(panel)
+  }
+  header.append(navigation)
+  choose('Access')
+  connect.dispatchEvent(new CustomEvent('bluefin-connect-panel',{detail:devices}))
+  return {devices,activity,storage}
+}
+
+const missing = 'Not reported'
+const count = n => Number.isFinite(n) ? n.toLocaleString() : missing
+function dateLabel(value) {
+  const date = new Date(value)
+  return value > 0 && Number.isFinite(date.valueOf())
+    ? date.toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}) : missing
+}
+function accessState(d) {
+  if (d.usage?.revoked) return 'Revoked'
+  if (d.usage?.expires > 0 && d.usage.expires <= Date.now()) return 'Expired'
+  if (d.active === false) return 'Pending'
+  if (d.rules?.library === false) return 'Library paused'
+  if (d.rules?.media === false) return 'Browse only'
+  if (!d.direct) return 'Read only'
+  if (Object.keys(d.rules || {}).length) return 'Custom access'
+  return d.enabled ? 'Playback & services' : 'Read only'
+}
+// A local nickname is valid only for this enrollment on this library.
+const nicknameKey = (host,d) => 'connect.name.'+host.scope+'.'+d.registration
+const identityLabel = (host,d) => (d.registration && setting(nicknameKey(host,d))) ||
+  d.usage?.label || d.label || 'Bluefin '+(d.device || d.registration || '').slice(0,12)
+function add(parent,kind,content) {
+  const node = document.createElement(kind)
+  node.textContent = content
+  parent.append(node)
+  return node
+}
+function activityReport(panel, host, access, reload) {
+  if (!panel) return
+  panel.replaceChildren()
+  add(panel,'h3','Library activity')
+  if (!access) {
+    add(panel,'p','Open this library with the owner passkey to see device activity.')
+    add(panel,'button','Refresh activity').onclick = reload
+    return
+  }
+  const devices = [...access.devices,...(access.shares || [])]
+  const recent = d => Math.max(d.usage?.last || 0,d.usage?.played || 0,d.usage?.stopped || 0)
+  devices.sort((a,b)=>recent(b)-recent(a))
+  add(panel,'p',devices.some(d=>d.usage) ?
+    'Playback covers the last 30 days. Requests include automatic checks.' :
+    'No device activity reported by this library.')
+  add(panel,'button','Refresh activity').onclick = reload
+  for (const device of devices) {
+    const u = device.usage
+    const card = add(panel,'details','')
+    const summary = add(card,'summary',identityLabel(host,device))
+    add(summary,'small',accessState(device)+' · '+(recent(device) ? dateLabel(recent(device)) : 'No recorded activity'))
+    if (!u) { add(card,'p','No report for this device.'); continue }
+    const dl = add(card,'dl','')
+    const stat = (key,value) => {add(dl,'dt',key);add(dl,'dd',value)}
+    stat('Device ID',(device.device || device.registration).slice(0,12))
+    stat('Passkey account',u.account || missing)
+    stat('Linked',dateLabel(u.linked))
+    stat('Expires',dateLabel(u.expires))
+    stat('Tracking since',dateLabel(u.since))
+    stat('Last request',dateLabel(u.last))
+    stat('Requests',count(u.calls))
+    stat('Blocked by policy',count(u.denied))
+    stat('Media sent',size(u.media))
+    stat('Encrypted storage',size(u.stored))
+    stat('Playback starts',count(u.plays))
+    stat('Last play',dateLabel(u.played))
+    stat('Conversion CPU',Number.isFinite(u.cpu) ? count(u.cpu/1000)+' s' : missing)
+  }
+  if (devices.length) add(panel,'small','Devices with the same passkey account may share storage. Their totals can overlap.')
+}
+
+function linkedSettings(dialog,destination,sections) {
   const host = storageHost
-  if (!host && !remoteSelected()) return
+  if (!host && !remoteSelected() && !sections) return
+  const body = dialog.querySelector('.settings-body')
   const panel = document.createElement('section')
-  dialog.append(panel)
-  const title = document.createElement('h3'), note = document.createElement('p'), list = document.createElement('div')
-  title.textContent = 'Linked storage'
+  const downloads = document.createElement('section')
+  if (sections) sections.devices.append(panel)
+  const storage = sections?.storage || body
+  storage.append(downloads)
+  const note = document.createElement('p'), list = document.createElement('div')
+  const feedback = dialog.querySelector('.settings-feedback')
   note.setAttribute('role','status')
-  panel.append(title,note,list)
+  add(panel,'h3','Library access')
+  panel.append(note,list)
   const option = new Option('Linked library · encrypted','remote')
   option.disabled = true
   destination.add(option)
   if (remoteSelected()) destination.value = 'remote'
-  const button = (parent,label,fn) => {
-    const el = document.createElement('button')
-    el.textContent = label
-    el.onclick = async () => {
-      panel.inert = true
-      try { await fn() }
-      catch { note.textContent = 'Couldn’t confirm that change. Refresh to check the library.' }
-      finally {panel.inert = false}
+  const run = async fn => {
+    if (dialog.hasAttribute('aria-busy')) return
+    dialog.setAttribute('aria-busy','true')
+    feedback.textContent = ''
+    panel.inert = downloads.inert = true
+    try { await fn() }
+    catch {
+      if (dialog.open) {
+        await reload()
+        feedback.textContent = 'Couldn’t confirm the change. Check the current setting before trying again.'
+      }
+    } finally {
+      panel.inert = downloads.inert = false
+      dialog.removeAttribute('aria-busy')
     }
-    parent.append(el)
-    return el
   }
-  const line = text => {
-    const el = document.createElement('p')
-    el.textContent = text
-    list.append(el)
+  const button = (parent,label,fn) => {
+    const el = add(parent,'button',label)
+    el.onclick = () => run(fn)
+    if (/^(Delete|Disconnect|Revoke)/.test(label)) el.className = 'danger'
     return el
   }
   let generation=0
   const refresh = async (action={op:'status'}) => {
+    const scroll = body.scrollTop
+    const openDefaults = !!list.querySelector('.permission-defaults[open]')
     const epoch=++generation
-    list.replaceChildren()
-    option.disabled=true
-    note.textContent='Checking linked storage…'
     const view = await remote(host,action)
     if (epoch!==generation || !dialog.open) return
-    if (!view.writable) {
-      note.textContent='Read only. The library owner controls access for directly linked devices.'
-      return
-    }
-    option.disabled=false
-    note.textContent=size(view.used)+' of '+size(view.quota)+' used on this library. Copies are encrypted for this browser profile. Keep your .bf backup.'
-    if (remoteSelected() && setting('saveHost')!==host.scope) {
+    list.replaceChildren()
+    downloads.replaceChildren()
+    add(downloads,'h3','Linked storage')
+    const description = add(downloads,'p',view.writable ?
+      size(view.used)+' of '+size(view.quota)+' used on the library.' :
+      'Read only for storage. This device can’t save downloads to the library.')
+    activityReport(sections?.activity,host,view.access,()=>run(reload))
+    option.disabled = !view.writable || !available()
+    if (view.writable && available() && remoteSelected() && setting('saveHost')!==host.scope) {
       option.disabled=true
-      note.textContent+=' Your previous destination is disconnected.'
-      button(list,'Use this library for new downloads',async()=>{
+      description.textContent+=' Your previous destination is disconnected.'
+      button(downloads,'Use this library for new downloads',async()=>{
         remember('saveHost',host.scope)
         await refresh()
       })
     }
-    if (view.access) {
+    if (sections && view.access) {
       const a = view.access
-      line('Owner verified with your passkey. New direct links '+(a.default?'can':'cannot')+' use storage, requests, recording and conversion. Introduced devices stay read only.')
-      if (a.automatic || a.default) button(list,a.default?'Turn off for all direct links':'Allow direct links',async()=>{
+      const counts = new Map()
+      for (const d of a.devices) {
+        const state = accessState(d)
+        const key = ['Pending','Expired','Revoked','Library paused'].includes(state)
+          ? state.toLowerCase() : 'approved'
+        counts.set(key,(counts.get(key) || 0)+1)
+      }
+      note.textContent = ['Owner verified', ...Array.from(counts,([key,n])=>n+' '+key)].join(' · ')
+      const defaults = document.createElement('details')
+      defaults.className='permission-defaults'
+      defaults.open=openDefaults
+      add(defaults,'summary','Sharing defaults')
+      add(defaults,'p','New direct links '+(a.default?'can':'cannot')+' use storage, requests, recording and conversion. Devices linked through others get read-only access.')
+      if (!a.devices.length) add(list,'p','No devices registered with this library.')
+      const owned = a.devices.filter(d=>d.direct && d.owned && d.active)
+      if (owned.length) {
+        for (const enabled of [false,true]) {
+          if (owned.every(d=>['storage','compute','requests'].every(key=>(d.rules?.[key] ?? d.enabled)===enabled))) continue
+          const label=enabled?'Allow resources on my devices':'Make my devices read only'
+          button(defaults,label,async()=>{
+            if (window.confirm(label+'? This affects '+owned.length+' enrolled devices on this library.'))
+              await refresh({op:'ownedResources',enabled})
+          })
+        }
+      }
+      for (const d of a.devices) {
+        const name = 'Bluefin '+d.device.slice(0,12)
+        const card = document.createElement('article')
+        list.append(card)
+        const label = document.createElement('strong')
+        label.textContent = identityLabel(host,d)
+        card.append(label)
+        add(card,'p',(d.direct?(d.owned?'Your device':'Direct link'):'Linked through another device')+' · '+accessState(d))
+        const actions = document.createElement('div')
+        if (d.registration && d.active) {
+          const details = document.createElement('details')
+          details.className = 'device-permissions'
+          const summary = document.createElement('summary')
+          summary.textContent = 'Permissions'
+          summary.setAttribute('aria-label','Permissions for '+label.textContent)
+          details.append(summary)
+          const identifier = document.createElement('p')
+          identifier.textContent = name+(d.usage?.account?' · Account '+d.usage.account:'')
+          details.append(identifier)
+          const nickname = document.createElement('input')
+          nickname.type = 'text'
+          nickname.setAttribute('aria-label','Device nickname')
+          nickname.placeholder = d.usage?.label || 'Device nickname'
+          nickname.value = setting(nicknameKey(host,d)) || ''
+          nickname.autocomplete = 'off'
+          nickname.maxLength = 48
+          nickname.onchange = () => {
+            try {
+              remember(nicknameKey(host,d),nickname.value.trim())
+              label.textContent = identityLabel(host,d)
+              summary.setAttribute('aria-label','Permissions for '+label.textContent)
+              activityReport(sections?.activity,host,a,()=>run(reload))
+            } catch { note.textContent = 'Couldn’t save this nickname in your profile.' }
+          }
+          add(details,'small','Nickname in this browser')
+          details.append(nickname)
+          card.append(details)
+          const controls = d.rules ? [
+            ['library','Browse library',true],
+            ['media','Play and download media files',true],
+            ['sharing','Share read-only access with others',true]
+          ] : []
+          if (d.direct && d.rules) controls.push(
+            ['compute','Convert media on the library server',d.enabled],
+            ['storage','Store encrypted copies on the library',d.enabled],
+            ['requests','Request media and manage recordings',d.enabled]
+          )
+          const target = {device:d.device,registration:d.registration}
+          for (const [rule,text,fallback] of controls) {
+            const label = document.createElement('label'), check = document.createElement('input')
+            check.type = 'checkbox'
+            check.setAttribute('role','switch')
+            check.checked = d.rules?.[rule] ?? fallback
+            check.disabled = d.rules?.library === false && !['library','storage'].includes(rule)
+            check.onchange = async () => {
+              const enabled = check.checked
+              check.checked = !enabled
+              await run(()=>refresh({op:'permission',...target,rule,enabled}))
+            }
+            label.append(check,document.createTextNode(text))
+            details.append(label)
+            if (action.op === 'permission' && action.registration === d.registration && action.rule === rule) {
+              details.open = true
+              requestAnimationFrame(() => {
+                if (!check.isConnected || !dialog.open) return
+                if (sections.devices.hidden) return
+                body.scrollTop = scroll
+                check.focus({preventScroll:true})
+              })
+            }
+          }
+          details.append(actions)
+          const help = document.createElement('small')
+          help.textContent = 'Changing access does not erase files already downloaded.'
+          details.append(help)
+          if (d.direct && d.rules) button(details,'Disconnect from this network', async () => {
+            if (window.confirm('Remove '+name+' from this library’s network and withdraw its dependent shares?'))
+              await refresh({op:'disconnect',...target})
+          })
+        }
+        if (!d.active) {
+          add(card,'small','Waiting for this device to finish connecting.')
+          if (d.direct) {
+            const pending = add(card,'details','')
+            add(pending,'summary','Services after approval')
+            pending.append(actions)
+          }
+        }
+        if (!d.direct) continue
+        if (!actions.parentNode) card.append(actions)
+        const allServices = ['storage','compute','requests'].every(key=>d.rules?.[key] ?? d.enabled)
+        button(actions,allServices?'Make read only':'Allow all services',async()=>{
+          const prompt = (allServices?'Disable':'Enable')+' storage, requests, recording and conversion for '+name+'? This resets individual service choices.'
+          if (window.confirm(prompt)) await refresh({op:'resources',enabled:!allServices,device:d.device})
+        })
+        if (d.active) button(actions,d.owned?'Remove from my devices':'Mark as my device',async()=>{
+          if (window.confirm((d.owned?'Remove the owner link for ':'Link this authenticated device to your owner profile only if you recognize it. ')+name+'? This keeps the existing storage permissions.'))
+            await refresh({op:'enroll',device:d.device,enabled:!d.owned})
+        })
+      }
+      list.append(defaults)
+      if (a.shares?.length) {
+        const heading = document.createElement('h4')
+        heading.textContent = 'Shared through linked devices'
+        list.append(heading)
+        for (const share of a.shares) {
+          const {label,registration} = share
+          const name = label+' · '+registration.slice(0,8)
+          add(list,'p',name+' · '+accessState(share))
+          button(list,'Revoke this share',async () => {
+            if (window.confirm('Withdraw access for '+name+' and any shares made through it?'))
+              await refresh({op:'revokeShare',registration})
+          })
+        }
+      }
+      if (a.automatic || a.default) button(defaults,a.default?'Turn off for all direct links':'Allow direct links',async()=>{
         if (window.confirm(a.default?'Turn off shared resources for all direct links and clear individual exceptions?':'Allow existing and future direct links to use resources unless individually disabled?'))
           await refresh({op:'resources',enabled:!a.default})
       })
+    } else if (sections) {
+      note.textContent = (view.writable ? 'Storage allowed. ' : 'Read only for storage. ')+
+        'Only the library owner can manage device permissions.'
+    }
+    if (!sections) button(downloads,'Refresh linked storage',reload)
+    if (!view.writable) return
+    const a = view.access
+    if (Number.isSafeInteger(a?.ceiling) && a.ceiling>0 && Number.isFinite(view.quota)) {
       const quota = document.createElement('label')
       quota.textContent = 'Space for encrypted downloads'
       const limits = document.createElement('select')
@@ -492,43 +784,20 @@ function linkedSettings(dialog,destination) {
         limits.add(new Option(size(n)+(n===a.ceiling?' · host maximum':''),String(n),false,n===view.quota))
       }
       quota.append(limits)
-      list.append(quota)
-      button(list,'Apply limit',async()=>{
+      downloads.append(quota)
+      button(downloads,'Apply limit',async()=>{
         const bytes=Number(limits.value)
         if (bytes<view.used && !window.confirm('This will pause new downloads until usage falls below the limit. Keep all current files and continue?')) return
         await refresh({op:'limit',bytes})
       })
-      line('This limit applies to all linked downloads on this library. It does not delete files or limit recordings.')
-      line('My devices')
-      line('On each Apple device, choose Check ownership and storage in Connect. Match all 12 characters before adding it here. Only this passkey can manage the group.')
-      const owned = a.devices.filter(d=>d.direct && d.owned && d.active)
-      if (owned.length) {
-        for (const enabled of [false,true]) {
-          if (owned.every(d=>d.enabled===enabled)) continue
-          const label=enabled?'Allow resources on my devices':'Make my devices read only'
-          button(list,label,async()=>{
-            if (window.confirm(label+'? This affects '+owned.length+' enrolled devices on this library.'))
-              await refresh({op:'ownedResources',enabled})
-          })
-        }
-      }
-      for (const d of a.devices) {
-        const name = 'Bluefin '+d.device.slice(0,12)
-        line(name+' · '+(d.direct?(d.owned?'Your device':'Direct link'):'Introduced')+' · '+
-          (d.active?'':'Pending · ')+(d.enabled?'Can use resources':'Read only'))
-        if (!d.direct) continue
-        button(list,d.enabled?'Make read only':'Allow resources',async()=>{
-          if (d.enabled || window.confirm('Allow '+name+' to use library storage, requests, recording and conversion?'))
-            await refresh({op:'resources',enabled:!d.enabled,device:d.device})
-        })
-        if (d.active) button(list,d.owned?'Remove from my devices':'Mark as my device',async()=>{
-          if (window.confirm((d.owned?'Remove the owner link for ':'Link this authenticated device to your owner profile only if you recognize it. ')+name+'? This keeps the existing storage permissions.'))
-            await refresh({op:'enroll',device:d.device,enabled:!d.owned})
-        })
-      }
+      add(downloads,'small','This limit applies to linked downloads, including other devices. It does not delete files or limit recordings.')
     }
-    line('Your encrypted copies')
-    if (!view.items.length) line('No copies saved here yet.')
+    if (!available()) return
+    add(downloads,'h4','Your encrypted copies')
+    if (!view.items?.length) {
+      add(downloads,'p','No copies saved here yet.')
+      return
+    }
     // Bound index traffic on mobile, especially for an owner checking a grant.
     const more = async start => {
       for (const item of view.items.slice(start,start+8)) {
@@ -543,40 +812,75 @@ function linkedSettings(dialog,destination) {
         } catch {}
         if (epoch!==generation || !dialog.open) return
         const name=info?.row[1] || (item.ready?'Locked copy':'Unfinished copy')
-        line(name+' · '+size(item.size))
-        if (info) button(list,'Copy to this browser',async()=>{
+        add(downloads,'p',name+' · '+size(item.size))
+        if (info) button(downloads,'Copy to this browser',async()=>{
           await restoreRemote(host,info)
-          note.textContent='Encrypted copy saved on this device.'
+          add(downloads,'p','Encrypted copy saved on this device.')
         })
-        button(list,'Delete linked copy',async()=>{
+        button(downloads,'Delete linked copy',async()=>{
           if (!window.confirm('Delete '+name+' from linked storage?')) return
           await remote(host,{op:'delete',id})
           await refresh()
         })
       }
       if (start+8<view.items.length && epoch===generation && dialog.open) {
-        const next=button(list,'Show more copies',async()=>{ next.remove(); await more(start+8) })
+        const next=button(downloads,'Show more copies',async()=>{ next.remove(); await more(start+8) })
       }
     }
     await more(0)
   }
-  const reload=()=>refresh().catch(()=>{note.textContent='Linked storage is unavailable. Reconnect or choose this browser to save locally.'})
-  button(panel,'Refresh linked storage',reload)
-  void reload()
+  const reload = async () => {
+    if (!dialog.open) return
+    feedback.textContent = ''
+    note.textContent = 'Checking library access…'
+    const expected = generation+1
+    try { await refresh() }
+    catch {
+      if (expected !== generation || !dialog.open) return
+      option.disabled = true
+      list.replaceChildren()
+      note.textContent='Can’t reach the library. Check your connection and try again.'
+      downloads.replaceChildren()
+      add(downloads,'h3','Linked storage')
+      add(downloads,'p','The library is unavailable. Check your connection and try again.')
+      button(downloads,'Try again',reload)
+      if (sections) {
+        sections.activity.textContent='Activity is unavailable while the library is disconnected.'
+        button(sections.activity,'Try again',reload)
+      }
+    }
+  }
+  if (host) {
+    if (sections) {
+      button(panel,'Refresh access',reload)
+      sections.activity.textContent = 'Checking library activity…'
+    }
+    downloads.textContent = 'Checking linked storage…'
+    void reload()
+  } else {
+    note.textContent='Open a linked library to see its permissions and activity.'
+    if (sections) sections.devices.querySelector('.network-links').open=true
+    if (remoteSelected()) {
+      add(downloads,'h3','Download location unavailable')
+      add(downloads,'p','Reconnect your saved library or choose another download location.')
+    }
+  }
 }
 
 export function storageSettings() {
   const dialog = document.createElement('dialog')
   dialog.id = 'media-storage'
   dialog.setAttribute('aria-labelledby','media-heading')
-  dialog.innerHTML = '<form method="dialog"><button class="close">Done</button></form>' +
-    '<h2 id="media-heading">Storage</h2><p id="storage-status" role="status"></p>' +
-    '<section><label><input type="checkbox"> Keep encrypted copies of files I add</label>' +
-    '<label>Download media to <select><option value="local">This browser · encrypted</option>' +
-    '<option value="picker">Choose a file each time · unencrypted</option></select></label>' +
-    '<p>Copies stay on this device. Clearing website data removes them. Keep your originals. A .bf backup saves your profile only.</p>' +
-    '<button id="media-protect">Protect against automatic cleanup</button><ul></ul></section>' +
-    '<p>Direct downloads are saved here by default. Requests and recordings use the linked library’s storage when its owner permits them. Other devices cannot write to this browser.</p>'
+  dialog.innerHTML = '<header><h2 id="media-heading" tabindex="-1" autofocus>Storage</h2>'+
+    '<form method="dialog"><button class="close">Done</button></form></header>'+
+    '<p class="settings-feedback" role="alert"></p><div class="settings-body">'+
+    '<section><h3>This browser</h3><p id="storage-status" role="status"></p>'+
+    '<div class="local-controls"><label><input role="switch" type="checkbox"> Keep encrypted copies of files I add</label>'+
+    '<label>Download media to <select><option value="local">This browser · encrypted</option>'+
+    '<option value="picker">Choose a file each time · unencrypted</option></select></label>'+
+    '<small>Clearing website data removes browser copies. Keep your originals. A .bf backup saves only your profile.</small>'+
+    '<button id="media-protect">Protect against automatic cleanup</button><ul></ul></div></section></div>'
+  const connect = document.querySelector('#connect-dialog[open]')
   document.body.append(dialog)
   const status = dialog.querySelector('#storage-status'), protect = dialog.querySelector('#media-protect')
   const input = dialog.querySelector('input'), destination = dialog.querySelector('select')
@@ -625,11 +929,12 @@ export function storageSettings() {
     }
     void refresh()
   } else {
-    dialog.querySelector('section').hidden = true
-    status.textContent = 'Temporary session. Encrypted media needs a compatible passkey, storage and a service worker. Files last until this tab locks or closes.'
+    dialog.querySelector('.local-controls').hidden = true
+    status.textContent = 'Encrypted storage isn’t available in this session. Files you add here last until you lock or close the tab.'
   }
-  dialog.showModal()
-  if (available()) linkedSettings(dialog,destination)
+  const sections = connect && connectSettings(dialog,connect)
+  showSettings(dialog)
+  linkedSettings(dialog,destination,sections)
   return new Promise(resolve => {
     dialog.onclose = () => { dialog.remove(); resolve(localRows()) }
   })
@@ -640,10 +945,10 @@ export function requestSettings() {
   const dialog = document.createElement('dialog')
   dialog.id = 'request-site'
   dialog.setAttribute('aria-labelledby', 'request-heading')
-  dialog.innerHTML = '<h2 id="request-heading">Request website</h2>' +
-    '<p>Use a service with /movie/ and /tv/ pages identified by TMDB ID. Open it from Where to watch and sign in there. Never enter a password or API key here.</p>' +
-    '<form><label>Website address<input type="url" required autocomplete="off" placeholder="https://requests.example.org"></label>' +
-    '<p role="alert"></p><button>Save</button><button type="button">Remove</button><button type="button">Cancel</button></form>'
+  dialog.innerHTML = '<h2 id="request-heading" tabindex="-1" autofocus>Request website</h2>' +
+    '<p>Open movies and shows on your own service from Where to watch. Sign in on that website.</p>' +
+    '<form><label>HTTPS website address<input type="url" required autocomplete="off" placeholder="https://requests.example.org"></label>' +
+    '<small>Use a service with /movie/ and /tv/ pages based on TMDB IDs. Leave out passwords and API keys.</small><p role="alert"></p><button>Save</button><button type="button">Remove</button><button type="button">Cancel</button></form>'
   document.body.append(dialog)
   const form = dialog.querySelector('form'), input = form.querySelector('input')
   const error = form.querySelector('[role=alert]'), [, remove, cancel] = form.querySelectorAll('button')
@@ -666,5 +971,5 @@ export function requestSettings() {
   remove.onclick = () => save('')
   cancel.onclick = () => dialog.close()
   dialog.onclose = () => dialog.remove()
-  dialog.showModal()
+  showSettings(dialog)
 }
