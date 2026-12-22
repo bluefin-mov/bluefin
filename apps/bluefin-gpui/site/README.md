@@ -538,7 +538,10 @@ Choose **Connect settings** there, or open **Settings → Bluefin Connect** dire
 - **Activity** shows the reports the library supplies to its owner. Request
   counts include automatic checks. Playback covers up to 30 days.
 - **Storage** shows browser copies and the current download destination.
-  Linked storage has its own permissions and quota. You can also open these
+  **Automatic** checks the current profile’s writable libraries before each
+  download, favors existing media and available space, and uses encrypted
+  browser storage when none qualifies. Previously chosen destinations stay
+  selected. A shared catalog alone grants no storage. You can also open these
   controls from **Settings → Sources → Storage**.
 
 ## Personal files in the browser
@@ -546,8 +549,8 @@ Choose **Connect settings** there, or open **Settings → Bluefin Connect** dire
 Use **Settings → Sources → Add media from this device** for compatible audio,
 video and UTF-8 plain text books up to 12 MiB for text. **Storage** shows
 site usage and estimated quota, retention settings, the download destination
-and local copy deletion. The default on a supported unlocked profile saves
-an encrypted local copy. Each file index and each 1 MiB block has its own
+and local copy deletion. Files you add from your device stay local. By
+default a supported unlocked profile saves an encrypted browser copy. Each file index and each 1 MiB block has its own
 authenticated encryption. The key is scoped to the unlocked profile. A
 user-selected external file is saved unencrypted. The browser can decline
 persistence, enforce its own quota or clear data. Keep original files.
@@ -782,3 +785,15 @@ shows the contiguous buffer ahead of the playhead against a three-second
 window. This display never delays playback or changes the decoder settings.
 Mesh and managed stream rates come from existing payloads. When a browser
 only exposes time ranges, the fallback reports seconds buffered per second.
+
+### Verify automatic download placement
+
+Run `node tests/browser-storage.mjs chromium` and repeat with `webkit`.
+The fixture checks three accounts, available space, stale grants, revocation
+and manual selection. To exercise two browser profiles against a disposable
+server, use the candidate environment documented at the top of
+`tests/static-mesh-handoff.mjs` and run the following command.
+
+```sh
+BLUEFIN_TEST_AUTOMATIC_STORAGE=1 node tests/static-mesh-handoff.mjs /tmp/bluefin-static
+```

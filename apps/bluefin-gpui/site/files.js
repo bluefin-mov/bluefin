@@ -242,23 +242,100 @@ function size(n) {
   if (n < 1024) return n+' B'
   if (n < 1048576) return (n/1024).toFixed(1)+' KiB'
   if (n < 1073741824) return (n/1048576).toFixed(1)+' MiB'
-  return (n/1073741824).toFixed(2)+' GiB'
+  if (n < 1024**4) return (n/1073741824).toFixed(2)+' GiB'
+  return (n/1024**4).toFixed(2)+' TiB'
 }
 
 let storageHost
-export function setStorageHost(call, scope) {
-  storageHost = typeof call === 'function' && /^[a-f0-9]{64}$/.test(scope) ? {call, scope} : undefined
+export function setStorageHost(call, scope, discover) {
+  storageHost = typeof call === 'function' && /^[a-f0-9]{64}$/.test(scope)
+    ? {call, scope, discover, label:'Linked library'} : undefined
   document.getElementById('media-storage')?.close()
 }
-const remoteSelected = () => setting('saveDestination') === 'remote'
+const destinationMode = () => setting('saveDestination') || 'auto'
+const remoteSelected = () => destinationMode() === 'remote'
 const emptyBlock = new Uint8Array(0)
+function currentHost(host) {
+  return !retired && host && (host.parent || host) === storageHost
+}
 async function remote(host, action, bytes = emptyBlock) {
-  if (retired || !host || host !== storageHost) throw Error('Storage disconnected')
+  if (!currentHost(host)) throw Error('Storage disconnected')
   const result = await host.call(JSON.stringify(action), bytes)
-  if (retired || host !== storageHost) throw Error('Storage changed')
+  if (!currentHost(host)) throw Error('Storage changed')
   if (typeof result === 'string') return JSON.parse(result)
   if (!(result instanceof Uint8Array) || result.length <= 28) throw Error('Incomplete block')
   return {iv:result.slice(0,12), data:result.slice(12).buffer}
+}
+
+// Only time out read-only discovery. Once a write starts it stays on that
+// exact grant. Never replay a partially consumed stream on another machine.
+async function within(deadline, read) {
+  let timer
+  try {
+    return await Promise.race([
+      read(),
+      new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, deadline - performance.now())) })
+    ])
+  } catch { return undefined }
+  finally { clearTimeout(timer) }
+}
+const GiB = 1024 ** 3
+async function automaticDestination(primary, bytes) {
+  if (!currentHost(primary)) return
+  const deadline = performance.now() + 3500
+  const local = within(deadline, () => navigator.storage?.estimate?.())
+  const offers = new Map()
+  function probe(host) {
+    offers.set(host.scope, {host, result:within(deadline, () => remote(host,{op:'capacity'}))})
+  }
+  probe(primary)
+  if (typeof primary.discover === 'function') {
+    const routes = await within(deadline, () => primary.discover())
+    if (!currentHost(primary)) return
+    for (const [scope, label, call] of routes || []) {
+      if (!/^[a-f0-9]{64}$/.test(scope) || typeof call !== 'function') continue
+      if (scope === primary.scope) primary.label = label
+      else if (!offers.has(scope)) probe({scope, label, call, parent:primary})
+    }
+  }
+  const space = await local
+  const localFree = Number.isFinite(space?.quota) && Number.isFinite(space?.usage)
+    ? Math.max(0, space.quota - space.usage) : null
+  // The linked store charges for the nonce and tag on each block plus the
+  // encrypted index. Use the protocol maximum for the index.
+  const need = bytes ? bytes + 28*Math.ceil(bytes/chunkSize) + 8192 : chunkSize + 28 + 8192
+  let best
+  for (const {host, result} of offers.values()) {
+    const view = await result
+    if (!currentHost(host) || view?.writable !== true ||
+        !Number.isSafeInteger(view.available) || view.available < need) continue
+    const free = view.available
+    const populated = view.populated === true
+    // Prefer a real media library over comparable empty storage. Avoid using
+    // a nearly full peer when the browser still has ample space.
+    if (localFree === null ? free < GiB :
+        free <= localFree && (!populated || free < GiB)) continue
+    const score = free * (populated ? 2 : 1)
+    if (!best || score > best.score) best = {host, free, score}
+  }
+  return best
+}
+function downloadPlan() {
+  return {primary:storageHost, mode:destinationMode(), pin:setting('saveHost'), key:profile()?.mediaKey}
+}
+function checkPlan(plan) {
+  if (retired || !available() || plan.key !== profile().mediaKey || plan.mode !== destinationMode() ||
+      (plan.mode !== 'local' && plan.primary !== storageHost) ||
+      (plan.mode === 'remote' && (!plan.primary || plan.pin !== plan.primary.scope || plan.pin !== setting('saveHost'))))
+    throw Error('Download destination changed')
+}
+function savedTo(label) {
+  const note = document.createElement('div')
+  note.className = 'media-copy'
+  note.setAttribute('role','status')
+  note.textContent = 'Saved to ' + label + ' · encrypted'
+  document.body.append(note)
+  setTimeout(() => note.remove(), 3500)
 }
 const packed = ({iv, data}) => {
   const block = new Uint8Array(12 + data.byteLength)
@@ -266,13 +343,13 @@ const packed = ({iv, data}) => {
   block.set(new Uint8Array(data),12)
   return block
 }
-async function saveCopy(entry, body, total, host = null) {
+async function saveCopy(entry, body, total, host = null, started = false) {
   if (!host && !requestedPersistence && navigator.storage?.persist) {
     requestedPersistence = true
     void navigator.storage.persist().catch(() => false)
   }
   const id = entry.row[0], reader = body.getReader()
-  const update = progress(host ? 'Saving to linked storage' : 'Saving on this device')
+  const update = progress(host ? 'Saving to ' + host.label : 'Saving on this device')
   const put = async (part, value) => {
     const block = await seal(id,part,value)
     if (host) await remote(host,{op:'append',id,part},packed(block))
@@ -281,7 +358,7 @@ async function saveCopy(entry, body, total, host = null) {
   let offset = 0, bytes = 0, part = 0
   const buffer = new Uint8Array(chunkSize)
   try {
-    if (host) await remote(host,{op:'start',id})
+    if (host) { if (!started) await remote(host,{op:'start',id}) }
     else await write('pending', id, Date.now())
     while (!retired) {
       const {value, done} = await reader.read()
@@ -381,7 +458,8 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', retire)
   window.bluefinLocalDownloads = {
     enabled() { return available() && setting('saveDestination') !== 'picker' },
-    async save(response, name) {
+    plan: downloadPlan,
+    async save(response, name, plan = downloadPlan()) {
       const ext = name.split('.').pop().toLowerCase()
       const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
       const format = [...types.values()].includes(mime) ? mime : types.get(ext)
@@ -392,18 +470,33 @@ if (typeof window !== 'undefined') {
       const id = crypto.randomUUID()
       const row = [id, name.replace(/\.[^.]+$/, ''), format.startsWith('audio/'), ext === 'm4b', id, format === 'text/plain']
       const entry = {row, mime:format}
-      const total = response.headers.has('content-encoding') ? 0 : Number(response.headers.get('content-length'))
-      if (remoteSelected()) {
-        const host = storageHost
-        if (!host || setting('saveHost') !== host.scope) {
-          await response.body.cancel()
-          throw Error('Choose an available destination in Storage')
+      const length = response.headers.has('content-encoding') ? 0 : Number(response.headers.get('content-length'))
+      const total = Number.isSafeInteger(length) && length > 0 ? length : 0
+      try {
+        checkPlan(plan)
+        let host
+        if (plan.mode === 'remote') host = plan.primary
+        if (plan.mode === 'auto') {
+          const choice = await automaticDestination(plan.primary, total)
+          checkPlan(plan)
+          host = choice?.host
+          if (host) {
+            // A grant can be withdrawn between discovery and Start. The body
+            // is still untouched, so an automatic save can stay in this browser.
+            try { await remote(host,{op:'start',id}) }
+            catch { checkPlan(plan); host = undefined }
+          }
         }
-        return saveCopy(entry,response.body,total,host)
+        await saveCopy(entry, response.body, total, host, !!host && plan.mode === 'auto')
+        if (!host) {
+          files.set(id, entry)
+          revision++
+        }
+        savedTo(host?.label || 'this browser')
+      } catch (error) {
+        await response.body.cancel().catch(() => {})
+        throw error
       }
-      await saveCopy(entry, response.body, total)
-      files.set(id, entry)
-      revision++
     }
   }
 }
@@ -558,7 +651,7 @@ function activityReport(panel, host, access, reload) {
   if (devices.length) add(panel,'small','Devices with the same passkey account may share storage. Their totals can overlap.')
 }
 
-function linkedSettings(dialog,destination,sections) {
+function linkedSettings(dialog,destination,sections,explainDestination) {
   const host = storageHost
   if (!host && !remoteSelected() && !sections) return
   const body = dialog.querySelector('.settings-body')
@@ -609,8 +702,10 @@ function linkedSettings(dialog,destination,sections) {
     downloads.replaceChildren()
     add(downloads,'h3','Linked storage')
     const description = add(downloads,'p',view.writable ?
-      size(view.used)+' of '+size(view.quota)+' used on the library.' :
+      (view.unlimited ? size(view.used)+' used · No Bluefin limit. The storage pool sets available space.' :
+        size(view.used)+' of '+size(view.quota)+' used on the library.') :
       'Read only for storage. This device can’t save downloads to the library.')
+    if (action.op !== 'status') void explainDestination()
     activityReport(sections?.activity,host,view.access,()=>run(reload))
     option.disabled = !view.writable || !available()
     if (view.writable && available() && remoteSelected() && setting('saveHost')!==host.scope) {
@@ -823,8 +918,15 @@ function linkedSettings(dialog,destination,sections) {
           await refresh()
         })
       }
-      if (start+8<view.items.length && epoch===generation && dialog.open) {
-        const next=button(downloads,'Show more copies',async()=>{ next.remove(); await more(start+8) })
+      if ((start+8<view.items.length || view.more) && epoch===generation && dialog.open) {
+        const next=button(downloads,'Show more copies',async()=>{
+          next.remove()
+          if (start+8 < view.items.length) return more(start+8)
+          const page = await remote(host,{op:'copies',after:view.items.at(-1).id})
+          view.items = page.items
+          view.more = page.more
+          await more(0)
+        })
       }
     }
     await more(0)
@@ -875,15 +977,39 @@ export function storageSettings() {
     '<form method="dialog"><button class="close">Done</button></form></header>'+
     '<p class="settings-feedback" role="alert"></p><div class="settings-body">'+
     '<section><h3>This browser</h3><p id="storage-status" role="status"></p>'+
-    '<div class="local-controls"><label><input role="switch" type="checkbox"> Keep encrypted copies of files I add</label>'+
-    '<label>Download media to <select><option value="local">This browser · encrypted</option>'+
+    '<div class="local-controls"><label>Download media to <select><option value="auto">Automatic · encrypted</option>'+
+    '<option value="local">This browser · encrypted</option>'+
     '<option value="picker">Choose a file each time · unencrypted</option></select></label>'+
+    '<small id="download-location" role="status"></small>'+
+    '<label><input role="switch" type="checkbox"> Keep local copies of files I add</label>'+
     '<small>Clearing website data removes browser copies. Keep your originals. A .bf backup saves only your profile.</small>'+
     '<button id="media-protect">Protect against automatic cleanup</button><ul></ul></div></section></div>'
   const connect = document.querySelector('#connect-dialog[open]')
   document.body.append(dialog)
   const status = dialog.querySelector('#storage-status'), protect = dialog.querySelector('#media-protect')
   const input = dialog.querySelector('input'), destination = dialog.querySelector('select')
+  const recommendation = dialog.querySelector('#download-location')
+  let refreshId = 0
+  async function explainDestination() {
+    const version = ++refreshId
+    if (destinationMode() !== 'auto') {
+      recommendation.textContent = ({local:'Downloads stay in this browser.',picker:'Files saved this way are not encrypted by Bluefin.',
+        remote:'Downloads only go to the library you selected.'})[destinationMode()] || ''
+      return
+    }
+    const primary = storageHost
+    recommendation.textContent = 'Checking available storage…'
+    const choice = await automaticDestination(primary, 0)
+    if (refreshId !== version || !dialog.open || storageHost !== primary) return
+    if (choice) {
+      const {host, free} = choice
+      recommendation.textContent = 'Preferred now · ' + host.label + ' · ' + size(free) + ' available. ' +
+        'Downloads stay private. If the library is full or offline, Bluefin uses this browser.' +
+        (host.parent ? ' Open ' + host.label + ' in Connect to manage its copies.' : '')
+    } else {
+      recommendation.textContent = 'This browser for now. Bluefin checks linked libraries for space and permission before each download.'
+    }
+  }
   const refresh = async () => {
     const [space, protectedStorage] = await Promise.all([
       navigator.storage?.estimate?.().catch(() => null), navigator.storage?.persisted?.().catch(() => false)])
@@ -894,14 +1020,15 @@ export function storageSettings() {
   if (available()) {
     input.checked = setting('keepMedia') !== 'false'
     input.onchange = () => remember('keepMedia', String(input.checked))
-    destination.options[1].disabled = !window.showSaveFilePicker
-    destination.value = window.bluefinLocalDownloads.enabled() ? 'local' : 'picker'
+    destination.querySelector('[value="picker"]').disabled = !window.showSaveFilePicker
+    destination.value = destinationMode()
     destination.onchange = () => {
       if (destination.value==='remote') {
         if (!storageHost || destination.selectedOptions[0]?.disabled) return
         remember('saveHost',storageHost.scope)
       }
       remember('saveDestination', destination.value)
+      void explainDestination()
     }
     protect.onclick = async () => {
       const ok = await navigator.storage.persist().catch(() => false)
@@ -934,7 +1061,8 @@ export function storageSettings() {
   }
   const sections = connect && connectSettings(dialog,connect)
   showSettings(dialog)
-  linkedSettings(dialog,destination,sections)
+  linkedSettings(dialog,destination,sections,explainDestination)
+  if (available()) void explainDestination()
   return new Promise(resolve => {
     dialog.onclose = () => { dialog.remove(); resolve(localRows()) }
   })

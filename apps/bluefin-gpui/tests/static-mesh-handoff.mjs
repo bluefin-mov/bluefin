@@ -32,7 +32,8 @@ reader.prepareZXingModule({ overrides: {
 } })
 
 const env = process.env
-const bridge = env.BLUEFIN_TEST_AUTO_NETWORK === '1'
+const automaticStorage = env.BLUEFIN_TEST_AUTOMATIC_STORAGE === '1'
+const bridge = automaticStorage || env.BLUEFIN_TEST_AUTO_NETWORK === '1'
 // With BLUEFIN_TEST_AUTO_NETWORK=1, exercise the passkey owner's actual
 // introduced grant, including a container that requires a browser transcode.
 const ownerPlayback = bridge && env.BLUEFIN_TEST_OWNER_PLAYBACK === '1'
@@ -119,7 +120,7 @@ async function startFixture() {
     ...(selected ? { BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT:selected,
       BLUEFIN_LOCAL_CONNECT_SOCKET:join(root, 'identity/control.sock') } : {}),
     ...(ownerPlayback ? {BLUEFIN_OWNER_PLAYBACK:'1'} : {}),
-    ...(env.BLUEFIN_TEST_STORAGE || ownerPlayback ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
+    ...(env.BLUEFIN_TEST_STORAGE || automaticStorage || ownerPlayback ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
     PATH: env.PATH, TMPDIR: root, FERROFIN_BIND_ADDR: '127.0.0.1', FERROFIN_PORT: String(port),
     FERROFIN_DATA_DIR: join(root, 'data'), FERROFIN_CONFIG_DIR: join(root, 'config'),
     FERROFIN_CACHE_DIR: join(root, 'cache'), FERROFIN_WEB_DIR: join(root, 'web'),
@@ -337,6 +338,9 @@ async function receive(name, code, count, issuer) {
       await restore(page,'A before library access',0)
     }
     assert.equal((await owner({action:'autoShareLibrary',enabled:true})).autoShareLibrary,true)
+    if (automaticStorage) {
+      assert.equal((await owner({action:'directResources',enabled:false})).directResources,false)
+    }
     console.log('Enabled automatic sharing after pairing, without issuing a new invitation')
   }
   if (name === 'B' && earlyReload) {
@@ -487,7 +491,11 @@ async function verifyMedia(page, name, play = false) {
       .filter(entry => new URL(entry.name).pathname === '/mesh-policy.json').length), 0)
     console.log('Twelve overlapping account reads plus playback range succeeded. No relay policy requests.')
   }
-  assert.deepEqual(result, { name: bridge ? 'Library viewer' : user, status: 206, bytes: expected })
+  // Handoffs use a fresh personal viewer even though the library ID stays pinned.
+  if (bridge) assert.match(result.name, /^Viewer-[0-9a-f]{32}$/)
+  else assert.equal(result.name, user)
+  assert.equal(result.status,206)
+  assert.deepEqual(result.bytes,expected)
   console.log(name, 'verified account, fixture movie and 64 exact media bytes')
   if (play) console.log(name, 'decoded more than a second of video without either issuing browser')
 }
@@ -671,6 +679,48 @@ async function storageTest(b,c) {
   console.log('Verified pinned owner, grant and withdrawal, encrypted two-block download, restore and deletion')
 }
 
+// In this fixture the server owns the library, the first browser has a
+// direct grant, and the second browser gets the library through that browser.
+async function automaticStorageTest(direct) {
+  stage = 'Private download destination after direct approval'
+  await until(()=>!!db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n)
+  const {account} = db.prepare('SELECT UserId account FROM BluefinMeshSessions LIMIT 1').get()
+  writeFileSync(join(root,'data/policy.json'),JSON.stringify({
+    account,verifier:'5'.repeat(64),quota:'unlimited'
+  }),{mode:0o600})
+  const records = () => readdirSync(join(root,'data'),{withFileTypes:true})
+    .filter(d=>d.isDirectory() && /^[0-9a-f]{64}$/.test(d.name))
+    .flatMap(d=>readdirSync(join(root,'data',d.name)).filter(f=>f.endsWith('.data'))
+      .map(f=>join(root,'data',d.name,f)))
+  const save = page=>page.evaluate(async()=>{
+    Object.defineProperty(navigator.storage,'estimate',{
+      configurable:true,value:async()=>({quota:10000000,usage:0})
+    })
+    const sample = new Uint8Array(1048651).fill(90)
+    await window.bluefinLocalDownloads.save(new Response(sample,{
+      headers:{'content-type':'text/plain','content-length':String(sample.length)}
+    }),'encrypted fixture.txt')
+  })
+  await save(direct)
+  assert.equal(records().length,0)
+  assert.equal((await owner({action:'directResources',enabled:true})).directResources,true)
+  await save(direct)
+  assert.equal(records().length,1)
+  const bytes = readFileSync(records()[0])
+  assert.equal(bytes.length,1048651+56)
+  assert(!bytes.includes(Buffer.alloc(256,90)))
+  assert(!readFileSync(records()[0].replace('.data','.index')).includes(Buffer.from('encrypted fixture')))
+  console.log('Direct grant saved two encrypted blocks on the test server')
+  const introduced = await receive('B', await issue(direct, 'A'), 2, direct)
+  stage = 'Read-only introduction and direct grant revocation'
+  await save(introduced)
+  assert.equal(records().length,1)
+  assert.equal((await owner({action:'directResources',enabled:false})).directResources,false)
+  await save(direct)
+  assert.equal(records().length,1)
+  console.log('An introduction and a revoked storage grant both kept downloads in the browser')
+}
+
 const root = mkdtempSync(join(bridge ? '/tmp' : tmpdir(), 'bluefin-handoff-'))
 try {
   const first = await startFixture()
@@ -698,7 +748,11 @@ try {
     assert(await a.evaluate(async () => (await platform.recentMeshHome('0'.repeat(64))) === undefined))
     console.log('Protected Home metadata saved. Different account scope returned no rows.')
   }
-  if (env.BLUEFIN_TEST_LIBRARY_PLAYBACK === '1' || ownerPlayback) {
+  if (automaticStorage) {
+    await automaticStorageTest(a)
+    assert.deepEqual(failures, [])
+    clearTimeout(timer)
+  } else if (env.BLUEFIN_TEST_LIBRARY_PLAYBACK === '1' || ownerPlayback) {
     let viewer = a
     if (ownerPlayback) {
       viewer = await receive('B', await issue(a,'A'), 2, a)
