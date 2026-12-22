@@ -139,6 +139,8 @@ enum Op {
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     BrowserStorage,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    ConnectSettings,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
     LibraryCards,
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     RequestWebsite,
@@ -153,6 +155,8 @@ enum Op {
 // A glyph identifies the setting. The trailing control indicates what a tap does.
 fn setting_icon(op: Option<&Op>) -> gpui::Svg {
     let path = match op {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Some(Op::ConnectSettings) => return connect_icon(),
         Some(Op::Pair) => return connect_icon(),
         Some(Op::Sources | Op::PublicSources) => return nav_icon(Shelf::Sources),
         Some(Op::Discovery) => return nav_icon(Shelf::Search),
@@ -175,7 +179,11 @@ fn setting_icon(op: Option<&Op>) -> gpui::Svg {
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         Some(Op::LibraryCards) => "M3 5h18v14H3zM3 10h18M7 15h4",
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
-        Some(Op::AddFiles | Op::BrowserStorage | Op::RequestWebsite) => "M5 3h10l4 4v14H5zM12 10v7m-3.5-3.5h7",
+        Some(Op::BrowserStorage) => "M3 15 6 5h12l3 10m-18 0h18v5H3zM7 17.5h2",
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Some(Op::RequestWebsite) => "M14 4h6v6M20 4l-9 9M10 5H4v15h15v-6",
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        Some(Op::AddFiles) => "M5 3h10l4 4v14H5zM12 10v7m-3.5-3.5h7",
         Some(Op::SignOut) => "M10 4H4v16h6M9 12h12m-4-4 4 4-4 4",
         _ => "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM4 21a8 6 0 0 1 16 0",
     };
@@ -622,11 +630,9 @@ impl Settings {
             Page::Rooms => {
                 for mode in RoomMode::MODES {
                     let detail = match mode {
-                        RoomMode::Auto => {
-                            "Use the native player on slow connections or less powerful devices."
-                        }
-                        RoomMode::On => "Use rooms even on slower devices and connections.",
-                        RoomMode::Off => "Open directly in the native player.",
+                        RoomMode::Auto => "Skip rooms on slower devices or connections.",
+                        RoomMode::On => "Use rooms even on slower devices.",
+                        RoomMode::Off => "Go straight to the video.",
                     };
                     let mut option = Row::action(mode.label(), detail, Op::SelectRooms(mode));
                     if rooms == mode {
@@ -635,11 +641,25 @@ impl Settings {
                     rows.push(option);
                 }
                 #[cfg(target_family="wasm")]
-                rows.push(Row::action(if crate::space::start_on_home(){"Bluefin on TV  ✓"}else{"Bluefin on TV"},
-                    "Open Bluefin when you turn the virtual TV back on. Playback starts with the video.",Op::TvHome));
+                rows.push(Row::action(
+                    if crate::space::start_on_home() {
+                        "Bluefin on TV  ✓"
+                    } else {
+                        "Bluefin on TV"
+                    },
+                    "Show Bluefin when you turn the virtual TV back on.",
+                    Op::TvHome,
+                ));
             }
             Page::Overview => {
-                rows.push(Row::action("bluefin Connect", "Link a device", Op::Pair));
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                rows.push(Row::action(
+                    "Bluefin Connect",
+                    "Access, activity and storage",
+                    Op::ConnectSettings,
+                ));
+                #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+                rows.push(Row::action("Bluefin Connect", "Link a device", Op::Pair));
                 rows.push(Row::action(
                     "Sources",
                     "Libraries, search and live TV",
@@ -647,7 +667,9 @@ impl Settings {
                 ));
                 rows.push(Row::action(
                     "Server settings",
-                    if connected && self.admin {
+                    if !connected {
+                        "Connect a library to get started"
+                    } else if self.admin {
                         "Manage your library and dashboard"
                     } else {
                         "Administrator access required"
@@ -679,14 +701,14 @@ impl Settings {
                 {
                     rows.push(Row::action(
                         "Install & desktop",
-                        "Get the desktop player or install the web app",
+                        "Install the app or desktop player",
                         Op::InstallBrowser,
                     ));
                 }
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
-                    "Lock bluefin",
-                    "Require your passkey to reopen this profile",
+                    "Lock Bluefin",
+                    "Return to the welcome screen",
                     Op::LockBrowser,
                 ));
                 #[cfg(target_family = "wasm")]
@@ -708,24 +730,18 @@ impl Settings {
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
                     "Add media from this device",
-                    "Choose audio, video or a plain text book",
+                    "Audio, video or plain text books",
                     Op::AddFiles,
                 ));
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
                     "Storage",
-                    "Local copies, downloads and space",
+                    "Copies and download location",
                     Op::BrowserStorage,
                 ));
-                #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 rows.push(Row::action(
-                    "Request website",
-                    "Open matching movies and shows on your own service",
-                    Op::RequestWebsite,
-                ));
-                rows.push(Row::action(
-                    "bluefin Connect",
-                    "Link another device",
+                    "Bluefin Connect",
+                    "Link a device or open a library",
                     Op::Pair,
                 ));
                 if self.local && !self.active_local && !connected {
@@ -750,13 +766,23 @@ impl Settings {
                     } else {
                         "Public libraries and live TV"
                     },
-                    "Manage",
+                    "Choose collections and channels",
                     Op::PublicSources,
                 ));
                 rows.push(Row::action(
                     "Search & requests",
-                    if cfg!(all(target_family = "wasm", feature = "static-site")) { "Connected services" } else { "Seerr & automation" },
+                    if cfg!(all(target_family = "wasm", feature = "static-site")) {
+                        "Check access on your library"
+                    } else {
+                        "Seerr & automation"
+                    },
                     Op::Discovery,
+                ));
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                rows.push(Row::action(
+                    "Request website",
+                    "Open titles on an external site",
+                    Op::RequestWebsite,
                 ));
                 if !pairing::native_handoff() {
                     rows.push(Row::action(
@@ -979,7 +1005,7 @@ impl Settings {
                 ));
                 rows.push(Row::action("Media type", TYPES[self.kind].0, Op::CycleType));
                 rows.push(Row::action(
-                    "Folder on this bluefin instance",
+                    "Folder path on the server",
                     &self.path,
                     Op::Edit(Field::Path),
                 ));
@@ -1064,6 +1090,22 @@ impl Settings {
                     }
                 }
             }
+        }
+        // Attach headings to the existing rows so a remote or keyboard still
+        // navigates the same controls and scrolls each heading with its row.
+        let mut app_section = Some("App & account");
+        for row in &mut rows {
+            row.section = match (self.page, &row.op) {
+                (Page::Overview, Some(Op::Rooms)) => Some("Appearance & playback"),
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                (Page::Overview, Some(Op::InstallBrowser | Op::LockBrowser)) => app_section.take(),
+                (Page::Overview, Some(Op::SignOut)) => app_section.take(),
+                #[cfg(all(target_family = "wasm", feature = "static-site"))]
+                (Page::Sources, Some(Op::AddFiles)) => Some("This browser"),
+                (Page::Sources, Some(Op::Pair)) => Some("Libraries & devices"),
+                (Page::Sources, Some(Op::Discovery)) => Some("Services & sign-in"),
+                _ => row.section,
+            };
         }
         rows
     }
@@ -1628,6 +1670,18 @@ impl Bluefin {
                 model.plex_label.clear();
                 model.page = Page::Sources;
                 self.selected = 1;
+            }
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Op::ConnectSettings => {
+                if pairing::handoff() {
+                    return;
+                }
+                web_pair::manageConnect();
+                model.page = Page::Pair;
+                self.selected = 1;
+                self.scroll = ScrollHandle::new();
+                #[cfg(not(test))]
+                model.pairing.open();
             }
             Op::Pair => {
                 if pairing::handoff() {
@@ -2201,8 +2255,26 @@ impl Bluefin {
                 }
             }
         }
+        // Constrain help and status text to the content column. A flex row
+        // with an icon can give a long message its intrinsic width on phones.
+        let message = || {
+            div()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .max_w_full()
+                .text_sm()
+                .line_height(px(20.))
+        };
         if self.settings.page == Page::Plex {
-            page=page.child(div().text_sm().child("Approve access on Plex, then choose your library. Titles appear in bluefin for this session and play in Plex Web."));
+            let text = if !self.settings.plex_label.is_empty() {
+                "Plex is linked for this session. Titles play in Plex Web."
+            } else if !self.settings.servers.is_empty() {
+                "Choose a Plex server for this session. Titles play in Plex Web."
+            } else {
+                "Approve the PIN on Plex, then choose your server."
+            };
+            page = page.child(message().child(text));
             if self.settings.pin.is_some() {
                 page = page.child(
                     self.button("plex-link", "Open plex.tv/link ↗", ink)
@@ -2215,28 +2287,17 @@ impl Bluefin {
                 if self.settings.setup {
                     "Choose a username and password for the first administrator."
                 } else {
-                    "Sign in to see your media and resume where you left off."
+                    "Sign in to see your media and resume playback."
                 }
+            } else if self.settings.local_login {
+                "Checking this server…"
             } else {
-                "Enter the HTTPS address of your Jellyfin or compatible library."
+                "Enter your library’s HTTPS address."
             };
-            page = page.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .pb_2()
-                    .child(nav_icon(Shelf::Series).size(px(30.)).text_color(rgb(ink)))
-                    .child(div().flex_1().text_sm().child(text)),
-            );
+            page = page.child(message().child(text));
         }
         if !self.settings.note.is_empty() {
-            page = page.child(
-                div()
-                    .flex_none()
-                    .text_sm()
-                    .child(self.settings.note.clone()),
-            )
+            page = page.child(message().child(self.settings.note.clone()));
         }
         if self.settings.job.is_some() {
             page = page.child(div().child("Working…"))
@@ -2254,7 +2315,8 @@ impl Bluefin {
         {
             let field =
                 matches!(&row.op,Some(Op::Edit(k)) if self.settings.field.as_ref()==Some(k));
-            let active = i == self.selected
+            let active = row.op.is_some()
+                && i == self.selected
                 && !self.in_menu
                 && (self.television
                     || field
@@ -2274,8 +2336,12 @@ impl Bluefin {
             let overview = self.settings.page == Page::Overview;
             let hub = overview
                 || self.settings.page == Page::Sources && !matches!(&row.op, Some(Op::Back));
-            let switch = matches!(&row.op, Some(Op::ToggleGlass | Op::ToggleNav));
             let option = matches!(&row.op, Some(Op::SelectRooms(_)));
+            let stacked = hub
+                || option
+                || (stage.width < 520.
+                    && (field || (!row.value.is_empty() && row.value != "›")));
+            let switch = matches!(&row.op, Some(Op::ToggleGlass | Op::ToggleNav));
             let badge = hub.then(|| setting_icon(row.op.as_ref()));
             let front = if active && !self.preferences.glass {
                 NAVY
@@ -2288,10 +2354,10 @@ impl Bluefin {
                 .relative()
                 .flex()
                 .flex_none()
-                .when(!hub && !option, |d| {
+                .when(!stacked, |d| {
                     d.items_center().flex_wrap().justify_between().gap_2()
                 })
-                .when(hub || option, |d| {
+                .when(stacked, |d| {
                     d.flex_col()
                         .items_start()
                         .justify_center()
@@ -2305,6 +2371,9 @@ impl Bluefin {
                     d.pl(px(62.))
                         .pr(px(if switch { 76. } else { 42. }))
                         .py(px(10.))
+                        .when(stage.width < 520. && !self.television, |d| {
+                            d.min_h(px(58.)).py(px(6.)).gap(px(3.))
+                        })
                 })
                 .when(!self.preferences.glass, |d| {
                     d.bg(rgba((ink << 8) | if back { 0 } else { 17 })).when(
@@ -2322,9 +2391,8 @@ impl Bluefin {
                 .child(
                     div()
                         .relative()
-                        .when(scroll.is_some() || hub || option, |d| {
-                            d.min_w_0().max_w_full()
-                        })
+                        .min_w_0()
+                        .max_w_full()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(row.label),
                 );
@@ -2336,9 +2404,9 @@ impl Bluefin {
                     .child(
                         div()
                             .relative()
-                            .when(scroll.is_some(), |d| {
-                                d.min_w_0().max_w_full().overflow_hidden()
-                            })
+                            .min_w_0()
+                            .max_w_full()
+                            .overflow_hidden()
                             .child(format!("{value}|")),
                     )
                     .child(
@@ -2360,11 +2428,10 @@ impl Bluefin {
                 cell = cell.child(
                     div()
                         .relative()
-                        .when(scroll.is_some() || hub || option, |d| {
-                            d.min_w_0().max_w_full()
-                        })
+                        .min_w_0()
+                        .max_w_full()
                         .text_sm()
-                        .when((hub || option) && !active, |d| {
+                        .when(stacked && !active, |d| {
                             d.text_color(rgb(material::secondary(ink)))
                                 .line_height(px(18.))
                         })

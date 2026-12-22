@@ -457,6 +457,27 @@ try {
       }
     })
     assert(glide >= 2, 'Coalesced swipe lost momentum on release')
+    // Check both GPUI canvas entry points, including a fresh account with
+    // no selected server. Done should return to the screen that opened it.
+    const management = page.locator('#media-storage[open]')
+    const accessTab = management.getByRole('button',{name:'Access',exact:true})
+    const done = management.getByRole('button',{name:'Done',exact:true})
+    await page.touchscreen.tap(347,29)
+    await page.locator('#pair-storage').waitFor({timeout:7000})
+    await capture('connect')
+    await page.locator('#pair-storage').tap({timeout:7000})
+    await accessTab.waitFor({timeout:7000})
+    assert.equal(await page.locator('#connect-dialog').evaluate(el=>getComputedStyle(el).visibility),'hidden')
+    await capture('connect-access')
+    await done.tap()
+    await page.locator('#pair-close').tap()
+    await page.locator('#connect-dialog').waitFor({state:'hidden'})
+    await page.waitForTimeout(650)
+    await capture('settings')
+    await page.touchscreen.tap(114,164)
+    await accessTab.waitFor({timeout:7000})
+    await done.tap()
+    await page.locator('#connect-dialog').waitFor({state:'hidden',timeout:7000})
     // A second browser profile with the same discoverable credential creates
     // fresh encrypted local state, without registering another passkey.
     const first = await page.evaluate(() => {

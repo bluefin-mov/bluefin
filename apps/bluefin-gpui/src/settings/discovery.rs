@@ -214,11 +214,21 @@ impl Panel {
     }
 
     pub(super) fn rows(&self, rows: &mut Vec<Row>) {
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let website = || Row::action(
+            "Request website",
+            "Open titles on an external site",
+            Op::RequestWebsite,
+        );
         if matches!(self.owner, Owner::Guest) {
-            rows.push(Row::text("Connected catalog", "Sign in to check access"));
+            rows.push(Row::text("Catalog access", "Connect a library to check access"));
             rows.push(Row::text(
-                "Requests",
-                if cfg!(all(target_family = "wasm", feature = "static-site")) { "Link a library with a request service" } else { "Connect a library with Seerr enabled" },
+                "In-app requests",
+                if cfg!(all(target_family = "wasm", feature = "static-site")) {
+                    "Your library needs a request service. A request website opens separately."
+                } else {
+                    "Connect a library with Seerr enabled"
+                },
             ));
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             rows.push(Row::action(
@@ -229,7 +239,9 @@ impl Panel {
             if !pairing::native_handoff() && instance::origin().is_some() {
                 rows.push(Row::action("Sign in to this server", "", Op::LocalLogin));
             }
-            rows.push(Row::action("bluefin Connect", "Link a library", Op::Pair));
+            rows.push(Row::action("Bluefin Connect", "Link a library", Op::Pair));
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            rows.push(website());
             return;
         }
         if self.pending.is_some() {
@@ -249,6 +261,8 @@ impl Panel {
         }
         rows.push(Row::text("Your catalog access", self.access.label()));
         rows.push(Row::action("Refresh access", "", Op::Discovery));
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        rows.push(website());
         rows.push(Row::text(
             "Only request media you’re authorized to obtain.",
             "",
@@ -284,7 +298,8 @@ impl Panel {
                 Op::Connection(Action::Dashboard),
             ));
         } else {
-            rows.push(Row::text(if cfg!(all(target_family = "wasm", feature = "static-site")) { "Manage the service on your linked library, or add a request website in Sources." } else { "Set up Seerr on Bluefin desktop or the library’s web dashboard. Sign in as an administrator and open Search & requests." }, ""));
+            #[cfg(not(all(target_family = "wasm", feature = "static-site")))]
+            rows.push(Row::text("Set up Seerr on Bluefin desktop or the library’s web dashboard. Sign in as an administrator and open Search & requests.", ""));
         }
     }
 }

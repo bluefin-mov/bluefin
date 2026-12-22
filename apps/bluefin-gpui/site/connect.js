@@ -84,7 +84,7 @@ async function copy(field) {
     if (version === sequence) note(field === get('link') ? 'Invitation link copied.' : 'Code copied.')
   } catch {
     if (version !== sequence) return
-    if (field === get('link')) dialog.querySelector('details').open = true
+    if (field === get('link')) get('advanced').open = true
     select(field)
     note('Selected. Use Copy in the selection menu.')
   }
@@ -235,6 +235,39 @@ function resetPanel() {
   get('body').scrollTop = 0
 }
 
+let manageOnOpen = false
+let settingsPanel
+export function manageConnect() { manageOnOpen = true }
+
+function browserLinks(count) {
+  return count+(count === 1 ? ' link' : ' links')+' on this browser'
+}
+function sharingNote(next) {
+  if (!next.selectedLibrary) return ''
+  return next.automatic ? 'Bluefin offers '+next.selectedLibrary+' to eligible linked devices. Turning this off keeps existing access.' :
+    'Choose which devices can use '+next.selectedLibrary+'. Turning this on also offers it to eligible devices already linked.'
+}
+
+function updateNetworkPanel(next) {
+  if (!settingsPanel?.isConnected || !next) return
+  const list = settingsPanel.querySelector('.network-list')
+  const peers = next.devices || []
+  const links = settingsPanel.querySelector('.network-links')
+  links.hidden = !peers.length && !next.selectedLibrary && !next.error && !next.retrying
+  links.querySelector('summary').textContent = peers.length ? browserLinks(peers.length) : 'Sharing on this browser'
+  links.querySelector('p').textContent = next.error ? next.message : next.retrying ? 'Reconnecting to your library…' :
+    [next.recent ? next.recent+' contacted recently' : peers.length ? 'No recent contact' : '',
+      next.reachable ? next.reachable+' reachable through other devices' : ''].filter(Boolean).join(' · ')
+  links.querySelector('small').textContent = sharingNote(next)
+  if (JSON.stringify(peers) !== JSON.stringify(state?.devices) || !list.childNodes.length) {
+    list.replaceChildren(...peers.map(deviceRow))
+    if (!peers.length) list.textContent = 'No devices linked here yet.'
+  }
+  const automatic = settingsPanel.querySelector('input')
+  automatic.checked = !!next.automatic
+  automatic.parentElement.hidden = !next.selectedLibrary
+}
+
 export function installConnect(action, format) {
   pastedLocator = format
   send = action
@@ -243,9 +276,15 @@ export function installConnect(action, format) {
   dialog.setAttribute('aria-labelledby', 'pair-title')
   // Constant markup only. Peer data is written via textContent or value.
   dialog.innerHTML = `
-    <header><h2 id="pair-title" tabindex="-1">bluefin Connect</h2><button id="pair-close" aria-label="Close Connect">${icon('close')}</button></header>
+    <header><h2 id="pair-title" tabindex="-1" autofocus>Bluefin Connect</h2><button id="pair-close" aria-label="Close Connect">${icon('close')}</button></header>
     <div id="pair-body">
-    <p role="status" id="pair-message"></p>
+    <div id="pair-status">
+      <p role="status" id="pair-message"></p>
+      <p class="small" id="pair-network" hidden></p>
+      <p class="small" id="pair-passkey" role="status" hidden></p>
+      <button id="pair-find" hidden>Check for shared libraries</button>
+      <button id="pair-storage" hidden>Connect settings</button>
+    </div>
     <div id="pair-main">
       <div id="pair-success" hidden>
         <p id="pair-linked-info"></p>
@@ -253,31 +292,16 @@ export function installConnect(action, format) {
         <button id="pair-install" hidden>Install Bluefin</button>
         <button id="pair-another">Link another device</button>
       </div>
-      <p class="small" id="pair-network" hidden></p>
-      <p class="small" id="pair-passkey" role="status" hidden></p>
-      <button id="pair-find" hidden>Check for shared libraries</button>
-      <div id="pair-policy" hidden>
-        <label class="expiry" for="pair-auto">Share library automatically
-          <span class="choice"><select id="pair-auto"><option value="off">Ask each time</option><option value="on">On</option></select></span>
-        </label>
-        <p class="small" id="pair-audience"></p>
-        <details><summary>What can linked devices use?</summary>
-          <p>Device only connects without offering a library. Share libraries lets you offer access. The library owner decides whether direct links can request media or use recording and conversion services.</p>
-          <p>On updated libraries, introductions give read-only access while the original link stays authorized. A relay carries encrypted traffic. Forwarding a connection never grants storage access.</p>
-          <p>Files saved in this browser stay here. Manage copies and downloads in Settings → Sources → Storage.</p>
-        </details>
-      </div>
       <div id="pair-libraries"></div>
-      <section id="pair-devices" aria-label="Linked devices" hidden></section>
-      <label class="expiry" for="pair-scope" id="pair-scope-row">Access
-        <span class="choice"><select id="pair-scope">
-          <option value="libraries">Share libraries</option>
-          <option value="device">Device only</option>
-        </select></span>
-      </label>
       <div id="pair-start">
-        <button id="pair-show"><span id="pair-fin"></span>Invite a device</button>
-        <p class="small">Share a private, single-use link or code.</p>
+        <h3>Link a device</h3>
+        <label class="expiry" for="pair-scope" id="pair-scope-row">Invitation access
+          <span class="choice"><select id="pair-scope">
+            <option value="libraries">Share libraries</option>
+            <option value="device">Device only</option>
+          </select></span>
+        </label>
+
         <label class="expiry" for="pair-expiry">Expires in
           <span class="choice"><select id="pair-expiry">
             <option value="30">30 seconds</option><option value="300">5 minutes</option>
@@ -289,10 +313,13 @@ export function installConnect(action, format) {
           <input id="pair-length" type="number" inputmode="numeric" min="1" max="86400" step="1" value="15" aria-label="Duration">
           <span class="choice"><select aria-label="Time unit" id="pair-unit"><option value="1">Seconds</option><option value="60" selected>Minutes</option><option value="3600">Hours</option></select></span>
         </div>
+        <button id="pair-show"><span id="pair-fin"></span>Invite a device</button>
+        <p class="small">Create a private, single-use link or QR code.</p>
         <div class="split">or</div>
       </div>
       <div id="pair-receive">
-        <label for="pair-entry">Connection code or pasted link</label>
+        <h3>Join with a code</h3>
+        <label for="pair-entry">Connection code or invitation link</label>
         <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="XXX-XXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-paste">Paste</button></div>
         <button id="pair-submit" class="primary" hidden>Connect</button>
         <input id="pair-image" type="file" accept="image/png,image/jpeg,image/heic,image/heif,image/webp,text/plain,.txt" hidden>
@@ -300,7 +327,7 @@ export function installConnect(action, format) {
         <input id="pair-photo" type="file" accept="image/*" capture="environment" hidden>
         <button id="pair-camera" hidden>Take a QR photo</button>
         <button id="pair-import">${icon('file')}Open QR image or invitation file</button>
-        <p class="small">Choose or drop a file. It stays on this device.</p>
+        <p class="small">QR images and files are read on this device.</p>
       </div>
       <div id="pair-ready" hidden>
         <p id="pair-review"></p>
@@ -325,7 +352,7 @@ export function installConnect(action, format) {
           <button id="pair-send-code" hidden>Share code</button>
           <button id="pair-send-qr" hidden>Share QR</button>
         </div>
-        <details><summary>Private link and legacy code</summary>
+        <details id="pair-advanced"><summary>Private link and legacy code</summary>
           <a id="pair-save-link" download="bluefin-invitation.txt">Save invitation file</a>
           <button id="pair-copy-link">${icon('link')}Copy link</button>
           <label for="pair-link">Private invitation link</label><input readonly id="pair-link" spellcheck="false">
@@ -344,6 +371,18 @@ export function installConnect(action, format) {
       <button id="pair-refresh" hidden>Check connection</button>
       <p id="pair-check-result" role="status"></p>
 
+      <section id="pair-devices" aria-label="Linked devices" hidden></section>
+      <div id="pair-policy" hidden>
+        <h3>Library sharing</h3>
+        <label class="expiry" for="pair-auto">Share automatically
+          <span class="choice"><select id="pair-auto"><option value="off">Off</option><option value="on">On</option></select></span>
+        </label>
+        <p class="small" id="pair-audience"></p>
+        <details><summary>How sharing works</summary>
+          <p>Device only links the devices without offering a library. Share libraries lets you offer access. The owner controls playback, storage, requests and conversion.</p>
+          <p>When allowed, recipients can pass on read-only access. Each link must stay authorized. Files saved in this browser stay here.</p>
+        </details>
+      </div>
       <details id="pair-recovery" hidden>
         <summary>Profile recovery</summary>
         <p class="small">Save settings, progress and linked device identity. Keep the latest file private. Use it with the original passkey after losing this profile. To add another device, send an invitation instead.</p>
@@ -362,7 +401,7 @@ export function installConnect(action, format) {
     </div>`
   document.body.append(dialog)
   dialog.addEventListener('focusin', () => requestAnimationFrame(revealField))
-  dialog.querySelector('details').addEventListener('toggle', event => {
+  get('advanced').addEventListener('toggle', event => {
     if (!event.target.open) return
     const body = get('body')
     const summary = event.target.querySelector('summary')
@@ -377,10 +416,32 @@ export function installConnect(action, format) {
     linked = false
     visible('success',false)
     visible('start',true)
+    visible('scope-row',!!state?.libraries?.length)
     visible('receive',true)
     text('message','')
     resetPanel()
     get('show').focus({preventScroll:true})
+  })
+  on('storage', () => send('storage'))
+  dialog.addEventListener('bluefin-connect-panel', event => {
+    settingsPanel = event.detail
+    const automatic = settingsPanel.querySelector('input')
+    automatic.onchange = () => {
+      get('auto').value = automatic.checked ? 'on' : 'off'
+      get('auto').dispatchEvent(new Event('change'))
+    }
+    settingsPanel.querySelector('.add-device').onclick = () => {
+      manageOnOpen = false
+      settingsPanel.closest('dialog').close()
+      if (!get('success').hidden) get('another').click()
+      else get('show').focus()
+    }
+    settingsPanel.closest('dialog').addEventListener('close',() => {
+      settingsPanel = undefined
+      if (manageOnOpen && dialog.open) send('close')
+      manageOnOpen = false
+    },{once:true})
+    updateNetworkPanel(state)
   })
   get('find').onclick = () => {
     send('findLibrary')
@@ -454,7 +515,7 @@ export function installConnect(action, format) {
   on('long-copy', () => copy(get('long')))
   on('copy', () => get('copy-link').click())
   on('copy-link', () => {
-    if (!navigator.clipboard?.writeText) dialog.querySelector('details').open = true
+    if (!navigator.clipboard?.writeText) get('advanced').open = true
     copy(get('link'))
   })
   on('paste', paste)
@@ -605,7 +666,7 @@ export function clearInvitation() {
   get('qr').removeAttribute('src')
   get('save').removeAttribute('href')
   for (const id of ['link','code','long']) get(id).value = ''
-  dialog.querySelector('details').open = false
+  get('advanced').open = false
   visible('share', false)
   if (review?.issuer) finishReview(false)
   note()
@@ -619,6 +680,7 @@ function finishReview(approved) {
   text('digits','')
   visible('match',false)
   visible('main',true)
+  visible('status',true)
   current.resolve(approved && dialog.open && !document.hidden && Date.now() < current.until)
   note(approved ? 'Waiting for the other device…' : 'Request declined.')
 }
@@ -628,6 +690,7 @@ export function confirmMatch(digits,issuer) {
   return new Promise(resolve => {
     review = {resolve,issuer,until:Date.now()+21000,timer:setTimeout(()=>finishReview(false),21000)}
     visible('main',false)
+    visible('status',false)
     visible('match',true)
     note()
     text('digits',digits)
@@ -637,6 +700,8 @@ export function confirmMatch(digits,issuer) {
 }
 
 export function closeConnect() {
+  manageOnOpen = false
+  settingsPanel?.closest('dialog')?.close()
   nearbyDevice?.gatt?.disconnect()
   if (!dialog) return
   edit++
@@ -663,6 +728,7 @@ export function closeConnect() {
 // No endpoint IDs, credentials or share codes are included in this view.
 function deviceRow(device) {
   const row = document.createElement('article')
+  row.className = 'peer'
   const actions = document.createElement('div')
   const element = (tag, value) => {
     const node = document.createElement(tag)
@@ -672,6 +738,7 @@ function deviceRow(device) {
   const button = (title, click) => {
     const b = element('button', title)
     b.onclick = click
+    if (/^(Remove|Confirm withdrawal|Confirm removal)/.test(title)) b.className = 'danger'
     return b
   }
   const change = (kind, title) => {
@@ -737,32 +804,30 @@ export function updateConnect(raw) {
     next.devices?.some(d => d.access?.some(a => a.grant)) ? 'Share a library with this device? Choose Share below or select Done to keep access unchanged.' : 'Your devices are linked. You can manage library access below.')
   visible('policy',idle && !next.received && !!selected)
   get('auto').value = next.automatic ? 'on' : 'off'
-  text('audience',next.automatic ? selected+' is shared with linked devices. Turning this off keeps existing grants.' :
-    'Turning this on shares '+selected+' with existing and future linked devices.')
+  text('audience',sharingNote(next))
   visible('network',idle && !next.received && !!next.peers)
   const route = next.libraryPath === 'peer' ? 'Library connected through a linked device' :
     next.libraryPath === 'library' ? 'Library connected' : ''
-  const contact = next.recent ? next.recent+' contacted recently' : route ? 'Checking other devices' : 'No recent contact'
-  const waiting = next.reachable ? 'Checking for a shared library.' :
-    next.known ? 'Reconnecting to saved devices on your network.' :
-    next.recent ? 'Waiting for a library offer from your network.' :
-    'Waiting for a linked device to share its connections. Your link is saved.'
-  text('network',contact+' · '+(next.reachable || 0)+' reachable through peers'+
-    (missing ? ' · '+waiting : ''))
+  const waiting = next.reachable ? 'Checking for shared libraries…' :
+    next.known ? 'Reconnecting to saved devices…' : 'Waiting for a shared library.'
+  text('network',browserLinks(next.peers)+(missing && !route ? ' · '+waiting : ''))
   const recovery = ({finding:'Looking for your library with this passkey…',saved:'Library saved with your passkey.',
     unsaved:'This library is available here. Passkey recovery is unavailable.',unreachable:'No library found with this passkey yet. Linked devices will keep checking.'})[next.passkey]
   visible('passkey',!!recovery && !pending && !next.received)
   text('passkey',recovery || '')
+  visible('storage',idle && !next.received)
   visible('find',idle && !next.received && (missing || next.passkey === 'unreachable'))
   visible('success',success)
   visible('install',success && document.documentElement.hasAttribute('data-installable'))
-  visible('scope-row', idle && !success && !!next.libraries?.length)
+  visible('scope-row', idle && !success && !next.received && !!next.libraries?.length)
   if (state?.deviceOnly !== next.deviceOnly) get('scope').value = next.deviceOnly ? 'device' : 'libraries'
   visible('start', idle && !next.received && !success)
   visible('recovery',idle && !next.received && typeof globalThis.bluefinSaveProfile === 'function')
   visible('devices', idle && !next.received && !!next.devices?.length)
   if (JSON.stringify(state?.devices) !== JSON.stringify(next.devices)) {
-    get('devices').replaceChildren(...(next.devices || []).map(deviceRow))
+    const title = document.createElement('h3')
+    title.textContent = 'Linked to this browser'
+    get('devices').replaceChildren(title,...(next.devices || []).map(deviceRow))
   }
   visible('receive', idle && !next.received && !success)
   get('submit').disabled = false
@@ -789,19 +854,29 @@ export function updateConnect(raw) {
     next.preparing ? 'Creating your code…' : next.lookup ? 'Finding the other screen…' :
     next.expired ? 'This request expired.' : busy ? 'Connecting…' :
     pending && next.phase ? next.phase : pending && !hasQR ? 'Request saved. Pairing resumes when both devices are online.' : '')
-  const showRoute = route && !next.error && !pending && !next.issuing && !next.preparing &&
-    (!next.message || /^(Library ready\.|Library access is saved\.|Library access saved\.|Waiting for a library or relay)/.test(next.message))
-  text('message',success ? 'Device linked.' : showRoute ? route : next.message || (next.inactive ? 'Short code unavailable. Use the QR or link.' :
-    next.peers && !pending ? next.peers+' linked '+(next.peers===1?'device':'devices') : ''))
-  get('message').classList.toggle('problem', next.error)
+  // A saved grant and a verified reply from the active library are independent.
+  const saved = next.message === 'Library ready.'
+  const showRoute = !!route && idle && !next.error && !next.retrying && !next.verifying &&
+    !next.received && (saved || !next.message)
+  const fallback = next.inactive ? 'Short code unavailable. Use the QR or link.' :
+    next.retrying ? 'Reconnecting to your library…' : ''
+  const message = saved && !next.error ? (fallback || 'Library access saved') : next.message || fallback
+  text('message',success ? 'Device linked.' : showRoute ? route : message)
+  get('message').classList.toggle('problem', !!next.error)
+  get('message').classList.toggle('connected', !!showRoute && !success)
+  visible('status', !review && (!!get('message').textContent || !get('storage').hidden || !get('passkey').hidden))
+  visible('libraries', idle && !next.received && !!next.libraries?.length)
   if (JSON.stringify(state?.libraries) !== JSON.stringify(next.libraries)) {
-    get('libraries').replaceChildren(...next.libraries.map((name,index)=>{
+    const title = document.createElement('h3')
+    title.textContent = next.libraries.length === 1 ? 'Library' : 'Libraries'
+    get('libraries').replaceChildren(title,...next.libraries.map((name,index)=>{
       const button = document.createElement('button')
       button.textContent = 'Open '+name
       button.onclick = () => send('library',index)
       return button
     }))
   }
+  updateNetworkPanel(next)
   state = next
   if (changedStep && !review) resetPanel()
   if (opening) {
@@ -813,5 +888,7 @@ export function updateConnect(raw) {
     window.visualViewport?.addEventListener('scroll', fitPanel)
     resetPanel()
     if (idle) get(next.received ? 'accept' : 'title').focus({preventScroll:true})
+    if (manageOnOpen && !next.received) send('storage')
+    else manageOnOpen = false
   }
 }

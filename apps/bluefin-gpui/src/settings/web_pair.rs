@@ -20,6 +20,7 @@ extern "C" {
     );
     fn clearInvitation();
     fn closeConnect();
+    pub(super) fn manageConnect();
     #[wasm_bindgen(catch)]
     async fn confirmMatch(digits: &str, issuer: bool) -> Result<JsValue, JsValue>;
 }
@@ -80,6 +81,12 @@ impl Bluefin {
     fn web_pair_action(&mut self, kind: &str, data: JsValue) {
         if kind == "close" {
             self.settings_op(Op::Back);
+            return;
+        }
+        if kind == "storage" {
+            // Use the same authenticated library as Settings. Keep Connect
+            // open underneath so Done restores the current peer list.
+            self.browser_storage();
             return;
         }
         if kind == "cancelLookup" {

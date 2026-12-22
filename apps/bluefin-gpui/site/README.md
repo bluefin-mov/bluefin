@@ -9,6 +9,8 @@ are tracked before packaging. A source download can also be rebuilt without Git.
 cd apps/bluefin-gpui
 ./build-web.sh /tmp/bluefin-static --static-site
 node tests/static-browser.mjs /tmp/bluefin-static
+node tests/connect-settings.mjs chromium
+node tests/connect-settings.mjs webkit
 node tests/graphics-backends.mjs /tmp/bluefin-static
 node tests/startup-recovery.mjs /tmp/bluefin-static
 node tests/tab-return.mjs /tmp/bluefin-static
@@ -524,6 +526,20 @@ The US directory uses the [IMLS FY 2024 survey](https://catalog.data.gov/dataset
 and selected [Palace catalog links](https://catalog.thepalaceproject.org/).
 The directory downloads only when you search it. A listing cannot guarantee
 current service or access. See the directory generator for update instructions.
+
+## Connect and library settings
+
+Use **Bluefin Connect** in the toolbar to link a device or open a library.
+Choose **Connect settings** there, or open **Settings → Bluefin Connect** directly.
+
+- **Access** separates links saved in this browser from device permissions on
+  the open library. The library owner can review individual permissions and
+  sharing defaults. A saved link alone does not confirm a live connection.
+- **Activity** shows the reports the library supplies to its owner. Request
+  counts include automatic checks. Playback covers up to 30 days.
+- **Storage** shows browser copies and the current download destination.
+  Linked storage has its own permissions and quota. You can also open these
+  controls from **Settings → Sources → Storage**.
 
 ## Personal files in the browser
 
