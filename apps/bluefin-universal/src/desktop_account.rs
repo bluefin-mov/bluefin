@@ -37,6 +37,10 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: OnceLock<Mutex<Option<Arc<Active>>>> = OnceLock::new();
 static STATUS: OnceLock<Mutex<String>> = OnceLock::new();
 static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+#[cfg(not(target_os = "tvos"))]
+#[path = "desktop_downloads.rs"]
+pub mod downloads;
+
 struct Active {
     token: String,
     fields: Value,

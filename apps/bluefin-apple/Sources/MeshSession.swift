@@ -426,12 +426,50 @@ enum BluefinDeviceLabel {
     }
 }
 
+/// Early signed builds used the app's bundle identifier for Connect's
+/// Keychain services. The active account descriptor and library journal
+/// already use the public names. Keep every part of a connection, including
+/// its revocation queue, in one namespace for the lifetime of the process.
+/// Never copy a credential or admit an account here.
+enum BluefinKeychainServices {
+    private static let standard = "mov.bluefin.app"
+
+    static func namespace(bundleID: String?, reference: String?,
+                          contains: (String, String) -> Bool) -> String {
+        guard let bundleID, !bundleID.isEmpty, bundleID != standard else { return standard }
+        if let reference {
+            guard MeshServerIdentity.valid(reference),
+                  !contains(standard + ".mesh.device", reference),
+                  contains(bundleID + ".mesh.device", reference) else { return standard }
+            return bundleID
+        }
+        // A signed-out installation can still have linked devices.
+        if !contains(standard + ".mesh.installation", "account-device"),
+           contains(bundleID + ".mesh.installation", "account-device") { return bundleID }
+        return standard
+    }
+
+    private static let prefix = namespace(bundleID: Bundle.main.bundleIdentifier,
+        reference: (try? SessionVault.loadChecked())?.meshSessionId) { service, account in
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service, kSecAttrAccount as String: account,
+            kSecAttrSynchronizable as String: false, kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecReturnAttributes as String: true
+        ]
+        var result: CFTypeRef?
+        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+    }
+
+    static func service(_ name: String) -> String { prefix + "." + name }
+}
+
 /// Bluefin's installation identity is the primary Connect key. It is separate
 /// from peer music sharing and stays in this app's device-only protected Keychain.
 @MainActor enum MeshInstallationIdentity {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "mov.bluefin.app.mesh.installation",
+         kSecAttrService as String: BluefinKeychainServices.service("mesh.installation"),
          kSecAttrAccount as String: "account-device", kSecAttrSynchronizable as String: false]
     }
 
@@ -474,7 +512,7 @@ enum BluefinDeviceLabel {
 enum MeshPendingVault {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "mov.bluefin.app.mesh.pending",
+         kSecAttrService as String: BluefinKeychainServices.service("mesh.pending"),
          kSecAttrAccount as String: "current", kSecAttrSynchronizable as String: false]
     }
     private static let maximumBytes = 256 * 1024
@@ -520,7 +558,7 @@ enum MeshApprovalReturnVault {
     enum Slot: String { case receiver, sender }
     private static func query(_ slot: Slot) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "mov.bluefin.app.mesh.approval-return",
+         kSecAttrService as String: BluefinKeychainServices.service("mesh.approval-return"),
          kSecAttrAccount as String: slot.rawValue, kSecAttrSynchronizable as String: false]
     }
     static func load<T: Decodable>(_ slot: Slot, as type: T.Type = T.self) throws -> T? {
@@ -565,7 +603,7 @@ enum MeshSessionVault {
             throw BluefinError.message("The saved device connection is invalid.")
         }
         return [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "mov.bluefin.app.mesh.device",
+            kSecAttrService as String: BluefinKeychainServices.service("mesh.device"),
             kSecAttrAccount as String: reference,
             kSecAttrSynchronizable as String: false]
     }

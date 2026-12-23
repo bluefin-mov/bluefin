@@ -107,7 +107,7 @@ private extension Data {
 
 /// Provider credentials and transfer checkpoints are device-only and scoped to one Bluefin identity.
 enum MusicServicesVault {
-    private static let service = "mov.bluefin.app.music-services"
+    private static let service = BluefinKeychainServices.service("music-services")
 
     private static func query(namespace: String, item: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,

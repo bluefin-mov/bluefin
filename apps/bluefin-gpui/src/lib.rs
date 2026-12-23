@@ -219,6 +219,7 @@ struct Bluefin {
     shelves: shelves::Layout,
     #[cfg(not(target_family = "wasm"))]
     tuning: Option<instance::Job<Tile>>,
+    downloads: availability::Downloads,
     rail_focus: Option<surface::Target>,
     feature_choice: usize,
     feature_index: usize,
@@ -374,6 +375,7 @@ impl Bluefin {
             shelves: shelves::Layout::load(),
             #[cfg(not(target_family = "wasm"))]
             tuning: None,
+            downloads: Default::default(),
             rail_focus: None,
             preferred_column: 0,
             feature_choice: 0,

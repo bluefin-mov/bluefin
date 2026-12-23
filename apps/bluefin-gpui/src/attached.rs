@@ -201,6 +201,9 @@ pub(super) fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
                 plan["canRecord"] = json!(row["canRecord"] == "true");
             }
             if kind == "Audio" {
+                if field("download") == "audio" {
+                    plan["audioDownload"] = json!(true);
+                }
                 plan["album"] = json!(field("album"));
                 plan["genres"] = json!(field("genres").split('|').collect::<Vec<_>>());
             }

@@ -1312,4 +1312,4 @@ mod sports_preference_body_tests {
 
 #[cfg(test)]
 #[path = "mesh_connection_tests.rs"]
-mod connection_reuse_tests;
+pub(in crate::account) mod connection_reuse_tests;

@@ -164,6 +164,7 @@ import UIKit
                               "subtitle":String(subtitle.prefix(240)), "summary":String((row.Overview ?? "").prefix(1500))])
                 let i = items.count - 1
                 if row.Type == "Audio" {
+                    items[i]["download"] = "audio"
                     items[i]["album"] = String((row.Album ?? "").prefix(200))
                     items[i]["genres"] = String((row.Genres ?? []).prefix(10).joined(separator:"|").prefix(300))
                 }
@@ -345,6 +346,16 @@ import UIKit
                 add(page.Items, label:folder?.displayTitle)
             }
         }
+        #if DEBUG
+        // Confirm a signed update restored live library content. Do not log
+        // names, identifiers, credentials, titles or playback information.
+        if shelf == "Home", parent == nil, !store.preview, store.session?.meshSessionId != nil,
+           ProcessInfo.processInfo.arguments.contains("--bluefin-library-check") {
+            let ready = !items.isEmpty && !store.libraries.isEmpty
+            let result = "Bluefin library check: signed in, content ready=\(ready), refreshing=\(store.loading)\n"
+            try? FileHandle.standardOutput.write(contentsOf: Data(result.utf8))
+        }
+        #endif
         var output: [String:Any] = ["connected":true,"items":items]
         if shelf == "Home", parent == nil, store.loading, input["settled"] as? Bool != true {
             output["refreshing"] = true
@@ -601,6 +612,21 @@ import UIKit
                     thumbnailWidth: logo ? 800 : (hero ? 1920 : 512), titleLogo: logo),
                   let bytes = logo ? image.pngData() : image.jpegData(compressionQuality: 0.87) else { throw CancellationError() }
             response = bytes
+        case "download":
+            let media = try item(input)
+            guard media.Type == "Audio", let session = store.session, let local = input["local"] as? Bool,
+                  input.count == 3 else { throw CancellationError() }
+            await store.offline.refresh(session)
+            guard current else { throw CancellationError() }
+            let record = store.offline.records.first { $0.itemId == media.Id }
+            if record == nil || record?.state == "linked" && local {
+                await store.offline.download(media, session: session, local: local)
+            }
+            guard current else { throw CancellationError() }
+            #if os(tvOS) && BLUEFIN_GPUI_TV
+            guard GPUITelevision.shared.present({ DownloadsView(offline: store.offline) }) else { throw CancellationError() }
+            #endif
+            response = try JSONSerialization.data(withJSONObject: ["started": store.offline.failure == nil])
         case "play":
             let media: MediaItem
             if input["tuneChannel"] as? Bool == true {

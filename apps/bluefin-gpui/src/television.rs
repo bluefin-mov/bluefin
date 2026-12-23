@@ -224,6 +224,7 @@ pub extern "C" fn bluefin_gpui_refresh(reset: bool) {
             let _ = window.update(cx, |ui, _, cx| {
                 if reset {
                     ui.attached = Default::default();
+                    ui.downloads = Default::default();
                     ui.requests = Default::default();
                     ui.previews = Default::default();
                     ui.tv_focus = Default::default();

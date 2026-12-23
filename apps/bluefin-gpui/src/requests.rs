@@ -257,6 +257,14 @@ pub struct Directory {
     panel: Option<Panel>,
 }
 impl Directory {
+    pub(super) fn download_note(&mut self, source: &str, id: &str, note: &str) {
+        if let Some(panel) = &mut self.panel
+            && panel.local.as_ref().is_some_and(|tile| tile.source == source && tile.id == id)
+        {
+            panel.access_note = note.to_owned();
+        }
+    }
+
     pub(super) fn loading_title(&self) -> bool {
         self.panel.as_ref().is_none_or(|p| {
             p.owned.is_some()
@@ -409,7 +417,6 @@ impl Panel {
         });
         results.append(&mut self.offers);
         results.sort_by_key(|l| match l.kind {
-            #[cfg(target_family = "wasm")]
             Kind::Download => 0,
             Kind::Offer => 1,
             Kind::Prices(..) => 2,
@@ -832,7 +839,6 @@ impl Bluefin {
             p.form = None;
             p.choosing = false;
         }
-        #[cfg(target_family = "wasm")]
         if let Some(tile) = p.local.as_ref()
             && !p.offers.iter().any(|l| l.kind == Kind::Download)
             && let Some(link) = availability::library_download(&self.library, &self.on_device, tile)
@@ -939,10 +945,9 @@ impl Bluefin {
                 offset -= 1;
             }
             if let Some(offer) = panel.visible_offers().get(offset) {
-                #[cfg(target_family = "wasm")]
                 if offer.kind == Kind::Download {
                     if let Some(tile) = panel.local.clone()
-                        && let Err(message) = self.save_file(&tile)
+                        && let Err(message) = self.download_action(&tile, Kind::Download, cx)
                         && let Some(panel) = self.requests.panel.as_mut()
                     {
                         panel.access_note = message.into();

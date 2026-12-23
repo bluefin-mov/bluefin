@@ -148,16 +148,15 @@ try {
   assert.equal(await page.evaluate(id=>files.readTextFile(id),book[0]),'chapter')
   // The same three libraries are visible from three profiles. Only fresh
   // write grants count. No probes carry filenames, media, or account keys.
-  for (const person of ['A','B','C']) {
+  const cases = JSON.parse(readFileSync(new URL('../../../crates/mesh-connect/src/account/download_cases.json', import.meta.url)))
+  for (const {account:person,local,reports,expected} of cases) {
     await unlock('profile-'+person,person.charCodeAt(0))
-    await page.evaluate(person=>{
+    await page.evaluate(({local,offers})=>{
       const GiB = 1024**3
-      Object.defineProperty(navigator.storage,'estimate',{value:async()=>({quota:10*GiB,usage:GiB})})
-      const reports = window.reports = {
-        A:{available:14*1024*GiB,populated:true,writable:person!=='C'},
-        B:{available:24*GiB,populated:true,writable:true},
-        C:{available:30*GiB,populated:false,writable:person!=='A'}
-      }
+      Object.defineProperty(navigator.storage,'estimate',{value:async()=>({quota:(local+1)*GiB,usage:GiB})})
+      const reports = window.reports = Object.fromEntries(Object.entries(offers).map(
+        ([id,[gib,populated,writable]])=>[id,{available:gib*GiB,populated,writable}]
+      ))
       const log = window.log = []
       const host = id => async (command,bytes) => {
         const {op} = JSON.parse(command)
@@ -181,8 +180,7 @@ try {
       }),'private test.txt',plan)
       window.openStorage = ()=>{ window.done = files.storageSettings() }
       openStorage()
-    },person)
-    const expected = person==='C' ? 'B' : 'A'
+    },{local,offers:reports})
     const selector = page.getByLabel('Download media to')
     assert.equal(await selector.inputValue(),'auto')
     await page.locator('#download-location').filter({hasText:'Library '+expected}).waitFor()

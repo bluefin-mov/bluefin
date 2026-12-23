@@ -17,7 +17,7 @@ mesh-protocols = ["native", "dep:base64-022", "dep:futures-util", "dep:iroh-blob
 # Native platform adapter only; browser builds do not include DNS-SD sockets.
 lan-discovery = ["mesh-protocols", "dep:mdns-sd", "dep:if-addrs"]
 # Native account journal, pooled PQ control/media, and bounded loopback decoder bridge.
-native-account = ["native", "images", "dep:base64-022", "dep:httparse", "tokio/rt-multi-thread", "tokio/macros"]
+native-account = ["native", "dep:ring", "dep:uuid", "images", "dep:base64-022", "dep:httparse", "tokio/rt-multi-thread", "tokio/macros"]
 browser = ["pqc", "dep:n0-future"]
 
 [dependencies]
@@ -44,6 +44,8 @@ zeroize = { workspace = true, default-features = true, features = ["derive"], op
 yasna = { workspace = true, default-features = true, features = ["time"], optional = true }
 time = { workspace = true, default-features = true, optional = true }
 x509-parser = { workspace = true, default-features = false, optional = true }
+ring = { version = "0.17.14", optional = true }
+uuid = { workspace = true, optional = true }
 hkdf = { workspace = true, default-features = true, optional = true }
 
 n0-future = { workspace = true, default-features = true, optional = true }

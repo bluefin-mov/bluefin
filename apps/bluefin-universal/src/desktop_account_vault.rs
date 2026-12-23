@@ -77,6 +77,12 @@ fn directory() -> Result<PathBuf> {
         .ok_or("Bluefin private account storage is unavailable.")?
         .join("Bluefin/NativeAccount"))
 }
+#[cfg(not(target_os = "tvos"))]
+pub(crate) fn download_receipts() -> Result<PathBuf> {
+    let path = directory()?.with_file_name("DownloadReceipts");
+    private_directory(&path)?;
+    Ok(path)
+}
 fn options() -> OpenOptions {
     let mut value = OpenOptions::new();
     #[cfg(unix)]

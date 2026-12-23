@@ -8,8 +8,10 @@ use url::Url;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Read,
-    #[cfg(target_family = "wasm")]
     Download,
+    SaveLocal,
+    RemoveLinked,
+    CancelDownload,
     Offer,
     Listing,
     Search,
@@ -41,8 +43,10 @@ impl Link {
     }
 
     pub fn open(&self, _cx: &mut Context<Bluefin>) -> Result<(), &'static str> {
-        #[cfg(target_family = "wasm")]
-        if self.kind == Kind::Download {
+        if matches!(
+            self.kind,
+            Kind::Download | Kind::SaveLocal | Kind::RemoveLinked | Kind::CancelDownload
+        ) {
             return Err("Choose an available file.");
         }
         if self.kind == Kind::Read {
@@ -261,40 +265,59 @@ pub(super) fn options(tile: &Tile, country: Option<&CountryCode>) -> Vec<Link> {
     links
 }
 
-#[cfg(target_family = "wasm")]
 pub(crate) fn library_download(
     library: &instance::Library,
     device: &instance::Library,
     tile: &Tile,
 ) -> Option<Link> {
-    download_session(library, device, tile)?;
-    host::can_save_media().then(|| Link {
+    if tile.source == attached::SOURCE {
+        if tile.plan["audioDownload"] != true || tile.category != "Audio" {
+            return None;
+        }
+    } else {
+        download_session(library, device, tile)?;
+        #[cfg(target_family = "wasm")]
+        if !host::can_save_media() {
+            return None;
+        }
+        #[cfg(target_os = "tvos")]
+        return None;
+    }
+    Some(Link {
         kind: Kind::Download,
         ..Link::listing("Download", "Save file", String::new())
     })
 }
 
 impl Bluefin {
-    #[cfg(target_family = "wasm")]
     pub(crate) fn download_link(&self, tile: &Tile) -> Option<Link> {
-        if matches!(tile.source.as_str(), instance::LIBRARY | instance::DEVICE) {
+        if matches!(
+            tile.source.as_str(),
+            instance::LIBRARY | instance::DEVICE | attached::SOURCE
+        ) {
             return library_download(&self.library, &self.on_device, tile);
         }
-        if !host::can_save_media() {
-            return None;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            None
         }
-        let available = tile.plan["item"]["permittedActions"]
-            .as_array()
-            .is_some_and(|v| v.iter().any(|a| a == "download"))
-            && self.preferences.download(tile).is_some();
-        available.then(|| Link {
-            kind: Kind::Download,
-            ..Link::listing("Download", "Save file", String::new())
-        })
+        #[cfg(target_family = "wasm")]
+        {
+            if !host::can_save_media() {
+                return None;
+            }
+            let available = tile.plan["item"]["permittedActions"]
+                .as_array()
+                .is_some_and(|v| v.iter().any(|a| a == "download"))
+                && self.preferences.download(tile).is_some();
+            available.then(|| Link {
+                kind: Kind::Download,
+                ..Link::listing("Download", "Save file", String::new())
+            })
+        }
     }
 }
 
-#[cfg(target_family = "wasm")]
 fn download_session<'a>(
     library: &'a instance::Library,
     device: &'a instance::Library,
@@ -379,9 +402,12 @@ impl Bluefin {
             self.changed(cx);
             return Ok(());
         }
-        #[cfg(target_family = "wasm")]
-        if link.kind == Kind::Download {
-            return self.save_file(self.detail.as_ref().ok_or("Choose a file.")?);
+        if matches!(
+            link.kind,
+            Kind::Download | Kind::SaveLocal | Kind::RemoveLinked | Kind::CancelDownload
+        ) {
+            let tile = self.detail.clone().ok_or("Choose a file.")?;
+            return self.download_action(&tile, link.kind, cx);
         }
         link.open(cx)
     }
@@ -409,8 +435,41 @@ impl Bluefin {
                 },
             );
         }
-        #[cfg(target_family = "wasm")]
-        let links = self.download_link(tile).into_iter().chain(links).collect();
+        if let Some(download) = self.download_link(tile) {
+            if self.downloads.matches(tile) && self.downloads.job.is_some() {
+                links.insert(
+                    0,
+                    Link {
+                        kind: Kind::CancelDownload,
+                        ..download
+                    },
+                );
+            } else {
+                if self.downloads.matches(tile) && self.downloads.linked {
+                    links.insert(
+                        0,
+                        Link {
+                            kind: Kind::RemoveLinked,
+                            ..download.clone()
+                        },
+                    );
+                }
+                if tile.source == attached::SOURCE
+                    || (!cfg!(target_family = "wasm")
+                        && download_session(&self.library, &self.on_device, tile)
+                            .is_some_and(|(s, _)| bluefin_universal::mesh::is_mesh(&s.token)))
+                {
+                    links.insert(
+                        0,
+                        Link {
+                            kind: Kind::SaveLocal,
+                            ..download.clone()
+                        },
+                    );
+                }
+                links.insert(0, download);
+            }
+        }
         links
     }
 
@@ -429,8 +488,11 @@ impl Bluefin {
         for (index, link) in links.into_iter().enumerate() {
             let selected = self.detail_choice == start(tile) + index;
             let label = match link.kind {
-                #[cfg(target_family = "wasm")]
                 Kind::Download => "Download ↓".to_owned(),
+                Kind::SaveLocal => "Save on this device".to_owned(),
+                Kind::CancelDownload => "Cancel download".to_owned(),
+                Kind::RemoveLinked if self.downloads.confirm => "Confirm removal".to_owned(),
+                Kind::RemoveLinked => "Remove linked copy".to_owned(),
                 Kind::Read => format!("Read in Bluefin · {}", link.name),
                 Kind::Search => format!("Search {} ↗", link.name),
                 _ => format!("{} ↗", link.label()),
@@ -474,7 +536,11 @@ impl Bluefin {
                         .font_weight(FontWeight::BOLD)
                         .child(heading(tile, country.as_ref())),
                 )
-                .child(actions),
+                .child(actions)
+                .when(
+                    self.downloads.matches(tile) && !self.downloads.note.is_empty(),
+                    |d| d.child(div().text_sm().child(self.downloads.note.clone())),
+                ),
         )
     }
 
@@ -519,3 +585,7 @@ impl Bluefin {
 fn start(tile: &Tile) -> usize {
     1 + usize::from(series::direct(tile)) + usize::from(cinema::source_action(tile))
 }
+
+#[path = "download_actions.rs"]
+mod downloads;
+pub(super) use downloads::Downloads;

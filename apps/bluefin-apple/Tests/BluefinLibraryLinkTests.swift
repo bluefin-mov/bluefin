@@ -6,6 +6,32 @@ import XCTest
 #endif
 
 @MainActor final class BluefinLibraryLinkTests: XCTestCase {
+    func testSignedUpdateFindsExactOlderDeviceGrantDespiteFreshPublicPeer() {
+        let grant = String(repeating: "a", count: 64)
+        let bundle = "example.signed.tv"
+        let prefix = BluefinKeychainServices.namespace(bundleID: bundle, reference: grant) { service, account in
+            (service == bundle + ".mesh.device" && account == grant) || service == "mov.bluefin.app.device-links"
+        }
+        XCTAssertEqual(prefix, bundle)
+        XCTAssertEqual(BluefinKeychainServices.namespace(bundleID: bundle, reference: grant) { _, _ in true }, "mov.bluefin.app")
+        XCTAssertEqual(BluefinKeychainServices.namespace(bundleID: bundle, reference: grant) { service, account in
+            service == bundle + ".mesh.device" && account != grant
+        }, "mov.bluefin.app")
+    }
+
+    func testKeychainNamespaceKeepsSignedOutIdentityAndRejectsInvalidReferences() {
+        let bundle = "example.signed.phone"
+        XCTAssertEqual(BluefinKeychainServices.namespace(bundleID: bundle, reference: nil) { service, account in
+            service == bundle + ".mesh.installation" && account == "account-device"
+        }, bundle)
+        for app in [nil, "mov.bluefin.app", bundle] {
+            XCTAssertEqual(BluefinKeychainServices.namespace(bundleID: app, reference: "bad") { _, _ in
+                XCTFail("Must not inspect a malformed credential reference")
+                return true
+            }, "mov.bluefin.app")
+        }
+    }
+
     func testRestoringPairingBeforeAccountSelectionUsesRealBridge() async throws {
         struct Status: Decodable, Sendable {
             let notices: [BluefinLibraryNotice]

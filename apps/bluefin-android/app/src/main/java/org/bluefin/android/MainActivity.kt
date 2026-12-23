@@ -382,14 +382,28 @@ open class MainActivity : ComponentActivity() {
                     Action("Refresh", !model.demo) { model.downloads() }
                     model.downloads.forEach { raw ->
                         val v = JSONObject(raw); val id = v.optString("itemId")
-                        Text("${v.optString("name", id)} · ${v.optString("state")} · ${v.optLong("bytes")} bytes")
+                        val state = v.optString("state")
+                        val song = LibraryItem(id, v.optJSONObject("item")?.optString("Name", id) ?: id, "Audio")
+                        val linked = v.optBoolean("hasLinkedCopy")
+                        val status = when (state) {
+                            "linked" -> "Linked library · encrypted"
+                            "completed" -> "On this device"
+                            else -> state
+                        }
+                        Text("${song.name} · $status · ${v.optLong("bytes")} bytes")
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Action("Play downloaded", v.optString("state") == "completed") {
-                                queueIndex = null; offline = true
-                                playing = LibraryItem(id, v.optJSONObject("item")?.optString("Name", id) ?: id, "Audio")
+                            if (state == "linked") {
+                                Action("Save on this device") { model.download(song, local = true) }
+                            } else if (state == "completed") {
+                                Action("Play downloaded") { queueIndex = null; offline = true; playing = song }
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (state == "downloading") {
                                 Action("Cancel") { model.downloads("downloadCancel", id) }
+                            } else if (linked) {
+                                Action(if (state == "linked") "Remove linked copy" else "Remove both copies") {
+                                    model.downloads("downloadRemoveLinked", id)
+                                }
+                            } else {
                                 Action("Remove") { model.downloads("downloadRemove", id) }
                             }
                         }
@@ -798,7 +812,12 @@ open class MainActivity : ComponentActivity() {
             Action(if (item.ticks > 0) "Resume" else "Play", click = play)
             Action("Add to queue") { model.add(item) }
         } else Action("Browse contents") { model.children(item) }
-        if (item.audio) Action("Download audio", !model.busy) { model.download(item) }
+        if (item.audio) {
+            Action("Download", !model.busy) { model.download(item) }
+            if (model.core.account?.meshSessionId != null) {
+                Action("Save on this device", !model.busy) { model.download(item, local = true) }
+            }
+        }
         MediaRelationshipsSection(item, model)
         item.catalogIdentity?.let { CatalogOffersSection(model.core, it) }
         item.providerLinks.forEach { (name, url) ->

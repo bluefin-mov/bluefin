@@ -207,6 +207,7 @@ impl Bluefin {
         self.files_tick(cx);
         self.settings_tick(cx);
         self.request_tick(cx);
+        self.download_tick(cx);
         #[cfg(not(target_family = "wasm"))]
         if let Some(job) = &mut self.tuning {
             job.notify_on_completion(cx);
