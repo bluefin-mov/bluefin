@@ -15,6 +15,7 @@ use url::Url;
 
 mod connect_directory;
 mod device_access;
+pub mod downloads;
 mod library_link;
 mod mesh_approval_return;
 mod mesh_browser;

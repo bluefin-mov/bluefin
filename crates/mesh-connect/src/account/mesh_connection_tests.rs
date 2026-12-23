@@ -12,7 +12,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-static TEST_OWNER: Mutex<()> = Mutex::new(());
+pub(in crate::account) static TEST_OWNER: Mutex<()> = Mutex::new(());
 
 struct Evidence {
     accepted: AtomicUsize,

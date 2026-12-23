@@ -1,5 +1,6 @@
 //! Account-isolated, bounded native audio cache. All mutations use directory FDs.
 use super::*;
+use bluefin_mesh_connect::account::downloads::{self, Receipt, Upload};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
@@ -302,7 +303,57 @@ fn remove_audio(d: &Dir, id: &str) -> Result<()> {
     Ok(())
 }
 
+// Additional routes arrive without credentials. Reuse only the active
+// installation key, approved relay policy and a previously captured owner.
+// A missing, retired or unrelated saved account cannot be admitted here.
+fn download_hosts(
+    v: &Value,
+    api: &Api<'_>,
+) -> Vec<bluefin_mesh_connect::account::SessionConnection> {
+    let Some(primary) = &api.mesh else {
+        return vec![];
+    };
+    let mut hosts = vec![primary.clone()];
+    if let Some(candidates) = v["downloadHosts"].as_array() {
+        for candidate in candidates.iter().take(32) {
+            if !candidate["mesh"].is_object() {
+                continue;
+            }
+            let mut fields = json!({"mesh":candidate["mesh"],"meshOwner":candidate["meshOwner"],"relayAllowlist":v["relayAllowlist"]});
+            fields["mesh"]["deviceSeed"] = v["mesh"]["deviceSeed"].clone();
+            if let Ok(host) =
+                bluefin_mesh_connect::account::SessionConnection::from_request(&fields)
+            {
+                if !hosts
+                    .iter()
+                    .any(|h| h.download_scope() == host.download_scope())
+                {
+                    hosts.push(host);
+                }
+            }
+        }
+    }
+    hosts
+}
+
+fn receipt(r: &Value) -> Result<Receipt> {
+    let saved: Receipt =
+        serde_json::from_value(r["linked"].clone()).map_err(|_| err("Invalid linked download"))?;
+    if saved.bytes() == 0 || r["bytes"].as_u64() != Some(saved.bytes()) {
+        return Err(err("Linked download size mismatch"));
+    }
+    Ok(saved)
+}
+
 fn verified(d: &Dir, r: &Value) -> Result<Value> {
+    if r["state"] == "linked" {
+        receipt(r)?;
+        // Never hand a local file URL or an opaque locator to the player.
+        return Ok(
+            json!({"itemId":r["itemId"],"state":"linked","item":r["item"],
+            "bytes":r["bytes"],"totalBytes":r["bytes"],"hasLinkedCopy":true}),
+        );
+    }
     let id = text(r, "itemId")?;
     let key = hash(id.as_bytes());
     let mut name = audio_name(d, r)?;
@@ -389,6 +440,9 @@ fn verified(d: &Dir, r: &Value) -> Result<Value> {
     out.as_object_mut()
         .ok_or_else(|| err("Invalid cache record"))?
         .remove("sha256");
+    if out.as_object_mut().unwrap().remove("linked").is_some() {
+        out["hasLinkedCopy"] = json!(true);
+    }
     out["localUrl"] = json!(Url::from_file_path(d.path.join(name))
         .map_err(|_| err("Invalid cache URL"))?
         .as_str());
@@ -475,7 +529,10 @@ pub(super) fn call(v: &Value, op: &str) -> Result<Value> {
     let d = directory(v)?;
     let root = d.path.to_string_lossy().to_string();
     let mut m = manager().lock().map_err(|_| err("Cache busy"))?;
-    if op == "downloadCancel" || op == "downloadRemove" {
+    if matches!(
+        op,
+        "downloadCancel" | "downloadRemove" | "downloadRemoveLinked"
+    ) {
         let id = text(v, "itemId")?;
         if let Some(j) = m
             .as_mut()
@@ -487,10 +544,22 @@ pub(super) fn call(v: &Value, op: &str) -> Result<Value> {
             }
             *m = None;
         }
-        if op == "downloadRemove" {
+        if matches!(op, "downloadRemove" | "downloadRemoveLinked") {
             d.lock()?;
             let mut c = catalog(&d)?;
             let key = hash(id.as_bytes());
+            if let Some(record) = c.iter().find(|r| r["itemId"] == id) {
+                if !record["linked"].is_null() {
+                    // Only an ordinary captured account operation may delete remote data.
+                    if op != "downloadRemoveLinked" {
+                        return Err(err("Choose Remove linked download"));
+                    }
+                    let api = Api::new(v)?;
+                    receipt(record)?.remove(&download_hosts(v, &api), &format!("{a}/{id}"))?;
+                } else if op == "downloadRemoveLinked" {
+                    return Err(err("No linked download"));
+                }
+            }
             c.retain(|r| r["itemId"] != id);
             d.save("catalog.json", &json!(c))?;
             remove_audio(&d, id)?;
@@ -507,6 +576,16 @@ pub(super) fn call(v: &Value, op: &str) -> Result<Value> {
         }
         if let Some(j) = m.as_ref().filter(|j| j.account == a && j.root == root) {
             let s = j.state.lock().map_err(|_| err("Cache busy"))?.clone();
+            if s["state"] == "downloading" {
+                records.retain(|r| r["itemId"] != s["itemId"]);
+            } else if s["state"] == "failed" {
+                if let Some(r) = records
+                    .iter_mut()
+                    .find(|r| r["itemId"] == s["itemId"] && r["state"] == "linked")
+                {
+                    r["error"] = s["error"].clone();
+                }
+            }
             if !records.iter().any(|r| r["itemId"] == s["itemId"]) {
                 records.push(s);
             }
@@ -536,25 +615,40 @@ pub(super) fn call(v: &Value, op: &str) -> Result<Value> {
         d.remove("pending.json")?;
     }
     let id = text(v, "itemId")?.to_owned();
-    if c.iter().any(|r| r["itemId"] == id) {
+    let local = match v["destination"].as_str() {
+        None | Some("auto") => false,
+        Some("local") => true,
+        _ => return Err(err("Unknown download destination")),
+    };
+    let restore = c
+        .iter()
+        .find(|r| r["itemId"] == id && r["state"] == "linked" && local)
+        .cloned();
+    if restore.is_none() && c.iter().any(|r| r["itemId"] == id) {
         return Err(err("Download already exists; remove before replacing"));
     }
-    if c.len() >= ITEMS {
+    if c.len() >= ITEMS && restore.is_none() {
         return Err(err("Download item limit reached"));
     }
     let max = count(v, "maxBytes", MAX, 1024 * 1024 * 1024)?;
     let quota = count(v, "quotaBytes", QUOTA, 8 * 1024 * 1024 * 1024)?;
-    let used = c.iter().try_fold(0u64, |sum, r| {
-        sum.checked_add(
-            r["bytes"]
-                .as_u64()
-                .ok_or_else(|| err("Invalid cache size"))?,
-        )
-        .ok_or_else(|| err("Cache size overflow"))
-    })?;
-    if max == 0 || used.checked_add(max).is_none_or(|n| n > quota) {
+    let used = c
+        .iter()
+        .filter(|r| r["state"] != "linked")
+        .try_fold(0u64, |sum, r| {
+            sum.checked_add(
+                r["bytes"]
+                    .as_u64()
+                    .ok_or_else(|| err("Invalid cache size"))?,
+            )
+            .ok_or_else(|| err("Cache size overflow"))
+        })?;
+    let automatic = !local && v["mesh"].is_object();
+    let remaining = quota.saturating_sub(used);
+    if max == 0 || (!automatic && restore.is_none() && max > remaining) {
         return Err(err("Insufficient download quota"));
     }
+    let server = server(v)?.to_string();
     let api = Api::new(v)?;
     api.auth(true)?; // Fail before creating worker for invalid credentials.
     d.save("pending.json", &json!(id))?;
@@ -569,14 +663,42 @@ pub(super) fn call(v: &Value, op: &str) -> Result<Value> {
     let handle = std::thread::Builder::new()
         .name("bluefin-download".into())
         .spawn(move || {
-            let result = download(&input, &d, &item, max, &flag, &s);
+            let mut upload = None;
+            let result = if let Some(record) = restore {
+                restore_linked(&input, &d, &record, remaining.min(max), &flag, &s)
+            } else {
+                download(
+                    &input,
+                    &d,
+                    &item,
+                    max,
+                    &flag,
+                    &s,
+                    automatic,
+                    remaining,
+                    &mut upload,
+                )
+            };
             let _ = d.remove("download.part");
             match result {
-                Ok(record) => {
-                    c.push(record.clone());
-                    let result = d
-                        .save("catalog.json", &json!(c))
-                        .and_then(|_| verified(&d, &record));
+                Ok(mut record) => {
+                    let mut save = |linked: Option<&Receipt>| {
+                        if flag.load(Ordering::Acquire) {
+                            return Err(err("Download cancelled"));
+                        }
+                        if let Some(saved) = linked {
+                            record["state"] = json!("linked");
+                            record["linked"] = json!(saved);
+                        }
+                        c.retain(|r| r["itemId"] != item);
+                        c.push(record.clone());
+                        d.save("catalog.json", &json!(c))
+                    };
+                    let result = match upload {
+                        Some(transfer) => transfer.finish(|r| save(Some(r))),
+                        None => save(None),
+                    }
+                    .and_then(|_| verified(&d, &record));
                     match result {
                         Ok(out) => {
                             if let Ok(mut x) = s.lock() {
@@ -608,7 +730,7 @@ pub(super) fn call(v: &Value, op: &str) -> Result<Value> {
         .map_err(|_| err("Cannot start download worker"))?;
     let out = state.lock().map_err(|_| err("Cache busy"))?.clone();
     *m = Some(Job {
-        server: server(v)?.to_string(),
+        server,
         account: a,
         root,
         item: id,
@@ -618,6 +740,57 @@ pub(super) fn call(v: &Value, op: &str) -> Result<Value> {
     });
     Ok(out)
 }
+fn restore_linked(
+    v: &Value,
+    d: &Dir,
+    record: &Value,
+    max: u64,
+    cancel: &AtomicBool,
+    state: &Mutex<Value>,
+) -> Result<Value> {
+    let saved = receipt(record)?;
+    if saved.bytes() > max {
+        return Err(err("Insufficient space for offline audio"));
+    }
+    let id = text(record, "itemId")?;
+    let container = container(text(record, "container")?)?;
+    let api = Api::new(v)?;
+    let mut file = d.open("download.part", true)?;
+    let mut digest = Sha256::new();
+    let mut count = 0;
+    saved.restore(
+        &download_hosts(v, &api),
+        &format!("{}/{id}", account(v)?),
+        |bytes| {
+            if cancel.load(Ordering::Acquire) {
+                return Err(err("Download cancelled"));
+            }
+            file.write_all(bytes)
+                .map_err(|_| err("Download storage failed"))?;
+            digest.update(bytes);
+            count += bytes.len() as u64;
+            let mut progress = state.lock().map_err(|_| err("Cache busy"))?;
+            progress["bytes"] = json!(count);
+            progress["totalBytes"] = json!(saved.bytes());
+            Ok(())
+        },
+    )?;
+    if format!("{:x}", digest.finalize()) != text(record, "sha256")?
+        || cancel.load(Ordering::Acquire)
+    {
+        return Err(err("Offline copy could not be verified"));
+    }
+    file.sync_all()
+        .map_err(|_| err("Download storage sync failed"))?;
+    d.rename(
+        "download.part",
+        &format!("{}.{container}", hash(id.as_bytes())),
+    )?;
+    let mut restored = record.clone();
+    restored["state"] = json!("completed");
+    Ok(restored)
+}
+
 fn download(
     v: &Value,
     d: &Dir,
@@ -625,6 +798,9 @@ fn download(
     max: u64,
     cancel: &AtomicBool,
     state: &Mutex<Value>,
+    automatic: bool,
+    remaining: u64,
+    upload: &mut Option<Upload>,
 ) -> Result<Value> {
     let api = Api::new(v)?;
     if cancel.load(Ordering::Acquire) {
@@ -706,7 +882,28 @@ fn download(
     let key = hash(id.as_bytes());
     let part = "download.part".to_owned();
     d.remove(&part)?;
-    let mut f = d.open(&part, true)?;
+    if automatic && !cancel.load(Ordering::Acquire) {
+        let free = d.available_bytes().ok().map(|n| n.min(remaining));
+        *upload = downloads::automatic(
+            &download_hosts(v, &api),
+            &format!("{}/{id}", account(v)?),
+            free,
+            expected,
+        );
+    }
+    let mut file = if upload.is_some() {
+        None
+    } else {
+        if expected > remaining {
+            return Err(err("Insufficient download quota"));
+        }
+        Some(d.open(&part, true)?)
+    };
+    let f: &mut dyn Write = match (upload.as_mut(), file.as_mut()) {
+        (Some(remote), None) => remote,
+        (None, Some(local)) => local,
+        _ => return Err(err("Download destination changed")),
+    };
     let mut h = Sha256::new();
     let mut bytes = 0;
     let mut signature = Vec::with_capacity(16);
@@ -757,14 +954,17 @@ fn download(
     if cancel.load(Ordering::Acquire) {
         return Err(err("Download cancelled"));
     }
-    f.sync_all()
-        .map_err(|_| err("Download storage sync failed"))?;
+
     let container = container(
         source["Container"]
             .as_str()
             .ok_or_else(|| err("Missing download container"))?,
     )?;
-    d.rename(&part, &format!("{key}.{container}"))?;
+    if let Some(file) = file {
+        file.sync_all()
+            .map_err(|_| err("Download storage sync failed"))?;
+        d.rename(&part, &format!("{key}.{container}"))?;
+    }
     Ok(
         json!({"itemId":id,"state":"completed","bytes":bytes,"totalBytes":expected,"container":container,"sha256":format!("{:x}",h.finalize()),"item":premium::project(&item)}),
     )
@@ -773,6 +973,9 @@ fn download(
 mod tests {
     use super::*;
     static SERIAL: Mutex<()> = Mutex::new(());
+    mod connect {
+        include!("offline_connect_tests.rs");
+    }
     #[test]
     fn purge_is_scoped_and_preserves_unknown_user_files() {
         let _serial = SERIAL.lock().unwrap();

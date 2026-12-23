@@ -1044,7 +1044,7 @@ pub fn call(v: &Value) -> Result<Value> {
     }
     if matches!(
         op,
-        "downloadStart" | "downloads" | "downloadCancel" | "downloadRemove"
+        "downloadStart" | "downloads" | "downloadCancel" | "downloadRemove" | "downloadRemoveLinked"
     ) {
         return offline::call(v, op);
     }

@@ -48,6 +48,36 @@ enum RustBridge {
         _ = try meshOwner(.admit, fields: fields)
     }
 
+    /// Only protected, verified library links on this installation may
+    /// participate. Never hand the UI a seed or switch the playback session.
+    @MainActor static func downloadHosts(for account: AccountSession) -> [[String: Any]] {
+        guard let id = account.meshSessionId, let current = try? MeshSessionVault.load(reference: id),
+              let choices = try? BluefinSavedLibraries.shared.load() else { return [] }
+        let relays = Bundle.main.object(forInfoDictionaryKey: "BluefinMeshRelayAllowlist") as? [String] ?? []
+        var result: [[String: Any]] = []
+        var remaining = 48 * 1024
+        for choice in choices where choice.id != id {
+            do {
+                let saved = try MeshSessionVault.load(reference: choice.id)
+                guard saved.deviceSeed == current.deviceSeed, saved.sessionId == choice.id,
+                      saved.serverIdentity == choice.account.meshServerIdentity,
+                      saved.deviceId == choice.account.deviceId, saved.userId == choice.account.userId else { continue }
+                try admitMeshSession(saved)
+                var fields = MeshRelayRoutes.applyingApprovedFallback(to: ["mesh": saved.fields,
+                    "relayAllowlist": relays], approvedRelays: relays)
+                let stamp = try meshOwner(.capture, fields: fields)
+                guard var mesh = fields["mesh"] as? [String: Any] else { continue }
+                mesh.removeValue(forKey: "deviceSeed")
+                fields = ["mesh": mesh, "meshOwner": stamp]
+                let length = try JSONSerialization.data(withJSONObject: fields).count + 1
+                guard length <= remaining else { continue }
+                result.append(fields)
+                remaining -= length
+            } catch { continue }
+        }
+        return result
+    }
+
     private static func meshOwner(_ operation: MeshOwnerOperation, fields: [String: Any]) throws -> String {
         let request: [String: Any] = ["operation": operation.rawValue,
             "mesh": fields["mesh"] ?? NSNull(), "relayAllowlist": fields["relayAllowlist"] ?? []]

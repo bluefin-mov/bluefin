@@ -1,0 +1,5 @@
+[
+  {"account":"A","local":9,"reports":{"B":[24,true,true],"A":[14336,true,true],"C":[30,false,false]},"expected":"A"},
+  {"account":"B","local":9,"reports":{"B":[24,true,true],"A":[14336,true,true],"C":[30,false,true]},"expected":"A"},
+  {"account":"C","local":9,"reports":{"B":[24,true,true],"A":[14336,true,false],"C":[30,false,true]},"expected":"B"}
+]

@@ -1379,7 +1379,10 @@ struct OpenRequest {
     reply: std::sync::mpsc::SyncSender<Result<crate::protocol::Session>>,
 }
 static CURRENT_CONTROL: OnceLock<Mutex<std::sync::Weak<Control>>> = OnceLock::new();
+type StorageRequest = std::sync::mpsc::SyncSender<Vec<mesh_connect::account::SessionConnection>>;
+
 struct Control {
+    storage: Mutex<Vec<StorageRequest>>,
     open: Mutex<Vec<OpenRequest>>,
     context: Mutex<Context>,
     local: Mutex<Vec<LocalRequest>>,
@@ -1407,6 +1410,7 @@ impl Manager {
             return Ok(());
         }
         let control = Arc::new(Control {
+            storage: Mutex::new(vec![]),
             context: Mutex::new(context),
             open: Mutex::new(vec![]),
             local: Mutex::new(vec![]),
@@ -1455,6 +1459,25 @@ impl Manager {
                             Ok(changed)
                         });
                         let _ = request.reply.send(result);
+                    }
+                    let probes = std::mem::take(&mut *shared.storage.lock().map_err(|_| invalid())?);
+                    if !probes.is_empty() {
+                        // Read connected credentials from the protected journal on its
+                        // owner thread. Never switch the visible library for discovery.
+                        let mut hosts = Vec::new();
+                        if let Ok(journal) = saved(&store) {
+                            for mut session in journal.receivers.into_iter()
+                                .filter(|r| r.state == ReceiveState::Connected)
+                                .filter_map(|r| r.session)
+                                .chain(crate::mesh::library_primary_session().ok())
+                            {
+                                if let Ok(host) = storage_host(&session) {
+                                    hosts.push(host);
+                                }
+                                erase(&mut session);
+                            }
+                        }
+                        for probe in probes { let _ = probe.send(hosts.clone()); }
                     }
                     let open_requests = std::mem::take(
                         &mut *shared
@@ -1768,6 +1791,26 @@ fn source_control() -> Result<Arc<Control>> {
         .upgrade()
         .ok_or_else(|| "Your saved libraries are still being restored.".into())
 }
+fn storage_host(session: &Value) -> Result<mesh_connect::account::SessionConnection> {
+    let authority = authority_from_session(session)?;
+    let mut fields = json!({"mesh":authority.credential, "relayAllowlist":crate::desktop_device_links::account_policy()?});
+    let host = mesh_connect::account::SessionConnection::new(&fields);
+    erase(&mut fields);
+    host
+}
+
+#[cfg(not(target_os = "tvos"))]
+pub(crate) fn storage_hosts() -> Vec<mesh_connect::account::SessionConnection> {
+    let Ok(control) = source_control() else {return vec![]};
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    if let Ok(mut queue) = control.storage.lock() {
+        if !queue.is_empty() {return vec![];}
+        queue.push(reply);
+    } else {return vec![];}
+    control.wake.notify_all();
+    result.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or_default()
+}
+
 /// Public source identifiers only. Session descriptors remain in the protected owner.
 pub(crate) fn sources() -> Result<Value> {
     let selected = crate::mesh::library_authorizer()

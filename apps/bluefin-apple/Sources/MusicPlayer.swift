@@ -351,6 +351,11 @@ struct MusicCollection: View {
         }
         if let session = store.session {
             Button { Task { await store.offline.download(item, session: session) } } label: { Label("Download", systemImage: "arrow.down.circle") }
+            if session.meshSessionId != nil {
+                Button { Task { await store.offline.download(item, session: session, local: true) } } label: {
+                    Label("Save on this device", systemImage: "arrow.down.to.line")
+                }
+            }
         }
     }
     private func load(key: String) async {

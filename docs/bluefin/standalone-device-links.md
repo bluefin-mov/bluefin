@@ -154,13 +154,19 @@ Removing the introducing link withdraws grants issued through it. Discovery
 may need the introducing peer to be reachable once. Once enrolled, recipients
 connect directly to the library and can reopen it without that peer.
 
-## Browser storage and permissions
+## Download storage and permissions
 
 On the website, choose **Connect settings → Storage** or **Settings → Sources →
 Storage**. **Automatic** is the default for new downloads. An existing choice
 of browser, linked library or file picker takes precedence. Adding your own
 files from the browser keeps them local. Changing the download destination
 leaves all existing copies where they are.
+
+On desktop, open the details of a downloadable library title and choose
+**Download**. In the Apple and Android music apps, choose **Download** for
+a permitted track. On Apple TV, open the track details. **Save on this
+device** explicitly requests a local copy for offline use. Download controls
+depend on the source granting permission and the client supporting the file.
 
 For each automatic save, Bluefin asks the account’s approved libraries which
 ones can accept an encrypted download. Each library checks the live grant
@@ -169,7 +175,9 @@ already holds media. This check sends no title or file data. A read-only
 library, a full destination and a library that does not respond in time are
 skipped. Bluefin compares remaining space, favoring established libraries
 over similarly sized empty stores. If no suitable grant is available, the
-encrypted copy stays in the browser.
+copy stays on this device. The browser encrypts its local copy. The desktop
+app exports a file to **Downloads/Bluefin**. Apple and Android use the
+signed-in account’s offline audio cache. Local cache limits still apply.
 
 For example, if A offers B storage and B shares A’s library with C, C can
 read permitted media from A. C can save a private copy on B if B offers
@@ -178,7 +186,16 @@ a device name never counts as a grant. The same rules apply in reverse.
 Grant checks continue through the transfer. A failed partial transfer stops
 without replaying the file on a different host.
 
-Open the destination library and choose **Storage → Your encrypted copies**
+A linked save is encrypted on the sending device. It does not make the file
+available offline. On the originating device, choose **Save on this device**
+to retrieve it. Desktop verifies the linked copy when you choose **Download**
+again and offers **Remove linked copy**. On Apple and Android, open
+**Downloads** to manage saved tracks. **Remove both copies** deletes the
+linked copy and the offline track. Keep the original files. A native
+download needs the originating installation’s protected key and local
+download record. Clearing app data can make that copy inaccessible.
+
+On the web, open the destination library and choose **Storage → Your encrypted copies**
 to copy a download back to the browser or delete it. The file picker exports
 an unencrypted file. A .bf recovery file contains profile settings and
 settled connections. Back up original media separately. Clearing site data

@@ -53,7 +53,7 @@ private struct MeshRequestIdentity: Decodable, Sendable { let requestId: String 
 enum MeshRevocationVault {
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "mov.bluefin.app.mesh.revocations",
+         kSecAttrService as String: BluefinKeychainServices.service("mesh.revocations"),
          kSecAttrAccount as String: "pending", kSecAttrSynchronizable as String: false]
     }
     static func load() throws -> [MeshRevocation] {

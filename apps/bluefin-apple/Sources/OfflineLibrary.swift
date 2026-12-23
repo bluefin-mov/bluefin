@@ -8,6 +8,7 @@ struct OfflineRecord: Decodable, Identifiable {
     var bytes: UInt64
     var totalBytes: UInt64?
     var localUrl: String?
+    var hasLinkedCopy: Bool?
     var item: MediaItem?
     var error: String?
     var id: String { itemId }
@@ -154,12 +155,16 @@ private struct OfflinePage: Decodable { var Items: [OfflineRecord] }
         } catch is CancellationError {} catch { if generation == current { failure = error.localizedDescription } }
     }
 
-    func download(_ item: MediaItem, session: AccountSession) async {
+    func download(_ item: MediaItem, session: AccountSession, local: Bool = false) async {
         guard isConnected(session), !Task.isCancelled else { return }
         guard item.Type == "Audio" else { failure = "Only music can be downloaded here."; return }
         let current = generation
         do {
-            let started: OfflineRecord = try await RustBridge.call("downloadStart", session: session, fields: ["cacheRoot": try Self.root().path, "itemId": item.Id])
+            var fields: [String: Any] = ["cacheRoot": try Self.root().path, "itemId": item.Id, "destination": local ? "local" : "auto"]
+            if !local || records.contains(where: { $0.itemId == item.Id && $0.state == "linked" }) {
+                fields["downloadHosts"] = RustBridge.downloadHosts(for: session)
+            }
+            let started: OfflineRecord = try await RustBridge.call("downloadStart", session: session, fields: fields)
             guard generation == current, isConnected(session) else { return }
             if started.state == "downloading" { startMonitoring(session) }
             await refresh(session)
@@ -172,7 +177,10 @@ private struct OfflinePage: Decodable { var Items: [OfflineRecord] }
         guard isConnected(session), !Task.isCancelled else { return }
         let current = generation
         do {
-            let _: EmptyValue = try await RustBridge.call("downloadRemove", session: session, fields: ["cacheRoot": try Self.root().path, "itemId": record.itemId])
+            var fields: [String: Any] = ["cacheRoot": try Self.root().path, "itemId": record.itemId]
+            if record.hasLinkedCopy == true { fields["downloadHosts"] = RustBridge.downloadHosts(for: session) }
+            let _: EmptyValue = try await RustBridge.call(record.hasLinkedCopy == true ? "downloadRemoveLinked" : "downloadRemove",
+                session: session, fields: fields)
             if generation == current { await refresh(session) }
         } catch { if generation == current { failure = error.localizedDescription } }
     }
@@ -210,7 +218,7 @@ struct DownloadsView: View {
     var body: some View {
         Group {
             if offline.records.isEmpty && !offline.loading {
-                EmptyLibrary(title: "Your library, wherever you go", message: "Download songs from an album or track menu to listen without a connection.", symbol: "arrow.down.circle")
+                EmptyLibrary(title: "Your library, wherever you go", message: "Download a song to your preferred storage or choose Save on this device for offline listening.", symbol: "arrow.down.circle")
             } else {
                 List {
                     Section {
@@ -218,7 +226,7 @@ struct DownloadsView: View {
                             HStack(spacing: 14) {
                                 if let item = record.item {
                                     Button { Task { await store.playMusic([item]) } } label: { MusicRow(item: item) }
-                                        .buttonStyle(.plain).disabled(record.state != "completed")
+                                        .buttonStyle(.plain).disabled(record.state != "completed" && record.state != "linked")
                                 } else { Label("Music download", systemImage: "music.note") }
                                 Spacer(minLength: 8)
                                 VStack(alignment: .trailing, spacing: 5) {
@@ -226,6 +234,9 @@ struct DownloadsView: View {
                                         if let progress = record.progress { ProgressView(value: progress).frame(width: 64) }
                                         else { ProgressView() }
                                         Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: record.bytes), countStyle: .file)).font(.caption).foregroundStyle(.secondary)
+                                    } else if record.state == "linked" {
+                                        Label("Linked library", systemImage: "lock.fill").font(.caption)
+                                        if let error = record.error { Text(error).font(.caption) }
                                     } else {
                                         Image(systemName: record.state == "completed" ? "checkmark.circle.fill" : "exclamationmark.circle").foregroundColor(record.state == "completed" ? .accentColor : .secondary)
                                     }
@@ -277,8 +288,15 @@ struct DownloadsView: View {
             Button("OK") { offline.failure = nil }
         } message: { Text(offline.failure ?? "") }
     }
-    private func downloadAction(_ record: OfflineRecord) -> some View {
-        Button(record.state == "downloading" ? "Cancel download" : "Remove download") {
+    @ViewBuilder private func downloadAction(_ record: OfflineRecord) -> some View {
+        if record.state == "linked", let item = record.item, let session = store.session {
+            Button("Save on this device") {
+                Task { await offline.download(item, session: session, local: true) }
+            }
+        }
+        let removeTitle = record.hasLinkedCopy == true
+            ? (record.state == "linked" ? "Remove linked copy" : "Remove both copies") : "Remove download"
+        Button(record.state == "downloading" ? "Cancel download" : removeTitle) {
             guard let session = store.session else { return }
             Task {
                 if record.state == "downloading" { await offline.cancel(record, session: session) }

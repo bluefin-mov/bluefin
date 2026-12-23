@@ -440,10 +440,10 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
             busy = false
         }
     }
-    fun download(item: LibraryItem) {
+    fun download(item: LibraryItem, local: Boolean = false) {
         if (demo || core.account == null) { error = "Connect a library to download authorized audio."; return }
         viewModelScope.launch {
-            runCatching { core.call("downloadStart", JSONObject().put("itemId", item.id)) }
+            runCatching { core.call("downloadStart", JSONObject().put("itemId", item.id).put("destination", if (local) "local" else "auto")) }
                 .onSuccess { error = "Download started. Refresh Downloads for status." }
                 .onFailure { error = it.message }
         }
@@ -452,7 +452,7 @@ class LibraryModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             runCatching {
                 val owner = core.account
-                if (operation == "downloadRemove") MusicService.stopAndJoin()
+                if (operation == "downloadRemove" || operation == "downloadRemoveLinked") MusicService.stopAndJoin()
                 if (operation != "downloads") core.callOwned(owner, operation, JSONObject().put("itemId", id))
                 core.callOwned(owner, "downloads")
             }.onSuccess { v -> val a = v.optJSONArray("Items"); downloads = if (a == null) emptyList() else (0 until a.length()).map { a.getJSONObject(it).toString() } }

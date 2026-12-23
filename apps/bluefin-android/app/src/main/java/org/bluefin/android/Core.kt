@@ -609,6 +609,27 @@ class CoreClient private constructor(private val context: Context?, store: Clean
         return MeshRequestSnapshot(owner, input.toString())
     }
 
+    private fun downloadHosts(owner: Account, active: JSONObject): org.json.JSONArray {
+        val hosts = org.json.JSONArray()
+        val seed = active.getJSONObject("mesh").getString("deviceSeed")
+        var remaining = 48 * 1024
+        val choices = runCatching { savedLibrarySessions?.choices().orEmpty() }.getOrDefault(emptyList())
+        for ((account, _) in choices) {
+            if (account == owner) continue
+            runCatching {
+                val fields = decoratedMeshRequest(account)
+                val mesh = fields.getJSONObject("mesh")
+                if (mesh.getString("deviceSeed") != seed) return@runCatching
+                val stamp = admitMesh(account, additional = true).stamp
+                mesh.remove("deviceSeed")
+                val host = JSONObject().put("mesh", mesh).put("meshOwner", stamp)
+                val size = host.toString().toByteArray(Charsets.UTF_8).size + 1
+                if (size <= remaining) { hosts.put(host); remaining -= size }
+            }
+        }
+        return hosts
+    }
+
     private fun request(op: String, fields: JSONObject, owner: Account?): JSONObject =
         sendRequest(op, fields, owner, prepareMeshRequest(op, owner))
 
@@ -623,6 +644,9 @@ class CoreClient private constructor(private val context: Context?, store: Clean
             JSONObject(checkNotNull(prepared).encoded)
         } else owner?.json() ?: JSONObject()
         fields.keys().forEach { input.put(it, fields.get(it)) }
+        if (owner?.meshSessionId != null && (op == "downloadStart" || op == "downloadRemoveLinked")) {
+            input.put("downloadHosts", downloadHosts(owner, input))
+        }
         // A legacy optional route is never allowed to override the captured mesh.
         if (owner?.meshSessionId != null) input.remove("iroh")
         exchange?.let { return it(op, input, owner) }
