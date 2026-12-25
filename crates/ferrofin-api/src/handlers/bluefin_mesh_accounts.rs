@@ -124,6 +124,14 @@ impl Service {
             "SELECT json_extract(h.value,'$.removed') AS removed,
                     json_extract(h.value,'$.withdrawn') AS withdrawn,
                     json_extract(h.value,'$.introducedBy') IS NOT NULL AS introduced,
+                    (a.ParentSessionId IS NULL AND json_extract(h.value,'$.approved')=1 AND EXISTS (
+                       SELECT 1 FROM BluefinMeshSessions s
+                       JOIN BluefinSessionViewers v ON v.SessionId=s.Id AND v.ViewerId=s.UserId
+                       JOIN BluefinPasskeyLibraries b ON b.SessionId=s.Id AND b.Verifier=v.VerifiedKey
+                       JOIN BluefinPasskeyViewers p ON p.LibraryId=s.UserId
+                            AND p.ViewerId=s.UserId AND p.Verifier=b.Verifier
+                       WHERE s.Id=a.SessionId AND s.Revoked=0 AND s.Expires>?2
+                    )) IS TRUE AS verified_owner,
                     COALESCE(json_extract(h.value,'$.resources'),
                              json_extract(d.Peers,'$.direct_resources'),0) AS resources,
                     json_extract(d.Peers,'$.mesh_paused') AS paused,
@@ -134,15 +142,18 @@ impl Service {
              JOIN json_each(d.Peers,'$.library_handoffs') h
                ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
              WHERE a.SessionId=?1 AND a.State='consumed'
-             UNION ALL SELECT 0,0,1,0,0,1 FROM BluefinDeviceAccess
+             UNION ALL SELECT 0,0,1,0,0,0,1 FROM BluefinDeviceAccess
              WHERE SessionId=?1 AND State='consumed' AND ParentSessionId IS NOT NULL"
-        ).bind(session).fetch_optional(self.db.pool()).await.map_err(storage)?;
+        ).bind(session).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?;
         let Some(row) = row else { return Ok(false) };
         if row.get::<bool,_>("removed") || row.get::<bool,_>("withdrawn")
             || row.get::<Option<bool>,_>("paused").unwrap_or(false) || !row.get::<bool,_>("linked") {
             return Err(failed());
         }
-        Ok(row.get::<bool,_>("introduced") || !row.get::<bool,_>("resources"))
+        // An introduction is not an owner credential. Only this grant's sealed
+        // and verified owner account can use the same permissions as a direct link.
+        let other = row.get::<bool, _>("introduced") && !row.get::<bool, _>("verified_owner");
+        Ok(other || !row.get::<bool, _>("resources"))
     }
 }
 enum Ceremony {

@@ -267,6 +267,17 @@ history, Continue Watching, favorites and preferences. Share the library with
 friends without marking their devices as yours. A browser that already has
 another passkey cannot be moved into your account with this switch.
 
+An owner can connect a browser through another device. When its sealed
+library connection and verified passkey both match the library owner, it
+uses the owner's permissions on that host. The introducing device still
+has to be linked, and disabling resources or withdrawing access still takes
+effect. A different passkey keeps its own profile. Forwarding an invitation
+does not forward owner privileges.
+
+On Apple devices, an update checks for the same saved connection under the
+original app identifier. It keeps the device key and pending sign-outs
+together. It does not enroll a new device or copy private keys.
+
 Each host stores its own viewing and request records. Restoring a sealed session
 or proving the same passkey on another approved link to that host reopens the
 personal viewer. This does not copy media, browser-only files or history between

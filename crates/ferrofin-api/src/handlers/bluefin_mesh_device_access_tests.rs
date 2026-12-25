@@ -1504,6 +1504,38 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
         .await
         .unwrap();
     assert!(!revoked);
+    // A second owner device can arrive through a phone. An unrelated
+    // viewer on the same route cannot inherit the phone's permissions.
+    let phone = paired_peer(&DeviceIdentity::from_seed([194; 32]).unwrap());
+    let mut via_phone = profile.clone();
+    via_phone["peers"] = json!([phone]);
+    via_phone["library_handoffs"][0]["introducedBy"] = json!(phone);
+    via_phone["library_handoffs"][0]["resources"] = json!(true);
+    let db = &f.db;
+    let set_profile = |value: Value| {
+        async move {
+            sqlx::query("UPDATE BluefinDeviceLinkState SET Peers=? WHERE Id=1")
+                .bind(value.to_string()).execute(db.writer()).await.unwrap();
+        }
+    };
+    set_profile(via_phone.clone()).await;
+    assert!(!f.service.library_read_only(session).await.unwrap());
+    sqlx::query("UPDATE BluefinSessionViewers SET VerifiedKey=NULL WHERE SessionId=?")
+        .bind(session).execute(f.db.writer()).await.unwrap();
+    assert!(f.service.library_read_only(session).await.unwrap());
+    f.service.prove_viewer(session, &device.public_key(), &verifier).await.unwrap();
+    assert!(!f.service.library_read_only(session).await.unwrap());
+    sqlx::query("UPDATE BluefinPasskeyViewers SET ViewerId=? WHERE Verifier=?")
+        .bind(&principal).bind(verifier.as_slice()).execute(f.db.writer()).await.unwrap();
+    assert!(f.service.library_read_only(session).await.unwrap());
+    sqlx::query("UPDATE BluefinPasskeyViewers SET ViewerId=? WHERE Verifier=?")
+        .bind(guid_to_db(owner)).bind(verifier.as_slice()).execute(f.db.writer()).await.unwrap();
+    via_phone["library_handoffs"][0]["resources"] = json!(false);
+    set_profile(via_phone.clone()).await;
+    assert!(f.service.library_read_only(session).await.unwrap());
+    via_phone["library_handoffs"][0]["withdrawn"] = json!(true);
+    set_profile(via_phone).await;
+    assert!(f.service.library_read_only(session).await.is_err());
     client.close().await;
     stop.send(true).unwrap();
     task.await.unwrap();
