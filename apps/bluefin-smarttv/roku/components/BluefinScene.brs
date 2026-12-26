@@ -45,6 +45,8 @@ sub init()
     m.singClock.ObserveField("fire", "followSing")
     m.singLines = invalid
     m.singOffset = 0
+    m.videoStart = invalid
+    m.pendingStarted = false
     m.audio = m.top.findNode("audio")
     m.progress = m.top.findNode("progress")
     m.list.ObserveField("itemSelected", "selected")
@@ -877,11 +879,13 @@ sub response()
             m.video.visible = true
             m.video.SetFocus(true)
         end if
+        ' Set native VOD resume metadata before assigning the content. Live
+        ' keeps the stream's edge, and audio retains its server offset.
+        if m.player = m.video and m.videoStart <> invalid then node.playStart = m.videoStart
+        m.pendingStarted = true
         m.player.content = node
         m.player.control = "play"
-        m.progress.control = "start"
         if m.player = m.video then showNativeVideo() else playbackControls()
-        api("report", "/Sessions/Playing", "POST", playbackReport())
     else if m.requestKind = "release"
         if m.publicDeferred <> invalid
             pending = m.publicDeferred
@@ -1163,20 +1167,39 @@ sub beginPlay(item as Object, selection as Dynamic)
         m.status.text = "This Roku did not report support for the safe playback codec."
         return
     end if
-    m.current = item
-    m.singOffset = 0
-    if selection <> invalid
-        if selection.startTicks <> invalid then m.singOffset = selection.startTicks / 10000000.0
+    timeline = libraryPlaybackTimeline(item, selection)
+    if timeline = invalid
+        m.status.text = "The saved playback position is invalid."
+        return
     end if
-    options = {kind:kind, maxBitrate:bitrate, startTicks:0}
+    m.current = item
+    m.singOffset = timeline.offset
+    m.videoStart = timeline.videoStart
+    options = {kind:kind, maxBitrate:bitrate, startTicks:timeline.startTicks}
     if selection <> invalid
-        if selection.startTicks <> invalid then options.startTicks = selection.startTicks
         if selection.trackType = "Audio" then options.audioStreamIndex = selection.index
         if selection.trackType = "Subtitle" then options.subtitleStreamIndex = selection.index
     end if
     m.playbackGeneration = m.playbackGeneration + 1
     api("lease", "/Bluefin/TV/v1/leases", "POST", {version:1, itemId:item.Id.Replace("-", "").LCase(), playback:options})
 end sub
+function libraryPlaybackTimeline(item as Object, selection as Dynamic) as Dynamic
+    ticks = 0
+    if selection <> invalid
+        if selection.startTicks <> invalid then ticks = selection.startTicks
+    end if
+    seconds = singSeconds(ticks)
+    if seconds = invalid then return invalid
+    if seconds < 0 or seconds > 604800 then return invalid
+    result = {startTicks:ticks, offset:seconds, videoStart:invalid}
+    if item.Type <> "Audio" and item.Type <> "TvChannel"
+        result.startTicks = 0
+        result.offset = 0
+        result.videoStart = seconds
+    end if
+    return result
+end function
+
 sub showNativeVideo()
     publicInvalidate()
     m.categories.visible = false
@@ -1299,6 +1322,7 @@ sub stopPlayer()
     m.pendingPublic = invalid
     m.publicPlaying = false
     m.progress.control = "stop"
+    m.pendingStarted = false
     m.player.control = "stop"
     m.video.visible = false
     if m.lease <> invalid
@@ -1309,7 +1333,11 @@ sub stopPlayer()
 end sub
 sub playerState()
     state = m.player.state
-    if state = "error"
+    if state = "playing" and m.pendingStarted and m.lease <> invalid
+        m.pendingStarted = false
+        m.progress.control = "start"
+        api("report", "/Sessions/Playing", "POST", playbackReport())
+    else if state = "error"
         leavePlayer()
         m.status.text = "The Roku player rejected this stream."
     else if state = "finished"

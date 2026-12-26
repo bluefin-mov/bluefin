@@ -248,3 +248,35 @@ test('never retry denied HLS access or nudge a paused or seeking player',async()
   assert.equal(JSON.parse(s.binding.sampleMedia(next)).failed,true);
   await s.binding.stopMedia(next);
 });
+
+test('native resume opens at its relative position and a pending manual seek wins',async()=>{
+  const s=setup();
+  s.video.readyState=0;
+  let atPlay;
+  s.video.play=async()=>{atPlay=s.video.currentTime;};
+  const owner=await s.binding.startMedia('https://server.example/','',
+    JSON.stringify({selection:{position:38},offset:8,hls:false}),false);
+  assert.equal(atPlay,30);
+  s.binding.controlMedia(owner,'seek',9);
+  s.video.currentTime=0;
+  s.video.onloadedmetadata();
+  assert.equal(s.video.currentTime,9);
+  await s.binding.stopMedia(owner);
+});
+
+test('a growing download or contiguous buffer does not spend the HLS retry',async()=>{
+  const s=recoveringPlayer();
+  s.video.__bluefinTransfer={bytes:0};
+  let end=3.5;
+  s.video.buffered={length:1,start:()=>0,end:()=>end};
+  const owner=await s.start();
+  s.video.onloadedmetadata();
+  s.video.readyState=2;
+  for(let i=0;i<30;i++){end+=0.1;s.timers[1000]();}
+  for(let i=0;i<30;i++){s.video.__bluefinTransfer.bytes+=100;s.timers[1000]();}
+  assert.deepEqual(s.actions,[]);
+  s.binding.controlMedia(owner,'seek',0);
+  s.fatal('networkError',503);
+  assert.deepEqual(s.actions,[0]);
+  await s.binding.stopMedia(owner);
+});

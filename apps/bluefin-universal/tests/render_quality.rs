@@ -73,3 +73,38 @@ fn source_resolution_is_not_replaced_with_540p() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+#[ignore = "requires an original seekable 8-second video and libmpv"]
+fn opens_at_the_bookmark_and_accepts_the_first_manual_seek() {
+    use bluefin_universal::mpv::Command;
+    let decoder = Decoder::start(
+        std::env::var("BLUEFIN_QUALITY_FIXTURE").unwrap(),
+        4.125,
+        true,
+        false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut resumed = false;
+    loop {
+        let snapshot = decoder.snapshot();
+        assert!(!snapshot.failed, "{:?}", snapshot.error);
+        if snapshot.loaded && snapshot.position > 0.0 && decoder.frame().is_some() {
+            if !resumed {
+                assert!(snapshot.position >= 4.0, "started at {}", snapshot.position);
+                resumed = true;
+                decoder.command(Command::Seek(1.0));
+            } else if (0.9..2.5).contains(&snapshot.position) {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "seek did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    decoder.stop();
+    while !decoder.snapshot().stopped {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

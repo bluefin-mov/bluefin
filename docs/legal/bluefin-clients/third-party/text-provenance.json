@@ -188,6 +188,9 @@
   "1e1e404af50ba15f8e96671eed25a644a2dbbf0cbe0a43a2950857e84d39d5dc": [
     "https://dl.google.com/dl/android/maven2/androidx/fragment/fragment/1.5.7/ : AndroidManifest.xml"
   ],
+  "1e2cf44eee478f56de55bb34da1d7619b6cb1b4d7ea9b8b5b1c076a40c541ce8": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-session/1.11.2/media3-session-1.11.2-sources.jar"
+  ],
   "1e860b66ad4646c4f188d5ee6f0be5192089c1c066cb42a6d25285c250543444": [
     "https://crates.io/crates/crypto-primes/0.7.2 : LICENSE-MIT"
   ],
@@ -332,6 +335,9 @@
   "26cdda6660b48c74b37d2ef1babd276de1d73f00f8756b9180448de99713a1a4": [
     "https://crates.io/crates/spez/0.1.2 : LICENSE"
   ],
+  "273818e44beb2a926ebb51d0ac071537acd164d2ec449ffb8081840240b72677": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-common/1.11.2/media3-common-1.11.2-sources.jar"
+  ],
   "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427": [
     "https://crates.io/crates/futures-channel/0.3.34 : LICENSE-APACHE",
     "https://crates.io/crates/futures-core/0.3.34 : LICENSE-APACHE",
@@ -352,6 +358,9 @@
   ],
   "29ed9a0ca9a7fb4aa7118c5e83e61ebbb0911826ab269a1056bb693c507c1e83": [
     "https://dl.google.com/dl/android/maven2/androidx/concurrent/concurrent-futures/1.1.0/concurrent-futures-1.1.0-sources.jar"
+  ],
+  "2a0669064495387c3ba697ceac636640f0f7b895675b227f00d55cd82360e963": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-extractor/1.11.2/media3-extractor-1.11.2-sources.jar"
   ],
   "2a7df90e60fd5512b8bca35d3ce90e068f21c52d962855053fd1d9e2e7ca0f16": [
     "https://crates.io/crates/yasna/0.6.0 : LICENSE-MIT"
@@ -374,6 +383,9 @@
   ],
   "2d1c57bff28344b9e698f51063bc8509799cc4c99a4e0cf2aa3f7e7c3e1f9a9d": [
     "https://crates.io/crates/base64ct/1.8.3 : LICENSE-MIT"
+  ],
+  "2ec4e72e9adcb7b38b1a0bb7c67656894e33476eb1119fef0bfd0f421f3b76d0": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer-hls/1.11.2/media3-exoplayer-hls-1.11.2-sources.jar"
   ],
   "2f2d99230bfb9232f76a11e7da755aaffa4cf079f8bfe9fd4679a0cac9521fe4": [
     "https://dl.google.com/dl/android/maven2/androidx/credentials/credentials-play-services-auth/1.6.0/ : original-source-legal-comments"
@@ -761,6 +773,9 @@
     "https://crates.io/crates/futures-task/0.3.34 : LICENSE-MIT",
     "https://crates.io/crates/futures-util/0.3.34 : LICENSE-MIT"
   ],
+  "68b3368456819e060f37ee5263deef78e2b093c45b92254b69d52d018575209f": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-container/1.11.2/media3-container-1.11.2-sources.jar"
+  ],
   "69b9835ecea2653e9009b4183bb76ef2fddbeff7d01e7d53202f6451e88cf88e": [
     "https://dl.google.com/dl/android/maven2/androidx/core/core/1.13.1/core-1.13.1-sources.jar"
   ],
@@ -891,6 +906,9 @@
   "7c6c032bf8c84fb4cd99784965a39be9e836fb7f244b3cf40c42faf4b211c10a": [
     "https://crates.io/crates/iroh/1.4.1 : LICENSE-BSD3",
     "https://static.crates.io/crates/iroh/iroh-1.4.2.crate : LICENSE-BSD3"
+  ],
+  "7c7f69d400bfe147ef4ef2bca8a6a642ee08da971d52caf53a2bb5df4eb76931": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-ui/1.11.2/media3-ui-1.11.2-sources.jar"
   ],
   "7cfafc877eccc46c0e346ccbaa5c51bb6b894d2b818e617d970211e232785ad4": [
     "https://crates.io/crates/hyper-rustls/0.27.10 : LICENSE-ISC",
@@ -1425,6 +1443,9 @@
   "a9a12566c3632ce20e07956ff1f1739fb614500fa4e4c6ee71fc6b940b202bc9": [
     "https://dl.google.com/dl/android/maven2/androidx/media3/media3-extractor/1.6.1/media3-extractor-1.6.1-sources.jar"
   ],
+  "aa0c511a3ccf3bd3708433fd4c3007d9cfe5ee3859b6c82e693273f3136ba1a8": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer/1.11.2/media3-exoplayer-1.11.2-sources.jar"
+  ],
   "aacce3412add416553e91345dc24acdd42cd5533234c45c03c25154b31778981": [
     "https://dl.google.com/dl/android/maven2/androidx/lifecycle/lifecycle-runtime-compose-android/2.9.0/lifecycle-runtime-compose-android-2.9.0-sources.jar"
   ],
@@ -1492,6 +1513,9 @@
   "b546b16bc00f31df6f3258a4e099a807125866ac15bae9271fa7c8ce6bdb9f33": [
     "https://dl.google.com/dl/android/maven2/androidx/credentials/credentials-play-services-auth/1.6.0/ : AndroidManifest.xml"
   ],
+  "b5e3011eff8d72984a700a09255906176d327eb1d88a9cc6806806977325f0ae": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-datasource/1.11.2/media3-datasource-1.11.2-sources.jar"
+  ],
   "b67acfaaf787b346e1d3bf7654b4fabfd20360fdeb4351cc5e9d624147824527": [
     "https://crates.io/crates/poly1305/0.9.1 : LICENSE-MIT"
   ],
@@ -1523,6 +1547,9 @@
   ],
   "bb42603d5426d2332695eb0392b4e1e193e2eb709ebe9314883f73888ca5ec24": [
     "https://static.crates.io/crates/proc-macro-error/proc-macro-error-0.4.12.crate : LICENSE-APACHE"
+  ],
+  "bb52928ef3f92d2b4fc26d9c201f4b5407235b17535b77a89cb2ea1d5681b413": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-decoder/1.11.2/media3-decoder-1.11.2-sources.jar"
   ],
   "bc688bb3647e4f5d49144c89f477defd4bbfdd1ff54901256a93157237876f49": [
     "https://dl.google.com/dl/android/maven2/androidx/appcompat/appcompat/1.2.0/ : original-source-legal-comments"
@@ -1708,6 +1735,9 @@
   "d4fffe07c625a42ecc075dc41f0fc32a21ad165bfc8981baaa623188e559021b": [
     "https://crates.io/crates/g2p/1.2.2 : LICENSE-APACHE",
     "https://crates.io/crates/g2poly/1.2.2 : LICENSE-APACHE"
+  ],
+  "d52818e8b635786e0c9ee647b696ac344973c4e3a9ba0c6bfc22703c1dc18bc3": [
+    "https://dl.google.com/dl/android/maven2/androidx/media3/media3-database/1.11.2/media3-database-1.11.2-sources.jar"
   ],
   "d59d2723bbc1627b629429a9c779d5dcfde579c9723e6ded1052931c4e8efa0a": [
     "https://static.crates.io/crates/proc-macro-hack/proc-macro-hack-0.5.20+deprecated.crate : LICENSE-MIT"

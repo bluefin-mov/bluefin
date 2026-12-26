@@ -434,8 +434,8 @@ fn validate_request(input: &HttpRequest, media: bool) -> Result<(Method, Uri), A
 // quality, a capability check, or a request from an unrelated player.
 fn apply_automatic_quality(
     input: &mut HttpRequest,
-    relay: bool,
-    rtt_ms: u64,
+    _relay: bool,
+    _rtt_ms: u64,
     estimate: Option<u64>,
     loss: bool,
 ) {
@@ -456,17 +456,14 @@ fn apply_automatic_quality(
     {
         return;
     }
-    // Leave headroom for audio, packet loss and segment size variation.
-    // A single short QUIC connection often has no bandwidth sample yet.
-    let cap = match estimate.filter(|rate| *rate > 0) {
-        Some(rate) => {
-            (rate.saturating_mul(if loss { 5 } else { 7 }) / 10).clamp(640_000, 80_000_000)
-        }
-        None if loss || rtt_ms >= 130 => 720_000,
-        None if rtt_ms >= 55 => 1_100_000,
-        None if relay => 2_400_000,
-        None => return,
+    // Relay and RTT describe the current route, not its sustainable bandwidth.
+    // Iroh may upgrade a relay-first connection immediately after this request.
+    // Avoid locking playback into a low-quality transcode before any measurement
+    // exists. Keep headroom when the controller supplies a positive bit/s estimate.
+    let Some(rate) = estimate.filter(|rate| *rate > 0) else {
+        return;
     };
+    let cap = (rate.saturating_mul(if loss { 5 } else { 7 }) / 10).clamp(1, 80_000_000);
     value["MaxStreamingBitrate"] = json!(cap);
     value["DeviceProfile"]["MaxStreamingBitrate"] = json!(cap);
     if input.json_body.is_some() {
@@ -825,7 +822,7 @@ async fn forward(
         for chunk in bytes.chunks(CHUNK) {
             require_network(state)?;
             service
-                .authorization(state, peer, &control.session_id, origin)
+                .authorize_stream_part(peer, &control.session_id, &authorization)
                 .await?;
             connection
                 .send_response_part(binary, Some(chunk))
@@ -853,7 +850,7 @@ async fn forward(
                 if send_len > 0 {
                     require_network(state)?;
                     service
-                        .authorization(state, peer, &control.session_id, origin)
+                        .authorize_stream_part(peer, &control.session_id, &authorization)
                         .await?;
                     connection
                         .send_response_part(binary, Some(&pending[..send_len]))
@@ -866,7 +863,7 @@ async fn forward(
         if !pending.is_empty() {
             require_network(state)?;
             service
-                .authorization(state, peer, &control.session_id, origin)
+                .authorize_stream_part(peer, &control.session_id, &authorization)
                 .await?;
             connection
                 .send_response_part(binary, Some(&pending))
@@ -1024,16 +1021,26 @@ mod tests {
     fn mesh_playback_budgets_automatic_quality_only() {
         for (relay, rtt, estimate, loss, original, expected) in [
             (false, 4, None, false, 80_000_000, 80_000_000),
-            (true, 140, None, false, 80_000_000, 720_000),
-            (false, 70, None, false, 80_000_000, 1_100_000),
+            (true, 140, None, false, 80_000_000, 80_000_000),
+            (false, 70, None, false, 80_000_000, 80_000_000),
+            (true, 140, None, true, 80_000_000, 80_000_000),
+            (true, 10, None, false, 80_000_000, 80_000_000),
+            (false, 140, Some(0), true, 80_000_000, 80_000_000),
+            (false, 4, Some(100_000), false, 80_000_000, 70_000),
+            (false, 4, Some(400_000_000), false, 80_000_000, 80_000_000),
             (true, 10, Some(1_000_000), false, 80_000_000, 700_000),
             (true, 10, Some(2_000_000), true, 80_000_000, 1_000_000),
             (true, 140, None, true, 200_000_000, 200_000_000),
             (true, 140, None, true, 3_000_000, 3_000_000),
         ] {
-            for structured in [false, true] {
+            for (structured, name) in [
+                (false, "Bluefin native asset-probed playback"),
+                (true, "Bluefin native asset-probed playback"),
+                (false, "Bluefin Apple conservative SDR"),
+                (true, "Bluefin Apple conservative SDR"),
+            ] {
                 let profile = json!({"IsPlayback":true,"MaxStreamingBitrate":original,
-                    "DeviceProfile":{"Name":"Bluefin native asset-probed playback","MaxStreamingBitrate":original}});
+                    "DeviceProfile":{"Name":name,"MaxStreamingBitrate":original}});
                 let mut input = HttpRequest {
                     method: "POST".into(),
                     path: "/Items/a/PlaybackInfo".into(),
@@ -1051,6 +1058,32 @@ mod tests {
                     .unwrap_or_else(|| serde_json::from_slice(&input.body).unwrap());
                 assert_eq!(value["MaxStreamingBitrate"], expected);
                 assert_eq!(value["DeviceProfile"]["MaxStreamingBitrate"], expected);
+            }
+        }
+    }
+    #[test]
+    fn mesh_automatic_quality_preserves_unrecognized_and_manual_requests() {
+        for profile in [
+            json!({"IsPlayback":false,"MaxStreamingBitrate":80_000_000,
+                "DeviceProfile":{"Name":"Bluefin native asset-probed playback","MaxStreamingBitrate":80_000_000}}),
+            json!({"IsPlayback":true,"MaxStreamingBitrate":80_000_000,
+                "DeviceProfile":{"Name":"Other player","MaxStreamingBitrate":80_000_000}}),
+            json!({"IsPlayback":true,"MaxStreamingBitrate":80_000_000,
+                "DeviceProfile":{"Name":"Bluefin native asset-probed playback","MaxStreamingBitrate":3_000_000}}),
+            json!({"IsPlayback":true,"MaxStreamingBitrate":3_000_000,
+                "DeviceProfile":{"Name":"Bluefin native asset-probed playback","MaxStreamingBitrate":80_000_000}}),
+        ] {
+            for structured in [false, true] {
+                let mut input = HttpRequest {
+                    method: "POST".into(),
+                    path: "/Items/a/PlaybackInfo".into(),
+                    headers: vec![],
+                    body: if structured { vec![] } else { serde_json::to_vec(&profile).unwrap() },
+                    json_body: structured.then_some(profile.clone()),
+                };
+                apply_automatic_quality(&mut input, true, 140, Some(1_000_000), true);
+                let value = input.json_body.unwrap_or_else(|| serde_json::from_slice(&input.body).unwrap());
+                assert_eq!(value, profile);
             }
         }
     }

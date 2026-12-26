@@ -2314,3 +2314,6 @@ fn assert_invitation_representations_match(issued: &Value, original: &ConnectInv
     }
     assert!(serde_json::to_vec(issued).unwrap().len() <= 4 * 1024 * 1024);
 }
+
+#[path = "bluefin_mesh_stream_authorization_tests.rs"]
+mod stream_authorization;

@@ -253,6 +253,62 @@ class AuthenticatedRuntimeTest {
             try { c.inputStream.close() } finally { c.disconnect() }
         }.isFailure)
     }
+    @Test fun nativeVideoResumePlacesTheFirstFrameAtTheSavedPosition() = nativeResume("video")
+    @Test fun opaqueHlsCapabilityUsesTheNativeHlsSourceAndResumes() = nativeResume("video-hls")
+    private fun nativeResume(id: String) = signedIn {
+        val owner = core.account!!
+        println("NATIVE_VIDEO_READY")
+        await("Open the test app through T3 before native video qualification", 30) {
+            androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+                .getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED).isNotEmpty()
+        }
+        val tap = android.os.SystemClock.elapsedRealtime()
+        val observed = JSONObject()
+        main { observed.put("value", decoderObservations()) }
+        val startTicks = 15_000_000L
+        val plan = runBlocking { core.callOwned(owner, "playback", JSONObject().put("itemId", id)
+            .put("mediaType", "Video").put("startTicks", startTicks).put("fullVideoTimeline", true)
+            .put("androidCapabilities", observed.getJSONObject("value"))) }
+        lateinit var player: androidx.media3.exoplayer.ExoPlayer
+        var surface: android.view.Surface? = null
+        var firstPosition = -1L
+        var firstTime = 0L
+        try {
+            main {
+                surface = androidx.media3.exoplayer.video.PlaceholderSurface.newInstance(context, false)
+                player = nativeVideoPlayer(context)
+                player.setVideoSurface(surface)
+                player.addListener(object : androidx.media3.common.Player.Listener {
+                    override fun onRenderedFirstFrame() {
+                        if (firstPosition < 0) {
+                            firstPosition = player.currentPosition
+                            firstTime = android.os.SystemClock.elapsedRealtime() - tap
+                        }
+                    }
+                })
+                player.setMediaItem(androidx.media3.common.MediaItem.Builder().setUri(plan.getString("url"))
+                    .setMimeType(nativeStreamMimeType(plan)).build(),
+                    VideoPlaybackPolicy.startPositionMs(startTicks, plan.optLong("startOffsetTicks")))
+                player.prepare(); player.play()
+            }
+            await("Initial saved-position frame must decode", 20) {
+                firstPosition >= 1500 && player.currentPosition > 1700 && player.isPlaying
+            }
+            main { player.pause(); player.seekTo(500) }
+            await("An exact backward seek must reach the earlier frame") { player.currentPosition in 500..650 }
+            main { player.play() }
+            await("The same native player must resume after seeking") { player.isPlaying && player.currentPosition > 750 }
+            println("NATIVE_VIDEO_START format=$id firstFrameMs=$firstTime firstFramePositionMs=$firstPosition")
+        } finally {
+            main { runCatching { player.release() }; surface?.release() }
+            runBlocking {
+                core.callOwned(owner, "releasePlayback", JSONObject().put("itemId", id)
+                    .put("playSessionId", plan.getString("playSessionId")).put("playMethod", plan.getString("playMethod")))
+                core.callOwned(owner, "stopPlaybackProxy", JSONObject().put("proxyId", plan.getString("proxyId")))
+            }
+        }
+    }
+
     @Test fun nativeLogoutBooleansRemainIndependentAndForeignFilesSurvive() {
         val root=java.io.File(context.noBackupFilesDir.canonicalFile,"logout-fixture-${java.util.UUID.randomUUID()}").apply { mkdirs() }
         val v=JSONObject().put("server","http://127.0.0.1:18765").put("allowLocalHttp",true).put("clientPlatform","android")

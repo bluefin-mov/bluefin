@@ -351,11 +351,22 @@ pub(crate) async fn previous_capture(
     .fetch_all(db.pool())
     .await
     .map_err(db_err)?;
-    Ok(rows.into_iter().find_map(|(id, path)| {
-        let id = Uuid::parse_str(&id).ok()?;
+    // The newest retry may have been consolidated into an earlier capture.
+    // Keep looking for the same airing if that file no longer exists.
+    for (id, path) in rows {
+        let Ok(id) = Uuid::parse_str(&id) else {
+            continue;
+        };
         let path = std::path::PathBuf::from(path);
-        capture_path_matches(target, &path).then_some((id, path))
-    }))
+        if capture_path_matches(target, &path)
+            && tokio::fs::symlink_metadata(&path)
+                .await
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            return Ok(Some((id, path)));
+        }
+    }
+    Ok(None)
 }
 
 fn capture_path_matches(target: &std::path::Path, path: &std::path::Path) -> bool {

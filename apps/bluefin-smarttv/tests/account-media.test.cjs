@@ -126,3 +126,23 @@ test('a denied segment is never retried',async()=>{
   t.player.handlers.get('error')(null,{fatal:true,type:'networkError',response:{code:403}});
   await tick();assert.equal(retried,false);assert.equal(t.faults.length,1);
 });
+
+test('library VOD requests its saved first fragment before loading; live keeps its native edge',async()=>{
+  for(const start of [0,362.55,null]){
+    const t=fixture();await t.media.play(root,'video',()=>true,start);
+    assert.equal(t.player.config.startPosition,start===null?-1:start);
+    await t.media.stop();
+  }
+  for(const invalid of [-1,NaN,Infinity,604801,'23']){
+    const t=fixture();await assert.rejects(t.media.play(root,'video',()=>true,invalid),/Invalid video start/);
+    assert.equal(t.calls.length,0);
+  }
+});
+
+
+test('web live recovery preserves the selected edge and never applies a VOD resume seek',async()=>{
+  const t=fixture();await t.media.play(root,'video',()=>true);
+  const actions=[];t.player.latestLevelDetails={live:true};t.player.startLoad=(...args)=>actions.push(args);
+  t.player.handlers.get('error')(null,{fatal:true,type:'networkError',response:{code:503}});
+  assert.deepEqual(actions,[[]]);assert.equal(t.faults.length,0);await t.media.stop();
+});

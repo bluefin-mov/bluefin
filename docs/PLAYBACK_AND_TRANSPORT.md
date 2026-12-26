@@ -10,9 +10,10 @@ tracks and decoder support can change the selected stream.
 | Client | Video path | What to verify |
 | --- | --- | --- |
 | iOS and tvOS | AVPlayer, with AetherEngine for eligible Matroska sources in the main build | Check a direct file, a remux and a compatibility stream. Test seeking while paused and playing, with rooms automatic, enabled and disabled. |
-| Android and Android TV | Media3 through the authenticated playback proxy | Check decoding, remote navigation, changing tracks and releasing the previous session. |
+| Android and Android TV | Media3 with device codec profiles and an explicit HLS type for private proxy URLs | Check decoding, remote navigation, changing tracks and releasing the previous session. |
 | Native desktop with libmpv | libmpv with bounded forward and backward buffering | Check hardware decoding and the fallback renderer separately. |
 | Browser | Browser video element with direct and room presentations | Check ownership when changing sources, seeking and leaving the room. Test with a cold cache as well as a warm cache. |
+| Roku and Vega | Roku Video and Vega HLS with the full on-demand timeline | Resume well into a title, seek behind the bookmark and check that progress uses the original clock. |
 | Web-based TV clients | Platform video element and supported streaming formats | Exercise native and segmented playback on each target model. |
 
 The Apple engine revision and notices are in [PlaybackLicenses](../apps/bluefin-apple/PlaybackLicenses/Sources.txt).
@@ -20,7 +21,41 @@ The Apple engine revision and notices are in [PlaybackLicenses](../apps/bluefin-
 and [Top Shelf provider](https://github.com/Moonfin-Client/Moonfin-Core/blob/bf78e4e2253a1fccaad7d1e2a6011fb5d86674b0/tvos/MoonfinTopShelf/ServiceProvider.swift)
 are implementation references. The server and account model remain Bluefin's.
 
+For TV grants, the server checks the selected source and playback policy
+before copying tracks into HLS. It can retain compatible SDR H.264 video
+up to 1080p and compatible stereo AAC-LC audio. Missing metadata, external
+tracks, bitrate limits and incompatible formats can require conversion.
+These limits apply to that TV compatibility path. They do not cap direct
+playback on devices with broader decoder support.
+
+## Apple room playback
+
+Switching views keeps the current player and playback position. On tvOS the
+room, lighting, remote and view controls sit beside the playback tools.
+Check that Back restores focus to the tool that opened each panel.
+
+The room uses a Metal texture at the decoder's output dimensions. AVFoundation
+converts HDR for the room's 8-bit SDR surface. Fullscreen playback can still
+use native HDR. The renderer keeps at most two GPU submissions in flight and
+retains the latest pending image. Its resolution budget follows camera motion
+and sustained GPU pressure. A paused picture gets a redraw as the budget
+recovers. Check both motion and the paused image on the target device.
+
+To verify the Den, run `node tests/room-radiance.mjs` in `apps/bluefin-gpui`
+with Playwright Chromium installed. Check the open lower edge from below,
+then switch off the pendant and vary daylight, the TV image and other lamps.
+The colored glass should pick up incident light and moving highlights.
+With all sources dark it should stay dark.
+
 ## Seeking and storage
+
+Use one timeline for a title. Convert the saved position to the stream clock
+once by subtracting any server start offset. Desktop libmpv gets the position
+before opening the file. The browser sets the native start position before
+metadata where supported, with a fallback at metadata load. An early manual
+seek takes precedence. For segmented playback, check both the moving buffer
+and playback position before retrying a stalled download. A paused player
+must remain paused.
 
 The native proxy can reuse completed ranges of eligible on-demand video
 during the same playback. It uses an unlinked scratch file with a 4 GiB
@@ -36,6 +71,14 @@ selection to first displayed frame independently from subsequent stalls,
 seek latency and renderer test duration.
 
 ## Transport boundaries
+
+Native Connect endpoints use Iroh's path selection. Keep relays available
+for initial contact and for networks where UDP cannot connect directly.
+A routed VLAN still needs a working route and firewall rules that allow the
+traffic. The browser transport in this build uses relays. Check the actual
+media connection when diagnosing slow transfers. A relay during setup or a
+single latency measurement does not establish a bitrate. Automatic playback
+uses a positive bandwidth estimate when available and preserves manual choices.
 
 Connect uses a pinned, mutually authenticated TLS 1.3 session with
 X25519MLKEM768 and ML-DSA-65. The outer peer identity and the inner

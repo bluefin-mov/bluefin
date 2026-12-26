@@ -117,7 +117,20 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         state.failed=true;state.error=message;feedback('failed',message);
       }
       if (meshHandle && video.__bluefinTransfer) video.__bluefinTransfer.generation=ack.generation;
-      video.onloadedmetadata=()=>{if(current!==state||!owns(state))return;if(state.loaded)return;state.loaded=true;const start=Math.max(0,plan.selection.position-plan.offset);if(start&&Number.isFinite(video.duration))video.currentTime=start;};
+      const bookmark = plan.live ? 0 : Math.max(0, plan.selection.position - plan.offset);
+      let initialPosition = bookmark;
+      video.onloadedmetadata=()=>{
+        if(current!==state||!owns(state)||state.loaded)return;
+        state.loaded=true;
+        // Some native decoders reset the pre-load seek. Do not seek again
+        // if the decoder already opened at the bookmark or the user moved.
+        if(initialPosition>0 && Number.isFinite(video.duration) &&
+           Math.abs(video.currentTime-initialPosition)>0.05)video.currentTime=initialPosition;
+      };
+      state.seek=position=>{
+        initialPosition=position;
+        video.currentTime=position;
+      };
       video.onended=()=>{if(current===state&&owns(state))state.eof=true;};
       video.onplaying=()=>{if(current===state&&owns(state))feedback('playing');};
       // Give the HLS decoder its media-error callback before declaring failure.
@@ -147,7 +160,7 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         state.remotePlayback = video.disableRemotePlayback;
         // Ask for the resume fragment first. Waiting for fragment zero before
         // seeking costs a full extra download on a paired library.
-        const startPosition = plan.live ? -1 : Math.max(0, plan.selection.position - plan.offset);
+        const startPosition = plan.live ? -1 : bookmark;
         state.hls=new Hls({startPosition,enableWorker:false,maxBufferLength:plan.live?20:30,maxMaxBufferLength:plan.live?40:60,backBufferLength:plan.live?10:60,maxBufferSize:(plan.live?32:64)*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:20000,fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1});
         // The playing fragment can lag several downloads behind the ABR
         // decision. Use its bytes and media duration, never network speed.
@@ -176,7 +189,7 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
             if(type==='networkError'&&!retried&&(!status||status===408||status===429||status>=500)){
               retried=true;
               if(!hls.levels?.length)hls.loadSource(ack.route);
-              else hls.startLoad(plan.live?-1:(video.currentTime||startPosition));
+              else hls.startLoad(plan.live ? -1 : (state.loaded ? video.currentTime : initialPosition));
               return;
             }
             if(type==='mediaError'&&!repaired){
@@ -190,19 +203,41 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         state.hls.on(Hls.Events.ERROR,(_,data)=>{
           if(data.fatal)recover(data.type,data.response?.code??data.networkDetails?.status);
         });
-        let last=video.currentTime,ticks=0;
+        // A stationary playhead can still be receiving its fragment. Only
+        // spend the bounded retry when both download and decoder have stalled.
+        function progress() {
+          const ranges=video.buffered;
+          let end=0;
+          if(ranges)for(let i=0;i<ranges.length;i++){
+            if(ranges.start(i)<=video.currentTime && video.currentTime<=ranges.end(i)){
+              end=ranges.end(i);
+              break;
+            }
+          }
+          return [video.currentTime,end,video.__bluefinTransfer?.bytes];
+        }
+        let last=progress(),ticks=0;
         state.watch=setInterval(()=>{
           if(!eligible())return;
-          const waiting=!video.paused&&!video.ended&&!video.seeking&&video.currentTime===last&&video.readyState<3;
+          const sample=progress();
+          const waiting=!video.paused&&!video.ended&&!video.seeking&&video.readyState<3&&
+            sample.every((value,i)=>value===last[i]);
           ticks=waiting?ticks+1:0;
-          last=video.currentTime;
+          last=sample;
           if(ticks>=15){
             ticks=0;
             recover('networkError');
           }
         },1000);
         state.hls.loadSource(ack.route);state.hls.attachMedia(video);
-      }else{video.src=ack.route;video.load();}
+      }else{
+        video.src=ack.route;video.load();
+        // Set the default playback start while the native element still
+        // has no metadata. A browser that rejects it uses the fallback above.
+        if(bookmark>0 && video.readyState===0){
+          try{video.currentTime=bookmark;}catch{}
+        }
+      }
       if(!plan.selection.startPaused){
         video.play().catch(error=>{
           if(current!==state||!owns(state)||state.failed||!video.paused)return;
@@ -234,7 +269,7 @@ export function controlMedia(owner,kind,value) {
   if(current?.owner!==owner||!owns(current))throw Error('This media source no longer owns playback.');
   const video=media();
   if(kind==='pause'){if(value)video.pause();else video.play().catch(()=>{if(current?.owner===owner&&owns(current))feedback('blocked','Press Play to resume');});}
-  if(kind==='seek'){if(!Number.isFinite(value)||value<0)throw Error('Invalid seek');video.currentTime=value;}
+  if(kind==='seek'){if(!Number.isFinite(value)||value<0)throw Error('Invalid seek');current.seek(value);}
   if(kind==='volume')video.volume=Math.max(0,Math.min(1,value/100));
 }
 export function delay(ms){return new Promise(resolve=>setTimeout(resolve,ms));}

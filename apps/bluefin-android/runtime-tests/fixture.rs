@@ -109,6 +109,15 @@ fn serve(
         format!(r#"{{"User":{{"Id":"fixture-user"}},"AccessToken":"{token}"}}"#)
     } else if path == "/Users/fixture-user" || path == "/Users/Me" {
         r#"{"Id":"fixture-user","Policy":{"EnableContentDownloading":true}}"#.to_owned()
+    } else if path.ends_with("PlaybackInfo") && path.contains("video-hls") {
+        r#"{"PlaySessionId":"fixture-hls-session","MediaSources":[{"Id":"fixture-hls-source","Container":"mpegts","SupportsDirectPlay":false,"TranscodingUrl":"/Videos/video-hls/master.m3u8","MediaStreams":[{"Type":"Video","Codec":"h264","Profile":"High","Width":320,"Height":180,"Level":30,"BitDepth":8,"VideoRangeType":"SDR"},{"Type":"Audio","Codec":"aac","Channels":2}]}]}"#.to_owned()
+    } else if path == "/Videos/video-hls/master.m3u8" {
+        respond(&mut s, 200, b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:3.0,\n0.ts\n#EXT-X-ENDLIST\n", "application/vnd.apple.mpegurl");
+        return;
+    } else if path == "/Videos/video-hls/0.ts" {
+        let media = std::fs::read(std::env::args().nth(3).expect("original transport stream path")).unwrap();
+        respond(&mut s, 200, &media, "video/mp2t");
+        return;
     } else if path.ends_with("PlaybackInfo") && path.contains("video") {
         r#"{"PlaySessionId":"fixture-session","MediaSources":[{"Id":"fixture-source","Container":"mp4","SupportsDirectPlay":true,"Protocol":"File","MediaStreams":[{"Type":"Video","Codec":"h264","Profile":"High","Width":320,"Height":180,"Level":30,"BitDepth":8,"VideoRangeType":"SDR"},{"Type":"Audio","Codec":"aac","Channels":2}]}]}"#.to_owned()
     } else if path.ends_with("PlaybackInfo") {

@@ -257,11 +257,11 @@ export function App({deviceId}: Props) {
       await bounded(p.initialize());
       await bounded(p.setMediaControlFocus(component));
       if (own !== epoch.current) { await p.deinitialize(); return; }
-      const url = await session.current!.acquire(item.Id.replace(/-/g,''),kind,startTicks,tracks);
+      const url = await session.current!.acquire(item.Id.replace(/-/g,''),kind,startTicks,tracks,item.Type==='TvChannel');
       if (own !== epoch.current || !active.current) { await session.current!.stop(); return; }
       setPlaying(true);setPlayerExpanded(true); running.current = true;
       if (kind === 'audio') { setSong({id:item.Id,item,offset:startTicks/1e7,leadVocal:tracks.leadVocal});p.src = url; await bounded(p.play()); }
-      else { const a = hlsPlayer(p,() => {void stop();setStatus('HLS playback failed.');}); adaptive.current = a; await bounded(a.load(url)); await bounded(p.play()); }
+      else { const a = hlsPlayer(p,() => {void stop();setStatus('HLS playback failed.');},undefined,item.Type==='TvChannel'?undefined:startTicks/1e7); adaptive.current = a; await bounded(a.load(url)); await bounded(p.play()); }
       if (own !== epoch.current) return;
       setStatus(item.Name);
     } catch (e) { await stop(); throw e; }

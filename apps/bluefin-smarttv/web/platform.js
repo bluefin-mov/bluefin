@@ -1,12 +1,18 @@
 /* Browser/webOS public HTML media adapter. Samsung replaces this file. */
 (function () {
   'use strict';
-  var video, ended = function () {}, error = function () {};
+  var video, generation = 0, ended = function () {}, error = function () {};
   window.BluefinPlatform = {
     name: window.PalmSystem ? 'LG webOS' : 'Browser qualification',
     init: function (onEnded, onError) { video = document.getElementById('video'); ended = onEnded; error = onError; video.addEventListener('ended', ended); video.addEventListener('error', function () { error(new Error('The platform player rejected this stream. Try another negotiated format.')); }); },
     canPlay: function (kind) { return !!video.canPlayType(kind === 'audio' ? 'audio/mpeg' : 'application/vnd.apple.mpegurl'); },
-    play: function (url) { video.src = url; return Promise.resolve(video.play()); },
+    play: function (url) {
+      if (document.hidden) return Promise.reject(new Error('Return to Bluefin and select Play.'));
+      var own = ++generation; video.src = url;
+      return Promise.resolve(video.play()).then(function () {
+        if (own !== generation || document.hidden) throw new Error('Playback was cancelled.');
+      });
+    },
     playPublic: function (url) {
       if (document.hidden || !/^https:\/\/streams\.prd\.commavservices\.eu\/live\/(ebs|ebsplus)\/index\.m3u8$/.test(url)) return Promise.reject(new Error('Invalid public channel.'));
       video.crossOrigin = 'anonymous'; return window.BluefinPlatform.play(url);
@@ -15,7 +21,7 @@
     pause: function (paused) { if (paused === false || paused === undefined && video.paused) return Promise.resolve(video.play()); video.pause(); return Promise.resolve(); },
     seek: function (seconds) { if (isFinite(video.duration)) video.currentTime = Math.max(0, Math.min(seconds, video.duration)); },
     position: function () { return {position: video.currentTime || 0, duration: isFinite(video.duration) ? video.duration : 0, paused:video.paused}; },
-    stop: function () { video.pause(); video.removeAttribute('src'); video.removeAttribute('crossorigin'); video.load(); },
+    stop: function () { generation++; video.pause(); video.removeAttribute('src'); video.removeAttribute('crossorigin'); video.load(); },
     tracks: function () {
       var result = [], i;
       if (video.audioTracks) for (i = 0; i < video.audioTracks.length; i++) result.push({type:'AUDIO', index:i, label:video.audioTracks[i].label || video.audioTracks[i].language || 'Audio '+(i+1)});

@@ -6,7 +6,7 @@
     "../first-party/LICENSE",
     "../first-party/README.md"
   ],
-  "standard_library_html": "../third-party/rust-1.99.1/COPYRIGHT-library.html",
+  "standard_library_html": "../third-party/rust-1.100.1/COPYRIGHT-library.html",
   "packages": [
     {
       "package": "bluefin-android-jni",
@@ -2648,94 +2648,94 @@
       "reference": "https://dl.google.com/dl/android/maven2/androidx/activity/activity/1.10.1/"
     },
     {
-      "package": "androidx.media3:media3-ui:1.6.1",
+      "package": "androidx.media3:media3-ui:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/34bd7742b88951c41898275bec92e77fac16a9149727bf9f3ed2207faca638ff.txt",
+        "../third-party/texts/7c7f69d400bfe147ef4ef2bca8a6a642ee08da971d52caf53a2bb5df4eb76931.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-ui/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-ui/1.11.2/"
     },
     {
-      "package": "androidx.media3:media3-session:1.6.1",
+      "package": "androidx.media3:media3-session:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/b8a398ebe13757642e8d407ab4efae4ec55823953d622319c794dfc0e103bdef.txt",
+        "../third-party/texts/1e2cf44eee478f56de55bb34da1d7619b6cb1b4d7ea9b8b5b1c076a40c541ce8.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-session/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-session/1.11.2/"
     },
     {
-      "package": "androidx.media3:media3-extractor:1.6.1",
+      "package": "androidx.media3:media3-extractor:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/a9a12566c3632ce20e07956ff1f1739fb614500fa4e4c6ee71fc6b940b202bc9.txt",
+        "../third-party/texts/2a0669064495387c3ba697ceac636640f0f7b895675b227f00d55cd82360e963.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-extractor/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-extractor/1.11.2/"
     },
     {
-      "package": "androidx.media3:media3-container:1.6.1",
+      "package": "androidx.media3:media3-container:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/160cd1e957f8c1f509a8cd4eaf818379f6ba279d5e03aaadc257626326633bd4.txt",
+        "../third-party/texts/68b3368456819e060f37ee5263deef78e2b093c45b92254b69d52d018575209f.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-container/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-container/1.11.2/"
     },
     {
-      "package": "androidx.media3:media3-datasource:1.6.1",
+      "package": "androidx.media3:media3-datasource:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt",
-        "../third-party/texts/fa0dc8709678cab3c668b4ed8297d2063848c47a3bc13a7f4cd20dfab03de5e8.txt"
-      ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-datasource/1.6.1/"
-    },
-    {
-      "package": "androidx.media3:media3-decoder:1.6.1",
-      "version": null,
-      "texts": [
-        "../third-party/texts/765d2e5a1a2244c2a3c764645496ddf8c6b9542bcfff8f7bc994953c53a03827.txt",
+        "../third-party/texts/b5e3011eff8d72984a700a09255906176d327eb1d88a9cc6806806977325f0ae.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-decoder/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-datasource/1.11.2/"
     },
     {
-      "package": "androidx.media3:media3-database:1.6.1",
+      "package": "androidx.media3:media3-decoder:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/14b8e437b5f8056d8308c6b1b538e282d7cd6d21a42af7a35ac1501d41c96fe1.txt",
+        "../third-party/texts/bb52928ef3f92d2b4fc26d9c201f4b5407235b17535b77a89cb2ea1d5681b413.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-database/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-decoder/1.11.2/"
     },
     {
-      "package": "androidx.media3:media3-common:1.6.1",
+      "package": "androidx.media3:media3-database:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/cd5cfa0d3a18412a17a7ab7ccdf6c50b26aed385fe3e4cdf9b489fd7280ce8d0.txt",
+        "../third-party/texts/d52818e8b635786e0c9ee647b696ac344973c4e3a9ba0c6bfc22703c1dc18bc3.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-common/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-database/1.11.2/"
     },
     {
-      "package": "androidx.media3:media3-exoplayer-hls:1.6.1",
+      "package": "androidx.media3:media3-common:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/ce6c60e50f82245cd8096d6e5ea3a9bb02e1c6ce31ac23b53672033b02496daf.txt",
+        "../third-party/texts/273818e44beb2a926ebb51d0ac071537acd164d2ec449ffb8081840240b72677.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer-hls/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-common/1.11.2/"
     },
     {
-      "package": "androidx.media3:media3-exoplayer:1.6.1",
+      "package": "androidx.media3:media3-exoplayer-hls:1.11.2",
       "version": null,
       "texts": [
-        "../third-party/texts/80d05481f0a590aef382e211713fe0ff6dcd849bc61579467cf264303583d0a4.txt",
+        "../third-party/texts/2ec4e72e9adcb7b38b1a0bb7c67656894e33476eb1119fef0bfd0f421f3b76d0.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
       ],
-      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer/1.6.1/"
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer-hls/1.11.2/"
+    },
+    {
+      "package": "androidx.media3:media3-exoplayer:1.11.2",
+      "version": null,
+      "texts": [
+        "../third-party/texts/aa0c511a3ccf3bd3708433fd4c3007d9cfe5ee3859b6c82e693273f3136ba1a8.txt",
+        "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
+      ],
+      "reference": "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer/1.11.2/"
     },
     {
       "package": "androidx.recyclerview:recyclerview:1.3.0",

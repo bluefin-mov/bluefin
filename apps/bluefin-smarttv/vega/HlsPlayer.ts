@@ -4,7 +4,8 @@ import {grantResource, publicResource, publicLibraryResource, clearManifest} fro
 
 // Public MSE porting boundary: Vega has no DOM, workers or streaming Fetch body.
 // Upstream hls.js remains an Apache-2.0 dependency, never an Amazon wrapper.
-export function createAdaptive(video: VideoPlayer, onError: () => void, resource = grantResource) {
+export function createAdaptive(video: VideoPlayer, onError: () => void, resource = grantResource, startPosition?: number) {
+  if(startPosition !== undefined && (!Number.isFinite(startPosition) || startPosition < 0 || startPosition > 604800)) throw Error('Invalid video start position.');
   const host = globalThis as any;
   host.self = host.window = host;
   host.MediaSource = MediaSource;
@@ -52,8 +53,9 @@ export function createAdaptive(video: VideoPlayer, onError: () => void, resource
         const url = resource(root,context.url);
         const options = {signal:controller.signal,credentials:'omit' as const,redirect:'error' as const,headers:{}};
         const response = await fetch(url,options);
-        if (!response.ok || response.redirected) throw Error('Media denied');
-        if (response.url && response.url !== url) throw Error('Redirect denied');
+        if (response.redirected) throw Object.assign(Error('Redirect denied'), {status:403});
+        if (!response.ok) throw Object.assign(Error('Media denied'), {status:response.status});
+        if (response.url && response.url !== url) throw Object.assign(Error('Redirect denied'), {status:403});
         const limit=resource===grantResource?16*1024*1024:32*1024*1024;
         if (Number(response.headers.get('content-length')) > limit) throw Error('Media limit');
         // The private writer enforces this cumulative cap before returning any
@@ -68,24 +70,54 @@ export function createAdaptive(video: VideoPlayer, onError: () => void, resource
         if (typeof data === 'string') clearManifest(data);
         this.stats.loaded = this.stats.total = size; this.stats.loading.end = host.performance.now();
         this.settled=true;callbacks.onSuccess({url,data,code:response.status},this.stats,context,response);
-      }).catch(() => { if (!disposed && !this.stats.aborted && !this.settled) {this.settled=true;callbacks.onError({code:0,text:'Media request failed'},context,null,this.stats);} })
+      }).catch((error: unknown) => { if (!disposed && !this.stats.aborted && !this.settled) {this.settled=true;callbacks.onError({code:Number((error as {status?:number})?.status)||0,text:'Media request failed'},context,null,this.stats);} })
         .finally(() => {clearTimeout(timeout);controllers.delete(controller);});
     }
   }
-  const hls = new Hls({enableWorker:false,progressive:false,lowLatencyMode:false,
+  const hls = new Hls({enableWorker:false,progressive:false,lowLatencyMode:false,startPosition:startPosition ?? -1,
     loader:GrantLoader as any,backBufferLength:30,maxBufferLength:30});
   const media = video as any;
   media.getAttribute = (name: string) => name === 'src' ? video.src : null;
   media.removeAttribute = (name: string) => { if (name === 'src') video.src = ''; };
   media.load = () => {};
   let rejectLoad: ((error: Error) => void) | undefined;
+  let prepared = false, retried = false, recovered = false, terminal = false;
+  function failed(error: Error) {
+    if (disposed || terminal) return;
+    terminal = true;
+    rejectLoad?.(error); rejectLoad = undefined;
+    onError();
+  }
+  function recover(data: any): boolean {
+    if (!prepared || disposed || terminal) return false;
+    const status = Number(data.response?.code);
+    const transient = (status >= 500 && status < 600) || /LoadTimeOut$/i.test(data.details || '');
+    const paused = media.paused === true;
+    try {
+      if (!retried && transient && data.type === 'networkError') {
+        retried = true;
+        // Live stays at the engine's selected edge. VOD retains its local
+        // timeline, including the server-selected resume offset.
+        if (hls.latestLevelDetails?.live) hls.startLoad();
+        else if (Number.isFinite(media.currentTime) && media.currentTime >= 0) hls.startLoad(media.currentTime);
+        else return false;
+      } else if (!recovered && data.type === 'mediaError') {
+        recovered = true;
+        hls.recoverMediaError();
+      } else return false;
+      // Recovery fetches data. It never asks the native player to resume.
+      if (paused && media.paused === false) media.pause();
+      return true;
+    } catch { return false; }
+  }
   return {
     load(url: string): Promise<void> {
+      if (disposed || root) return Promise.reject(Error('This player has already been opened.'));
       root = resource(url,url);
       return new Promise((resolve,reject) => {
         rejectLoad = reject;
-        hls.on(Hls.Events.ERROR,(_event,data) => { if(data.fatal) { reject(Error('HLS failed')); onError(); } });
-        hls.on(Hls.Events.MANIFEST_PARSED,() => {rejectLoad = undefined;resolve();});
+        hls.on(Hls.Events.ERROR,(_event,data) => { if(data.fatal && !recover(data)) failed(Error('HLS failed')); });
+        hls.on(Hls.Events.MANIFEST_PARSED,() => {if(disposed||terminal)return;prepared = true;rejectLoad = undefined;resolve();});
         hls.attachMedia(media); hls.loadSource(root);
       });
     },

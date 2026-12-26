@@ -7116,9 +7116,6 @@ impl FerrofinLiveTvManager {
     ) -> Result<RecordingTarget<'_>, ServiceError> {
         if let Some((id, previous)) =
             crate::dvr_repository::previous_capture(&self.db, info, target).await?
-            && tokio::fs::symlink_metadata(&previous)
-                .await
-                .is_ok_and(|m| m.is_file() && m.len() > 0)
         {
             return Ok(self.reserve_recording_target(&previous, &info.id, Some(id)));
         }
@@ -13703,6 +13700,43 @@ mod tests {
         drop(first);
         let retry = other.reserve_recording_target(&target, "retry", None);
         assert_eq!(retry.path, target);
+    }
+
+    #[tokio::test]
+    async fn a_missing_newer_retry_does_not_hide_the_original_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager_with_dvr(dir.path()).await;
+        let target = dir.path().join("Game.ts");
+        let missing = dir.path().join("Game - 1.ts");
+        let info = crate::dvr::TimerRecordingInfo {
+            id: "resumed-game".into(),
+            channel_id: Uuid::new_v4(),
+            end_date: Utc::now() + chrono::Duration::hours(1),
+            ..crate::dvr::TimerRecordingInfo::default()
+        };
+        let now = Utc::now();
+        let original = Uuid::new_v4();
+        std::fs::write(&target, b"before restart").unwrap();
+        for (id, path, when) in [
+            (original, &target, now),
+            (Uuid::new_v4(), &missing, now + chrono::Duration::seconds(10)),
+        ] {
+            crate::dvr_repository::insert_recording(&mgr.db, id, &info, path, when)
+                .await
+                .unwrap();
+            crate::dvr_repository::finish_recording(
+                &mgr.db,
+                id,
+                RecordingStatus::Completed,
+                path.to_str(),
+            )
+            .await
+            .unwrap();
+        }
+        let resumed = mgr.recording_target(&target, &info).await.unwrap();
+        assert_eq!(resumed.path, target);
+        assert_eq!(resumed.previous, Some(original));
+        assert!(!missing.exists());
     }
 
     #[tokio::test]

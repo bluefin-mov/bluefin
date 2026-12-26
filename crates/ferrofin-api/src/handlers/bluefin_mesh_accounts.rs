@@ -105,6 +105,7 @@ fn name_valid(name: &str) -> bool {
 
 /// Internal server authorization. Never serialize it into a mesh response.
 pub struct MeshAuthorization {
+    pub(crate) library_user: Uuid,
     /// Server-owned account token used for internal router authorization.
     pub token: Secret,
     /// Authenticated mesh device identity supplied to the server router.
@@ -1992,6 +1993,7 @@ impl Service {
             .bind(session_id).bind(peer).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
         let user = Uuid::parse_str(&row.get::<String, _>("UserId")).map_err(|_| failed())?;
         self.account_allowed(state, user).await?;
+        let library_user = user;
         let viewer = self.session_viewer(state, session_id, user).await?;
         let user = viewer.map_or(user, |v| v.user);
         let device_id: String = row.get("DeviceId");
@@ -2015,7 +2017,7 @@ impl Service {
                     .access_token
             }
         };
-        Ok(MeshAuthorization { token, device_id, viewer })
+        Ok(MeshAuthorization { library_user, token, device_id, viewer })
     }
 }
 #[derive(Deserialize)]
@@ -2324,3 +2326,6 @@ mod connect_offers;
 pub(crate) mod managed_storage;
 #[path = "bluefin_passkey_library.rs"]
 pub(crate) mod passkey_library;
+
+#[path = "bluefin_mesh_stream_authorization.rs"]
+mod stream_authorization;
