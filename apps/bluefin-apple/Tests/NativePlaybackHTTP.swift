@@ -17,6 +17,7 @@ final class NativePlaybackHTTP: @unchecked Sendable {
     let queue = DispatchQueue(label: "bluefin.tests.loopback")
     private let listener: NWListener
     private let matroska: Bool
+    private let surround: Bool
     private let video: Data
     private let audio: Data
     private var connections: [ObjectIdentifier: NWConnection] = [:]
@@ -34,6 +35,7 @@ final class NativePlaybackHTTP: @unchecked Sendable {
 
     init(files: NativePlaybackFixtures.Files, mkv: URL? = nil) throws {
         matroska = mkv != nil
+        surround = mkv?.lastPathComponent == "surround.mkv"
         video = try Data(contentsOf: mkv ?? files.video); audio = try Data(contentsOf: files.audio)
         guard video.count < 1_048_576, audio.count < 1_048_576 else {
             throw NativePlaybackFixtures.Failure.invalid("Fixture exceeds 1 MiB")
@@ -161,7 +163,9 @@ final class NativePlaybackHTTP: @unchecked Sendable {
                 "Level": 30, "VideoRange": "SDR", "BitDepth": 8, "Width": 160, "Height": 90]] :
                 [["Type": "Audio", "Codec": "alac", "BitDepth": 16, "SampleRate": 44100, "Channels": 1]]
             if isVideo && matroska, var streams = source["MediaStreams"] as? [[String: Any]] {
-                streams.append(["Type": "Audio", "Index": 1, "Channels": 2, "Codec": "aac"])
+                streams.append(["Type": "Audio", "Index": 1, "Channels": surround ? 6 : 2,
+                                "Codec": surround ? "truehd" : "aac"])
+                source["DefaultAudioStreamIndex"] = 1
                 source["MediaStreams"] = streams
             }
             let payload: [String: Any] = ["PlaySessionId": "native-session-\(id)", "MediaSources": [source]]

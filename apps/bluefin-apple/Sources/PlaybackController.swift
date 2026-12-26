@@ -174,6 +174,17 @@ import Network
     var onFinish: (() -> Void)?
     var onEpisode: ((MediaItem, Bool) -> Void)?
     var onRecovery: ((Int64) -> Void)?
+    private(set) var recoveryBitrate: Int?
+    var sourceIsHDR: Bool {
+        guard let stream = source?.MediaStreams?.first(where: { $0.Type == "Video" }),
+              let range = stream.VideoRangeType ?? stream.VideoRange else { return false }
+        return range == "HLG" || range.hasPrefix("HDR") || (range.hasPrefix("DOVI") && range != "DOVIInvalid")
+    }
+    #if os(tvOS) || os(iOS)
+    var prefersNativeHDR: Bool {
+        sourceIsHDR && playMethod == "DirectPlay" && AVPlayer.eligibleForHDRPlayback
+    }
+    #endif
     @Published var followingEpisode: MediaItem?
     @Published var recoveringVideo = false
     var remux: LocalVideoSession?
@@ -314,6 +325,7 @@ import Network
         // the released sample catalog are supplied by their own adapters.
         // No custom AVFoundation keys or third-party software decoder are used.
         let native = nativeAsset.map { AVPlayerItem(asset: $0) } ?? AVPlayerItem(url: url)
+        if item.Type != "Audio" { native.appliesPerFrameHDRDisplayMetadata = true }
         if isSharedSong { native.preferredForwardBufferDuration = 6 }
         if plan != nil, item.Type != "Audio", item.Type != "TvChannel" {
             // Request the first playable window first. Once time is moving,
@@ -345,6 +357,12 @@ import Network
         }
         else { reporter = nil }
         try AVAudioSession.sharedInstance().setCategory(.playback, mode: item.Type == "Audio" ? .default : .moviePlayback, options: [])
+        // Advertise multichannel content, leaving spatialization and HDMI
+        // output to the active system route and the viewer's settings.
+        #if os(iOS) || os(tvOS)
+        try? AVAudioSession.sharedInstance().setSupportsMultichannelContent(
+            item.Type != "Audio" || (source?.MediaStreams?.contains { ($0.Channels ?? 0) > 2 } ?? false))
+        #endif
         try NativeRoomLoadScope.claim?.capture(self)
         observeCurrentStatus()
         if isSharedSong {
@@ -855,13 +873,18 @@ import Network
         let buffered = native.loadedTimeRanges.map { $0.timeRangeValue }
             .first { $0.containsTime(player.currentTime()) }.map { $0.end.seconds - position } ?? 0
         let received = waiting ? native.accessLog()?.events.last?.numberOfBytesTransferred ?? 0 : 0
-        switch waitPolicy.poll(waiting: waiting, at: now, position: position, buffered: buffered, received: received) {
+        let measureDirect = initialSeekDone && playMethod == "DirectPlay" && remux == nil &&
+            videoSelection.quality == .automatic && !attemptedRecovery
+        switch waitPolicy.poll(waiting: waiting, at: now, position: position, buffered: buffered, received: received,
+                               directAutoBitrate: measureDirect ? source?.Bitrate : nil) {
         case .wait: break
         case .start:
             if initialSeekDone && native.status == .readyToPlay && player.rate > 0 {
                 player.playImmediately(atRate: presentationRate)
             }
         case .recover:
+            recoveryBitrate = VideoNetworkPolicy.recoveryLimit(quality: videoSelection.quality,
+                source: source?.Bitrate, throughput: waitPolicy.deliveryRate ?? native.accessLog()?.events.last?.observedBitrate)
             if !recoverVideo() {
                 player.pause()
                 failure = "Playback stopped receiving data. Check the library connection or choose a lower quality."
@@ -894,7 +917,8 @@ import Network
               native === player.currentItem, native.status == .readyToPlay else { return }
         started = true
         if native.preferredForwardBufferDuration == 4, accountSession != nil, item.Type != "TvChannel" {
-            native.preferredForwardBufferDuration = 30
+            native.preferredForwardBufferDuration = VideoNetworkPolicy.forwardSeconds(
+                bitrate: source?.Bitrate, lowMemory: ProcessInfo.processInfo.physicalMemory < 2_300_000_000)
         }
         lastReport = ProcessInfo.processInfo.systemUptime
         Task { await self.report("started") }

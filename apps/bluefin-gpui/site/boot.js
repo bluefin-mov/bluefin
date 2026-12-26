@@ -2,7 +2,7 @@ import './install.js'
 import { installRelease } from './release.js'
 import { prepare, warmPlayer } from './startup.js'
 import { openProfile, profileState, profileChanged, readBackup } from './vault.js'
-import { startStream, stopStream } from './streams.js'
+import { startStream, stopStream, streamOptions, watchDecoder } from './streams.js'
 
 import { controls } from './playback.js'
 import { videoSettings, watchVideo, preferredStreams } from './video-settings.js'
@@ -71,6 +71,8 @@ globalThis.bluefinUseHls = video => !('webkitShowPlaybackTargetPicker' in video)
   video.canPlayType('application/vnd.apple.mpegurl') === 'maybe' &&
   !!globalThis.MediaSource?.isTypeSupported('video/mp4; codecs="avc1.42E01E"')
 globalThis.bluefinLoadHls = () => import('./hls.min.js')
+globalThis.bluefinStreamOptions = streamOptions
+globalThis.bluefinWatchDecoder = watchDecoder
 globalThis.bluefinStartStream = startStream
 globalThis.bluefinStopStream = stopStream
 

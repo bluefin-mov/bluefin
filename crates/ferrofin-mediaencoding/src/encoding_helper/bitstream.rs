@@ -37,6 +37,13 @@
 //! plans no removal. The copy decision transcodes such a stream when this
 //! ffmpeg cannot strip it, or when the job's output takes no bitstream filter
 //! ([`video_bit_stream_filters_apply`]).
+//!
+//! **Quality-preservation divergence (2026-12-26).** An explicit client
+//! declaration of both Dolby Vision decoding and the valid source range
+//! preserves its complete metadata, including Dolby Vision/HDR10+
+//! combinations. Upstream's combination rules
+//! can strip these even after that exact format passed the range check.
+//! Invalid Dolby Vision configurations retain the compatibility rules.
 
 use ferrofin_model::data::{VideoRange, VideoRangeType};
 use ferrofin_model::dlna::SubtitleDeliveryMethod;
@@ -123,8 +130,16 @@ pub fn should_remove_dynamic_hdr_metadata(state: &EncodingJobInfo) -> HdrMetadat
             .iter()
             .any(|r| r.eq_ignore_ascii_case(&t.json_name()))
     };
-    let has_hdr10 = wants(VideoRangeType::Hdr10);
+    // Preserve an exactly supported combination only for an actual Dolby
+    // Vision decoder. Fallback range declarations alone may name only the
+    // base layer, so they must retain the original compatibility rules.
+    // Invalid configurations still take the compatibility-removal path below.
+    // Deliberate divergence from upstream's combination-removal rules.
     let has_dovi = wants(VideoRangeType::Dovi);
+    if range_type != VideoRangeType::DoviInvalid && has_dovi && wants(range_type) {
+        return HdrMetadataRemoval::None;
+    }
+    let has_hdr10 = wants(VideoRangeType::Hdr10);
     let has_dovi_with_el = wants(VideoRangeType::DoviWithEl);
     let has_dovi_with_el_hdr10plus = wants(VideoRangeType::DoviWithElhdr10Plus);
 
@@ -680,6 +695,7 @@ mod tests {
     #[case(VideoRangeType::DoviWithEl, &["DOVIWithEL", "HDR10"], HdrMetadataRemoval::None)]
     // A Dolby Vision player refuses a broken configuration...
     #[case(VideoRangeType::DoviInvalid, &["DOVI"], HdrMetadataRemoval::RemoveDovi)]
+    #[case(VideoRangeType::DoviInvalid, &["DOVI", "DOVIInvalid"], HdrMetadataRemoval::RemoveDovi)]
     // ...but `DOVIWithEL` is a different string, so it does not trigger case 2,
     // and a client that never claimed DOVI copies the bad data through happily.
     #[case(VideoRangeType::DoviInvalid, &["DOVIWithEL"], HdrMetadataRemoval::None)]
@@ -687,17 +703,18 @@ mod tests {
     // A DOVI player is confused by coexisting HDR10+.
     #[case(VideoRangeType::DoviWithHdr10Plus, &["DOVI"], HdrMetadataRemoval::RemoveHdr10Plus)]
     #[case(VideoRangeType::DoviWithHdr10Plus, &["HDR10"], HdrMetadataRemoval::None)]
-    // The outlier row: once the list is non-empty, the ONLY escape from
-    // RemoveDovi is naming DOVIWithEL and NOT DOVIWithELHDR10Plus.
+    // Without support for the exact combination, retain only the supported
+    // metadata. Generic DOVI does not imply enhancement-layer support.
     #[case(VideoRangeType::DoviWithElhdr10Plus, &["DOVIWithEL"], HdrMetadataRemoval::RemoveHdr10Plus)]
     #[case(VideoRangeType::DoviWithElhdr10Plus, &["DOVIWithEL", "HDR10"], HdrMetadataRemoval::RemoveHdr10Plus)]
     #[case(VideoRangeType::DoviWithElhdr10Plus, &["HDR10"], HdrMetadataRemoval::RemoveDovi)]
     #[case(VideoRangeType::DoviWithElhdr10Plus, &["DOVI"], HdrMetadataRemoval::RemoveDovi)]
     #[case(VideoRangeType::DoviWithElhdr10Plus, &["SDR"], HdrMetadataRemoval::RemoveDovi)]
-    // Declaring the EXACT format still strips it — naming both spellings is
-    // what a client has to do, which reads backwards but is upstream's rule.
+    // An exact fallback range alone does not promise Dolby Vision decoding.
     #[case(VideoRangeType::DoviWithElhdr10Plus, &["DOVIWithELHDR10Plus"], HdrMetadataRemoval::RemoveDovi)]
     #[case(VideoRangeType::DoviWithElhdr10Plus, &["DOVIWithEL", "DOVIWithELHDR10Plus"], HdrMetadataRemoval::RemoveDovi)]
+    #[case(VideoRangeType::DoviWithHdr10Plus, &["DOVI", "DOVIWithHDR10Plus"], HdrMetadataRemoval::None)]
+    #[case(VideoRangeType::DoviWithElhdr10Plus, &["DOVI", "doviWITHelhdr10PLUS"], HdrMetadataRemoval::None)]
     // Ordinary HDR needs nothing removed whatever the client says.
     #[case(VideoRangeType::Hdr10, &["DOVI"], HdrMetadataRemoval::None)]
     #[case(VideoRangeType::Hdr10Plus, &["DOVI"], HdrMetadataRemoval::None)]
@@ -832,17 +849,43 @@ mod tests {
 
     #[test]
     fn the_range_type_match_is_a_whole_element_not_a_substring() {
-        // `DOVIWithELHDR10Plus` must NOT satisfy a search for `DOVIWithEL`.
-        // A substring implementation flips this cell and nothing else, which is
-        // why it would survive until a real client hit it.
+        // A longer, unknown name must not count as support for the combination.
         let state = state_with(
             video("hevc", VideoRangeType::DoviWithElhdr10Plus),
-            &["DOVIWithELHDR10Plus"],
+            &["DOVIWithELHDR10PlusExtra"],
         );
         assert_eq!(
             should_remove_dynamic_hdr_metadata(&state),
             HdrMetadataRemoval::RemoveDovi
         );
+    }
+
+    #[test]
+    fn exact_supported_dynamic_hdr_needs_no_strip_filter() {
+        // Preserving the source works even on ffmpeg builds with no metadata
+        // removal filters; declaring a format does not introduce a new encode.
+        for codec in ["hevc", "av1"] {
+            for range in [
+                VideoRangeType::DoviWithHdr10Plus,
+                VideoRangeType::DoviWithElhdr10Plus,
+            ] {
+                let declared = range.json_name();
+                let state = state_with(video(codec, range), &["DOVI", &declared]);
+                for caps in [all_bsf(), caps_with(&[])] {
+                    assert_eq!(
+                        dynamic_hdr_metadata_removal(&caps, &state),
+                        HdrMetadataRemoval::None
+                    );
+                    assert!(!is_dovi_removed(&caps, &state));
+                    assert!(!is_hdr10_plus_removed(&caps, &state));
+                    let args =
+                        bit_stream_args(&caps, &state, MediaStreamType::Video).unwrap_or_default();
+                    assert!(!args.contains("remove_dovi"), "{codec}: {args}");
+                    assert!(!args.contains("remove_hdr10plus"), "{codec}: {args}");
+                    assert!(!args.contains("dovi_rpu"), "{codec}: {args}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -433,7 +433,9 @@ fn playback_bitrate(v: &Value) -> Result<u64> {
     match quality {
         "automatic" => match v["networkClass"].as_str() {
             Some("constrained") => Ok(640_000),
-            Some("cellular") => Ok(900_000),
+            Some("cellular") if v["adaptivePlayback"] != true => Ok(900_000),
+            _ if v["adaptivePlayback"] == true && v["compatibilityPlayback"] == true =>
+                Ok(count(v, "recoveryBitrate", 200_000_000, 200_000_000)?.max(320_000)),
             _ => Ok(200_000_000),
         },
         "original" => Ok(200_000_000),
@@ -507,22 +509,46 @@ fn native_video_source(
     bitrate: u64,
 ) -> bool {
     let container = source["Container"].as_str();
+    let bridge = match capabilities {
+        client_platform::VideoCapabilities::Apple(c) if container == Some("mkv") && c.matroska => Some(c),
+        _ => None,
+    };
     source["SupportsDirectPlay"] == true
         && source["Bitrate"].as_u64().is_none_or(|n| n <= bitrate)
         && (bitrate >= 80_000_000 || source["Bitrate"].as_u64().is_some_and(|n| n > 0))
         && (matches!(container, Some("mp4" | "m4v"))
-            || (container == Some("mkv")
-                && match capabilities {
-                    client_platform::VideoCapabilities::Apple(c) => c.matroska,
-                    client_platform::VideoCapabilities::Android(_) => true,
-                }))
+            || (container == Some("mkv") && (bridge.is_some()
+                || matches!(capabilities, client_platform::VideoCapabilities::Android(_)))))
         && source["MediaStreams"].as_array().is_some_and(|tracks| {
-            tracks.iter().any(|s| capabilities.accepts(s))
-                && tracks
-                    .iter()
-                    .filter(|s| s["Type"] == "Audio")
-                    .all(|s| s["IsExternal"] != true && capabilities.accepts_audio(s))
+            tracks.iter().find(|s| s["Type"] == "Video" && s["IsAttachedPic"] != true)
+                .is_some_and(|s| capabilities.accepts(s)
+                    || bridge.is_some_and(|c| c.accepts_matroska_video(s)))
+                && tracks.iter().filter(|s| s["Type"] == "Audio").all(|s| {
+                    s["IsExternal"] != true && (capabilities.accepts_audio(s)
+                        || bridge.is_some_and(|c| c.accepts_matroska_audio(s)))
+                })
         })
+}
+
+// The server's order remains the tie breaker. Never upgrade an incompatible
+// version on pixel count alone, or reorder the compatibility fallback list.
+fn source_quality(source: &Value, caps: &client_platform::VideoCapabilities, limit: u64)
+    -> (bool, u64, u8, u64)
+{
+    if !native_video_source(source, caps, limit) {
+        return (false, 0, 0, 0);
+    }
+    let (pixels, range) = source["MediaStreams"].as_array().into_iter().flatten()
+        .find(|s| s["Type"] == "Video" && s["IsAttachedPic"] != true)
+        .map(|s| {
+            let pixels = s["Width"].as_u64().unwrap_or(0).saturating_mul(s["Height"].as_u64().unwrap_or(0));
+            let range = match caps {
+                client_platform::VideoCapabilities::Apple(c) => c.preferred_range(s),
+                client_platform::VideoCapabilities::Android(_) => 0,
+            };
+            (pixels, range)
+        }).unwrap_or_default();
+    (true, pixels, range, source["Bitrate"].as_u64().unwrap_or(0))
 }
 
 fn playback(api: &Api<'_>) -> Result<Value> {
@@ -559,6 +585,20 @@ fn playback(api: &Api<'_>) -> Result<Value> {
     if let Err(error) = &result {
         if release_prepared(api, &info).is_err() {
             return Err(format!("{error}; playback cleanup could not be confirmed"));
+        }
+        // A container-level server match can be looser than the local
+        // decoder check (e.g. malformed Dolby layers). Ask once for an
+        // actual compatibility stream, preserving the pinned source/tracks.
+        if apple_vod && direct_video_allowed(v, audio, subtitle)
+            && error == "No supported native playback source"
+            && info["MediaSources"].as_array().is_some_and(|ss| ss.iter().any(|s|
+                s["SupportsDirectPlay"] == true && !s["LiveStreamId"].is_string()
+                    && s["IsInfiniteStream"] != true))
+        {
+            let mut retry = v.clone();
+            retry["compatibilityPlayback"] = json!(true);
+            retry["videoCapabilities"] = Value::Null;
+            return playback(&Api::new(&retry)?);
         }
     }
     result
@@ -634,7 +674,7 @@ fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
         && direct_video_allowed(v, audio, subtitle)
         && !sources.iter().any(|s| s["LiveStreamId"].is_string())
     {
-        sources.sort_by_key(|source| !native_video_source(source, &capabilities, bitrate));
+        sources.sort_by_cached_key(|source| std::cmp::Reverse(source_quality(source, &capabilities, bitrate)));
     }
     for source in sources {
         let id = source["Id"]

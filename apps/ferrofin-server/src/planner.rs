@@ -2341,6 +2341,29 @@ impl FerrofinStreamStatePlanner {
             let audio_encoder = self.encoding_helper.audio_encoder(state);
             push_split(&mut args, "-c:a");
             args.push(audio_encoder.clone());
+            // These codecs are experimental in ffmpeg's MP4 muxer even when
+            // copied. A negotiated, supported source must not fail to remux
+            // just because video copying did not already add this flag.
+            // FLAC became non-experimental in ffmpeg 6.0.
+            let actual_audio_codec = state.actual_output_audio_codec().unwrap_or_default();
+            let audio_mux_container = if progressive {
+                state.output_container.as_deref().unwrap_or_default()
+            } else {
+                segment_container
+            };
+            if ferrofin_mediaencoding::encoding_helper::helper::is_mp4_segment_container(
+                audio_mux_container,
+            ) && (["opus", "dts", "truehd"]
+                .iter()
+                .any(|codec| actual_audio_codec.eq_ignore_ascii_case(codec))
+                || (actual_audio_codec.eq_ignore_ascii_case("flac")
+                    && caps.ffmpeg_version().is_none_or(|version| {
+                        version < ferrofin_mediaencoding::FfmpegVersion::new(6, 0)
+                    })))
+                && !args.windows(2).any(|pair| pair == ["-strict", "-2"])
+            {
+                push_split(&mut args, "-strict -2");
+            }
             let source_container = state.input_container.as_deref().unwrap_or_default();
             // Without upstream's `-copyts` (see `-output_ts_offset` below), a
             // seeked segment's packets count from the input seek, and so must
@@ -9318,14 +9341,21 @@ mod tests {
         assert!(!plan.arguments.join(" ").contains("-bsf:v"));
     }
 
-    /// A Dolby Vision profile 8.1 video on an HDR10 base layer
-    /// (`DOVIWithHDR10`), in MP4 framing.
+    /// Dolby Vision on an HDR10 base layer (`DOVIWithHDR10`): HEVC profile
+    /// 8.1 or AV1 profile 10.1, in MP4 framing.
     fn dovi_p8_1(codec: &str) -> MediaStream {
         let video = MediaStream {
+            width: Some(3840),
+            height: Some(2160),
+            bit_depth: Some(10),
+            profile: Some(if codec == "av1" { "Main" } else { "Main 10" }.to_owned()),
+            level: Some(if codec == "av1" { 13.0 } else { 153.0 }),
+            average_frame_rate: Some(23.976),
+            real_frame_rate: Some(23.976),
             color_transfer: Some("smpte2084".to_owned()),
             color_primaries: Some("bt2020".to_owned()),
             color_space: Some("bt2020nc".to_owned()),
-            dv_profile: Some(8),
+            dv_profile: Some(if codec == "av1" { 10 } else { 8 }),
             dv_level: Some(6),
             dv_bl_signal_compatibility_id: Some(1),
             rpu_present_flag: Some(1),
@@ -9451,12 +9481,237 @@ mod tests {
                 "{ranges}: {args}"
             );
             assert!(!plan.is_dovi_removed, "{ranges}");
+            assert_eq!(
+                args.contains("-strict -2"),
+                ranges.ends_with(",DOVI"),
+                "{ranges}: {args}"
+            );
         }
-        // The fMP4 Dolby Vision branch follows upstream's `DOVI` check.
+        // A fallback range alone may promise only its base layer. Preserve
+        // the original generic-DOVI gate for both HEVC and AV1 sample entries.
+        for (ranges, dovi) in [("SDR,HDR10,DOVIWithHDR10", false), ("SDR,HDR10,DOVI", true)] {
+            let plan = dovi_fallback_plan("av1", ranges, false, PlaylistKind::Vod, None).await;
+            let args = plan.arguments.join(" ");
+            assert!(args.contains("-c:v copy"), "{args}");
+            assert_eq!(args.contains("-tag:v:0 dav1 -strict -2"), dovi, "{args}");
+            assert!(!plan.is_dovi_removed);
+        }
+
         let plan =
             dovi_fallback_plan("hevc", "SDR,HDR10,DOVI", true, PlaylistKind::Vod, None).await;
         let args = plan.arguments.join(" ");
         assert!(args.contains("-tag:v:0 hvc1 -strict -2"), "{args}");
+    }
+
+    /// An explicit combination capability preserves the source's RPU, HDR10+
+    /// side data and E-AC-3 JOC bitstream, even without removal filters.
+    #[tokio::test]
+    async fn exact_dynamic_hdr_with_atmos_remuxes_without_quality_loss() {
+        use ferrofin_model::data::VideoRangeType;
+        for (profile, compatibility, range, tag) in [
+            (8, 1, VideoRangeType::DoviWithHdr10Plus, "hvc1"),
+            (7, 6, VideoRangeType::DoviWithElhdr10Plus, "dvh1"),
+        ] {
+            let mut video = dovi_p8_1("hevc");
+            video.dv_profile = Some(profile);
+            video.dv_bl_signal_compatibility_id = Some(compatibility);
+            video.el_present_flag = Some(i32::from(profile == 7));
+            video.hdr10_plus_present_flag = Some(true);
+            assert_eq!(video.video_range_type(), range);
+            let mut audio = audio_stream("eac3");
+            audio.profile = Some("Dolby Digital Plus + Dolby Atmos".to_owned());
+            audio.channels = Some(8);
+            let p = planner(vec![source("abc", vec![video, audio])]);
+            let mut req = request("abc");
+            req.segment_container = Some("mp4".to_owned());
+            req.video_codec = Some("hevc,h264".to_owned());
+            req.audio_codec = Some("eac3,aac".to_owned());
+            req.query_string = format!("hevc-rangetype=SDR,HDR10,DOVI,{}", range.json_name());
+            let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
+            let args = plan.arguments.join(" ");
+            assert!(args.contains("-c:v copy"), "{range:?}: {args}");
+            assert!(args.contains("-c:a copy"), "{range:?}: {args}");
+            assert!(
+                args.contains(&format!("-tag:v:0 {tag} -strict -2")),
+                "{args}"
+            );
+            assert!(!plan.is_dovi_removed);
+            assert!(!plan.is_hdr10_plus_removed);
+            for forbidden in ["remove_dovi", "remove_hdr10plus", "dovi_rpu", "-af", "-ac"] {
+                assert!(
+                    !plan.arguments.iter().any(|arg| arg.contains(forbidden)),
+                    "{args}"
+                );
+            }
+            let playlist = ferrofin_hls::master_playlist::build_master_playlist(
+                &plan,
+                &req,
+                &ferrofin_hls::master_playlist::MasterPlaylistContext::default(),
+            );
+            assert!(playlist.contains("VIDEO-RANGE=PQ"), "{playlist}");
+            assert!(playlist.contains("CODECS=\"hvc1.2."), "{playlist}");
+            assert!(playlist.contains("ec-3"), "{playlist}");
+        }
+    }
+
+    /// An enhancement-layer client that cannot play coexisting HDR10+ keeps
+    /// the supported Dolby Vision configuration after the HDR10+ filter.
+    #[tokio::test]
+    async fn supported_dolby_vision_survives_removing_only_hdr10_plus() {
+        use ferrofin_mediaencoding::BsfOption;
+        let mut video = dovi_p8_1("hevc");
+        video.dv_profile = Some(7);
+        video.dv_bl_signal_compatibility_id = Some(6);
+        video.el_present_flag = Some(1);
+        video.hdr10_plus_present_flag = Some(true);
+        let p = planner_over_caps(
+            Arc::new(FakeMediaSources {
+                sources: vec![source("abc", vec![video, audio_stream("aac")])],
+                live_streams: HashMap::new(),
+            }),
+            FfmpegCapabilities::builder()
+                .bsf_option(BsfOption::HevcMetadataRemoveHdr10Plus, true)
+                .build(),
+            EncodingOptions::default(),
+        );
+        let mut req = request("abc");
+        req.segment_container = Some("mp4".to_owned());
+        req.video_codec = Some("hevc,h264".to_owned());
+        req.query_string = "hevc-rangetype=SDR,HDR10,DOVI,DOVIWithEL".to_owned();
+        let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
+        let args = plan.arguments.join(" ");
+        assert!(args.contains("-c:v copy"), "{args}");
+        assert!(args.contains("hevc_metadata=remove_hdr10plus=1"), "{args}");
+        assert!(args.contains("-tag:v:0 dvh1 -strict -2"), "{args}");
+        assert!(!plan.is_dovi_removed);
+        assert!(plan.is_hdr10_plus_removed);
+    }
+
+    /// The MP4 muxer's experimental-format flag enables only codecs already
+    /// selected by negotiation; ordinary AAC/E-AC-3 and non-MP4 are unchanged.
+    #[tokio::test]
+    async fn negotiated_mp4_audio_gets_its_required_mux_flag() {
+        use ferrofin_mediaencoding::FfmpegVersion;
+        for (codec, version, container, experimental) in [
+            ("truehd", Some(7), "mp4", true),
+            ("dts", Some(7), "mp4", true),
+            ("opus", Some(7), "mp4", true),
+            ("flac", Some(5), "mp4", true),
+            ("flac", Some(6), "mp4", false),
+            ("flac", None, "mp4", true),
+            ("eac3", Some(7), "mp4", false),
+            ("aac", Some(7), "mp4", false),
+            ("truehd", Some(7), "ts", false),
+        ] {
+            let mut caps = FfmpegCapabilities::builder();
+            if let Some(major) = version {
+                caps = caps.ffmpeg_version(FfmpegVersion::new(major, 0));
+            }
+            let p = planner_over_caps(
+                Arc::new(FakeMediaSources {
+                    sources: vec![source(
+                        "abc",
+                        vec![video_stream("h264"), audio_stream(codec)],
+                    )],
+                    live_streams: HashMap::new(),
+                }),
+                caps.build(),
+                EncodingOptions::default(),
+            );
+            let mut req = request("abc");
+            req.segment_container = Some(container.to_owned());
+            req.video_codec = Some("h264".to_owned());
+            req.audio_codec = Some(codec.to_owned());
+            let plan = p.plan(&req, false, None, PlaylistKind::Vod).await.unwrap();
+            assert_eq!(plan.state.output_audio_codec.as_deref(), Some("copy"));
+            assert_eq!(
+                plan.arguments
+                    .windows(2)
+                    .any(|pair| pair == ["-strict", "-2"]),
+                experimental,
+                "{codec}/{version:?}/{container}: {:?}",
+                plan.arguments,
+            );
+        }
+        // Progressive playback uses its real output muxer, even when an
+        // irrelevant segment-container parameter names the opposite format.
+        for output in ["mkv", "mp4"] {
+            let p = planner(vec![source(
+                "abc",
+                vec![video_stream("h264"), audio_stream("truehd")],
+            )]);
+            let mut req = request("abc");
+            req.output_container = Some(output.to_owned());
+            req.segment_container = Some(if output == "mp4" { "ts" } else { "mp4" }.to_owned());
+            req.video_codec = Some("h264".to_owned());
+            req.audio_codec = Some("truehd".to_owned());
+            let plan = p
+                .plan(&req, false, None, PlaylistKind::Progressive)
+                .await
+                .unwrap();
+            assert_eq!(plan.state.output_audio_codec.as_deref(), Some("copy"));
+            assert_eq!(
+                plan.arguments
+                    .windows(2)
+                    .any(|pair| pair == ["-strict", "-2"]),
+                output == "mp4",
+                "{output}: {:?}",
+                plan.arguments,
+            );
+        }
+    }
+
+    /// Copying supported object/surround audio retains the source bitstream;
+    /// an audio-only compatibility fallback must not re-encode supported HDR.
+    #[tokio::test]
+    async fn supported_surround_is_copied_and_unsupported_audio_keeps_hdr_video() {
+        for (codec, profile, channels, kind) in [
+            (
+                "eac3",
+                "Dolby Digital Plus + Dolby Atmos",
+                8,
+                PlaylistKind::Vod,
+            ),
+            ("ac3", "Dolby Digital", 6, PlaylistKind::Vod),
+            (
+                "truehd",
+                "TrueHD + Dolby Atmos",
+                8,
+                PlaylistKind::Progressive,
+            ),
+            ("dts", "DTS-HD MA + DTS:X", 8, PlaylistKind::Progressive),
+        ] {
+            let mut audio = audio_stream(codec);
+            audio.profile = Some(profile.to_owned());
+            audio.channels = Some(channels);
+            let p = planner(vec![source("abc", vec![dovi_p8_1("hevc"), audio])]);
+            let mut req = request("abc");
+            req.segment_container = Some("mp4".to_owned());
+            req.video_codec = Some("hevc,h264".to_owned());
+            req.audio_codec = Some(format!("{codec},aac"));
+            req.query_string = "hevc-rangetype=SDR,HDR10,DOVIWithHDR10".to_owned();
+            if kind == PlaylistKind::Progressive {
+                req.output_container = Some("mkv".to_owned());
+            }
+            let plan = p.plan(&req, false, None, kind).await.unwrap();
+            assert_eq!(plan.state.output_video_codec.as_deref(), Some("copy"));
+            assert_eq!(plan.state.output_audio_codec.as_deref(), Some("copy"));
+            for option in ["-ac", "-af", "-b:a"] {
+                assert!(
+                    !plan.arguments.iter().any(|arg| arg == option),
+                    "{:?}",
+                    plan.arguments
+                );
+            }
+
+            req.audio_codec = Some("aac".to_owned());
+            req.max_audio_channels = Some(2);
+            let plan = p.plan(&req, false, None, kind).await.unwrap();
+            assert_eq!(plan.state.output_video_codec.as_deref(), Some("copy"));
+            assert_eq!(plan.state.output_audio_codec.as_deref(), Some("aac"));
+            assert!(!plan.is_dovi_removed);
+            assert_eq!(plan.state.output_audio_channels, Some(2));
+        }
     }
 
     #[tokio::test]

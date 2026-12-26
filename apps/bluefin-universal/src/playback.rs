@@ -145,6 +145,42 @@ pub fn pinned_url(base: &Url, prefix: &str, raw: &str) -> Result<Url> {
     }
     Ok(url)
 }
+// Advertise only the transfer functions measured on the current output.
+// A Dolby Vision HDR10 base layer may play as HDR10 without decoding RPU
+// metadata. Profile 5 has no such fallback and needs its own decoder probe.
+fn range_profiles(caps: &Value, tone_map: bool) -> Value {
+    let mut profiles = Vec::new();
+    for codec in ["hevc", "av1", "vp9"] {
+        let mut ranges = vec!["SDR", "Unknown"];
+        if tone_map || caps[format!("{codec}Pq")] == true {
+            ranges.extend(["HDR10", "HDR10Plus"]);
+            if codec == "hevc" {
+                ranges.extend(["DOVIWithHDR10", "DOVIWithHDR10Plus"]);
+            }
+        }
+        if tone_map || caps[format!("{codec}Hlg")] == true {
+            ranges.push("HLG");
+            if codec == "hevc" {
+                ranges.push("DOVIWithHLG");
+            }
+        }
+        if codec == "hevc" && caps["dolbyVision5"] == true {
+            ranges.push("DOVI");
+        }
+        profiles.push(json!({"Type":"Video","Codec":codec,"Conditions":[
+            {"Condition":"EqualsAny","Property":"VideoRangeType","Value":ranges.join("|"),"IsRequired":false}
+        ]}));
+    }
+    Value::Array(profiles)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_codecs(known: Option<&std::collections::HashSet<String>>, fallback: &str, extra: &str) -> String {
+    let Some(known) = known else { return fallback.into() };
+    fallback.split(',').chain(extra.split(','))
+        .filter(|name| known.contains(*name)).collect::<Vec<_>>().join(",")
+}
+
 fn profile(platform: Platform) -> Value {
     #[cfg(target_arch = "wasm32")]
     if matches!(platform, Platform::Browser) {
@@ -160,12 +196,28 @@ fn profile(platform: Platform) -> Value {
         Platform::Browser => "aac,mp3,opus,vorbis,flac,pcm_s16le",
     };
     let ceiling = if matches!(platform, Platform::Native) { 160_000_000 } else { 40_000_000 };
-    json!({"Name":"Bluefin Universal", "MaxStreamingBitrate":ceiling,
+    let mut profile = json!({"Name":"Bluefin Universal", "MaxStreamingBitrate":ceiling,
         "DirectPlayProfiles":[{"Container": if matches!(platform,Platform::Native) {"mp4,m4v,mkv,webm,ts"}else{"mp4,m4v,webm"},"Type":"Video","VideoCodec":video,"AudioCodec":audio},
           {"Container":"mp3,aac,m4a,flac,wav,ogg,opus,webm","Type":"Audio","AudioCodec":audio}],
         "TranscodingProfiles":[{"Container":"ts","Type":"Video","VideoCodec":"h264","AudioCodec":"aac","Protocol":"hls","Context":"Streaming","MinSegments":1,"BreakOnNonKeyFrames":false},
           {"Container":"aac","Type":"Audio","AudioCodec":"aac","Protocol":"hls","Context":"Streaming"}],
-        "SubtitleProfiles":[{"Format":"srt","Method":"Encode"},{"Format":"ass","Method":"Encode"},{"Format":"subrip","Method":"Encode"},{"Format":"pgssub","Method":"Encode"}]})
+        "SubtitleProfiles":[{"Format":"srt","Method":"Encode"},{"Format":"ass","Method":"Encode"},{"Format":"subrip","Method":"Encode"},{"Format":"pgssub","Method":"Encode"}]});
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(platform, Platform::Native) {
+        let known = crate::mpv::decoders();
+        let video = native_codecs(known, video, "");
+        let audio = native_codecs(known, audio, "truehd,dts,pcm_s24le,pcm_s32le");
+        profile["DirectPlayProfiles"][0]["VideoCodec"] = json!(video);
+        for entry in profile["DirectPlayProfiles"].as_array_mut().unwrap() {
+            entry["AudioCodec"] = json!(audio);
+        }
+        // Empty lists are wildcards in some PlaybackInfo implementations.
+        profile["DirectPlayProfiles"].as_array_mut().unwrap().retain(|entry| {
+            !audio.is_empty() && (entry["Type"] == "Audio" || !video.is_empty())
+        });
+        profile["CodecProfiles"] = range_profiles(&Value::Null, crate::mpv::tone_maps_hdr());
+    }
+    profile
 }
 #[cfg(target_arch = "wasm32")]
 fn browser_profile() -> Value {
@@ -198,11 +250,18 @@ fn browser_profile() -> Value {
                 .map(|(c, _)| c)
                 .collect::<Vec<_>>()
                 .join(",")
-            } else if supports("audio/mp4; codecs=\"mp4a.40.2\"") {
-                "aac".into()
             } else {
-                String::new()
+                [("aac", "mp4a.40.2"), ("ac3", "ac-3"), ("eac3", "ec-3"),
+                 ("alac", "alac"), ("flac", "flac")]
+                    .into_iter()
+                    .filter(|(name, codec)| {
+                        let mime = format!("audio/mp4; codecs=\"{codec}\"");
+                        if *name == "aac" { supports(&mime) }
+                        else { media.as_ref().is_some_and(|m| m.can_play_type(&mime) == "probably") }
+                    })
+                    .map(|(name, _)| name).collect::<Vec<_>>().join(",")
             };
+            if audio.is_empty() { continue; }
             direct.push(
                 json!({"Container":container,"Type":"Video","VideoCodec":codec,"AudioCodec":audio}),
             );
@@ -263,6 +322,7 @@ fn relay_budget(sample_bps: Option<u64>) -> u64 {
 }
 
 fn relay_profile(profile: &mut Value, audio: bool, budget: u64) {
+    let budget = budget.min(profile["MaxStreamingBitrate"].as_u64().unwrap_or(budget));
     profile["MaxStreamingBitrate"] = json!(budget);
     if audio {
         // A seekable progressive audio transcode avoids an entire album's
@@ -290,7 +350,7 @@ fn relay_profile(profile: &mut Value, audio: bool, budget: u64) {
         ..=7_999_999 => (192_000, 1920),
         _ => return,
     };
-    profile["CodecProfiles"] = json!([
+    let restrictions = json!([
         {"Type":"VideoAudio","Codec":"aac","Conditions":[
             {"Condition":"LessThanEqual","Property":"AudioBitrate","Value":audio.to_string(),"IsRequired":true}
         ]},
@@ -298,11 +358,20 @@ fn relay_profile(profile: &mut Value, audio: bool, budget: u64) {
             {"Condition":"LessThanEqual","Property":"Width","Value":width.to_string(),"IsRequired":true}
         ]}
     ]);
+    let limits = profile["CodecProfiles"].as_array_mut();
+    if let Some(limits) = limits {
+        limits.extend(restrictions.as_array().unwrap().iter().cloned());
+    } else {
+        profile["CodecProfiles"] = restrictions;
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/web-player.js")]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = browserPlaybackCapabilities)]
+    async fn browser_capabilities() -> std::result::Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+
     #[wasm_bindgen(catch, js_name = preferredVideoStreams)]
     fn preferred_video_streams(descriptor: &str) -> std::result::Result<String, wasm_bindgen::JsValue>;
 }
@@ -325,6 +394,19 @@ pub async fn negotiate(
     }
     let force = selection.audio.is_some() || selection.subtitle.is_some_and(|s| s >= 0);
     let mut device = profile(platform);
+    #[cfg(target_arch = "wasm32")]
+    if matches!(platform, Platform::Browser) && item.kind != "Audio" {
+        let caps = browser_capabilities().await.ok()
+            .and_then(|v| v.as_string())
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_default();
+        device["CodecProfiles"] = range_profiles(&caps, false);
+        if caps["efficientUhd"] == true {
+            device["MaxStreamingBitrate"] = json!(120_000_000);
+        }
+        if let Some(limit) = caps["budget"].as_u64().filter(|b| (135_000..=40_000_000).contains(b)) {
+            device["MaxStreamingBitrate"] = json!(limit);
+        }
+    }
     let relay = cfg!(target_arch = "wasm32")
         && matches!(platform, Platform::Browser)
         && item.kind != "TvChannel"
@@ -356,10 +438,11 @@ pub async fn negotiate(
     if matches!(item.kind.as_str(), "Movie" | "Episode" | "Video") {
         // The server can preserve compatible video when only the audio
         // needs conversion. A measured relay budget still takes priority.
-        request["AllowVideoStreamCopy"] = json!(!relay);
-        request["AllowAudioStreamCopy"] = json!(!relay);
+        let unrestricted = !relay && budget >= 8_000_000;
+        request["AllowVideoStreamCopy"] = json!(unrestricted);
+        request["AllowAudioStreamCopy"] = json!(unrestricted);
     }
-    let info = protocol::request(
+    let mut info = protocol::request(
         &session.base,
         &session.token,
         "POST",
@@ -368,6 +451,19 @@ pub async fn negotiate(
         Some(request),
     )
     .await?;
+    // Some servers list originals alongside the requested reduced stream.
+    // Never let quality ranking lift a measured route or user ceiling.
+    if matches!(item.kind.as_str(), "Movie" | "Episode" | "Video")
+        && let Some(sources) = info.get_mut("MediaSources").and_then(Value::as_array_mut)
+    {
+        for source in sources.iter_mut().take(32) {
+            if source["SupportsDirectPlay"] == true
+                && source["Bitrate"].as_u64().or_else(|| source["BitRate"].as_u64()).is_some_and(|v| v > budget)
+            {
+                source["SupportsDirectPlay"] = json!(false);
+            }
+        }
+    }
     // A manual choice is scoped to this play. Only renegotiate a movie or
     // episode when the host actually needs a different audio mix or captions.
     #[cfg(target_arch = "wasm32")]
@@ -433,14 +529,34 @@ pub async fn negotiate(
         }
     }
 }
+// Compare only editions the server already approved for direct play. Keep
+// the original order on ties and never infer audio quality from commentary.
+fn video_rank(source: &Value) -> (u64, bool, u64, u64) {
+    let tracks = source["MediaStreams"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let Some(video) = tracks.iter().find(|s| s["Type"] == "Video" && s["IsImage"] != true)
+        else { return Default::default() };
+    let pixels = video["Width"].as_u64().unwrap_or(0).min(8192)
+        * video["Height"].as_u64().unwrap_or(0).min(4320);
+    let hdr = matches!(video["VideoRangeType"].as_str(),
+        Some("HDR10" | "HDR10Plus" | "HLG" | "DOVI" | "DOVIWithHDR10" | "DOVIWithHLG" | "DOVIWithHDR10Plus"));
+    let channels = tracks.iter().find(|s| s["Type"] == "Audio" &&
+        (s["IsDefault"] == true || source["DefaultAudioStreamIndex"].is_number()
+            && s["Index"] == source["DefaultAudioStreamIndex"]))
+        .and_then(|a| a["Channels"].as_u64()).unwrap_or(0).min(8);
+    let rate = source["Bitrate"].as_u64().or_else(|| source["BitRate"].as_u64()).unwrap_or(0);
+    (pixels, hdr, channels, rate)
+}
+
 // Keep explicit tracks on their negotiated edition, and live sources in
 // server order. Use the same choice for track preferences and for playback.
 fn preferred_source<'a>(sources: &'a [Value], item: &Item, selection: Selection) -> Option<&'a Value> {
     let force = selection.audio.is_some() || selection.subtitle.is_some_and(|n| n >= 0);
     if selection.audio.is_none() && selection.subtitle.is_none()
         && matches!(item.kind.as_str(), "Movie" | "Episode" | "Video")
-        && let Some(original) = sources.iter().find(|s| s["SupportsDirectPlay"] == true
-            && s["LiveStreamId"].is_null() && id(s, "Id").is_ok())
+        && let Some(original) = sources.iter().rev().filter(|s| s["SupportsDirectPlay"] == true
+            && s["LiveStreamId"].is_null() && id(s, "Id").is_ok()
+            && s["MediaStreams"].as_array().is_none_or(|v| v.len() <= 256))
+            .max_by_key(|s| video_rank(s))
     {
         return Some(original);
     }
@@ -825,6 +941,42 @@ impl QueueRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn video_ranges_require_the_matching_probe_and_keep_relay_limits() {
+        let mut device = json!({"MaxStreamingBitrate":750000,
+            "CodecProfiles":range_profiles(&json!({"hevcPq":true}), false)});
+        relay_profile(&mut device, false, 10_000_000);
+        assert_eq!(device["MaxStreamingBitrate"], 750000);
+        let ranges = &device["CodecProfiles"][0]["Conditions"][0]["Value"];
+        assert!(ranges.as_str().unwrap().split('|').any(|v| v == "HDR10"));
+        assert!(!ranges.as_str().unwrap().split('|').any(|v| matches!(v, "DOVI" | "HLG")));
+        assert_eq!(device["CodecProfiles"][1]["Conditions"][0]["Value"], "SDR|Unknown");
+        assert_eq!(device["CodecProfiles"][4]["Conditions"][0]["Value"], "720");
+        let dv = range_profiles(&json!({"dolbyVision5":true}), false);
+        assert_eq!(dv[0]["Conditions"][0]["Value"], "SDR|Unknown|DOVI");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_audio_formats_follow_installed_decoders() {
+        let known = ["aac", "eac3", "truehd"].map(str::to_owned).into_iter().collect();
+        assert_eq!(native_codecs(Some(&known), "aac,ac3,eac3", "dts,truehd"), "aac,eac3,truehd");
+        assert_eq!(native_codecs(None, "aac", "truehd"), "aac");
+    }
+
+    #[test]
+    fn rank_direct_editions_without_replacing_selected_tracks_or_live_sources() {
+        let source = |id, width, hdr| json!({"Id":id,"SupportsDirectPlay":true,"TranscodingUrl":"chosen",
+            "MediaStreams":[{"Type":"Video","Width":width,"Height":1080,"VideoRangeType":hdr}]});
+        let sources = [source("first",1280,"SDR"),source("second",1920,"SDR"),source("third",1920,"HDR10")];
+        let item = Item {kind:"Movie".into(), ..Default::default()};
+        assert_eq!(preferred_source(&sources,&item,Selection::default()).unwrap()["Id"],"third");
+        let chosen = Selection {subtitle:Some(-1),..Default::default()};
+        assert_eq!(preferred_source(&sources,&item,chosen).unwrap()["Id"],"first");
+        let live = Item {kind:"TvChannel".into(),..Default::default()};
+        assert_eq!(preferred_source(&sources,&live,Selection::default()).unwrap()["Id"],"first");
+    }
+
     #[test]
     fn an_unknown_route_is_distinct_from_a_measured_slow_route() {
         assert_eq!(relay_budget(None), 4_000_000);

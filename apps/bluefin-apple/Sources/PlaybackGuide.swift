@@ -2,6 +2,28 @@ import Foundation
 import AVFoundation
 import SwiftUI
 
+/// ABR variants stay under AVPlayer's control. For a stalled single-file
+/// stream, use the existing one-shot, position-preserving renegotiation.
+enum VideoNetworkPolicy {
+    static func recoveryLimit(quality: VideoQualityPreference, source: Int?, throughput: Double?) -> Int? {
+        guard quality == .automatic else { return nil }
+        // The final hop can be a very fast localhost proxy. Its transfer
+        // rate must never cause a quality increase during stall recovery.
+        let current = min(200_000_000, max(0, source ?? 0))
+        let stepDown = current > 0 ? current * 2 / 3 : 8_000_000
+        guard let rate = throughput, rate.isFinite, rate > 0 else { return max(320_000, stepDown) }
+        return max(320_000, min(stepDown, Int(min(rate, 200_000_000) * 0.75)))
+    }
+
+    static func forwardSeconds(bitrate: Int?, lowMemory: Bool) -> Double {
+        // Budget compressed media rather than committing 30 seconds of a
+        // UHD remux on a small device. This is a hint, not a cache quota.
+        let budget = lowMemory ? 32_000_000.0 : 96_000_000.0
+        let bits = Double(max(1, bitrate ?? 0))
+        return min(lowMemory ? 15 : 30, max(5, budget * 8 / bits))
+    }
+}
+
 /// A periodic media time observer stops firing when the network goes quiet.
 /// Use a monotonic wall clock and forget the wait whenever the playhead moves.
 struct PlaybackWaitPolicy {
@@ -12,8 +34,11 @@ struct PlaybackWaitPolicy {
     private var lastBytes: Int64 = 0
     private var lastBuffer = 0.0
     private var advancingSince: TimeInterval?
+    private var sample: (at: TimeInterval, bytes: Int64, updates: Int)?
+    private(set) var deliveryRate: Double?
 
-    mutating func poll(waiting: Bool, at now: TimeInterval, position: Double, buffered: Double, received: Int64 = 0) -> Action {
+    mutating func poll(waiting: Bool, at now: TimeInterval, position: Double, buffered: Double, received: Int64 = 0,
+                       directAutoBitrate: Int? = nil) -> Action {
         guard waiting else { self = Self(); return .wait }
         let seconds = position.isFinite ? position : 0
         // Fragmented MP4 may not publish a buffered range until a full
@@ -23,8 +48,33 @@ struct PlaybackWaitPolicy {
             last = seconds
             nudged = false
             advancingSince = now
+            sample = nil
+            deliveryRate = nil
         } else if received > lastBytes || buffered > lastBuffer + 0.1 {
             since = now
+        }
+        // An occasional trickle can keep resetting the inactivity timeout.
+        // Compare actual bytes over wall time only for a single direct file.
+        // The local proxy's burst rate can be many times the source rate.
+        if let bitrate = directAutoBitrate, bitrate > 0, received > 0, buffered < 1 {
+            if var window = sample, received >= lastBytes {
+                if received > lastBytes { window.updates += 1 }
+                sample = window
+                let span = now - window.at
+                if span >= 6, window.updates >= 3 {
+                    let rate = Double(received - window.bytes) * 8 / span
+                    if rate < Double(bitrate) * 0.65 {
+                        self = Self()
+                        deliveryRate = rate
+                        return .recover
+                    }
+                    sample = (now, received, 0)
+                }
+            } else {
+                sample = (now, received, 0)
+            }
+        } else {
+            sample = nil
         }
         lastBytes = received
         lastBuffer = buffered

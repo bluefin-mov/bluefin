@@ -28,6 +28,52 @@ tracks, bitrate limits and incompatible formats can require conversion.
 These limits apply to that TV compatibility path. They do not cap direct
 playback on devices with broader decoder support.
 
+## Choosing picture and sound
+
+Check the source, the decoder and the current output separately. A file
+tag describes the source. Successful decoding alone cannot establish that
+a television entered Dolby Vision or that an AVR received Atmos.
+
+* Apple and Android rank eligible on-demand files by resolution, then by
+  usable range where available, then bitrate. Manual version and track
+  choices stay pinned. Auto can use a higher rate on cellular. Low Data
+  Mode and explicit quality limits still apply.
+* On tvOS, fullscreen video supplies the asset's display criteria to the
+  window when Match Content is enabled. Auto favors fullscreen for direct
+  HDR on an eligible display. Selecting a room explicitly keeps the
+  room's SDR presentation. Playback Information distinguishes the source
+  range, local audio conversion and system output channels.
+* For compatible Apple Matroska files, AetherEngine can adapt a Dolby
+  Vision profile 7 stream with a usable HDR10 base. This path may produce
+  profile 8.1 or HDR10. It does not reproduce the full enhancement layer.
+  TrueHD and DTS can be decoded locally into channel audio. That conversion
+  does not retain Atmos or DTS:X objects. Preserve a compatible encoded
+  track such as E-AC-3 JOC when the playback path allows it.
+* Android checks the active display and decoder together. On Android 13
+  and newer, encoded surround needs matching route and playback evidence.
+  Re-test playback after reconnecting HDMI or changing to headphones.
+* Browser playback probes the current display and decoder. With multiple
+  HLS renditions, constrained connections can open at a lower rate. In
+  Auto, sustained dropped frames can temporarily cap quality. Successful
+  decoding releases that cap. Desktop checks the installed libmpv decoders
+  and lets mpv select the output channel layout. The GPUI surface is SDR.
+* The server preserves compatible dynamic metadata on stream copy. A
+  Dolby Vision format with a fallback base can be advertised for that
+  base alone. Preserving the Dolby Vision configuration requires a decoder
+  declaration for Dolby Vision itself. Video converted to SDR and audio
+  re-encoded for compatibility cannot carry the original output guarantees.
+
+For validation, switch between HDR10, HLG, HDR10+ and known Dolby Vision
+profiles on an SDR display and a compatible HDR display. Check the TV and
+receiver status alongside Playback Information. Test 5.1, 7.1 and stereo
+routes, a bandwidth drop and recovery, and a manually selected rendition.
+With one direct file, Auto can retry at the bookmark with a smaller budget.
+Seamless changes in both directions require multiple renditions.
+
+Run `sh apps/bluefin-universal/tests/fixtures/hdr.sh` with libmpv and an
+FFmpeg build that supports 10-bit x265 and TrueHD. This exercises desktop
+decoding and seeking with generated HDR10 and HLG color bars.
+
 ## Apple room playback
 
 Switching views keeps the current player and playback position. On tvOS the

@@ -43,4 +43,36 @@ class VideoPlaybackPolicyTest {
         assertEquals(VideoPlaybackWatchdog.Action.WAIT, policy.poll(11_500, true, true, 20_000, 20_000))
         assertEquals(VideoPlaybackWatchdog.Action.WAIT, policy.poll(22_000, true, true, 20_000, 20_000))
     }
+    @Test fun fallbackUsesMeasuredBandwidthAndKeepsAConservativeBound() {
+        assertEquals(1_400_000L, VideoPlaybackPolicy.recoveryBitrate(2_000_000, 20_000_000))
+        assertEquals(1_200_000L, VideoPlaybackPolicy.recoveryBitrate(50_000_000, 2_000_000))
+        assertEquals(3_000_000L, VideoPlaybackPolicy.recoveryBitrate(0, 0))
+        assertEquals(320_000L, VideoPlaybackPolicy.recoveryBitrate(1, 1))
+        assertEquals(12_000_000L, VideoPlaybackPolicy.recoveryBitrate(Long.MAX_VALUE, Long.MAX_VALUE))
+    }
+    @Test fun adaptiveFallbackPinsEditionTracksAndAbsoluteResumePosition() {
+        val previous = org.json.JSONObject().put("mediaSourceId", "edition-a").put("startOffsetTicks", 60_000_000)
+            .put("audioStreamIndex", 2).put("subtitleStreamIndex", -1)
+            .put("source", org.json.JSONObject().put("Bitrate", 20_000_000))
+        val request = recoveryPlaybackRequest("episode", previous, 5000, org.json.JSONObject(), 2_000_000, "cellular")
+        assertEquals("edition-a", request.getString("mediaSourceId"))
+        assertEquals(110_000_000L, request.getLong("startTicks"))
+        assertEquals(2, request.getInt("audioStreamIndex")); assertEquals(-1, request.getInt("subtitleStreamIndex"))
+        assertTrue(request.getBoolean("fullVideoTimeline")); assertTrue(request.getBoolean("compatibilityPlayback"))
+        assertTrue(request.getBoolean("adaptivePlayback")); assertEquals(1_400_000L, request.getLong("recoveryBitrate"))
+    }
+    @Test fun invalidRecoveryPositionCannotWrapIntoAnotherTimeline() {
+        val previous = org.json.JSONObject().put("mediaSourceId", "edition").put("startOffsetTicks", 0)
+        for (position in listOf(-1L, Long.MAX_VALUE)) {
+            assertThrows(IllegalArgumentException::class.java) {
+                recoveryPlaybackRequest("episode", previous, position, org.json.JSONObject(), 0, "local")
+            }
+        }
+    }
+    @Test fun decoderAndRouteFailuresRecoverButDenialAndDrmNeverDo() {
+        for (error in listOf(2001, 2002, 4001, 4003, 4004, 4005, 4006, 5001, 5002, 5003, 5004)) {
+            assertTrue("recover $error", VideoPlaybackPolicy.canRecover(error))
+        }
+        for (error in listOf(2004, 2005, 2006, 6001, 6004)) assertFalse("do not retry $error", VideoPlaybackPolicy.canRecover(error))
+    }
 }

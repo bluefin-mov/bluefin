@@ -40,12 +40,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Observations only. Decoder presence does not prove an individual stream is playable. */
-fun decoderObservations(): JSONObject {
+fun decoderObservations(context: Context? = null): JSONObject {
     val codecs = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrDefault(emptyArray())
     val types = codecs.filter { !it.isEncoder }.flatMap { it.supportedTypes.toList() }.distinct().sorted()
-    return JSONObject().put("schemaVersion", 1).put("decoderMimeTypes", JSONArray(types))
+    val displayRanges = displayHdrRanges(context)
+    return JSONObject().put("schemaVersion", 2).put("decoderMimeTypes", JSONArray(types))
         .put("nativeProbeSupported", false).put("hdrQualified", false).put("passthroughQualified", false)
-        .put("videoProfiles", runCatching { videoDecoderProfiles(codecs) }.getOrElse { JSONArray() })
+        .put("displayHdrTypes", JSONArray(displayRanges.toList())).put("audioOutputProfiles", audioOutputProfiles(context, codecs))
+        .put("videoProfiles", runCatching { videoDecoderProfiles(codecs, displayRanges) }.getOrElse { JSONArray() })
 }
 
 @OptIn(UnstableApi::class)
@@ -78,6 +80,9 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
     var position by remember(player) { mutableStateOf(0L) }
     val finished = remember(player) { CompletableDeferred<Unit>() }
     val failed = remember(player) { CompletableDeferred<PlaybackException>() }
+    var pendingRecovery by remember(player) { mutableStateOf<PlaybackException?>(null) }
+    var compatibilityUsed by remember(player) { mutableStateOf(false) }
+    var compatibilityInFlight by remember(player) { mutableStateOf(false) }
     var readerLease by remember(player) { mutableStateOf<VideoReaders.Lease?>(null) }
     var readerStarted by remember(player) { mutableStateOf(false) }
     fun stopReader() {
@@ -107,8 +112,16 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() { firstFrame = true }
             override fun onPlayerError(error: PlaybackException) {
-                stopReader()
-                failed.complete(error)
+                if (compatibilityInFlight) return
+                if (library && item.type != "TvChannel" && !exit && !closing && !compatibilityUsed &&
+                    model.core.account == owner && VideoPlaybackPolicy.canRecover(error.errorCode)) {
+                    position = player.currentPosition.coerceAtLeast(0)
+                    player.stop()
+                    pendingRecovery = error
+                } else {
+                    stopReader()
+                    failed.complete(error)
+                }
             }
             override fun onPlaybackStateChanged(state: Int) { if (state == Player.STATE_ENDED) { ended = true; requestExit() } }
         }
@@ -199,11 +212,14 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 status = "Original synthetic audio"
             } else {
                 checkAdmission()
+                val observed = withContext(kotlinx.coroutines.Dispatchers.Default) { decoderObservations(context) }
+                checkAdmission()
                 // Retrieve any native resource IDs even if the screen is dismissed during a bounded JNI call.
                 withContext(NonCancellable) {
                     plan = model.core.callOwned(owner, "playback", JSONObject().put("itemId", item.id).put("startTicks", item.ticks)
                         .put("mediaType", if (item.audio) "Audio" else "Video")
-                        .put("fullVideoTimeline", item.type != "TvChannel").put("androidCapabilities", decoderObservations())
+                        .put("fullVideoTimeline", item.type != "TvChannel").put("androidCapabilities", observed)
+                        .put("adaptivePlayback", true).put("networkClass", playbackNetworkClass(context))
                         .apply { model.irohConfig()?.let { put("iroh", it) } })
                 }
                 currentCoroutineContext().ensureActive()
@@ -235,19 +251,59 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 if (completed == null && !exit) {
                     checkAdmission()
                     val now = android.os.SystemClock.elapsedRealtime()
-                    val current = player.currentPosition.coerceAtLeast(0)
-                    when (watchdog.poll(now, player.playWhenReady,
-                        player.playbackState == Player.STATE_BUFFERING, current, player.bufferedPosition)) {
+                    val current = if (pendingRecovery != null) position else player.currentPosition.coerceAtLeast(0)
+                    val action = if (pendingRecovery != null) {
+                        pendingRecovery = null
+                        VideoPlaybackWatchdog.Action.RETRY
+                    } else watchdog.poll(now, player.playWhenReady,
+                        player.playbackState == Player.STATE_BUFFERING, current, player.bufferedPosition)
+                    when (action) {
                         VideoPlaybackWatchdog.Action.WAIT -> Unit
                         VideoPlaybackWatchdog.Action.FAIL -> error("The stream isn’t responding. Check the connection and try again.")
                         VideoPlaybackWatchdog.Action.RETRY -> {
-                            // Keep the chosen source, quality and last visible
-                            // frame while Media3 reconnects the same stream.
-                            val media = player.currentMediaItem ?: error("The stream was closed.")
-                            player.stop()
-                            player.setMediaItem(media, current)
-                            player.prepare()
-                            player.play()
+                            val previous = plan
+                            if (library && previous != null && item.type != "TvChannel") {
+                                check(!compatibilityUsed) { "The compatible stream is not responding. Check the connection and try again." }
+                                compatibilityUsed = true
+                                compatibilityInFlight = true
+                                val oldFields = fields()
+                                // Retire the old decoder before closing its proxy; a late
+                                // old-stream error must not poison the replacement.
+                                player.stop()
+                                val observed = withContext(kotlinx.coroutines.Dispatchers.Default) { decoderObservations(context) }
+                                checkAdmission()
+                                val estimate = androidx.media3.exoplayer.upstream.DefaultBandwidthMeter.getSingletonInstance(context).bitrateEstimate
+                                val recovery = recoveryPlaybackRequest(item.id, previous, current, observed, estimate, playbackNetworkClass(context))
+                                val ticks = recovery.getLong("startTicks")
+                                model.irohConfig()?.let { recovery.put("iroh", it) }
+                                reportJob?.join()
+                                withContext(NonCancellable) {
+                                    // Capture the replacement before any cancellation point.
+                                    plan = model.core.callOwned(owner, "playback", recovery)
+                                    if (startAttempted) runCatching { model.core.callOwned(owner, "stopped", oldFields) }
+                                    val release = runCatching { model.core.callOwned(owner, "releasePlayback", oldFields) }
+                                    val stop = runCatching { model.core.callOwned(owner, "stopPlaybackProxy", JSONObject().put("proxyId", previous.getString("proxyId"))) }
+                                    if (release.isFailure || stop.isFailure) model.message("The previous stream closed locally; server cleanup could not be confirmed.")
+                                }
+                                checkAdmission()
+                                val replacement = requireNotNull(plan)
+                                val uri = Uri.parse(replacement.getString("url"))
+                                check(uri.scheme == "http" && uri.host == "127.0.0.1" && uri.userInfo == null && uri.fragment == null) { "Invalid native playback proxy" }
+                                check(replacement.optJSONObject("headers")?.length() in listOf(null, 0) && !replacement.optBoolean("nativeProbeRequired")) { "Unqualified replacement stream" }
+                                player.stop()
+                                firstFrame = false
+                                player.setMediaItem(MediaItem.Builder().setUri(uri).setMimeType(nativeStreamMimeType(replacement)).build(),
+                                    VideoPlaybackPolicy.startPositionMs(ticks, replacement.optLong("startOffsetTicks")))
+                                player.prepare(); player.play()
+                                compatibilityInFlight = false
+                                guide.plan = replacement
+                                startAttempted = false; startConfirmed = false; lastStartAttempt = 0
+                                status = "Adjusting quality to the connection…"
+                            } else {
+                                // Local/public HLS keeps its native ABR and existing timeline.
+                                val media = player.currentMediaItem ?: error("The stream was closed.")
+                                player.stop(); player.setMediaItem(media, current); player.prepare(); player.play()
+                            }
                         }
                     }
                     position = current

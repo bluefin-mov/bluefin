@@ -15,14 +15,68 @@ struct CinemaSurface: UIViewRepresentable {
     func updateUIView(_ screen: Screen, context: Context) {
         screen.owner = self
         screen.video.player = player
+        #if os(tvOS)
+        screen.matchContent()
+        #endif
         screen.video.videoGravity = zoom ? .resizeAspectFill : .resizeAspect
     }
-    static func dismantleUIView(_ view: Screen, coordinator: ()) { view.video.player = nil }
+    static func dismantleUIView(_ view: Screen, coordinator: ()) {
+        #if os(tvOS)
+        view.restoreDisplay()
+        #endif
+        view.video.player = nil
+    }
 
     final class Screen: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
         var video: AVPlayerLayer { layer as! AVPlayerLayer }
         var owner: CinemaSurface
+        #if os(tvOS)
+        private var matching: Task<Void, Never>?
+        private weak var matchedItem: AVPlayerItem?
+        private weak var displayWindow: UIWindow?
+        private var applied: AVDisplayCriteria?
+        private var previous: AVDisplayCriteria?
+
+        // AVPlayerLayer is not an AVPlayerViewController. Ask the asset for
+        // real criteria asynchronously, honoring Match Content on this TV.
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            matchContent()
+        }
+
+        func matchContent() {
+            guard let window, let item = video.player?.currentItem,
+                  window.avDisplayManager.isDisplayCriteriaMatchingEnabled else { restoreDisplay(); return }
+            guard window !== displayWindow || item !== matchedItem else { return }
+            restoreDisplay()
+            displayWindow = window
+            matchedItem = item
+            matching = Task { [weak self, weak window, weak item] in
+                guard let item, let criteria = try? await item.asset.load(.preferredDisplayCriteria),
+                      !Task.isCancelled, let window, let self, window === self.window,
+                      item === self.video.player?.currentItem else { return }
+                let manager = window.avDisplayManager
+                guard manager.isDisplayCriteriaMatchingEnabled else { return }
+                self.previous = manager.preferredDisplayCriteria
+                manager.preferredDisplayCriteria = criteria
+                self.applied = manager.preferredDisplayCriteria
+            }
+        }
+
+        func restoreDisplay() {
+            matching?.cancel()
+            matching = nil
+            if let manager = displayWindow?.avDisplayManager, let applied,
+               manager.preferredDisplayCriteria === applied {
+                manager.preferredDisplayCriteria = previous
+            }
+            displayWindow = nil
+            matchedItem = nil
+            previous = nil
+            applied = nil
+        }
+        #endif
         init(_ owner: CinemaSurface) {
             self.owner = owner
             super.init(frame: .zero)
