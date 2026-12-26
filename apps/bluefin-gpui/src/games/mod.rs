@@ -1,6 +1,12 @@
 //! Shared GPUI games shelf. Active play owns input until the host exits.
 use super::*;
+mod arcade;
 mod boards;
+mod collection;
+mod party;
+mod shelf;
+mod table;
+use shelf::{Group, Row};
 mod chip;
 mod import;
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -13,7 +19,9 @@ use boards::{Light, Pairs, Quiz, Run, seed};
 use import::Personal;
 use serde_json::{Value, json};
 
-const BUILTINS: usize = 4;
+const CLASSICS: usize = 10;
+const PARTIES: usize = CLASSICS + collection::CATALOG.len();
+const BUILTINS: usize = PARTIES + if CONNECT { 2 } else { 0 };
 const CONNECT: bool = cfg!(not(target_family = "wasm")) || cfg!(feature = "static-site");
 
 // A 2x expansion preserves crisp cell boundaries through GPUI's bilinear
@@ -39,7 +47,7 @@ fn display(frame: [u8; 256]) -> Arc<RenderImage> {
     }
     Arc::new(RenderImage::new([image::Frame::new(out)]))
 }
-const CATALOG: [(&str, &str, &str); BUILTINS] = [
+const CATALOG: [(&str, &str, &str); CLASSICS] = [
     (
         "lightwell",
         "Lightwell",
@@ -64,6 +72,48 @@ const CATALOG: [(&str, &str, &str); BUILTINS] = [
         "Reef Run",
         "Steer through the gaps as the current speeds up.",
     ),
+    (
+        "prism",
+        "Prism Break",
+        "Bounce the ball through glass bricks. Catch powerups and clear every layer.",
+    ),
+    (
+        "current",
+        "Current Runner",
+        "Collect pearls and steer clear of your growing trail.",
+    ),
+    (
+        "stars",
+        "Star Catch",
+        "Catch falling stars and dodge the rocks.",
+    ),
+    (
+        "chess",
+        "Chess",
+        "Play a friend. Choose a piece to see its legal moves.",
+    ),
+    (
+        "checkers",
+        "Checkers",
+        "Chain jumps and crown your pieces. Captures are required.",
+    ),
+    (
+        "siege",
+        "Signal Siege",
+        "Pass the screen in secret. Outrank your rival and capture their beacon.",
+    ),
+];
+const PARTY: [(&str, &str, &str); 2] = [
+    (
+        "captions",
+        "Caption Current",
+        "Write your funniest answer, then vote without knowing who wrote it.",
+    ),
+    (
+        "majority",
+        "Common Ground",
+        "Guess what your friends will choose. The majority scores.",
+    ),
 ];
 const ACTIONS: [&str; 6] = ["up", "down", "left", "right", "enter", "escape"];
 fn tile(id: &str, title: &str, hint: &str) -> Tile {
@@ -87,6 +137,10 @@ fn tile(id: &str, title: &str, hint: &str) -> Tile {
 }
 
 enum Play {
+    Arcade(Box<arcade::Arcade>),
+    Table(Box<table::Table>),
+    Party(Box<party::Party>),
+    Setup(shelf::Route),
     Display,
     Light(Light),
     Pairs(Pairs),
@@ -97,10 +151,6 @@ enum Play {
     External,
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     Nes(Box<nes::Console>),
-    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-    Computer {
-        installed: bool,
-    },
 }
 #[derive(Default)]
 struct Pad {
@@ -172,7 +222,8 @@ pub(super) struct Games {
     index: usize,
     cursor: usize,
     pause: Option<usize>,
-    shared: bool,
+    group: Group,
+    offset: usize,
     pad: Pad,
     last: f64,
     room: Option<room::Room>,
@@ -197,6 +248,8 @@ impl Default for Games {
         Self {
             rows: CATALOG
                 .iter()
+                .chain(collection::CATALOG.iter())
+                .chain(PARTY.iter().take(BUILTINS - PARTIES))
                 .map(|(id, title, hint)| tile(id, title, hint))
                 .collect(),
             personal: Vec::new(),
@@ -206,7 +259,8 @@ impl Default for Games {
             index: 0,
             cursor: 0,
             pause: None,
-            shared: false,
+            group: Group::All,
+            offset: 0,
             pad: Default::default(),
             last: 0.,
             room: None,
@@ -248,12 +302,6 @@ impl Games {
         }
         .into()
     }
-    fn last_row(&self) -> usize {
-        self.rows.len()
-            + usize::from(CONNECT)
-            + usize::from(!cfg!(target_os = "tvos"))
-            + 3 * usize::from(!cfg!(any(target_family = "wasm", target_os = "tvos")))
-    }
     // RenderImage has a new atlas key per frame. Retire exactly the previous
     // key on replacement, exit, and navigation away, even without a next frame.
     pub(super) fn sync_image(&mut self, w: &mut Window) {
@@ -285,6 +333,7 @@ impl Games {
     // several seconds. Only a local simulation can fall behind its clock.
     fn simulating(&self) -> bool {
         match &self.play {
+            Some(Play::Arcade(game)) => game.running(),
             Some(Play::Chip(vm)) => !vm.stopped,
             Some(Play::Run(run)) => run.running && !run.lost,
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -294,7 +343,7 @@ impl Games {
     }
     fn time_sensitive(&self) -> bool {
         match self.play.as_ref() {
-            Some(Play::Chip(_) | Play::Run(_) | Play::Display) => true,
+            Some(Play::Chip(_) | Play::Run(_) | Play::Display | Play::Arcade(_)) => true,
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Some(Play::Nes(_)) => true,
             _ => false,
@@ -348,19 +397,26 @@ impl Games {
         playing(false);
     }
     fn sharing(&self) -> bool {
-        self.shared || self.pad.status & 256 != 0
+        self.pad.status & 256 != 0
     }
     fn can_invite(&self) -> bool {
-        CONNECT && matches!(self.play, Some(Play::Quiz(_) | Play::Chip(_)))
+        CONNECT
+            && (matches!(self.play, Some(Play::Quiz(_) | Play::Chip(_)))
+                || matches!(&self.play, Some(Play::Table(t)) if t.remote_board().is_some() && !t.finished()))
     }
     fn options(&self) -> Vec<&'static str> {
         let mut items = vec!["Resume"];
         if !matches!(self.play, Some(Play::Display)) {
             items.push("Restart")
         }
+        if self.index == CLASSICS && matches!(self.play, Some(Play::Chip(_))) {
+            items.push("Reset cave puzzle");
+        }
         if self.can_invite() {
             items.push(if self.room.is_some() {
                 "Close room"
+            } else if matches!(self.play, Some(Play::Table(_))) {
+                "Invite opponent"
             } else {
                 "Invite phones"
             })
@@ -396,6 +452,19 @@ impl Games {
             1 => Play::Pairs(Pairs::new(seed())),
             2 => Play::Quiz(Quiz::new(seed())),
             3 => Play::Run(Run::new(seed())),
+            4..=6 => Play::Arcade(Box::new(arcade::Arcade::new(index - 4, seed().into()))),
+            7..=9 => {
+                self.cursor = if index == 9 { 0 } else { 52 };
+                Play::Table(Box::new(table::Table::new(index - 7, seed().into())))
+            }
+            i if i < PARTIES => Play::Chip(collection::start(i - CLASSICS)),
+            i if i < BUILTINS => {
+                let game = party::Party::new(i - PARTIES, seed().into());
+                if !cfg!(test) {
+                    self.room = Some(room::Room::start(game.service()));
+                }
+                Play::Party(Box::new(game))
+            }
             _ => match self.personal.get(index - BUILTINS) {
                 Some(Personal::Chip(data)) => {
                     self.cursor = 5;
@@ -405,14 +474,16 @@ impl Games {
                     Play::Chip(Box::new(vm))
                 }
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                Some(Personal::Nes(data, _)) => {
+                Some(Personal::Nes(path)) => {
                     let previous =
                         if !restart && self.suspended.as_ref().is_some_and(|(i, _)| *i == index) {
                             self.suspended.take().map(|(_, c)| c)
                         } else {
                             None
                         };
-                    let Some(mut game) = previous.or_else(|| nes::Console::new(data)) else {
+                    let Some(mut game) = previous.or_else(|| {
+                        import::load_nes(path).and_then(|data| nes::Console::new(&data))
+                    }) else {
                         self.play = Some(Play::External);
                         return;
                     };
@@ -448,7 +519,23 @@ impl Games {
                 }
             }
             "Exit game" => self.leave(),
-            "Close room" => self.room = None,
+            "Reset cave puzzle" => {
+                if let Some(Play::Chip(vm)) = &mut self.play {
+                    vm.press(4)
+                }
+            }
+            "Close room" => {
+                self.room = None;
+                if let Some(Play::Table(t)) = &mut self.play {
+                    t.set_remote(false)
+                }
+            }
+            "Invite opponent" => {
+                if let Some(Play::Table(t)) = &mut self.play {
+                    t.set_remote(true);
+                    self.room = Some(room::Room::start(room::Service::Board))
+                }
+            }
             "Invite phones" => {
                 self.room = Some(room::Room::start(
                     if matches!(self.play, Some(Play::Chip(_))) {
@@ -514,6 +601,13 @@ impl Games {
                     self.image = frame.map(display);
                 }
             }
+            Some(Play::Arcade(game)) => game.tick(delta, self.pad.status),
+            Some(Play::Table(game)) => {
+                if let Some(room) = &self.room {
+                    room.board(game, &mut self.cursor, self.index == 7)
+                }
+            }
+            Some(Play::Party(game)) => game.tick(self.room.as_ref()),
             Some(Play::Run(run)) => {
                 run.tick(if sharing { delta * 0.72 } else { delta });
                 if run.lost && run.score > self.best {
@@ -555,33 +649,30 @@ impl Bluefin {
         self.in_menu = false;
         self.searching = false;
         self.selected = index;
-        let n = self.games.rows.len();
-        if index < n {
-            self.games.notice.clear();
-            self.games.start(index, false);
-        } else if index == n {
-            self.games.shared = !self.games.shared;
-        } else if CONNECT && index == n + 1 {
-            self.games.play = Some(Play::Display);
-            self.games.cursor = 5;
-            self.games.room = Some(room::Room::start(room::Service::Display));
-        } else if index == n + 1 + usize::from(CONNECT) {
-            #[cfg(not(target_os = "tvos"))]
-            self.add_games(cx);
-        } else if index == self.games.last_row() {
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            {
-                self.games.notice.clear();
-                self.games.play = Some(Play::Computer {
-                    installed: import::moonlight::available(),
-                });
+        let Some(row) = self.games.shelf().get(index).copied() else {
+            return;
+        };
+        self.games.notice.clear();
+        match row {
+            Row::Game(i) => self.games.start(i, false),
+            Row::Phone => {
+                self.games.play = Some(Play::Display);
+                self.games.cursor = 5;
+                self.games.room = Some(room::Room::start(room::Service::Display));
             }
-        } else if index + 1 == self.games.last_row() {
+            Row::Route(route) => {
+                self.games.cursor = 0;
+                self.games.play = Some(Play::Setup(route))
+            }
+            Row::Page(start) => self.show_import(start),
+            #[cfg(not(target_os = "tvos"))]
+            Row::Files => self.add_games(cx),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            self.remember_game_folder(cx);
-        } else {
+            Row::Folder => self.add_game_folder(cx),
+            #[cfg(target_family = "wasm")]
+            Row::Folder => self.add_web_folder(cx),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            self.add_game_folder(cx);
+            Row::Remember => self.remember_game_folder(cx),
         }
         cx.notify();
     }
@@ -591,7 +682,12 @@ impl Bluefin {
         let back = matches!(key, "escape" | "back" | "tab");
         let g = &mut self.games;
         if !g.active() {
-            let last = g.last_row();
+            let last = g.shelf().len().saturating_sub(1);
+            if key == "right" {
+                let group = g.group.next();
+                self.game_group(group, cx);
+                return;
+            }
             if back || key == "left" || (key == "up" && self.selected == 0) {
                 self.in_menu = true
             } else if key == "up" {
@@ -612,9 +708,15 @@ impl Bluefin {
             } else if let Some(d) = direction {
                 g.pause = Some((i + if d % 2 == 0 { n - 1 } else { 1 }) % n)
             }
+        } else if let Some(Play::Setup(route)) = g.play {
+            if back {
+                g.leave()
+            } else if select {
+                route.open(g, cx)
+            }
         } else if back {
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            if matches!(g.play, Some(Play::External | Play::Computer { .. })) {
+            if matches!(g.play, Some(Play::External)) {
                 g.leave();
                 cx.notify();
                 return;
@@ -627,6 +729,17 @@ impl Bluefin {
             }
         } else {
             match g.play.as_mut().unwrap() {
+                Play::Setup(_) => unreachable!(),
+                Play::Arcade(game) => game.key(key, &mut g.cursor),
+                Play::Table(game) => {
+                    if g.room.is_none()
+                        || game.finished()
+                        || !game.remote_board().is_some_and(|(_, guest)| guest)
+                    {
+                        game.key(key, &mut g.cursor)
+                    }
+                }
+                Play::Party(game) => game.key(key, &mut g.cursor, g.room.as_ref()),
                 Play::Light(board) => {
                     if select {
                         board.turn(g.cursor);
@@ -689,6 +802,9 @@ impl Bluefin {
                         }
                     }
                 }
+                Play::Chip(vm) if (CLASSICS..PARTIES).contains(&g.index) => {
+                    collection::key(g.index - CLASSICS, vm, key, &mut g.cursor)
+                }
                 Play::Chip(vm) => {
                     if select {
                         vm.press(chip::KEYS[g.cursor])
@@ -703,22 +819,12 @@ impl Bluefin {
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 Play::Nes(game) => game.key(key, true),
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                Play::Computer { installed } => {
-                    if select {
-                        if !*installed {
-                            cx.open_url("https://moonlight-stream.org/");
-                        } else if let Err(message) = import::moonlight::launch(&[]) {
-                            g.notice = message.into();
-                        }
-                        g.leave();
-                    }
-                }
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 Play::External => {
                     if select {
                         match &g.personal[g.index - BUILTINS] {
                             Personal::Steam(id) => cx.open_url(&format!("steam://rungameid/{id}")),
-                            Personal::Nes(_, path) | Personal::Emulator(path) => {
+                            Personal::Nes(path) | Personal::Emulator(path) => {
                                 cx.open_with_system(path)
                             }
                             Personal::Moonlight(profile) => {

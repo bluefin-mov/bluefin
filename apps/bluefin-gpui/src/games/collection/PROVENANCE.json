@@ -1,0 +1,191 @@
+{
+  "upstream": "https://github.com/JohnEarnest/chip8Archive",
+  "revision": "761e3ffc63f43e6a849e80714122feff2afca208",
+  "license": "CC0-1.0",
+  "roms": [
+    {
+      "id": "caveexplorer",
+      "title": "Cave Explorer",
+      "authors": [
+        "JohnEarnest"
+      ],
+      "file": "roms/caveexplorer.ch8",
+      "rom_bytes": 3299,
+      "sha256": "45e7470121c0700d105e6149b53fecdeb467aebe19a9f39deb74f7b32adadf12",
+      "options": {
+        "tickrate": "20",
+        "backgroundColor": "#996600",
+        "fillColor": "#FFCC00",
+        "buzzColor": "#FFAA00",
+        "quietColor": "#000000"
+      },
+      "source": [
+        {
+          "path": "source/caveexplorer/caveexplorer.8o",
+          "sha256": "069b158184ff2deb76362a013274499801a4eeb253363a14ab67baa3ca6d2c33"
+        }
+      ]
+    },
+    {
+      "id": "glitchGhost",
+      "title": "Glitch Ghost",
+      "authors": [
+        "JackieKircher"
+      ],
+      "file": "roms/glitchGhost.ch8",
+      "rom_bytes": 2907,
+      "sha256": "2ca92a710e20eff20fe806364afcb9b137bf4787ebfae15df89211148fc45ff0",
+      "options": {
+        "tickrate": 200,
+        "fillColor": "#FFFFFF",
+        "backgroundColor": "#555555",
+        "buzzColor": "#FFFFFF",
+        "quietColor": "#000000",
+        "shiftQuirks": false,
+        "loadStoreQuirks": false
+      },
+      "source": [
+        {
+          "path": "source/glitchGhost/glitchGhost.8o",
+          "sha256": "844b4b631b302765f1c928b84045595e42049d387850b78a4ec51be1a88346b9"
+        }
+      ]
+    },
+    {
+      "id": "flightrunner",
+      "title": "Flight Runner",
+      "authors": [
+        "TodPunk"
+      ],
+      "file": "roms/flightrunner.ch8",
+      "rom_bytes": 295,
+      "sha256": "982b4799ec822369ea26f0884669fd23caeec805d10e5e9caff434e0851b2e5e",
+      "options": {
+        "tickrate": "15",
+        "fillColor": "#FFCC00",
+        "backgroundColor": "#0000FF",
+        "buzzColor": "#FFFFFF",
+        "quietColor": "#000000"
+      },
+      "source": [
+        {
+          "path": "source/flightrunner/flightrunner.8o",
+          "sha256": "2ef536c02807d1d50c35f4e51dfec41da8de331a5c6bb806f6c2cf5cbf7d8691"
+        }
+      ]
+    },
+    {
+      "id": "knumberknower",
+      "title": "Knumber Knower",
+      "authors": [
+        "JohnEarnest"
+      ],
+      "file": "roms/knumberknower.ch8",
+      "rom_bytes": 3220,
+      "sha256": "c9da4677a9d81f4a3df15c1b984cab30a181e19029cf6245090bd7778a7bb697",
+      "options": {
+        "tickrate": 15,
+        "fillColor": "black",
+        "fillColor2": "#FF6600",
+        "blendColor": "#662200",
+        "backgroundColor": "white",
+        "buzzColor": "#FFAA00",
+        "quietColor": "#000000",
+        "shiftQuirks": 0,
+        "loadStoreQuirks": 0,
+        "vfOrderQuirks": false,
+        "clipQuirks": 1,
+        "vBlankQuirks": 1,
+        "jumpQuirks": 0,
+        "screenRotation": 0,
+        "maxSize": 3232,
+        "touchInputMode": "none",
+        "logicQuirks": 1,
+        "fontStyle": "octo"
+      },
+      "source": [
+        {
+          "path": "source/knumberknower/knumber_knower.8o",
+          "sha256": "585d758c7340f182e655b4605b06bb23843dde5386571c7a3ce53330c995fb67"
+        }
+      ]
+    },
+    {
+      "id": "tank",
+      "title": "Tank!",
+      "authors": [
+        "Rectus"
+      ],
+      "file": "roms/tank.ch8",
+      "rom_bytes": 1993,
+      "sha256": "7ad2da93a858564fc54d2d233a4e7bfb93b3dc2e70e77d236bb87d2173fb49b0",
+      "options": {
+        "tickrate": "200"
+      },
+      "source": [
+        {
+          "path": "source/tank/tank.8o",
+          "sha256": "42d4e3572372a969b23ca841a241d99b442493b8f37ce1c06644f3d6be2de709"
+        }
+      ]
+    },
+    {
+      "id": "masquer8",
+      "title": "Masquer8",
+      "authors": [
+        "Chromatophore"
+      ],
+      "file": "roms/masquer8.ch8",
+      "rom_bytes": 3166,
+      "sha256": "7a5214ffb0891945efe395e1333618fb3c0fbd95bfa827bd0109df94e6c10020",
+      "options": {
+        "tickrate": "15",
+        "fillColor": "#FF6666",
+        "fillColor2": "#FF6600",
+        "blendColor": "#662200",
+        "backgroundColor": "#1a3674",
+        "buzzColor": "#3b6c83",
+        "quietColor": "#000000",
+        "shiftQuirks": false,
+        "loadStoreQuirks": false,
+        "vfOrderQuirks": false,
+        "enableXO": false
+      },
+      "source": [
+        {
+          "path": "source/masquer8/masquer8.8o",
+          "sha256": "ad2884c5f1d5e48ac0f91e6879c7be104169f4534a312469d906c3b0ae469bfa"
+        }
+      ]
+    },
+    {
+      "id": "danm8ku",
+      "title": "Danm8ku",
+      "authors": [
+        "buffi"
+      ],
+      "file": "roms/danm8ku.ch8",
+      "rom_bytes": 1319,
+      "sha256": "def42689eb25e332302827320c4491d30df4a24b437ec2bc31c0dfddaa0be0ad",
+      "options": {
+        "tickrate": 1000,
+        "fillColor": "#00FF00",
+        "fillColor2": "#FF0000",
+        "blendColor": "#FFFF00",
+        "backgroundColor": "#000000",
+        "buzzColor": "#999900",
+        "quietColor": "#333300",
+        "shiftQuirks": false,
+        "loadStoreQuirks": false,
+        "vfOrderQuirks": false,
+        "enableXO": true
+      },
+      "source": [
+        {
+          "path": "source/danm8ku/danm8ku.8o",
+          "sha256": "13b389cd734aae3866193911f59dda10063068cd9dd2df1a768da05a6f3c79aa"
+        }
+      ]
+    }
+  ]
+}

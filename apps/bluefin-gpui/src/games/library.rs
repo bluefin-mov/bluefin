@@ -82,9 +82,9 @@ impl Bluefin {
         self.games.library.started = true;
         let generation = self.games.library.generation;
         cx.spawn(async move |this, cx| {
-            let (folder, games) = cx.background_executor().spawn(async {
+            let (folder, mut games) = cx.background_executor().spawn(async {
                 let folder = file().and_then(|p| load(&p));
-                let games = folder.clone().map(import::read_folder).unwrap_or_default();
+                let games = folder.clone().map(import::scan_folder).unwrap_or_default();
                 (folder, games)
             }).await;
             let _ = this.update(cx, |app, cx| {
@@ -96,7 +96,8 @@ impl Bluefin {
                 if g.active() || !g.personal.is_empty() {
                     if g.library.remembered { g.notice = "Remembered folder is available next launch. Current games kept.".into(); }
                 } else {
-                    for (name, game) in games { g.add(name, game); }
+                    for (name, game) in games.games.drain(..) { g.add(name, game); }
+                    if g.library.remembered {g.notice=games.message(g.personal.len());}
                     if g.library.remembered && g.personal.is_empty() {
                         g.notice = "Remembered folder is unavailable or has no supported games. You can forget it below.".into();
                     }

@@ -4203,6 +4203,12 @@ fn capture_layouts() {
         ("games-phone-dark", 390., 844., false, Shelf::Games),
         ("games-tv-dark", 1280., 720., true, Shelf::Games),
         ("games-puzzle", 320., 568., false, Shelf::Games),
+        ("games-bricks", 390., 844., false, Shelf::Games),
+        ("games-chess", 390., 844., false, Shelf::Games),
+        ("games-checkers", 1280., 720., true, Shelf::Games),
+        ("games-party", 1280., 720., true, Shelf::Games),
+        ("games-siege", 390., 844., false, Shelf::Games),
+        ("games-collection", 390., 844., false, Shelf::Games),
         ("games-quiz-dark", 1280., 720., true, Shelf::Games),
         ("games-run", 844., 390., false, Shelf::Games),
         ("games-pairs-dark", 1180., 760., false, Shelf::Games),
@@ -4273,9 +4279,15 @@ fn capture_layouts() {
                     root.browse(shelf);
                     match name {
                         "games-puzzle" => root.launch_game(0, cx),
-                        "games-pairs-dark" => root.launch_game(1, cx),
-                        "games-quiz-dark" => root.launch_game(2, cx),
-                        "games-run" => root.launch_game(3, cx),
+                        "games-bricks" => root.launch_game(1, cx),
+                        "games-chess" => root.launch_game(2, cx),
+                        "games-checkers" => root.launch_game(3, cx),
+                        "games-party" => root.launch_game(4, cx),
+                        "games-siege" => root.launch_game(6, cx),
+                        "games-quiz-dark" => root.launch_game(7, cx),
+                        "games-pairs-dark" => root.launch_game(10, cx),
+                        "games-run" => root.launch_game(11, cx),
+                        "games-collection" => root.launch_game(12, cx),
                         _ => {}
                     }
                     // Home rotates on entry. The TV edge assertion below is
@@ -4498,7 +4510,7 @@ fn capture_layouts() {
                     "{name} has a margin around its TV feature"
                 );
             }
-        } else if matches!(name,"games-puzzle" | "games-pairs-dark" | "games-quiz-dark" | "games-run") {
+        } else if name.starts_with("games-") && !matches!(name, "games-phone-dark" | "games-tv-dark") {
             // The playfield replaces the navigation and its material.
             assert!(!matches_material(0,0), "{name} still shows the browser");
         } else {

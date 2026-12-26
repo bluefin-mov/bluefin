@@ -108,6 +108,14 @@ private var testPreferences: Data? = {
 
 // UIKit owns directional, Select and Menu delivery for the Siri Remote
 // and extended gamepads. Sampling availability avoids a second action stream.
+@_cdecl("bluefin_tv_game_store")
+@MainActor func openGameStore(_ moonlight: Bool) {
+    // An explicit user action chooses one of two fixed App Store listings.
+    let id = moonlight ? "1000551566" : "1246969117"
+    guard let url = URL(string: "itms-apps://apps.apple.com/app/id" + id) else { return }
+    UIApplication.shared.open(url, options: [:])
+}
+
 @_cdecl("bluefin_tv_game_controls")
 func gameControls() -> UInt32 {
     GCController.controllers().contains { $0.extendedGamepad != nil } ? 128 : 0

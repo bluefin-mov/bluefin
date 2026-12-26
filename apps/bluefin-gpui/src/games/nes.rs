@@ -166,9 +166,11 @@ mod tests {
     #[test]
     fn suspend_resume_and_explicit_handoff() {
         let mut g = Games::default();
-        g.personal
-            .push(Personal::Nes(fixture(), "example.nes".into()));
+        let path = std::env::temp_dir().join(format!("{}.nes", uuid::Uuid::new_v4()));
+        std::fs::write(&path, fixture()).unwrap();
+        g.personal.push(Personal::Nes(path.clone()));
         g.start(BUILTINS, false);
+        std::fs::remove_file(path).unwrap();
         g.tick(1.);
         assert!(g.image.is_some());
         g.pause();

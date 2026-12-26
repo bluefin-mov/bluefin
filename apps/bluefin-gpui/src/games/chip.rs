@@ -26,6 +26,13 @@ pub struct Machine {
     keys: [u8; 16],
     random: u32,
     pub stopped: bool,
+    instructions: u16,
+    shift_vx: bool,
+    increment_i: bool,
+    reset_vf: bool,
+    clip: bool,
+    vblank: bool,
+    drew: bool,
 }
 impl Machine {
     pub fn new(bytes: &[u8]) -> Option<Self> {
@@ -50,7 +57,31 @@ impl Machine {
             keys: [0; 16],
             random: super::boards::seed(),
             stopped: false,
+            instructions: 12,
+            shift_vx: false,
+            increment_i: true,
+            reset_vf: true,
+            clip: true,
+            vblank: false,
+            drew: false,
         })
+    }
+    /// Archive profiles are opt-in. User imports retain the classic defaults.
+    pub fn configure(
+        &mut self,
+        instructions: u16,
+        shift_vx: bool,
+        increment_i: bool,
+        reset_vf: bool,
+        clip: bool,
+        vblank: bool,
+    ) {
+        self.instructions = instructions.clamp(1, 1000);
+        self.shift_vx = shift_vx;
+        self.increment_i = increment_i;
+        self.reset_vf = reset_vf;
+        self.clip = clip;
+        self.vblank = vblank;
     }
     pub fn press(&mut self, key: u8) {
         if let Some(t) = self.keys.get_mut(key as usize) {
@@ -63,9 +94,13 @@ impl Machine {
             self.time -= 1000. / 60.;
             self.delay = self.delay.saturating_sub(1);
             self.sound = self.sound.saturating_sub(1);
-            for _ in 0..12 {
+            self.drew = false;
+            for _ in 0..self.instructions {
                 if self.op().is_none() {
                     self.stopped = true;
+                    break;
+                }
+                if self.vblank && self.drew {
                     break;
                 }
             }
@@ -106,14 +141,20 @@ impl Machine {
             (8, _) => {
                 let (value, flag) = match n {
                     0 => (vy, None),
-                    1 => (vx | vy, Some(false)),
-                    2 => (vx & vy, Some(false)),
-                    3 => (vx ^ vy, Some(false)),
+                    1 => (vx | vy, self.reset_vf.then_some(false)),
+                    2 => (vx & vy, self.reset_vf.then_some(false)),
+                    3 => (vx ^ vy, self.reset_vf.then_some(false)),
                     4 => (vx.wrapping_add(vy), Some(vx.checked_add(vy).is_none())),
                     5 => (vx.wrapping_sub(vy), Some(vx >= vy)),
-                    6 => (vy >> 1, Some(vy & 1 != 0)),
+                    6 => {
+                        let value = if self.shift_vx { vx } else { vy };
+                        (value >> 1, Some(value & 1 != 0))
+                    }
                     7 => (vy.wrapping_sub(vx), Some(vy >= vx)),
-                    14 => (vy << 1, Some(vy & 128 != 0)),
+                    14 => {
+                        let value = if self.shift_vx { vx } else { vy };
+                        (value << 1, Some(value & 128 != 0))
+                    }
                     _ => return None,
                 };
                 self.v[x] = value;
@@ -127,14 +168,25 @@ impl Machine {
             (12, _) => self.v[x] = draw(&mut self.random, 256) as u8 & b,
             (13, _) if n != 0 => {
                 self.v[15] = 0;
-                for (row, &bits) in self.screen[(vy & 31) as usize..]
-                    .iter_mut()
-                    .zip(self.ram.get(i..i + n)?)
-                {
-                    let mask = ((bits as u64) << 56) >> (vx & 63);
-                    self.v[15] |= u8::from(*row & mask != 0);
-                    *row ^= mask;
+                for (dy, &bits) in self.ram.get(i..i + n)?.iter().enumerate() {
+                    let y = (vy & 31) as usize + dy;
+                    if self.clip && y >= 32 {
+                        continue;
+                    }
+                    let row = &mut self.screen[y % 32];
+                    for dx in 0..8 {
+                        let x = (vx & 63) as usize + dx;
+                        if self.clip && x >= 64 {
+                            continue;
+                        }
+                        if bits & (128 >> dx) != 0 {
+                            let mask = 1u64 << (63 - x % 64);
+                            self.v[15] |= u8::from(*row & mask != 0);
+                            *row ^= mask;
+                        }
+                    }
                 }
+                self.drew = true;
                 self.dirty = true;
             }
             (14, 0x9e | 0xa1) => {
@@ -160,11 +212,15 @@ impl Machine {
             }
             (15, 0x55) => {
                 self.ram.get_mut(i..=i + x)?.copy_from_slice(&self.v[..=x]);
-                self.index = (i + x + 1) & 4095
+                if self.increment_i {
+                    self.index = (i + x + 1) & 4095
+                }
             }
             (15, 0x65) => {
                 self.v[..=x].copy_from_slice(self.ram.get(i..=i + x)?);
-                self.index = (i + x + 1) & 4095
+                if self.increment_i {
+                    self.index = (i + x + 1) & 4095
+                }
             }
             _ => return None,
         }
@@ -194,6 +250,40 @@ mod tests {
         m.op().unwrap();
         assert_eq!(m.v[15], 1);
         assert_eq!(m.screen, [0; 32]);
+    }
+    #[test]
+    fn archive_profile_controls_shift_logic_and_load_without_changing_defaults() {
+        let bytes = [0x60, 6, 0x61, 2, 0x80, 0x16, 0xaf, 0, 0xf1, 0x55];
+        let mut classic = Machine::new(&bytes).unwrap();
+        let mut modern = Machine::new(&bytes).unwrap();
+        modern.configure(15, true, false, false, false, false);
+        for _ in 0..5 {
+            classic.op().unwrap();
+            modern.op().unwrap();
+        }
+        assert_eq!(classic.v[0], 1);
+        assert_eq!(modern.v[0], 3);
+        assert_eq!(classic.index, 0xf02);
+        assert_eq!(modern.index, 0xf00);
+        classic.v[15] = 1;
+        modern.v[15] = 1;
+        classic.ram[522..524].copy_from_slice(&[0x80, 0x11]);
+        modern.ram[522..524].copy_from_slice(&[0x80, 0x11]);
+        classic.op().unwrap();
+        modern.op().unwrap();
+        assert_eq!(classic.v[15], 0);
+        assert_eq!(modern.v[15], 1);
+    }
+    #[test]
+    fn archive_profile_wraps_sprites_and_limits_vblank() {
+        let bytes = [0x60, 63, 0x61, 31, 0xa0, 0, 0xd0, 0x11, 0xd0, 0x11, 0x12, 6];
+        let mut wrapped = Machine::new(&bytes).unwrap();
+        wrapped.configure(20, false, true, false, false, true);
+        wrapped.tick(1000. / 60.);
+        assert_eq!(wrapped.pc, 520);
+        assert_eq!(wrapped.screen[31], 0xe000000000000001);
+        wrapped.tick(1000. / 60.);
+        assert_eq!(wrapped.screen, [0; 32]);
     }
     #[test]
     fn untrusted_input_is_bounded() {

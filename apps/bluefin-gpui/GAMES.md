@@ -1,37 +1,60 @@
 # Games in Bluefin
 
-On the web, [open Games directly](https://bluefin.mov/#games) and unlock as usual. Open **Games** in the sidebar. On a default Apple TV or wide desktop layout it follows Sports. When upgrading a saved layout, Games joins the first seven sections unless you have already moved it. On a compact screen, open **More → Games**. Use the existing reordering controls to move Games to any preferred position. The media Search screen does not list game titles or personal imports. All four included games work offline after the app has loaded. None requires a Bluetooth controller.
+[Open Games](https://bluefin.mov/#games) and unlock your profile as usual. On a compact screen use **More → Games**. The default TV sidebar puts Games after Sports. Existing explicit reordering is preserved. Games and personal imports stay out of media Search.
 
-| Game | How to play | Progress |
+Choose **All**, **2 players**, **Party**, **Retro**, **My games** or **PC play**. On TV or with a keyboard, Right cycles through these categories, Up and Down move between titles, and Select or Enter opens one. Left goes back to the sidebar. During play, Back or Escape opens the game menu. A second Back exits. On a touch screen use the buttons or tap a square.
+
+## Included games
+
+The TV, native desktop and public web hosts include all 19 titles. Seventeen can run without an internet connection after loading. The two party rooms need Bluefin Connect and two to four guest phones. On a packaged phone or NAS client, choose **Party → Host a party on the web** to open the web host.
+
+| Game | How to play |
+| --- | --- |
+| Lightwell | Rotate pipes until all tiles connect to the lamp. The board resumes locally. |
+| Prism Break | Move or drag the paddle to bounce the ball through bricks. Catch powerups and clear the board. |
+| Chess | Select a piece and its destination. Castle by choosing the king's destination. Choose among four promotions. |
+| Checkers | Capture whenever possible. Continue jumps with the same piece. Reach the last rank to become a king. |
+| Signal Siege | Pass the controls and look away during the other player's turn. Capture the beacon while avoiding reefs. A scout can beat an admiral. |
+| Caption Current | Answer an original prompt on each phone, then vote for another player's answer. Most votes wins. |
+| Common Ground | Guess which choice the group will prefer. Each majority vote earns a point. |
+| Soundings | Solve eight short sums alone or invite up to four phone players. |
+| Current Runner | Collect pearls and avoid crossing your own growing trail. |
+| Star Catch | Catch the stars and avoid rocks. |
+| Tide Pairs | Pass the controls after a miss. Match two cards to keep your turn. |
+| Reef Run | Start, then steer through the next gap. Your best score stays on the device. |
+
+**Retro** contains seven playable community games. Each loads with its own controls and timing. Select the game for instructions. Use the game menu for a fresh start.
+
+| Game | Creator | Goal |
 | --- | --- | --- |
-| Lightwell | Rotate the pipe tiles until every tile connects to the gold lamp. | The current board and turn count resume on this device. |
-| Tide Pairs | Pass the controls between two players. Match two cards to earn a point and keep the turn. Select again after a miss to pass. | One match |
-| Soundings | Choose an answer, wait for the other players and reveal. Play eight rounds. | One point per correct answer, by seat |
-| Reef Run | Press Start and steer through the nearest gap. The gates get faster. | Local best score |
+| Cave Explorer | John Earnest | Move crates and explore the caves. Select picks up crates. The menu can reset a puzzle. |
+| Glitch Ghost | Jackie Kircher | Guide visitors with a ghost and solve the graveyard puzzles. |
+| Flight Runner | TodPunk | Keep a plane inside a narrow course. |
+| Knumber Knower | John Earnest | Compare the top number with the bottom one before time runs out. |
+| Tank! | Rectus | Take turns adjusting trajectory and power, then fire. |
+| Masquer8 | Chromatophore | Use the keypad to match the background pattern. F checks your work. |
+| Danm8ku | buffi | Dodge eight waves of projectiles. |
 
-The games use the shared GPUI renderer. The rules run separately from layout and hit testing. Lightwell builds a connected tree and rotates it to make a solvable board. No commercial games, third-party game assets, soundtracks, ROMs, firmware or store credentials ship in this feature. Desktop builds link one upstream emulator core as described below.
+## Controllers and mirroring
 
-## Controls
+All included titles accept directions and Select on the Siri Remote. No included title requires a Bluetooth controller. For the party games, guests use their phones. Pair gamepads in system settings. TV navigation uses UIKit, desktop looks for SDL2 and the browser supports standard mapped gamepads after interaction. Keyboard controls include the arrow keys, Enter or Space, and Escape.
 
-- On Apple TV, use the remote directions and Select, or a paired controller through the tvOS focus system. Back opens the game menu. Back again returns to the shelf. UIKit owns navigation so a gamepad press is delivered once.
-- On a phone or tablet, tap tiles and buttons. On a keyboard, use the arrows and Enter or Space. Escape opens the menu. The browser can also read standard mapped gamepads after user interaction. Android WebView directs physical buttons through Android key events.
-- Desktop builds look for a local SDL2 runtime for controller input. Keyboard and mouse work independently. Connect and pair Bluetooth hardware in system settings.
-- On iOS, the app observes screen capture, which can include mirroring or recording. On other screens, turn on mirroring tips under Games when using AirPlay or casting. The shared-screen setting slows Reef Run and leaves control on the source device. It does not initiate a cast, estimate network delay, or turn a video receiver into a controller.
+Screen mirroring is a device setting. Bluefin does not start AirPlay or receive a cast. On iOS, capture detection covers both mirroring and recording. A short message appears when capture is detected, and Reef Run slows down. Input stays on the device running the game.
 
-## Game night and remote play
+## Play with other people
 
-For a hosted session use a native desktop, Apple TV, or the static website. The packaged phone WebViews have the local games and can use the public guest page in the system browser. They do not host rooms. The guest page must be served by the matching static release. The desktop and TV QR destination is the official Bluefin web origin. A web host uses its own secure origin. Installing a development build does not publish that page.
+- **Chess and Checkers** support two people sharing controls. On a host choose **Menu → Invite opponent** to let a second player scan a private QR code and play the other side on their own device. The host checks every move. Close the room to resume shared controls.
+- **Caption Current and Common Ground** open a room automatically. Players scan the code and tap **Join game**. The host starts and advances the rounds with Select. The room shares text with the people playing. Keep captions appropriate for everyone present.
+- In **Soundings**, open **Menu → Invite phones**. Use the shared screen for questions. Each phone shows answer buttons. Pick the host answer and press Select again to reveal.
+- In a running CHIP-8 game **Menu → Invite phones** shares the game screen and a keypad with one guest. **My games → Use a CHIP-8 file on your phone** works in the other direction. The phone chooses a local file, runs it in its browser and sends the picture to the host. The host sends back key presses. Keep the phone page open.
 
-1. In Soundings, open **Menu → Invite phones**. Up to four guests can scan the code and choose **Join game**. They look at the shared screen and answer A–D. The host can change their own answer with the directions, reveal the result and move to the next round.
-2. In a local CHIP-8 game, **Menu → Invite phones** lets one guest see the game and press hex keys. The program keeps running on the original device.
-3. **Play from a phone** reverses the arrangement. The guest chooses a local CHIP-8 file after joining. The browser runs the interpreter and sends a monochrome 64 × 32 framebuffer to the TV or computer. The host sends keypad states back. Keep the phone page open.
-4. Close the room or exit the game to disconnect everyone. Restart issues no new invitation automatically. Keep the QR private. Anyone with the link can occupy a free seat while the room is open. Scores belong to seats, including if another person joins a vacated seat.
+The invitation is private. Anyone with it can take an open seat. Scores belong to seats. Guests need no account or library pairing. Leaving the game closes its room. Connect uses temporary endpoints, the configured relays and a dedicated game service. The guest page removes the invitation fragment on arrival. This protocol carries game state and bounded input. It cannot transfer game files, open apps, browse a library or execute shell commands. Relays can observe connection metadata. Congestion can increase delay.
 
-Connect uses temporary endpoints, the configured relays, a separate game service and a private invitation in the URL fragment. The guest page removes the fragment on arrival. No Bluefin sign-in or library pairing is needed. The service exchanges game state and bounded inputs. Guests and hosts signal changes immediately, with one pending notification per connection and a one-second idle heartbeat. A four-millisecond minimum interval bounds successive sends. The phone advances its virtual machine on the display clock and retains only the latest screen. Reliable transport can still incur head-of-line delay on a congested link. It has no library, filesystem, install, shell, store, or device-control operations. Network infrastructure can see connection metadata. No executable or game file travels over this protocol. Remote play here uses one consenting device per program. It does not schedule arbitrary workloads or pool GPUs.
+## My games
 
-## Add personal games
+Use **My games → Add game files** or **Add a folder** where offered. Desktop scans nested game and Steam libraries up to 12 levels deep, 200,000 inspected entries and 5,000 games. It skips symbolic links and imports no executables. Select a Steam library or steamapps folder to find manifests. You can also select a mounted NAS share or the output folder of your own library manager. Configure acquisition and verify rights at the source. Bluefin has no built-in archive scraper, indexer or automatic download queue.
 
-Use **Add games** on desktop and web. On desktop **Add a folder** scans up to 4,096 immediate entries in a selected directory, skips symlinks and imports up to 64 games per session. Select the steamapps directory to import installed Steam manifests in bulk. Select only files you have permission to use. Individual files stay in this session. To reload one folder automatically on this desktop, choose **Remember this folder** after adding it. Bluefin stores the folder location on this device only and scans it when you first open Games. **Forget remembered folder** stops future scans and keeps this session playable. The puzzle and high-score preference contains numerical game state, never filenames. The static version stores that preference inside the unlocked profile.
+The web folder picker imports local CHIP-8 files where the browser supports directory selection. Files stay on the device. The library shows up to 48 games per page. On native desktop **Remember this folder** stores one path locally and reloads the folder when you next open Games. **Forget remembered folder** stops future scans. Other imports last for the session.
 
 - Classic CHIP-8 programs use the .ch8 extension, with 2 to 3,584 bytes. The interpreter runs locally, with a hex keypad, 60 Hz timers, a bounded instruction budget, clipped sprites and a visual sound indicator. Unsupported instructions or invalid memory access stop the game. No SCHIP or XO-CHIP extensions or BIOS are included.
 - On desktop, supported iNES files (.nes) can play directly in Bluefin. The core accepts a bounded subset of standard headers for mappers 0, 1, 2, 3, 4 and 7. Other .nes files can still be opened by the system emulator. Individual titles may need special accessories, timing or hardware.
@@ -44,11 +67,23 @@ Use the arrow keys to move, X for A, Z for B, Enter for Start, Space for Select 
 
 Bluefin uses [TetaNES core 1.0.0](https://docs.rs/tetanes-core/1.0.0/tetanes_core/) from [upstream revision 515b40f](https://github.com/lukexor/tetanes/tree/515b40f50af02a0399aac0efc02f86c80e7bf015/tetanes-core) under its [MIT license](src/games/TETANES-LICENSE-MIT). The pause screen includes the license notice. Only the runtime library is linked. The application supplies local bytes through an in-memory reader, with the core’s SRAM directory disabled. A bounded clock advances up to two frames per draw. SDL2 queues mono 48 kHz audio when available. The player continues silently if the optional audio device cannot open.
 
-## Play from a PC
+## Distribution and source
 
-On desktop choose **Play from a PC**. Confirm to open the installed [Moonlight](https://moonlight-stream.org/) client and choose a paired computer or set up a new pairing. Install [Sunshine](https://docs.lizardbyte.dev/projects/sunshine/latest/) separately on an authorized host. Moonlight handles pairing, streaming, codec negotiation and controller delivery. Bluefin does not start a streaming server, publish a machine or open a firewall port.
+The original Bluefin games use in-house rules, prompts and generated graphics. Chess uses the MIT-licensed [cozy-chess 0.3.4](https://github.com/analog-hors/cozy-chess) rules engine. The [MIT notice](src/games/table/COZY-CHESS-LICENSE-MIT) is also available in its pause screen. The native NES player uses the separately credited MIT core above.
 
-To add a direct shortcut, save a small UTF-8 JSON file with the .bluefin-game extension. Choose **Add games** and select the file. Check the displayed host and application before choosing **Open**.
+The seven selected CHIP-8 games come from the [CHIP-8 Community Archive](https://github.com/JohnEarnest/chip8Archive/tree/761e3ffc63f43e6a849e80714122feff2afca208) under its [CC0 grant](src/games/collection/ARCHIVE-LICENSE.md#licensing). The [inventory](src/games/collection/PROVENANCE.json) identifies each file, author, revision and checksum. The source distribution includes their [Octo programs](src/games/collection/source) and exact program bytes. There is no automatic ingestion from the archive. CC0 covers only rights the contributor controls. Store review and third-party rights remain separate checks. No commercial ROMs, BIOS images, Steam content, bundled streaming clients or soundtracks are supplied.
+
+## PC play
+
+**Steam Big Picture** requests the controller interface of the installed desktop Steam client, including SteamOS. Steam manages licenses, accounts and controls. For streaming, enable Remote Play on the gaming PC or Steam Deck and pair it in [Steam Link](https://store.steampowered.com/remoteplay/). On Apple devices, open the app listing from PC play. A compatible controller may be needed for the selected game.
+
+On the public website, **Moonlight Web** accepts the HTTPS address of a separate [Moonlight Web server](https://github.com/MrCreativ3001/moonlight-web-stream) you operate and opens its client after confirmation. It needs its own pairing with Sunshine. Use a trusted server. Credentials, query strings and invitation fragments are rejected. The address is not saved.
+
+
+
+On desktop choose **PC play → Moonlight + Sunshine**. Confirm to open the installed [Moonlight](https://moonlight-stream.org/) client and choose a paired computer or set up a new pairing. Install [Sunshine](https://docs.lizardbyte.dev/projects/sunshine/latest/) separately on an authorized host. Moonlight handles pairing, streaming, codec negotiation and controller delivery. Bluefin does not start a streaming server, publish a machine or open a firewall port.
+
+To add a direct shortcut, save a small UTF-8 JSON file with the .bluefin-game extension. Choose **My games → Add game files** and select the file. Check the displayed host and application before choosing **Open**.
 
 ```json
 {"version":1,"runtime":"moonlight","title":"My gaming PC","host":"gaming-pc.local","app":"Desktop"}
@@ -68,6 +103,7 @@ cargo test --locked --features render-tests --lib
 node tests/static-browser.mjs /path/to/new/output
 node tests/game-room.mjs /path/to/new/output
 node --test tests/game-controls.mjs
+node tests/party-guest.mjs
 ```
 
 The browser room test uses a simulated peer and the built WebAssembly interpreter. Test the real transport separately from the repository root.
