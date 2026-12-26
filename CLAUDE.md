@@ -2,7 +2,7 @@
 
 # Ferrofin server reference
 
-The root Rust workspace is pinned to **1.100.1**. Client workspaces have their own manifests and build instructions.
+The root Rust workspace is pinned to **1.101.0**. Client workspaces have their own manifests and build instructions.
 
 ## Compatibility
 

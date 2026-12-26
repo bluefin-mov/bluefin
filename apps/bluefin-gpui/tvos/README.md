@@ -30,7 +30,7 @@ The Rust targets require building the standard library from source.
 The script scopes the unstable build-std switch to its Cargo invocation.
 
 ```sh
-rustup component add rust-src --toolchain 1.100.1
+rustup component add rust-src --toolchain 1.101.0
 cd apps/bluefin-gpui
 target=aarch64-apple-tvos-sim
 export BLUEFIN_TV_GPUI_LIB="$(python3 tvos/build.py --target "$target" --output "$HOME/Library/Caches/BluefinTV" | tail -1)"

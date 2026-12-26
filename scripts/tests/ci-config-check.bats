@@ -287,3 +287,24 @@ commit_file() {
   [ "$status" -eq 1 ]
   [[ "$output" == *"rust-toolchain.toml: no channel"* ]]
 }
+
+@test "check: builders may bootstrap from an older matching image but must verify the selected compiler" {
+  echo 'FROM img:1.1.9-slim' >image.txt
+  cp image.txt other.txt
+  echo 'RUN rustup toolchain install && rustc --version | grep -F "rustc 1.2.3 "' >>image.txt
+  export CI_CONFIG_PINS='
+rust-bootstrap image.txt ^FROM img:[0-9.]+
+rust-bootstrap other.txt ^FROM img:[0-9.]+
+rust image.txt ^RUN .*rustc --version .*"rustc [0-9.]+'
+  run bash "$SCRIPT" check
+  [ "$status" -eq 0 ]
+  echo 'FROM img:1.1.8-slim' >other.txt
+  run bash "$SCRIPT" check
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rust-bootstrap 1.1.8"* ]]
+  echo 'FROM img:1.1.9-slim' >other.txt
+  echo 'RUN rustc --version | grep -F "rustc 1.2.2 "' >>image.txt
+  run bash "$SCRIPT" check
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"rust 1.2.2"* ]]
+}

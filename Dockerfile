@@ -71,9 +71,8 @@ RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.li
 FROM ${WEB_IMAGE} AS web
 
 # ── server binary ───────────────────────────────────────────────────────
-# The image names the minor line: the official image trails a Rust patch release by days, and
-# rust-toolchain.toml names the exact compiler (scripts/ci-config-check.sh checks both).
-FROM rust:1.100-trixie AS build
+# The official image bootstraps rustup. Check the exact compiler after installing the workspace toolchain.
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
 # cmake builds libjpeg-turbo (scripts/libjpeg-turbo.sh, below), and nasm assembles its
 # x86-64 SIMD (the script fails the build without it; arm64 uses Neon intrinsics).
 RUN apt-get update \
@@ -83,6 +82,7 @@ WORKDIR /src
 # rustup installs the compiler rust-toolchain.toml names at its first use below, in a cached layer
 # rather than in the server build's, so the tools and the server are built by the pinned compiler.
 COPY rust-toolchain.toml rust-toolchain.toml
+RUN rustup toolchain install && rustc --version | grep -F "rustc 1.101.0 "
 # cargo-auditable embeds the crate list in the binary (a .dep-v0 section) for `cargo audit bin`
 # and image scanners; release.yml installs the same version. Before COPY, so a rebuild keeps it.
 RUN cargo install --locked cargo-auditable@0.7.8

@@ -83,7 +83,7 @@ if __name__ == '__main__':
         work = Path(folder)
         sources(work)
         project = stage(work)
-        subprocess.run(['cargo', '+1.100.1', 'build', '--locked', '--lib', '--target',
+        subprocess.run(['cargo', '+1.101.0', 'build', '--locked', '--lib', '--target',
                         args.target, '-Zbuild-std=std,panic_abort',
                         *(['--release'] if args.release else [])], check=True, cwd=project,
                        env=dict(os.environ, CARGO_TARGET_DIR=str(out), RUSTC_BOOTSTRAP='1',
