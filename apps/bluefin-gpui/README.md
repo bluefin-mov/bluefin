@@ -1,5 +1,7 @@
 # Bluefin GPUI
 
+[Games, controls, personal libraries and Connect rooms](GAMES.md)
+
 The same Rust view runs on desktop and the web, including packaged WebAssembly
 hosts for Android, iPhone, iPad and Mac Catalyst. The [Apple TV build](tvos/README.md)
 renders the view directly into a UIKit Metal layer. The desktop package includes

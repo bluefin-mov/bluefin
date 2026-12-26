@@ -20,6 +20,7 @@ pub enum Shelf {
     Series,
     Collections,
     Sports,
+    Games,
     YouTube,
     Podcasts,
     Radio,
@@ -70,6 +71,7 @@ impl Shelf {
             Self::Collections => "Collections",
             Self::Settings => "Settings",
             Self::Sports => "Sports",
+            Self::Games => "Games",
             Self::YouTube => "YouTube",
             Self::Podcasts => "Podcasts",
             Self::Radio => "Radio",
@@ -77,13 +79,14 @@ impl Shelf {
         }
     }
 }
-pub const TABS: [Shelf; 15] = [
+pub const TABS: [Shelf; 16] = [
     Shelf::Home,
     Shelf::Movies,
     Shelf::Series,
     Shelf::Guide,
     Shelf::Music,
     Shelf::Sports,
+    Shelf::Games,
     Shelf::Books,
     Shelf::Audiobooks,
     Shelf::Collections,
@@ -108,6 +111,14 @@ pub fn ordered(saved: &[String]) -> Vec<Shelf> {
         if !order.contains(&tab) {
             order.push(tab);
         }
+    }
+    // Prior profiles saved the complete section list. New destinations
+    // would otherwise land below Settings, invisible on an upgraded TV.
+    // Keep every existing pair in order and respect an explicit Games move.
+    if !saved.iter().any(|name| name == Shelf::Games.title()) {
+        order.retain(|s| *s != Shelf::Games);
+        let after_sports = order.iter().position(|s| *s == Shelf::Sports).unwrap() + 1;
+        order.insert(after_sports.min(6), Shelf::Games);
     }
     order
 }
@@ -837,6 +848,17 @@ mod tests {
                     .collect::<Vec<_>>()
             )
         );
+    }
+    #[test]
+    fn games_reaches_existing_tv_layouts_and_respects_reordering() {
+        let mut old: Vec<_> = TABS.into_iter().filter(|s| *s != Shelf::Games).collect();
+        old.rotate_right(3);
+        let names = |tabs: &[Shelf]| tabs.iter().map(|s| s.title().to_owned()).collect::<Vec<_>>();
+        let mut updated = ordered(&names(&old));
+        assert_eq!(updated.remove(6), Shelf::Games);
+        assert_eq!(updated, old);
+        old.push(Shelf::Games);
+        assert_eq!(ordered(&names(&old)), old);
     }
     #[test]
     fn navigation_repairs_saved_order() {

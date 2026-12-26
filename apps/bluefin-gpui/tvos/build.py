@@ -49,7 +49,13 @@ def stage(work):
         (project / name).symlink_to((APP / name).resolve())
     manifest = (APP / 'Cargo.toml').read_text()
     lines = []
+    desktop_profile = False
     for line in manifest.splitlines():
+        # The desktop-only .nes importer is unavailable on Apple TV.
+        if line.startswith("["):
+            desktop_profile = line == "[profile.dev.package.tetanes-core]"
+        if desktop_profile or line.startswith("tetanes-core = "):
+            continue
         # The tvOS crate uses GPUI 0.3 and has no browser or Linux patches.
         if line.startswith(('mhr-gpui = ', 'mhr-gpui-web = ', 'mhr-gpui-wgpu = ')):
             continue

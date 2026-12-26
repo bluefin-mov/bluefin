@@ -209,10 +209,10 @@ fn sidebar_and_every_more_destination() {
             Page(Guide),
             Page(Music),
             Page(Sports),
+            Page(Games),
             Page(Books),
             Page(Audiobooks),
             Page(Collections),
-            Page(YouTube),
             Page(More),
         ],
     );
@@ -307,7 +307,7 @@ fn search_facets_select_and_return_to_menu() {
     }
     a.press("up");
     a.press("left");
-    a.read(|ui| assert_eq!(ui.finder.cursor, Some(17)));
+    a.read(|ui| assert_eq!(ui.finder.cursor, Some(search::FACETS.len() - 2)));
     a.press("up");
     a.read(|ui| assert!(ui.in_menu && ui.finder.cursor.is_none()));
 }

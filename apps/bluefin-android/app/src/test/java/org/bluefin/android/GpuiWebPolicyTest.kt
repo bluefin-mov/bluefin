@@ -12,6 +12,14 @@ class GpuiWebPolicyTest {
     private val policy = GpuiWebPolicy("")
     private val local = "https://appassets.androidplatform.net"
 
+    @Test fun gameFileSelectionIsLimitedToSmallPrograms() {
+        assertTrue(gpuiGameFile("test.CH8", 3584))
+        assertFalse(gpuiGameFile("test.ch8.exe", 200))
+        assertFalse(gpuiGameFile("test.ch8", 3585))
+        assertFalse(gpuiGameFile("test.ch8", -1))
+        assertFalse(gpuiGameFile(null, 10))
+    }
+
     @Test fun sharedPlayerCanReadEveryRoomAndOnlyThePackagedNames() {
         val images = listOf("coast", "textiles", "moon-print") +
             (0..10).flatMap { listOf("seat-$it", "upright-$it") }
@@ -375,6 +383,8 @@ class GpuiWebPolicyTest {
     @Test fun remoteSelectionAndMenuUseTheExistingRustKeyboardActions() {
         assertEquals(KeyEvent.KEYCODE_ENTER, gpuiRemoteKey(KeyEvent.KEYCODE_DPAD_CENTER))
         assertEquals(KeyEvent.KEYCODE_ENTER, gpuiRemoteKey(KeyEvent.KEYCODE_BUTTON_A))
+        assertEquals(KeyEvent.KEYCODE_ESCAPE, gpuiRemoteKey(KeyEvent.KEYCODE_BUTTON_B))
+        assertEquals(KeyEvent.KEYCODE_ESCAPE, gpuiRemoteKey(KeyEvent.KEYCODE_BUTTON_START))
         assertEquals(KeyEvent.KEYCODE_TAB, gpuiRemoteKey(KeyEvent.KEYCODE_MENU))
         assertEquals(KeyEvent.KEYCODE_SLASH, gpuiRemoteKey(KeyEvent.KEYCODE_SEARCH))
         for (key in listOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,

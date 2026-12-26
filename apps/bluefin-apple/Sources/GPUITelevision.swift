@@ -1,5 +1,6 @@
 #if os(tvOS) && (BLUEFIN_GPUI_TV || BLUEFIN_ROOMS)
 import SwiftUI
+import GameController
 import UIKit
 import AVKit
 
@@ -104,6 +105,13 @@ private var testPreferences: Data? = {
 }()
 @_silgen_name("bluefin_gpui_focus") private func readFocus(_ bytes: UnsafeMutablePointer<UInt8>, _ count: Int) -> Int
 #endif
+
+// UIKit owns directional, Select and Menu delivery for the Siri Remote
+// and extended gamepads. Sampling availability avoids a second action stream.
+@_cdecl("bluefin_tv_game_controls")
+func gameControls() -> UInt32 {
+    GCController.controllers().contains { $0.extendedGamepad != nil } ? 128 : 0
+}
 
 @_cdecl("bluefin_tv_preferences")
 func readPublicPreferences(_ buffer: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {

@@ -82,7 +82,7 @@ import XCTest
             throw XCTSkip("Opt in to loading a public book")
         }
         launch(reader: true)
-        press(.down, 6)
+        press(.down, 7)
         press(.select)
         let start = expect("Books page feature-start")
         press(.select)
@@ -115,18 +115,17 @@ import XCTest
         press(.select)
         expect("Movies page feature-start")
         press(.down)
-        expect("Movies page shelf-heading-0")
-        press(.down)
+        // Shelf labels are decorative. Down lands on the first card.
         expect("Movies page card-0")
         press(.right)
         expect("Movies page card-1")
-        XCTAssertEqual(input.value as? String, "214113")
+        XCTAssertEqual(input.value as? String, "21413")
         press(.right, 8)
         let last = expect("Movies page card-9")
         capture("End of movie row")
         remote.press(.select, forDuration: 0.9)
         expect("Movies detail ")
-        XCTAssertEqual(input.value as? String, "214113" + String(repeating: "3", count: 8) + "7")
+        XCTAssertEqual(input.value as? String, "21413" + String(repeating: "3", count: 8) + "7")
         capture("Long Select details")
         press(.menu)
         expect(last)
@@ -158,7 +157,7 @@ import XCTest
         launch()
         press(.down, 8)
         press(.select)
-        let pages = ["Home", "Movies", "Series", "Guide", "Music", "Sports", "Books",
+        let pages = ["Home", "Movies", "Series", "Guide", "Music", "Sports", "Games", "Books",
                      "Audiobooks", "Collections", "YouTube", "Podcasts", "Radio", "Search",
                      "Sources", "Settings"]
         for (index, page) in pages.enumerated() {
@@ -191,6 +190,25 @@ import XCTest
         expect("More page menu-8")
         press(.menu)
         expect("Home page menu-0")
+    }
+
+    func testGamesRemoteAndBack() {
+        launch()
+        press(.down, 6)
+        expect("Home page menu-6")
+        press(.select)
+        expect("Games page game-0")
+        press(.select)
+        expect("Games page game-cell-5")
+        press(.right)
+        expect("Games page game-cell-6")
+        press(.select)
+        press(.menu)
+        expect("Games page game-paused-0")
+        press(.menu)
+        expect("Games page game-0")
+        press(.menu)
+        expect("Games page menu-6")
     }
 
     func testEditFollowsMovedSection() {

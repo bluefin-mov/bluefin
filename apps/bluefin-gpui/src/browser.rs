@@ -1521,3 +1521,11 @@ pub(super) fn place_video(video: &HtmlVideoElement, b: gpui::Bounds<gpui::Pixels
         let _ = css.remove_property("pointer-events");
     }
 }
+
+const PUZZLES: &str = "bluefin.gpui.puzzles.v1";
+pub(super) fn game_save() -> Option<serde_json::Value> {
+    serde_json::from_str(&store().ok()?.get_item(PUZZLES).ok()??).ok()
+}
+pub(super) fn save_game(value: serde_json::Value) -> bool {
+    remember(PUZZLES, &value.to_string(), "Couldn’t save puzzle.").is_ok()
+}

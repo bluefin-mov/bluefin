@@ -12,6 +12,7 @@ mod catalog;
 mod channels;
 mod dismiss;
 mod editions;
+mod games;
 mod guide;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod history;
@@ -168,6 +169,7 @@ fn nav_icon(shelf: Shelf) -> gpui::Svg {
         Shelf::Series => {
             "M4.8 4h14.4A2.8 2.8 0 0 1 22 6.8v8.4a2.8 2.8 0 0 1-2.8 2.8H4.8A2.8 2.8 0 0 1 2 15.2V6.8A2.8 2.8 0 0 1 4.8 4ZM8 21h8"
         }
+        Shelf::Games => "M8 6h8q3 0 4 4l2 8q-1 4-5 0l-2-2H9l-2 2q-4 4-5 0l2-8q1-4 4-4zM6 11h4M8 9v4M15 12h.1M18 10h.1",
         Shelf::Sports => "M3 5h18v14H3zM12 5v14M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
         Shelf::Collections => "M3 8h18v12H3zM5 5h14M8 2h8",
         Shelf::More => {
@@ -197,6 +199,7 @@ impl Render for SectionDrag {
     }
 }
 struct Bluefin {
+    games: games::Games,
     #[cfg(target_family = "wasm")]
     dismiss_video: bool,
     #[cfg(target_family = "wasm")]
@@ -319,6 +322,7 @@ impl Bluefin {
         };
         cinema::marks::start(feature_index);
         let mut root = Self {
+            games: Default::default(),
             #[cfg(target_family = "wasm")]
             dismiss_video: false,
             #[cfg(target_family = "wasm")]
@@ -433,6 +437,14 @@ impl Bluefin {
         };
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         Self::observe_grants(cx);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        if js_sys::Reflect::get(&js_sys::global(), &"bluefinOpenGames".into())
+            .ok()
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            root.browse(Shelf::Games);
+        }
         root.launch_invitation();
         root
     }
@@ -446,6 +458,8 @@ impl Bluefin {
         self.rail_focus = None;
     }
     fn browse(&mut self, shelf: Shelf) {
+        self.games.leave();
+        self.games.release_controller();
         // The native video player can change this preference while GPUI is
         // suspended. Pick up just that choice without resetting the catalog.
         if shelf == Shelf::Settings {
@@ -758,6 +772,11 @@ impl Bluefin {
             cx.stop_propagation();
             return;
         }
+        if self.games.active() {
+            self.game_key(key, cx);
+            cx.stop_propagation();
+            return;
+        }
         let bounds = visible_area(w).size;
         let mut nav = Layout::new(
             &self.order,
@@ -959,6 +978,12 @@ impl Bluefin {
                     next.rem_euclid(n)
                 } as usize);
             }
+        } else if self.shelf == Shelf::Games {
+            // Stop the same Enter from becoming a second activation via
+            // the web text area's default insertLineBreak event.
+            self.game_key(key, cx);
+            cx.stop_propagation();
+            return;
         } else if self.shelf == Shelf::Sports {
             self.sports_key(key, cx);
         } else if self.shelf == Shelf::Settings {
@@ -3617,6 +3642,7 @@ impl Bluefin {
 }
 impl Render for Bluefin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.games.active() { self.games.sync_image(w); }
         #[cfg(target_family = "wasm")]
         if std::mem::take(&mut self.dismiss_video) {
             self.stop(w);
@@ -3697,6 +3723,12 @@ impl Bluefin {
 
     fn scene(&mut self, w: &mut Window, cx: &mut Context<Self>, layer: Layer) -> gpui::Div {
         let behind = layer == Layer::Backdrop;
+        if self.shelf == Shelf::Games && !behind && self.player.is_none() && self.reader.is_none() {
+            self.game_frame(w, cx);
+            if self.games.active() {
+                return self.game_screen(w, cx);
+            }
+        }
         let playing = self.player.is_some() && !behind;
         #[cfg(target_family="wasm")]
         let playing = playing && !self.browsing_tv();
@@ -3912,6 +3944,8 @@ impl Bluefin {
         } else if self.detail.is_some() {
             self.title_page(stage, scroll_insets, ink, cx)
                 .into_any_element()
+        } else if self.shelf == Shelf::Games {
+            self.games_page(stage.width, scroll_insets, ink, cx).into_any_element()
         } else if self.shelf == Shelf::Sports {
             self.sports_page(size.width.into(), scroll_insets, ink, cx)
                 .into_any_element()
@@ -4142,6 +4176,10 @@ pub fn run() {
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub fn start() {
+    #[cfg(feature = "static-site")]
+    if web_sys::window().and_then(|w|w.location().pathname().ok()).is_some_and(|p| matches!(p.as_str(), "/play.html" | "/play")) {
+        return;
+    }
     gpui_platform::web_init();
     run();
 }
@@ -4157,6 +4195,12 @@ fn capture_layouts() {
         gpui_platform::current_headless_renderer,
     );
     for (name, width, height, tv, shelf) in [
+        ("games-phone-dark", 390., 844., false, Shelf::Games),
+        ("games-tv-dark", 1280., 720., true, Shelf::Games),
+        ("games-puzzle", 320., 568., false, Shelf::Games),
+        ("games-quiz-dark", 1280., 720., true, Shelf::Games),
+        ("games-run", 844., 390., false, Shelf::Games),
+        ("games-pairs-dark", 1180., 760., false, Shelf::Games),
         ("tablet-portrait-dark", 820., 1180., false, Shelf::Home),
         ("phone-small-dark", 320., 568., false, Shelf::Home),
         ("cinema-wide-dark", 1920., 800., false, Shelf::Home),
@@ -4222,6 +4266,13 @@ fn capture_layouts() {
                     root.items = catalog::load(&root.preferences);
                     root.error.clear();
                     root.browse(shelf);
+                    match name {
+                        "games-puzzle" => root.launch_game(0, cx),
+                        "games-pairs-dark" => root.launch_game(1, cx),
+                        "games-quiz-dark" => root.launch_game(2, cx),
+                        "games-run" => root.launch_game(3, cx),
+                        _ => {}
+                    }
                     // Home rotates on entry. The TV edge assertion below is
                     // specifically for the 1279×720 still, not a scope film.
                     if tv && shelf == Shelf::Home {
@@ -4442,6 +4493,9 @@ fn capture_layouts() {
                     "{name} has a margin around its TV feature"
                 );
             }
+        } else if matches!(name,"games-puzzle" | "games-pairs-dark" | "games-quiz-dark" | "games-run") {
+            // The playfield replaces the navigation and its material.
+            assert!(!matches_material(0,0), "{name} still shows the browser");
         } else {
             for (x, y) in top.chain(left) {
                 assert!(

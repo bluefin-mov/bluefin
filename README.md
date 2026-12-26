@@ -53,6 +53,11 @@ eligible result offers **Request**, open its details to submit it. Approval,
 acquisition and library import depend on the configured services. A submitted
 request does not mean the title is ready to play.
 
+**Play a game.** Open **Games** in the sidebar or **More → Games** on
+a phone. All four [included games](apps/bluefin-gpui/GAMES.md) work with
+the Apple TV remote. In Soundings, choose **Menu → Invite phones** on
+Apple TV, desktop or the public web app to let up to four guests join.
+
 **Sing along.** Open **Sing** in Now Playing. See the
 [device guide](docs/bluefin/karaoke.md) for timed lyrics, vocal controls
 and microphone support.

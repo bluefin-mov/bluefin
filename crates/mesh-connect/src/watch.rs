@@ -6,9 +6,22 @@ use futures_util::future::select;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-const SERVICE: &str = "bluefin/watch/1";
+#[cfg(target_arch = "wasm32")]
+use n0_future::time::sleep;
+#[cfg(not(target_arch = "wasm32"))]
+use tokio::time::{sleep, timeout};
+#[cfg(not(target_arch = "wasm32"))]
+fn now_ms() -> Option<u64> {
+    Some(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_millis() as u64,
+    )
+}
 const MAX: usize = 16_384;
 pub struct Meeting {
+    prefix: &'static str,
     endpoint: PqcEndpoint,
     remote: Option<ServerAddress>,
     key: Zeroizing<[u8; 32]>,
@@ -17,13 +30,43 @@ pub struct Meeting {
 pub struct Channel(PqcConnection);
 
 impl Meeting {
+    pub async fn game(relays: Vec<String>, code: Option<&str>) -> Result<Self> {
+        Self::new(
+            relays,
+            code,
+            "controls",
+            "bfg1-",
+            "bluefin/game/1",
+            b"bluefin/game/controls/1",
+        )
+        .await
+    }
+    #[cfg(target_arch = "wasm32")]
     pub async fn open(relays: Vec<String>, code: Option<&str>, media: &str) -> Result<Self> {
+        Self::new(
+            relays,
+            code,
+            media,
+            "bfw1-",
+            "bluefin/watch/1",
+            b"bluefin/watch/media/1",
+        )
+        .await
+    }
+    async fn new(
+        relays: Vec<String>,
+        code: Option<&str>,
+        media: &str,
+        prefix: &'static str,
+        service: &str,
+        domain: &[u8],
+    ) -> Result<Self> {
         let identity = DeviceIdentity::generate()?;
         let mut key = Zeroizing::new([0; 32]);
         let (endpoint, remote) = if let Some(text) = code {
             let text = text
                 .trim()
-                .strip_prefix("bfw1-")
+                .strip_prefix(prefix)
                 .filter(|v| v.len() == 128)
                 .ok_or(Error::InvalidCode)?;
             let bytes = Zeroizing::new(
@@ -40,7 +83,7 @@ impl Meeting {
                 server_certificate_sha256: bytes[32..64]
                     .try_into()
                     .map_err(|_| Error::InvalidCode)?,
-                service: SERVICE.into(),
+                service: service.into(),
                 relay_urls: relays.clone(),
                 direct_addresses: Vec::new(),
             };
@@ -51,17 +94,22 @@ impl Meeting {
             )
         } else {
             getrandom::fill(&mut *key).map_err(|_| Error::Randomness)?;
-            let ep = PqcEndpoint::device_server(&identity, relays, SERVICE).await?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let ep =
+                PqcEndpoint::server(&identity, ([0, 0, 0, 0], 0).into(), relays, service).await?;
+            #[cfg(target_arch = "wasm32")]
+            let ep = PqcEndpoint::device_server(&identity, relays, service).await?;
             ep.ready_peer_address().await?;
             (ep, None)
         };
         let media = Sha256::new()
-            .chain_update(b"bluefin/watch/media/1")
+            .chain_update(domain)
             .chain_update(&*key)
             .chain_update(media.as_bytes())
             .finalize()
             .into();
         Ok(Self {
+            prefix,
             endpoint,
             remote,
             key,
@@ -76,7 +124,14 @@ impl Meeting {
         bytes[..32].copy_from_slice(&self.endpoint.endpoint_id());
         bytes[32..64].copy_from_slice(&self.endpoint.certificate_sha256());
         bytes[64..].copy_from_slice(&*self.key);
-        Some(format!("bfw1-{}", URL_SAFE_NO_PAD.encode(&*bytes)))
+        Some(format!(
+            "{}{}",
+            self.prefix,
+            URL_SAFE_NO_PAD.encode(&*bytes)
+        ))
+    }
+    pub fn is_closed(&self) -> bool {
+        self.endpoint.is_closed()
     }
     pub async fn close(&self) {
         self.endpoint.close().await
@@ -114,13 +169,34 @@ impl Channel {
     /// Independent reads and writes avoid making each voice packet wait
     /// for a round trip. Closing either half releases the whole channel.
     pub async fn run(
+        self,
+        send: impl FnMut() -> Option<(Vec<u8>, u64)>,
+        receive: impl FnMut(&[u8]) -> bool,
+    ) {
+        self.run_inner(send, receive, None).await
+    }
+    /// Game-only bounded event-driven exchange. Producers retain their latest
+    /// state and notify after replacing it, rather than queueing obsolete frames.
+    pub async fn run_game(
+        self,
+        mut send: impl FnMut() -> Option<Vec<u8>>,
+        receive: impl FnMut(&[u8]) -> bool,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        self.run_inner(|| send().map(|frame| (frame, 1000)), receive, Some(wake))
+            .await
+    }
+    async fn run_inner(
         mut self,
         mut send: impl FnMut() -> Option<(Vec<u8>, u64)>,
         mut receive: impl FnMut(&[u8]) -> bool,
+        wake: Option<std::sync::Arc<tokio::sync::Notify>>,
     ) {
+        let max = if wake.is_some() { 257 } else { MAX };
+        let rate = if wake.is_some() { 256 } else { 80 };
         let (mut rx, mut tx) = tokio::io::split(self.0.stream.io());
         let read = async {
-            let mut buf = vec![0u8; MAX];
+            let mut buf = vec![0u8; max];
             let mut start = now_ms().unwrap_or(0);
             let mut frames = 0;
             loop {
@@ -128,7 +204,7 @@ impl Channel {
                     break;
                 };
                 let n = n as usize;
-                if n == 0 || n > MAX {
+                if n == 0 || n > max {
                     break;
                 }
                 if !matches!(
@@ -143,14 +219,14 @@ impl Channel {
                     frames = 0
                 }
                 frames += 1;
-                if frames > 80 || !receive(&buf[..n]) {
+                if frames > rate || !receive(&buf[..n]) {
                     break;
                 }
             }
         };
         let write = async {
             while let Some((bytes, delay)) = send() {
-                if bytes.is_empty() || bytes.len() > MAX {
+                if bytes.is_empty() || bytes.len() > max {
                     break;
                 }
                 if !matches!(
@@ -164,10 +240,182 @@ impl Channel {
                 ) {
                     break;
                 }
-                n0_future::time::sleep(Duration::from_millis(delay.clamp(25, 500))).await;
+                if let Some(wake) = &wake {
+                    // Bound sustained traffic without delaying an input arriving
+                    // after an idle interval. Notify keeps a single pending permit.
+                    sleep(Duration::from_millis(4)).await;
+                    let notified = wake.notified();
+                    let heartbeat = sleep(Duration::from_millis(1000));
+                    futures_util::pin_mut!(notified, heartbeat);
+                    let _ = select(notified, heartbeat).await;
+                } else {
+                    sleep(Duration::from_millis(delay.clamp(25, 500))).await;
+                }
             }
         };
         futures_util::pin_mut!(read, write);
         let _ = select(read, write).await;
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    /// Compares only direct-channel input-to-frame acknowledgement timing.
+    /// Excludes pairing, device input, rendering, relay transit and display latency.
+    #[tokio::test]
+    #[ignore = "manual wall-clock benchmark, run alone with --nocapture"]
+    async fn game_room_loopback_latency() {
+        use std::{
+            cell::{Cell, RefCell},
+            time::Instant,
+        };
+        const SAMPLES: usize = 64;
+        for (cadence, arrival) in [(50, 137), (25, 137), (0, 137), (0, 17)] {
+            let host = Meeting::game(vec![], None).await.unwrap();
+            let guest = Meeting {
+                endpoint: PqcEndpoint::client(&DeviceIdentity::generate().unwrap())
+                    .await
+                    .unwrap(),
+                remote: Some(host.endpoint.server_address().unwrap()),
+                key: host.key.clone(),
+                media: host.media,
+                prefix: "bfg1-",
+            };
+            let exchange = async {
+                let (server, client) = tokio::join!(host.channel(), guest.channel());
+                let input = Cell::new(0u8);
+                let acknowledged = Cell::new(0u8);
+                let started = RefCell::new([None; SAMPLES + 1]);
+                let samples = RefCell::new(Vec::with_capacity(SAMPLES));
+                let guest_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+                let host_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+                let guest_send = || Some((vec![2, input.get(), 15], cadence));
+                let guest_receive = |frame: &[u8]| {
+                    let id = frame.get(1).copied().unwrap_or(0);
+                    if id != 0
+                        && let Some(start) = started.borrow_mut()[id as usize].take()
+                    {
+                        samples
+                            .borrow_mut()
+                            .push(Instant::now().duration_since(start));
+                    }
+                    samples.borrow().len() < SAMPLES
+                };
+                let guest_task = async {
+                    let channel = client.unwrap();
+                    if cadence == 0 {
+                        channel
+                            .run_game(
+                                || guest_send().map(|(bytes, _)| bytes),
+                                guest_receive,
+                                guest_wake.clone(),
+                            )
+                            .await;
+                    } else {
+                        channel.run(guest_send, guest_receive).await;
+                    }
+                };
+                let host_send = || {
+                    let mut pixels = vec![0; 257];
+                    pixels[0] = 2;
+                    pixels[1] = acknowledged.get();
+                    Some((pixels, cadence))
+                };
+                let host_receive = |frame: &[u8]| {
+                    if let [2, id, 15] = frame {
+                        acknowledged.set(*id);
+                        host_wake.notify_one();
+                    }
+                    true
+                };
+                let host_task = async {
+                    let channel = server.unwrap();
+                    if cadence == 0 {
+                        channel
+                            .run_game(
+                                || host_send().map(|(bytes, _)| bytes),
+                                host_receive,
+                                host_wake.clone(),
+                            )
+                            .await;
+                    } else {
+                        channel.run(host_send, host_receive).await;
+                    }
+                };
+                // Input arrivals are independent of either sender's cadence.
+                // Each run uses identical frame sizes and deterministic load.
+                let generate = async {
+                    for id in 1..=SAMPLES {
+                        sleep(Duration::from_millis(
+                            arrival + (id as u64 * 17 % if arrival == 17 { 7 } else { 23 }),
+                        ))
+                        .await;
+                        started.borrow_mut()[id] = Some(Instant::now());
+                        input.set(id as u8);
+                        guest_wake.notify_one();
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! { _=guest_task=>{}, _=host_task=>{}, _=generate=>{} }
+                let mut samples = samples.into_inner();
+                assert_eq!(samples.len(), SAMPLES, "all inputs must be acknowledged");
+                samples.sort_unstable();
+                eprintln!(
+                    "game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms samples={SAMPLES} p50={:.3}ms p95={:.3}ms",
+                    samples[SAMPLES.div_ceil(2) - 1].as_secs_f64() * 1000.,
+                    samples[(SAMPLES * 95).div_ceil(100) - 1].as_secs_f64() * 1000.
+                );
+            };
+            timeout(Duration::from_secs(30), exchange).await.unwrap();
+            host.close().await;
+            guest.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn game_room_on_loopback() {
+        let host = Meeting::game(vec![], None).await.unwrap();
+        let code = host.invitation().unwrap();
+        assert!(code.starts_with("bfg1-"));
+        assert!(matches!(
+            Meeting::game(vec![], Some(&code.replace("bfg1-", "bfw1-"))).await,
+            Err(Error::InvalidCode)
+        ));
+        // Keep this entirely offline. The test supplies the direct route
+        // in memory, while public invitations use the configured relays.
+        let guest = Meeting {
+            endpoint: PqcEndpoint::client(&DeviceIdentity::generate().unwrap())
+                .await
+                .unwrap(),
+            remote: Some(host.endpoint.server_address().unwrap()),
+            key: host.key.clone(),
+            media: host.media,
+            prefix: "bfg1-",
+        };
+        let exchange = async {
+            let (server, client) = tokio::join!(host.channel(), guest.channel());
+            let got_vote = std::cell::Cell::new(false);
+            let mut got_score = false;
+            let send_vote = client.unwrap().run(
+                || Some((vec![1, 1, 4], 30)),
+                |frame| {
+                    got_score = frame == [1, 1, 1, 4, 0, 0];
+                    !got_score
+                },
+            );
+            let send_score = server.unwrap().run(
+                || Some((vec![1, 1, 1, if got_vote.get() { 4 } else { 0 }, 0, 0], 30)),
+                |frame| {
+                    got_vote.set(frame == [1, 1, 4]);
+                    true
+                },
+            );
+            tokio::select! { _=send_vote=>{}, _=send_score=>{} }
+            assert!(got_vote.get() && got_score);
+        };
+        timeout(Duration::from_secs(15), exchange).await.unwrap();
+        host.close().await;
+        guest.close().await;
     }
 }

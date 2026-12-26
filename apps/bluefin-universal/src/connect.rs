@@ -510,3 +510,47 @@ pub mod watch {
             })
     }
 }
+
+/// A temporary game invitation grants no library or installation capability.
+pub mod games {
+    #[cfg(target_arch = "wasm32")]
+    pub use mesh_connect::browser::watch::{Channel, Meeting};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use mesh_connect::native::rooms::{Channel, Meeting};
+
+    pub async fn open(code: Option<&str>) -> Result<Meeting, &'static str> {
+        #[cfg(target_arch = "wasm32")]
+        let relays = crate::web_device_links::relays()
+            .await
+            .map_err(|_| "Connect relays unavailable.")?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let relays = {
+            #[derive(serde::Deserialize)]
+            struct Policy {
+                version: u16,
+                enabled: bool,
+                relays: Vec<String>,
+            }
+            let policy: Policy = serde_json::from_str(include_str!("../mesh-policy.json"))
+                .map_err(|_| "Invalid Connect policy.")?;
+            if policy.version != 1
+                || !policy.enabled
+                || policy.relays.is_empty()
+                || policy.relays.len() > 2
+            {
+                return Err("Game rooms disabled.");
+            }
+            policy.relays
+        };
+        Meeting::game(relays, code)
+            .await
+            .map_err(|_| "Couldn’t open the game room. Check your network.")
+    }
+
+    pub fn qr(url: &str) -> Option<Vec<u8>> {
+        super::QrRenderer::new(url)
+            .ok()?
+            .png(&super::invitation_theme(false, true))
+            .ok()
+    }
+}

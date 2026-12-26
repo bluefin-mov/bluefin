@@ -293,3 +293,12 @@ pub(super) async fn playable_stream(source: String) -> Result<bool, String> {
         Ok(Some(true))
     ))
 }
+
+pub(super) fn game_save() -> Option<serde_json::Value> {
+    load_preferences().ok()?.gpui_puzzles
+}
+pub(super) fn save_game(value: serde_json::Value) -> bool {
+    let Ok(mut prefs) = load_preferences() else { return false };
+    prefs.gpui_puzzles = Some(value);
+    save_preferences(&prefs).is_ok()
+}

@@ -18,6 +18,9 @@ pub mod mesh_lan;
 mod mesh_protocol_platform;
 #[cfg(feature = "mesh-protocols")]
 pub mod mesh_runtime;
+#[cfg(feature = "mesh-protocols")]
+#[path = "watch.rs"]
+pub mod rooms;
 #[path = "peer_media_runtime.rs"]
 pub mod peer_media;
 #[cfg(feature = "native-account")]
