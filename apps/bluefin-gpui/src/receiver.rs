@@ -1185,8 +1185,7 @@ impl Bluefin {
                 .rounded_full()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .bg(rgba((SILVER << 8) | 29))
-                .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 90)))
+                .map(material::player_button)
                 .child(s)
         };
         let mut buttons = div()
@@ -1199,9 +1198,7 @@ impl Bluefin {
             if self.first_station(band).is_some() {
                 buttons = buttons.child(
                     button(band, if i == 0 { "AM" } else { "FM" })
-                        .when(tile.category == band, |d| {
-                            d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
-                        })
+                        .when(tile.category == band, |d| d.bg(material::player_selected()))
                         .on_click(cx.listener(move |ui, _, _, cx| {
                             if let Some(tile) = ui.first_station(band).cloned() {
                                 ui.tune(tile, cx);
@@ -1233,8 +1230,7 @@ impl Bluefin {
                         },
                     )
                     .min_w(px(72.))
-                    .bg(rgb(material::LILAC))
-                    .text_color(rgb(NAVY))
+                    .bg(material::player_selected())
                     .on_click(cx.listener(|ui, _, _, cx| {
                         if let Some(p) = &ui.player {
                             if p.state().1
@@ -1290,7 +1286,7 @@ impl Bluefin {
             .flex()
             .flex_col()
             .items_center()
-            .text_color(rgb(material::PAPER))
+            .text_color(rgb(material::PLAYER_INK))
             .child(
                 div()
                     .relative()
@@ -1351,7 +1347,7 @@ impl Bluefin {
                                 .child(button("previous-case", "‹").on_click(cx.listener(
                                     move |ui, _, _, cx| ui.set_radio_face(base, style, -1, cx),
                                 )))
-                                .child(div().text_sm().text_color(rgb(material::LILAC)).child(
+                                .child(div().text_sm().text_color(rgb(material::PLAYER_INK)).child(
                                     match style {
                                         4 => "Walnut  •  1964",
                                         5 => "Reference  •  1978",
@@ -1379,7 +1375,7 @@ impl Bluefin {
                             .max_w_full()
                             .truncate()
                             .text_sm()
-                            .text_color(rgb(material::LILAC))
+                            .text_color(rgb(material::PLAYER_INK))
                             .child(sub),
                     ),
             )

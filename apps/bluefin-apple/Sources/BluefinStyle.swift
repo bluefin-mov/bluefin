@@ -211,6 +211,65 @@ struct BluefinGlassSurface: ViewModifier {
     }
 }
 
+/// Playback can sit on a white video frame even when the app is in dark mode.
+/// Tint only the backdrop so labels, artwork and icons stay independent of it.
+enum PlayerPalette {
+    static let slate = Color(uiColor: BluefinStyle.uiColor(0x1C293B))
+    static let focus = BluefinStyle.brand.opacity(0.63)
+    static let selected = BluefinStyle.brand.opacity(0.33)
+    static let edge = BluefinStyle.brand.opacity(0.9)
+    static let shade = 0.84
+}
+
+struct BluefinPlayerGlass: ViewModifier {
+    let cornerRadius: CGFloat
+    var opaque = false
+    @Environment(\.accessibilityReduceTransparency) private var reduced
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let solid = opaque || reduced || contrast == .increased
+        return content
+            .foregroundStyle(.white)
+            .background {
+                ZStack {
+                    if !solid {
+                        #if !os(visionOS)
+                        if #available(iOS 26, tvOS 26, macOS 26, watchOS 26, *) {
+                            Color.clear.glassEffect(.regular.tint(BluefinStyle.brand.opacity(0.18)), in: shape)
+                        } else {
+                            shape.fill(.ultraThinMaterial)
+                        }
+                        #else
+                        shape.fill(.ultraThinMaterial)
+                        #endif
+                    }
+                    shape.fill(PlayerPalette.slate.opacity(solid ? 1 : PlayerPalette.shade))
+                    if !solid {
+                        shape.fill(LinearGradient(colors: [.white.opacity(0.055), .clear, BluefinStyle.deepNavy.opacity(0.12)],
+                                                  startPoint: .topLeading, endPoint: .bottomTrailing))
+                    }
+                }.allowsHitTesting(false)
+            }
+            .overlay {
+                shape.strokeBorder(.white.opacity(solid ? 0.52 : 0.23), lineWidth: solid ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+/// Touch and native focus feedback for controls which don't use the manual TV cursor.
+struct PlayerButtonStyle: ButtonStyle {
+    @Environment(\.isFocused) private var focused
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(focused || configuration.isPressed ? PlayerPalette.focus : .clear, in: Capsule())
+            .opacity(enabled ? 1 : 0.48)
+    }
+}
+
 /// Tint the actual system lens. The texture stabilizes its center against
 /// bright artwork and dark content while leaving the perimeter responsive.
 struct BluefinSelection<S: InsettableShape>: View {

@@ -92,10 +92,11 @@ body[data-player-docked] :is(#playback-notice,#room-notice) {display:none}
 #playback-notice, #room-notice, #media-status {text-wrap:balance;line-height:1.36}
 #buffer-stats {font-weight:500;color:#eef3fa;font-size:.8rem}
 #buffer-details { width:min(75vw,20rem); font-variant-numeric:tabular-nums; font-size:.82rem }
-:is(#buffer-details,#room-notice) progress { display:block; width:100%; height:6px; margin:10px auto; border:none; border-radius:4px; overflow:hidden; accent-color:#c2cced }
+:is(#buffer-details,#room-notice) progress { display:block; width:100%; height:6px; margin:10px auto; border:none; border-radius:4px; overflow:hidden; accent-color:#8088a5 }
 :is(#buffer-details,#room-notice) progress::-webkit-progress-bar {background:#ffffff38}
-:is(#buffer-details,#room-notice) progress::-webkit-progress-value {background:#c2cced}
-:is(#buffer-details,#room-notice) progress:indeterminate {background:linear-gradient(90deg,#ffffff38 0 33%,#c2cced 33% 67%,#ffffff38 67%) 50% 0 / 150% 100%}
+:is(#buffer-details,#room-notice) progress::-webkit-progress-value {background:#8088a5}
+:is(#buffer-details,#room-notice) progress::-moz-progress-bar {background:#8088a5}
+:is(#buffer-details,#room-notice) progress:indeterminate {background:linear-gradient(90deg,#ffffff38 0 33%,#8088a5 33% 67%,#ffffff38 67%) 50% 0 / 150% 100%}
 :is(#buffer-details,#room-notice) progress:indeterminate::-webkit-progress-bar {background:transparent}
 #playback-notice:has(button:not([hidden])) { padding: 5px 5px 5px 16px }
 #playback-notice button {
@@ -439,6 +440,16 @@ body:has(> #media-storage[open]) #connect-dialog {visibility:hidden;pointer-even
    WebKit can treat an unknown negated media feature as an unknown condition.
    Enable glass by capability and honor explicit accessibility choices. */
 #shell-lenses { position:absolute; width:0; height:0; pointer-events:none }
+:is(#update,#media-status,#playback-notice,#room-notice,.media-copy) {
+  --bf-glass-face:linear-gradient(160deg,#ffffff09,transparent 38%),rgba(28,41,59,.84);
+  --bf-glass-filter:blur(18px) saturate(1.15);
+  background:var(--bf-glass-face);color:#fff;
+}
+#media {accent-color:#8088a5}
+:is(#update,#playback-notice,#room-notice,.media-copy) :is(button,a,summary):is(:focus-visible,[aria-pressed=true],[aria-selected=true]) {
+  outline:none!important;background:rgba(128,136,165,.63)!important;color:#fff!important;
+  box-shadow:inset 0 0 0 1px rgba(167,175,206,.68)!important;
+}
 @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
   body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice, #room-notice, .media-copy) {
     --lens: var(--bf-lens-pill,);
@@ -484,7 +495,7 @@ body:has(> #media-storage[open]) #connect-dialog {visibility:hidden;pointer-even
     -webkit-backdrop-filter:none;backdrop-filter:none;
   }
   body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice, #room-notice, .media-copy) {
-    background:#262626; -webkit-backdrop-filter:none; backdrop-filter:none;
+    background:#1c293b; -webkit-backdrop-filter:none; backdrop-filter:none;
   }
 }
 
@@ -680,3 +691,24 @@ body[data-player-docked] #work-credit { display:none }
 #video-settings option {color:CanvasText;background:Canvas}
 #video-settings select:disabled {opacity:.74}
 #video-settings p {margin:14px 0 0;color:var(--faded);font-size:.87rem;line-height:1.45}
+
+/* Player dialogs share the transport's contrast, independent of site theme. */
+#video-settings {
+  --tint:#fff;--faded:#d4dbe8;--panel:rgba(28,41,59,.84);--tile:#8088a51f;--ring:#a7afce68;
+  color-scheme:dark;color:#fff;
+  background:linear-gradient(160deg,#ffffff09,transparent 38%),var(--panel);
+  border-color:#dbe6ff40;box-shadow:inset 0 1px 1px #e4edff24,0 10px 28px #08111f40;
+  -webkit-backdrop-filter:blur(18px) saturate(1.15);backdrop-filter:blur(18px) saturate(1.15);
+}
+#video-settings header {color:#fff}
+#video-settings :is(button,select):focus-visible,#video-settings button:is([aria-pressed=true],[aria-selected=true]) {
+  outline:none;background:rgba(128,136,165,.63);color:#fff;opacity:1;
+  box-shadow:inset 0 0 0 1px rgba(167,175,206,.68);
+}
+#video-settings option:checked {background:#8088a5;color:#fff}
+body[data-opaque] :is(#video-settings,#update,#media-status,#playback-notice,#room-notice,.media-copy) {
+  --panel:#1c293b;background:#1c293b;-webkit-backdrop-filter:none;backdrop-filter:none;
+}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
+  #video-settings {--panel:#1c293b;background:#1c293b;-webkit-backdrop-filter:none;backdrop-filter:none}
+}

@@ -138,8 +138,8 @@ import UIKit
                 Text("Waiting for everyone to be ready…").font(.caption).foregroundStyle(.secondary)
             }
         }
-        .buttonStyle(.bordered)
-        .padding(16).modifier(BluefinGlassSurface(cornerRadius: 16))
+        .buttonStyle(.bordered).tint(BluefinStyle.brand)
+        .padding(16).modifier(BluefinPlayerGlass(cornerRadius: 16))
         .padding()
         .sheet(isPresented: $options) {
             BluefinNavigation {

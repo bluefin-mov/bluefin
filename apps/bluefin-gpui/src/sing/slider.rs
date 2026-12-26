@@ -140,8 +140,8 @@ impl Slider {
                     .w_full()
                     .h(px(6.))
                     .rounded_full()
-                    .bg(rgba(0xa2acb045))
-                    .child(div().h_full().w(fraction).rounded_full().bg(rgb(0xa9b3da)))
+                    .bg(rgba(material::PLAYER_TRACK))
+                    .child(div().h_full().w(fraction).rounded_full().bg(rgb(PERIWINKLE)))
                     .child(
                         div()
                             .absolute()
@@ -152,9 +152,9 @@ impl Slider {
                             .h(px(height))
                             .rounded_full()
                             .bg(rgb(if self.preview.is_some() {
-                                0xf3f6ff
+                                material::PLAYER_INK
                             } else {
-                                0x9099b5
+                                PERIWINKLE
                             })),
                     ),
             )

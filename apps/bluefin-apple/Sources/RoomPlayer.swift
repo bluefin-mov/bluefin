@@ -881,7 +881,7 @@ struct RoomPlayer: View {
         .frame(maxWidth: .infinity, minHeight: size)
         .playerFocus(focused, active: active, quiet: true)
         .contentShape(Rectangle()).opacity(disabled ? 0.42 : 1)
-        return Button { run(key) } label: { button }.buttonStyle(.plain)
+        return Button { run(key) } label: { button }.buttonStyle(PlayerButtonStyle())
             .accessibilityLabel(label(key)).accessibilityIdentifier("room-" + key)
             .accessibilityAddTraits(active ? .isSelected : []).disabled(disabled)
         #endif
@@ -905,7 +905,7 @@ struct RoomPlayer: View {
     private var screenLight: some View {
         HStack {
             Text(options.kind == 10 ? "Light strip brightness" : "TV glow")
-            Slider(value: $options.gain, in: 0.01...1, step: 0.01).accessibilityLabel(options.kind == 10 ? "Light strip brightness" : "TV glow")
+            Slider(value: $options.gain, in: 0.01...1, step: 0.01).tint(accent).accessibilityLabel(options.kind == 10 ? "Light strip brightness" : "TV glow")
             Text("\(Int((options.gain*100).rounded()))%").monospacedDigit()
         }.padding(.horizontal, 10).font(.system(size: television ? 24 : 13, weight: .semibold))
     }
@@ -923,7 +923,7 @@ struct RoomPlayer: View {
                     Text("Brightness")
                     Slider(value: Binding(get: { Double(lightLevel) }, set: { v in
                         updateLights { $0.brightness = Int(v) }
-                    }), in: 0...100, step: 1).accessibilityLabel("Brightness")
+                    }), in: 0...100, step: 1).tint(accent).accessibilityLabel("Brightness")
                     Text(options.light < 0 ? "Auto" : "\(lightLevel)%")
                 }
             } else {
@@ -940,7 +940,7 @@ struct RoomPlayer: View {
                     Text("White tone")
                     Slider(value: Binding(get: { Double(bulb.kelvin == 0 ? 2700 : bulb.kelvin) }, set: { v in
                         updateLights { $0.kelvin = Int(v); $0.rgb = nil; $0.setPower(true) }
-                    }), in: 1800...9000, step: 50).accessibilityLabel("White tone")
+                    }), in: 1800...9000, step: 50).tint(accent).accessibilityLabel("White tone")
                     Text(bulb.kelvin > 0 ? "\(bulb.kelvin) K" : (bulb.rgb == nil ? "Room" : "Color"))
                 }
             }
@@ -995,7 +995,7 @@ struct RoomPlayer: View {
         #if os(tvOS)
         return content
         #else
-        return Button { run(key) } label: { content }.buttonStyle(.plain)
+        return Button { run(key) } label: { content }.buttonStyle(PlayerButtonStyle())
         #endif
     }
     @ViewBuilder private func row(_ keys: [String]) -> some View {
@@ -1121,7 +1121,7 @@ struct RoomPlayer: View {
                 }
             }.frame(width: geo.size.width, height: geo.size.height)
             if !guide.menu.isEmpty {
-                if guide.menu == "information" || guide.menu == "episodes" { Color.indigo.opacity(0.12).ignoresSafeArea() }
+                if guide.menu == "information" || guide.menu == "episodes" { BluefinStyle.deepNavy.opacity(0.18).ignoresSafeArea() }
                 showMenu(geo.size)
             }
         }
@@ -1749,19 +1749,19 @@ private extension RoomPlayer {
     var unit: CGFloat { television ? 78 : 44 }
     var toolSize: CGFloat { television ? 31 : 19 }
     var playerControlFont: Font { .system(size: 26, weight: .semibold) }
-    var accent: Color { .playerAccent }
+    var accent: Color { BluefinStyle.brand }
     @ViewBuilder func tapTarget<Content: View>(_ key: String, @ViewBuilder content: () -> Content) -> some View {
         #if os(tvOS)
         content().accessibilityElement(children: .combine).accessibilityIdentifier("player-" + key)
         #else
-        Button { pick(key) } label: { content().contentShape(Rectangle()) }.buttonStyle(.plain)
+        Button { pick(key) } label: { content().contentShape(Rectangle()) }.buttonStyle(PlayerButtonStyle())
             .accessibilityIdentifier("player-" + key)
         #endif
     }
     func toolStrip(_ keys: [String], titled: Bool = false) -> some View {
         HStack(spacing: 0) {
             ForEach(keys, id: \.self) { key in
-                let active = television && (guide.menu.isEmpty ? focus == key : guide.menu == key || key == "extras" && !deckTools.contains(guide.menu))
+                let active = guide.menu.isEmpty ? television && focus == key : guide.menu == key || key == "extras" && !deckTools.contains(guide.menu)
                 tapTarget(key) {
                     HStack(spacing: 10) {
                         Image(systemName: deckIcon(key)).font(.system(size: toolSize, weight: .semibold))
@@ -1797,7 +1797,7 @@ private extension RoomPlayer {
                 GeometryReader { geo in
                     let x = geo.size.width * min(1, max(0, position / duration))
                     ZStack(alignment: .leading) {
-                        Capsule().fill(Color.white.opacity(0.35))
+                        Capsule().fill(BluefinStyle.deepNavy.opacity(0.78))
                         Capsule().fill(accent).frame(width: x)
                         Circle().fill(.white).frame(width: 30, height: 30).offset(x: x - 15)
                     }.frame(height: geo.size.height)
@@ -1826,7 +1826,16 @@ private extension RoomPlayer {
                 Text("Ends at \(end, style: .time)").font(.system(size: television ? 26 : 13, weight: .medium))
                     .foregroundStyle(.white.opacity(0.9))
             }
-        }.shadow(radius: 5)
+        }
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.8), radius: 3, y: 1)
+        // Fade into the picture beyond the identity block. The title and end
+        // time are outside the transport glass, including on narrow phones.
+        .background {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(BluefinStyle.deepNavy.opacity(0.74))
+                .padding(-24).blur(radius: 14).allowsHitTesting(false)
+        }
     }
     var prompts: some View {
         HStack {
@@ -1983,15 +1992,16 @@ private extension RoomPlayer {
                 VStack(spacing: 4) {
                     ForEach(optionKeys, id: \.self) { key in
                         let selected = television && guide.cursor == key
+                        let value = deckValue(key)
                         tapTarget(key) {
                             HStack(spacing: 14) {
                                 if guide.menu == "extras" { Image(systemName: deckIcon(key)).frame(width: toolSize) }
                                 Text(deckTitle(key)).lineLimit(2).minimumScaleFactor(0.75)
                                 Spacer()
-                                Text(deckValue(key)).opacity(0.85)
+                                Text(value).opacity(selected ? 1 : 0.9)
                             }.font(television ? playerControlFont : .system(size: 16, weight: .semibold))
                                 .padding(.horizontal, television ? 24 : 16).frame(minHeight: unit)
-                                .playerFocus(selected)
+                                .playerFocus(selected, active: value == "✓", quiet: true)
                         }.id(key)
                     }
                 }
@@ -2029,7 +2039,7 @@ private extension RoomPlayer {
                     }
                     if guide.canLoadMore {
                         tapTarget("load-more") {
-                            Text("More episodes").padding().background(guide.cursor == "load-more" ? accent : Color.clear, in: Capsule())
+                            Text("More episodes").padding().playerFocus(guide.cursor == "load-more", quiet: true)
                         }.id("load-more")
                     }
                 }
@@ -2046,9 +2056,9 @@ private extension RoomPlayer {
                 .frame(width: television ? 262 : 114, height: television ? 148 : 65)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
                 .overlay(alignment: .topTrailing) {
-                    if watched { Image(systemName: "checkmark.circle.fill").foregroundStyle(accent).padding(6) }
+                    if watched { Image(systemName: "checkmark.circle.fill").symbolRenderingMode(.palette).foregroundStyle(.white, accent).shadow(radius: 3).padding(6) }
                 }.overlay(alignment: .bottom) {
-                    if !watched && fraction > 0 { ProgressView(value: min(1, fraction)).tint(accent).padding(7) }
+                    if !watched && fraction > 0 { ProgressView(value: min(1, fraction)).tint(accent).background(BluefinStyle.deepNavy.opacity(0.82), in: Capsule()).padding(7) }
                 }
             VStack(alignment: .leading, spacing: 5) {
                 if let s = row.ParentIndexNumber, let e = row.IndexNumber {
@@ -2056,12 +2066,12 @@ private extension RoomPlayer {
                 }
                 Text(row.title).font(.system(size: television ? 28 : 15, weight: .bold)).lineLimit(2)
                 if let description = row.Overview {
-                    Text(description).font(.system(size: television ? 21 : 12)).lineLimit(television ? 3 : 2).opacity(0.85)
+                    Text(description).font(.system(size: television ? 21 : 12)).lineLimit(television ? 3 : 2).opacity(selected ? 1 : 0.9)
                 }
             }.frame(maxWidth: .infinity, alignment: .leading).multilineTextAlignment(.leading)
         }.padding(television ? 15 : 8)
-            .background(current || selected ? Color.playerAccent.opacity(selected ? 0.58 : 0.32) : Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 20))
-            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(selected ? Color.white : .clear, lineWidth: 4))
+            .background(selected ? PlayerPalette.focus : current ? PlayerPalette.selected : Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
+            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(selected ? PlayerPalette.edge : .clear, lineWidth: 1.5))
     }
     var castStrip: some View {
         VStack(alignment: .leading) {
@@ -2087,7 +2097,7 @@ private extension RoomPlayer {
                                             PlaybackImage(item: MediaItem(Id: id, Type: "Person", ImageTags: ["Primary":tag]), session: playback?.videoAccount, portrait: true)
                                         } else { Color.white.opacity(0.18); Image(systemName: "person.fill").font(.title) }
                                     }.frame(width: width, height: width * 1.18).clipShape(RoundedRectangle(cornerRadius: 16))
-                                        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(television && guide.cursor == key ? .white : Color.clear, lineWidth: 4))
+                                        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(television && guide.cursor == key ? BluefinStyle.brand : .clear, lineWidth: 4))
                                     Text(person.Name ?? "").font(.system(size: television ? 25 : 14, weight: .bold)).lineLimit(2)
                                     Text(person.Role ?? person.Type ?? "").font(.system(size: television ? 21 : 12)).lineLimit(2)
                                 }.frame(width: width)
@@ -2104,26 +2114,19 @@ private extension RoomPlayer {
     }
 }
 
-private extension Color {
-    static var playerAccent: Color { Color(red: 0.64, green: 0.71, blue: 1) }
-}
-
-private extension View {
+extension View {
     func playerFocus(_ focused: Bool, active: Bool = false, quiet: Bool = false) -> some View {
-        let fill = focused ? Color(red: 0.36, green: 0.44, blue: 0.77) :
-            active ? Color.playerAccent.opacity(0.34) : Color.white.opacity(quiet ? 0 : 0.09)
-        return foregroundStyle(Color.white)
-            .background(fill, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.playerAccent.opacity(!focused && active ? 0.6 : 0), lineWidth: 1))
+        let tint = focused ? PlayerPalette.focus :
+            active ? PlayerPalette.selected : Color.white.opacity(quiet ? 0 : 0.07)
+        return foregroundStyle(.white)
+            .background(tint, in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(focused ? PlayerPalette.edge : .clear, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
     }
     func cinemaGlass(_ radius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        let tint = LinearGradient(colors: [Color(red: 0.32, green: 0.40, blue: 0.55).opacity(0.66),
-                                           Color(red: 0.19, green: 0.26, blue: 0.41).opacity(0.72)],
-                                  startPoint: .topLeading, endPoint: .bottomTrailing)
-        return background(tint, in: shape)
-            .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(0.25), lineWidth: 1.2))
+        modifier(BluefinPlayerGlass(cornerRadius: radius))
     }
 }
 
@@ -2395,6 +2398,7 @@ private struct NativeRoomVideo: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
+        controller.view.tintColor = BluefinStyle.uiColor(BluefinStyle.periwinkle)
         let state = context.coordinator
         state.observation = player.observe(\.rate, options: [.new]) { [weak controller, weak state] _, change in
             let running = (change.newValue ?? 0) > 0

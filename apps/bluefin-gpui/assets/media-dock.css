@@ -1,6 +1,6 @@
-:is(#bf-tv,#bf-room) {color-scheme:dark;font:600 13px/1.15 Inter,system-ui,sans-serif;color:#f5f6fa;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+:is(#bf-tv,#bf-room) {--bf-player-brand:#8088a5;--bf-player-selection:rgba(128,136,165,.63);--bf-player-edge:rgba(167,175,206,.68);--bf-player-glass:rgba(28,41,59,.84);--bf-glass-filter:blur(18px) saturate(1.15);color-scheme:dark;font:600 13px/1.15 Inter,system-ui,sans-serif;color:#f5f6fa;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
 :is(#bf-tv,#bf-room) button {all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:center;cursor:pointer;pointer-events:auto;touch-action:manipulation;text-align:center}
-:is(#bf-tv,#bf-room) button:focus-visible {outline:2px solid #b6cdfb;outline-offset:-2px}
+:is(#bf-tv,#bf-room) button:focus-visible {outline:none;box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
 :is(#bf-tv,#bf-room) button * {pointer-events:none}
 :is(#bf-tv,#bf-room) .bar {position:absolute;inset:0;pointer-events:none;transition:opacity .22s,transform .25s}
 :is(#bf-tv,#bf-room) :is(.head,.deck) {position:absolute;left:9px;right:9px;display:flex;align-items:center;gap:5px}
@@ -10,7 +10,7 @@
    share a single optical surface over both native video and room canvases. */
 :is(#bf-tv,#bf-room) :is(.head .group,.deck) {
   box-sizing:border-box;pointer-events:auto;border-radius:28px;
-  background:linear-gradient(155deg,#26384d,#0b1a2c);
+  background:var(--bf-player-glass);
   border:1px solid #eef3fa3d;border-color:#eef3fa75 #eef3fa29 #eef3fa45 #eef3fa40;
   box-shadow:0 3px 6px #02091326,0 10px 28px #02091338,inset 0 1px 2px #eef3fa1c,inset 0 -2px 4px #07182829;
 }
@@ -56,11 +56,11 @@
 :is(#bf-tv,#bf-room) .row .step {font-size:21px}
 :is(#bf-tv,#bf-room) .transport {justify-content:space-evenly;width:100%;padding:1px 0 2px}
 :is(#bf-tv,#bf-room) .transport button {width:44px;padding:0}
-:is(#bf-tv,#bf-room) .transport .primary {background:linear-gradient(150deg,#fff,#dce4f6);color:#071828;text-shadow:none;height:46px;width:46px;border-radius:50%;box-shadow:inset 0 1px 1px #fff,0 2px 8px #030c1b52}
+:is(#bf-tv,#bf-room) .transport .primary {background:var(--bf-player-selection);color:#fff;text-shadow:none;height:46px;width:46px;border-radius:50%;box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
 :is(#bf-tv,#bf-room) .primary svg {fill:currentColor;stroke:none;width:23px;height:23px}
 :is(#bf-tv,#bf-room) .skip svg {width:26px;height:26px}
 :is(#bf-tv,#bf-room) .seek {width:100%;box-sizing:border-box;gap:10px;padding:0 10px;color:#e4e8f1;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums}
-:is(#bf-tv,#bf-room) .seek input {flex:1;min-width:30px;accent-color:#e6ebf9;height:30px;margin:0;touch-action:none;cursor:pointer}
+:is(#bf-tv,#bf-room) .seek input {flex:1;min-width:30px;accent-color:var(--bf-player-brand);height:30px;margin:0;touch-action:none;cursor:pointer}
 :is(#bf-tv,#bf-room) .toolbar {border-top:1px solid #cfdfff36;padding-top:4px}
 :is(#bf-tv,#bf-room) .toolbar :is(.group,button) {flex:1;min-width:0}
 :is(#bf-tv,#bf-room) .toolbar .group {display:contents}
@@ -68,7 +68,7 @@
 :is(#bf-tv,#bf-room) .toolbar svg {width:18px;height:18px}
 :is(#bf-tv,#bf-room) .toolbar .collapse {flex:0 0 44px;height:44px;padding:0;min-height:44px;border-radius:50%}
 :is(#bf-tv,#bf-room) .toolbar .collapse svg {width:22px;height:22px;stroke-width:2.3}
-:is(#bf-tv,#bf-room) .bar button:is([aria-expanded=true],[aria-pressed=true]) {color:#fff;background-color:#eef3fa30;box-shadow:inset 0 1px 1px #eef3fa4a,inset 0 -1px 1px #eef3fa1a}
+:is(#bf-tv,#bf-room) .bar button:is([aria-expanded=true],[aria-pressed=true]) {color:#fff;background-color:var(--bf-player-selection);box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
 /* The group filters the scene once. Highlights and menisci on individual
    buttons are painted locally, including the glint at the point of contact. */
 :is(#bf-tv,#bf-room)[data-glass] .bar button:not(.primary) {
@@ -77,22 +77,22 @@
   text-shadow:inherit;
 }
 :is(#bf-tv,#bf-room)[data-glass] .head .group {padding:2px;gap:2px}
-:is(#bf-tv,#bf-room)[data-glass] .bar button:is(.primary,.collapse,[aria-expanded=true],[aria-pressed=true]) {
-  background:transparent;
-  box-shadow:inset 0 1px 1px #ffffff7a,inset 1px 0 2px #ffffff35,inset -1px -2px 3px #ffffff32,0 2px 5px #0003;
+:is(#bf-tv,#bf-room)[data-glass] .bar button:is(.primary,[aria-expanded=true],[aria-pressed=true]) {
+  background:var(--bf-player-selection);
+  box-shadow:inset 0 0 0 1px var(--bf-player-edge);
   color:white;
   text-shadow:inherit;
 }
 :is(#bf-tv,#bf-room)[data-glass] .bar button:active:not(:disabled) {
   transform:scale(1.085);
-  background-image:radial-gradient(circle at var(--press,50% 30%),#ffffff61,transparent 42px);
-  box-shadow:inset 0 1px 3px #fffb,inset 0 -2px 3px #fff5,0 2px 6px #0002;
+  background-image:radial-gradient(circle at var(--press,50% 30%),#8088a559,transparent 42px);
+  box-shadow:inset 0 0 0 1px var(--bf-player-edge);
 }
 :is(#bf-tv,#bf-room) [hidden],:is(#bf-tv,#bf-room):not([data-seekable]) .skip,:is(#bf-tv,#bf-room):not([data-paused]) .play,:is(#bf-tv,#bf-room)[data-paused] .pause,:is(#bf-tv,#bf-room):not([data-expanded]) .shrink,:is(#bf-tv,#bf-room)[data-expanded] .grow {display:none!important}
 :is(#bf-tv[data-away],#bf-room[data-idle]) .bar:not(:has(:focus-visible)) {opacity:0;transform:translateY(4px)}
 :is(#bf-tv[data-away],#bf-room[data-idle]) .bar:not(:has(:focus-visible)) * {pointer-events:none}
 @media(hover:hover){
- :is(#bf-tv,#bf-room) .bar button:not(:disabled,.primary):hover {box-shadow:inset 0 0 0 1px #fff7}
+ :is(#bf-tv,#bf-room) .bar button:not(:disabled,.primary):hover {box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
  :is(#bf-tv,#bf-room) .primary:hover {transform:scale(1.06)}
 }
 :is(#bf-tv,#bf-room) .bar button:active:not(:disabled) {transform:scale(.94);box-shadow:inset 0 0 0 24px #eef3fa29;transition-duration:.09s}
@@ -148,11 +148,11 @@
  :is(#bf-tv,#bf-room) .seek {font-size:11px;gap:4px;padding:0 4px}
 }
 @media(prefers-reduced-motion:reduce){:is(#bf-tv,#bf-room) .bar,:is(#bf-tv,#bf-room) .bar button,#bf-room canvas {transition:none!important;transform:none!important}}
-@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p) {background:#071828!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p) {background:#1c293b!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
 
 /* One smoky surface for both presentations, with clear section hierarchy. */
-:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span) {
- background:linear-gradient(145deg,#41536acc,#253449db)!important;
+:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {
+ background:linear-gradient(160deg,#ffffff09,transparent 38%),var(--bf-player-glass)!important;
  color:#fff;border-color:#dbe6ff40;box-shadow:inset 0 1px 1px #e4edff24,0 10px 28px #08111f40;
  -webkit-backdrop-filter:blur(18px) saturate(115%);backdrop-filter:blur(18px) saturate(115%)
 }
@@ -160,10 +160,13 @@
 :is(#bf-tv,#bf-room) .panel-label {display:block;width:100%;box-sizing:border-box;padding:10px 10px 4px;text-align:left;color:#e0e7f5;font:600 12px/1.3 system-ui}
 :is(#bf-tv,#bf-room) .panel-description {padding:8px 10px 12px;color:#d2dcec;font:400 13px/1.45 system-ui;text-align:left}
 :is(#bf-tv,#bf-room) .room-mode {width:100%;box-sizing:border-box;padding:3px 6px 8px;gap:5px;flex-wrap:nowrap}
-:is(#bf-tv,#bf-room) .room-mode button {flex:1;min-height:44px;border-radius:16px;background:#b5c7eb12!important;font:600 13px system-ui;color:white}
-:is(#bf-tv,#bf-room) .bar button:is([aria-pressed=true],[aria-expanded=true],:focus-visible) {background:#939eff42!important;box-shadow:inset 0 0 0 1px #b8c0ff73!important;color:white}
-:is(#bf-tv,#bf-room) button:focus-visible {outline:2px solid #b5baff;outline-offset:1px}
-#bf-room #room-remote .pad {background:#24364d7a}
+:is(#bf-tv,#bf-room) .room-mode button {flex:1;min-height:44px;border-radius:16px;background:#8088a512!important;font:600 13px system-ui;color:white}
+:is(#bf-tv,#bf-room) .bar button:is(.primary,[aria-pressed=true],[aria-expanded=true],:focus-visible) {background:var(--bf-player-selection)!important;box-shadow:inset 0 0 0 1px var(--bf-player-edge)!important;color:#fff!important;outline:none}
+:is(#bf-tv,#bf-room) .bar button:not(:disabled):is([aria-pressed=true],[aria-expanded=true],:focus-visible),:is(#bf-tv,#bf-room) .bar button:is(.primary,[aria-pressed=true],[aria-expanded=true],:focus-visible)>:is(span,svg) {opacity:1;color:#fff}
+:is(#bf-tv,#bf-room) button:focus-visible {outline:none;box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
+:is(#bf-tv,#bf-room) :is(input,select,summary):focus-visible {outline:none!important;box-shadow:inset 0 0 0 1px var(--bf-player-edge)!important}
+:is(#bf-tv,#bf-room) :is(button,summary):is([aria-selected=true],[aria-checked=true],:focus-visible) {background:var(--bf-player-selection)!important;color:#fff!important;box-shadow:inset 0 0 0 1px var(--bf-player-edge)!important}
+#bf-room #room-remote .pad {background:#1c293b88}
 #bf-room #room-remote .panel-title {text-align:center}
 #bf-room .toolbar [data-key=native] {display:none!important}
 #bf-tv[data-flat] .head,#bf-tv[data-flat] .target,#bf-tv[data-flat] #bf-playback,#bf-tv[data-flat] [data-action=lighting],#bf-tv[data-flat] [data-action=collapse],#bf-tv[data-flat] [data-action=native] {display:none!important}
@@ -176,4 +179,5 @@
 #bf-tv[data-flat] .toolbar button {flex:1;flex-direction:row;font-size:14px;min-height:44px}
 #bf-tv[data-flat] .tray {grid-area:auto;border:0}
 #bf-tv[data-flat] #bf-picture>.panel-label:last-of-type {display:none}
-@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span) {background:#29394f!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {background:#1c293b!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
+body[data-opaque] :is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {background:#1c293b!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}

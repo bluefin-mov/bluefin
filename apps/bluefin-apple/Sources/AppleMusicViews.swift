@@ -1505,14 +1505,14 @@ private struct AppleMusicPlayerContent: View {
                 let position = min(duration, max(0, model.player.playbackTime))
                 VStack {
                     #if os(tvOS)
-                    ProgressView(value: position, total: duration)
+                    ProgressView(value: position, total: duration).tint(BluefinStyle.brand)
                     HStack {
                         Button("Back 15 seconds") { model.seek(to: max(0, position - 15)) }
                         Button("Forward 15 seconds") { model.seek(to: min(duration, position + 15)) }
                     }
                     #else
                     Slider(value: Binding(get: { position }, set: { model.seek(to: $0) }), in: 0...duration)
-                        .accessibilityLabel("Apple Music playback position")
+                        .accessibilityLabel("Apple Music playback position").tint(BluefinStyle.brand)
                     #endif
                     HStack { Text(musicTime(position)); Spacer(); Text(musicTime(duration)) }
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
@@ -1529,7 +1529,8 @@ private struct AppleMusicPlayerContent: View {
                 Button { model.skip(forward: true) } label: { Image(systemName: "forward.fill").font(.system(size: 28, weight: .semibold)).frame(width: 48, height: 48) }
                     .accessibilityLabel("Next song")
                 Spacer()
-            }.disabled(model.changingPlayback)
+            }.buttonStyle(PlayerButtonStyle()).padding(.vertical, 4)
+                .modifier(BluefinPlayerGlass(cornerRadius: 36)).disabled(model.changingPlayback)
             if let problem = model.problem { Text(problem).foregroundStyle(.secondary) }
             HStack(spacing: 14) {
                 #if os(iOS)
@@ -1568,13 +1569,13 @@ private struct AppleMusicPlayerContent: View {
 
     private var shuffleButton: some View {
         Button { model.toggleShuffle() } label: { Label("Shuffle", systemImage: "shuffle") }
-            .tint(state.shuffleMode == .songs ? .accentColor : .secondary)
+            .tint(state.shuffleMode == .songs ? BluefinStyle.brand : .secondary)
             .accessibilityValue(state.shuffleMode == .songs ? "On" : "Off")
     }
     private var repeatButton: some View {
         Button { model.cycleRepeat() } label: {
             Label(state.repeatMode == .one ? "Repeat One" : "Repeat", systemImage: state.repeatMode == .one ? "repeat.1" : "repeat")
-        }.tint(state.repeatMode == .all || state.repeatMode == .one ? .accentColor : .secondary)
+        }.tint(state.repeatMode == .all || state.repeatMode == .one ? BluefinStyle.brand : .secondary)
             .accessibilityValue(state.repeatMode == .one ? "One song" : state.repeatMode == .all ? "All" : "Off")
     }
 }

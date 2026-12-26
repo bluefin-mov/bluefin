@@ -84,6 +84,104 @@ pub(super) fn navigation(radius: f32, ink: u32) -> gpui::Div {
     glass(radius, ink, false)
 }
 
+// Player controls can cross a white film frame or a dark room. Shade the
+// glass independently of the foreground, including when refraction is off.
+pub(super) const PLAYER_INK: u32 = 0xffffff;
+pub(super) const PLAYER_GLASS: u32 = 0x1c293bd6;
+pub(super) const PLAYER_TRACK: u32 = 0xffffff33;
+
+fn player_tint(amount: f32) -> gpui::Rgba {
+    // Compose both translucent layers into one rounded fill. Rgba::blend
+    // interpolates RGB and keeps the base alpha, so account for coverage here.
+    let glass = rgba(PLAYER_GLASS);
+    let alpha = amount + glass.a * (1. - amount);
+    glass.blend(rgb(PERIWINKLE).alpha(amount / alpha)).alpha(alpha)
+}
+
+pub(super) fn player_focus() -> gpui::Rgba {
+    player_tint(0.62)
+}
+
+// A latched toggle must stay distinct from the current remote target.
+pub(super) fn player_selected() -> gpui::Rgba {
+    player_tint(0.34)
+}
+
+pub(super) fn player_panel(radius: f32, glass: bool) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .when(glass, |d| d.child(navigation(radius, PLAYER_INK)))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(radius))
+                .bg(rgba(PLAYER_GLASS))
+                .border_1()
+                .border_color(rgba((PERIWINKLE << 8) | 74)),
+        )
+}
+
+type Button = gpui::Stateful<gpui::Div>;
+
+pub(super) fn player_row(d: Button) -> Button {
+    d.text_color(rgb(PLAYER_INK))
+        .hover(|d| d.bg(player_focus()))
+        .active(|d| d.bg(player_focus().alpha(1.)))
+}
+
+pub(super) fn player_surface(d: Button) -> Button {
+    // An inset rim preserves the measured size and every existing hit target.
+    d.bg(rgba(PLAYER_GLASS)).shadow(vec![
+        gpui::BoxShadow::new(px(0.), px(0.), rgba((PERIWINKLE << 8) | 74).into())
+            .spread_radius(px(1.))
+            .inset(),
+    ])
+}
+
+pub(super) fn player_button(d: Button) -> Button {
+    player_row(player_surface(d))
+}
+
+pub(super) fn player_pill(id: &'static str, label: &'static str) -> Button {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .min_h(px(44.))
+        .min_w(px(44.))
+        .rounded_full()
+        .px_4()
+        .py_2()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .map(player_button)
+        .child(label)
+}
+
+#[test]
+fn player_text_contrasts_on_bright_and_dark_video() {
+    let linear = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    assert_eq!(PLAYER_INK, 0xffffff);
+    for frame in [rgb(0), rgb(0xffffff)] {
+        for fill in [rgba(PLAYER_GLASS), player_selected(), player_focus()] {
+            let bg = frame.blend(fill);
+            let luminance = 0.2126 * linear(bg.r) + 0.7152 * linear(bg.g) + 0.0722 * linear(bg.b);
+            assert!(1.05 / (luminance + 0.05) >= 4.5);
+        }
+    }
+}
+
 // A media dock sits above a native video or a separate room canvas.
 // Encode its rounded edge as displacement vectors, never as a color layer.
 // Only geometry enters this function. The browser samples its own backdrop.

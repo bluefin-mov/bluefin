@@ -658,7 +658,7 @@ struct MusicPlayer: View {
                 }
             }
             .buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 5)
-            .modifier(BluefinGlassSurface(cornerRadius: 27))
+            .modifier(BluefinPlayerGlass(cornerRadius: 27))
             #if os(iOS)
             HStack(spacing: 12) {
                 Image(systemName: "speaker.fill").foregroundStyle(.secondary).accessibilityHidden(true)

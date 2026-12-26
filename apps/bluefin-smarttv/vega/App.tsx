@@ -1,5 +1,5 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {AppState, BackHandler, FlatList, Pressable, Image, Linking, ScrollView, Text, TextInput, useColorScheme, useWindowDimensions, View} from 'react-native';
+import {AccessibilityInfo, AppState, BackHandler, FlatList, Pressable, Image, Linking, ScrollView, Text, TextInput, useColorScheme, useWindowDimensions, View} from 'react-native';
 import {VideoPlayer, KeplerVideoSurfaceView} from '@amazon-devices/react-native-w3cmedia';
 import {useComponentInstance, AsyncStorage} from '@amazon-devices/react-native-kepler';
 import tvAccount from './account-client.cjs';
@@ -41,6 +41,18 @@ const moonlitDark = {background:'#071828',panel:'#071828',hover:'#8088A5',text:'
 export function App({deviceId}: Props) {
   const appearance = useColorScheme() === 'light' ? 'light' : 'dark';
   const palette = appearance === 'light' ? moonlitLight : moonlitDark;
+  const [playerOpaque, setPlayerOpaque] = useState(false);
+  useEffect(() => {
+    let active = true;
+    const changed = (value: boolean) => { if (active) setPlayerOpaque(value); };
+    let listener: {remove: () => void} | undefined;
+    if (typeof AccessibilityInfo?.isReduceTransparencyEnabled === 'function') {
+      void AccessibilityInfo.isReduceTransparencyEnabled().then(changed).catch(() => {});
+      try { listener = AccessibilityInfo.addEventListener('reduceTransparencyChanged', changed); } catch (_) {}
+    }
+    return () => { active = false; listener?.remove(); };
+  }, []);
+
   const component = useComponentInstance();
   const dimensions=useWindowDimensions(),television=dimensions.width>dimensions.height;
   const session = useRef<Session | null>(null), video = useRef<VideoPlayer | null>(null);
@@ -487,9 +499,9 @@ export function App({deviceId}: Props) {
     const selected = focused === label;
     return <Pressable key={label} accessible accessibilityRole="button" accessibilityLabel={label}
       onFocus={() => setFocused(label)} onPress={() => run(action)}
-      style={{paddingHorizontal:18,paddingVertical:13,margin:6,borderRadius:24,borderWidth:2,
-        borderColor:selected?'#B5BAF4':'rgba(245,247,252,0.12)',
-        backgroundColor:selected?'rgba(116,125,178,0.56)':'rgba(42,53,69,0.85)'}}>
+      style={{paddingHorizontal:18,paddingVertical:13,margin:6,borderRadius:24,borderWidth:1,
+        borderColor:selected?'rgba(128,136,165,0.78)':'rgba(128,136,165,0.18)',
+        backgroundColor:selected?'#5C667F':playerOpaque?'#1C293B':'rgba(28,41,59,0.84)'}}>
       <Text style={{color:'#F5F7FC',fontWeight:'600',fontSize:22}}>{label}</Text>
     </Pressable>;
   }
@@ -652,7 +664,7 @@ export function App({deviceId}: Props) {
 
     {playing && !playerExpanded && !deviceConnect && control('Now Playing',async()=>{setPlayerExpanded(true);})}
     {playing && renderedPlayer ? <View accessibilityViewIsModal={playerExpanded} style={playerExpanded?{position:'absolute',top:0,bottom:0,left:0,right:0,zIndex:10,backgroundColor:palette.background,padding:television?24:12}:{position:'absolute',width:1,height:1,opacity:0}}>
-      <View style={{flexDirection:'row',justifyContent:'space-between'}}>{playerControl('Done',async()=>setPlayerExpanded(false))}<Text style={{color:palette.text,fontSize:26}}>Now Playing</Text>{playerControl('Stop',stop)}</View>
+      <View style={{flexDirection:'row',justifyContent:'space-between',backgroundColor:playerOpaque?'#1C293B':'rgba(28,41,59,0.84)',borderRadius:26,padding:6,borderWidth:1,borderColor:'rgba(128,136,165,0.18)'}}>{playerControl('Done',async()=>setPlayerExpanded(false))}<Text style={{color:'#F5F7FC',fontSize:26}}>Now Playing</Text>{playerControl('Stop',stop)}</View>
       <View style={{flex:1}}><KeplerVideoSurfaceView style={{flex:1}} onSurfaceViewCreated={handle=>renderedPlayer.setSurfaceHandle(handle)} onSurfaceViewDestroyed={handle=>renderedPlayer.clearSurfaceHandle(handle)}/>
         {song&&sing&&<ScrollView style={{position:'absolute',top:0,bottom:0,left:0,right:0,backgroundColor:palette.background,padding:28}}>
           {!lyrics?<Text style={{color:palette.text}}>Finding lyrics…</Text>:!lyrics.length?

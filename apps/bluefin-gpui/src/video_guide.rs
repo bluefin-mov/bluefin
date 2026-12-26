@@ -381,8 +381,7 @@ impl Bluefin {
                 .cursor_pointer()
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
-                .bg(rgba(0x172337ee))
-                .hover(|d| d.bg(rgb(material::LILAC)).text_color(rgb(NAVY)))
+                .map(material::player_button)
                 .child(label)
         };
         let mut bar = div().flex().gap_1().items_center();
@@ -426,6 +425,7 @@ impl Bluefin {
                     "Close"
                 },
             )
+            .when(panel != Panel::Closed, |d| d.bg(material::player_selected()))
             .on_click(cx.listener(move |this, _, _, cx| this.open_panel(toggle, None, 0, cx))),
         );
         let mut menu = div()
@@ -436,7 +436,7 @@ impl Bluefin {
             .flex_col()
             .items_end()
             .gap_2()
-            .text_color(rgb(material::PAPER));
+            .text_color(rgb(material::PLAYER_INK));
         if panel != Panel::Closed {
             let mut list = div()
                 .id("player-guide")
@@ -445,7 +445,7 @@ impl Bluefin {
                 ))
                 .max_h(px((f32::from(w.viewport_size().height) - 190.).max(110.)))
                 .overflow_y_scroll()
-                .bg(rgba(0x132033f7))
+                .map(material::player_surface)
                 .rounded_2xl()
                 .p_3()
                 .flex()
@@ -459,7 +459,7 @@ impl Bluefin {
                     .cursor_pointer()
                     .rounded_lg()
                     .p_3()
-                    .hover(|d| d.bg(rgb(material::LILAC)).text_color(rgb(NAVY)))
+                    .map(material::player_row)
             };
             if let Some(logo) = &g.logo {
                 list = list.child(
@@ -570,7 +570,10 @@ impl Bluefin {
                             } else {
                                 i.name.clone()
                             };
-                            list = list.child(row(index + 1).child(name).on_click(cx.listener(
+                            let episode = row(index + 1)
+                                .when(id == item.id, |d| d.bg(material::player_selected()))
+                                .child(name);
+                            list = list.child(episode.on_click(cx.listener(
                                 move |this, _, w, cx| {
                                     if panel == Panel::Seasons {
                                         this.open_panel(Panel::Episodes, Some(id), 0, cx)

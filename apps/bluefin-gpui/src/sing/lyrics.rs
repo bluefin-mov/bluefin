@@ -155,14 +155,14 @@ impl Lyrics {
                     .flex_col()
                     .rounded_lg()
                     .items_start()
-                    .when(selected == Some(i), |d| d.bg(rgba(0x8088a545)))
+                    .when(selected == Some(i), |d| d.bg(material::player_focus()))
                     .when(
                         !active && line.start.is_some() && selected != Some(i),
                         |d| d.opacity(0.65),
                     )
                     .when(seek, |d| {
                         d.cursor_pointer()
-                            .hover(|d| d.bg(rgba(0x8088a52a)))
+                            .map(material::player_row)
                             .on_click(move |_, _, cx| {
                                 let _ = target
                                     .update(cx, |this, cx| this.sing_command(Control::Line(i), cx));

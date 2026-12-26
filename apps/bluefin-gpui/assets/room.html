@@ -56,7 +56,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room .deck {bottom:max(9px,env(safe-area-inset-bottom))}
 #bf-room :is(.deck,.head) {left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right))}
 #bf-room aside button {background:#d7e3fb1c;padding:0 13px;border-radius:20px;min-height:42px;display:inline-flex}
-#bf-room aside [data-key=host] {background:#e2e8f5;color:#071828}
+#bf-room aside [data-key=host] {background:var(--bf-player-selection,rgba(128,136,165,.63));color:white}
 #bf-room .head button {padding:0 12px}
 #bf-room .head .picker {display:flex;pointer-events:none;position:relative;min-width:0;align-items:center;padding:0 8px;height:46px}
 #bf-room .head .group:not(.picker) {flex:none}
@@ -104,7 +104,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room #room-lighting [aria-pressed] {gap:5px;flex:1;white-space:nowrap;padding-inline:4px}
 #bf-room #room-lighting .bias {border-top:1px solid #cfdfff36;padding-top:6px;gap:9px}
 #bf-room[data-sing] #room-lighting .bias {display:none}
-#bf-room #room-lighting input[type=range] {accent-color:#d9f6ff;flex:1.4;min-width:44px;width:0;height:38px;margin:0;cursor:pointer;touch-action:none}
+#bf-room #room-lighting input[type=range] {accent-color:var(--bf-player-brand,#8088a5);flex:1.4;min-width:44px;width:0;height:38px;margin:0;cursor:pointer;touch-action:none}
 #bf-room #room-lighting output {min-width:4ch;padding-right:6px;text-align:right;font:600 12px system-ui;font-variant-numeric:tabular-nums}
 #bf-room #room-lighting .fixtures {width:100%;box-sizing:border-box;min-width:0;border:0;border-top:1px solid #ffffff30;padding:6px 0 0;margin:0}
 #bf-room #room-lighting .fixtures .row {display:flex;align-items:center;gap:8px}
@@ -116,7 +116,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room #room-lighting [data-key="bulb-reset"] {font:600 13px system-ui;min-height:34px;width:100%}
 #bf-room #room-lighting label {padding-left:9px;font:600 13px system-ui}
 #bf-room #room-lighting [aria-pressed]::before {content:"";width:6px;height:6px;border-radius:50%;box-shadow:inset 0 0 0 1px currentColor;opacity:.66}
-#bf-room #room-lighting [aria-pressed=true]::before {background:#c3faff;box-shadow:0 0 7px #91e2fb;opacity:1}
+#bf-room #room-lighting [aria-pressed=true]::before {background:white;box-shadow:none;opacity:1}
 #bf-room .room-list button {width:100%;font-size:13px;padding:5px;white-space:normal;line-height:1.25;touch-action:pan-y}
 #bf-room .room-list [aria-pressed=true]::before {content:"✓";font-weight:700}
 #bf-room .deck:has(#room-picture:not([hidden])) {max-width:410px;display:flex}
@@ -129,7 +129,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room[data-tv] .room-list :is([data-key=room-0],[data-key=room-10],[data-key=room-2]) {
   grid-column:1/-1;font-weight:680;font-size:14px;min-height:44px;letter-spacing:.01em;
 }
-#bf-room[data-tv] .room-list :is([data-key=room-0],[data-key=room-10]) {background-color:#b4d7fc19}
+#bf-room[data-tv] .room-list :is([data-key=room-0],[data-key=room-10]) {background-color:#8088a519}
 @media(orientation:landscape) and (max-height:480px){
  #bf-room[data-tv] .room-list {grid-template-columns:repeat(6,minmax(0,1fr));max-height:calc(100dvh - 163px)}
  #bf-room[data-tv] .room-list button {grid-column:span 2}
@@ -165,7 +165,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room #bulb-title::placeholder {color:#fffc}
 #bf-room #bulb-members {max-height:clamp(88px,32dvh,272px);overflow:auto;touch-action:pan-y;overscroll-behavior:contain;margin:6px 0}
 #bf-room #room-lighting #bulb-members label {display:flex;align-items:center;gap:12px;min-height:44px;cursor:pointer;font:500 15px system-ui;touch-action:pan-y;border-bottom:1px solid #ffffff15}
-#bf-room #bulb-members input {flex:none;width:20px;height:20px;margin:0;accent-color:#c9d1fa}
+#bf-room #bulb-members input {flex:none;width:20px;height:20px;margin:0;accent-color:var(--bf-player-brand,#8088a5)}
 #bf-room #room-lighting #bulb-editor button {flex:1;min-height:44px;font:600 14px system-ui;border-radius:24px;background:#ffffff0d}
 #bf-room #room-lighting #bulb-editor [data-key=bulb-save] {background:#ffffff29}
 #bf-room #room-lighting [data-key=bulb-delete] {color:#ffb6a8}
@@ -190,7 +190,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room .room-advanced summary::-webkit-details-marker {display:none}
 #bf-room .room-advanced summary::after {content:"+";font-size:19px;color:#c2cafa}
 #bf-room .room-advanced[open]>summary::after {content:"−"}
-#bf-room .room-advanced summary:focus-visible {outline:2px solid #b5baff;outline-offset:-2px;border-radius:9px;background:#939eff30}
+#bf-room .room-advanced summary:focus-visible {outline:none;border-radius:9px;background:var(--bf-player-selection,rgba(128,136,165,.63));box-shadow:inset 0 0 0 1px var(--bf-player-edge,rgba(167,175,206,.68));color:white}
 #bf-room .advanced-body {padding:0 6px 10px;box-sizing:border-box}
 #bf-room .advanced-body>.row {justify-content:flex-start;gap:2px;flex-wrap:wrap}
 #bf-room .advanced-body .row button,#bf-room .quick-actions button {border-radius:10px;min-height:44px;box-shadow:none}
