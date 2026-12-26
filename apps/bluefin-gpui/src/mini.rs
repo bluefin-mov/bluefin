@@ -149,7 +149,7 @@ impl Bluefin {
                 );
             }
         } else {
-            preview = preview.child(nav_icon(tile.shelf).size(px(27.)).text_color(rgb(SILVER)));
+            preview = preview.child(nav_icon(tile.shelf).size(px(27.)).text_color(rgb(material::PLAYER_INK)));
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -161,7 +161,7 @@ impl Bluefin {
                         .object_fit(ObjectFit::Contain),
                 );
             } else {
-                preview = preview.child(nav_icon(tile.shelf).size(px(27.)).text_color(rgb(SILVER)));
+                preview = preview.child(nav_icon(tile.shelf).size(px(27.)).text_color(rgb(material::PLAYER_INK)));
             }
         }
         let button = |id: &'static str, label: &'static str| {
@@ -174,8 +174,7 @@ impl Bluefin {
                 .justify_center()
                 .items_center()
                 .cursor_pointer()
-                .hover(|d| d.bg(rgba(0xffffff20)))
-                .active(|d| d.bg(rgba(0xffffff36)))
+                .map(material::player_row)
                 .child(label)
         };
         let mut bar = div()
@@ -186,11 +185,11 @@ impl Bluefin {
             .px_2()
             .rounded(px(if self.preferences.glass { 31. } else { 19. }))
             .relative()
-            .when(self.preferences.glass, |d| {
-                d.child(material::navigation(31., SILVER))
-            })
-            .when(!self.preferences.glass, |d| d.bg(rgb(0x142538)))
-            .text_color(rgb(material::PAPER))
+            .child(material::player_panel(
+                if self.preferences.glass { 31. } else { 19. },
+                self.preferences.glass,
+            ))
+            .text_color(rgb(material::PLAYER_INK))
             .child(
                 div()
                     .id("restore")

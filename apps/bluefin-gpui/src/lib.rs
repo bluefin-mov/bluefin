@@ -3562,18 +3562,17 @@ impl Bluefin {
                 .filter(|t| t.source == tile.source && t.parent.as_ref() == Some(parent))
                 .collect();
             if let Some(index) = siblings.iter().position(|t| t.id == tile.id) {
-                let mut chapters = div().flex().flex_wrap().items_center().gap_3();
+                let mut chapters = div().flex().flex_wrap().items_center().gap_3().text_color(rgb(material::PLAYER_INK));
                 if index > 0 {
                     let previous = siblings[index - 1].clone();
                     chapters = chapters.child(
-                        self.button(
+                        material::player_pill(
                             "previous-chapter",
                             if tile.shelf == Shelf::Series {
                                 "‹ Previous episode"
                             } else {
                                 "‹ Previous chapter"
                             },
-                            SILVER,
                         )
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.stop(w);
@@ -3595,14 +3594,13 @@ impl Bluefin {
                 if index + 1 < siblings.len() {
                     let next = siblings[index + 1].clone();
                     chapters = chapters.child(
-                        self.button(
+                        material::player_pill(
                             "next-chapter",
                             if tile.shelf == Shelf::Series {
                                 "Next episode ›"
                             } else {
                                 "Next chapter ›"
                             },
-                            SILVER,
                         )
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.stop(w);

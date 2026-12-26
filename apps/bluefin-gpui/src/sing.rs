@@ -564,7 +564,7 @@ impl Bluefin {
                         d.child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(PERIWINKLE))
+                                .text_color(rgb(material::PLAYER_INK))
                                 .truncate()
                                 .child(text),
                         )
@@ -599,12 +599,9 @@ impl Bluefin {
                 .cursor_pointer()
                 .border_2()
                 .border_color(rgba(0))
-                .bg(rgba(0xa2acb024))
-                .when(selected, |d| d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY)))
-                .when(panel.focus == Some(command), |d| {
-                    d.border_color(rgb(SILVER))
-                })
-                .hover(|d| d.border_color(rgb(PERIWINKLE)))
+                .map(material::player_button)
+                .when(selected, |d| d.bg(material::player_selected()))
+                .when(panel.focus == Some(command), |d| d.bg(material::player_focus()))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.sing_command(command, cx)));
             if i < 2 {
@@ -670,7 +667,7 @@ impl Bluefin {
             .flex_col()
             .relative()
             .bg(rgb(NAVY))
-            .text_color(rgb(SILVER))
+            .text_color(rgb(material::PLAYER_INK))
             .rounded_xl()
             .p_2()
             .gap_2()
@@ -691,7 +688,7 @@ impl Bluefin {
                     div()
                         .text_center()
                         .text_sm()
-                        .text_color(rgb(PERIWINKLE))
+                        .text_color(rgb(material::PLAYER_INK))
                         .child(note.to_owned()),
                 );
             }

@@ -2,13 +2,10 @@
 //! native audio while video and AVKit retain their normal presentation.
 use super::*;
 #[cfg(not(target_os = "tvos"))]
-use crate::{
-    NAVY,
-    material::{LILAC, PAPER},
-};
+use crate::material::{self, PLAYER_INK};
 use gpui::Window;
 #[cfg(not(target_os = "tvos"))]
-use gpui::{FontWeight, div, prelude::*, px, rgb, rgba};
+use gpui::{FontWeight, div, prelude::*, px, rgb};
 
 #[cfg(not(target_os = "tvos"))]
 fn clock(seconds: f64) -> String {
@@ -140,14 +137,14 @@ impl Bluefin {
             .flex_col()
             .size_full()
             .gap_2()
-            .text_color(rgb(PAPER))
+            .text_color(rgb(PLAYER_INK))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
                     .child(
-                        self.button("podcasts-back", "‹ Back", PAPER)
+                        material::player_pill("podcasts-back", "‹ Back")
                             .min_h(px(44.))
                             .on_click(cx.listener(|ui, _, w, cx| {
                                 ui.stop(w);
@@ -222,7 +219,7 @@ impl Bluefin {
                         div()
                             .text_sm()
                             .line_clamp(if short { 1 } else { 2 })
-                            .text_color(rgb(0xbbc7d8))
+                            .text_color(rgb(PLAYER_INK))
                             .child(tile.subtitle.clone()),
                     )
                     .when_some(
@@ -231,7 +228,7 @@ impl Bluefin {
                             d.child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(LILAC))
+                                    .text_color(rgb(PLAYER_INK))
                                     .line_clamp(2)
                                     .child(format),
                             )
@@ -262,7 +259,7 @@ impl Bluefin {
                 }
             );
             page = page.child(
-                self.button("save-episode", "Download episode", PAPER)
+                material::player_pill("save-episode", "Download episode")
                     .on_click(cx.listener(move |_, _, _, _| host::save_media(&url, "", &file))),
             );
         }
@@ -290,7 +287,7 @@ impl Bluefin {
                 } else {
                     "Next chapter"
                 };
-                page = page.child(self.button("next-recording", label, PAPER).on_click(
+                page = page.child(material::player_pill("next-recording", label).on_click(
                     cx.listener(move |ui, _, w, cx| {
                         ui.stop(w);
                         ui.activate(target.clone(), cx);
@@ -312,7 +309,7 @@ impl Bluefin {
             let elapsed = f64::from(shown) * duration;
             let times = div()
                 .text_xs()
-                .text_color(rgb(0xbbc7d8))
+                .text_color(rgb(PLAYER_INK))
                 .flex()
                 .justify_between()
                 .px_3()
@@ -341,14 +338,14 @@ impl Bluefin {
             controls = controls.child(
                 div().id(id).flex_none().flex().justify_center().items_center().cursor_pointer()
                     .size(px(if short {44.} else if delta==0. {60.} else {54.})).rounded_full()
-                    .active(|d|d.opacity(0.72))
-                    .when(delta==0., |d|d.bg(rgb(PAPER))
-                        .child(gpui::svg().size(px(26.)).text_color(rgb(NAVY)).data(if paused{
+                    .map(material::player_button)
+                    .when(delta==0., |d|d.bg(material::player_selected())
+                        .child(gpui::svg().size(px(26.)).text_color(rgb(PLAYER_INK)).data(if paused{
                             br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 4q0-2 2-1l14 8q2 1 0 2L7 21q-2 1-2-1z"/></svg>"#.as_slice()
                         }else{
                             br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="4" y="3" width="6" height="18" rx="2"/><rect x="14" y="3" width="6" height="18" rx="2"/></svg>"#.as_slice()
                         })))
-                    .when(delta!=0., |d|d.bg(rgba(0xd8e6ff15)).text_sm().font_weight(FontWeight::SEMIBOLD).child(label))
+                    .when(delta!=0., |d|d.text_sm().font_weight(FontWeight::SEMIBOLD).child(label))
                     .on_click(cx.listener(move |ui, _, _, cx| {
                         if let Some(instance::Player::Public(p)) = &ui.player {
                             if delta == 0. {
@@ -366,7 +363,7 @@ impl Bluefin {
                 div()
                     .text_xs()
                     .text_center()
-                    .text_color(rgb(0xc1cbda))
+                    .text_color(rgb(PLAYER_INK))
                     .when(tile.plan.get("creditLinks").is_some(), |d| d.h(px(44.)))
                     .when(tile.plan.get("creditLinks").is_none(), |d| d.child(tile.credit.clone())),
             ),

@@ -1,5 +1,6 @@
 #if (os(iOS) || os(tvOS)) && (BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS)
 import AVFoundation
+import SwiftUI
 import XCTest
 #if os(tvOS)
 @testable import BluefinTV
@@ -8,6 +9,62 @@ import XCTest
 #endif
 
 final class RoomVideoConfigurationTests: XCTestCase {
+    @MainActor func testPlaybackGlassContrastOverBlackAndWhiteVideo() async throws {
+        // Sample the same layers used by the transport, including the actual
+        // foreground and focus fill. Keep the sample away from rounded edges.
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let original = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true; original?.makeKey() }
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        for reduced in [false, true] {
+            for white in [false, true] {
+                let sample = ZStack {
+                    (white ? Color.white : Color.black).ignoresSafeArea()
+                    Rectangle().frame(width: 24, height: 24)
+                        .frame(width: 160, height: 64)
+                        .playerFocus(true, quiet: true)
+                        .padding(20).modifier(BluefinPlayerGlass(cornerRadius: 36, opaque: reduced))
+                }
+                .environment(\.colorScheme, .dark)
+                .ignoresSafeArea()
+                let host = UIHostingController(rootView: sample)
+                window.rootViewController = host
+                window.makeKeyAndVisible()
+                host.view.layoutIfNeeded()
+                try await Task.sleep(nanoseconds: 120_000_000)
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = 1
+                let size = host.view.bounds.size
+                let renderer = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 104), format: format)
+                let frame = renderer.image { _ in
+                    host.view.drawHierarchy(in: CGRect(x: 100 - size.width / 2, y: 52 - size.height / 2,
+                                                       width: size.width, height: size.height), afterScreenUpdates: true)
+                }
+                let image = try XCTUnwrap(frame.cgImage)
+                func pixel(_ x: Int) throws -> [Double] {
+                    let ctx = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8,
+                                                      bytesPerRow: 4, space: space,
+                                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                    ctx.draw(image, in: CGRect(x: -CGFloat(x), y: -52, width: 200, height: 104))
+                    let bytes = try XCTUnwrap(ctx.data).assumingMemoryBound(to: UInt8.self)
+                    return (0..<3).map { Double(bytes[$0]) / 255 }
+                }
+                func luminance(_ rgb: [Double]) -> Double {
+                    let values = rgb.map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+                    return 0.2126 * values[0] + 0.7152 * values[1] + 0.0722 * values[2]
+                }
+                let icon = try pixel(100), focus = try pixel(62), panel = try pixel(10)
+                let ratio = (luminance(icon) + 0.05) / (luminance(focus) + 0.05)
+                print("Glass white=\(white) reduced=\(reduced) contrast=\(ratio) fill=\(focus.map { Int(($0 * 255).rounded()) })")
+                XCTAssertGreaterThanOrEqual(ratio, 4.5)
+                XCTAssertGreaterThan(luminance(focus), luminance(panel))
+                XCTAssertLessThan(focus[2] - focus[0], 0.19, "Avoid a saturated blue focus fill")
+                XCTAssertGreaterThan(focus[2] - focus[0], 0.05)
+            }
+        }
+    }
+
     #if os(tvOS)
     func testWatchingDenKeepsAWideViewForExploration() {
         var settings = RoomSettings.watching(kind: 0)

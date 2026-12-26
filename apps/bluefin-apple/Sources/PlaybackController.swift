@@ -1288,6 +1288,7 @@ struct NativeVideoPresentation: UIViewControllerRepresentable {
             guard let presenter = currentPresenter() else { return }
             let controller = AVPlayerViewController()
             controller.player = pending.player
+            controller.view.tintColor = BluefinStyle.uiColor(BluefinStyle.periwinkle)
             controller.modalPresentationStyle = .fullScreen
             controller.delegate = self
             #if os(iOS)

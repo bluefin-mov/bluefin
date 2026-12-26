@@ -18,6 +18,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.graphics.Color
@@ -239,24 +241,29 @@ internal fun openYouTubePage(context: Context, url: String, failed: (String) -> 
         }
     }
     val controls: @Composable () -> Unit = {
-        Text(target.label, style = MaterialTheme.typography.titleLarge)
-        Text(status, modifier = Modifier.semantics { contentDescription = "YouTube playback status" })
-        if (observation.durationSeconds > 0 || observation.positionSeconds > 0) {
-            fun time(seconds: Double): String = (seconds.toLong() / 60).toString() + ":" +
-                String.format(Locale.ROOT, "%02d", seconds.toLong() % 60)
-            Text(time(observation.positionSeconds) + " / " + time(observation.durationSeconds),
-                modifier = Modifier.semantics { contentDescription = "YouTube playback position" })
-        }
-        Button(onClick = {
-            if (current() && observation.ready) {
-                if (target.fresh(System.currentTimeMillis() / 1000)) {
-                    web?.evaluateJavascript("window.bluefinPlay&&window.bluefinPlay()", null)
-                } else { stop(); recheck() }
+        Column(Modifier.background(playerGlassColor(), RoundedCornerShape(24.dp)).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            CompositionLocalProvider(LocalContentColor provides PlayerWhite) {
+                Text(target.label, style = MaterialTheme.typography.titleLarge)
+                Text(status, modifier = Modifier.semantics { contentDescription = "YouTube playback status" })
+                if (observation.durationSeconds > 0 || observation.positionSeconds > 0) {
+                    fun time(seconds: Double): String = (seconds.toLong() / 60).toString() + ":" +
+                        String.format(Locale.ROOT, "%02d", seconds.toLong() % 60)
+                    Text(time(observation.positionSeconds) + " / " + time(observation.durationSeconds),
+                        modifier = Modifier.semantics { contentDescription = "YouTube playback position" })
+                }
+                PlayerMenuButton(onClick = {
+                    if (current() && observation.ready) {
+                        if (target.fresh(System.currentTimeMillis() / 1000)) {
+                            web?.evaluateJavascript("window.bluefinPlay&&window.bluefinPlay()", null)
+                        } else { stop(); recheck() }
+                    }
+                }, enabled = current() && observation.ready) { Text("Play on YouTube") }
+                PlayerMenuButton(onClick = { stop(); recheck() }) { Text("Check selection again") }
+                PlayerMenuButton(onClick = { stop(); openYouTubePage(context, target.watchUrl) { failure = it } }) { Text("Open YouTube") }
+                PlayerMenuButton(onClick = { stop(); done() }) { Text("Close player") }
             }
-        }, enabled = current() && observation.ready) { Text("Play on YouTube") }
-        OutlinedButton(onClick = { stop(); recheck() }) { Text("Check selection again") }
-        TextButton(onClick = { stop(); openYouTubePage(context, target.watchUrl) { failure = it } }) { Text("Open YouTube") }
-        TextButton(onClick = { stop(); done() }) { Text("Close player") }
+        }
     }
     val player: @Composable (Modifier) -> Unit = { modifier ->
         if (web != null && !closed) {

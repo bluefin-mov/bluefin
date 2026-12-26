@@ -45,8 +45,8 @@ fn outputs(_include_route: bool) -> gpui::Div {
     let row = {
         let button = |id: &'static str, path: &str, run: fn()| {
             div().id(id).size(px(44.)).rounded_full().flex().flex_none().items_center()
-                .justify_center().cursor_pointer().hover(|d| d.bg(rgba((PERIWINKLE << 8) | 60)))
-                .child(gpui::svg().text_color(rgb(material::PAPER)).size(px(23.)).data(format!(
+                .justify_center().cursor_pointer().map(material::player_button)
+                .child(gpui::svg().text_color(rgb(material::PLAYER_INK)).size(px(23.)).data(format!(
                     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#
                 ).as_bytes())).on_click(move |_, _, _| run())
         };
@@ -78,13 +78,9 @@ impl Bluefin {
                 .justify_center()
                 .cursor_pointer()
                 .relative()
-                .when(self.preferences.glass, |d| {
-                    d.child(material::navigation(1000., SILVER))
-                })
-                .when(!self.preferences.glass, |d| d.bg(rgba((SILVER << 8) | 26)))
-                .hover(|d| d.bg(rgba(0xffffff1c)))
+                .map(material::player_button)
         };
-        let close = round("back").child(gpui::svg().text_color(rgb(material::PAPER)).size(px(24.)).data(
+        let close = round("back").child(gpui::svg().text_color(rgb(material::PLAYER_INK)).size(px(24.)).data(
             br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 9l7 7 7-7" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
         )).on_click(cx.listener(|this, _, w, cx| {
             this.stop(w);
@@ -109,7 +105,7 @@ impl Bluefin {
             let tracks = round("video-tracks")
                 .role(gpui::Role::Button)
                 .aria_label("Audio & subtitles")
-                .child(gpui::svg().size(px(23.)).text_color(rgb(material::PAPER)).data(
+                .child(gpui::svg().size(px(23.)).text_color(rgb(material::PLAYER_INK)).data(
                     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM6 12h2m4 0h6M6 16h7m3 0h2" stroke="black" stroke-width="1.9" stroke-linecap="round" fill="none"/></svg>"#
                 )).on_click(cx.listener(|ui, _, _, cx| ui.video_tracks(cx)));
             (end.child(tracks), end_width + 44.)
@@ -122,7 +118,7 @@ impl Bluefin {
             d.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(material::LILAC))
+                    .text_color(rgb(material::PLAYER_INK))
                     .truncate()
                     .child(text),
             )
@@ -175,7 +171,7 @@ impl Bluefin {
             .flex()
             .flex_col()
             .items_center()
-            .text_color(rgb(material::PAPER))
+            .text_color(rgb(material::PLAYER_INK))
             .child(header)
             .child(film);
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -213,12 +209,12 @@ impl Bluefin {
                                 .flex_1()
                                 .h(px(4.))
                                 .rounded_full()
-                                .bg(rgba((SILVER << 8) | 55))
+                                .bg(rgba(material::PLAYER_TRACK))
                                 .child(
                                     div()
                                         .h_full()
                                         .rounded_full()
-                                        .bg(rgb(material::LILAC))
+                                        .bg(rgb(PERIWINKLE))
                                         .w(gpui::relative((time / s.duration) as f32)),
                                 ),
                         )
@@ -226,8 +222,8 @@ impl Bluefin {
                 );
                 controls = controls.child(seek("rewind", "−10", -10.));
             }
-            controls = controls.child(round("pause").when(!self.preferences.glass, |d| d.bg(rgb(material::LILAC)).text_color(rgb(NAVY)))
-                .child(gpui::svg().text_color(rgb(if self.preferences.glass { material::PAPER } else { NAVY })).size(px(24.)).data(if paused {
+            controls = controls.child(round("pause")
+                .child(gpui::svg().text_color(rgb(material::PLAYER_INK)).size(px(24.)).data(if paused {
                     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 3v18l15-9Z"/></svg>"#.as_slice()
                 } else {
                     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg>"#.as_slice()
@@ -310,10 +306,8 @@ impl Bluefin {
         };
         row.child(div().id("player-airplay").size(px(44.)).rounded_full()
             .flex_none().flex().items_center().justify_center().cursor_pointer()
-            .relative().when(self.preferences.glass, |d| d.child(material::navigation(1000., SILVER)))
-            .when(!self.preferences.glass, |d| d.bg(rgba((SILVER<<8)|29)))
-            .hover(|d|d.bg(rgba(0xffffff1c)))
-            .child(gpui::svg().text_color(rgb(material::PAPER)).size(px(24.)).data(
+            .relative().map(material::player_button)
+            .child(gpui::svg().text_color(rgb(material::PLAYER_INK)).size(px(24.)).data(
                 br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 16H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-1" stroke="black" stroke-width="1.75" stroke-linecap="round" fill="none"/><path d="M12 12.5l7 8.5H5z" fill="black"/></svg>"#
             )).on_click(cx.listener(|ui,_,_,cx|{
                 if !ui.show_output_picker() {

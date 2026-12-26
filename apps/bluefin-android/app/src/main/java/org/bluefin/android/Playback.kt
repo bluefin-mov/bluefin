@@ -341,7 +341,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
         if (guide.showing || closing || failed.isCompleted || player.mediaItemCount == 0) {
-            Column(Modifier.align(Alignment.TopStart).fillMaxWidth().background(PlayerGlass).padding(14.dp)) {
+            Column(Modifier.align(Alignment.TopStart).fillMaxWidth().background(playerGlassColor()).padding(14.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                     if (library) ItemArtwork(item.copy(artworkSources = listOf(CatalogArtwork(item.seriesId ?: item.id, logo=true))),
                         model,Modifier.widthIn(max=132.dp).heightIn(max=54.dp))
@@ -360,7 +360,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             }
         }
         if (!closing && !exit) Row(Modifier.align(Alignment.BottomEnd).padding(end=20.dp,bottom=if(guide.showing) 112.dp else 28.dp)
-            .horizontalScroll(rememberScrollState()).background(PlayerGlass,RoundedCornerShape(26.dp)),
+            .horizontalScroll(rememberScrollState()).background(playerGlassColor(),RoundedCornerShape(26.dp)),
             horizontalArrangement=Arrangement.spacedBy(10.dp)) {
             if (marker != null) PlayerMenuButton(onClick={ player.seekTo((marker.end-offset).coerceAtLeast(0)) }) { Text(marker.title) }
             guide.next?.let { next ->

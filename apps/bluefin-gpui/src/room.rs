@@ -523,8 +523,7 @@ impl Room {
             .cursor_pointer()
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(material::PAPER))
-            .hover(|d| d.bg(rgba((SILVER << 8) | 40)))
+            .map(material::player_row)
             .child(label)
     }
     pub fn controls(&self, radio: bool, glass: bool, cx: &Context<Bluefin>) -> gpui::Div {
@@ -533,7 +532,7 @@ impl Room {
             row = row.child(
                 Self::step("meters", "Meters")
                     .px_2()
-                    .when(self.meters, |d| d.text_color(rgb(self.color())))
+                    .when(self.meters, |d| d.bg(material::player_selected()))
                     .on_click(cx.listener(|ui, _, _, cx| {
                         ui.room.meters = !ui.room.meters;
                         cx.notify();
@@ -544,7 +543,7 @@ impl Room {
                 row = row.child(
                     Self::step("static", "Hiss")
                         .px_1()
-                        .when(self.hiss, |d| d.text_color(rgb(self.color())))
+                        .when(self.hiss, |d| d.bg(material::player_selected()))
                         .on_click(cx.listener(|ui, _, _, cx| {
                             ui.room.hiss = !ui.room.hiss;
                             cx.notify();
@@ -579,8 +578,7 @@ impl Room {
                 .when(vertical, |d| d.flex_col().py_1())
                 .when(!vertical, |d| d.px_1())
                 .relative()
-                .when(glass, |d| d.child(material::navigation(1000., SILVER)))
-                .when(!glass, |d| d.bg(rgba(0x071828cf)))
+                .child(material::player_panel(1000., glass))
                 .child(
                     Self::step("lights", if self.level == 0 { "On" } else { "Off" }).on_click(
                         cx.listener(|ui, _, _, cx| {
@@ -600,6 +598,8 @@ impl Room {
                 .child(
                     div()
                         .id("hue")
+                        .rounded_full()
+                        .map(material::player_row)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -627,9 +627,7 @@ impl Room {
                 .child(
                     Self::step("auto-white", "Auto")
                         .min_w(px(44.))
-                        .when(self.auto_white, |d| {
-                            d.bg(rgba(0xffffff21)).text_color(rgb(self.color()))
-                        })
+                        .when(self.auto_white, |d| d.bg(material::player_selected()))
                         .on_click(cx.listener(|ui, _, _, cx| {
                             ui.room.adjust(Light::Auto);
                             cx.notify();
@@ -697,10 +695,7 @@ impl Bluefin {
                 .justify_center()
                 .cursor_pointer()
                 .relative()
-                .when(self.preferences.glass, |d| {
-                    d.child(material::navigation(1000., SILVER))
-                })
-                .when(!self.preferences.glass, |d| d.bg(rgba((NAVY << 8) | 166)))
+                .map(material::player_button)
                 .text_lg()
                 .child(label)
         };
@@ -738,7 +733,7 @@ impl Bluefin {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .text_color(rgb(material::LILAC))
+                                .text_color(rgb(material::PLAYER_INK))
                                 .child(text),
                         )
                     }),
@@ -1287,11 +1282,8 @@ impl Bluefin {
                     .rounded_full()
                     .text_sm()
                     .relative()
-                    .when(self.preferences.glass, |d| {
-                        d.child(material::navigation(1000., SILVER))
-                    })
-                    .when(!self.preferences.glass, |d| d.bg(rgba(0x151e2bee)))
-                    .text_color(rgb(if lines { self.room.color() } else { SILVER }))
+                    .map(material::player_button)
+                    .when(lines, |d| d.bg(material::player_selected()))
                     .child(if lines {
                         "Scanlines on"
                     } else {
@@ -1316,11 +1308,8 @@ impl Bluefin {
                     .rounded_full()
                     .text_sm()
                     .relative()
-                    .when(self.preferences.glass, |d| {
-                        d.child(material::navigation(1000., SILVER))
-                    })
-                    .when(!self.preferences.glass, |d| d.bg(rgba(0x151e2bee)))
-                    .text_color(rgb(if curved { self.room.color() } else { SILVER }))
+                    .map(material::player_button)
+                    .when(curved, |d| d.bg(material::player_selected()))
                     .child(if curved { "Curve on" } else { "Curve off" })
                     .on_click(cx.listener(|ui, _, _, cx| {
                         ui.room.curved = !ui.room.curved;
@@ -1340,10 +1329,7 @@ impl Bluefin {
                     .rounded_full()
                     .text_sm()
                     .relative()
-                    .when(self.preferences.glass, |d| {
-                        d.child(material::navigation(1000., SILVER))
-                    })
-                    .when(!self.preferences.glass, |d| d.bg(rgba(0x151e2bee)))
+                    .map(material::player_button)
                     .child("Auto")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.room.manual = false;
@@ -1354,7 +1340,7 @@ impl Bluefin {
             extras = extras.child(
                 div()
                     .text_sm()
-                    .text_color(rgb(SILVER))
+                    .text_color(rgb(material::PLAYER_INK))
                     .child("Swipe to switch views"),
             );
         }
@@ -1377,10 +1363,7 @@ impl Bluefin {
                     .items_center()
                     .rounded_full()
                     .relative()
-                    .when(self.preferences.glass, |d| {
-                        d.child(material::navigation(1000., SILVER))
-                    })
-                    .when(!self.preferences.glass, |d| d.bg(rgb(NAVY)))
+                    .map(material::player_button)
                     .child("Back to TV")
                     .on_click(cx.listener(move |_, _, _, cx| {
                         let _ = video.remove_attribute("data-native-player");
@@ -1393,7 +1376,7 @@ impl Bluefin {
             .flex()
             .flex_col()
             .items_center()
-            .text_color(rgb(material::PAPER))
+            .text_color(rgb(material::PLAYER_INK))
             .relative()
             .child(heading.relative().when(web_set, |d| d.px_2()))
             .child(

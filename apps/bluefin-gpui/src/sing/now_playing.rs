@@ -3,9 +3,7 @@
 use super::*;
 use Button::*;
 
-const PAPER: u32 = 0xd0d5dc;
-const MUTED: u32 = 0x96a1b1;
-const LILAC: u32 = 0xb1baf0;
+use crate::material::PLAYER_INK;
 
 fn wash(angle: f32, a: u32, b: u32) -> gpui::Background {
     linear_gradient(
@@ -75,7 +73,6 @@ impl Music {
             Favorite => self.favorite,
             _ => false,
         };
-        let muted = matches!(kind, Shuffle | Repeat);
         let solid = (kind == Favorite && selected)
             || kind == Play
             || (self.multiple() && matches!(kind, Previous | Next));
@@ -86,13 +83,6 @@ impl Music {
         };
         let label = (kind == Stop).then_some("Stop playback");
         let jump = !self.multiple() && matches!(kind, Previous | Next);
-        let ink = if selected {
-            LILAC
-        } else if muted {
-            MUTED
-        } else {
-            PAPER
-        };
         div()
             .id(("music-control", kind as usize))
             .relative()
@@ -107,27 +97,15 @@ impl Music {
             .when(label.is_some(), |d| d.px_2())
             .border_1()
             .border_color(rgba(0))
-            .when(self.glass && matches!(kind, Collapse | Info), |d| {
-                d.child(crate::material::navigation(1000., PAPER))
-            })
-            .when(!self.glass && matches!(kind, Collapse | Info), |d| {
-                d.bg(rgba(0x081523cc)).border_color(rgba(0xc1d4fe24))
-            })
-            .when(selected && !self.glass, |d| d.bg(rgba(0xb1baf029)))
-            .when(selected && self.glass, |d| {
-                d.child(crate::material::rim(1000., PAPER, true))
-            })
-            .when(self.focus == Some(kind), |d| {
-                d.border_color(rgb(PAPER))
-                    .when(!self.glass, |d| d.bg(rgba(0xb1baf048)))
-            })
-            .text_color(rgb(ink))
             .cursor_pointer()
-            .hover(|d| d.bg(rgba(0xffffff19)))
-            .when(self.glass, |d| {
-                d.active(|d| d.bg(rgba(0xffffff2e)).border_color(rgba(0xffffff9a)))
-            })
-            .child(glyph(path, if jump { dim * 0.68 } else { size }, solid).text_color(rgb(ink)))
+            .when_else(
+                matches!(kind, Collapse | Info | Play | Previous | Next | Shuffle | Repeat),
+                material::player_button,
+                material::player_row,
+            )
+            .when(selected, |d| d.bg(material::player_selected()))
+            .when(self.focus == Some(kind), |d| d.bg(material::player_focus()))
+            .child(glyph(path, if jump { dim * 0.68 } else { size }, solid).text_color(rgb(PLAYER_INK)))
             .when(jump, |d| {
                 d.child(
                     div()
@@ -213,7 +191,7 @@ impl Music {
                     .child(
                         nav_icon(Shelf::Music)
                             .size(px(side * 0.15))
-                            .text_color(rgb(PAPER)),
+                            .text_color(rgb(PLAYER_INK)),
                     ),
             ),
         )
@@ -252,12 +230,12 @@ impl Music {
             .flex_1()
             .h(px(5.))
             .rounded_full()
-            .bg(rgba(0xb5c5e037))
+            .bg(rgba(material::PLAYER_TRACK))
             .child(
                 div()
                     .h_full()
                     .rounded_full()
-                    .bg(rgb(LILAC))
+                    .bg(rgb(PERIWINKLE))
                     .w(gpui::relative(progress)),
             );
         #[cfg(not(target_os = "tvos"))]
@@ -285,7 +263,7 @@ impl Music {
             .flex()
             .items_center()
             .text_sm()
-            .text_color(rgb(MUTED));
+            .text_color(rgba(0xffffffd9));
         if inline {
             return row.gap_2().child(start).child(bar).child(end);
         }
@@ -385,7 +363,7 @@ impl Music {
             .child(self.button(Collapse, small, false, cx))
             .child(
                 div()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgba(0xffffffd9))
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(if large { 15. } else { 12. }))
                     .child("N O W   P L A Y I N G"),
@@ -411,14 +389,8 @@ impl Music {
             .p_1()
             .rounded_full()
             .relative()
-            .when(self.glass, |d| {
-                d.child(crate::material::navigation(1000., PAPER))
-            })
-            .when(!self.glass, |d| {
-                d.border_1()
-                    .border_color(rgba(0xa3b3d433))
-                    .bg(rgba(0x051222cb))
-            })
+            .when(!self.glass, |d| d.border_1().border_color(rgba(0)))
+            .child(material::player_panel(1000., self.glass))
             .child(self.button(Favorite, small, false, cx))
             .child(self.button(Sing, small, false, cx));
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -464,7 +436,7 @@ impl Music {
                     div()
                         .w_full()
                         .truncate()
-                        .text_color(rgb(0x94a0b0))
+                        .text_color(rgba(0xffffffd9))
                         .text_size(px(title * 0.67))
                         .line_height(px(title * 0.86))
                         .font_weight(FontWeight::MEDIUM)
@@ -478,11 +450,11 @@ impl Music {
                     .mt(px(if height >= 760. && !wide { 13. } else { 0. }))
                     .max_w_full()
                     .gap_2()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgba(0xffffffd9))
                     .text_size(px(if large { 17. } else { 13. }))
                     .child(
                         glyph("M3 10v4M7.5 6v12M12 2v20M16.5 7v10M21 9v6", 16., false)
-                            .text_color(rgb(MUTED)),
+                            .text_color(rgba(0xffffffd9)),
                     )
                     .child(div().min_w_0().truncate().child(source)),
             );
@@ -523,9 +495,8 @@ impl Music {
                         .h(px(46.))
                         .px_2()
                         .rounded(px(10.))
-                        .when(current, |row| {
-                            row.bg(rgba(0xb1baf02a)).text_color(rgb(LILAC))
-                        })
+                        .map(material::player_row)
+                        .when(current, |row| row.bg(material::player_selected()))
                         .child(if current {
                             "▶".to_string()
                         } else {
@@ -548,13 +519,10 @@ impl Music {
                 .rounded(px(18.))
                 .p_3()
                 .relative()
-                .when(self.glass, |d| {
-                    d.child(crate::material::navigation(18., PAPER))
-                })
-                .when(!self.glass, |d| d.bg(rgba(0x05122290)))
+                .child(material::player_panel(18., self.glass))
                 .child(queue)
         } else if self.info {
-            div().size(px(side)).p_3().flex_none().rounded(px(18.)).relative().when(self.glass, |d| d.child(crate::material::navigation(18., PAPER))).when(!self.glass, |d| d.bg(rgba(0x05122290)))
+            div().size(px(side)).p_3().flex_none().rounded(px(18.)).relative().child(material::player_panel(18., self.glass))
                 .child(div().id("track-details").size_full().overflow_y_scroll().flex().flex_col()
                     .text_center().gap_2().text_sm()
                     .child(div().font_weight(FontWeight::BOLD).child(tile.source_title.clone()))
@@ -565,8 +533,8 @@ impl Music {
                         d
                     })
                     .when(!tile.credit.is_empty(), |d| d.child(tile.credit.clone()))
-                    .when_some(self.next_title(), |d, next| d.child(div().text_color(rgb(MUTED)).child(format!("Next  ·  {next}"))))
-                    .child(div().text_color(rgb(MUTED)).child("Up and down seek 10 seconds. Space plays or pauses. M shows or hides the player.")))
+                    .when_some(self.next_title(), |d, next| d.child(div().text_color(rgba(0xffffffd9)).child(format!("Next  ·  {next}"))))
+                    .child(div().text_color(rgba(0xffffffd9)).child("Up and down seek 10 seconds. Space plays or pauses. M shows or hides the player.")))
         } else {
             let art = receiver.unwrap_or_else(|| self.cover(tile, side));
             #[cfg(not(target_os = "tvos"))]
@@ -606,7 +574,7 @@ impl Music {
             .flex_col()
             .items_center()
             .p(px(pad))
-            .text_color(rgb(PAPER))
+            .text_color(rgb(PLAYER_INK))
             .relative()
             .when(!moving && backdrop.is_none(), |d| {
                 d.bg(wash(155., 0x293547, 0x101c2b))
@@ -657,7 +625,7 @@ impl Music {
                         div()
                             .truncate()
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgba(0xffffffd9))
                             .child(detail),
                     ),
             )
@@ -671,15 +639,9 @@ impl Music {
             .h(px(62.))
             .px_2()
             .rounded(px(20.))
-            .when(self.glass, |d| {
-                d.child(crate::material::navigation(20., PAPER))
-            })
-            .when(!self.glass, |d| {
-                d.bg(wash(130., 0x26364c, 0x0a192c))
-                    .border_1()
-                    .border_color(rgba(0xa3b3d438))
-            })
-            .text_color(rgb(PAPER))
+            .when(!self.glass, |d| d.border_1().border_color(rgba(0)))
+            .child(material::player_panel(20., self.glass))
+            .text_color(rgb(PLAYER_INK))
             .child(label)
             .when(width >= 560., |d| {
                 d.child(self.button(Previous, 36., false, cx))
@@ -696,12 +658,12 @@ impl Music {
                         .bottom(px(1.))
                         .h(px(2.))
                         .rounded_full()
-                        .bg(rgba(0xffffff17))
+                        .bg(rgba(material::PLAYER_TRACK))
                         .child(
                             div()
                                 .h_full()
                                 .rounded_full()
-                                .bg(rgb(LILAC))
+                                .bg(rgb(PERIWINKLE))
                                 .w(gpui::relative(
                                     (out.status.position / out.status.duration).clamp(0., 1.)
                                         as f32,

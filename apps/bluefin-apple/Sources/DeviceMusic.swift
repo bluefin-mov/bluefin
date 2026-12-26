@@ -975,7 +975,7 @@ private struct DeviceMusicPlayer: View {
             Text(player.item.title).font(.title.bold())
             Text("On this device").font(.title3).foregroundStyle(.secondary)
             Slider(value: Binding(get: { min(duration, player.positionSeconds) }, set: { player.seek(seconds: $0) }), in: 0...duration)
-                .accessibilityLabel("Playback position")
+                .accessibilityLabel("Playback position").tint(BluefinStyle.brand)
             HStack { Text(musicTime(player.positionSeconds)); Spacer(); Text(musicTime(duration)) }
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
             HStack(spacing: 24) {
@@ -986,7 +986,8 @@ private struct DeviceMusicPlayer: View {
                 Button { model.advance(forward: true, store: store) } label: { Image(systemName: "forward.fill").frame(width: 44, height: 44) }
                     .accessibilityLabel("Next track").disabled(model.busy)
                 Spacer()
-            }
+            }.buttonStyle(PlayerButtonStyle()).padding(.horizontal, 10).padding(.vertical, 4)
+                .modifier(BluefinPlayerGlass(cornerRadius: 36))
             HStack {
                 Button { model.cycleRepeat() } label: {
                     Label("Repeat \(model.catalog?.queue.repeatMode ?? "off")",
