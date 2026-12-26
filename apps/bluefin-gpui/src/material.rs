@@ -87,24 +87,55 @@ pub(super) fn navigation(radius: f32, ink: u32) -> gpui::Div {
 // Player controls can cross a white film frame or a dark room. Shade the
 // glass independently of the foreground, including when refraction is off.
 pub(super) const PLAYER_INK: u32 = 0xffffff;
-pub(super) const PLAYER_GLASS: u32 = 0x1c293bd6;
+const PLAYER_GLASS: u32 = 0x11182587;
+const PLAYER_SOLID: u32 = 0x111825ed;
 pub(super) const PLAYER_TRACK: u32 = 0xffffff33;
+
+// The dock's optical layer compresses bright backgrounds. The floating guide
+// sits directly on the decoder instead. Sample a sparse grid under its right
+// edge without reading back a GPU surface or copying a video frame.
+pub(super) fn guide_glass(frame: Option<&RenderImage>, glass: bool) -> gpui::Rgba {
+    if !glass {
+        return rgba(PLAYER_SOLID);
+    }
+    let mut peak = 0u32;
+    if let Some(frame) = frame
+        && let Some(bytes) = frame.as_bytes(0)
+    {
+        let size = frame.size(0);
+        let (w, h) = (size.width.0 as usize, size.height.0 as usize);
+        for y in 1..8 {
+            for x in 4..8 {
+                let i = (h * y / 8 * w + w * x / 8) * 4;
+                if let Some([b, g, r, _]) = bytes.get(i..i + 4) {
+                    peak = peak.max((19 * *b as u32 + 183 * *g as u32 + 54 * *r as u32) >> 8);
+                }
+            }
+        }
+    } else {
+        // Native video elements don't expose CPU pixels.
+        peak = 255;
+    }
+    let highlight = (peak.saturating_sub(205) as f32 / 50.).min(1.);
+    let tint = rgba(PLAYER_GLASS);
+    tint.alpha(tint.a + highlight * 0.085)
+}
 
 fn player_tint(amount: f32) -> gpui::Rgba {
     // Compose both translucent layers into one rounded fill. Rgba::blend
     // interpolates RGB and keeps the base alpha, so account for coverage here.
-    let glass = rgba(PLAYER_GLASS);
+    let glass = rgba(PLAYER_GLASS).alpha(0.68);
     let alpha = amount + glass.a * (1. - amount);
     glass.blend(rgb(PERIWINKLE).alpha(amount / alpha)).alpha(alpha)
 }
 
 pub(super) fn player_focus() -> gpui::Rgba {
-    player_tint(0.62)
+    player_tint(0.44)
 }
 
 // A latched toggle must stay distinct from the current remote target.
 pub(super) fn player_selected() -> gpui::Rgba {
-    player_tint(0.34)
+    player_tint(0.25)
 }
 
 pub(super) fn player_panel(radius: f32, glass: bool) -> gpui::Div {
@@ -117,9 +148,9 @@ pub(super) fn player_panel(radius: f32, glass: bool) -> gpui::Div {
                 .absolute()
                 .inset_0()
                 .rounded(px(radius))
-                .bg(rgba(PLAYER_GLASS))
+                .bg(rgba(if glass { PLAYER_GLASS } else { PLAYER_SOLID }))
                 .border_1()
-                .border_color(rgba((PERIWINKLE << 8) | 74)),
+                .border_color(rgba((PERIWINKLE << 8) | 60)),
         )
 }
 
@@ -134,7 +165,7 @@ pub(super) fn player_row(d: Button) -> Button {
 pub(super) fn player_surface(d: Button) -> Button {
     // An inset rim preserves the measured size and every existing hit target.
     d.bg(rgba(PLAYER_GLASS)).shadow(vec![
-        gpui::BoxShadow::new(px(0.), px(0.), rgba((PERIWINKLE << 8) | 74).into())
+        gpui::BoxShadow::new(px(0.), px(0.), rgba((PERIWINKLE << 8) | 60).into())
             .spread_radius(px(1.))
             .inset(),
     ])
@@ -174,7 +205,17 @@ fn player_text_contrasts_on_bright_and_dark_video() {
     };
     assert_eq!(PLAYER_INK, 0xffffff);
     for frame in [rgb(0), rgb(0xffffff)] {
-        for fill in [rgba(PLAYER_GLASS), player_selected(), player_focus()] {
+        let pixel = if frame.r == 0. { 0 } else { 255 };
+        let video = image_for(image::RgbaImage::from_pixel(
+            32, 24, image::Rgba([pixel, pixel, pixel, 255]),
+        ));
+        let guide = guide_glass(Some(&video), true);
+        if pixel == 0 {
+            assert!((0.50..=0.55).contains(&guide.a));
+        } else {
+            assert_eq!(guide, guide_glass(None, true));
+        }
+        for fill in [guide, guide_glass(None, false), player_selected(), player_focus()] {
             let bg = frame.blend(fill);
             let luminance = 0.2126 * linear(bg.r) + 0.7152 * linear(bg.g) + 0.0722 * linear(bg.b);
             assert!(1.05 / (luminance + 0.05) >= 4.5);

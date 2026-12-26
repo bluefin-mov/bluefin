@@ -346,12 +346,12 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                     if (library) ItemArtwork(item.copy(artworkSources = listOf(CatalogArtwork(item.seriesId ?: item.id, logo=true))),
                         model,Modifier.widthIn(max=132.dp).heightIn(max=54.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(item.name, color=Color.White, style=MaterialTheme.typography.titleMedium, maxLines=2)
-                        if (!library || guide.plan == null || failed.isCompleted || closing || player.mediaItemCount == 0) Text(status,color=Color.LightGray)
+                        Text(item.name, color=Color.White, style=MaterialTheme.typography.titleMedium.copy(shadow=PlayerTextShadow), maxLines=2)
+                        if (!library || guide.plan == null || failed.isCompleted || closing || player.mediaItemCount == 0) Text(status,color=Color.LightGray,style=LocalTextStyle.current.copy(shadow=PlayerTextShadow))
                         else if (player.duration > position && player.isPlaying) {
                             val eta = System.currentTimeMillis() + ((player.duration-position)/player.playbackParameters.speed).toLong()
                             Text("Ends at " + android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(eta)),
-                                color=Color.LightGray,style=MaterialTheme.typography.bodySmall)
+                                color=Color.LightGray,style=MaterialTheme.typography.bodySmall.copy(shadow=PlayerTextShadow))
                         }
                     }
                     if (library && guide.plan != null && !closing && player.mediaItemCount > 0) PlayerMenuButton(onClick={ guide.menu = "More" }) { Text("More") }

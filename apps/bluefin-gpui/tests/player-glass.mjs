@@ -30,7 +30,8 @@ try {
       const s = getComputedStyle(b)
       return [s.color, s.backgroundColor, s.opacity]
     })
-    assert.deepEqual(style,['rgb(255, 255, 255)', 'rgba(128, 136, 165, 0.63)', '1'])
+    assert.deepEqual(style,['rgb(255, 255, 255)', 'rgba(128, 136, 165, 0.43)', '1'])
+    const fills = []
     for (const background of ['black','white']) {
       await page.evaluate(color => document.body.style.background = color, background)
       const bytes = await on.screenshot({animations:'disabled'})
@@ -42,11 +43,15 @@ try {
         ctx.drawImage(image,0,0)
         return [...ctx.getImageData(11, Math.floor(image.height / 2), 1, 1).data].slice(0,3)
       }, bytes.toString('base64'))
+      fills.push(rgb)
       const contrast = 1.05 / (luminance(rgb) + .05)
       console.log(engine, id, background, rgb, contrast.toFixed(2))
       assert(contrast >= 4.5)
       assert(rgb[2] > rgb[0] + 10 && rgb[2] < rgb[0] + 49, 'Expected the muted logo tint')
     }
+    // A nearly opaque panel can pass contrast checks while hiding the movie.
+    const change = fills[1].reduce((sum, c, i) => sum + c - fills[0][i], 0) / 3
+    assert(change > 30, 'Scene should remain visible through the selection')
   }
 } finally {
   await browser.close()

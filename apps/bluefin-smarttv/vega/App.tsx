@@ -495,14 +495,14 @@ export function App({deviceId}: Props) {
         borderColor:focused===label?palette.text:'transparent',backgroundColor:focused===label||first?palette.accent:palette.panel}}>
       <Text style={{color:focused===label||first?'#071828':palette.text,fontWeight:'600',fontSize:22}}>{label}</Text></Pressable>;
   }
-  function playerControl(label: string, action: () => Promise<unknown>) {
+  function playerControl(label: string, action: () => Promise<unknown>, inHeader = false) {
     const selected = focused === label;
     return <Pressable key={label} accessible accessibilityRole="button" accessibilityLabel={label}
       onFocus={() => setFocused(label)} onPress={() => run(action)}
       style={{paddingHorizontal:18,paddingVertical:13,margin:6,borderRadius:24,borderWidth:1,
         borderColor:selected?'rgba(128,136,165,0.78)':'rgba(128,136,165,0.18)',
-        backgroundColor:selected?'#5C667F':playerOpaque?'#1C293B':'rgba(28,41,59,0.84)'}}>
-      <Text style={{color:'#F5F7FC',fontWeight:'600',fontSize:22}}>{label}</Text>
+        backgroundColor:selected?(playerOpaque?'#4F576D':'rgba(128,136,165,0.42)'):inHeader?'transparent':playerOpaque?'#040810':'rgba(4,8,16,0.64)'}}>
+      <Text style={{color:'#FFFFFF',fontWeight:'600',fontSize:22,textShadowColor:'rgba(0,0,0,0.95)',textShadowOffset:{width:0,height:1},textShadowRadius:2}}>{label}</Text>
     </Pressable>;
   }
   function card(item:Item) {
@@ -664,7 +664,7 @@ export function App({deviceId}: Props) {
 
     {playing && !playerExpanded && !deviceConnect && control('Now Playing',async()=>{setPlayerExpanded(true);})}
     {playing && renderedPlayer ? <View accessibilityViewIsModal={playerExpanded} style={playerExpanded?{position:'absolute',top:0,bottom:0,left:0,right:0,zIndex:10,backgroundColor:palette.background,padding:television?24:12}:{position:'absolute',width:1,height:1,opacity:0}}>
-      <View style={{flexDirection:'row',justifyContent:'space-between',backgroundColor:playerOpaque?'#1C293B':'rgba(28,41,59,0.84)',borderRadius:26,padding:6,borderWidth:1,borderColor:'rgba(128,136,165,0.18)'}}>{playerControl('Done',async()=>setPlayerExpanded(false))}<Text style={{color:'#F5F7FC',fontSize:26}}>Now Playing</Text>{playerControl('Stop',stop)}</View>
+      <View style={{flexDirection:'row',justifyContent:'space-between',backgroundColor:playerOpaque?'#040810':'rgba(4,8,16,0.64)',borderRadius:26,padding:6,borderWidth:1,borderColor:'rgba(128,136,165,0.18)'}}>{playerControl('Done',async()=>setPlayerExpanded(false),true)}<Text style={{color:'#FFFFFF',fontSize:26,textShadowColor:'rgba(0,0,0,0.95)',textShadowOffset:{width:0,height:1},textShadowRadius:2}}>Now Playing</Text>{playerControl('Stop',stop,true)}</View>
       <View style={{flex:1}}><KeplerVideoSurfaceView style={{flex:1}} onSurfaceViewCreated={handle=>renderedPlayer.setSurfaceHandle(handle)} onSurfaceViewDestroyed={handle=>renderedPlayer.clearSurfaceHandle(handle)}/>
         {song&&sing&&<ScrollView style={{position:'absolute',top:0,bottom:0,left:0,right:0,backgroundColor:palette.background,padding:28}}>
           {!lyrics?<Text style={{color:palette.text}}>Finding lyrics…</Text>:!lyrics.length?

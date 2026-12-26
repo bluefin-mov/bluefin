@@ -1797,7 +1797,7 @@ private extension RoomPlayer {
                 GeometryReader { geo in
                     let x = geo.size.width * min(1, max(0, position / duration))
                     ZStack(alignment: .leading) {
-                        Capsule().fill(BluefinStyle.deepNavy.opacity(0.78))
+                        Capsule().fill(Color.white.opacity(0.26))
                         Capsule().fill(accent).frame(width: x)
                         Circle().fill(.white).frame(width: 30, height: 30).offset(x: x - 15)
                     }.frame(height: geo.size.height)
@@ -1828,14 +1828,10 @@ private extension RoomPlayer {
             }
         }
         .foregroundStyle(.white)
-        .shadow(color: .black.opacity(0.8), radius: 3, y: 1)
-        // Fade into the picture beyond the identity block. The title and end
-        // time are outside the transport glass, including on narrow phones.
-        .background {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(BluefinStyle.deepNavy.opacity(0.74))
-                .padding(-24).blur(radius: 14).allowsHitTesting(false)
-        }
+        // Let the movie show through the artwork and between lines.
+        // Both shadows follow the glyphs and alpha of the actual logo.
+        .shadow(color: .black.opacity(0.92), radius: 1.5, y: 1)
+        .shadow(color: .black.opacity(0.65), radius: television ? 8 : 4, y: 2)
     }
     var prompts: some View {
         HStack {

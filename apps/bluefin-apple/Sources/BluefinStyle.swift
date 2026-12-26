@@ -214,11 +214,10 @@ struct BluefinGlassSurface: ViewModifier {
 /// Playback can sit on a white video frame even when the app is in dark mode.
 /// Tint only the backdrop so labels, artwork and icons stay independent of it.
 enum PlayerPalette {
-    static let slate = Color(uiColor: BluefinStyle.uiColor(0x1C293B))
-    static let focus = BluefinStyle.brand.opacity(0.63)
-    static let selected = BluefinStyle.brand.opacity(0.33)
+    static let slate = Color(uiColor: BluefinStyle.uiColor(0x111825))
+    static let focus = BluefinStyle.brand.opacity(0.44)
+    static let selected = BluefinStyle.brand.opacity(0.22)
     static let edge = BluefinStyle.brand.opacity(0.9)
-    static let shade = 0.84
 }
 
 struct BluefinPlayerGlass: ViewModifier {
@@ -237,7 +236,7 @@ struct BluefinPlayerGlass: ViewModifier {
                     if !solid {
                         #if !os(visionOS)
                         if #available(iOS 26, tvOS 26, macOS 26, watchOS 26, *) {
-                            Color.clear.glassEffect(.regular.tint(BluefinStyle.brand.opacity(0.18)), in: shape)
+                            Color.clear.glassEffect(.clear, in: shape)
                         } else {
                             shape.fill(.ultraThinMaterial)
                         }
@@ -245,9 +244,12 @@ struct BluefinPlayerGlass: ViewModifier {
                         shape.fill(.ultraThinMaterial)
                         #endif
                     }
-                    shape.fill(PlayerPalette.slate.opacity(solid ? 1 : PlayerPalette.shade))
-                    if !solid {
-                        shape.fill(LinearGradient(colors: [.white.opacity(0.055), .clear, BluefinStyle.deepNavy.opacity(0.12)],
+                    // One smoked layer over clear glass. Stacking another
+                    // regular material here obscures the scene under the menu.
+                    if solid {
+                        shape.fill(PlayerPalette.slate)
+                    } else {
+                        shape.fill(LinearGradient(colors: [Color.black.opacity(0.62), .black.opacity(0.64)],
                                                   startPoint: .topLeading, endPoint: .bottomTrailing))
                     }
                 }.allowsHitTesting(false)
