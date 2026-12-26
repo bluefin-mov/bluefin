@@ -172,6 +172,18 @@ import Network
     var onNext: (() -> Void)? { didSet { MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = onNext != nil } }
     var onPrevious: (() -> Void)? { didSet { MPRemoteCommandCenter.shared().previousTrackCommand.isEnabled = onPrevious != nil } }
     var onFinish: (() -> Void)?
+    var onEpisode: ((MediaItem, Bool) -> Void)?
+    var onRecovery: ((Int64) -> Void)?
+    @Published var followingEpisode: MediaItem?
+    @Published var recoveringVideo = false
+    var remux: LocalVideoSession?
+    let fileName: String?
+    let conversionReasons: String?
+    var videoAccount: AccountSession? { accountSession }
+    private var episodeRequest: Task<Void, Never>?
+    private var monitor: Task<Void, Never>?
+    private var waitPolicy = PlaybackWaitPolicy()
+    private var attemptedRecovery = false
     var onReplay: (() -> Void)?
     var onFavorite: (() -> Void)? { didSet { MPRemoteCommandCenter.shared().likeCommand.isEnabled = onFavorite != nil } }
     var onSeekOutsideWindow: ((Int64) -> Void)?
@@ -205,7 +217,11 @@ import Network
     var isLibraryPlayback: Bool { accountSession != nil }
     var freeLibraryItem: FreeLibraryItem?
     var publicLiveContext: PublicLivePlaybackContext?
-    private var currentNativeItem: AVPlayerItem?
+    private var currentNativeItem: AVPlayerItem? {
+        didSet { seekRevision &+= 1; seekTarget = nil }
+    }
+    private var seekRevision: UInt = 0
+    @Published private(set) var seekTarget: Double?
     private var currentItemObserver: NSKeyValueObservation?
     private var durationObserver: NSKeyValueObservation?
     private var candidateGeneration = 0
@@ -276,7 +292,9 @@ import Network
          limitedNetwork: Bool = false) throws {
         try NativeRoomLoadScope.claim?.validate(item)
         self.item = item
-        if session == nil { skipSegments = MediaSkipSegment.chapterMarkers(for: item) }
+        fileName = plan?.fileName
+        conversionReasons = plan?.conversionReasons
+        skipSegments = MediaSkipSegment.chapterMarkers(for: item)
         accountSession = session
         self.isSharedSong = isSharedSong
         isFavorite = item.UserData?.IsFavorite == true
@@ -293,6 +311,9 @@ import Network
         // No custom AVFoundation keys or third-party software decoder are used.
         let native = nativeAsset.map { AVPlayerItem(asset: $0) } ?? AVPlayerItem(url: url)
         if isSharedSong { native.preferredForwardBufferDuration = 6 }
+        if plan != nil, item.Type != "Audio", item.Type != "TvChannel" {
+            native.preferredForwardBufferDuration = 30
+        }
         if limitedNetwork && item.Type != "Audio" {
             native.preferredForwardBufferDuration = 5
             native.preferredPeakBitRate = 900_000
@@ -363,7 +384,7 @@ import Network
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
-                guard let self, self.started, !self.stopped, self.player.currentItem === self.currentNativeItem else { return }
+                guard let self, self.started, !self.stopped, self.seekTarget == nil, self.player.currentItem === self.currentNativeItem else { return }
                 // Read the native current time after ownership reconciliation. The
                 // callback's captured time can belong to the preceding queue item.
                 self.updateSkipSegment()
@@ -471,6 +492,7 @@ import Network
                 guard let self, !self.stopped, self.currentNativeItem === playerItem, self.player.currentItem === playerItem else { return }
                 self.isPlaying = self.item.Type == "Audio" ? self.player.rate > 0 : self.player.timeControlStatus == .playing
                 if playerItem.status == .failed {
+                    if self.recoverVideo() { return }
                     var message = self.isSharedSong ? "This shared song is no longer available."
                         : Self.streamFailureMessage(for: playerItem)
                     if let proxyId = self.proxyId, !self.isSharedSong {
@@ -514,6 +536,17 @@ import Network
     func loadSkipSegments(for session: AccountSession) {
         guard item.Type != "Audio", item.Type != "TvChannel" else { return }
         let itemID = item.Id
+        if let series = item.SeriesId, item.Type == "Episode" {
+            episodeRequest?.cancel()
+            episodeRequest = Task { [weak self] in
+                let page: ItemPage? = try? await RustBridge.call("seriesEpisodes", session: session,
+                    fields: ["seriesId": series, "startItemId": itemID, "limit": 2, "playerPage": true])
+                guard let self, !self.stopped, !Task.isCancelled, let page,
+                      let next = PlayerEpisodes.next(after: self.item, in: page.Items) else { return }
+                self.followingEpisode = next
+                self.onNext = { [weak self] in self?.onEpisode?(next, false) }
+            }
+        }
         segmentRequest?.cancel()
         segmentRequest = Task { [weak self] in
             struct Page: Decodable, Sendable { let Items: [MediaSkipSegment] }
@@ -525,26 +558,26 @@ import Network
 
     func setSkipSegments(_ segments: [MediaSkipSegment]) {
         guard !stopped else { return }
-        skipSegments = MediaSkipSegment.admitted(segments, for: item)
+        let supplied = MediaSkipSegment.admitted(segments, for: item)
+        skipSegments = supplied.isEmpty ? MediaSkipSegment.chapterMarkers(for: item) : supplied
         updateSkipSegment()
     }
 
     private func updateSkipSegment() {
         guard !skipSegments.isEmpty || activeSkipSegment != nil else { return }
         let position = ticks
-        let active = initialSeekDone ? skipSegments.first { $0.contains(position) } : nil
+        let active = initialSeekDone && seekTarget == nil ? skipSegments.first { $0.contains(position) } : nil
         if activeSkipSegment != active { activeSkipSegment = active }
     }
 
     func skip(_ segment: MediaSkipSegment) {
         guard !stopped, initialSeekDone, activeSkipSegment == segment, segment.contains(ticks) else { return }
-        activeSkipSegment = nil
         jumpToEnd(of: segment)
     }
 
     func jumpToEnd(of segment: MediaSkipSegment) {
         guard !stopped, initialSeekDone, skipSegments.contains(segment) else { return }
-        seek(seconds: Double(segment.end) / 10_000_000, exact: true)
+        seek(seconds: Double(segment.end) / 10_000_000)
     }
 
     private func refreshArtwork() {
@@ -784,7 +817,49 @@ import Network
         guard item.Type != "Audio", !stopped else { return }
         immediateVideoPresentation = false
         videoPresentationReady = true
+        if monitor == nil, accountSession != nil, item.Type != "TvChannel" {
+            monitor = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(nanoseconds: 500_000_000) } catch { return }
+                    guard let self, !self.stopped else { return }
+                    self.checkVideoProgress()
+                }
+            }
+        }
         startPresentedVideoIfReady()
+    }
+
+    private func checkVideoProgress() {
+        guard let native = currentNativeItem, player.currentItem === native, !recoveringVideo else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let waiting = roomControlID == nil && failure == nil &&
+            (initialSeekDone ? player.timeControlStatus == .waitingToPlayAtSpecifiedRate : videoAutoplayPending)
+        let position = player.currentTime().seconds
+        let buffered = native.loadedTimeRanges.map { $0.timeRangeValue }
+            .first { $0.containsTime(player.currentTime()) }.map { $0.end.seconds - position } ?? 0
+        switch waitPolicy.poll(waiting: waiting, at: now, position: position, buffered: buffered) {
+        case .wait: break
+        case .start:
+            if initialSeekDone && native.status == .readyToPlay && player.rate > 0 {
+                player.playImmediately(atRate: presentationRate)
+            }
+        case .recover:
+            if !recoverVideo() {
+                player.pause()
+                failure = "Playback stopped receiving data. Check the library connection or choose a lower quality."
+            }
+        }
+    }
+
+    @discardableResult private func recoverVideo() -> Bool {
+        guard let onRecovery, !attemptedRecovery, !stopped, roomControlID == nil,
+              videoPresentationReady, item.Type != "Audio", item.Type != "TvChannel",
+              videoAutoplayPending || player.timeControlStatus != .paused || player.currentItem?.status == .failed
+        else { return false }
+        attemptedRecovery = true
+        recoveringVideo = true
+        onRecovery(initialSeekDone ? ticks : initialTicks + timelineOffsetTicks)
+        return true
     }
 
     private func startPresentedVideoIfReady() {
@@ -836,8 +911,8 @@ import Network
             player.rate = presentationRate
         }
     }
-    func seek(seconds: Double, exact: Bool = false) {
-        guard seconds.isFinite, seconds >= 0 else { return }
+    func seek(seconds: Double) {
+        guard !stopped, seconds.isFinite, seconds >= 0, seconds < Double(Int64.max) / 10_000_000 else { return }
         var target = seconds
         if isSharedSong {
             guard let sharedSongDuration else { return }
@@ -853,12 +928,18 @@ import Network
             guard seconds <= Double(Int64.max / 10_000_000) else { return }
             onSeekOutsideWindow?(Int64(seconds * 10_000_000))
         } else {
-            let native = player.currentItem
-            let tolerance: CMTime = exact || item.Type == "Audio" ? .zero : .positiveInfinity
+            guard let native = player.currentItem else { return }
+            // A late completion must never republish an old marker or playhead.
+            seekRevision &+= 1
+            let revision = seekRevision
+            seekTarget = target
+            activeSkipSegment = nil
             player.seek(to: CMTime(seconds: target - offset, preferredTimescale: 10_000_000),
-                        toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self, weak native] finished in
+                        toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak native] _ in
                 Task { @MainActor [weak self, weak native] in
-                    guard let self, finished, !self.stopped, self.player.currentItem === native else { return }
+                    guard let self, self.seekRevision == revision, !self.stopped else { return }
+                    self.seekTarget = nil
+                    guard let native, self.player.currentItem === native else { return }
                     // Publish the completed seek so a paused TimelineView re-samples the native clock.
                     self.positionSeconds = self.lyricPositionSeconds
                     self.updateSkipSegment()
@@ -942,6 +1023,8 @@ import Network
         controlObserver?.invalidate()
         artworkTask?.cancel()
         segmentRequest?.cancel()
+        episodeRequest?.cancel()
+        monitor?.cancel()
         activeSkipSegment = nil
         for observer in audioObservers { NotificationCenter.default.removeObserver(observer) }
         audioObservers.removeAll()
@@ -953,7 +1036,10 @@ import Network
         let preparation = preparationTail, retirement = retirement
         let queued = nextPrepared
         nextPrepared = nil
+        let remux = self.remux
+        self.remux = nil
         let task = Task {
+            await remux?.shutdown()
             await preparation?.value
             var cleanupError: Error? = self.candidateCleanupFailed ? BluefinError.message("Prefetched stream cleanup could not be confirmed.") : nil
             do { try await retirement?.value } catch { cleanupError = error }
@@ -1517,9 +1603,9 @@ struct PlaybackScreen: View {
                 VideoOptionsView(chapters: playback.item.Chapters ?? [], source: playback.source,
                     selection: playback.videoSelection, isRenegotiating: store.startingPlayback || store.preview,
                     supportedRates: playback.supportedPresentationRates, presentationRate: playback.presentationRate,
-                    nextEpisodeTitle: nil, onSeek: { playback.seek(seconds: $0); optionsVisible = false },
+                    nextEpisodeTitle: playback.followingEpisode?.title, onSeek: { playback.seek(seconds: $0); optionsVisible = false },
                     onRenegotiate: { selection in playback.onVideoOptions?(selection); optionsVisible = false },
-                    onPresentationRate: { playback.setPresentationRate($0) }, onNextEpisode: {},
+                    onPresentationRate: { playback.setPresentationRate($0) }, onNextEpisode: { optionsVisible = false; playback.nextTrack() },
                     assistanceItem: playback.item, assistanceContext: playback.assistanceContext(in: store),
                     watchedPlayback: playback.watchedPlayback)
                 .toolbar { ToolbarItem(placement: .primaryAction) { Button("Done") { optionsVisible = false } } }

@@ -66,6 +66,8 @@ def main():
     parser.add_argument("app", type=Path)
     parser.add_argument("--recover-wireless", action="store_true",
                         help="Allow one refresh of this login's Apple pairing service if discovery is stale")
+    parser.add_argument("--signing-project", type=Path, help="Xcode project for development profile renewal")
+    parser.add_argument("--signing-scheme", help="Development signing scheme, if different from the app name")
     args = parser.parse_args()
     app = args.app.resolve(strict=True)
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
@@ -94,9 +96,11 @@ def main():
     # package is transferred. A failed install is never replayed automatically.
     subprocess.run([*tool, "device", "info", "lockState", "--device", str(args.device),
                     "--timeout", "30"], check=True, stdout=subprocess.DEVNULL, timeout=50)
-    print(f"Installing {info['CFBundleIdentifier']} build {info['CFBundleVersion']} on {platform}", flush=True)
-    subprocess.run([*tool, "device", "install", "app", "--device", str(args.device),
-                    "--timeout", "210", app], check=True)
+    from device_profiles import renewed
+    with renewed(app, device, args.signing_project, args.signing_scheme) as signed:
+        print(f"Installing {info['CFBundleIdentifier']} build {info['CFBundleVersion']} on {platform}", flush=True)
+        subprocess.run([*tool, "device", "install", "app", "--device", str(args.device),
+                        "--timeout", "210", signed], check=True)
 
 
 if __name__ == "__main__":

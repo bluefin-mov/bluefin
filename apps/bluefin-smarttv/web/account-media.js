@@ -29,7 +29,7 @@ function create({engine,account,element,ended,failed}){
     const value=await owner.api.webTVAccountStream(owner.account.handle,resource(owner.root,path),range);
     if(!live(owner)){value.cancel();value.free();throw Error('Playback was cancelled.');}
     const head=JSON.parse(value.head());
-    if(![200,206].includes(head.status)||!Array.isArray(head.headers)){value.cancel();value.free();throw Error('The captured library refused this media resource.');}
+    if(![200,206].includes(head.status)||!Array.isArray(head.headers)){value.cancel();value.free();throw Object.assign(Error('The captured library refused this media resource.'),{status:head.status});}
     return {value,head};
   }
   async function read(owner,path,limit,signal,range){
@@ -83,9 +83,9 @@ function create({engine,account,element,ended,failed}){
           if(!this.finish())return;
           this.stats.loaded=this.stats.total=bytes.length;this.stats.loading.first=this.stats.loading.end=performance.now();
           callbacks.onSuccess({url:new URL(context.url,owner.root).href,data,code:200},this.stats,context,null);
-        }).catch(()=>{
+        }).catch(error=>{
           if(!this.finish()||!live(owner)||this.stats.aborted)return;
-          this.stats.loading.end=performance.now();callbacks.onError({code:0,text:'The PQ media request failed.'},context,null,this.stats);
+          this.stats.loading.end=performance.now();callbacks.onError({code:Number(error?.status)||0,text:'The PQ media request failed.'},context,null,this.stats);
         });
       }
     }
@@ -94,8 +94,24 @@ function create({engine,account,element,ended,failed}){
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(Error('The TV decoder did not finish preparation.')),30000);
       const cancel=()=>{clearTimeout(timer);reject(Error('Playback was cancelled.'));};owner.cancels.add(cancel);
-      player.on(Hls.Events.ERROR,(_event,data)=>{if(data.fatal){cancel();fault(owner,Error('The TV could not decode this library stream.'));}});
-      player.on(Hls.Events.MANIFEST_PARSED,()=>{clearTimeout(timer);owner.cancels.delete(cancel);resolve();});
+      let prepared=false, retried=false, recovered=false;
+      player.on(Hls.Events.ERROR,(_event,data)=>{
+        if(!data.fatal || !live(owner))return;
+        // Keep the captured session and decoder position. A revoked grant,
+        // malformed route or failed preparation must never trigger a replay.
+        const status=Number(data.response?.code);
+        const transient=(status>=500 && status<600) || /LoadTimeOut$/i.test(data.details||'');
+        try{
+          if(prepared && !retried && transient && data.type==='networkError'){
+            retried=true;player.startLoad(element.currentTime);return;
+          }
+          if(prepared && !recovered && data.type==='mediaError'){
+            recovered=true;player.recoverMediaError();return;
+          }
+        }catch{/* Tear down the captured session on decoder failure. */}
+        cancel();fault(owner,Error('The TV could not decode this library stream.'));
+      });
+      player.on(Hls.Events.MANIFEST_PARSED,()=>{prepared=true;clearTimeout(timer);owner.cancels.delete(cancel);resolve();});
       player.attachMedia(element);player.loadSource(owner.root);
     });
   }

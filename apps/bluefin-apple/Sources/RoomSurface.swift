@@ -154,6 +154,7 @@ struct RoomSurface: UIViewRepresentable {
     let tap: (Bool) -> Void
     let press: (UIPress.PressType, Bool, Bool) -> Void
     let capture: Bool
+    var seeking: () -> Bool = { false }
 
     func makeUIView(context: Context) -> Screen { Screen(self) }
     func updateUIView(_ screen: Screen, context: Context) {
@@ -310,11 +311,12 @@ struct RoomSurface: UIViewRepresentable {
             failures = 0
             currentKind = -1
         }
+        var hasPresentedFrame: Bool { status == true && size.0 > 0 }
         private func report(_ ok: Bool) {
             if status != ok { status = ok; owner.ready(ok) }
         }
         @objc private func displayFrame(_ link: CADisplayLink) {
-            guard !busy, window != nil, bounds.width > 0, bounds.height > 0,
+            guard !busy, !owner.seeking(), window != nil, bounds.width > 0, bounds.height > 0,
                   UIApplication.shared.applicationState == .active,
                   let native = owner.player.currentItem else { return }
             if item !== native {
@@ -334,8 +336,11 @@ struct RoomSurface: UIViewRepresentable {
             }
             guard let output else { return }
             let time = output.itemTime(forHostTime: link.targetTimestamp)
-            let buffer = output.hasNewPixelBuffer(forItemTime: time) ?
-                output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) : nil
+            var presented = CMTime.invalid
+            var buffer = output.hasNewPixelBuffer(forItemTime: time) ?
+                output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &presented) : nil
+            // Keep the previous texture while the decoder flushes pre-seek frames.
+            if presented.isNumeric && abs(presented.seconds - time.seconds) > 0.25 { buffer = nil }
             if let buffer {
                 size = (UInt32(CVPixelBufferGetWidth(buffer)), UInt32(CVPixelBufferGetHeight(buffer)))
                 displaySize = CVImageBufferGetDisplaySize(buffer)

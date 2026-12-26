@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
+    bluefin_universal::prefer_hybrid_https();
     let options = eframe::NativeOptions {
         renderer: if std::env::args().any(|a| a == "--wgpu") {
             eframe::Renderer::Wgpu

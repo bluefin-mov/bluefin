@@ -1,9 +1,13 @@
 name: Bluefin
+packages:
+  AetherEngine:
+    url: https://github.com/RadicalMuffinMan/AetherEngine
+    revision: 22179bb90bb688c704a1a4c72c2eadb893779785
 options:
   createIntermediateGroups: true
   deploymentTarget:
-    iOS: "15.0"
-    tvOS: "15.0"
+    iOS: "18.0"
+    tvOS: "18.0"
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -38,6 +42,7 @@ targets:
         outputFileLists:
           - "$(BLUEFIN_LEGAL_FILELIST_DIR)/$(PLATFORM_NAME).outputs.xcfilelist"
     dependencies:
+      - package: AetherEngine
       - sdk: WebKit.framework
       - target: BluefinWatch
         embed: true
@@ -48,6 +53,9 @@ targets:
     sources:
       - path: Widgets/WidgetRoute.swift
       - path: Watch/WatchAPI.swift
+      - path: PlaybackLicenses
+        type: folder
+        buildPhase: resources
       - path: Sources
         excludes: ["Integrations/Templates/**"]
       - path: GPUIWeb
@@ -148,6 +156,7 @@ targets:
     type: application
     platform: tvOS
     dependencies:
+      - package: AetherEngine
       - target: BluefinTopShelf
         embed: true
     sources:
@@ -155,6 +164,9 @@ targets:
       - path: GPUIWeb/dist
         optional: true
         includes: ["furnishings.bin", "fixtures.bin", "radiance-*.webp", "heritage.bin", "lunar.bin", "moon-print.webp", "parlor-360.webp", "loft-360.webp", "cinema-360.webp", "auditorium-360.webp", "oled-360.webp", "coast.webp", "waterfront.webp", "textiles.webp", "still-life.webp", "seat-*.webp", "upright-*.webp"]
+        buildPhase: resources
+      - path: PlaybackLicenses
+        type: folder
         buildPhase: resources
       - path: Sources
         excludes: ["Integrations/Templates/**"]

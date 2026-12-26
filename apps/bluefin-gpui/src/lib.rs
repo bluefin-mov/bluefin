@@ -44,6 +44,7 @@ mod sports;
 #[cfg(target_family = "wasm")]
 mod turntable;
 mod video;
+mod video_guide;
 mod youtube;
 use guide::Guide;
 mod cinema;
@@ -219,6 +220,7 @@ struct Bluefin {
     shelves: shelves::Layout,
     #[cfg(not(target_family = "wasm"))]
     tuning: Option<instance::Job<Tile>>,
+    video_guide: video_guide::Guide,
     downloads: availability::Downloads,
     rail_focus: Option<surface::Target>,
     feature_choice: usize,
@@ -375,6 +377,7 @@ impl Bluefin {
             shelves: shelves::Layout::load(),
             #[cfg(not(target_family = "wasm"))]
             tuning: None,
+            video_guide: Default::default(),
             downloads: Default::default(),
             rail_focus: None,
             preferred_column: 0,
@@ -678,6 +681,7 @@ impl Bluefin {
         }
     }
     fn stop(&mut self, w: &mut Window) {
+        self.video_guide.clear(w);
         self.slide = Default::default();
         self.pull = Default::default();
         #[cfg(target_family = "wasm")]
@@ -3423,7 +3427,7 @@ impl Bluefin {
         }
     }
 
-    fn playback(&mut self, w: &mut Window, moving: bool, cx: &mut Context<Self>) -> gpui::Div {
+    fn playback_surface(&mut self, w: &mut Window, moving: bool, cx: &mut Context<Self>) -> gpui::Div {
         if !self.direct_playback() {
             self.room.refresh_light(cx);
         }
@@ -4081,6 +4085,8 @@ mod television;
 
 #[cfg(not(target_os = "tvos"))]
 pub fn run() {
+    #[cfg(not(target_family = "wasm"))]
+    bluefin_universal::prefer_hybrid_https();
     #[cfg(not(target_family = "wasm"))]
     announce_device();
     #[cfg(target_family = "wasm")]

@@ -37,7 +37,9 @@ struct TVTopShelfSync: View {
     static func candidates(_ home: HomePage) -> [(MediaItem, String)] {
         var seen = Set<String>()
         var result: [(MediaItem, String)] = []
-        for (list, context) in [(home.resume, "Continue watching"), (home.nextUp, "Up next"), (home.latest, "Recently added")] {
+        let sources = [(home.resume, "Continue watching"), (home.nextUp, "Up next"), (home.latest, "Recently added")]
+            + home.recommendations.prefix(5).map { ($0.items, "Recommended") }
+        for (list, context) in sources {
             for item in list where ["Movie", "Episode", "Series", "Video"].contains(item.Type ?? "") {
                 guard seen.insert(MediaItem.identityKey(item.SeriesId ?? item.Id)).inserted else { continue }
                 result.append((item, context))
@@ -46,20 +48,26 @@ struct TVTopShelfSync: View {
         return result
     }
 
-    private static func widescreen(_ image: UIImage) -> Data? {
-        guard image.size.height > 0, image.size.width / image.size.height > 1.22 else { return nil }
+    static func widescreen(_ image: UIImage) -> Data? {
+        guard image.size.height > 0, image.size.width > 0 else { return nil }
         #if BLUEFIN_SHELF_KEYCHAIN
         let width: CGFloat = 1152
         #else
         let width: CGFloat = 1920
         #endif
         let size = CGSize(width: width, height: width * 9 / 16)
-        let scale = max(width / image.size.width, size.height / image.size.height)
+        let wide = image.size.width / image.size.height > 1.22
+        let scale = wide ? max(width / image.size.width, size.height / image.size.height)
+                         : min(width / image.size.width, size.height / image.size.height)
         let w = image.size.width * scale, h = image.size.height * scale
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
         let result = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            if !wide {
+                UIColor(red: 0.045, green: 0.09, blue: 0.16, alpha: 1).setFill()
+                UIRectFill(CGRect(origin: .zero, size: size))
+            }
             image.draw(in: CGRect(x: (width-w)/2, y: (size.height-h)/2, width: w, height: h))
         }
         #if BLUEFIN_SHELF_KEYCHAIN
@@ -146,7 +154,12 @@ struct TVTopShelfSync: View {
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             for (title, context) in titles.prefix(18) where seen.insert(title.Id).inserted {
-                guard let image = await Artwork.nativeImage(for: title, session: session, backdrop: true, thumbnailWidth: 1920) else { continue }
+                var artwork = await Artwork.nativeImage(for: title, session: session, backdrop: true, thumbnailWidth: 1920)
+                try Task.checkCancellation()
+                if artwork == nil && title.ImageTags?["Primary"] != nil {
+                    artwork = await Artwork.nativeImage(for: title, session: session, thumbnailWidth: 640)
+                }
+                guard let image = artwork else { continue }
                 try Task.checkCancellation()
                 guard account == store.accountContext else { return }
                 let jpeg = Self.widescreen(image)
@@ -161,14 +174,31 @@ struct TVTopShelfSync: View {
             try Task.checkCancellation()
             guard account == store.accountContext, !cards.isEmpty else { return }
             let previous = TopShelfSnapshot.read(now: .distantPast)
-            var snapshot = TopShelfSnapshot(generation: generation, expires: .now.addingTimeInterval(7 * 86400), cards: cards)
+            var snapshot = TopShelfSnapshot(generation: generation, expires: .now.addingTimeInterval(7 * 86400), cards: cards, videoPreviews: libraryClips)
             #if BLUEFIN_SHELF_KEYCHAIN
             snapshot.bank = previous?.bank != true
             #endif
+            snapshot.libraryIdentity = OfflineLibrary.identity(session)
+            if previous?.libraryIdentity == snapshot.libraryIdentity {
+                snapshot.previousGeneration = previous?.generation
+            }
             try snapshot.publish()
             published = true
+            #if DEBUG && BLUEFIN_SHELF_KEYCHAIN
+            if ProcessInfo.processInfo.arguments.contains("--bluefin-library-check") {
+                let copy = TopShelfSnapshot.read()
+                let ready = copy?.generation == generation && copy?.cards.allSatisfy { card in
+                    guard let data = copy?.sharedImage(for: card), UIImage(data: data) != nil,
+                          let url = copy?.launchURL(for: card) else { return false }
+                    return TopShelfSnapshot.itemID(for: url) == card.id
+                } == true
+                let result = "Bluefin shelf check: shared artwork and actions ready=\(ready), cards=\(cards.count)\n"
+                try? FileHandle.standardOutput.write(contentsOf: Data(result.utf8))
+            }
+            #endif
             TVTopShelfContentProvider.topShelfContentDidChange()
-            if let old = previous?.folder { try? FileManager.default.removeItem(at: old) }
+            snapshot.pruneArtwork()
+            guard libraryClips else { return }
             // Publish stills immediately. Video preparation is opportunistic, serial,
             // and never delays a library action or replaces a working still on failure.
             for index in cards.indices {
@@ -185,7 +215,12 @@ struct TVTopShelfSync: View {
                 } catch { try? FileManager.default.removeItem(at: file) }
             }
         } catch {
-            return
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--bluefin-library-check") && !Task.isCancelled {
+                let result = "Bluefin shelf check: publish failed, code=\((error as NSError).code)\n"
+                try? FileHandle.standardOutput.write(contentsOf: Data(result.utf8))
+            }
+            #endif
         }
     }
 }

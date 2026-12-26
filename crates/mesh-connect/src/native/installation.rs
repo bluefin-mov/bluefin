@@ -308,6 +308,7 @@ pub(super) async fn acquire(
             return Err(Error::TooLarge);
         }
         let builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .crypto_provider(Arc::new(super::tls::web_provider()))
             .clear_address_lookup()
             .clear_relay_transports()
             .secret_key(routing_key)

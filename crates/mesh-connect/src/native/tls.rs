@@ -23,6 +23,31 @@ pub(crate) const EXPORTER_LABEL: &[u8] = b"mesh-connect/device-binding/v1";
 const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
 const MAX_CERTIFICATE: usize = 16 * 1024;
 
+// Public origins and the outer Iroh transport must also work with conventional
+// certificates and unupgraded hosts. Only the inner Connect channel is strict.
+pub(super) fn web_provider() -> CryptoProvider {
+    let mut p = rustls::crypto::ring::default_provider();
+    let hybrid = rustls_provider_rustcrypto_pq::provider()
+        .kx_groups
+        .into_iter()
+        .find(|group| group.name() == NamedGroup::X25519MLKEM768)
+        .expect("the pinned provider must include X25519MLKEM768");
+    p.kx_groups.retain(|g| g.name() != hybrid.name());
+    p.kx_groups.insert(0, hybrid);
+    p
+}
+
+/// Install at native application startup, before building a reqwest client.
+/// A host's existing global provider remains under its control.
+pub fn prefer_hybrid_https() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if CryptoProvider::get_default().is_none() {
+            let _ = web_provider().install_default();
+        }
+    });
+}
+
 pub(crate) fn provider() -> Result<Arc<CryptoProvider>> {
     static STRICT: OnceLock<std::result::Result<Arc<CryptoProvider>, ()>> = OnceLock::new();
     STRICT
@@ -260,4 +285,99 @@ pub(crate) fn check_negotiated(state: &CommonState, service: &str) -> Result<()>
         return Err(Error::Authentication);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_clients_offer_hybrid_first_without_weakening_connect() {
+        let p = web_provider();
+        assert_eq!(p.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert!(
+            p.kx_groups
+                .iter()
+                .any(|group| group.name() == NamedGroup::X25519)
+        );
+        assert_eq!(provider().unwrap().kx_groups.len(), 1);
+    }
+
+    #[test]
+    fn connect_rejects_classical_only_client_hello() {
+        let service = "bluefin-test";
+        let b = DeviceIdentity::generate().unwrap();
+        let config =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth();
+        let mut config = config;
+        config.alpn_protocols = vec![service.as_bytes().to_vec()];
+        let mut sender =
+            rustls::ClientConnection::new(Arc::new(config), SERVER_NAME.try_into().unwrap())
+                .unwrap();
+        let mut receiver = rustls::ServerConnection::new(server(&b, service).unwrap()).unwrap();
+        let mut hello = Vec::new();
+        sender.write_tls(&mut hello).unwrap();
+        receiver.read_tls(&mut hello.as_slice()).unwrap();
+        assert!(receiver.process_new_packets().is_err());
+        assert!(check_negotiated(&receiver, service).is_err());
+    }
+
+    /// Exercise the actual inner TLS configs, independent of Iroh's outer
+    /// transport or a machine-wide default crypto provider.
+    #[test]
+    fn connect_negotiates_only_the_pinned_hybrid_profile() {
+        let service = "bluefin-test";
+        let a = DeviceIdentity::generate().unwrap();
+        let b = DeviceIdentity::generate().unwrap();
+        let config = client(&a, b.certificate_sha256(), service).unwrap();
+        let server_config = server(&b, service).unwrap();
+        for profile in [config.crypto_provider(), server_config.crypto_provider()] {
+            assert_eq!(profile.kx_groups.len(), 1);
+            assert_eq!(profile.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+            assert_eq!(
+                profile
+                    .signature_verification_algorithms
+                    .supported_schemes(),
+                [SignatureScheme::ML_DSA_65]
+            );
+        }
+        let mut sender =
+            rustls::ClientConnection::new(config, SERVER_NAME.try_into().unwrap()).unwrap();
+        let mut receiver = rustls::ServerConnection::new(server_config).unwrap();
+        assert!(check_negotiated(&sender, service).is_err());
+        for _ in 0..10 {
+            let mut request = Vec::new();
+            sender.write_tls(&mut request).unwrap();
+            let mut incoming = request.as_slice();
+            while !incoming.is_empty() {
+                assert!(receiver.read_tls(&mut incoming).unwrap() > 0);
+                receiver.process_new_packets().unwrap();
+            }
+            let mut response = Vec::new();
+            receiver.write_tls(&mut response).unwrap();
+            let mut incoming = response.as_slice();
+            while !incoming.is_empty() {
+                assert!(sender.read_tls(&mut incoming).unwrap() > 0);
+                sender.process_new_packets().unwrap();
+            }
+            if !sender.is_handshaking() && !receiver.is_handshaking() {
+                break;
+            }
+        }
+        check_negotiated(&sender, service).unwrap();
+        check_negotiated(&receiver, service).unwrap();
+        assert!(check_negotiated(&receiver, "different-service").is_err());
+        assert_eq!(
+            sender.peer_certificates().unwrap()[0].as_ref(),
+            b.certificate_der()
+        );
+        assert_eq!(
+            receiver.peer_certificates().unwrap()[0].as_ref(),
+            a.certificate_der()
+        );
+    }
 }

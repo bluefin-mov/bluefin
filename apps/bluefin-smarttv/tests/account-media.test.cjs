@@ -105,3 +105,24 @@ test('PQ media rejects traversal, escapes and parser-trimmed characters before U
   for(const badRoot of [prefix+'./0',prefix+'1/../0',prefix+'%2e/0',prefix+'1\\..\\0',' '+root,root+'\t',
     'https://elsewhere.invalid'+root])assert.throws(()=>resource(badRoot,root),badRoot);
 });
+
+test('video retries one transient segment failure and one decoder failure on the captured player',async()=>{
+  const t=fixture();await t.media.play(root,'video',()=>true);
+  const actions=[],fail=t.player.handlers.get('error');
+  t.player.startLoad=position=>actions.push(position);
+  t.player.recoverMediaError=()=>actions.push('recover');
+  fail(null,{fatal:true,type:'networkError',response:{code:503}});
+  fail(null,{fatal:true,type:'mediaError'});
+  assert.deepEqual(actions,[0,'recover']);
+  fail(null,{fatal:true,type:'mediaError'});await tick();
+  assert.equal(t.faults.length,1);
+  fail(null,{fatal:true,type:'networkError',response:{code:503}});
+  assert.deepEqual(actions,[0,'recover']);
+});
+
+test('a denied segment is never retried',async()=>{
+  const t=fixture();await t.media.play(root,'video',()=>true);
+  let retried=false;t.player.startLoad=()=>{retried=true;};
+  t.player.handlers.get('error')(null,{fatal:true,type:'networkError',response:{code:403}});
+  await tick();assert.equal(retried,false);assert.equal(t.faults.length,1);
+});

@@ -1,0 +1,19 @@
+# iOS / tvOS 15–17. The same controls with AVPlayer and library compatibility streams.
+include:
+  - project-personal.yml
+name: BluefinLegacy
+packages:REPLACE: {}
+options:
+  deploymentTarget:
+    iOS: "15.0"
+    tvOS: "15.0"
+targets:
+  Bluefin:
+    dependencies:REPLACE:
+      - sdk: WebKit.framework
+      - target: BluefinWatch
+        embed: true
+      - target: BluefinWidgets
+        embed: true
+  BluefinTV:
+    dependencies:REPLACE: []

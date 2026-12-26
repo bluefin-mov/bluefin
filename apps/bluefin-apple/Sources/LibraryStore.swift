@@ -824,7 +824,7 @@ struct PublicPlaybackProgress {
     func play(_ item: MediaItem, fromBeginning: Bool = false, startAtTicks: Int64? = nil,
               queueIndex: Int? = nil, videoOptions: VideoOptionSelection? = nil, publicSample: Bool = false,
               freeLibrary: FreeLibraryItem? = nil, freeAudioQueue: [FreeLibraryItem]? = nil,
-              freeAudioBook: FreeLibraryItem? = nil, fromGPUI: Bool = false) async {
+              freeAudioBook: FreeLibraryItem? = nil, fromGPUI: Bool = false, recovering: Bool = false) async {
         guard !startingPlayback, !signingOut else { return }
         startFailure = nil
         playbackNotice = nil
@@ -972,11 +972,14 @@ struct PublicPlaybackProgress {
                     // VOD seeks in the native item timeline. A served manifest's query
                     // string alone cannot prove that its media begins at that position.
                     fields["fullVideoTimeline"] = item.Type != "TvChannel"
+                    if recovering { fields["compatibilityPlayback"] = true }
                     if let path = meshRecovery.playbackNetworkClass {
                         fields["networkClass"] = path
                     }
                     fields.merge((videoOptions ?? .init()).plannerFields) { _, new in new }
-                    fields["videoCapabilities"] = try VideoDeviceCapabilities.current().jsonDictionary()
+                    var capabilities = try VideoDeviceCapabilities.current().jsonDictionary()
+                    if !recovering && item.Type != "TvChannel" { capabilities["localMatroska"] = LocalVideoSession.available }
+                    fields["videoCapabilities"] = capabilities
                 }
                 func prepare(_ snapshot: [String: Any]) -> PendingPlayback {
                     PendingPlayback(request: {
@@ -988,10 +991,21 @@ struct PublicPlaybackProgress {
                 pendingPreparation = pending
                 var plan = try await pending.resolve()
                 var admittedAsset: AVURLAsset?
+                var remux: LocalVideoSession?
+                defer { remux?.stop() }
                 if plan.nativeProbeRequired == true {
                     do {
                         guard let candidate = URL(string: plan.url) else { throw BluefinError.message("The source URL is invalid.") }
-                        admittedAsset = try await NativeAssetAdmission.validate(candidate)
+                        if plan.localRemux == true {
+                            guard plan.source?.MediaStreams?.contains(where: { $0.Type == "Audio" }) == true else {
+                                throw BluefinError.message("Use compatibility playback for silent video.")
+                            }
+                            let local = try await LocalVideoSession.open(candidate, start: ticks)
+                            remux = local
+                            admittedAsset = AVURLAsset(url: local.url)
+                        } else {
+                            admittedAsset = try await NativeAssetAdmission.validate(candidate)
+                        }
                     } catch is CancellationError { throw CancellationError() }
                     catch {
                         // Drain this exact candidate before one conservative retry.
@@ -1000,6 +1014,7 @@ struct PublicPlaybackProgress {
                         try Task.checkCancellation()
                         guard accountGeneration == generation, playbackRevision == revision else { throw CancellationError() }
                         fields["videoCapabilities"] = try VideoDeviceCapabilities.conservative.jsonDictionary()
+                        fields["compatibilityPlayback"] = true
                         fields["mediaSourceId"] = plan.mediaSourceId
                         pending = prepare(fields); preparation = pending; pendingPreparation = pending
                         plan = try await pending.resolve()
@@ -1015,6 +1030,8 @@ struct PublicPlaybackProgress {
                                                         nativeAsset: admittedAsset,
                                                         limitedNetwork: fields["networkClass"] != nil && (videoOptions?.quality ?? .automatic) == .automatic)
                 try pending.transfer()
+                controller.remux = remux
+                remux = nil
                 publish(controller)
                 controller.loadSkipSegments(for: session)
                 controller.videoSelection = videoOptions ?? .init(mediaSourceID: plan.mediaSourceId, audioStreamIndex: plan.audioStreamIndex, subtitleStreamIndex: (plan.subtitleStreamIndex ?? -1) < 0 ? nil : plan.subtitleStreamIndex)
@@ -1026,6 +1043,41 @@ struct PublicPlaybackProgress {
             if let controller = playback, controller.item.Type != "Audio", accountGeneration == generation,
                playbackRevision == revision {
                 if controller.isLibraryPlayback {
+                    if !recovering && item.Type != "TvChannel" {
+                        controller.onRecovery = { [weak self, weak controller] ticks in
+                            Task { @MainActor in
+                                guard let self, let controller, self.playback === controller,
+                                      self.accountGeneration == generation, controller.roomControlID == nil else { return }
+                                var choice = controller.videoSelection
+                                choice.mediaSourceID = controller.selectedMediaSourceID
+                                await self.play(item, startAtTicks: ticks, videoOptions: choice, recovering: true)
+                                if self.playback === controller {
+                                    controller.recoveringVideo = false
+                                    controller.failure = "The library could not resume this stream. Try a different quality."
+                                }
+                            }
+                        }
+                    }
+                    controller.onFavorite = { [weak self, weak controller] in
+                        Task { @MainActor in
+                            guard let self, let controller, self.playback === controller,
+                                  self.accountGeneration == generation else { return }
+                            do { try await self.setFavorite(item, value: !controller.isFavorite) }
+                            catch { self.error = "Couldn't save this favorite." }
+                        }
+                    }
+                    if item.Type == "Episode" {
+                        controller.onEpisode = { [weak self, weak controller] episode, automatic in
+                            Task { @MainActor in
+                                guard let self, let controller, self.playback === controller,
+                                      self.accountGeneration == generation, controller.roomControlID == nil,
+                                      PlayerEpisodes.belongs(episode, to: item) else { return }
+                                await self.play(episode, fromBeginning: automatic || episode.UserData?.Played == true,
+                                                videoOptions: .init(quality: controller.videoSelection.quality))
+                                if automatic && self.playback === controller { self.dismissPlayback() }
+                            }
+                        }
+                    }
                     controller.onVideoOptions = { [weak self, weak controller] selection in
                         guard let self, let controller, self.playback === controller, self.accountGeneration == generation else { return }
                         Task { await self.play(item, startAtTicks: Int64(max(0, controller.positionSeconds) * 10_000_000), videoOptions: selection) }
@@ -1034,7 +1086,10 @@ struct PublicPlaybackProgress {
                 controller.onFinish = { [weak self, weak controller] in
                     guard let self, let controller, self.accountGeneration == generation,
                           self.playback === controller else { return }
-                    self.dismissPlayback()
+                    if let next = controller.followingEpisode, let play = controller.onEpisode,
+                       controller.roomControlID == nil, PlayerEpisodes.autoplay {
+                        play(next, true)
+                    } else { self.dismissPlayback() }
                 }
             }
         } catch {

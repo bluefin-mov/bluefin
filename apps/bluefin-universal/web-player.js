@@ -67,6 +67,7 @@ function stopLocal() {
   if(!old)return null;
   const video=media(),owned=owns(old);let failed=false;
   clearInterval(old.renew);
+  clearInterval(old.watch);
   if(owned){
     video.onloadedmetadata=video.onended=video.onerror=video.onplaying=null;
     // Source removal cannot depend on a decoder's destructor succeeding.
@@ -116,10 +117,11 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         state.failed=true;state.error=message;feedback('failed',message);
       }
       if (meshHandle && video.__bluefinTransfer) video.__bluefinTransfer.generation=ack.generation;
-      video.onloadedmetadata=()=>{if(current!==state||!owns(state))return;state.loaded=true;const start=Math.max(0,plan.selection.position-plan.offset);if(start&&Number.isFinite(video.duration))video.currentTime=start;};
+      video.onloadedmetadata=()=>{if(current!==state||!owns(state))return;if(state.loaded)return;state.loaded=true;const start=Math.max(0,plan.selection.position-plan.offset);if(start&&Number.isFinite(video.duration))video.currentTime=start;};
       video.onended=()=>{if(current===state&&owns(state))state.eof=true;};
       video.onplaying=()=>{if(current===state&&owns(state))feedback('playing');};
-      video.onerror=()=>fail('Media decoder failed or account access was denied');
+      // Give the HLS decoder its media-error callback before declaring failure.
+      video.onerror=()=>{if(!state.hls)fail('Media decoder failed or account access was denied');};
       state.renew=setInterval(()=>{workerMessage({op:'renew',generation:state.generation}).catch(()=>{
         if(current!==state||!owns(state))return;fail('Media bridge lease expired');video.pause();
       });},15000);
@@ -146,7 +148,7 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         // Ask for the resume fragment first. Waiting for fragment zero before
         // seeking costs a full extra download on a paired library.
         const startPosition = plan.live ? -1 : Math.max(0, plan.selection.position - plan.offset);
-        state.hls=new Hls({startPosition,enableWorker:false,maxBufferLength:20,maxMaxBufferLength:40,backBufferLength:10,maxBufferSize:32*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:90000,fragLoadingMaxRetry:1,manifestLoadingMaxRetry:1});
+        state.hls=new Hls({startPosition,enableWorker:false,maxBufferLength:plan.live?20:30,maxMaxBufferLength:plan.live?40:60,backBufferLength:plan.live?10:60,maxBufferSize:(plan.live?32:64)*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:20000,fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1});
         // The playing fragment can lag several downloads behind the ABR
         // decision. Use its bytes and media duration, never network speed.
         state.hls.on(Hls.Events.FRAG_CHANGED,(_, {frag})=>{
@@ -163,7 +165,42 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
             bitrate:Number.isFinite(rate)&&rate>0?Math.round(rate):undefined
           };
         });
-        state.hls.on(Hls.Events.ERROR,(_,data)=>{if(data.fatal)fail('HLS playback failed');});
+        // One repair per failure type for this exact source. Never re-register a
+        // capability, seek to the original resume point, or revive retired media.
+        let retried=false,repaired=false;
+        const eligible=()=>current===state&&owns(state)&&!state.failed&&!state.eof;
+        function recover(type,status) {
+          if(!eligible())return;
+          const hls=state.hls;
+          try {
+            if(type==='networkError'&&!retried&&(!status||status===408||status===429||status>=500)){
+              retried=true;
+              if(!hls.levels?.length)hls.loadSource(ack.route);
+              else hls.startLoad(plan.live?-1:(video.currentTime||startPosition));
+              return;
+            }
+            if(type==='mediaError'&&!repaired){
+              repaired=true;
+              hls.recoverMediaError();
+              return;
+            }
+          }catch(_){/* surface the failure through the existing player */}
+          fail(status===401||status===403?'Library access was denied.':'HLS playback failed');
+        }
+        state.hls.on(Hls.Events.ERROR,(_,data)=>{
+          if(data.fatal)recover(data.type,data.response?.code??data.networkDetails?.status);
+        });
+        let last=video.currentTime,ticks=0;
+        state.watch=setInterval(()=>{
+          if(!eligible())return;
+          const waiting=!video.paused&&!video.ended&&!video.seeking&&video.currentTime===last&&video.readyState<3;
+          ticks=waiting?ticks+1:0;
+          last=video.currentTime;
+          if(ticks>=15){
+            ticks=0;
+            recover('networkError');
+          }
+        },1000);
         state.hls.loadSource(ack.route);state.hls.attachMedia(video);
       }else{video.src=ack.route;video.load();}
       if(!plan.selection.startPaused){

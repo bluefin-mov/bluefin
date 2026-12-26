@@ -714,7 +714,7 @@ pub(super) async fn lookup(
         .ok_or_else(|| "No library match".into())
 }
 
-fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Option<Tile> {
+pub(super) fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uuid>) -> Option<Tile> {
     let action = if item.folder() {
         Action::Browse
     } else if item.playable() {

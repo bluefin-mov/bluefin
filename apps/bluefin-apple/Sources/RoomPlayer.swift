@@ -1,7 +1,9 @@
-#if (os(iOS) || os(tvOS)) && (BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS)
+#if os(iOS) || os(tvOS)
 import AVKit
+import Combine
 import SwiftUI
 
+#if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
 /// Rust builds this immutable description from the browser's room and
 /// transport templates, including the real room order and GPUI mini metrics.
 struct RoomLayout: Decodable {
@@ -29,6 +31,8 @@ struct RoomPlayer: View {
     let playback: PlaybackController?
     let movie: Bool
     let streamTitle: String
+    @StateObject private var guide = PlaybackGuide()
+    @AppStorage(PlayerEpisodes.autoplayKey) private var nextAutomatically = true
     @State private var docked = false
     let close: () -> Void
     var minimize: (() -> Void)?
@@ -129,6 +133,8 @@ struct RoomPlayer: View {
 
 
     @State private var native = false
+    @State private var flat: Bool
+    @State private var flatZoom = false
     @State private var resumeNative = false
     @State private var ready: Bool?
     @State private var visible = true
@@ -140,8 +146,9 @@ struct RoomPlayer: View {
     @State private var position = 0.0
     @State private var duration = 0.0
     @State private var status: String?
-    @State private var progress: Any?
     @State private var scrubbing = false
+    @State private var marker: MediaSkipSegment?
+    @State private var pressedMarker: MediaSkipSegment?
     @State private var automatic = true
     @State private var together = false
     @State private var explored = false
@@ -155,6 +162,7 @@ struct RoomPlayer: View {
 
     init(player: AVPlayer, playback: PlaybackController? = nil, movie: Bool, title: String = "", close: @escaping () -> Void,
          minimize: (() -> Void)? = nil, compact: Bool = false) {
+        _flat = State(initialValue: !(playback?.useRooms ?? RoomPolicy.shared.useRooms))
         self.player = player
         self.playback = playback
         self.movie = movie
@@ -178,7 +186,7 @@ struct RoomPlayer: View {
         guard duration > 0 else { return }
         let target = min(duration, max(0, seconds))
         if let playback { playback.seek(seconds: target) }
-        else { player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) }
+        else { player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) }
         activity += 1
     }
     private func toggle() {
@@ -296,8 +304,17 @@ struct RoomPlayer: View {
         case "party": together = true
         case "close": close()
         case "collapse", "minimize": collapse()
-        case "picture", "lighting", "view", "remote": open(key)
+        case "picture", "lighting", "view", "remote":
+            if flat { flat = false; ready = nil }
+            open(key)
         case "native":
+            flat.toggle()
+            ready = flat ? true : nil
+            panel = "playback"
+            focus = "play"
+            visible = false
+            options.powerOff = false
+        case "system":
             resumeNative = player.rate > 0
             native = true
             visible = false
@@ -331,7 +348,7 @@ struct RoomPlayer: View {
             center()
             panel = "playback"
             visible = false
-        case "zoom-tv": options.receiver = false; options.fill.toggle()
+        case "zoom-tv": if flat { flatZoom.toggle() } else { options.receiver = false; options.fill.toggle() }
         case "explore": options.receiver = false; options.walking.toggle(); center()
         case "zoom": options.camera.buttonZoom = true; visible = false
         case "power":
@@ -405,23 +422,37 @@ struct RoomPlayer: View {
     private func press(_ key: UIPress.PressType, down: Bool, cancelled: Bool) {
         #if os(tvOS)
         if key == .select {
+            if handleSkipPress(down, cancelled: cancelled) { return }
             if visible {
-                if !down && !cancelled { run(focus) }
+                if !down && !cancelled {
+                    if panel == "playback" { pick(guide.menu.isEmpty ? focus : guide.cursor) }
+                    else { run(focus) }
+                }
+                return
+            }
+            if flat {
+                if !down && !cancelled {
+                    if let key = quickKeys.first { pick(key) } else { open() }
+                }
                 return
             }
             if down { options.camera.beginSelect(); activity += 1; return }
             guard options.camera.endSelect(cancelled: cancelled) else { return }
             if options.camera.buttonZoom { options.camera.buttonZoom = false }
+            else if let key = quickKeys.first { pick(key) }
             else { open() }
             return
         }
         guard down, !cancelled else { return }
         if key == .menu {
             if options.camera.buttonZoom { options.camera.buttonZoom = false }
-            else if visible { visible = false; panel = "playback" }
+            else if visible && !guide.menu.isEmpty { backDeck() }
+            else if visible && panel != "playback" { open() }
+            else if visible { visible = false; panel = "playback"; scrubbing = false }
             else { close() }
         } else if key == .playPause { toggle() }
         else if visible && !options.camera.holding {
+            if panel == "playback" { moveDeck(key); activity += 1; return }
             let headerKeys = outputs + (explored && panel == "playback" ? ["center"] : [])
             let rows = ([headerKeys] + menuRows + [toolbar]).filter { !$0.isEmpty }
             guard let r = rows.firstIndex(where: { $0.contains(focus) }),
@@ -435,6 +466,9 @@ struct RoomPlayer: View {
                 focus = next[min(next.count-1, c * next.count / rows[r].count)]
             }
             activity += 1
+        } else if flat {
+            if key == .leftArrow || key == .rightArrow { seek(position + (key == .leftArrow ? -10 : 10)) }
+            open()
         } else {
             options.camera.pan(key == .leftArrow ? -40 : key == .rightArrow ? 40 : 0,
                                key == .upArrow ? -40 : key == .downArrow ? 40 : 0, span: 510)
@@ -568,11 +602,6 @@ struct RoomPlayer: View {
             .accessibilityLabel(label(key)).accessibilityIdentifier("room-" + key)
             .accessibilityAddTraits(active ? .isSelected : []).disabled(disabled)
         #endif
-    }
-    private func time(_ seconds: Double) -> String {
-        let s = Int(max(0,seconds))
-        if s >= 3600 { return String(format:"%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) }
-        return String(format:"%d:%02d",s / 60, s % 60)
     }
     private var timeline: some View {
         HStack(spacing: 10) {
@@ -718,9 +747,11 @@ struct RoomPlayer: View {
                 })
             #endif
             if ready != nil {
-                Text(RoomLayout.name(options.kind)).lineLimit(1).minimumScaleFactor(0.75)
-                    .font(.system(size: television ? 32 : 14, weight: .semibold))
-                    .frame(maxWidth: .infinity).shadow(radius: 3)
+                if panel != "playback" && !flat {
+                    Text(RoomLayout.name(options.kind)).lineLimit(1).minimumScaleFactor(0.75)
+                        .font(.system(size: television ? 32 : 14, weight: .semibold))
+                        .frame(maxWidth: .infinity).shadow(radius: 3)
+                } else { Spacer() }
                 if !outputs.isEmpty {
                     HStack(spacing: 2) {
                         ForEach(outputs, id: \.self) { key in
@@ -740,7 +771,7 @@ struct RoomPlayer: View {
         GeometryReader { geo in
             VStack(spacing: 6) {
                 header
-                if geo.size.height > 420 && panel == "playback" && ready == true {
+                if !flat && geo.size.height > 420 && panel == "playback" && ready == true {
                     if explored {
                         button("center").frame(width: television ? 200 : 88).roomGlass()
                     } else if !television {
@@ -751,8 +782,15 @@ struct RoomPlayer: View {
                 }
                 Spacer(minLength: 0)
                 if let msg = status ?? output.notice { Text(msg).padding(10).roomGlass() }
-                if ready != nil || status != nil { dock(height: geo.size.height) }
+                if ready != nil || status != nil {
+                    if panel == "playback" { cinema(geo.size) }
+                    else { dock(height: geo.size.height) }
+                }
             }.frame(width: geo.size.width, height: geo.size.height)
+            if !guide.menu.isEmpty {
+                if guide.menu == "information" || guide.menu == "episodes" { Color.black.opacity(0.35).ignoresSafeArea() }
+                showMenu(geo.size)
+            }
         }
         .padding(television ? 38 : 9).foregroundStyle(.white).tint(.white)
     }
@@ -811,6 +849,11 @@ struct RoomPlayer: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if output.requested { VideoPlane(output: output).allowsHitTesting(false) }
+            if flat {
+                CinemaSurface(player: player, zoom: flatZoom, capture: !native && !together && !editingLights,
+                              press: press, tap: { if visible { visible = false } else { open() } })
+                    .ignoresSafeArea().onAppear { ready = true }
+            } else {
             RoomSurface(player: player, settings: options, episode: !movie, ready: {
                 ready = $0
                 activity += 1
@@ -820,8 +863,10 @@ struct RoomPlayer: View {
                 if visible { visible = false }
             }, menuOpen: television && visible, pinch: { options.camera.magnify($0); explored = true; visible = false },
                 tap: { hit in if hit { run(options.receiver ? "walk" : "receiver") } else if visible { visible = false } else { open() } },
-                press: press, capture: !native && !together && !editingLights).ignoresSafeArea()
-            if ready == nil && !native {
+                press: press, capture: !native && !together && !editingLights,
+                seeking: { [weak playback] in playback?.seekTarget != nil }).ignoresSafeArea()
+            }
+            if ready == nil && !native && !flat {
                 ZStack {
                     Color.black.ignoresSafeArea()
                     ProgressView("Opening " + RoomLayout.name(options.kind)).tint(.white)
@@ -830,11 +875,20 @@ struct RoomPlayer: View {
                 RoomSeat(player: player, kind: options.kind, enlarged: options.fill)
                     .ignoresSafeArea().allowsHitTesting(false)
             }
-            if ready == true && captions.enabled && !captions.text.isEmpty && !native {
+            if !flat && ready == true && captions.enabled && !captions.text.isEmpty && !native {
                 Text(captions.text).multilineTextAlignment(.center).foregroundStyle(.white)
                     .padding(6).background(.black.opacity(0.75)).allowsHitTesting(false)
                     .frame(maxHeight: .infinity, alignment: .bottom)
                     .padding(.bottom, visible ? (television ? 330 : 170) : 24)
+            }
+            if guide.stats && guide.menu != "information" {
+                summary.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(40)
+            }
+            if !visible && ready != nil && status == nil && !quickKeys.isEmpty {
+                prompts.padding(television ? 60 : 22).frame(maxHeight: .infinity, alignment: .bottom)
+            }
+            if playback?.recoveringVideo == true {
+                ProgressView("Resuming playback…").padding(24).cinemaGlass(24)
             }
             if visible || ready == nil || status != nil {
                 controls.transition(.opacity)
@@ -870,29 +924,27 @@ struct RoomPlayer: View {
                 if let playback { playback.videoPresentationDidAppear() } else { player.play() }
             }
             output.player = player
-            guard progress == nil else { return }
-            progress = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { _ in
-                MainActor.assumeIsolated {
-                    playing = player.rate > 0
-                    let total = playback?.item.RunTimeTicks.map { Double($0) / 10_000_000 } ?? player.currentItem?.duration.seconds ?? 0
-                    duration = total.isFinite ? max(0, total) : 0
-                    let current = playback?.lyricPositionSeconds ?? player.currentTime().seconds
-                    if !scrubbing && current.isFinite { position = min(duration, max(0, current)) }
-                    status = playback?.failure
-                }
-            }
+        }
+        .onReceive(playback?.$activeSkipSegment.eraseToAnyPublisher() ?? Empty<MediaSkipSegment?, Never>().eraseToAnyPublisher()) { marker = $0 }
+        .onChange(of: quickKeys) { keys in
+            if (focus == "skip" || focus == "upnext") && !keys.contains(focus) { focus = "play" }
+        }
+        .task(id: ObjectIdentifier(player)) { await observePosition() }
+        .task(id: ObjectIdentifier(player)) { await guide.connect(playback, player: player) }
+        .onReceive(playback?.$failure.eraseToAnyPublisher() ?? Empty<String?, Never>().eraseToAnyPublisher()) { failure in
+            status = failure
+            if failure != nil { visible = true }
         }
         .onReceive(player.publisher(for: \.currentItem)) { captions.attach($0) }
         .onReceive(player.publisher(for: \.rate)) { playing = $0 > 0 }
         .onDisappear {
             // A full-screen AVKit presentation temporarily covers this view.
-            if let progress { player.removeTimeObserver(progress); self.progress = nil }
             if !native && !together { captions.attach(nil); output.stop() }
         }
         .task(id: activity) {
-            guard !television, !compact, ready != nil else { return }
+            guard !compact, ready != nil, guide.menu.isEmpty else { return }
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if !Task.isCancelled && !scrubbing && panel == "playback" && status == nil { visible = false }
+            if !Task.isCancelled && !scrubbing && panel == "playback" && guide.menu.isEmpty && status == nil && player.rate > 0 { visible = false }
         }
         .onChange(of: panel == "remote" && visible) { options.remoteOpen = $0 }
         #if os(tvOS)
@@ -921,6 +973,771 @@ struct RoomPlayer: View {
     }
 }
 
+#else
+/// Apple builds without the optional Metal room library use the same deck,
+/// controller, track selection, transport and episode guide on an AVPlayerLayer.
+struct RoomPlayer: View {
+    let player: AVPlayer
+    let playback: PlaybackController?
+    let movie: Bool
+    let close: () -> Void
+    @StateObject private var guide = PlaybackGuide()
+    @AppStorage(PlayerEpisodes.autoplayKey) private var nextAutomatically = true
+    @State private var flatZoom = false
+    @State private var focus = "play"
+    @State private var visible = true
+    @State private var scrubbing = false
+    @State private var marker: MediaSkipSegment?
+    @State private var pressedMarker: MediaSkipSegment?
+    @State private var position = 0.0
+    @State private var duration = 0.0
+    @State private var activity = 0
+    @State private var native = false
+    @State private var resumeNative = false
+    @State private var playing = false
+    @State private var status: String?
+    @StateObject private var captions = RoomCaptions()
+    private let outputs: [String] = []
+    private let flat = true, explored = false, streamTitle = ""
+    private var television: Bool {
+        #if os(tvOS)
+        true
+        #else
+        false
+        #endif
+    }
+    private func label(_ key: String) -> String {
+        switch key {
+        case "play": return playing ? "Pause" : "Play"
+        case "rewind": return "Back 10 seconds"
+        case "forward": return "Forward 10 seconds"
+        default: return key
+        }
+    }
+    private func symbol(_ key: String) -> String? { key == "play" ? (playing ? "pause.fill" : "play.fill") : nil }
+    private func seek(_ value: Double) { playback?.seek(seconds: min(duration, max(0, value))) }
+    private func run(_ key: String) {
+        switch key {
+        case "play": playback?.toggle()
+        case "rewind": seek(position - 10)
+        case "forward": seek(position + 10)
+        case "zoom-tv": flatZoom.toggle()
+        case "system": resumeNative = playing; native = true
+        default: break
+        }
+    }
+    private func press(_ key: UIPress.PressType, _ down: Bool, _ cancelled: Bool) {
+        if key == .select && handleSkipPress(down, cancelled: cancelled) { return }
+        guard !cancelled else { return }
+        activity += 1
+        if key == .select {
+            guard !down else { return }
+            if visible { pick(guide.menu.isEmpty ? focus : guide.cursor) }
+            else if let key = quickKeys.first { pick(key) }
+            else { focus = "play"; visible = true }
+        } else if down {
+            if key == .playPause { run("play") }
+            else if visible { moveDeck(key) }
+            else {
+                if key == .leftArrow || key == .rightArrow { seek(position + (key == .leftArrow ? -10 : 10)) }
+                focus = "play"; visible = true
+            }
+        }
+    }
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            CinemaSurface(player: player, zoom: flatZoom, capture: !native, press: press, tap: {
+                activity += 1
+                if !guide.menu.isEmpty { backDeck() } else { visible.toggle() }
+            }).ignoresSafeArea()
+            if guide.stats && guide.menu != "information" {
+                summary.padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            if visible || status != nil {
+                GeometryReader { geo in
+                    VStack {
+                        #if os(iOS)
+                        HStack {
+                            Button(action: close) { Image(systemName: "xmark").frame(width: 44, height: 44).cinemaGlass(22) }
+                                .accessibilityLabel("Close player")
+                            Spacer()
+                        }
+                        #endif
+                        Spacer()
+                        if let status { Text(status).padding().cinemaGlass(18) }
+                        cinema(geo.size)
+                    }.frame(width: geo.size.width, height: geo.size.height)
+                    if !guide.menu.isEmpty { showMenu(geo.size) }
+                }.padding(television ? 38 : 9)
+            } else if !quickKeys.isEmpty {
+                prompts.padding().frame(maxHeight: .infinity, alignment: .bottom)
+            }
+        }
+        .foregroundStyle(.white).tint(.white).environment(\.colorScheme, .dark)
+        .onAppear {
+            playback?.videoPresentationDidAppear()
+        }
+        .onReceive(player.publisher(for: \.rate)) { playing = $0 > 0; activity += 1 }
+        .onReceive(playback?.$failure.eraseToAnyPublisher() ?? Empty<String?, Never>().eraseToAnyPublisher()) { status = $0 }
+        .onReceive(playback?.$activeSkipSegment.eraseToAnyPublisher() ?? Empty<MediaSkipSegment?, Never>().eraseToAnyPublisher()) { marker = $0 }
+        .onChange(of: quickKeys) { keys in
+            if (focus == "skip" || focus == "upnext") && !keys.contains(focus) { focus = "play" }
+        }
+        .task(id: ObjectIdentifier(player)) { await observePosition() }
+        .task(id: ObjectIdentifier(player)) { await guide.connect(playback, player: player) }
+        .task(id: activity) {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if !Task.isCancelled && !scrubbing && guide.menu.isEmpty && playing { visible = false }
+        }
+        #if os(tvOS)
+        .onExitCommand {
+            if !guide.menu.isEmpty { backDeck() }
+            else if visible { visible = false }
+            else { close() }
+        }
+        #endif
+        .fullScreenCover(isPresented: $native) { NativeRoomVideo(player: player, resume: $resumeNative).ignoresSafeArea() }
+    }
+}
+#endif
+
+private extension RoomPlayer {
+    // The observer token must be removed from the exact AVPlayer that issued
+    // it. SwiftUI can reuse view state across a retry or an episode transition.
+    @MainActor func observePosition() async {
+        let owner = player
+        var observer: Any?
+        let clock = AsyncStream<Void>(bufferingPolicy: .bufferingNewest(1)) { ticks in
+            observer = owner.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 4), queue: .main) { _ in
+                ticks.yield(())
+            }
+        }
+        defer { if let observer { owner.removeTimeObserver(observer) } }
+        for await _ in clock {
+            guard !Task.isCancelled else { break }
+            let total = playback?.item.RunTimeTicks.map { Double($0) / 1e7 } ?? owner.currentItem?.duration.seconds ?? 0
+            duration = total.isFinite ? max(0, total) : 0
+            let current = playback?.seekTarget ?? playback?.lyricPositionSeconds ?? owner.currentTime().seconds
+            if !scrubbing && current.isFinite { position = min(duration, max(0, current)) }
+        }
+    }
+
+    private func time(_ seconds: Double) -> String {
+        let s = Int(max(0,seconds))
+        if s >= 3600 { return String(format:"%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) }
+        return String(format:"%d:%02d",s / 60, s % 60)
+    }
+
+    var localVideo: Bool { playback?.roomControlID == nil }
+    var episodeControls: Bool { localVideo && playback?.onEpisode != nil }
+    var showNext: Bool {
+        guard episodeControls, playback?.followingEpisode != nil else { return false }
+        return (duration > 0 && duration - position <= 30) || playback?.activeSkipSegment?.kind == .outro
+    }
+    var quickKeys: [String] {
+        guard localVideo, status == nil, playback?.recoveringVideo != true, playback?.seekTarget == nil else { return [] }
+        if marker != nil { return ["skip"] }
+        return showNext ? ["upnext"] : []
+    }
+    // The prompt can change between remote down and up. Never activate its replacement.
+    func handleSkipPress(_ down: Bool, cancelled: Bool) -> Bool {
+        if down {
+            pressedMarker = (visible ? guide.menu.isEmpty && focus == "skip" : quickKeys.first == "skip") ? marker : nil
+            return pressedMarker != nil
+        }
+        guard let pressedMarker else { return false }
+        self.pressedMarker = nil
+        if !cancelled { playback?.skip(pressedMarker); focus = "play"; activity += 1 }
+        return true
+    }
+    var deckTransport: [String] {
+        var keys = duration > 0 ? ["restart", "rewind", "play", "forward"] : ["play"]
+        if episodeControls && playback?.followingEpisode != nil { keys.append("next") }
+        return keys
+    }
+    var deckTools: [String] {
+        var keys = ["subtitles", "audio"]
+        if playback?.onFavorite != nil { keys.append("favorite") }
+        if localVideo { keys.append("speed") }
+        return keys + ["extras"]
+    }
+    var moreKeys: [String] {
+        var keys = [String]()
+        if episodeControls { keys.append("episodes") }
+        if playback?.videoAccount != nil { keys.append("cast") }
+        if localVideo && playback?.onVideoOptions != nil { keys.append("quality") }
+        keys += ["zoom-tv", "information"]
+        if episodeControls { keys.append("autoplay") }
+        #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
+        return keys + ["native"] + toolbar.filter { $0 != "native" } + (flat ? [] : ["expand"]) + ["system"]
+        #else
+        return keys + ["system"]
+        #endif
+    }
+    var engineGroup: AVMediaSelectionGroup? { guide.menu == "audio" ? guide.audio : guide.captions }
+    var optionKeys: [String] {
+        switch guide.menu {
+        case "extras": return moreKeys
+        case "quality": return VideoQualityPreference.allCases.map { "quality-" + $0.rawValue }
+        case "speed": return (playback?.supportedPresentationRates ?? [0.5, 1, 1.5, 2]).map { "speed-\($0)" }
+        case "audio", "subtitles":
+            let audio = guide.menu == "audio"
+            var result = [audio ? "automaticAudio" : "off"]
+            if let group = engineGroup { result += group.options.indices.map { "device-\($0)" } }
+            if localVideo && playback?.onVideoOptions != nil {
+                let streams = playback?.source?.MediaStreams ?? []
+                for s in streams where s.Type == (audio ? "Audio" : "Subtitle") {
+                    guard let n = s.Index, n >= 0, !result.contains("stream-\(n)") else { continue }
+                    if engineGroup == nil || playback?.playMethod != "DirectPlay" || playback?.remux != nil || s.IsExternal == true {
+                        result.append("stream-\(n)")
+                    }
+                }
+            }
+            return result
+        case "information": return ["stats", "info-video", "info-audio", "info-file", "info-technical"]
+        default: return []
+        }
+    }
+    var cinemaRows: [[String]] {
+        switch guide.menu {
+        case "episodes":
+            return ([guide.seasons.map { "season-" + $0.Id }] + guide.episodes.map { ["episode-" + $0.Id] } +
+                (guide.canLoadMore ? [["load-more"]] : [])).filter { !$0.isEmpty }
+        case "cast": return [guide.credits.indices.map { "person-\($0)" }].filter { !$0.isEmpty }
+        case "": return [outputs + (explored ? ["center"] : []), quickKeys, deckTools, deckTransport + (duration > 0 ? ["scrub"] : [])].filter { !$0.isEmpty }
+        default: return optionKeys.map { [$0] }
+        }
+    }
+    func openDeck(_ name: String) {
+        guide.show(name)
+        if name.isEmpty { focus = "extras"; return }
+        guide.cursor = cinemaRows.first?.first ?? ""
+        if name == "episodes", let item = playback?.item, guide.episodes.contains(where: { $0.Id == item.Id }) {
+            guide.cursor = "episode-" + item.Id
+        }
+    }
+    func backDeck() {
+        switch guide.menu {
+        case "episodes", "cast", "quality", "information":
+            let previous = guide.menu
+            openDeck("extras")
+            guide.cursor = previous
+        default:
+            let previous = guide.menu
+            openDeck("")
+            focus = previous.isEmpty ? "play" : previous
+        }
+    }
+    func moveDeck(_ key: UIPress.PressType) {
+        let current = guide.menu.isEmpty ? focus : guide.cursor
+        let rows = cinemaRows
+        guard let r = rows.firstIndex(where: { $0.contains(current) }),
+              let c = rows[r].firstIndex(of: current) else {
+            if guide.menu.isEmpty { focus = "play" } else { guide.cursor = rows.first?.first ?? "" }
+            return
+        }
+        let horizontal = key == .leftArrow || key == .rightArrow
+        let delta = key == .upArrow || key == .leftArrow ? -1 : 1
+        if current == "scrub" && horizontal {
+            if key == .leftArrow && !scrubbing { focus = deckTransport.last ?? "play"; return }
+            position = min(duration, max(0, position + 10 * Double(delta)))
+            seek(position)
+            return
+        }
+        let target: String
+        if horizontal {
+            target = rows[r][max(0, min(rows[r].count - 1, c + delta))]
+        } else {
+            scrubbing = false
+            let row = rows[max(0, min(rows.count - 1, r + delta))]
+            if guide.menu == "episodes", row.first?.hasPrefix("season-") == true, let id = guide.seasonID, row.contains("season-" + id) {
+                target = "season-" + id
+            } else { target = row[min(row.count - 1, c)] }
+        }
+        if guide.menu.isEmpty { focus = target } else { guide.cursor = target }
+    }
+    func pick(_ key: String) {
+        activity += 1
+        switch key {
+        case "extras", "audio", "subtitles", "speed", "episodes", "cast", "quality", "information": openDeck(key)
+        case "restart": seek(0)
+        case "scrub": scrubbing.toggle()
+        case "favorite": playback?.onFavorite?()
+        case "skip": if let segment = marker { playback?.skip(segment); focus = "play" }
+        case "upnext", "next": playback?.nextTrack()
+        case "stats": guide.stats.toggle(); openDeck("")
+        case "autoplay": nextAutomatically.toggle()
+        case "load-more": guide.load(guide.seasonID, append: true)
+        case _ where key.hasPrefix("season-"): guide.load(String(key.dropFirst(7)))
+        case _ where key.hasPrefix("episode-"):
+            if let episode = guide.episodes.first(where: { "episode-" + $0.Id == key }) {
+                if episode.Id != playback?.item.Id { playback?.onEpisode?(episode, false) }
+                openDeck("")
+            }
+        case _ where key.hasPrefix("person-"): guide.selectedCredit = Int(key.dropFirst(7))
+        case _ where key.hasPrefix("speed-"):
+            if let rate = Float(key.dropFirst(6)) {
+                if let playback { playback.setPresentationRate(rate) }
+                else { if #available(iOS 16, tvOS 16, *) { player.defaultRate = rate }; if playing { player.rate = rate } }
+            }
+            backDeck()
+        case _ where key.hasPrefix("device-"):
+            if let group = engineGroup, let n = Int(key.dropFirst(7)), group.options.indices.contains(n) {
+                player.currentItem?.select(group.options[n], in: group)
+                captions.sync()
+            }
+            backDeck()
+        case "off", "automaticAudio":
+            if let group = engineGroup, playback?.playMethod != "Transcode" {
+                if key == "off" { player.currentItem?.select(nil, in: group); captions.sync() }
+                else { player.currentItem?.selectMediaOptionAutomatically(in: group) }
+                backDeck()
+            } else { replan(key) }
+        case _ where key.hasPrefix("quality-") || key.hasPrefix("stream-"): replan(key)
+        default:
+            if !guide.menu.isEmpty { openDeck("") }
+            run(key)
+        }
+    }
+    func replan(_ key: String) {
+        if let playback, localVideo {
+            var selection = playback.videoSelection
+            selection.mediaSourceID = playback.selectedMediaSourceID
+            if let quality = VideoQualityPreference(rawValue: String(key.dropFirst(8))) { selection.quality = quality }
+            else if guide.menu == "audio" { selection.audioStreamIndex = Int(key.dropFirst(7)) }
+            else { selection.subtitleStreamIndex = Int(key.dropFirst(7)) }
+            if selection != playback.videoSelection { playback.onVideoOptions?(selection) }
+        }
+        openDeck("")
+    }
+    func deckTitle(_ key: String) -> String {
+        switch key {
+        case "audio": return "Audio"
+        case "subtitles": return "Subtitles"
+        case "favorite": return playback?.isFavorite == true ? "Remove favorite" : "Add favorite"
+        case "speed": return "Playback speed"
+        case "extras": return "More"
+        case "restart": return "Restart"
+        case "next": return "Next episode"
+        case "upnext": return "Next episode · " + (playback?.followingEpisode?.title ?? "")
+        case "skip": return marker?.kind?.title ?? "Skip"
+        case "episodes": return "Episodes"
+        case "cast": return "Cast & Crew"
+        case "quality": return "Quality"
+        case "zoom-tv":
+            #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
+            return (flat ? flatZoom : options.fill) ? "Reset zoom" : "Player Zoom Mode"
+            #else
+            return flatZoom ? "Reset zoom" : "Player Zoom Mode"
+            #endif
+        case "native": return flat ? "Return to room" : "Native full screen"
+        case "system": return "System controls"
+        case "information": return "Playback Information"
+        case "stats": return guide.stats ? "Hide Playback Stats" : "Show Playback Stats"
+        case "autoplay": return "Play next episode automatically"
+        case "automaticAudio": return "Automatic"
+        case "off": return "Off"
+        default:
+            if key.hasPrefix("device-"), let n = Int(key.dropFirst(7)), let group = engineGroup, group.options.indices.contains(n) {
+                return group.options[n].displayName + " · On device"
+            }
+            if key.hasPrefix("stream-"), let n = Int(key.dropFirst(7)), let track = playback?.source?.MediaStreams?.first(where: { $0.Index == n }) {
+                return track.DisplayTitle ?? track.Title ?? track.Language ?? "Track \(n)"
+            }
+            if key.hasPrefix("speed-") { return String(key.dropFirst(6)) + "×" }
+            if key.hasPrefix("quality-"), let value = VideoQualityPreference(rawValue: String(key.dropFirst(8))) { return value.title }
+            return label(key)
+        }
+    }
+    func deckIcon(_ key: String) -> String {
+        switch key {
+        case "restart": return "backward.end.fill"
+        case "next": return "forward.end.fill"
+        case "rewind": return "backward.fill"
+        case "forward": return "forward.fill"
+        case "subtitles": return "captions.bubble"
+        case "audio": return "speaker.wave.2"
+        case "favorite": return playback?.isFavorite == true ? "heart.fill" : "heart"
+        case "speed": return "speedometer"
+        case "extras": return "ellipsis"
+        case "system": return "play.rectangle.on.rectangle"
+        case "episodes": return "rectangle.stack"
+        case "cast": return "person.2"
+        case "information": return "info.circle"
+        case "quality": return "line.3.horizontal.decrease"
+        case "autoplay": return "play.rectangle.on.rectangle"
+        case "zoom-tv": return "arrow.up.left.and.arrow.down.right"
+        default: return symbol(key) ?? "circle"
+        }
+    }
+    func deckValue(_ key: String) -> String {
+        guard let playback else { return "" }
+        let choice = playback.videoSelection
+        switch key {
+        case "autoplay": return nextAutomatically ? "On" : "Off"
+        case "quality": return choice.quality.title
+        case "automaticAudio": return choice.audioStreamIndex == nil && engineGroup == nil ? "✓" : ""
+        case "off": return choice.subtitleStreamIndex == nil && engineGroup.flatMap { player.currentItem?.currentMediaSelection.selectedMediaOption(in: $0) } == nil ? "✓" : ""
+        default:
+            if let group = engineGroup, let n = Int(key.dropFirst(7)), key.hasPrefix("device-"),
+               group.options.indices.contains(n), player.currentItem?.currentMediaSelection.selectedMediaOption(in: group) == group.options[n] { return "✓" }
+            let selected = guide.menu == "audio" ? choice.audioStreamIndex : choice.subtitleStreamIndex
+            if key == "quality-" + choice.quality.rawValue || key == "speed-\(playback.presentationRate)" ||
+                selected.map({ key == "stream-\($0)" }) == true { return "✓" }
+            return ""
+        }
+    }
+}
+
+private extension RoomPlayer {
+    var unit: CGFloat { television ? 78 : 44 }
+    var toolSize: CGFloat { television ? 31 : 19 }
+    var accent: Color { Color(red: 0.19, green: 0.72, blue: 1) }
+    @ViewBuilder func tapTarget<Content: View>(_ key: String, @ViewBuilder content: () -> Content) -> some View {
+        #if os(tvOS)
+        content().accessibilityElement(children: .combine).accessibilityIdentifier("player-" + key)
+        #else
+        Button { pick(key) } label: { content().contentShape(Rectangle()) }.buttonStyle(.plain)
+            .accessibilityIdentifier("player-" + key)
+        #endif
+    }
+    func toolStrip(_ keys: [String]) -> some View {
+        HStack(spacing: 0) {
+            ForEach(keys, id: \.self) { key in
+                let active = television && (guide.menu.isEmpty ? focus == key : guide.menu == key || key == "extras" && !deckTools.contains(guide.menu))
+                tapTarget(key) {
+                    Image(systemName: deckIcon(key)).font(.system(size: toolSize, weight: .semibold))
+                        .frame(width: unit, height: unit)
+                        .foregroundStyle(active ? .black : .white)
+                        .background(active ? Color.white : Color.clear, in: Circle())
+                        .accessibilityLabel(deckTitle(key))
+                }
+                .overlay(alignment: .top) {
+                    if active && guide.menu.isEmpty {
+                        Text(deckTitle(key)).font(.system(size: 22, weight: .medium)).fixedSize()
+                            .padding(9).background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
+                            .offset(y: -58)
+                    }
+                }
+            }
+        }.padding(television ? 5 : 1).cinemaGlass(unit)
+    }
+    @ViewBuilder var seekStrip: some View {
+        if duration > 0 {
+            HStack(spacing: television ? 22 : 10) {
+                Text(time(position))
+                #if os(iOS)
+                Slider(value: $position, in: 0...max(1, duration), onEditingChanged: { editing in
+                    scrubbing = editing
+                    if !editing { seek(position) }
+                }).accessibilityLabel("Seek").tint(accent)
+                #else
+                GeometryReader { geo in
+                    let x = geo.size.width * min(1, max(0, position / duration))
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.35))
+                        Capsule().fill(accent).frame(width: x)
+                        Circle().fill(.white).frame(width: 30, height: 30).offset(x: x - 15)
+                    }.frame(height: geo.size.height)
+                }.frame(height: focus == "scrub" ? 18 : 12)
+                #endif
+                Text(time(duration))
+            }.monospacedDigit().font(.system(size: television ? 27 : 13, weight: .semibold))
+                .padding(.horizontal, television ? 32 : 13).frame(height: unit + (television ? 10 : 2))
+                .cinemaGlass(unit).overlay(Capsule().strokeBorder(focus == "scrub" ? accent : .clear, lineWidth: 3))
+        }
+    }
+    @ViewBuilder var identity: some View {
+        let title = playback?.item.displayTitle ?? streamTitle
+        VStack(alignment: .leading, spacing: television ? 10 : 3) {
+            if let logo = guide.logo {
+                Image(uiImage: logo).resizable().scaledToFit()
+                    .frame(maxWidth: television ? 405 : 190, maxHeight: television ? 83 : 44, alignment: .leading)
+            } else {
+                Text(title).font(.system(size: television ? 41 : 19, weight: .bold)).lineLimit(1)
+            }
+            if let item = playback?.item, item.Type == "Episode" {
+                Text(item.displaySubtitle).lineLimit(1).font(.system(size: television ? 29 : 15, weight: .semibold))
+            }
+            if duration > position {
+                let end = Date().addingTimeInterval((duration - position) / Double(max(0.25, playback?.presentationRate ?? 1)))
+                Text("Ends at \(end, style: .time)").font(.system(size: television ? 26 : 13, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.9))
+            }
+        }.shadow(radius: 5)
+    }
+    var prompts: some View {
+        HStack {
+            Spacer()
+            ForEach(quickKeys, id: \.self) { key in
+                tapTarget(key) {
+                    HStack(spacing: television ? 13 : 8) {
+                        Text(deckTitle(key)).lineLimit(1)
+                        Image(systemName: "forward.end.fill").imageScale(.small)
+                    }
+                        .font(.system(size: television ? 25 : 15, weight: .semibold))
+                        .padding(.horizontal, television ? 26 : 18).frame(height: television ? 60 : 44)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .foregroundStyle((focus == key || !visible && quickKeys.first == key) ? .black : .white)
+                        .background((focus == key || !visible && quickKeys.first == key) ? Color.white : Color.black.opacity(0.78), in: Capsule())
+                }
+            }
+        }
+    }
+    func cinema(_ size: CGSize) -> some View {
+        VStack(spacing: television ? 20 : 7) {
+            if !quickKeys.isEmpty && guide.menu.isEmpty { prompts.padding(.bottom, television ? 38 : 0) }
+            if size.width > 610 {
+                HStack(alignment: .bottom, spacing: 16) { identity; Spacer(minLength: 0); toolStrip(deckTools) }
+                HStack(spacing: television ? 20 : 10) { toolStrip(deckTransport); seekStrip; if duration <= 0 { Spacer() } }
+            } else {
+                identity.frame(maxWidth: .infinity, alignment: .leading)
+                seekStrip
+                toolStrip(deckTransport)
+                toolStrip(deckTools)
+            }
+        }.padding(television ? 22 : 2).frame(maxWidth: .infinity)
+            .shadow(color: .black.opacity(0.65), radius: 5, y: 2)
+            .accessibilityElement(children: .contain).accessibilityIdentifier("bluefinRoomControls")
+    }
+    @ViewBuilder var summary: some View {
+        if let p = playback {
+            HStack {
+                Text(p.playMethod == "DirectPlay" ? "Direct Play" : "Server stream")
+                if let native = player.currentItem {
+                    let current = player.currentTime()
+                    let span = native.loadedTimeRanges.map { $0.timeRangeValue }.first { $0.containsTime(current) }
+                    Text("Buffer \(max(0,(span?.end.seconds ?? 0) - current.seconds), specifier: "%.1f") s")
+                    if let event = native.accessLog()?.events.last {
+                        if event.observedBitrate > 0 { Text("\(event.observedBitrate / 1e6, specifier: "%.1f") Mbps") }
+                        Text("\(event.numberOfStalls) stalls")
+                    }
+                }
+            }.font(.system(size: television ? 22 : 12, weight: .medium)).monospacedDigit()
+                .padding(14).cinemaGlass(18).allowsHitTesting(false)
+        }
+    }
+    func info(_ name: String, _ value: String?) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(name).foregroundStyle(.white.opacity(0.8))
+            Spacer()
+            Text(value ?? "—").multilineTextAlignment(.trailing)
+        }.font(.system(size: television ? 26 : 15, weight: .medium))
+    }
+    @ViewBuilder var details: some View {
+        let source = playback?.source
+        let video = source?.MediaStreams?.first { $0.Type == "Video" }
+        let audio = playback?.audioSourceStream
+        let size = player.currentItem?.presentationSize ?? .zero
+        let direct = playback?.playMethod == "DirectPlay"
+        let frame = video?.AverageFrameRate ?? video?.RealFrameRate
+        let format = [video?.Codec?.uppercased(), video?.Profile].compactMap { $0 }.joined(separator: " ")
+        VStack(alignment: .leading, spacing: television ? 12 : 6) {
+            Text("Playback").bold()
+            info("Play method", playback == nil ? "Native stream" : (direct ? (playback?.remux == nil ? "Direct Play" : "On-device remux") : "Server conversion"))
+            if !direct, let playback {
+                Text("The server is preparing compatible audio, video or packaging.").font(.caption)
+                if let reason = playback.conversionReasons {
+                    info("Why", reason.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression))
+                }
+            }
+            if size.width > 0 { info("Output", "\(Int(size.width)) × \(Int(size.height))") }
+            info("Source bitrate", source?.Bitrate.map { String(format: "%.1f Mbps", Double($0)/1e6) })
+            Text("Source video").bold().padding(.top, 10).id("info-video")
+            if let w = video?.Width, let h = video?.Height { info("Resolution", "\(w) × \(h)") }
+            info("Frame rate", frame.map { String(format: "%.3f fps", $0) })
+            info("Format", format.isEmpty ? nil : format)
+            info("HDR", video?.VideoRangeType ?? video?.VideoRange)
+            Text("Audio").bold().padding(.top, 10).id("info-audio")
+            info("Track", guide.audio.flatMap { player.currentItem?.currentMediaSelection.selectedMediaOption(in: $0)?.displayName } ?? audio?.DisplayTitle ?? audio?.Language)
+            info("Source codec", audio?.Codec?.uppercased())
+            info("Source channels", audio?.Channels.map { $0 == 2 ? "Stereo" : String($0) })
+            Text("File").bold().padding(.top, 10).id("info-file")
+            info("Name", playback?.fileName ?? playback?.item.title ?? streamTitle)
+            info("Container", source?.Container?.uppercased())
+            info("Size", source?.Size.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) })
+            Text("Technical").bold().padding(.top, 10).id("info-technical")
+            info("Player", playback?.remux == nil ? "AVPlayer" : "AetherEngine · AVPlayer")
+            summary
+        }.padding(12)
+    }
+    @ViewBuilder func showMenu(_ size: CGSize) -> some View {
+        let infoPanel = guide.menu == "information"
+        let large = infoPanel || guide.menu == "episodes"
+        let gap: CGFloat = !large && size.height > 455 ? (television ? 236 : 146) : 0
+        let available = max(145, size.height - gap)
+        VStack(spacing: 0) {
+            if guide.menu == "cast" { castStrip }
+            else {
+                VStack(alignment: .leading, spacing: television ? 18 : 8) {
+                    HStack {
+                        Text(guide.menu == "episodes" ? playback?.item.displayTitle ?? "Episodes" : deckTitle(guide.menu))
+                            .font(.system(size: television ? 34 : 19, weight: .bold)).lineLimit(1)
+                        Spacer()
+                        #if os(iOS)
+                        Button("Back") { backDeck() }.frame(minHeight: 44)
+                        #endif
+                    }.padding(.horizontal, 10)
+                    if let text = guide.notice { Text(text).font(.callout).padding() }
+                    if guide.menu == "episodes" { episodeList }
+                    else if infoPanel {
+                        tapTarget("stats") {
+                            Text(deckTitle("stats")).padding(12)
+                                .foregroundStyle(guide.cursor == "stats" ? .black : .white)
+                                .background(guide.cursor == "stats" ? Color.white : Color.white.opacity(0.15), in: Capsule())
+                        }
+                        ScrollViewReader { proxy in
+                            ScrollView { details.id("stats") }
+                                .onChange(of: guide.cursor) { id in proxy.scrollTo(id, anchor: .top) }
+                        }
+                    } else { choiceList.frame(height: min(max(unit, available - (television ? 132 : 90)), CGFloat(optionKeys.count) * (unit + 4))) }
+                }.padding(television ? 26 : 12)
+                    .frame(maxWidth: infoPanel ? 1250 : (large ? 910 : (television ? 635 : 390)), maxHeight: available)
+                    .fixedSize(horizontal: false, vertical: !large)
+                    .cinemaGlass(television ? 40 : 22)
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: infoPanel || guide.menu == "cast" ? .center : .bottomTrailing)
+            .padding(.bottom, gap)
+    }
+    var choiceList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 4) {
+                    ForEach(optionKeys, id: \.self) { key in
+                        let selected = television && guide.cursor == key
+                        tapTarget(key) {
+                            HStack(spacing: 14) {
+                                if guide.menu == "extras" { Image(systemName: deckIcon(key)).frame(width: toolSize) }
+                                Text(deckTitle(key)).lineLimit(2).minimumScaleFactor(0.75)
+                                Spacer()
+                                Text(deckValue(key)).opacity(0.85)
+                            }.font(.system(size: television ? 27 : 16, weight: .semibold))
+                                .padding(.horizontal, 16).frame(minHeight: unit)
+                                .foregroundStyle(selected ? .black : .white)
+                                .background(selected ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 20))
+                        }.id(key)
+                    }
+                }
+            }.onChange(of: guide.cursor) { key in proxy.scrollTo(key) }
+        }
+    }
+}
+
+private extension RoomPlayer {
+    @ViewBuilder var episodeList: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(guide.seasons, id: \.Id) { season in
+                        let key = "season-" + season.Id
+                        let active = television && guide.cursor == key
+                        tapTarget(key) {
+                            Text(season.title).font(.system(size: television ? 26 : 15, weight: .semibold))
+                                .padding(.horizontal, 20).frame(minHeight: television ? 66 : 44)
+                                .foregroundStyle(active ? .black : .white)
+                                .background(active ? .white : (guide.seasonID == season.Id ? accent.opacity(0.6) : Color.clear), in: Capsule())
+                        }.id(key)
+                    }
+                }
+            }.background(.white.opacity(0.08), in: Capsule())
+                .onChange(of: guide.seasonID) { id in if let id { proxy.scrollTo("season-" + id, anchor: .center) } }
+                .onChange(of: guide.cursor) { key in if key.hasPrefix("season-") { proxy.scrollTo(key) } }
+                .onAppear { if let id = guide.seasonID { proxy.scrollTo("season-" + id, anchor: .center) } }
+        }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 10) {
+                    ForEach(guide.episodes, id: \.Id) { row in
+                        let key = "episode-" + row.Id
+                        tapTarget(key) { episodeRow(row, guide.cursor == key && television) }.id(key)
+                    }
+                    if guide.canLoadMore {
+                        tapTarget("load-more") {
+                            Text("More episodes").padding().background(guide.cursor == "load-more" ? accent : Color.clear, in: Capsule())
+                        }.id("load-more")
+                    }
+                }
+            }.onAppear { proxy.scrollTo(guide.cursor, anchor: .center) }
+                .onChange(of: guide.cursor) { key in proxy.scrollTo(key, anchor: .center) }
+        }
+    }
+    func episodeRow(_ row: MediaItem, _ selected: Bool) -> some View {
+        let current = playback.map { MediaItem.matchesID($0.item.Id, row.Id) } ?? false
+        let watched = row.UserData?.Played == true
+        let fraction = current ? position / max(1,duration) : Double(row.resumeTicks) / Double(max(1,row.RunTimeTicks ?? 1))
+        return HStack(spacing: television ? 22 : 10) {
+            PlaybackImage(item: row, session: playback?.videoAccount)
+                .frame(width: television ? 262 : 114, height: television ? 148 : 65)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .overlay(alignment: .topTrailing) {
+                    if watched { Image(systemName: "checkmark.circle.fill").foregroundStyle(accent).padding(6) }
+                }.overlay(alignment: .bottom) {
+                    if !watched && fraction > 0 { ProgressView(value: min(1, fraction)).tint(accent).padding(7) }
+                }
+            VStack(alignment: .leading, spacing: 5) {
+                if let s = row.ParentIndexNumber, let e = row.IndexNumber {
+                    Text("Season \(s) · Episode \(e)").font(.system(size: television ? 23 : 12)).opacity(0.9)
+                }
+                Text(row.title).font(.system(size: television ? 28 : 15, weight: .bold)).lineLimit(2)
+                if let description = row.Overview {
+                    Text(description).font(.system(size: television ? 21 : 12)).lineLimit(television ? 3 : 2).opacity(0.85)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading).multilineTextAlignment(.leading)
+        }.padding(television ? 15 : 8)
+            .background(current ? Color.blue.opacity(0.66) : Color.white.opacity(selected ? 0.25 : 0.08), in: RoundedRectangle(cornerRadius: 20))
+            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(selected ? Color.white : .clear, lineWidth: 4))
+    }
+    var castStrip: some View {
+        VStack(alignment: .leading) {
+            HStack {
+                Text("Cast & Crew").bold()
+                Spacer()
+                #if os(iOS)
+                Button("Back") { backDeck() }.frame(minHeight: 44)
+                #endif
+            }
+            if let notice = guide.notice { Text(notice).font(.callout) }
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: television ? 28 : 12) {
+                        ForEach(guide.credits.indices, id: \.self) { i in
+                            let person = guide.credits[i]
+                            let key = "person-\(i)"
+                            let width: CGFloat = television ? 243 : 116
+                            tapTarget(key) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ZStack {
+                                        if let id = person.Id, let tag = person.PrimaryImageTag {
+                                            PlaybackImage(item: MediaItem(Id: id, Type: "Person", ImageTags: ["Primary":tag]), session: playback?.videoAccount, portrait: true)
+                                        } else { Color.white.opacity(0.18); Image(systemName: "person.fill").font(.title) }
+                                    }.frame(width: width, height: width * 1.18).clipShape(RoundedRectangle(cornerRadius: 16))
+                                        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(television && guide.cursor == key ? .white : Color.clear, lineWidth: 4))
+                                    Text(person.Name ?? "").font(.system(size: television ? 25 : 14, weight: .bold)).lineLimit(2)
+                                    Text(person.Role ?? person.Type ?? "").font(.system(size: television ? 21 : 12)).lineLimit(2)
+                                }.frame(width: width)
+                            }.id(key)
+                        }
+                    }
+                }.frame(height: television ? 420 : 216).onChange(of: guide.cursor) { key in proxy.scrollTo(key, anchor: .center) }
+            }
+            if let index = guide.selectedCredit, guide.credits.indices.contains(index) {
+                let credit = guide.credits[index]
+                Text([credit.Name, credit.Role, credit.Type].compactMap { $0 }.joined(separator: " · ")).font(.callout)
+            }
+        }.padding(18).background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 26))
+    }
+}
+
+private extension View {
+    func cinemaGlass(_ radius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background(Color(red: 0.07, green: 0.09, blue: 0.14).opacity(0.82), in: shape)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.13), lineWidth: 1))
+    }
+}
+
+#if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
 private extension View {
     @ViewBuilder func roomGlass(radius: CGFloat = 28, adaptive: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -1118,6 +1935,8 @@ fileprivate struct VideoPlane: UIViewRepresentable {
         }
     }
 }
+
+#endif
 
 /// Metal samples the decoded image before AVKit overlays legible tracks.
 /// Receive the same timed cues that the system player and mini layer display.

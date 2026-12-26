@@ -132,9 +132,10 @@ struct RootView: View {
             }
         }
         #endif
-        #if os(iOS) && (BLUEFIN_GPUI_FIRST || BLUEFIN_ROOMS)
+        #if os(iOS)
         .overlay(alignment: .bottom) {
-            if let playback = store.playback, playback.item.Type != "Audio", playback.useRooms {
+            if let playback = store.playback, playback.item.Type != "Audio", playback.roomControlID == nil {
+                #if BLUEFIN_GPUI_FIRST || BLUEFIN_ROOMS
                 RoomPlayer(player: playback.player, playback: playback, movie: playback.item.Type == "Movie", close: {
                     guard store.playback === playback else { return }
                     store.dismissPlayback()
@@ -146,12 +147,25 @@ struct RootView: View {
                 .padding(.bottom, store.roomMinimized ? RoomLayout.shared.clearance + 10 : 0)
                 .statusBarHidden(!store.roomMinimized)
                 .id(playback.id)
+                #else
+                RoomPlayer(player: playback.player, playback: playback, movie: playback.item.Type == "Movie", close: {
+                    guard store.playback === playback else { return }
+                    store.dismissPlayback()
+                    Task { await store.refresh() }
+                }).statusBarHidden(true)
+                .id(playback.id)
+                #endif
             }
         }
         #endif
         #if os(iOS) || os(visionOS)
         .background {
-            NativeVideoPresentation(playback: store.playback.flatMap { $0.item.Type == "Audio" || $0.useRooms ? nil : $0 }) { playback in
+            NativeVideoPresentation(playback: store.playback.flatMap { controller in
+                #if os(iOS)
+                if controller.roomControlID == nil { return nil }
+                #endif
+                return controller.item.Type == "Audio" ? nil : controller
+            }) { playback in
                 guard store.playback === playback else { return }
                 store.dismissPlayback()
                 Task { await store.refresh() }
@@ -1812,17 +1826,13 @@ struct TVVideoPlaybackPresentation: ViewModifier {
 
     func body(content: Content) -> some View {
         content.fullScreenCover(item: video, onDismiss: { Task { await store.refresh() } }) { playback in
-            #if BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
-            if playback.useRooms {
+            if playback.roomControlID == nil {
                 RoomPlayer(player: playback.player, playback: playback, movie: playback.item.Type == "Movie", close: {
                     if store.playback === playback { store.dismissPlayback() }
-                })
+                }).id(playback.id)
             } else {
                 PlaybackScreen(playback: playback).environmentObject(store)
             }
-            #else
-            PlaybackScreen(playback: playback).environmentObject(store)
-            #endif
         }
         .transaction { transaction in
             // Scope this to presentation. The store can publish other changes
@@ -3845,7 +3855,7 @@ struct SettingsView: View {
                         }
                         if showTopShelf {
                             Button { libraryClips.toggle() } label: {
-                                tile("Video previews", libraryClips ? "Trailers and short library clips" : "Local trailers only", "film")
+                                tile("Top Shelf style", libraryClips ? "Trailers and short library clips" : "Library cards", "film")
                             }
                         }
                     }

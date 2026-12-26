@@ -12,19 +12,22 @@ Swift shell uses Keychain, SwiftUI, AVPlayerViewController, AVAudioSession, and
 the system Now Playing and remote command APIs. Artwork uses a bounded memory
 cache, same-origin authenticated requests, and native thumbnail decoding.
 
-Library and device-file playback use native AVFoundation without a web view,
-bundled FFmpeg, or software video decoder. The official YouTube video adapter
-uses Apple’s WKWebView on iOS, Mac Catalyst and visionOS to render YouTube’s visible IFrame Player,
+Library and device-file playback use AVFoundation. On iOS and tvOS 18 or
+later, the main project also includes [AetherEngine](PlaybackLicenses/Sources.txt)
+with FFmpeg for on-device Matroska playback. Eligible files are repackaged for
+AVPlayer from a session-local proxy. See the [playback guide](../../docs/PLAYBACK_AND_TRANSPORT.md)
+for fallback and cache behavior.
+
+The official YouTube video adapter uses Apple’s WKWebView on iOS, Mac Catalyst and visionOS to render YouTube’s visible IFrame Player,
 with its controls, ads and branding. It stops when dismissed or backgrounded;
 tvOS can browse checked channel and playlist metadata and keeps playback links external. YouTube media never enters the library
-streaming, download, transcoding or watch-history path. Unsupported library
-media must be remuxed or transcoded by the server. That decision trades broader direct-play format coverage for native
-playback and a smaller client. Hardware-specific HDR, Dolby Vision, Atmos, and
-AV1 support need real-device capability checks before being advertised.
+streaming, download, transcoding or watch-history path. Library streams that the device cannot play can request a
+compatible stream from the server. Qualify HDR, Dolby Vision, Atmos and AV1 on
+each device before advertising support.
 
-The app has separate iOS and tvOS targets. The deployment target is iOS 15 and
-tvOS 15. This describes the intended OS floor, not proof of compatibility with
-every device. Older 32-bit iOS hardware and Apple TV generations without tvOS
+The main iOS and tvOS projects target version 18. For iOS and tvOS 15–17,
+generate from `project-legacy.yml` to use AVPlayer and server compatibility
+streams. Older 32-bit iOS hardware and Apple TV generations without tvOS
 cannot run these targets. Simulator success cannot qualify hardware decoding,
 HDR output, AirPlay, PiP, or Siri Remote behavior on a physical Apple TV.
 
@@ -229,6 +232,13 @@ phones with the same name. Use a signed app for the matching platform.
 python3 tools/install-device.py --recover-wireless "$DEVICE_ID" "$SIGNED_APP"
 ```
 
+For development builds, the installer checks the app and each embedded
+profile. It requests fresh profiles from Xcode when needed and selects the
+latest eligible expiration. Use `--signing-project` and `--signing-scheme`
+when the project or scheme is ambiguous. Re-signing uses a temporary copy
+and verifies that entitlements remain unchanged. If renewal fails, the
+existing installation stays in place. Apple controls the validity period.
+
 The optional recovery flag permits one restart of the current Mac login's
 Apple remote pairing service when Xcode reports a paired developer device
 unavailable without a transport. It can briefly interrupt other wireless
@@ -252,8 +262,21 @@ Qualify actual signing and installation separately. Existing prepared legacy
 Finish requests and revocation custody keep their original recovery rules.
 
 The normal `project.yml` retains SharePlay and the Apple TV Top Shelf extension.
-Signing those capabilities requires a compatible provisioning profile. A free
-Personal Team can use the separate iPhone/iPad and Apple TV development profile:
+Signing those capabilities requires a compatible provisioning profile.
+For development teams with a provisioned extension and shared Keychain
+but no App Group, use `project-shelf.yml` or `project-gpui-shelf.yml`.
+The extension builds an Actions carousel from a bounded snapshot. It reads
+local artwork and has no access to a server token. Both standard and wide
+brand assets cover the case where no snapshot is available.
+
+To qualify Top Shelf on a physical Apple TV, put the app in the first row.
+Open a test library, return Home, and focus the app. Verify artwork, title,
+Play and Details. Check that a refresh during cold launch preserves the
+action, then sign out and check that the old action is rejected. A delivery
+receipt in the development extension confirms item construction only.
+
+A free Personal Team can use the separate iPhone, iPad and Apple TV
+development profile with this command.
 
 ```sh
 xcodegen generate --spec project-personal.yml

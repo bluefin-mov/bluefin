@@ -165,16 +165,18 @@ if let brand {
         }
         assets.append(["filename":name + ".imagestack","idiom":"tv","role":"primary-app-icon","size":"\(width)x\(height)"])
     }
-    let shelf = brand.appendingPathComponent("TopShelf.imageset", isDirectory: true)
-    try FileManager.default.createDirectory(at: shelf, withIntermediateDirectories: true)
-    var images: [[String: Any]] = []
-    for scale in [1,2] {
-        let filename = "TopShelf@\(scale)x.png"
-        try image(width: 1920 * scale, height: 720 * scale, foreground: 3, background: true).write(to: shelf.appendingPathComponent(filename))
-        images.append(["filename":filename,"idiom":"tv","scale":"\(scale)x"])
+    for (name, width, role) in [("TopShelf", 1920, "top-shelf-image"), ("TopShelfWide", 2320, "top-shelf-image-wide")] {
+        let shelf = brand.appendingPathComponent(name + ".imageset", isDirectory: true)
+        try FileManager.default.createDirectory(at: shelf, withIntermediateDirectories: true)
+        var images: [[String: Any]] = []
+        for scale in [1,2] {
+            let filename = "\(name)@\(scale)x.png"
+            try image(width: width * scale, height: 720 * scale, foreground: 3, background: true).write(to: shelf.appendingPathComponent(filename))
+            images.append(["filename":filename,"idiom":"tv","scale":"\(scale)x"])
+        }
+        try json(["images":images,"info":info], at: shelf.appendingPathComponent("Contents.json"))
+        assets.append(["filename":name + ".imageset","idiom":"tv","role":role,"size":"\(width)x720"])
     }
-    try json(["images":images,"info":info], at: shelf.appendingPathComponent("Contents.json"))
-    assets.append(["filename":"TopShelf.imageset","idiom":"tv","role":"top-shelf-image","size":"1920x720"])
     try json(["assets":assets,"info":info], at: brand.appendingPathComponent("Contents.json"))
 }
 }

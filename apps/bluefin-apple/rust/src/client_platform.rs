@@ -172,7 +172,7 @@ impl AndroidCapabilities {
         value["Name"] = json!("Bluefin Android Media3 conservative SDR");
         let mut direct = Vec::new();
         if self.has("video/avc") && self.has("audio/mp4a-latm") {
-            direct.push(json!({"Container":"mp4,m4v","Type":"Video","VideoCodec":"h264","AudioCodec":"aac"}));
+            direct.push(json!({"Container":"mp4,m4v,mkv","Type":"Video","VideoCodec":"h264","AudioCodec":"aac"}));
         }
         for (codec, containers) in [
             ("aac", "aac,m4a,mp4"),
