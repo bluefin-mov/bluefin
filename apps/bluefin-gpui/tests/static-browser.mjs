@@ -170,6 +170,16 @@ try {
         for (const mode of ['on','off','auto']) {
           assert(await page.locator(`#bf-picture [data-action=rooms-${mode}]`).isVisible())
         }
+        // Focus and a stationary pointer must not pin a paused transport open.
+        const flatControls = page.locator('#bf-tv[data-flat]')
+        const roomsButton = flatControls.locator('[data-action=rooms]')
+        await roomsButton.focus()
+        await roomsButton.hover()
+        await page.waitForFunction(() => document.querySelector('#bf-tv')?.hasAttribute('data-away'))
+        await page.waitForTimeout(260)
+        assert.equal(await flatControls.locator('.bar').evaluate(e => Number(getComputedStyle(e).opacity)), 0)
+        await roomsButton.dispatchEvent('keydown', {key:'ArrowRight',bubbles:true})
+        assert(!await flatControls.evaluate(e => e.hasAttribute('data-away')))
         await page.locator('#bf-tv[data-flat] [data-action=rooms]').click()
         assert(await page.locator('#bf-rooms [data-action=rooms-auto]').isVisible())
         await page.locator('#bf-rooms .room-mode [data-action=rooms-on]').click()

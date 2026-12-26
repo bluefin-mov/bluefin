@@ -111,8 +111,24 @@ enum Panel {
     Cast,
     Information,
 }
+fn control_opacity(elapsed: f64, menu: bool, reduced: bool) -> f32 {
+    let delay = if menu { 12_000. } else { 4_000. };
+    if elapsed <= delay {
+        return 1.;
+    }
+    if reduced {
+        return 0.;
+    }
+    (1. - (elapsed - delay) / 220.).clamp(0., 1.) as f32
+}
+fn control_deadline(activity: f64, now: f64, menu: bool) -> f64 {
+    let due = activity + if menu { 12_000. } else { 4_000. };
+    if due > now { due } else { now + 16. }
+}
 #[derive(Default)]
 pub(super) struct Guide {
+    activity: Option<f64>,
+    deadline: Option<f64>,
     owner: Weak<Mutex<Status>>,
     item: Option<Item>,
     markers: Vec<Segment>,
@@ -356,6 +372,94 @@ impl Bluefin {
             self.changed(cx);
         }
     }
+    fn prepare_native_controls(&mut self, cx: &mut Context<Self>) {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        {
+            if !self.playing.as_ref().is_some_and(Tile::screen_media) {
+                return;
+            }
+            let now = motion::now();
+            let activity = *self.video_guide.activity.get_or_insert(now);
+            // A shorter panel deadline replaces a pending reading timer. New
+            // activity can reuse an earlier timer, which will recheck the clock.
+            let deadline = control_deadline(activity, now, self.video_guide.panel != Panel::Closed);
+            let wait = (deadline - now).max(1.).ceil() as u64;
+            if self.native_control_opacity(cx) > 0.
+                && self
+                    .video_guide
+                    .deadline
+                    .is_none_or(|pending| pending > deadline)
+            {
+                self.video_guide.deadline = Some(deadline);
+                let owner = self.video_guide.owner.clone();
+                // Sleep until the deadline, then draw only the brief opacity transition.
+                let timer = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(wait));
+                cx.spawn(async move |this, cx| {
+                    timer.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if owner.ptr_eq(&this.video_guide.owner)
+                            && this.video_guide.deadline == Some(deadline)
+                        {
+                            this.video_guide.deadline = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        let _ = cx;
+    }
+    pub(super) fn native_control_opacity(&self, cx: &App) -> f32 {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        if self.playing.as_ref().is_some_and(Tile::screen_media) {
+            return control_opacity(
+                motion::now() - self.video_guide.activity.unwrap_or_else(motion::now),
+                self.video_guide.panel != Panel::Closed,
+                motion::reduced(cx),
+            );
+        }
+        let _ = cx;
+        1.
+    }
+    pub(super) fn video_control_surface(&self, controls: gpui::Div, cx: &App) -> gpui::Div {
+        let alpha = self.native_control_opacity(cx);
+        controls.opacity(alpha).when(alpha <= 0., |d| d.invisible())
+    }
+    fn native_control_input(&self, surface: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        #[cfg(all(
+            not(target_family = "wasm"),
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        if self.playing.as_ref().is_some_and(Tile::screen_media) {
+            return surface
+                .on_mouse_move(cx.listener(|this, _, _, cx| {
+                    this.video_guide.activity = Some(motion::now());
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.video_guide.activity = Some(motion::now());
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(|this, _, _, cx| {
+                    this.video_guide.activity = Some(motion::now());
+                    cx.notify();
+                }));
+        }
+        let _ = cx;
+        surface
+    }
     pub(super) fn playback(
         &mut self,
         w: &mut Window,
@@ -363,8 +467,12 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let Some(instance::Player::Library(service, session)) = &self.player else {
-            self.video_guide.clear(w);
-            return self.playback_surface(w, moving, cx);
+            if self.video_guide.item.is_some() {
+                self.video_guide.clear(w);
+            }
+            self.prepare_native_controls(cx);
+            let surface = self.playback_surface(w, moving, cx);
+            return self.native_control_input(surface, cx);
         };
         let owner = Arc::downgrade(&service.status);
         if !owner.ptr_eq(&self.video_guide.owner) {
@@ -388,8 +496,12 @@ impl Bluefin {
             return div().size_full();
         }
         let surface = self.playback_surface(w, moving, cx);
+        self.prepare_native_controls(cx);
+        let opacity = self.native_control_opacity(cx);
         let g = &self.video_guide;
-        let Some(item) = &g.item else { return surface };
+        let Some(item) = &g.item else {
+            return self.native_control_input(surface, cx);
+        };
         let glass = material::guide_glass(self.frame.as_deref(), self.preferences.glass);
         let button = |key: &'static str, label: &'static str| {
             div()
@@ -410,9 +522,9 @@ impl Bluefin {
                 .child(label)
         };
         let mut bar = div().flex().gap_1().items_center();
-        if let Some(marker) =
-            active(&g.markers, status.position, status.duration).filter(|_| status.plan.is_some())
-        {
+        let skip =
+            active(&g.markers, status.position, status.duration).filter(|_| status.plan.is_some());
+        if let Some(marker) = skip {
             bar = bar.child(button("marker-skip", marker.label).on_click(cx.listener(
                 move |this, _, _, _| {
                     if let Some(instance::Player::Library(player, _)) = &this.player {
@@ -426,7 +538,7 @@ impl Bluefin {
                 },
             )));
         }
-        if g.next.is_some() {
+        if opacity > 0. && g.next.is_some() {
             bar = bar.child(button("play-next", "Next episode").on_click(cx.listener(
                 |this, _, w, cx| {
                     if let Some(next) = this.video_guide.next.clone() {
@@ -441,18 +553,22 @@ impl Bluefin {
         } else {
             Panel::Closed
         };
-        bar = bar.child(
-            button(
-                "video-more",
-                if panel == Panel::Closed {
-                    "More"
-                } else {
-                    "Close"
-                },
-            )
-            .when(panel != Panel::Closed, |d| d.bg(material::player_selected()))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_panel(toggle, None, 0, cx))),
-        );
+        if opacity > 0. {
+            bar = bar.child(
+                button(
+                    "video-more",
+                    if panel == Panel::Closed {
+                        "More"
+                    } else {
+                        "Close"
+                    },
+                )
+                .when(panel != Panel::Closed, |d| {
+                    d.bg(material::player_selected())
+                })
+                .on_click(cx.listener(move |this, _, _, cx| this.open_panel(toggle, None, 0, cx))),
+            );
+        }
         let mut menu = div()
             .absolute()
             .right(px(16.))
@@ -462,7 +578,7 @@ impl Bluefin {
             .items_end()
             .gap_2()
             .text_color(rgb(material::PLAYER_INK));
-        if panel != Panel::Closed {
+        if panel != Panel::Closed && opacity > 0. {
             let mut list = div()
                 .id("player-guide")
                 .w(px(
@@ -599,8 +715,8 @@ impl Bluefin {
                             let episode = row(index + 1)
                                 .when(id == item.id, |d| d.bg(material::player_selected()))
                                 .child(name);
-                            list = list.child(episode.on_click(cx.listener(
-                                move |this, _, w, cx| {
+                            list =
+                                list.child(episode.on_click(cx.listener(move |this, _, w, cx| {
                                     if panel == Panel::Seasons {
                                         this.open_panel(Panel::Episodes, Some(id), 0, cx)
                                     } else if let Some(episode) =
@@ -608,8 +724,7 @@ impl Bluefin {
                                     {
                                         this.choose_episode(episode, w, cx)
                                     }
-                                },
-                            )));
+                                })));
                         }
                         let season = g.season;
                         for (index, (label, offset)) in [
@@ -633,18 +748,32 @@ impl Bluefin {
             }
             menu = menu.child(list);
         }
-        let open = panel != Panel::Closed
-            || status.paused
-            || status.natural_completion
-            || active(&g.markers, status.position, status.duration).is_some();
-        div()
-            .size_full()
-            .relative()
-            .group("cinema")
-            .child(surface)
-            .child(menu.child(bar).when(!open, |d| {
-                d.opacity(0.).group_hover("cinema", |d| d.opacity(1.))
-            }))
+        let native = cfg!(all(
+            not(target_family = "wasm"),
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            )
+        ));
+        let pinned =
+            panel != Panel::Closed || status.paused || status.natural_completion || skip.is_some();
+        let menu = menu.child(bar).when(!native && !pinned, |d| {
+            d.opacity(0.).group_hover("cinema", |d| d.opacity(1.))
+        });
+        self.native_control_input(
+            div()
+                .size_full()
+                .relative()
+                .group("cinema")
+                .child(surface)
+                .when(opacity > 0. || skip.is_some(), |d| {
+                    d.child(menu.when(native, |menu| {
+                        menu.opacity(if opacity > 0. { opacity } else { 1. })
+                    }))
+                }),
+            cx,
+        )
     }
 }
 
@@ -653,9 +782,37 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn controls_sleep_until_the_deadline_and_shorten_when_a_menu_closes() {
+        assert_eq!(control_deadline(100., 300., false), 4100.);
+        assert_eq!(control_deadline(100., 899.9, false), 4100.);
+        assert_eq!(control_deadline(100., 300., true), 12_100.);
+        assert_eq!(control_deadline(2000., 2000., false), 6000.);
+        assert_eq!(control_deadline(100., 4110., false), 4126.);
+    }
+    #[test]
+    fn inactive_transport_and_menus_fade_with_reading_time() {
+        assert_eq!(control_opacity(3999., false, false), 1.);
+        assert_eq!(control_opacity(4110., false, false), 0.5);
+        assert_eq!(control_opacity(4220., false, false), 0.);
+        assert_eq!(control_opacity(11_999., true, false), 1.);
+        assert_eq!(control_opacity(12_110., true, false), 0.5);
+        assert_eq!(control_opacity(12_220., true, false), 0.);
+        assert_eq!(control_opacity(0., false, false), 1.);
+        assert_eq!(control_opacity(4001., false, true), 0.);
+    }
+    #[test]
     fn guide_logo_keeps_clear_corners_and_original_ink() {
         let logo = image::RgbaImage::from_fn(100, 60, |x, y| {
-            image::Rgba([255, 255, 255, if (40..60).contains(&x) && (10..50).contains(&y) { 255 } else { 0 }])
+            image::Rgba([
+                255,
+                255,
+                255,
+                if (40..60).contains(&x) && (10..50).contains(&y) {
+                    255
+                } else {
+                    0
+                },
+            ])
         });
         let result = guide_logo(logo);
         assert_eq!(result[(50, 30)].0, [255; 4]);

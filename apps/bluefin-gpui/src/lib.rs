@@ -3476,6 +3476,10 @@ impl Bluefin {
     fn playback_surface(&mut self, w: &mut Window, moving: bool, cx: &mut Context<Self>) -> gpui::Div {
         if !self.direct_playback() {
             self.room.refresh_light(cx);
+            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            if self.room.advance_power(motion::now()) {
+                w.request_animation_frame();
+            }
         }
         #[cfg(target_family = "wasm")]
         if let Some(gallery) = &self.room.gallery {
@@ -3639,7 +3643,7 @@ impl Bluefin {
                         })),
                     );
                 }
-                view = view.child(chapters);
+                view = view.child(self.video_control_surface(chapters, cx));
             }
         }
         view

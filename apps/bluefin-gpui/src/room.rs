@@ -1,6 +1,9 @@
 //! Shared lighting controls for receivers and video players. The
 //! picture always occupies an unobstructed, aspect-fitted native video plane.
 use super::*;
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+#[path = "space/power.rs"]
+mod power;
 #[cfg(target_family = "wasm")]
 mod seat;
 
@@ -240,6 +243,10 @@ pub(super) struct Room {
     pub radio_style: usize,
     hue: usize,
     level: u8,
+    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    power: power::PowerFade,
+    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    displayed: f32,
     previous: u8,
     pub(super) auto_white: bool,
     daylight: u32,
@@ -273,6 +280,10 @@ impl Default for Room {
             radio_style: 4,
             hue: 0,
             level: 3,
+            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            power: Default::default(),
+            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            displayed: 0.6,
             previous: 3,
             daylight: HUES[0],
             auto_white: true,
@@ -421,8 +432,28 @@ impl Room {
             HUES[self.hue]
         }
     }
+    // The native desktop fallback paints the room itself. Web and Apple
+    // send the requested level to their 3D renderer for the same transition.
+    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    pub(super) fn advance_power(&mut self, now: f64) -> bool {
+        let (level, active) = self.power.step(now, self.level as f32 / 5.);
+        self.displayed = level;
+        active
+    }
+
+    fn intensity(&self) -> f32 {
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        {
+            self.displayed
+        }
+        #[cfg(any(target_family = "wasm", target_os = "tvos"))]
+        {
+            self.level as f32 / 5.
+        }
+    }
+
     pub fn light(&self, alpha: u32) -> gpui::Rgba {
-        rgba((self.color() << 8) | (alpha * self.level as u32 / 5))
+        rgba((self.color() << 8) | (alpha as f32 * self.intensity()) as u32)
     }
     pub fn lamp(&self) -> [f32; 4] {
         let c = self.color();
@@ -430,7 +461,7 @@ impl Room {
             ((c >> 16) & 255) as f32 / 255.,
             ((c >> 8) & 255) as f32 / 255.,
             (c & 255) as f32 / 255.,
-            self.level as f32 / 5.,
+            self.intensity(),
         ]
     }
     pub fn wall(
@@ -452,16 +483,21 @@ impl Room {
         });
     }
     pub fn spill(&self) -> gpui::Div {
-        let dim = (5 - self.level) as u32;
+        let dim = 5. * (1. - self.intensity());
         div()
             .absolute()
             .inset_0()
             .bg(linear_gradient(
                 142.,
                 linear_color_stop(self.light(58), 0.),
-                linear_color_stop(rgba(0x05091300 | (22 + dim * 24)), 1.),
+                linear_color_stop(rgba(0x05091300 | (22 + (dim * 24.).round() as u32)), 1.),
             ))
-            .child(div().absolute().inset_0().bg(rgba(0x05091200 | dim * 14)))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x05091200 | (dim * 14.).round() as u32)),
+            )
     }
     pub fn change(&mut self, direction: isize) {
         #[cfg(target_family = "wasm")]
@@ -1378,7 +1414,7 @@ impl Bluefin {
             .items_center()
             .text_color(rgb(material::PLAYER_INK))
             .relative()
-            .child(heading.relative().when(web_set, |d| d.px_2()))
+            .child(self.video_control_surface(heading.relative().when(web_set, |d| d.px_2()), cx))
             .child(
                 div()
                     .relative()
@@ -1391,30 +1427,35 @@ impl Bluefin {
                     .justify_center()
                     .gap_2()
                     .child(set)
-                    .when(show_controls || failed, |d| d.child(extras)),
+                    .when(show_controls || failed, |d| {
+                        d.child(self.video_control_surface(extras, cx))
+                    }),
             )
             .child(
-                div()
-                    .relative()
-                    .flex()
-                    .gap_1()
-                    .flex_none()
-                    .items_center()
-                    .child(self.room.controls(false, self.preferences.glass, cx))
-                    .child(action("tv-pause", if paused { "▶" } else { "Ⅱ" }).on_click(
-                        cx.listener(|ui, _, _, cx| {
-                            #[cfg(target_family = "wasm")]
-                            if let Some(video) = ui.video_element() {
-                                host::presentation::toggle(&video);
+                self.video_control_surface(
+                    div()
+                        .relative()
+                        .flex()
+                        .gap_1()
+                        .flex_none()
+                        .items_center()
+                        .child(self.room.controls(false, self.preferences.glass, cx))
+                        .child(action("tv-pause", if paused { "▶" } else { "Ⅱ" }).on_click(
+                            cx.listener(|ui, _, _, cx| {
+                                #[cfg(target_family = "wasm")]
+                                if let Some(video) = ui.video_element() {
+                                    host::presentation::toggle(&video);
+                                    cx.notify();
+                                    return;
+                                }
+                                if let Some(p) = &ui.player {
+                                    p.toggle();
+                                }
                                 cx.notify();
-                                return;
-                            }
-                            if let Some(p) = &ui.player {
-                                p.toggle();
-                            }
-                            cx.notify();
-                        }),
-                    )),
+                            }),
+                        )),
+                    cx,
+                ),
             );
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
         let stage = if tile.shelf != Shelf::Live
@@ -1434,17 +1475,20 @@ impl Bluefin {
             let clock = |v: f64| format!("{}:{:02}", v as u64 / 60, v as u64 % 60);
             stage.when(state.duration.is_finite() && state.duration > 0., |d| {
                 d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(skip("rewind", "−10", -10.))
-                        .child(format!(
-                            "{} / {}",
-                            clock(state.position),
-                            clock(state.duration)
-                        ))
-                        .child(skip("advance", "+10", 10.)),
+                    self.video_control_surface(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(skip("rewind", "−10", -10.))
+                            .child(format!(
+                                "{} / {}",
+                                clock(state.position),
+                                clock(state.duration)
+                            ))
+                            .child(skip("advance", "+10", 10.)),
+                        cx,
+                    ),
                 )
             })
         } else {
@@ -1482,6 +1526,24 @@ mod tests {
         lights.set_level(0, 0);
         assert_eq!(lights.level(0), 1);
         assert_eq!(lights.level(10), 92);
+    }
+
+    #[test]
+    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    fn desktop_room_power_fades_both_ways_at_the_saved_level() {
+        let mut room = Room::default();
+        assert!(!room.advance_power(0.));
+        room.adjust(Light::Power);
+        for (t, expected) in [(1., 0.6), (501., 0.3), (1001., 0.)] {
+            room.advance_power(t);
+            assert_eq!(room.lamp()[3], expected);
+        }
+        room.adjust(Light::Power);
+        assert!(room.advance_power(2000.));
+        assert!(room.advance_power(2500.));
+        assert_eq!(room.lamp()[3], 0.3);
+        assert!(!room.advance_power(3000.));
+        assert_eq!(room.lamp()[3], 0.6);
     }
 
     #[test]

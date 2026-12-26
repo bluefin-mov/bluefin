@@ -114,6 +114,10 @@ impl Frame {
     }
 }
 struct Scene {
+    fixture_fades: [geometry::fixtures::FixtureFades; 6],
+    manual_fade: geometry::fixtures::PowerFade,
+    rendered_light: Option<[f32; 4]>,
+    rendered_bulbs: Cell<geometry::fixtures::Settings>,
     bulbs: std::cell::RefCell<[geometry::fixtures::Settings; 6]>,
     frame: Frame,
     controls_changed: Cell<bool>,
@@ -186,6 +190,9 @@ impl Scene {
         ]
     }
     fn lighting(&self) -> [f32; 4] {
+        self.rendered_light.unwrap_or_else(|| self.target_lighting())
+    }
+    fn target_lighting(&self) -> [f32; 4] {
         let mut level = self.frame.light;
         if level < 0. {
             let elapsed = (self.frame.time - self.start) as f32;
@@ -355,7 +362,7 @@ impl Player {
         }
         let s = &mut self.scene;
         s.frame = f;
-        s.bulbs.get_mut()[catalog::television_room(f.kind as usize)] = f.fixtures.map(|bits| {
+        let target_bulbs = f.fixtures.map(|bits| {
             let rgb = bits & 0x8000_0000 != 0;
             geometry::fixtures::Bulb {
                 dimmed: ((bits >> 24) as u8 & 127).min(100),
@@ -363,6 +370,16 @@ impl Player {
                 color: rgb.then_some(bits & 0x00ff_ffff),
             }
         });
+        let id = catalog::television_room(f.kind as usize);
+        s.bulbs.get_mut()[id] = s.fixture_fades[id].step(f.time * 1000., target_bulbs).0;
+        s.rendered_bulbs.set(s.bulbs.borrow()[id]);
+        let mut light = s.target_lighting();
+        if f.light < 0. {
+            s.manual_fade.reset(light[3]);
+        } else {
+            light[3] = s.manual_fade.step(f.time * 1000., light[3]).0;
+        }
+        s.rendered_light = Some(light);
         s.curve.set(f.flags & 1 != 0);
         s.lines.set(f.flags & 2 != 0);
         s.spin.set(if f.flags & 1024 != 0 && !s.theater() {
@@ -476,6 +493,10 @@ mod metal {
 
     fn new_scene(zone: &str) -> Scene {
         Scene {
+            fixture_fades: Default::default(),
+            manual_fade: Default::default(),
+            rendered_light: None,
+            rendered_bulbs: Cell::new(Default::default()),
             bulbs: Default::default(),
             frame: Frame::default(),
             controls_changed: Cell::new(true),
@@ -899,6 +920,10 @@ mod tests {
     #[test]
     fn moving_to_the_tv_seat_keeps_the_receiver_powered() {
         let mut scene = Scene {
+            fixture_fades: Default::default(),
+            manual_fade: Default::default(),
+            rendered_light: None,
+            rendered_bulbs: Cell::new(Default::default()),
             bulbs: Default::default(),
             frame: Frame {
                 time: 4.2,

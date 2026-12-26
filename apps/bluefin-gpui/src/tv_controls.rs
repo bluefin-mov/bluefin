@@ -16,6 +16,7 @@ const EVENTS: &[&str] = &[
     "input",
     "change",
     "focusin",
+    "keydown",
     "pointerdown",
     "pointermove",
     "pointerup",
@@ -462,17 +463,13 @@ struct Idle {
     fade: Closure<dyn FnMut()>,
 }
 impl Idle {
-    fn new(root: &HtmlElement, video: &HtmlVideoElement) -> Self {
+    fn new(root: &HtmlElement) -> Self {
         let root = root.clone();
-        let video = video.clone();
         Self {
             timer: Cell::new(None),
             fade: Closure::wrap(Box::new(move || {
-                if !video.paused()
-                    && !root.has_attribute("data-seek")
+                if !root.has_attribute("data-seek")
                     && !root.has_attribute("data-grip")
-                    && !root.has_attribute("data-edit")
-                    && !root.has_attribute("data-hover")
                 {
                     flag(&root, "data-away", true);
                 }
@@ -490,13 +487,12 @@ impl Idle {
         self.cancel();
         flag(root, "data-away", false);
         update_time(root, video);
-        if !video.paused()
-            && let Some(w) = web_sys::window()
+        if let Some(w) = web_sys::window()
         {
             self.timer.set(
                 w.set_timeout_with_callback_and_timeout_and_arguments_0(
                     self.fade.as_ref().unchecked_ref(),
-                    3100,
+                    if root.has_attribute("data-edit") { 12_000 } else { 4_000 },
                 )
                 .ok(),
             );
@@ -548,7 +544,7 @@ impl Controls {
             flag(&button, "hidden", false);
             flag(&root, "data-share", true);
         }
-        let idle = Rc::new(Idle::new(&root, video));
+        let idle = Rc::new(Idle::new(&root));
         let panel = root.clone();
         let v = video.clone();
         let mut pull = Pull::default();
@@ -608,6 +604,10 @@ impl Controls {
             else {
                 return;
             };
+            if kind == "keydown" {
+                idle.reveal(&panel, &v);
+                return;
+            }
             if kind == "pointermove"
                 && event
                     .dyn_ref::<web_sys::PointerEvent>()
@@ -691,6 +691,7 @@ impl Controls {
                 if matches!(action.as_str(), "picture" | "lighting" | "rooms") {
                     let open = target.get_attribute("aria-expanded").as_deref() == Some("true");
                     tray(&panel, if open { "playback" } else { &action });
+                    idle.reveal(&panel, &v);
                     return;
                 }
                 if matches!(

@@ -9,6 +9,19 @@ import XCTest
 #endif
 
 final class RoomVideoConfigurationTests: XCTestCase {
+    func testControlDeadlineRestartsOnInputAndWaitsForGesturesAndEditors() throws {
+        let transport = try XCTUnwrap(PlayerControlIdle.deadline(activity: 0, menu: false, held: false, blocked: false))
+        XCTAssertEqual(transport.seconds, 4)
+        XCTAssertEqual(transport, PlayerControlIdle.deadline(activity: 0, menu: false, held: false, blocked: false))
+        XCTAssertNotEqual(transport, PlayerControlIdle.deadline(activity: 1, menu: false, held: false, blocked: false))
+        let menu = try XCTUnwrap(PlayerControlIdle.deadline(activity: 1, menu: true, held: false, blocked: false))
+        XCTAssertEqual(menu.seconds, 12)
+        for isMenu in [false, true] {
+            XCTAssertNil(PlayerControlIdle.deadline(activity: 1, menu: isMenu, held: true, blocked: false))
+            XCTAssertNil(PlayerControlIdle.deadline(activity: 1, menu: isMenu, held: false, blocked: true))
+        }
+    }
+
     func testAutoKeepsHDRNativeButExplicitRoomChoiceWins() {
         XCTAssertTrue(PlayerRoomMode.auto.prefersFlat(constrained: false, nativeHDR: true))
         XCTAssertFalse(PlayerRoomMode.on.prefersFlat(constrained: false, nativeHDR: true))

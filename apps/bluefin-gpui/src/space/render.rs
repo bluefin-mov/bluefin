@@ -919,9 +919,9 @@ impl Renderer {
         gl.uniform4fv_with_f32_array(u.get("lamp"), &s.lighting());
         let bulbs = driver
             .bank
-            .palette(s.lighting(), &s.bulbs.borrow()[s.room_id()]);
+            .palette(s.lighting(), &s.rendered_bulbs.get());
         let (lamps, power) =
-            geometry::fixtures::specular(s.room_id(), s.lighting(), &s.bulbs.borrow()[s.room_id()]);
+            geometry::fixtures::specular(s.room_id(), s.lighting(), &s.rendered_bulbs.get());
         gl.uniform4fv_with_f32_array(u.get("sourceDiscs[0]"), lamps.as_flattened());
         gl.uniform4fv_with_f32_array(u.get("sourcePower[0]"), power.as_flattened());
         gl.uniform4fv_with_f32_array(u.get("bulbs[0]"), bulbs.as_flattened());

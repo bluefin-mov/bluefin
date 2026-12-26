@@ -315,6 +315,8 @@ struct RoomSurface: UIViewRepresentable {
 
     final class Screen: UIView {
         var owner: RoomSurface
+        private var previousLightSettings: RoomSettings?
+        private var lightFadeUntil: CFTimeInterval = 0
         var dirty = true
         private var renderer: RoomRenderer!
         private var clock: CADisplayLink?
@@ -518,6 +520,11 @@ struct RoomSurface: UIViewRepresentable {
             guard !preparing, let output else { _ = schedule.finish(); return }
             let timestamp = max(targetTime, CACurrentMediaTime())
             let options = owner.settings
+            if let previousLightSettings,
+               previousLightSettings.light != options.light || previousLightSettings.lamps != options.lamps {
+                lightFadeUntil = timestamp + 1.05
+            }
+            previousLightSettings = options
             if currentKind != options.kind { currentKind = options.kind; lastChange = timestamp }
             let animate = !options.reduced && timestamp - lastChange < 2.4
             let tick = options.kind == 10 && lastSecond != Int(timestamp)
@@ -540,7 +547,7 @@ struct RoomSurface: UIViewRepresentable {
                 dirty = true
             }
             powerTime = timestamp
-            let redraw = dirty || animate || tick
+            let redraw = dirty || animate || tick || timestamp <= lightFadeUntil
             lastSecond = Int(timestamp)
             dirty = false
             let scale = window?.screen.nativeScale ?? contentScaleFactor

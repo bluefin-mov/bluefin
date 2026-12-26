@@ -604,7 +604,7 @@ impl Pass {
         values[136..BASE_WORDS - 4].copy_from_slice(&sky[4..]);
         let bulbs = self
             .bank
-            .palette(s.lighting(), &s.bulbs.borrow()[s.room_id()]);
+            .palette(s.lighting(), &s.rendered_bulbs.get());
         let (lights, receiver) = values[BASE_WORDS - 4..].split_at_mut(bulbs.as_flattened().len());
         lights.copy_from_slice(bulbs.as_flattened());
         receiver[..4].copy_from_slice(&s.instruments());
@@ -613,7 +613,7 @@ impl Pass {
         );
         receiver[8..12].copy_from_slice(&s.transport_state());
         let (lamps, power) =
-            geometry::fixtures::specular(s.room_id(), s.lighting(), &s.bulbs.borrow()[s.room_id()]);
+            geometry::fixtures::specular(s.room_id(), s.lighting(), &s.rendered_bulbs.get());
         let (discs, flux) = receiver[12..].split_at_mut(4 * geometry::fixtures::GLOSS_LIGHTS);
         discs.copy_from_slice(lamps.as_flattened());
         let (flux, pendant) = flux.split_at_mut(power.as_flattened().len());
