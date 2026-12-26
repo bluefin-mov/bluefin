@@ -92,6 +92,11 @@ fn cover(index: usize, s: f32) -> gpui::Div {
             0x16274d,
             "M15 56V9l32 8-32 10M25 54l12-19 14 19zM5 55h20",
         ),
+        BEACON => (
+            0x176681,
+            0x08253e,
+            "M18 55h28l-4-24H22zM16 31h32M23 30V16h18v14M17 16h30L32 4zM14 21l-9-3M50 21l9-3M22 41h20",
+        ),
         i if (PARTIES..BUILTINS).contains(&i) => (
             0xb13c74,
             0x49228a,
@@ -182,7 +187,9 @@ impl Bluefin {
         let g = &self.games;
         let wide = width > 660.;
         let touch = search_input::touch_first();
-        let primary = if self.television {
+        // Sidebar vs top bar is a layout choice on Apple TV.
+        let tv = cfg!(target_os = "tvos") || self.television;
+        let primary = if tv {
             "Remote"
         } else if touch {
             "Touch"
@@ -191,8 +198,8 @@ impl Bluefin {
         };
         let controls: String = if g.pad.status & 128 != 0 {
             format!("{primary}  +  Controller connected")
-        } else if self.television {
-            "Siri Remote ready   ·   Right changes category".into()
+        } else if tv {
+            format!("{BUILTINS} games   ·   Siri Remote ready   ·   Right changes category")
         } else {
             format!("{BUILTINS} games   ·   {primary} or controller")
         };
@@ -301,10 +308,11 @@ impl Bluefin {
             let (title,hint,tag):(String,String,String) = match entry {
                 Row::Game(id)=>{
                     let t=&g.rows[id];
-                    let input=if self.television {"Remote or controller"}else if touch {"Touch or controller"}else{"Keyboard or controller"};
+                    let input=if tv {"Siri Remote or controller"}else if touch {"Touch or controller"}else{"Keyboard or controller"};
                     let mode=match id{
                         0 if !g.saved.is_null()=>"Resume",
-                        1|9|14=>"2 players here",
+                        1|9=>"2 players here",
+                        i if i==CLASSICS+4=>"2 players here",
                         2 if CONNECT=>"Solo or invite phones",
                         7|8 if CONNECT=>"2 players here or online",
                         7|8=>"2 players here",
@@ -560,7 +568,7 @@ impl Bluefin {
         let g = &self.games;
         let area = visible_area(w);
         let (width, height): (f32, f32) = (area.size.width.into(), area.size.height.into());
-        let tv = self.television;
+        let tv = cfg!(target_os = "tvos") || self.television;
         let tight = height < 490.;
         let side = width > 680. && width > height;
         let size = ((width - 44.) / 4.)

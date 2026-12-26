@@ -2,10 +2,12 @@
 use super::view::{MINT, MUTED, WHITE, action, text};
 use super::*;
 use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, TouchDragEvent, TouchPhase};
+mod beacon;
 mod model;
 use model::{Breaker, Catcher, Trail};
 
 enum Game {
+    Sprint(beacon::Courier),
     Break(Breaker),
     Trail(Trail),
     Catch(Catcher),
@@ -14,6 +16,21 @@ pub(super) struct Arcade {
     game: Game,
 }
 impl Arcade {
+    pub(super) fn courier(stage: usize) -> Self {
+        Self {
+            game: Game::Sprint(beacon::Courier::new().at(stage)),
+        }
+    }
+    pub(super) fn is_courier(&self) -> bool {
+        matches!(self.game, Game::Sprint(_))
+    }
+    pub(super) fn next_beacon_stage(&self) -> Option<usize> {
+        if let Game::Sprint(d) = &self.game {
+            d.next()
+        } else {
+            None
+        }
+    }
     pub(super) fn new(kind: usize, seed: u64) -> Self {
         Self {
             game: match kind {
@@ -25,6 +42,7 @@ impl Arcade {
     }
     pub(super) fn running(&self) -> bool {
         match &self.game {
+            Game::Sprint(d) => d.active,
             Game::Break(b) => b.active,
             Game::Trail(t) => t.active,
             Game::Catch(c) => c.active,
@@ -33,6 +51,7 @@ impl Arcade {
     pub(super) fn key(&mut self, key: &str, _cursor: &mut usize) {
         let enter = matches!(key, "enter" | "space");
         match &mut self.game {
+            Game::Sprint(d) => d.key(key),
             Game::Break(b) => {
                 if enter {
                     b.start()
@@ -68,6 +87,7 @@ impl Arcade {
     }
     pub(super) fn tick(&mut self, delta_ms: f64, buttons: u32) {
         match &mut self.game {
+            Game::Sprint(d) => d.tick(delta_ms),
             Game::Break(b) => b.tick(delta_ms, buttons),
             Game::Trail(t) => t.tick(delta_ms),
             Game::Catch(c) => c.tick(delta_ms, buttons),
@@ -88,6 +108,7 @@ impl Arcade {
         cx: &mut Context<Bluefin>,
     ) -> gpui::Div {
         let (status, instruction, over, active) = match &self.game {
+            Game::Sprint(d) => return d.view(width, height, cx),
             Game::Break(b) => (
                 format!(
                     "Level {}    {} points    {} lives",
@@ -130,6 +151,7 @@ impl Arcade {
             field = field.child(rect(0., y as f64 * 14., 100., 0.14, 0x143149, scale));
         }
         match &self.game {
+            Game::Sprint(_) => unreachable!(),
             Game::Break(b) => {
                 for brick in b.bricks.iter().filter(|b| b.hp > 0) {
                     field = field.child(rect(

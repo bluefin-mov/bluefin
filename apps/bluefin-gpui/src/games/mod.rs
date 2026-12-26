@@ -19,7 +19,8 @@ use boards::{Light, Pairs, Quiz, Run, seed};
 use import::Personal;
 use serde_json::{Value, json};
 
-const CLASSICS: usize = 10;
+const BEACON: usize = 10;
+const CLASSICS: usize = BEACON + 1;
 const PARTIES: usize = CLASSICS + collection::CATALOG.len();
 const BUILTINS: usize = PARTIES + if CONNECT { 2 } else { 0 };
 const CONNECT: bool = cfg!(not(target_family = "wasm")) || cfg!(feature = "static-site");
@@ -101,6 +102,11 @@ const CATALOG: [(&str, &str, &str); CLASSICS] = [
         "siege",
         "Signal Siege",
         "Pass the screen in secret. Outrank your rival and capture their beacon.",
+    ),
+    (
+        "beacon-sprint",
+        "Beacon Sprint",
+        "Run, wall kick and catch updrafts through 12 rooftop courses.",
     ),
 ];
 const PARTY: [(&str, &str, &str); 2] = [
@@ -234,6 +240,7 @@ pub(super) struct Games {
     suspended: Option<(usize, Box<nes::Console>)>,
     saved: Value,
     best: u32,
+    beacon_stage: usize,
     notice: String,
 }
 impl Default for Games {
@@ -243,6 +250,7 @@ impl Default for Games {
         } else {
             host::game_save().unwrap_or_default()
         };
+        let beacon_stage = serde_json::from_value(saved[2].clone()).unwrap_or_default();
         let best = serde_json::from_value(saved[1].clone()).unwrap_or_default();
         let saved = Light::load(&saved[0]).map_or(Value::Null, |board| board.save());
         Self {
@@ -271,6 +279,7 @@ impl Default for Games {
             suspended: None,
             saved,
             best,
+            beacon_stage,
             notice: String::new(),
         }
     }
@@ -371,7 +380,7 @@ impl Games {
         self.play.is_some()
     }
     fn persist(&mut self) {
-        if !cfg!(test) && !host::save_game(json!([self.saved, self.best])) {
+        if !cfg!(test) && !host::save_game(json!([self.saved, self.best, self.beacon_stage])) {
             self.notice = "Progress available in this session only".into()
         }
     }
@@ -455,6 +464,7 @@ impl Games {
             2 => Play::Quiz(Quiz::new(seed())),
             3 => Play::Run(Run::new(seed())),
             4..=6 => Play::Arcade(Box::new(arcade::Arcade::new(index - 4, seed().into()))),
+            BEACON => Play::Arcade(Box::new(arcade::Arcade::courier(self.beacon_stage))),
             7..=9 => {
                 self.cursor = if index == 9 { 0 } else { 52 };
                 Play::Table(Box::new(table::Table::new(index - 7, seed().into())))
@@ -605,7 +615,15 @@ impl Games {
                     self.image = frame.map(display);
                 }
             }
-            Some(Play::Arcade(game)) => game.tick(delta, self.pad.status),
+            Some(Play::Arcade(game)) => {
+                game.tick(delta, self.pad.status);
+                if let Some(next) = game.next_beacon_stage()
+                    && next != self.beacon_stage
+                {
+                    self.beacon_stage = next;
+                    self.persist();
+                }
+            }
             Some(Play::Table(game)) => {
                 if let Some(room) = &self.room {
                     room.board(game, &mut self.cursor, self.index == 7)
@@ -871,13 +889,29 @@ impl Bluefin {
         }
         // The console samples all held buttons together, not just a single
         // rising edge. Reserve Y for its menu so B and Start reach the game.
-        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
         let old_status = self.games.pad.status;
         #[allow(unused_mut)]
         let mut key = self.games.pad.edge(status, now);
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
         if self.games.pause.is_none() && matches!(self.games.play, Some(Play::Nes(_))) {
             key = (status & 8192 != 0 && old_status & 8192 == 0).then_some("escape")
+        }
+        // A pad can send direction and jump in the same sample. Keep both,
+        // but never turn a held Up into automatic repeated jumps.
+        if self.games.pause.is_none()
+            && !self.in_menu
+            && let Some(Play::Arcade(game)) = &mut self.games.play
+            && game.is_courier()
+        {
+            let pressed = status & !old_status;
+            if pressed & 32 == 0 {
+                for (bit, action) in [(4, "left"), (8, "right"), (2, "down"), (17, "enter")] {
+                    if pressed & bit != 0 {
+                        game.key(action, &mut self.games.cursor);
+                    }
+                }
+                key = None;
+            }
         }
         if let Some(key) = key
             && !self.in_menu
