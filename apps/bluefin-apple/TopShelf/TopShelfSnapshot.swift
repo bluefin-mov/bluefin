@@ -25,6 +25,7 @@ struct TopShelfSnapshot: Codable {
     static let group = "group.mov.bluefin.app.topshelf"
     static let preference = "bluefin.showLibraryInTopShelf"
     static let maximumCards = 6
+    static let maximumImageSize = 128 * 1024
     static let previewPreference = "bluefin.topShelf.libraryClips"
     #if BLUEFIN_SHELF_KEYCHAIN
     static let maximumVideoSize = 512 * 1024
@@ -96,7 +97,7 @@ struct TopShelfSnapshot: Codable {
         // Alternating slots keep the prior generation readable during replacement.
         for (index, card) in cards.enumerated() where !previewsOnly {
             let jpeg = try Data(contentsOf: folder.appendingPathComponent(card.image.uuidString + ".jpg"))
-            guard jpeg.count <= 128 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+            guard jpeg.count <= Self.maximumImageSize else { throw CocoaError(.fileWriteOutOfSpace) }
             try Self.write(Data(card.image.uuidString.utf8) + jpeg, name: slot(index))
         }
         try Self.write(manifest, name: "snapshot")
@@ -115,24 +116,31 @@ struct TopShelfSnapshot: Codable {
     func sharedImage(for card: Card) -> Data? {
         guard let index = cards.firstIndex(where: { $0.image == card.image }),
               let bytes = Self.value(slot(index)), bytes.starts(with: card.image.uuidString.utf8),
-              (37...(128 * 1024 + 36)).contains(bytes.count) else { return nil }
+              (37...(Self.maximumImageSize + 36)).contains(bytes.count) else { return nil }
         return bytes.dropFirst(36)
     }
     #endif
 
+    // Home renders artwork in a separate sandbox. A readable file URL in the
+    // provider can still produce a black shelf. Inline the bounded JPEG so
+    // Home needs neither filesystem access nor a signed library URL.
     func imageURL(for card: Card) -> URL? {
         guard let folder else { return nil }
-        let image = folder.appendingPathComponent(card.image.uuidString + ".jpg")
-        #if BLUEFIN_SHELF_KEYCHAIN
-        if !FileManager.default.isReadableFile(atPath: image.path) {
-            guard let jpeg = sharedImage(for: card) else { return nil }
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try jpeg.write(to: image, options: .atomic)
-            } catch { return nil }
+        let file = folder.appendingPathComponent(card.image.uuidString + ".jpg")
+        func localJPEG() -> Data? {
+            guard let attrs = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                  attrs.isRegularFile == true, attrs.isSymbolicLink != true,
+                  let size = attrs.fileSize, (1...Self.maximumImageSize).contains(size) else { return nil }
+            return try? Data(contentsOf: file)
         }
+        #if BLUEFIN_SHELF_KEYCHAIN
+        let bytes = localJPEG() ?? sharedImage(for: card)
+        #else
+        let bytes = localJPEG()
         #endif
-        return FileManager.default.isReadableFile(atPath: image.path) ? image : nil
+        guard let jpeg = bytes, jpeg.count <= Self.maximumImageSize,
+              jpeg.starts(with: [0xff, 0xd8, 0xff]), jpeg.suffix(2).elementsEqual([0xff, 0xd9]) else { return nil }
+        return URL(string: "data:image/jpeg;base64," + jpeg.base64EncodedString())
     }
 
     // Only local, size-bounded previews can cross the extension boundary.

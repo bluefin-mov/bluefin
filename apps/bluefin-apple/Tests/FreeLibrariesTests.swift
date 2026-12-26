@@ -505,8 +505,17 @@ final class SectionRoutingTests: XCTestCase {
             XCTAssertNotNil(item.displayAction)
             let url = try XCTUnwrap(item.imageURL(for: .screenScale1x))
             XCTAssertEqual(item.imageURL(for: .screenScale2x), url)
-            XCTAssertNotNil(UIImage(contentsOfFile: url.path))
+            XCTAssertEqual(url.scheme, "data")
+            let payload = try XCTUnwrap(url.absoluteString.split(separator: ",").last)
+            let decoded = try XCTUnwrap(Data(base64Encoded: String(payload)))
+            XCTAssertEqual(decoded, jpeg)
+            XCTAssertNotNil(UIImage(data: decoded))
         }
+        let file = folder.appendingPathComponent(card.image.uuidString + ".jpg")
+        try Data(repeating: 0, count: TopShelfSnapshot.maximumImageSize + 1).write(to: file)
+        XCTAssertNil(snapshot.content())
+        try Data("invalid".utf8).write(to: file)
+        XCTAssertNil(snapshot.content())
         snapshot.libraryIdentity = "library"
         let play = try XCTUnwrap(snapshot.launchURL(for: card, play: true))
         let updated = TopShelfSnapshot.Card(id: card.id, title: "Renamed", image: UUID(), playable: true)
@@ -529,6 +538,16 @@ final class SectionRoutingTests: XCTestCase {
         let movie = MediaItem(Id: "movie", Type: "Movie")
         let home = HomePage(resume: [ep], latest: [MediaItem(Id: "song", Type: "Audio"),movie], nextUp: [next])
         XCTAssertEqual(TVTopShelfSync.candidates(home).map { $0.0.Id }, ["one", "movie"])
+        let finished = MediaItem(Id: "credits", Type: "Movie", RunTimeTicks: 1000,
+                                 UserData: UserData(PlaybackPositionTicks: 980))
+        let many = (1...9).map { MediaItem(Id: "movie-\($0)", Type: "Movie") }
+        let series = HomePage(resume: [finished, ep] + many, latest: [movie],
+                              nextUp: [next, MediaItem(Id: "new", Type: "Episode", SeriesId: "other")])
+        let picks = TVTopShelfSync.candidates(series)
+        XCTAssertEqual(picks.prefix(3).map { $0.0.Id }, ["one", "new", "movie"])
+        XCTAssertEqual(picks.last?.0.Id, "credits")
+        XCTAssertEqual(picks.prefix(3).map { $0.1 }, ["Continue watching", "Up next", "Recently added"])
+
     }
     #endif
 

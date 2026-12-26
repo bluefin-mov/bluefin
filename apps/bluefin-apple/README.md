@@ -265,15 +265,21 @@ The normal `project.yml` retains SharePlay and the Apple TV Top Shelf extension.
 Signing those capabilities requires a compatible provisioning profile.
 For development teams with a provisioned extension and shared Keychain
 but no App Group, use `project-shelf.yml` or `project-gpui-shelf.yml`.
-The extension builds an Actions carousel from a bounded snapshot. It reads
-local artwork and has no access to a server token. Both standard and wide
-brand assets cover the case where no snapshot is available.
+The extension builds an Actions carousel with up to six titles from Continue
+Watching, Up Next and Recently Added. Episodes stay linked to the exact
+playback item even when they use the series logo or backdrop. Artwork is
+composed in the app and delivered as bounded inline JPEGs for both screen
+scales. Home cannot rely on file URLs inside the extension's sandbox. Keep
+credentials, server addresses and video data out of the image URLs.
+Standard and wide brand assets cover the case where no snapshot is available.
 
 To qualify Top Shelf on a physical Apple TV, put the app in the first row.
-Open a test library, return Home, and focus the app. Verify artwork, title,
-Play and Details. Check that a refresh during cold launch preserves the
-action, then sign out and check that the old action is rejected. A delivery
-receipt in the development extension confirms item construction only.
+Open a test library, return Home, and focus the app. Check that the actual
+shelf displays artwork and legible text. Press Up to check Play and More
+Info, and verify that neither navigation arrow covers any text. Check that
+a refresh during cold launch preserves the action, then sign out and check
+that the old action is rejected. A delivery receipt in the development
+extension confirms item construction only.
 
 A free Personal Team can use the separate iPhone, iPad and Apple TV
 development profile with this command.

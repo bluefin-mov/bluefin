@@ -22,6 +22,7 @@ final class ContentProvider: TVTopShelfContentProvider {
                 $0.imageURL(for: .screenScale2x) != nil
             }.count
             let file = folder.appendingPathComponent("actions-carousel-\(count).ready")
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try? Data("ready".utf8).write(to: file, options: .atomic)
         }
         #endif
