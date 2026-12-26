@@ -215,7 +215,15 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         // Ask for the resume fragment first. Waiting for fragment zero before
         // seeking costs a full extra download on a paired library.
         const startPosition = plan.live ? -1 : bookmark;
-        state.hls=new Hls({...globalThis.bluefinStreamOptions?.(video),startPosition,enableWorker:false,maxBufferLength:plan.live?20:30,maxMaxBufferLength:plan.live?40:60,backBufferLength:plan.live?10:60,maxBufferSize:(plan.live?32:64)*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:20000,fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1});
+        const options = {...globalThis.bluefinStreamOptions?.(video)};
+        if (meshHandle && !plan.live) {
+          // navigator.connection measures the LAN, not the path to this
+          // library. Start on a small segment, then use hls.js throughput
+          // samples to choose subsequent levels. Never pin manual quality.
+          options.startLevel = 0;
+          options.abrEwmaDefaultEstimate = 200000;
+        }
+        state.hls=new Hls({...options,startPosition,enableWorker:false,maxBufferLength:plan.live?20:30,maxMaxBufferLength:plan.live?40:60,backBufferLength:plan.live?10:60,maxBufferSize:(plan.live?32:64)*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:20000,fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1});
         globalThis.bluefinWatchDecoder?.(video,state.hls,Hls.Events);
         // The playing fragment can lag several downloads behind the ABR
         // decision. Use its bytes and media duration, never network speed.
@@ -272,7 +280,8 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
           }
           return [video.currentTime,end,video.__bluefinTransfer?.bytes];
         }
-        let last=progress(),ticks=0;
+        let last=progress(),ticks=0,startup=0;
+        let starting=!!meshHandle && !plan.live;
         state.watch=setInterval(()=>{
           if(!eligible())return;
           const sample=progress();
@@ -287,9 +296,16 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
             sample.every((value,i)=>value===last[i]);
           ticks=waiting?ticks+1:0;
           last=sample;
-          if(ticks>=15){
+          // A trickle of bytes can keep the network watchdog alive forever
+          // before the first frame. Bound that wait independently, including
+          // a pending initial seek. A real pause must never restart playback.
+          if (playing || video.readyState>=3) starting=false;
+          startup=starting && !video.paused && !video.ended ? startup+1 : 0;
+          if(ticks>=15 || startup>=12){
+            startup=0;
             ticks=0;
             recover('networkError');
+            if(state.failed)state.hls.stopLoad?.();
           }
         },1000);
         state.hls.loadSource(ack.route);state.hls.attachMedia(video);

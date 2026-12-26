@@ -99,3 +99,42 @@ test('feature-length paired VOD keeps first and last segments in the owning wind
   await s.message('viewer',{op:'clear'});
   assert.equal((await s.get('viewer',variant+'/0.ts')).status,403);
 });
+
+test('paired single-rendition transcodes adapt without exposing URLs or mixing levels at resume',async()=>{
+  const s=setup(), base='https://server.example/root/',prefix='/root/Videos/abc/';
+  const master=base+'Videos/abc/master.m3u8';
+  const grant=await s.message('viewer',{op:'start',base,authorization:'',meshHandle:'bluefin-mesh-v1:'+'a'.repeat(64),
+    plan:{prefix,hls:true,live:false,item:{RunTimeTicks:3600000000},url:master}});
+  const session=vm.runInContext('sessions.get("viewer")',s.context);
+  const info='#EXT-X-STREAM-INF:BANDWIDTH=4000000,VIDEO-RANGE=SDR,CODECS="avc1.64001E,mp4a.40.2",RESOLUTION=704x480';
+  const main='main.m3u8?VideoCodec=h264&AudioCodec=aac&AudioStreamIndex=3&SubtitleStreamIndex=4&SegmentContainer=ts&SegmentLength=2&AllowVideoStreamCopy=false&AllowAudioStreamCopy=false&VideoBitrate=3808000&AudioBitrate=192000&MaxWidth=720&api_key=discard';
+  const text='#EXTM3U\n'+info+'\n'+main+'\n';
+  const rewrite=v=>s.context.rewrite(session,v,master);
+  const manifest=rewrite(text);
+  const paths=manifest.split('\n').filter(v=>v.startsWith('/'));
+  assert.equal(paths.length,6);
+  assert(manifest.includes(info));
+  assert(!/example|discard|Bitrate=/.test(manifest));
+  for (const path of paths) {
+    assert((await (await s.get('viewer',path)).text()).includes(path+'/116.ts'));
+    assert(Number(new URL(session.resources.get(path)).searchParams.get('MaxWidth'))<=720);
+  }
+  for (const [index,bitrate] of [[0,87000],[5,3808000],[0,87000]]) {
+    const segment=paths[index]+'/116.ts',url=new URL(s.context.fixedSegment(session,segment));
+    assert.equal(url.searchParams.get('runtimeTicks'),'2320000000');
+    assert.equal(url.searchParams.get('VideoBitrate'),String(bitrate));
+    assert.equal(url.searchParams.get('AudioStreamIndex'),'3');
+    assert.equal(url.searchParams.get('SubtitleStreamIndex'),'4');
+    assert(!url.search.includes('discard'));
+    assert.equal((await s.get('other',segment)).status,403);
+  }
+  for(const original of [text.replace('h264','hevc'),text.replace('SDR','PQ'),
+      text.replace('StreamCopy=false','StreamCopy=true'),text.replace('3808000','87000').replace('192000','48000'),
+      text.replace('SegmentLength=2','SegmentLength=6'),text+'#EXT-X-MEDIA:TYPE=AUDIO\n',
+      text+info+'\n'+main+'\n']){
+    assert.equal(s.context.pairedVariants(session,original,master),original);
+  }
+  assert.throws(()=>rewrite(text.replace('main.m3u8','https://elsewhere.example/main.m3u8')));
+  await s.message('viewer',{op:'clear'});
+  assert.equal((await s.get('viewer',paths[0]+'/116.ts')).status,403);
+});

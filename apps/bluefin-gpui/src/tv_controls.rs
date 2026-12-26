@@ -230,7 +230,9 @@ fn notice(root: &HtmlElement, message: &str) {
 }
 
 pub(crate) fn preference_error(video: &HtmlVideoElement, message: &str) {
-    if let Some(root) = panel(video) { notice(&root, message); }
+    if let Some(root) = panel(video) {
+        notice(&root, message);
+    }
 }
 
 pub(crate) fn airplay(v: &HtmlVideoElement, panel: &HtmlElement) {
@@ -393,10 +395,18 @@ fn tray(root: &HtmlElement, selected: &str) {
 pub(crate) fn sync_room_mode(root: &HtmlElement) {
     let mode = super::room_mode().key();
     for choice in ["on", "off", "auto"] {
-        if let Ok(buttons) = root.query_selector_all(&format!("[data-key=rooms-{choice}],[data-action=rooms-{choice}]")) {
+        if let Ok(buttons) = root.query_selector_all(&format!(
+            "[data-key=rooms-{choice}],[data-action=rooms-{choice}]"
+        )) {
             for i in 0..buttons.length() {
-                if let Some(button) = buttons.item(i).and_then(|node| node.dyn_into::<web_sys::Element>().ok()) {
-                    let _ = button.set_attribute("aria-pressed", if choice == mode { "true" } else { "false" });
+                if let Some(button) = buttons
+                    .item(i)
+                    .and_then(|node| node.dyn_into::<web_sys::Element>().ok())
+                {
+                    let _ = button.set_attribute(
+                        "aria-pressed",
+                        if choice == mode { "true" } else { "false" },
+                    );
                 }
             }
         }
@@ -463,15 +473,21 @@ struct Idle {
     fade: Closure<dyn FnMut()>,
 }
 impl Idle {
-    fn new(root: &HtmlElement) -> Self {
+    fn new(root: &HtmlElement, tx: UnboundedSender<Update>) -> Self {
         let root = root.clone();
         Self {
             timer: Cell::new(None),
             fade: Closure::wrap(Box::new(move || {
-                if !root.has_attribute("data-seek")
-                    && !root.has_attribute("data-grip")
-                {
+                if !root.has_attribute("data-seek") && !root.has_attribute("data-grip") {
                     flag(&root, "data-away", true);
+                    if root
+                        .query_selector("#bf-guide:not([hidden])")
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        let _ = tx.unbounded_send(Update::Guide("close".to_owned()));
+                    }
                 }
             })),
         }
@@ -487,12 +503,15 @@ impl Idle {
         self.cancel();
         flag(root, "data-away", false);
         update_time(root, video);
-        if let Some(w) = web_sys::window()
-        {
+        if let Some(w) = web_sys::window() {
             self.timer.set(
                 w.set_timeout_with_callback_and_timeout_and_arguments_0(
                     self.fade.as_ref().unchecked_ref(),
-                    if root.has_attribute("data-edit") { 12_000 } else { 4_000 },
+                    if root.has_attribute("data-edit") || root.has_attribute("data-guide-open") {
+                        12_000
+                    } else {
+                        4_000
+                    },
                 )
                 .ok(),
             );
@@ -520,6 +539,7 @@ pub(super) struct Controls {
     root: HtmlElement,
     video: HtmlVideoElement,
     listener: Closure<dyn FnMut(web_sys::Event)>,
+    room_guide: Closure<dyn FnMut(web_sys::Event)>,
 }
 impl Controls {
     pub(super) fn new(
@@ -533,7 +553,9 @@ impl Controls {
         root.set_hidden(true);
         dock(&root, include_str!("../assets/television.html"), false);
         doc.body()?.append_child(&root).ok()?;
-        if super::direct(video) { place_direct(video); }
+        if super::direct(video) {
+            place_direct(video);
+        }
         if let Ok(Some(name)) = root.query_selector(".name") {
             name.set_text_content(Some(title));
         }
@@ -544,16 +566,40 @@ impl Controls {
             flag(&button, "hidden", false);
             flag(&root, "data-share", true);
         }
-        let idle = Rc::new(Idle::new(&root));
+        let idle = Rc::new(Idle::new(&root, tx.clone()));
         let panel = root.clone();
         let v = video.clone();
+        let guide_sender = tx.clone();
+        let room_guide = Closure::wrap(Box::new(move |event: web_sys::Event| {
+            let Some(target) = event
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            else {
+                return;
+            };
+            if let Ok(Some(button)) = target.closest("#bf-room [data-action^='guide:']") {
+                if let Some(action) = button
+                    .get_attribute("data-action")
+                    .and_then(|a| a.strip_prefix("guide:").map(str::to_owned))
+                {
+                    let _ = guide_sender.unbounded_send(Update::Guide(action));
+                }
+            }
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        video
+            .owner_document()?
+            .add_event_listener_with_callback("click", room_guide.as_ref().unchecked_ref())
+            .ok()?;
         let mut pull = Pull::default();
         let mut drag: Option<Contact> = None;
         let mut suppress = false;
         let listener = Closure::wrap(Box::new(move |event: web_sys::Event| {
             let kind = event.type_();
             if matches!(kind.as_str(), "pointerdown" | "pointermove")
-                && event.target().as_ref().is_some_and(|t| t == v.unchecked_ref::<web_sys::EventTarget>())
+                && event
+                    .target()
+                    .as_ref()
+                    .is_some_and(|t| t == v.unchecked_ref::<web_sys::EventTarget>())
             {
                 if super::direct(&v) {
                     idle.reveal(&panel, &v);
@@ -563,7 +609,9 @@ impl Controls {
             if super::direct(&v) && kind != "timeupdate" {
                 place_direct(&v);
             }
-            if kind == "resize" || kind == "scroll" { return; }
+            if kind == "resize" || kind == "scroll" {
+                return;
+            }
             if kind == "timeupdate" || kind == "durationchange" {
                 update_time(&panel, &v);
                 return;
@@ -676,7 +724,10 @@ impl Controls {
                     return;
                 }
                 if action == "show" {
-                    if panel.has_attribute("data-edit") {
+                    if panel.has_attribute("data-guide-open") {
+                        let _ = tx.unbounded_send(Update::Guide("close".to_owned()));
+                        idle.reveal(&panel, &v);
+                    } else if panel.has_attribute("data-edit") {
                         tray(&panel, "playback");
                         idle.reveal(&panel, &v);
                     } else if panel.has_attribute("data-away") {
@@ -688,6 +739,11 @@ impl Controls {
                 }
                 idle.reveal(&panel, &v);
                 notice(&panel, "");
+                if let Some(action) = action.strip_prefix("guide:") {
+                    tray(&panel, "playback");
+                    let _ = tx.unbounded_send(Update::Guide(action.to_owned()));
+                    return;
+                }
                 if matches!(action.as_str(), "picture" | "lighting" | "rooms") {
                     let open = target.get_attribute("aria-expanded").as_deref() == Some("true");
                     tray(&panel, if open { "playback" } else { &action });
@@ -707,7 +763,13 @@ impl Controls {
                     }
                 }
                 let update = match action.as_str() {
-                    "rooms-on" | "rooms-off" | "rooms-auto" => Update::Rooms(crate::catalog::RoomMode::parse(action.strip_prefix("rooms-"))),
+                    "rooms-on" | "rooms-off" | "rooms-auto" => Update::Rooms(
+                        crate::catalog::RoomMode::parse(action.strip_prefix("rooms-")),
+                    ),
+                    "exit" => {
+                        collapse(&v);
+                        Update::Exit
+                    }
                     "minimize" | "collapse" => {
                         collapse(&v);
                         Update::Gesture(crate::dismiss::Drag::Release(true))
@@ -870,12 +932,14 @@ impl Controls {
         }
         if let Some(window) = web_sys::window() {
             for name in ["resize", "scroll"] {
-                let _ = window.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
+                let _ = window
+                    .add_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
             }
         }
         Some(Self {
             root,
             listener,
+            room_guide,
             video: video.clone(),
         })
     }
@@ -883,9 +947,18 @@ impl Controls {
 
 impl Drop for Controls {
     fn drop(&mut self) {
+        if let Some(doc) = self.video.owner_document() {
+            let _ = doc.remove_event_listener_with_callback(
+                "click",
+                self.room_guide.as_ref().unchecked_ref(),
+            );
+        }
         if let Some(window) = web_sys::window() {
             for name in ["resize", "scroll"] {
-                let _ = window.remove_event_listener_with_callback(name, self.listener.as_ref().unchecked_ref());
+                let _ = window.remove_event_listener_with_callback(
+                    name,
+                    self.listener.as_ref().unchecked_ref(),
+                );
             }
         }
         if let Some(d) = self.root.owner_document() {
@@ -925,24 +998,41 @@ pub(crate) fn hide(video: &HtmlVideoElement) {
 }
 
 /// Keep presentation choices reachable over the existing flat decoder.
-/// The browser retains its native transport and caption controls here.
+/// Use the same Bluefin transport with the direct decoder and room view.
 pub(crate) fn place_direct(video: &HtmlVideoElement) {
     let Some(root) = panel(video) else { return };
-    if matches!(video.get_attribute("data-native-player").as_deref(), Some("fullscreen" | "video")) || native(video) { hide(video); return; }
+    if matches!(
+        video.get_attribute("data-native-player").as_deref(),
+        Some("fullscreen" | "video")
+    ) || native(video)
+    {
+        hide(video);
+        return;
+    }
     let area = video.get_bounding_client_rect();
-    if video.hidden() || area.width() < 80. || area.height() < 80. { root.set_hidden(true); return; }
+    let docked = video.owner_document().and_then(|d| d.body())
+        .is_some_and(|body| body.has_attribute("data-player-docked"));
+    if docked || video.hidden() || area.width() < 80. || area.height() < 80. {
+        root.set_hidden(true);
+        return;
+    }
     let first = !root.has_attribute("data-flat") || root.hidden();
     flag(&root, "data-flat", true);
+    video.set_controls(false);
+    playback_state(&root, video);
+    update_time(&root, video);
     // Anchor controls to the player viewport, not the letterboxed image.
     // In portrait the image alone may only be 180 points high.
-    let style = if video.style().get_property_value("position").as_deref() == Ok("fixed") {
-        String::from("position:fixed;inset:0")
-    } else {
-        format!("position:fixed;left:{}px;top:{}px;width:{}px;height:{}px", area.left(), area.top(), area.width(), area.height())
-    };
-    if root.get_attribute("style").as_deref() != Some(style.as_str()) { let _ = root.set_attribute("style", &style); }
+    // Library videos get their position from a stylesheet. Reading only
+    // the inline style anchored the dock to the letterboxed picture.
+    const VIEWPORT: &str = "position:fixed;inset:0";
+    if root.get_attribute("style").as_deref() != Some(VIEWPORT) {
+        let _ = root.set_attribute("style", VIEWPORT);
+    }
     root.set_hidden(false);
-    if first { sync_room_mode(&root); }
+    if first {
+        sync_room_mode(&root);
+    }
 }
 
 pub(crate) fn reveal_direct(video: &HtmlVideoElement) {
@@ -958,9 +1048,13 @@ pub(crate) fn reveal_direct(video: &HtmlVideoElement) {
     // Reposition after the room removes its projected decoder plane. This
     // also runs for paused playback, which has no future timeupdate to help.
     let next = Closure::once_into_js(move || {
-        if root.is_connected() && video.is_connected() && super::direct(&video) { place_direct(&video); }
+        if root.is_connected() && video.is_connected() && super::direct(&video) {
+            place_direct(&video);
+        }
     });
-    if let Some(window) = web_sys::window() { let _ = window.request_animation_frame(next.unchecked_ref()); }
+    if let Some(window) = web_sys::window() {
+        let _ = window.request_animation_frame(next.unchecked_ref());
+    }
 }
 
 pub(crate) fn flag(e: &web_sys::Element, key: &str, enabled: bool) {
@@ -1096,4 +1190,98 @@ pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Opt
     if first && let Ok(event) = web_sys::Event::new("reveal") {
         let _ = root.dispatch_event(&event);
     }
+}
+
+/// The shared Rust guide owns all item lookups and actions. Only its current
+/// view is copied into the decoder's glass layer, keeping it above native video.
+pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool {
+    let root = if super::direct(video) {
+        panel(video)
+    } else {
+        video
+            .owner_document()
+            .and_then(|d| d.get_element_by_id("bf-room"))
+            .and_then(|r| r.dyn_into::<HtmlElement>().ok())
+    };
+    let Some(root) = root else { return false };
+    let Some(doc) = root.owner_document() else {
+        return false;
+    };
+    let Some(deck) = root.query_selector(".deck").ok().flatten() else {
+        return false;
+    };
+    let json = model.to_string();
+    if root.get_attribute("data-guide-model").as_deref() == Some(json.as_str()) {
+        return true;
+    }
+    let _ = root.set_attribute("data-guide-model", &json);
+    let element = |tag: &str| doc.create_element(tag).ok();
+    if let Some(old) = root.query_selector(".guide-actions").ok().flatten() {
+        old.remove();
+    }
+    let Some(actions) = element("div") else {
+        return false;
+    };
+    actions.set_class_name("row guide-actions");
+    let add = |parent: &web_sys::Element, label: &str, action: &str| {
+        if let Some(button) = element("button") {
+            button.set_text_content(Some(label));
+            let _ = button.set_attribute("data-action", &format!("guide:{action}"));
+            let _ = parent.append_child(&button);
+        }
+    };
+    if let Some(skip) = model["skip"].as_str() {
+        add(&actions, skip, "skip");
+    }
+    if model["next"] == true {
+        add(&actions, "Next episode", "next");
+    }
+    add(&actions, "More", "more");
+    let _ = deck.append_child(&actions);
+    if let Some(old) = root.query_selector("#bf-guide").ok().flatten() {
+        old.remove();
+    }
+    let open = model["open"] == true;
+    flag(&root, "data-guide-open", open);
+    if super::direct(video) {
+        flag(&root, "data-edit", open);
+    }
+    if open {
+        let Some(menu) = element("section") else {
+            return false;
+        };
+        menu.set_id("bf-guide");
+        let _ = menu.set_attribute("role", "group");
+        let _ = menu.set_attribute("aria-label", "Playback menu");
+        if let Some(title) = element("strong") {
+            title.set_text_content(model["title"].as_str());
+            let _ = menu.append_child(&title);
+        }
+        add(&menu, "Close", "close");
+        if let Some(rows) = model["rows"].as_array() {
+            for row in rows {
+                if let (Some(label), Some(action)) = (row[0].as_str(), row[1].as_str()) {
+                    if action.is_empty() {
+                        if let Some(text) = element("div") {
+                            text.set_class_name("guide-detail");
+                            text.set_text_content(Some(label));
+                            let _ = menu.append_child(&text);
+                        }
+                    } else {
+                        add(&menu, label, action);
+                    }
+                }
+            }
+        }
+        let _ = deck.append_child(&menu);
+        if let Ok(event) = web_sys::Event::new("reveal") {
+            let _ = root.dispatch_event(&event);
+        }
+    }
+    // The room samples the scene under the dock. Its geometry changes
+    // after the asynchronous guide update, after the original click.
+    if !super::direct(video) && let Ok(event) = web_sys::Event::new("guidechange") {
+        let _ = root.dispatch_event(&event);
+    }
+    true
 }

@@ -44,7 +44,7 @@ pub(super) fn apply_room_preference(media: &HtmlVideoElement, mode: RoomMode) ->
             let _ = media.set_attribute("style", &style);
         }
     }
-    media.set_controls(!enabled);
+    media.set_controls(false);
     Ok(enabled)
 }
 
@@ -59,7 +59,7 @@ pub(super) fn prepare_player(media: &HtmlVideoElement, tile: &Tile) -> bool {
         && !room_mode().use_rooms(|| rooms_ready().unwrap_or(false));
     if direct {
         let _ = media.set_attribute(DIRECT, "");
-        media.set_controls(true);
+        media.set_controls(false);
     } else {
         let _ = media.remove_attribute(DIRECT);
     }
@@ -240,6 +240,7 @@ pub(crate) mod presentation;
 pub(crate) mod television;
 
 enum Update {
+    Guide(String),
     #[cfg(feature = "static-site")]
     Tracks,
     Room,
@@ -652,7 +653,7 @@ impl Player {
             .set_property("touch-action", "pan-x pinch-zoom");
         let native = prepare_player(&video, item);
         let checkpoint = Checkpoint::attach(&video, item);
-        video.set_controls(native || !item.screen_media());
+        video.set_controls(!item.screen_media() || checkpoint.is_none());
         video.set_autoplay(true);
         video
             .set_attribute("referrerpolicy", "no-referrer")
@@ -688,7 +689,7 @@ impl Player {
         if needs_hls {
             start_stream(&video, src);
             if native && item.screen_media() {
-                presentation::open(&video);
+                television::launch(&video);
             }
             return Ok(Self(video, checkpoint, return_focus, radio));
         }
@@ -707,11 +708,7 @@ impl Player {
             Self::play(&video);
         }
         if item.screen_media() && !video.hidden() {
-            if native {
-                presentation::open(&video);
-            } else {
-                television::launch(&video);
-            }
+            television::launch(&video);
         }
         Ok(Self(video, checkpoint, return_focus, radio))
     }
@@ -1315,6 +1312,7 @@ impl Checkpoint {
                             match update {
                                 #[cfg(feature = "static-site")]
                                 Update::Tracks => ui.video_tracks(cx),
+                                Update::Guide(action) => ui.queue_video_guide(action),
                                 Update::State => (),
                                 Update::Room => ui.enter_room(cx),
                                 Update::Rooms(mode) => ui.choose_room_mode(mode, cx),
