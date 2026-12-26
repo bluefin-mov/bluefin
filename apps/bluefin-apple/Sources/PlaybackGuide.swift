@@ -9,18 +9,28 @@ struct PlaybackWaitPolicy {
     private var since: TimeInterval?
     private var last = 0.0
     private var nudged = false
+    private var lastBytes: Int64 = 0
+    private var lastBuffer = 0.0
+    private var advancingSince: TimeInterval?
 
-    mutating func poll(waiting: Bool, at now: TimeInterval, position: Double, buffered: Double) -> Action {
+    mutating func poll(waiting: Bool, at now: TimeInterval, position: Double, buffered: Double, received: Int64 = 0) -> Action {
         guard waiting else { self = Self(); return .wait }
         let seconds = position.isFinite ? position : 0
+        // Fragmented MP4 may not publish a buffered range until a full
+        // fragment arrives. Never throw away a healthy transfer at 12s.
         if since == nil || abs(seconds - last) > 0.15 {
             since = now
             last = seconds
             nudged = false
+            advancingSince = now
+        } else if received > lastBytes || buffered > lastBuffer + 0.1 {
+            since = now
         }
+        lastBytes = received
+        lastBuffer = buffered
         let elapsed = now - (since ?? now)
-        if elapsed >= 12 { self = Self(); return .recover }
-        if !nudged && elapsed >= 1.5 && buffered >= 2 {
+        if elapsed >= 12 || now - (advancingSince ?? now) >= 45 { self = Self(); return .recover }
+        if !nudged && now - (advancingSince ?? now) >= 1.5 && buffered >= 2 {
             nudged = true
             return .start
         }

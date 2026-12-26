@@ -1050,7 +1050,7 @@ struct PublicPlaybackProgress {
                                       self.accountGeneration == generation, controller.roomControlID == nil else { return }
                                 var choice = controller.videoSelection
                                 choice.mediaSourceID = controller.selectedMediaSourceID
-                                await self.play(item, startAtTicks: ticks, videoOptions: choice, recovering: true)
+                                await self.play(item, startAtTicks: ticks, videoOptions: choice, fromGPUI: fromGPUI, recovering: true)
                                 if self.playback === controller {
                                     controller.recoveringVideo = false
                                     controller.failure = "The library could not resume this stream. Try a different quality."

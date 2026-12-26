@@ -241,7 +241,7 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
 // The Rust application retains its Metal window. UIKit owns the scene,
 // remote recognizers and display clock, and keeps the same catalog when leaving playback.
 @_silgen_name("bluefin_gpui_show") private func showWindow() -> UnsafeMutableRawPointer?
-@_silgen_name("bluefin_gpui_draw") private func drawFrame()
+@_silgen_name("bluefin_gpui_draw") private func drawFrame() -> Bool
 @_silgen_name("bluefin_gpui_press") private func pressKey(_ key: Int32) -> Bool
 @_silgen_name("bluefin_gpui_move") private func moveFocus(_ key: Int32, _ target: Int) -> Bool
 
@@ -517,6 +517,10 @@ private struct ShelfDetail: View {
     private var clock: CADisplayLink?
     fileprivate let remote = GPUIRemoteView(frame: .zero)
     private var opening = false
+    private var firstFrameDeadline: CFTimeInterval?
+    private var submittedHome = false
+    private var openingSince: CFTimeInterval?
+    private let openingIndicator = UIActivityIndicatorView(style: .large)
 
     fileprivate var library: GPUILibrary?
     private weak var store: LibraryStore?
@@ -615,15 +619,87 @@ private struct ShelfDetail: View {
         }
         #endif
         content.addSubview(remote)
+        // Draw behind the same launch view while the account's shelves and
+        // featured artwork resolve. Allow one display tick for Metal to present.
+        // Never wait indefinitely for an unavailable server or artwork.
+        if store?.signedIn == true {
+            firstFrameDeadline = CACurrentMediaTime() + 4
+            submittedHome = false
+            window.alpha = 0
+        } else {
+            firstFrameDeadline = nil
+            window.alpha = 1
+        }
         window.makeKeyAndVisible()
-        remote.setActive(true)
+        remote.setActive(firstFrameDeadline == nil)
         let link = CADisplayLink(target: self, selector: #selector(frame))
         link.add(to: .main, forMode: .common)
         clock = link
         #if DEBUG
         // A developer can exercise the same key dispatcher on a personal
         // device without installing a separately signed XCTest runner.
-        if ProcessInfo.processInfo.arguments.contains("--gpui-poster-check") {
+        if ProcessInfo.processInfo.arguments.contains("--bluefin-resume-check") ||
+            ProcessInfo.processInfo.arguments.contains("--bluefin-dvr-check") {
+            Task { @MainActor in
+                func log(_ text: String) {
+                    FileHandle.standardOutput.write(Data(("Bluefin QA " + text + "\n").utf8))
+                }
+                func focus() -> String {
+                    var buffer = [UInt8](repeating: 0, count: 192)
+                    let n = readFocus(&buffer, buffer.count)
+                    return String(decoding: buffer.prefix(n), as: UTF8.self)
+                }
+                for _ in 0..<160 {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    if self.firstFrameDeadline == nil, self.remote.isUserInteractionEnabled { break }
+                }
+                guard self.clock === link, let store = self.store, store.signedIn,
+                      self.remote.isUserInteractionEnabled else { log("no library"); return }
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                log("initial " + focus())
+                if ProcessInfo.processInfo.arguments.contains("--bluefin-dvr-check") {
+                    do {
+                        _ = try await self.library?.respond(Data(#"{"op":"recordings"}"#.utf8))
+                        log("opened DVR")
+                    } catch { log("DVR unavailable") }
+                    return
+                }
+                guard let expected = store.home.resume.first, expected.resumeTicks > 0,
+                      store.playback == nil else { log("nothing to resume"); return }
+                if focus().contains("menu-") {
+                    self.receive(.right)
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                }
+                log("target " + focus())
+                guard focus().contains("feature-start") else { return }
+                let start = CACurrentMediaTime()
+                self.receive(.select)
+                var previousState = "", played: Double?
+                for _ in 0..<460 {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                    let elapsed = CACurrentMediaTime() - start
+                    guard let playback = store.playback else {
+                        if elapsed > 10 { log("no player"); return }
+                        continue
+                    }
+                    let player = playback.player
+                    let native = player.currentItem
+                    let state = "match=\(MediaItem.matchesID(playback.item.Id, expected.Id)) status=\(native?.status.rawValue ?? -1) rateState=\(player.timeControlStatus.rawValue) started=\(playback.started) recovery=\(playback.recoveringVideo) failure=\(playback.failure != nil) ranges=\(native?.loadedTimeRanges.count ?? 0)"
+                    let position = player.currentTime().seconds
+                    if state != previousState || Int(elapsed * 20) % 40 == 0 {
+                        let errors = native?.errorLog()?.events.suffix(2).map { $0.errorStatusCode } ?? []
+                        let span = native?.loadedTimeRanges.first?.timeRangeValue
+                        let access = native?.accessLog()?.events.last
+                        log("buffer=\(span?.start.seconds ?? -1) duration=\(span?.duration.seconds ?? -1) bytes=\(access?.numberOfBytesTransferred ?? 0) requests=\(access?.numberOfMediaRequests ?? 0) errors=\(errors)")
+                        log("\(Int(1000 * elapsed))ms " + state + " position=\(position) target=\(Double(expected.resumeTicks) / 10_000_000)")
+                        previousState = state
+                    }
+                    if playback.started && played == nil { played = elapsed }
+                    if let played, elapsed - played > 8 { log("advanced to \(position)"); break }
+                }
+                store.dismissPlayback()
+            }
+        } else if ProcessInfo.processInfo.arguments.contains("--gpui-poster-check") {
             Task { @MainActor in
                 let keys: [GPUIRemoteKey] = ProcessInfo.processInfo.arguments.contains("--gpui-feature-check")
                     ? [.down, .select, .details] : [.down, .select, .down, .down, .right, .details]
@@ -750,6 +826,24 @@ private struct ShelfDetail: View {
         // The account's existing player owns progress, subtitles, resume,
         // network cleanup and Karaoke. Restore the same GPUI focus on exit.
         let showingMedia = store?.playback.map { $0.item.Type != "Audio" || store?.musicExpanded == true } ?? false
+        // Leave the selected title visible while the player prepares in
+        // the hosting window. Hand off once it can render or needs input.
+        if !showingLibraryPlayer, playback == nil, let movie = store?.playback,
+           movie.openingVideo, movie.roomControlID == nil, let surface {
+            let now = CACurrentMediaTime()
+            if openingSince == nil {
+                openingSince = now
+                openingIndicator.center = CGPoint(x: surface.bounds.midX, y: surface.bounds.midY)
+                surface.addSubview(openingIndicator)
+                openingIndicator.startAnimating()
+            }
+            if now - (openingSince ?? now) < 3 { return }
+        }
+        if openingSince != nil {
+            openingSince = nil
+            openingIndicator.stopAnimating()
+            openingIndicator.removeFromSuperview()
+        }
         if showingMedia, !showingLibraryPlayer, playback == nil {
             showingLibraryPlayer = true
             remote.setActive(false)
@@ -811,7 +905,16 @@ private struct ShelfDetail: View {
 
     private func drawLibrary() {
         if surface?.isKeyWindow == true && UIApplication.shared.applicationState == .active {
-            drawFrame()
+            let ready = drawFrame()
+            if let deadline = firstFrameDeadline {
+                if !submittedHome && CACurrentMediaTime() < deadline {
+                    submittedHome = ready
+                    return
+                }
+                firstFrameDeadline = nil
+                surface?.alpha = 1
+                remote.setActive(true)
+            }
             remote.applyFrames()
             #if DEBUG
             if testingRemote {
@@ -840,6 +943,10 @@ private struct ShelfDetail: View {
             remote.accessibilityValue = String((history + String(key.rawValue)).suffix(32))
         }
         #endif
+        if openingSince != nil {
+            if key == .menu { store?.dismissPlayback() }
+            return true
+        }
         if let dock, dock.rootView.dock.handle(key, leave: {
             self.removeDock()
             self.remote.setActive(false)

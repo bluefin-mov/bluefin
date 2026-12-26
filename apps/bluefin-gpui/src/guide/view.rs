@@ -138,6 +138,9 @@ fn icon(name: &str, filled: bool) -> gpui::Svg {
         "earlier" => "M14.5 5.5 8 12l6.5 6.5",
         "later" => "M9.5 5.5 16 12l-6.5 6.5",
         "guide-refresh" => "M20.5 10a8.5 8.5 0 1 0-2.3 8M20.5 4v6h-6",
+        "guide-recordings" => {
+            "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0"
+        }
         "guide-explore" => "M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v5H3zM14 15h7v5h-7z",
         _ => "m12 2.7 2.9 5.9 6.6 1-4.8 4.6 1.2 6.6-5.9-3.1-5.9 3.1 1.2-6.6-4.8-4.6 6.6-1z",
     };
@@ -248,7 +251,17 @@ impl Bluefin {
                     this.browse(Shelf::Live);
                     this.changed(cx)
                 })),
-            );
+            )
+            .when(self.can_open_recordings(), |d| {
+                d.child(
+                    button("guide-recordings", "Recordings").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.open_recordings();
+                            this.changed(cx)
+                        },
+                    )),
+                )
+            });
         let reload = button("guide-refresh", "").on_click(cx.listener(|this, _, _, cx| {
             this.refresh_guide();
             this.changed(cx)

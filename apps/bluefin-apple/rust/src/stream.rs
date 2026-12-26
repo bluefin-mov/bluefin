@@ -760,20 +760,31 @@ async fn transfer(
         if !head {
             let mut fill = cache
                 .filter(|_| !playlist)
-                .and_then(|_| cache::Fill::new(id, &response));
+                .and_then(|_| cache::Fill::new(id, &response,
+                    state.tunnel.as_ref().is_some_and(|t| t.uses_device_account())));
+            // Send network bytes immediately. Amortize blocking file writes
+            // across the mesh transport's small authenticated records.
+            const BATCH: usize = 256 * 1024;
+            let mut pending = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|_| err("Stream failed"))? {
                 for block in chunk.chunks(32768) {
                     write(socket, block).await?;
                 }
-                if let (Some(cache), Some(mut part)) = (cache, fill.take()) {
-                    let cache = Arc::clone(cache);
-                    fill = tokio::task::spawn_blocking(move || {
-                        cache.lock().ok()?.append(&mut part, &chunk)?;
-                        Some(part)
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                if let (Some(cache), Some(part)) = (cache, fill.as_ref()) {
+                    pending.extend_from_slice(&chunk);
+                    if pending.len() >= BATCH || part.remaining() <= pending.len() as u64 {
+                        let cache = Arc::clone(cache);
+                        let batch = std::mem::take(&mut pending);
+                        let current = fill.take();
+                        fill = tokio::task::spawn_blocking(move || {
+                            let mut part = current?;
+                            cache.lock().ok()?.append(&mut part, &batch)?;
+                            Some(part)
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                    }
                 }
             }
         }

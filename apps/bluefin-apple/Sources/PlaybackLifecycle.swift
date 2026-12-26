@@ -27,6 +27,11 @@ actor PlaybackReporter {
         try await task.value
     }
     private func send(_ operation: String, ticks: Int64, paused: Bool) async throws {
+        #if DEBUG && os(tvOS)
+        // Device startup checks release their stream normally, but must
+        // never change anyone's Continue Watching position.
+        if ProcessInfo.processInfo.arguments.contains("--bluefin-resume-check") { return }
+        #endif
         var fields: [String: Any] = ["itemId": itemId, "mediaSourceId": plan.mediaSourceId, "playSessionId": plan.playSessionId, "positionTicks": ticks, "isPaused": paused, "playMethod": plan.playMethod ?? "DirectStream"]
         if let index = plan.audioStreamIndex { fields["audioStreamIndex"] = index }
         if let index = plan.subtitleStreamIndex { fields["subtitleStreamIndex"] = index }

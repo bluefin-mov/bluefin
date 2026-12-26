@@ -533,9 +533,22 @@ fn playback(api: &Api<'_>) -> Result<Value> {
     let audio = index(v, "audioStreamIndex")?;
     let subtitle = index(v, "subtitleStreamIndex")?;
     let bitrate = playback_bitrate(v)?;
-    let mut device_profile = client_platform::VideoCapabilities::read(v)?.profile();
+    let caps = client_platform::VideoCapabilities::read(v)?;
+    let mut device_profile = caps.profile();
+    let apple_vod = apple_vod(v, &caps);
+    if apple_vod {
+        // Give AVFoundation fragmented MP4 first. The TS profile remains
+        // available to older servers and to the explicit compatibility retry.
+        if let Some(profiles) = device_profile["TranscodingProfiles"].as_array_mut() {
+            let mut fragmented = profiles[0].clone();
+            fragmented["Container"] = json!("mp4");
+            fragmented["CopyTimestamps"] = json!(false);
+            profiles.insert(0, fragmented);
+        }
+    }
     device_profile["MaxStreamingBitrate"] = json!(bitrate);
-    let server_start_ticks = if v["fullVideoTimeline"] == true && v["mediaType"] == "Video" {
+    let server_start_ticks = if v["fullVideoTimeline"] == true && v["mediaType"] == "Video"
+        && !(apple_vod && api.mesh.is_some()) {
         0
     } else {
         ticks
@@ -590,6 +603,12 @@ fn release_prepared(api: &Api<'_>, info: &Value) -> Result<()> {
     }
     failure.map_or(Ok(()), Err)
 }
+fn apple_vod(v: &Value, caps: &client_platform::VideoCapabilities) -> bool {
+    v["fullVideoTimeline"] == true && v["mediaType"] == "Video"
+        && v["compatibilityPlayback"] != true
+        && matches!(caps, client_platform::VideoCapabilities::Apple(_))
+}
+
 fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
     let v = api.v;
     let capabilities = client_platform::VideoCapabilities::read(v)?;
@@ -680,7 +699,11 @@ fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
             .to_owned()
             + "/";
         let hls = uses_transcode && url.path().ends_with(".m3u8");
-        let offset = if hls {
+        // Bluefin's VOD manifest always begins at segment zero. StartTimeTicks
+        // selects the matching init fragment, it does not trim the timeline.
+        let full_timeline = api.mesh.is_some() && apple_vod(v, &capabilities)
+            && !source["LiveStreamId"].is_string() && source["IsInfiniteStream"] != true;
+        let offset = if hls && !full_timeline {
             url.query_pairs()
                 .find(|(k, _)| k.eq_ignore_ascii_case("StartTimeTicks"))
                 .map(|(_, v)| v.parse::<u64>().map_err(|_| err("Invalid HLS offset")))
@@ -1241,6 +1264,10 @@ pub fn call(v: &Value) -> Result<Value> {
             | "liveChannels"
             | "livePrograms"
             | "recordProgram"
+            | "dvrRecordings"
+            | "dvrTimers"
+            | "deleteRecording"
+            | "cancelRecording"
     ) {
         return premium::call(&api, op);
     }

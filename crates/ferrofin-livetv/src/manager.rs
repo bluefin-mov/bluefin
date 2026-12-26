@@ -5446,6 +5446,7 @@ fn radio_or_tv_media_type(channel_type: &str) -> &'static str {
 struct RecordingTarget<'a> {
     claims: &'a Mutex<Vec<ActiveRecording>>,
     path: std::path::PathBuf,
+    previous: Option<Uuid>,
 }
 
 impl Drop for RecordingTarget<'_> {
@@ -7108,20 +7109,47 @@ impl FerrofinLiveTvManager {
         }
     }
 
+    async fn recording_target(
+        &self,
+        target: &std::path::Path,
+        info: &TimerRecordingInfo,
+    ) -> Result<RecordingTarget<'_>, ServiceError> {
+        if let Some((id, previous)) =
+            crate::dvr_repository::previous_capture(&self.db, info, target).await?
+            && tokio::fs::symlink_metadata(&previous)
+                .await
+                .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            return Ok(self.reserve_recording_target(&previous, &info.id, Some(id)));
+        }
+        Ok(self.reserve_recording_target(target, &info.id, None))
+    }
+
     /// Captures one programme.
     ///
-    fn reserve_recording_target(&self, path: &std::path::Path, id: &str) -> RecordingTarget<'_> {
+    fn reserve_recording_target(
+        &self,
+        path: &std::path::Path,
+        id: &str,
+        previous: Option<Uuid>,
+    ) -> RecordingTarget<'_> {
         let mut claims = self
             .recording_targets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut active: Vec<_> = self.active_recordings_lock().values().cloned().collect();
         active.extend(claims.iter().cloned());
-        let path = crate::dvr::ensure_file_unique(path, id, &active);
+        let previous = previous.filter(|_| !active.iter().any(|r| r.path == path));
+        let path = if previous.is_some() {
+            path.to_owned()
+        } else {
+            crate::dvr::ensure_file_unique(path, id, &active)
+        };
         claims.push(ActiveRecording::new(id.to_owned(), path.clone()));
         RecordingTarget {
             claims: &self.recording_targets,
             path,
+            previous,
         }
     }
 
@@ -7143,7 +7171,7 @@ impl FerrofinLiveTvManager {
         let options = self.live_tv_options().await;
         let (target, series_path) =
             crate::dvr::recording_path(&info, &options, &self.paths.data_dir);
-        let reserved = self.reserve_recording_target(&target, &info.id);
+        let reserved = self.recording_target(&target, &info).await?;
         let target = reserved.path.clone();
         // `ReportFileSystemChangeBeginning(recordingPath)`, completed once the
         // empty-file cleanup and the refresh are done (`RecordingsManager.cs:342,400`).
@@ -7153,7 +7181,7 @@ impl FerrofinLiveTvManager {
             .capture(
                 &mut timer,
                 &info,
-                &target,
+                &reserved,
                 (series_path.as_deref(), &options),
             )
             .await;
@@ -7188,7 +7216,7 @@ impl FerrofinLiveTvManager {
         &self,
         timer: &mut TimerInfoDto,
         info: &TimerRecordingInfo,
-        target: &std::path::Path,
+        reserved: &RecordingTarget<'_>,
         sidecars: (Option<&std::path::Path>, &LiveTvOptions),
     ) -> Result<(Option<Uuid>, Result<(), ServiceError>), ServiceError> {
         // The tuner source, opened if it needs opening.
@@ -7213,12 +7241,12 @@ impl FerrofinLiveTvManager {
         // From here on the tuner is open: every exit goes through
         // `finish_capture`, which closes it and de-registers.
         let started = self
-            .start_capture(timer, info, target, &opened, sidecars)
+            .start_capture(timer, info, &reserved.path, reserved.previous, sidecars)
             .await;
         let (recording_id, outcome) = match started {
             Ok((recording_id, cancel)) => {
                 let outcome = self
-                    .run_recorder(info, target, &opened, &cancel, live_stream_id.as_deref())
+                    .run_recorder(info, reserved, &opened, &cancel, live_stream_id.as_deref())
                     .await;
                 (Some(recording_id), outcome)
             }
@@ -7237,22 +7265,31 @@ impl FerrofinLiveTvManager {
         timer: &mut TimerInfoDto,
         info: &TimerRecordingInfo,
         target: &std::path::Path,
-        opened: &MediaSourceInfo,
+        previous: Option<Uuid>,
         (series, options): (Option<&std::path::Path>, &LiveTvOptions),
     ) -> Result<(Uuid, Arc<std::sync::atomic::AtomicBool>), ServiceError> {
-        let _ = opened;
-        let recording_id = Uuid::new_v4();
+        let recording_id = previous.unwrap_or_else(Uuid::new_v4);
         let recording =
             ActiveRecording::new(info.id.clone(), target.to_path_buf()).with_info(info.clone());
         let cancel = recording.cancellation();
-        crate::dvr_repository::insert_recording(
-            &self.db,
-            recording_id,
-            info,
-            target,
-            recording.started_at,
-        )
-        .await?;
+        if previous.is_some() {
+            crate::dvr_repository::finish_recording(
+                &self.db,
+                recording_id,
+                RecordingStatus::InProgress,
+                target.to_str(),
+            )
+            .await?;
+        } else {
+            crate::dvr_repository::insert_recording(
+                &self.db,
+                recording_id,
+                info,
+                target,
+                recording.started_at,
+            )
+            .await?;
+        }
         self.active_recordings_lock()
             .insert(info.id.clone(), recording);
         timer.status = RecordingStatus::InProgress;
@@ -7422,11 +7459,12 @@ impl FerrofinLiveTvManager {
     async fn run_recorder(
         &self,
         info: &TimerRecordingInfo,
-        target: &std::path::Path,
+        reserved: &RecordingTarget<'_>,
         opened: &MediaSourceInfo,
         cancel: &std::sync::atomic::AtomicBool,
         live_stream_id: Option<&str>,
     ) -> Result<(), ServiceError> {
+        let target = reserved.path.as_path();
         let _ = live_stream_id;
         // C# reads the buffered copy through the direct-stream provider rather
         // than back out over HTTP; the buffer file IS that provider here, and
@@ -7466,24 +7504,26 @@ impl FerrofinLiveTvManager {
 
         match RecorderKind::choose(opened) {
             RecorderKind::Direct => {
-                crate::dvr::record_direct(
+                crate::dvr::write_direct(
                     self.tuner_source.as_ref(),
                     &input,
                     target,
                     duration,
                     cancel,
+                    reserved.previous.is_some(),
                 )
                 .await
             }
             RecorderKind::Encoded => match self.encoder.as_ref() {
                 Some(encoder) => {
-                    crate::dvr::record_encoded(
+                    crate::dvr::write_encoded(
                         &encoder.encoder_path(),
                         opened,
                         &input,
                         target,
                         duration,
                         cancel,
+                        reserved.previous.is_some(),
                     )
                     .await
                 }
@@ -7533,24 +7573,37 @@ impl FerrofinLiveTvManager {
             *counts.entry(info.id.clone()).or_insert(0)
         };
         if failed && Utc::now() < info.end_date && retries < crate::dvr::MAX_RETRY_COUNT {
-            // Try again shortly, without the pre-padding that has already
-            // elapsed (C# `RetryIntervalSeconds`). The failed attempt's row
-            // goes with it: upstream has no row at all until the recording is
-            // in the library, and a fileless "recording" per retry would fill
-            // the client's list with ten ghosts.
+            // Keep a partial recording so the same timer can append to it.
+            // A fileless failure has no playable recording to retain.
             if let Some(recording_id) = recording_id {
-                crate::dvr_repository::delete_recording(&self.db, recording_id).await?;
+                if recorded {
+                    crate::dvr_repository::finish_recording(
+                        &self.db,
+                        recording_id,
+                        RecordingStatus::Completed,
+                        target.to_str(),
+                    )
+                    .await?;
+                } else {
+                    crate::dvr_repository::delete_recording(&self.db, recording_id).await?;
+                }
             }
             self.retry_counts
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(info.id.clone(), retries + 1);
             timer.status = RecordingStatus::New;
-            timer.base.pre_padding_seconds = 0;
-            timer.base.start_date =
-                Utc::now() + chrono::Duration::seconds(crate::dvr::RETRY_INTERVAL_SECONDS);
+            if !recorded {
+                timer.base.pre_padding_seconds = 0;
+                timer.base.start_date =
+                    Utc::now() + chrono::Duration::seconds(crate::dvr::RETRY_INTERVAL_SECONDS);
+            }
+            // Keep an existing capture's airing time and filename stable.
             self.persist_timer(&timer).await?;
-            self.arm_timer(&timer);
+            self.schedule_fire(
+                info.id.clone(),
+                std::time::Duration::from_secs(crate::dvr::RETRY_INTERVAL_SECONDS.unsigned_abs()),
+            );
             return Ok(());
         }
 
@@ -7567,6 +7620,12 @@ impl FerrofinLiveTvManager {
                     Some(target.display().to_string().as_str()),
                 )
                 .await?;
+                if *self.stopped.borrow() && Utc::now() < info.recording_end_date() {
+                    // Shutdown is an interruption, not the end of the airing.
+                    timer.status = RecordingStatus::New;
+                    self.persist_timer(&timer).await?;
+                    return Ok(());
+                }
                 timer.status = RecordingStatus::Completed;
                 self.persist_timer(&timer).await?;
                 tracing::info!(timer_id = info.id, path = %target.display(), "live tv: recording completed");
@@ -13203,11 +13262,27 @@ mod tests {
                     .status,
                 RecordingStatus::New
             );
-            assert!(
-                crate::dvr_repository::recording_row(&mgr.db, recording_id)
+            assert_eq!(
+                crate::dvr_repository::previous_capture(&mgr.db, &info, &target)
                     .await
-                    .expect("row")
-                    .is_none()
+                    .unwrap(),
+                Some((recording_id, target.clone())),
+            );
+            let mut other = info.clone();
+            other.id = "another-timer".into();
+            assert_eq!(
+                crate::dvr_repository::previous_capture(&mgr.db, &other, &target)
+                    .await
+                    .unwrap(),
+                None
+            );
+            other = info.clone();
+            other.end_date += chrono::Duration::hours(1);
+            assert_eq!(
+                crate::dvr_repository::previous_capture(&mgr.db, &other, &target)
+                    .await
+                    .unwrap(),
+                None
             );
             assert!(
                 !marker.exists(),
@@ -13622,12 +13697,70 @@ mod tests {
         let mgr = manager_with_dvr(dir.path()).await;
         let other = mgr.clone();
         let target = dir.path().join("Same game.ts");
-        let first = mgr.reserve_recording_target(&target, "first");
-        let second = other.reserve_recording_target(&target, "second");
+        let first = mgr.reserve_recording_target(&target, "first", None);
+        let second = other.reserve_recording_target(&target, "second", None);
         assert_ne!(first.path, second.path);
         drop(first);
-        let retry = other.reserve_recording_target(&target, "retry");
+        let retry = other.reserve_recording_target(&target, "retry", None);
         assert_eq!(retry.path, target);
+    }
+
+    #[tokio::test]
+    async fn interrupted_collision_recording_reuses_its_own_file_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager_with_dvr(dir.path()).await;
+        let base = dir.path().join("Same programme.ts");
+        std::fs::write(&base, b"another recording").unwrap();
+        let info = crate::dvr::TimerRecordingInfo {
+            id: "collision-timer".into(),
+            channel_id: Uuid::new_v4(),
+            end_date: Utc::now() + chrono::Duration::hours(1),
+            ..crate::dvr::TimerRecordingInfo::default()
+        };
+        let initial = mgr.recording_target(&base, &info).await.unwrap();
+        let actual = initial.path.clone();
+        assert_ne!(actual, base);
+        assert!(initial.previous.is_none());
+        std::fs::write(&actual, b"recorded before interruption").unwrap();
+        let recording_id = Uuid::new_v4();
+        crate::dvr_repository::insert_recording(&mgr.db, recording_id, &info, &actual, Utc::now())
+            .await
+            .unwrap();
+        crate::dvr_repository::finish_recording(
+            &mgr.db,
+            recording_id,
+            RecordingStatus::Completed,
+            actual.to_str(),
+        )
+        .await
+        .unwrap();
+        drop(initial);
+        let retry = mgr.recording_target(&base, &info).await.unwrap();
+        assert_eq!(retry.path, actual);
+        assert_eq!(retry.previous, Some(recording_id));
+        assert_eq!(std::fs::read(&base).unwrap(), b"another recording");
+        assert_eq!(
+            std::fs::read(&retry.path).unwrap(),
+            b"recorded before interruption"
+        );
+        drop(retry);
+
+        // A stored path outside the generated folder is never a continuation.
+        let outside = dir.path().join("elsewhere.ts");
+        std::fs::write(&outside, b"unrelated").unwrap();
+        crate::dvr_repository::finish_recording(
+            &mgr.db,
+            recording_id,
+            RecordingStatus::Completed,
+            outside.to_str(),
+        )
+        .await
+        .unwrap();
+        let rejected = mgr.recording_target(&base, &info).await.unwrap();
+        assert_ne!(rejected.path, outside);
+        assert_ne!(rejected.path, actual);
+        assert!(rejected.previous.is_none());
+        assert_eq!(std::fs::read(outside).unwrap(), b"unrelated");
     }
 
     /// Port of `GetActiveRecordingInfo`'s two exclusions: a capture whose
@@ -13833,7 +13966,7 @@ mod tests {
         let timers = mgr.all_timers().await.expect("timers");
         assert_eq!(
             status(&timers, &timer_ids[0]),
-            Some(RecordingStatus::Completed),
+            Some(RecordingStatus::New),
             "{timers:?}"
         );
         // The pending fire woke and ended, letting its manager clone go.

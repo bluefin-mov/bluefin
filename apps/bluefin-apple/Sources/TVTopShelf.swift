@@ -19,7 +19,9 @@ struct TVTopShelfSync: View {
 
     var body: some View {
         let requested = enabled && !store.preview && sports.saved?.preferences.sports_only != true
-        let candidates = Self.candidates(store.home)
+        // Publish one ordered snapshot after the parallel Home requests
+        // finish. Keep the previous shelf intact throughout a refresh.
+        let candidates = store.loading ? [] : Self.candidates(store.home)
         let request = Request(clips: libraryClips, account: store.accountContext, enabled: requested,
                               titles: candidates.map { candidate in
             let item = candidate.0

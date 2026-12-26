@@ -586,13 +586,23 @@ import CryptoKit
         XCTAssertEqual(store.error, "Connect to your library before playing this item.")
     }
 
+    func testDVRSeparatesScheduledFromActiveAndCancelledTimers() {
+        let rows = ["New", "InProgress", "Cancelled", "New", "Completed"].enumerated().map { index, status in
+            MediaItem(Id: String(index), Status: status, StartDate: "2025-01-0\(5-index)T09:00:00Z")
+        }
+        XCTAssertEqual(DVRRecordingsView.upcomingTimers(rows).map(\.Id), ["3","0"])
+        XCTAssertEqual(rows.filter(DVRRecordingsView.active).map(\.Id), ["1"])
+    }
+
     func testVideoPauseBeforeReadinessCancelsAutoplay() async throws {
         let item = MediaItem(Id: "video", Name: "Paused launch", Type: "Movie", RunTimeTicks: 30_000_000)
         let playback = try PlaybackController(item: item, url: files.video, plan: nil, session: nil,
                                               localStartTicks: 6_000_000)
+        XCTAssertTrue(playback.openingVideo)
         // No actor suspension between construction, presentation and cancellation.
         playback.videoPresentationDidAppear()
         playback.pause()
+        XCTAssertFalse(playback.openingVideo)
         do {
             try await waitForPlayback(playback) {
                 playback.player.currentItem?.status == .readyToPlay && playback.player.currentTime().seconds >= 0.59

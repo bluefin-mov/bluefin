@@ -295,6 +295,27 @@ impl RecordingInput {
     }
 }
 
+// Only append to an existing regular file. A disappearing recording or
+// replaced link must never silently turn into a new, unrelated capture.
+async fn append_capture(target: &Path) -> Result<tokio::fs::File, ServiceError> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.append(true);
+    #[cfg(target_os = "linux")]
+    options
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    let error = |e| LiveTvError::io("open interrupted recording", e);
+    let file = options.open(target).await.map_err(error)?;
+    let metadata = file.metadata().await.map_err(error)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+        return Err(ServiceError::backend("recording has multiple links"));
+    }
+    if !metadata.is_file() {
+        return Err(ServiceError::backend("recording is not a regular file"));
+    }
+    Ok(file)
+}
+
 /// Copies a live source into `target` until `duration` elapses or `cancel` is
 /// set, or until the live-stream buffer goes quiet.
 ///
@@ -313,15 +334,105 @@ pub async fn record_direct(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<(), ServiceError> {
+    write_direct(tuner, input, target, duration, cancel, false).await
+}
+
+pub(crate) async fn write_direct(
+    tuner: &dyn TunerStreamSource,
+    input: &RecordingInput,
+    target: &Path,
+    duration: Duration,
+    cancel: &AtomicBool,
+    resume: bool,
+) -> Result<(), ServiceError> {
     create_target_dir(target).await?;
-    let mut output = tokio::fs::File::create(target)
-        .await
-        .map_err(|e| LiveTvError::io(format!("create {}", target.display()), e))?;
+    let file = if resume {
+        append_capture(target).await?
+    } else {
+        tokio::fs::File::create(target)
+            .await
+            .map_err(|e| LiveTvError::io(format!("create {}", target.display()), e))?
+    };
     let deadline = tokio::time::Instant::now() + duration;
 
+    #[cfg(target_os = "linux")]
+    {
+        // A fork inherits even CLOEXEC files. Closing a dirty FUSE recording
+        // during exec can block every unrelated ffmpeg launch on a remote
+        // flush. Hand the still-empty descriptor to a dedicated writer before
+        // the first byte, leaving only a bounded pipe in the server.
+        const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+        let file = file.into_std().await;
+        let (file, isolate) = tokio::task::spawn_blocking(move || {
+            let fuse =
+                rustix::fs::fstatfs(&file).is_ok_and(|s| s.f_type as i64 == FUSE_SUPER_MAGIC);
+            (file, fuse && std::path::Path::new("/bin/cat").is_file())
+        })
+        .await
+        .map_err(|e| LiveTvError::io("check recording storage", std::io::Error::other(e)))?;
+        if isolate {
+            return record_isolated(tuner, input, target, file, deadline, cancel).await;
+        }
+        let mut output = tokio::fs::File::from_std(file);
+        copy_recording(tuner, input, target, &mut output, deadline, cancel).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    copy_recording(tuner, input, target, &mut { file }, deadline, cancel).await
+}
+
+#[cfg(target_os = "linux")]
+async fn record_isolated(
+    tuner: &dyn TunerStreamSource,
+    input: &RecordingInput,
+    target: &Path,
+    file: std::fs::File,
+    deadline: tokio::time::Instant,
+    cancel: &AtomicBool,
+) -> Result<(), ServiceError> {
+    use std::process::Stdio;
+
+    // No shell, filenames, tuner headers or service environment in the child.
+    // The command (and its copy of stdout) must drop before we feed the pipe.
+    let mut writer = tokio::process::Command::new("/bin/cat")
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(file)
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| LiveTvError::io("start recording writer", e))?;
+    let mut pipe = writer.stdin.take().ok_or_else(|| {
+        LiveTvError::io(
+            "open recording pipe",
+            std::io::Error::other("missing stdin"),
+        )
+    })?;
+    let result = copy_recording(tuner, input, target, &mut pipe, deadline, cancel).await;
+    // Deliver EOF and drain queued bytes even on tuner failure or cancel.
+    drop(pipe);
+    let status = writer
+        .wait()
+        .await
+        .map_err(|e| LiveTvError::io("finish recording", e))?;
+    if !status.success() {
+        return Err(
+            LiveTvError::io("write recording", std::io::Error::other(status.to_string())).into(),
+        );
+    }
+    result
+}
+
+async fn copy_recording(
+    tuner: &dyn TunerStreamSource,
+    input: &RecordingInput,
+    target: &Path,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    deadline: tokio::time::Instant,
+    cancel: &AtomicBool,
+) -> Result<(), ServiceError> {
     match input {
         RecordingInput::Buffer { path, opened_at } => {
-            copy_buffer_until(path, *opened_at, &mut output, deadline, cancel).await?;
+            copy_buffer_until(path, *opened_at, output, deadline, cancel).await?;
         }
         RecordingInput::Url { url, headers } => {
             let mut body = tuner.open(url, headers).await?;
@@ -397,7 +508,7 @@ async fn until_stopped(deadline: tokio::time::Instant, cancel: &AtomicBool) {
 async fn copy_buffer_until(
     source: &Path,
     opened_at: DateTime<Utc>,
-    output: &mut tokio::fs::File,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
     deadline: tokio::time::Instant,
     cancel: &AtomicBool,
 ) -> Result<(), ServiceError> {
@@ -536,12 +647,33 @@ pub async fn record_encoded(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<(), ServiceError> {
+    write_encoded(ffmpeg_path, source, input, target, duration, cancel, false).await
+}
+
+pub(crate) async fn write_encoded(
+    ffmpeg_path: &str,
+    source: &MediaSourceInfo,
+    input: &RecordingInput,
+    target: &Path,
+    duration: Duration,
+    cancel: &AtomicBool,
+    resume: bool,
+) -> Result<(), ServiceError> {
     create_target_dir(target).await?;
-    let args = encoded_recorder_args(source, &input.ffmpeg_input(), target);
+    let mut args = encoded_recorder_args(source, &input.ffmpeg_input(), target);
+    let output = if resume {
+        // ffmpeg's normal path opens with truncation. Feed the same MPEG-TS
+        // muxer into an append-only descriptor on a continuation.
+        args.pop();
+        args.extend(["-f", "mpegts", "pipe:1"].map(str::to_owned));
+        std::process::Stdio::from(append_capture(target).await?.into_std().await)
+    } else {
+        std::process::Stdio::null()
+    };
     let mut child = tokio::process::Command::new(ffmpeg_path)
         .args(&args)
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(output)
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
@@ -1491,6 +1623,69 @@ mod tests {
         ) -> Option<String> {
             None
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn isolated_recording_releases_the_server_file_and_drains_on_tuner_failure() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("Capture.ts");
+        let file = std::fs::File::create(&target).unwrap();
+        let tuner = HangUpTuner {
+            fails: true,
+            fails_after: std::time::Duration::from_millis(250),
+            ..HangUpTuner::default()
+        };
+        let input = tuner_input();
+        let cancel = AtomicBool::new(false);
+        let recording = super::record_isolated(
+            &tuner,
+            &input,
+            &target,
+            file,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            &cancel,
+        );
+        tokio::pin!(recording);
+        tokio::select! {
+            result = &mut recording => panic!("unexpected early stop: {result:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+        }
+        assert!(
+            !std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).ok().as_ref() == Some(&target))
+        );
+        assert!(recording.await.is_err());
+        assert_eq!(tokio::fs::read(&target).await.unwrap(), vec![0x47_u8; 188]);
+    }
+
+    #[tokio::test]
+    async fn resumed_transport_stream_keeps_prior_bytes_and_never_creates_a_missing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("resume.ts");
+        assert!(super::append_capture(&target).await.is_err());
+        std::fs::write(&target, [0x31; 188]).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        super::write_direct(
+            &HangUpTuner {
+                fails: true,
+                fails_after: std::time::Duration::ZERO,
+                stop: Some(Arc::clone(&cancel)),
+            },
+            &tuner_input(),
+            &target,
+            std::time::Duration::from_secs(10),
+            &cancel,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            [[0x31; 188], [0x47; 188]].concat()
+        );
     }
 
     /// `CopyUntilCancelled` lets the read's exception out, so `RecordStream`
