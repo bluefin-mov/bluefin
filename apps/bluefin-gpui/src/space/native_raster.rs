@@ -88,9 +88,19 @@ pub(super) fn layout(d: &g::Device) -> g::PipelineLayout {
 pub(super) struct View {
     pub pose: [f32; 36],
     pub controls: [f32; 16],
-    pub lamps: [u32; 30],
+    pub lamps: geometry::fixtures::Settings,
     pub flags: u32,
     pub minute: i64,
+}
+
+impl View {
+    // The first four controls are the house light. Neither it nor the
+    // individual lamps move the CRT, the bezel, or any room occluder.
+    pub(super) fn same_aperture(&self, next: &Self) -> bool {
+        self.pose == next.pose
+            && self.controls[4..] == next.controls[4..]
+            && self.flags == next.flags
+    }
 }
 
 // Cache the aperture, including room occluders and the receiver bezel, at
@@ -380,6 +390,30 @@ impl Raster {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paused_light_fade_relights_the_room_without_rebuilding_the_aperture() {
+        let view = |lamps| View {
+            pose: [0.; 36],
+            controls: [0.; 16],
+            lamps,
+            flags: 0,
+            minute: 0,
+        };
+        let mut fade = geometry::fixtures::FixtureFades::default();
+        let mut target = geometry::fixtures::Settings::default();
+        let lit = view(fade.step(0., target).0);
+        target[0].dimmed = 100;
+        let start = view(fade.step(10., target).0);
+        let mid = view(fade.step(510., target).0);
+        let end = view(fade.step(1110., target).0);
+        assert!(lit == start && start != mid && mid != end);
+        assert!(lit.same_aperture(&mid) && mid.same_aperture(&end));
+        assert!(end == view(fade.step(2000., target).0));
+        let mut moved = end;
+        moved.pose[1] = 1.;
+        assert!(!mid.same_aperture(&moved));
+    }
+
     fn read_center(d: &g::Device, q: &g::Queue, image: &g::Texture) -> [u8; 4] {
         read_pixel(d, q, image, image.width() / 2)
     }

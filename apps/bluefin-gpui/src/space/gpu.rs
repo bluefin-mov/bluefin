@@ -806,14 +806,15 @@ impl Pass {
         #[cfg(target_family = "wasm")]
         draw_room(&mut encoder, room_color, group);
         #[cfg(not(target_family = "wasm"))]
-        let refresh = if bake {
+        let refresh_aperture = if bake {
             // A pair of room-light references is enough for every video frame
-            // from the same seat. Geometry, lighting and viewpoint changes
-            // invalidate both the references and the occluder depth.
+            // from the same seat. A lighting change only invalidates those
+            // references. A new viewpoint or geometry also changes occlusion.
             let view = native_raster::View {
                 pose: values[0..36].try_into().unwrap(),
                 controls: values[36..52].try_into().unwrap(),
-                lamps: s.frame.fixtures,
+                // The requested setting stays constant throughout a fade.
+                lamps: s.rendered_bulbs.get(),
                 flags: s.frame.flags,
                 minute: (s.frame.utc / 60.) as i64,
             };
@@ -830,8 +831,13 @@ impl Pass {
                     self.raster.white.as_ref().unwrap(),
                     &bind(Some(&self.raster.bright_source)),
                 );
+                let moved = self
+                    .raster
+                    .view
+                    .as_ref()
+                    .is_none_or(|old| !old.same_aperture(&view));
                 self.raster.view = Some(view);
-                true
+                moved
             }
         } else {
             self.raster.view = None;
@@ -849,7 +855,7 @@ impl Pass {
             }
             let aperture = aperture.as_ref().unwrap();
             let [split, actor, _] = self.bounds;
-            if refresh || resized {
+            if refresh_aperture || resized {
                 let mut pass = aperture.pass(&mut encoder);
                 pass.set_bind_group(0, &*group, &[]);
                 pass.set_vertex_buffer(0, mesh.slice(..));

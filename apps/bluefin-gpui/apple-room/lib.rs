@@ -117,6 +117,7 @@ struct Scene {
     fixture_fades: [geometry::fixtures::FixtureFades; 6],
     manual_fade: geometry::fixtures::PowerFade,
     rendered_light: Option<[f32; 4]>,
+    fading: bool,
     rendered_bulbs: Cell<geometry::fixtures::Settings>,
     bulbs: std::cell::RefCell<[geometry::fixtures::Settings; 6]>,
     frame: Frame,
@@ -371,13 +372,17 @@ impl Player {
             }
         });
         let id = catalog::television_room(f.kind as usize);
-        s.bulbs.get_mut()[id] = s.fixture_fades[id].step(f.time * 1000., target_bulbs).0;
+        let (lamps, fading) = s.fixture_fades[id].step(f.time * 1000., target_bulbs);
+        s.fading = fading;
+        s.bulbs.get_mut()[id] = lamps;
         s.rendered_bulbs.set(s.bulbs.borrow()[id]);
         let mut light = s.target_lighting();
         if f.light < 0. {
             s.manual_fade.reset(light[3]);
         } else {
-            light[3] = s.manual_fade.step(f.time * 1000., light[3]).0;
+            let (level, active) = s.manual_fade.step(f.time * 1000., light[3]);
+            light[3] = level;
+            s.fading |= active;
         }
         s.rendered_light = Some(light);
         s.curve.set(f.flags & 1 != 0);
@@ -496,6 +501,7 @@ mod metal {
             fixture_fades: Default::default(),
             manual_fade: Default::default(),
             rendered_light: None,
+            fading: false,
             rendered_bulbs: Cell::new(Default::default()),
             bulbs: Default::default(),
             frame: Frame::default(),
@@ -638,12 +644,18 @@ mod metal {
 
     /// # Safety
     /// Called on the serial render queue with a live player. Returns an absolute
-    /// host-clock deadline in seconds, or zero when no recovery redraw is due.
+    /// host-clock deadline in seconds, or zero when no redraw is due.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn bluefin_room_refine_at(player: *const Player) -> f64 {
-        (unsafe { player.as_ref() })
-            .and_then(|player| player.budget.refine_at())
-            .map_or(0., |at| at / 1000.)
+        let Some(player) = (unsafe { player.as_ref() }) else {
+            return 0.;
+        };
+        // Keep requesting the next display tick until we actually present
+        // the endpoint, even when a paused decoder or a busy GPU skips it.
+        if player.scene.fading {
+            return player.scene.frame.time;
+        }
+        player.budget.refine_at().map_or(0., |at| at / 1000.)
     }
 
     /// # Safety
@@ -923,6 +935,7 @@ mod tests {
             fixture_fades: Default::default(),
             manual_fade: Default::default(),
             rendered_light: None,
+            fading: false,
             rendered_bulbs: Cell::new(Default::default()),
             bulbs: Default::default(),
             frame: Frame {
