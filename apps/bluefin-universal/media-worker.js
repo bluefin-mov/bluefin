@@ -18,14 +18,62 @@ function pinned(session, raw, base) {
 function resource(session, raw, base) {
   const upstream = pinned(session, raw, base);
   for (const [key, value] of session.resources) if (value === upstream) {if(key!==session.root){session.resources.delete(key);session.resources.set(key,value);}return key;}
-  if (session.resources.size >= resourceLimit) {const old=[...session.resources.keys()].find(key=>key!==session.root);session.resources.delete(old);}
+  if (session.resources.size >= resourceLimit) {const old=[...session.resources.keys()].find(key=>key!==session.root);session.resources.delete(old);session.timelines?.delete(old);}
   const route = `${session.route}/${session.next++}`;
   session.resources.set(route, upstream);
   return route;
 }
+// A paired browser can be behind a relay even when the encoder sees a
+// local client. Only expand Bluefin's single, fixed-GOP AVC/AAC VOD stream.
+// Keep the negotiated original as the top level. Nothing transcodes until
+// the decoder actually requests a segment from one of these private routes.
+function pairedVariants(session, text, base) {
+  if (!session.vodTicks || base !== session.resources.get(session.root) ||
+      session.vodTicks > 16_384 * 20_000_000) return text;
+  const lines = text.split(/\r?\n/);
+  const index = lines.findIndex(line => line.startsWith('#EXT-X-STREAM-INF:'));
+  if (index < 0 || !lines[index+1] ||
+      lines.filter(line => line.startsWith('#EXT-X-STREAM-INF:')).length !== 1 ||
+      lines.some(line => /^#EXT-X-(MEDIA:|SESSION-KEY:|KEY:)/.test(line))) return text;
+  const info = lines[index];
+  const codecs = info.match(/\bCODECS="(avc1\.[0-9a-f]+,mp4a\.40\.2)"/i)?.[1];
+  if (!codecs || /VIDEO-RANGE=(?!SDR)|(?:AUDIO|VIDEO|SUBTITLES)=/.test(info)) return text;
+  const main = new URL(pinned(session, lines[index+1].trim(), base));
+  const q = main.searchParams;
+  const video = Number(q.get('VideoBitrate')), audio = Number(q.get('AudioBitrate'));
+  if (!fixedMain(session, main) || q.get('AudioCodec') !== 'aac' ||
+      q.get('AllowAudioStreamCopy') !== 'false' || !Number.isSafeInteger(video) ||
+      !Number.isSafeInteger(audio) || audio < 48000 || video <= 0) return text;
+  const lower = [];
+  // Leave room for TS overhead and keyframe bursts. Do not raise a user,
+  // source or device limit, or change the chosen audio/subtitle streams.
+  for (const [budget, sound, width] of [
+    [135000,48000,384], [260000,64000,512], [520000,96000,720],
+    [1000000,128000,960], [2000000,160000,1280], [4000000,192000,1920],
+    [8000000,192000,2560], [16000000,192000,3840]
+  ]) {
+    const mix = Math.min(audio, sound);
+    if (budget * 1.4 >= video + audio || budget - mix >= video) break;
+    const variant = new URL(main);
+    const params = variant.searchParams;
+    params.set('VideoBitrate', String(budget - mix));
+    params.set('AudioBitrate', String(mix));
+    if (!q.has('MaxWidth') || Number(q.get('MaxWidth')) > width)
+      params.set('MaxWidth', String(width));
+    lower.push('#EXT-X-STREAM-INF:BANDWIDTH='+Math.ceil(budget*1.2)+',CODECS="'+codecs+'"', variant.href);
+  }
+  lines.splice(index,0,...lower);
+  return lines.join('\n');
+}
+function fixedMain(session, main) {
+  const q = main.searchParams;
+  return main.pathname.toLowerCase() === session.prefix.toLowerCase()+'main.m3u8' &&
+    q.get('AllowVideoStreamCopy') === 'false' && q.get('VideoCodec') === 'h264' &&
+    q.get('SegmentLength') === '2' && q.get('SegmentContainer') === 'ts';
+}
 function rewrite(session, text, base) {
   if (!text.startsWith('#EXTM3U')) throw Error('Invalid HLS playlist');
-  return text.split(/\r?\n/).map(line => line.startsWith('#') ? line.replace(/URI="([^"]*)"/g, (_, uri) => `URI="${resource(session, uri, base)}"`) : line.trim() ? resource(session, line.trim(), base) : '').join('\n');
+  return pairedVariants(session, text, base).split(/\r?\n/).map(line => line.startsWith('#') ? line.replace(/URI="([^"]*)"/g, (_, uri) => `URI="${resource(session, uri, base)}"`) : line.trim() ? resource(session, line.trim(), base) : '').join('\n');
 }
 // Bluefin's fixed-keyframe VOD encoder cuts equal segments and one short
 // tail (ferrofin-hls compute_equal_length_segments). A 2 h film at 2 s per
@@ -37,14 +85,14 @@ function rewrite(session, text, base) {
 function fixedPlaylist(session, upstream, path, method) {
   const ticks = session.vodTicks;
   if (!ticks || path === session.root || path.endsWith('.ts')) return;
-  const main = new URL(upstream), q = main.searchParams;
-  if (main.pathname.toLowerCase() !== session.prefix.toLowerCase()+'main.m3u8' ||
-      q.get('AllowVideoStreamCopy') !== 'false' || q.get('VideoCodec') !== 'h264' ||
-      q.get('SegmentLength') !== '2' || q.get('SegmentContainer') !== 'ts') return;
+  const main = new URL(upstream);
+  if (!fixedMain(session, main)) return;
   const step = 20_000_000, count = Math.ceil(ticks / step);
   if (count > 16_384) return;
   const prefix = path + '/';
-  session.timeline = {main, prefix, ticks, step, count};
+  // In-flight requests from the previous level can outlive an ABR switch.
+  session.timelines ??= new Map();
+  session.timelines.set(path, {main, prefix, ticks, step, count});
   const lines = ['#EXTM3U','#EXT-X-VERSION:3','#EXT-X-PLAYLIST-TYPE:VOD',
     '#EXT-X-TARGETDURATION:2','#EXT-X-MEDIA-SEQUENCE:0'];
   if (method !== 'HEAD') {
@@ -59,7 +107,8 @@ function fixedPlaylist(session, upstream, path, method) {
     'X-Content-Type-Options':'nosniff'}});
 }
 function fixedSegment(session, path) {
-  const t = session.timeline;
+  const route = path.slice(0, path.lastIndexOf('/'));
+  const t = session.resources.has(route) && session.timelines?.get(route);
   if (!t || !path.startsWith(t.prefix)) return;
   const match = /^(0|[1-9][0-9]{0,4})\.ts$/.exec(path.slice(t.prefix.length));
   if (!match || Number(match[1]) >= t.count) return;

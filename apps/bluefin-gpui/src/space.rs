@@ -854,7 +854,7 @@ impl Scene {
             });
             self.dirty.set(true);
         }
-        let delay = if self.root.has_attribute("data-edit") { 12_000. } else { 4_000. };
+        let delay = if self.root.has_attribute("data-edit") || self.root.has_attribute("data-guide-open") { 12_000. } else { 4_000. };
         let idle = motion::now() - self.activity.get() > delay
             && self.drag.get().is_none()
             && self.pinch.get().is_none()
@@ -1174,6 +1174,15 @@ impl Scene {
     fn event(self: &Rc<Self>, event: &web_sys::Event) {
         let kind = event.type_();
         if self.closed.get() {
+            return;
+        }
+        if kind == "guidechange" {
+            if self.root.has_attribute("data-guide-open") {
+                self.tray("playback");
+            }
+            self.controls_changed.set(true);
+            self.dirty.set(true);
+            self.wake();
             return;
         }
         if matches!(
@@ -1728,6 +1737,7 @@ impl Scene {
 }
 
 const ROOT_EVENTS: &[&str] = &[
+    "guidechange",
     "click",
     "change",
     "input",

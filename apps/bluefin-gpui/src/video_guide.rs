@@ -127,6 +127,8 @@ fn control_deadline(activity: f64, now: f64, menu: bool) -> f64 {
 }
 #[derive(Default)]
 pub(super) struct Guide {
+    #[cfg(target_family = "wasm")]
+    web_action: Option<String>,
     activity: Option<f64>,
     deadline: Option<f64>,
     owner: Weak<Mutex<Status>>,
@@ -319,6 +321,206 @@ impl Guide {
 }
 
 impl Bluefin {
+    #[cfg(target_family = "wasm")]
+    pub(super) fn queue_video_guide(&mut self, action: String) {
+        self.video_guide.web_action = Some(action);
+    }
+    #[cfg(target_family = "wasm")]
+    fn web_guide_action(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.video_guide.web_action.take() else {
+            return;
+        };
+        match action.as_str() {
+            "close" => self.open_panel(Panel::Closed, None, 0, cx),
+            "more" => self.open_panel(Panel::More, None, 0, cx),
+            "seasons" => self.open_panel(Panel::Seasons, None, 0, cx),
+            "cast" => self.open_panel(Panel::Cast, None, 0, cx),
+            "information" => self.open_panel(Panel::Information, None, 0, cx),
+            "autoplay" => {
+                self.video_guide.manual = !self.video_guide.manual;
+                self.changed(cx);
+            }
+            "next" => {
+                if let Some(next) = self.video_guide.next.clone() {
+                    self.choose_episode(next, w, cx);
+                }
+            }
+            "skip" => {
+                if let Some(instance::Player::Library(service, _)) = &self.player {
+                    let state = service.snapshot();
+                    if let Some(marker) =
+                        active(&self.video_guide.markers, state.position, state.duration)
+                    {
+                        service.send(Command::Seek(marker.end));
+                    }
+                }
+            }
+            _ => {
+                if let Some(id) = action
+                    .strip_prefix("season:")
+                    .and_then(|v| Uuid::parse_str(v).ok())
+                {
+                    if self
+                        .video_guide
+                        .rows
+                        .iter()
+                        .any(|r| r.id == id && r.kind == "Season")
+                    {
+                        self.open_panel(Panel::Episodes, Some(id), 0, cx);
+                    }
+                } else if let Some(id) = action
+                    .strip_prefix("episode:")
+                    .and_then(|v| Uuid::parse_str(v).ok())
+                {
+                    if let Some(item) = self
+                        .video_guide
+                        .rows
+                        .iter()
+                        .find(|r| r.id == id && r.kind == "Episode")
+                        .cloned()
+                    {
+                        self.choose_episode(item, w, cx);
+                    }
+                } else if let Some(offset) = action
+                    .strip_prefix("page:")
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    if offset == self.video_guide.offset.saturating_sub(50)
+                        || (self.video_guide.more && offset == self.video_guide.offset + 50)
+                    {
+                        self.open_panel(
+                            self.video_guide.panel,
+                            self.video_guide.season,
+                            offset,
+                            cx,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    fn web_guide(&self, state: &Status) -> bool {
+        let Some(video) = self.video_element() else {
+            return false;
+        };
+        let guide = &self.video_guide;
+        let Some(item) = &guide.item else {
+            return false;
+        };
+        let mut rows = Vec::<[String; 2]>::new();
+        let row = |label: &str, action: &str| [label.to_owned(), action.to_owned()];
+        if guide.page.is_some() {
+            rows.push(row("Loading…", ""));
+        } else if guide.failed {
+            rows.push(row("This library couldn’t load the list.", ""));
+        } else {
+            match guide.panel {
+                Panel::More => {
+                    if item.series_id.is_some() {
+                        rows.push(row("Episodes and seasons", "seasons"));
+                    }
+                    rows.push(row("Cast & Crew", "cast"));
+                    rows.push(row("Playback Information", "information"));
+                    if item.kind == "Episode" {
+                        rows.push(row(
+                            if guide.manual {
+                                "Autoplay next · Off"
+                            } else {
+                                "Autoplay next · On"
+                            },
+                            "autoplay",
+                        ));
+                    }
+                }
+                Panel::Cast => {
+                    rows.push(row("Back", "more"));
+                    for person in &guide.people {
+                        rows.push(row(person, ""));
+                    }
+                    if guide.people.is_empty() {
+                        rows.push(row("No credits available.", ""));
+                    }
+                }
+                Panel::Information => {
+                    rows.push(row("Back", "more"));
+                    if let Some(plan) = &state.plan {
+                        let method = match plan.method.as_str() {
+                            "DirectPlay" => "Direct play",
+                            "DirectStream" => "Direct stream",
+                            "Transcode" => "Transcoding",
+                            other => other,
+                        };
+                        rows.push(row(&format!("Playback · {method}"), ""));
+                        if video.video_width() > 0 {
+                            rows.push(row(&format!("Resolution · {} × {}", video.video_width(), video.video_height()), ""));
+                        }
+                        for (kind, raw) in [("Video", &state.quality.video_codec), ("Audio", &state.quality.audio_codec)] {
+                            let name = match raw.split('.').next().unwrap_or("") {
+                                "avc1" | "avc3" => "H.264",
+                                "hvc1" | "hev1" => "HEVC",
+                                "mp4a" if raw.starts_with("mp4a.40.") => "AAC",
+                                "" => continue,
+                                _ => raw.as_str(),
+                            };
+                            rows.push(row(&format!("{kind} · {name}"), ""));
+                        }
+                        if let Some(bitrate) = state.quality.bitrate {
+                            rows.push(row(
+                                &format!("Stream · {:.1} Mbps", bitrate as f64 / 1e6),
+                                "",
+                            ));
+                        }
+                        rows.push(row("Player · Browser", ""));
+                    }
+                }
+                Panel::Seasons | Panel::Episodes => {
+                    rows.push(row(
+                        "Back",
+                        if guide.panel == Panel::Seasons {
+                            "more"
+                        } else {
+                            "seasons"
+                        },
+                    ));
+                    for item in &guide.rows {
+                        let label = if Some(item.id) == guide.item.as_ref().map(|i| i.id) {
+                            format!("Playing · {}", item.name)
+                        } else {
+                            item.name.clone()
+                        };
+                        rows.push(row(
+                            &label,
+                            &format!(
+                                "{}:{}",
+                                if guide.panel == Panel::Seasons {
+                                    "season"
+                                } else {
+                                    "episode"
+                                },
+                                item.id
+                            ),
+                        ));
+                    }
+                    if guide.offset >= 50 {
+                        rows.push(row("Previous page", &format!("page:{}", guide.offset - 50)));
+                    }
+                    if guide.more {
+                        rows.push(row("More episodes", &format!("page:{}", guide.offset + 50)));
+                    }
+                }
+                Panel::Closed => {}
+            }
+        }
+        host::television::guide(
+            &video,
+            &serde_json::json!({
+                "title": item.name, "open":guide.panel != Panel::Closed,
+                "skip":active(&guide.markers,state.position,state.duration).map(|s|s.label),
+                "next":guide.next.is_some(), "rows":rows
+            }),
+        )
+    }
     fn choose_episode(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
         let (Some(instance::Player::Library(_, session)), Some(current)) =
             (&self.player, &self.playing)
@@ -466,6 +668,8 @@ impl Bluefin {
         moving: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        #[cfg(target_family = "wasm")]
+        self.web_guide_action(w, cx);
         let Some(instance::Player::Library(service, session)) = &self.player else {
             if self.video_guide.item.is_some() {
                 self.video_guide.clear(w);
@@ -497,6 +701,10 @@ impl Bluefin {
         }
         let surface = self.playback_surface(w, moving, cx);
         self.prepare_native_controls(cx);
+        #[cfg(target_family = "wasm")]
+        if self.web_guide(&status) {
+            return surface;
+        }
         let opacity = self.native_control_opacity(cx);
         let g = &self.video_guide;
         let Some(item) = &g.item else {

@@ -14,6 +14,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.C
 import androidx.media3.common.Player
@@ -62,6 +66,15 @@ internal class PlayerGuide {
     var zoom by mutableStateOf(false)
     var showing by mutableStateOf(true)
     var menu by mutableStateOf("")
+    var activity by mutableStateOf(0L)
+    var held by mutableStateOf(false)
+    fun interact(pressed: Boolean = false) {
+        held = pressed
+        activity += 1
+        showing = true
+    }
+    fun dismiss() { menu = ""; showing = false; held = false }
+
 }
 
 @Composable internal fun PlayerMenu(guide: PlayerGuide, model: LibraryModel, owner: Account, item: LibraryItem,
@@ -121,125 +134,136 @@ internal class PlayerGuide {
         message = if (rows.isEmpty()) "No episodes available." else ""
     }
     val back = { guide.menu = if (menu == "More") "" else "More" }
-    AlertDialog(onDismissRequest = back, title = { Text(menu) },
-        containerColor = playerGlassColor(), titleContentColor = PlayerWhite, textContentColor = PlayerWhite,
-        tonalElevation = 0.dp,
-        confirmButton = { PlayerMenuButton(onClick = back) { Text(if (menu == "More") "Done" else "Back") } },
-        text = {
-            LazyColumn(Modifier.heightIn(max=430.dp), verticalArrangement=Arrangement.spacedBy(6.dp)) {
-                if (message.isNotEmpty()) item { Text(message) }
-                when(menu) {
-                    "More" -> {
-                        if (item.type == "Episode" && item.seriesId != null) {
-                            item { PlayerMenuButton(onClick = { guide.menu = "Episodes" }) { Text("Episodes") } }
-                            item { PlayerMenuButton(onClick = {
-                                autoplay = !autoplay
-                                prefs.edit().putBoolean("autoplayNext",autoplay).apply()
-                            }) { Text("Play next automatically  ·  " + if (autoplay) "On" else "Off") } }
-                        }
-                        favorite?.let { current ->
-                            item {
-                                PlayerMenuButton(enabled=!saving, onClick={
-                                    saving=true
-                                    scope.launch {
-                                        try {
-                                            model.core.callOwned(owner,"favorite",JSONObject().put("itemId",item.id).put("favorite",!current))
-                                            favorite = !current
-                                        } catch (_: Exception) { message = "Couldn’t update favorites." }
-                                        finally { saving=false }
+    Dialog(onDismissRequest = { guide.interact(); back() },
+        properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        val view = LocalView.current
+        SideEffect { (view.parent as? DialogWindowProvider)?.window?.setDimAmount(0f) }
+        Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.CenterEnd) {
+            Surface(modifier = Modifier.widthIn(max = 560.dp).fillMaxWidth().fillMaxHeight(.85f)
+                .playerActivity(guide), shape = RoundedCornerShape(28.dp),
+                color = playerGlassColor(), contentColor = PlayerWhite, tonalElevation = 0.dp) {
+                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(menu, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                        PlayerMenuButton(onClick = { guide.interact(); back() }) { Text(if (menu == "More") "Done" else "Back") }
+                    }
+                    LazyColumn(Modifier.weight(1f), verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                        if (message.isNotEmpty()) item { Text(message) }
+                        when(menu) {
+                            "More" -> {
+                                if (item.type == "Episode" && item.seriesId != null) {
+                                    item { PlayerMenuButton(onClick = { guide.menu = "Episodes" }) { Text("Episodes") } }
+                                    item { PlayerMenuButton(onClick = {
+                                        autoplay = !autoplay
+                                        prefs.edit().putBoolean("autoplayNext",autoplay).apply()
+                                    }) { Text("Play next automatically  ·  " + if (autoplay) "On" else "Off") } }
+                                }
+                                favorite?.let { current ->
+                                    item {
+                                        PlayerMenuButton(enabled=!saving, onClick={
+                                            saving=true
+                                            scope.launch {
+                                                try {
+                                                    model.core.callOwned(owner,"favorite",JSONObject().put("itemId",item.id).put("favorite",!current))
+                                                    favorite = !current
+                                                } catch (_: Exception) { message = "Couldn’t update favorites." }
+                                                finally { saving=false }
+                                            }
+                                        }) { Text(if (current) "Remove favorite" else "Add favorite") }
                                     }
-                                }) { Text(if (current) "Remove favorite" else "Add favorite") }
+                                }
+                                item { PlayerMenuButton(onClick={guide.zoom = !guide.zoom;guide.menu=""}) {
+                                    Text(if (guide.zoom) "Fit to screen" else "Zoom to fill")
+                                } }
+                                items(listOf("Cast & Crew","Audio","Subtitles","Quality","Playback speed","Playback Information")) { name ->
+                                    PlayerMenuButton(onClick = { guide.menu = name }) { Text(name) }
+                                }
                             }
-                        }
-                        item { PlayerMenuButton(onClick={guide.zoom = !guide.zoom;guide.menu=""}) {
-                            Text(if (guide.zoom) "Fit to screen" else "Zoom to fill")
-                        } }
-                        items(listOf("Cast & Crew","Audio","Subtitles","Quality","Playback speed","Playback Information")) { name ->
-                            PlayerMenuButton(onClick = { guide.menu = name }) { Text(name) }
-                        }
-                    }
-                    "Playback speed" -> items(listOf(0.5f,0.75f,1f,1.25f,1.5f,2f)) { rate ->
-                        PlayerMenuButton(onClick={ player.setPlaybackSpeed(rate); guide.menu="" }) {
-                            Text((if (player.playbackParameters.speed==rate) "✓  " else "") + "$rate×")
-                        }
-                    }
-                    "Audio","Subtitles","Quality" -> {
-                        val type = when (menu) {
-                            "Audio" -> C.TRACK_TYPE_AUDIO
-                            "Subtitles" -> C.TRACK_TYPE_TEXT
-                            else -> C.TRACK_TYPE_VIDEO
-                        }
-                        val groups = player.currentTracks.groups.filter { it.type == type }
-                        val current = player.trackSelectionParameters
-                        item {
-                            PlayerMenuButton(onClick={
-                                player.trackSelectionParameters=current.buildUpon().clearOverridesOfType(type)
-                                    .setTrackTypeDisabled(type,false).build()
-                                guide.menu=""
-                            }) { Text("Automatic") }
-                        }
-                        if (type == C.TRACK_TYPE_TEXT) item {
-                            PlayerMenuButton(onClick={
-                                player.trackSelectionParameters=current.buildUpon().clearOverridesOfType(type)
-                                    .setTrackTypeDisabled(type,true).build()
-                                guide.menu=""
-                            }) { Text("Off") }
-                        }
-                        if (groups.isEmpty()) item { Text("No tracks are available in this stream.") }
-                        for (group in groups) {
-                            for (i in 0 until group.length) {
-                                val format=group.getTrackFormat(i)
-                                val name=listOfNotNull(format.label,format.language,
-                                    format.height.takeIf { it>0 }?.let { "${it}p" },
-                                    format.channelCount.takeIf { it>0 }?.let { "$it channels" },
-                                    format.sampleMimeType?.substringAfter('/')).distinct().joinToString(" · ")
+                            "Playback speed" -> items(listOf(0.5f,0.75f,1f,1.25f,1.5f,2f)) { rate ->
+                                PlayerMenuButton(onClick={ player.setPlaybackSpeed(rate); guide.menu="" }) {
+                                    Text((if (player.playbackParameters.speed==rate) "✓  " else "") + "$rate×")
+                                }
+                            }
+                            "Audio","Subtitles","Quality" -> {
+                                val type = when (menu) {
+                                    "Audio" -> C.TRACK_TYPE_AUDIO
+                                    "Subtitles" -> C.TRACK_TYPE_TEXT
+                                    else -> C.TRACK_TYPE_VIDEO
+                                }
+                                val groups = player.currentTracks.groups.filter { it.type == type }
+                                val current = player.trackSelectionParameters
                                 item {
-                                    PlayerMenuButton(enabled=group.isTrackSupported(i),onClick={
-                                        player.trackSelectionParameters=current.buildUpon().setTrackTypeDisabled(type,false)
-                                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup,i)).build()
+                                    PlayerMenuButton(onClick={
+                                        player.trackSelectionParameters=current.buildUpon().clearOverridesOfType(type)
+                                            .setTrackTypeDisabled(type,false).build()
                                         guide.menu=""
-                                    }) { Text((if (group.isTrackSelected(i)) "✓  " else "") + name.ifBlank { "Track ${i+1}" }) }
+                                    }) { Text("Automatic") }
+                                }
+                                if (type == C.TRACK_TYPE_TEXT) item {
+                                    PlayerMenuButton(onClick={
+                                        player.trackSelectionParameters=current.buildUpon().clearOverridesOfType(type)
+                                            .setTrackTypeDisabled(type,true).build()
+                                        guide.menu=""
+                                    }) { Text("Off") }
+                                }
+                                if (groups.isEmpty()) item { Text("No tracks are available in this stream.") }
+                                for (group in groups) {
+                                    for (i in 0 until group.length) {
+                                        val format=group.getTrackFormat(i)
+                                        val name=listOfNotNull(format.label,format.language,
+                                            format.height.takeIf { it>0 }?.let { "${it}p" },
+                                            format.channelCount.takeIf { it>0 }?.let { "$it channels" },
+                                            format.sampleMimeType?.substringAfter('/')).distinct().joinToString(" · ")
+                                        item {
+                                            PlayerMenuButton(enabled=group.isTrackSupported(i),onClick={
+                                                player.trackSelectionParameters=current.buildUpon().setTrackTypeDisabled(type,false)
+                                                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup,i)).build()
+                                                guide.menu=""
+                                            }) { Text((if (group.isTrackSelected(i)) "✓  " else "") + name.ifBlank { "Track ${i+1}" }) }
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    "Playback Information" -> item {
-                        val plan = guide.plan
-                        val video = player.videoSize
-                        val source = plan?.optJSONObject("source")
-                        Text(listOfNotNull("Media3 · " + (plan?.optString("playMethod") ?: "Local"),
-                            plan?.opt("conversionReasons") as? String,
-                            if (video.width > 0) "${video.width} × ${video.height}" else null,
-                            source?.optString("Container")?.uppercase(),
-                            source?.optLong("Bitrate")?.takeIf { it > 0 }?.let { "%.1f Mbps".format(it/1e6) },
-                            plan?.opt("fileName") as? String).joinToString("\n"))
-                    }
-                    "Cast & Crew" -> items(credits) { name -> Text(name, Modifier.padding(6.dp)) }
-                    "Episodes" -> {
-                        item {
-                            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                seasons.forEach { s -> FilterChip(selected = sameMedia(s.id,season),
-                                    colors = FilterChipDefaults.filterChipColors(containerColor = Color.Transparent,
-                                        labelColor = PlayerWhite, selectedContainerColor = PlayerPeriwinkle.copy(alpha = .42f),
-                                        selectedLabelColor = PlayerWhite),
-                                    onClick = { season = s.id; start = 0 },label = { Text(s.name) }) }
+                            "Playback Information" -> item {
+                                val plan = guide.plan
+                                val video = player.videoSize
+                                val source = plan?.optJSONObject("source")
+                                Text(listOfNotNull("Media3 · " + (plan?.optString("playMethod") ?: "Local"),
+                                    plan?.opt("conversionReasons") as? String,
+                                    if (video.width > 0) "${video.width} × ${video.height}" else null,
+                                    source?.optString("Container")?.uppercase(),
+                                    source?.optLong("Bitrate")?.takeIf { it > 0 }?.let { "%.1f Mbps".format(it/1e6) },
+                                    plan?.opt("fileName") as? String).joinToString("\n"))
                             }
-                        }
-                        if (start > 0) item { PlayerMenuButton(onClick={start -= 60}) { Text("Earlier episodes") } }
-                        items(rows) { episode ->
-                            PlayerMenuButton(onClick={ if (sameMedia(episode.id,item.id)) guide.menu="" else choose(episode) },
-                                modifier=Modifier.fillMaxWidth().background(if (sameMedia(episode.id,item.id)) PlayerPeriwinkle.copy(alpha = .42f)
-                                    else Color.Transparent,RoundedCornerShape(12.dp))) {
-                                ItemArtwork(episode,model,Modifier.size(78.dp,54.dp))
-                                Column(Modifier.weight(1f).padding(start=8.dp)) {
-                                    Text(episode.name, maxLines=2)
-                                    Text(episode.overview, style=MaterialTheme.typography.bodySmall,maxLines=2)
+                            "Cast & Crew" -> items(credits) { name -> Text(name, Modifier.padding(6.dp)) }
+                            "Episodes" -> {
+                                item {
+                                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                        seasons.forEach { s -> FilterChip(selected = sameMedia(s.id,season),
+                                            colors = FilterChipDefaults.filterChipColors(containerColor = Color.Transparent,
+                                                labelColor = PlayerWhite, selectedContainerColor = PlayerPeriwinkle.copy(alpha = .42f),
+                                                selectedLabelColor = PlayerWhite),
+                                            onClick = { season = s.id; start = 0 },label = { Text(s.name) }) }
+                                    }
                                 }
+                                if (start > 0) item { PlayerMenuButton(onClick={start -= 60}) { Text("Earlier episodes") } }
+                                items(rows) { episode ->
+                                    PlayerMenuButton(onClick={ if (sameMedia(episode.id,item.id)) guide.menu="" else choose(episode) },
+                                        modifier=Modifier.fillMaxWidth().background(if (sameMedia(episode.id,item.id)) PlayerPeriwinkle.copy(alpha = .42f)
+                                            else Color.Transparent,RoundedCornerShape(12.dp))) {
+                                        ItemArtwork(episode,model,Modifier.size(78.dp,54.dp))
+                                        Column(Modifier.weight(1f).padding(start=8.dp)) {
+                                            Text(episode.name, maxLines=2)
+                                            Text(episode.overview, style=MaterialTheme.typography.bodySmall,maxLines=2)
+                                        }
+                                    }
+                                }
+                                if (hasMore) item { PlayerMenuButton(onClick={start += 60}) { Text("More episodes") } }
                             }
                         }
-                        if (hasMore) item { PlayerMenuButton(onClick={start += 60}) { Text("More episodes") } }
                     }
                 }
             }
-        })
+        }
+    }
 }

@@ -196,7 +196,7 @@ test('paired VOD uses page-owned HLS with Managed Media Source and retains nativ
   await s.binding.stopMedia(next);
 });
 
-function recoveringPlayer(){
+function recoveringPlayer(paired=false){
   const s=setup(),actions=[],callbacks={},timers={};
   s.context.setInterval=(f,ms)=>{timers[ms]=f;return ms;};
   s.context.clearInterval=id=>delete timers[id];
@@ -211,7 +211,7 @@ function recoveringPlayer(){
     startLoad(position){actions.push(position);}
   };
   const start=()=>s.binding.startMedia('https://server.example/','',
-    JSON.stringify({hls:true,selection:{position:3},offset:0}),false);
+    JSON.stringify({hls:true,selection:{position:3},offset:0}),false, paired ? "bluefin-mesh-v1:"+"a".repeat(64) : null);
   return {...s,start,actions,timers,fatal:(type,code)=>callbacks.error(null,{type,fatal:true,response:{code}})};
 }
 
@@ -330,5 +330,23 @@ test('recovery needs continuous playback and still refuses denied access after r
   advance(30);s.fatal('networkError',403);
   assert.equal(JSON.parse(s.binding.sampleMedia(next)).failed,true);
   assert.deepEqual(s.actions,[3,3]);
+  await s.binding.stopMedia(next);
+});
+
+test('a paired initial seek has a deadline even with trickling bytes, but pause and healthy playback do not',async()=>{
+  const s=recoveringPlayer(true),owner=await s.start();
+  s.video.__bluefinTransfer={bytes:0};
+  s.video.readyState=0;s.video.seeking=true;
+  function tick(seconds){for(let i=0;i<seconds;i++){s.video.__bluefinTransfer.bytes++;s.timers[1000]();}}
+  s.video.paused=true;tick(30);
+  s.video.paused=false;tick(11);
+  assert.deepEqual(s.actions,[]);
+  tick(1);assert.deepEqual(s.actions,[3]);
+  tick(12);assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,true);
+  const next=await s.start();
+  s.video.readyState=4;s.video.seeking=false;tick(1);
+  s.video.readyState=2;tick(25);
+  assert.equal(JSON.parse(s.binding.sampleMedia(next)).failed,false);
+  assert.deepEqual(s.actions,[3]);
   await s.binding.stopMedia(next);
 });

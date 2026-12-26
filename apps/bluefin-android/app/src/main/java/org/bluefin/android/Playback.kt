@@ -9,6 +9,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.foundation.background
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -75,6 +78,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
     val library = !preview && !offline && !publicLive && freeLibrary == null && owner != null
     val guide = remember(item.id,owner) { PlayerGuide() }
     val player = remember(item.id) { nativeVideoPlayer(context, item.audio) }
+    var controls by remember(player) { mutableStateOf<PlayerView?>(null) }
     var firstFrame by remember(player) { mutableStateOf(false) }
     val session = remember(player) { MediaSession.Builder(context, player).build() }
     var position by remember(player) { mutableStateOf(0L) }
@@ -364,21 +368,51 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
         else onFinished(ended)
     }
     androidx.activity.compose.BackHandler { requestExit() }
+    val accessibility = context.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+    val keepControls = accessibility?.isTouchExplorationEnabled == true
+    LaunchedEffect(guide.activity, guide.menu, guide.held, guide.showing, firstFrame, closing, exit, keepControls) {
+        val timeout = PlayerControlIdle.delayMs(guide.showing, guide.menu.isNotEmpty(), guide.held,
+            blocked = !firstFrame || closing || exit || failed.isCompleted || keepControls) ?: return@LaunchedEffect
+        delay(timeout)
+        guide.dismiss()
+        controls?.hideController()
+    }
+    LaunchedEffect(guide.showing, guide.menu, controls) {
+        if (guide.showing && guide.menu.isEmpty()) controls?.showController() else controls?.hideController()
+    }
     val offset = (guide.plan?.optLong("startOffsetTicks") ?: 0) / 10000
     val marker = guide.cues.firstOrNull { position + offset in it.start until it.end &&
         (player.duration <= 0 || it.end <= player.duration + offset) }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { context ->
-                PlayerView(context).apply {
+                object : PlayerView(context) {
+                    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+                        guide.interact(event.actionMasked != android.view.MotionEvent.ACTION_UP &&
+                            event.actionMasked != android.view.MotionEvent.ACTION_CANCEL)
+                        return super.dispatchTouchEvent(event)
+                    }
+                    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+                        guide.interact(event.action == android.view.KeyEvent.ACTION_DOWN)
+                        return super.dispatchKeyEvent(event)
+                    }
+                }.apply {
+                    controls = this
                     applyBluefinPlayerColors()
                     this.player = player
                     useController = true
-                    controllerShowTimeoutMs = 4500
+                    // One timer also owns the title, actions and open menus, even while paused.
+                    controllerShowTimeoutMs = 0
+                    controllerAutoShow = false
                     controllerHideOnTouch = true
                     setKeepContentOnPlayerReset(true)
                     setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { guide.showing = it == android.view.View.VISIBLE })
+                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener {
+                        if (guide.menu.isEmpty()) {
+                            if (it == android.view.View.VISIBLE && !guide.showing) guide.interact()
+                            else if (it != android.view.View.VISIBLE) guide.showing = false
+                        }
+                    })
                     requestFocus()
                 }
             },
@@ -395,8 +429,9 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             ItemArtwork(item, model, Modifier.fillMaxSize())
             CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
-        if (guide.showing || closing || failed.isCompleted || player.mediaItemCount == 0) {
-            Column(Modifier.align(Alignment.TopStart).fillMaxWidth().background(playerGlassColor()).padding(14.dp)) {
+        AnimatedVisibility(visible = guide.menu.isEmpty() && (guide.showing || closing || failed.isCompleted || player.mediaItemCount == 0),
+            enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.TopStart)) {
+            Column(Modifier.fillMaxWidth().background(playerGlassColor()).padding(14.dp).playerActivity(guide)) {
                 Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                     if (library) ItemArtwork(item.copy(artworkSources = listOf(CatalogArtwork(item.seriesId ?: item.id, logo=true))),
                         model,Modifier.widthIn(max=132.dp).heightIn(max=54.dp))
@@ -409,13 +444,13 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                                 color=Color.LightGray,style=MaterialTheme.typography.bodySmall.copy(shadow=PlayerTextShadow))
                         }
                     }
-                    if (library && guide.plan != null && !closing && player.mediaItemCount > 0) PlayerMenuButton(onClick={ guide.menu = "More" }) { Text("More") }
+                    if (library && guide.plan != null && !closing && player.mediaItemCount > 0) PlayerMenuButton(onClick={ guide.interact(); guide.menu = "More" }) { Text("More") }
                     PlayerMenuButton(onClick={requestExit()}, enabled=!closing) { Text(if (closing) "Closing…" else "Back to library",color=Color.White) }
                 }
             }
         }
-        if (!closing && !exit) Row(Modifier.align(Alignment.BottomEnd).padding(end=20.dp,bottom=if(guide.showing) 112.dp else 28.dp)
-            .horizontalScroll(rememberScrollState()).background(playerGlassColor(),RoundedCornerShape(26.dp)),
+        if (!closing && !exit && guide.menu.isEmpty()) Row(Modifier.align(Alignment.BottomEnd).padding(end=20.dp,bottom=if(guide.showing) 112.dp else 28.dp)
+            .horizontalScroll(rememberScrollState()).background(playerGlassColor(),RoundedCornerShape(26.dp)).playerActivity(guide),
             horizontalArrangement=Arrangement.spacedBy(10.dp)) {
             if (marker != null) PlayerMenuButton(onClick={ player.seekTo((marker.end-offset).coerceAtLeast(0)) }) { Text(marker.title) }
             guide.next?.let { next ->

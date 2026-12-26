@@ -169,20 +169,46 @@
 #bf-room #room-remote .pad {background:#11182566}
 #bf-room #room-remote .panel-title {text-align:center}
 #bf-room .toolbar [data-key=native] {display:none!important}
-#bf-tv[data-flat] .head,#bf-tv[data-flat] .target,#bf-tv[data-flat] #bf-playback,#bf-tv[data-flat] [data-action=lighting],#bf-tv[data-flat] [data-action=collapse],#bf-tv[data-flat] [data-action=native] {display:none!important}
+/* Direct playback shares the room's transport, glass and idle behavior. */
+/* Keep the letterbox inside the video surface. The old canvas header
+   must not show through when the glass fades. Compact playback owns its
+   own bounds and explicit system presentation owns its own transport. */
+body:not([data-player-docked]):has(#bf-tv[data-flat]:not([hidden])) > video[data-bluefin-direct]:not([hidden]):not([data-native-player]) {
+  position:fixed!important;inset:0!important;width:100%!important;height:100%!important;
+  max-height:none!important;transform:none!important;object-fit:contain;background:#000!important;
+}
 #bf-tv[data-flat] {z-index:38}
-#bf-tv[data-flat] .deck {display:flex;left:auto;right:12px;top:calc(64px + env(safe-area-inset-top,0px));bottom:auto;width:min(360px,calc(100% - 24px));max-height:calc(100% - 76px - env(safe-area-inset-top,0px));padding:6px;overflow:auto}
-#bf-tv[data-flat]:not([data-edit]) .deck {width:min(202px,calc(100% - 24px))}
-#bf-tv[data-flat] .toolbar {display:flex;width:100%;border:0;gap:4px;padding:0;order:-1}
+#bf-tv[data-flat] .target {pointer-events:auto;touch-action:pan-y}
+#bf-tv[data-flat] [data-action=lighting] {display:none!important}
+#bf-tv[data-flat] .deck {bottom:calc(12px + env(safe-area-inset-bottom,0px));max-height:calc(100% - 88px);width:calc(100% - 24px);max-width:620px}
+#bf-tv[data-flat] .head {top:calc(8px + env(safe-area-inset-top,0px))}
 #bf-tv[data-flat] .tray:not([hidden]) {min-height:0;flex:1 1 auto;overflow-y:auto;justify-content:flex-start}
-#bf-tv[data-flat] .toolbar .group {display:contents}
-#bf-tv[data-flat] .toolbar button {flex:1;flex-direction:row;font-size:14px;min-height:44px}
-#bf-tv[data-flat] .tray {grid-area:auto;border:0}
-#bf-tv[data-flat] #bf-picture>.panel-label:last-of-type {display:none}
+#bf-tv[data-flat] .toolbar button {min-height:44px}
+:is(#bf-tv,#bf-room) .guide-actions {gap:8px;justify-content:flex-end}
+:is(#bf-tv,#bf-room) #bf-guide {max-height:min(58vh,480px);overflow-y:auto;display:flex;flex-direction:column;gap:8px;touch-action:pan-y;padding:12px;box-sizing:border-box}
+:is(#bf-tv,#bf-room) #bf-guide button {min-height:44px;justify-content:flex-start;white-space:normal;text-align:left;padding:8px 12px}
+:is(#bf-tv,#bf-room) #bf-guide .guide-detail {margin:0;padding:8px 12px;line-height:1.4}
+#bf-tv[data-flat]:has(#bf-guide) #bf-playback {display:none}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {background:#111825!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
 body[data-opaque] :is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {background:#111825!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
 /* Artwork and title type float directly above the picture, never in a card. */
 :is(#bf-tv,#bf-room) .head :is(.picker,.name),:is(#bf-tv,#bf-room) :is(.title-logo,img.logo,img[data-logo]) {
  background:none!important;border-color:transparent!important;box-shadow:none!important;
  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+}
+
+#bf-room:has(#bf-guide) #room-playback {display:none}
+:is(#bf-tv,#bf-room)[data-guide-open] .deck {display:flex;flex-direction:column;max-width:min(520px,calc(100% - 24px))}
+:is(#bf-tv,#bf-room)[data-guide-open] .deck :is(.toolbar,.guide-actions,.tray) {display:none!important}
+:is(#bf-tv,#bf-room) #bf-guide {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px}
+:is(#bf-tv,#bf-room) #bf-guide > * {grid-column:1/-1;min-width:0;overflow-wrap:anywhere}
+:is(#bf-tv,#bf-room) #bf-guide strong {grid-column:1;padding:0 10px;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+:is(#bf-tv,#bf-room) #bf-guide [data-action="guide:close"] {grid-column:2;justify-self:end;background:#fff2}
+:is(#bf-tv,#bf-room) #bf-guide .guide-detail {background:none;box-shadow:none;border:0;color:inherit}
+:is(#bf-tv,#bf-room) #bf-guide button:hover {background:#8088a55c}
+:is(#bf-tv,#bf-room) .guide-actions {grid-column:1/-1;border-top:1px solid #ffffff25}
+:is(#bf-tv,#bf-room) .guide-actions button {font-weight:600;min-height:40px;padding-inline:14px}
+@media(orientation:landscape) and (min-width:520px){
+  #bf-tv[data-flat] .deck:not(:has(#bf-guide)) {max-width:860px}
+  :is(#bf-tv,#bf-room) .guide-actions {grid-row:3}
 }

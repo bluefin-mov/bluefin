@@ -1156,7 +1156,9 @@ impl Library {
                 let _ = e.remove_attribute("hidden");
                 let _ = e.set_attribute("playsinline", "");
                 if direct && tile.screen_media() {
-                    super::host::presentation::open(&e);
+                    // Fullscreen the page so the decoder and Bluefin controls
+                    // stay in one surface, including on touch devices.
+                    super::host::television::launch(&e);
                 }
             }
         }
