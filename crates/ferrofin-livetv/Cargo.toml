@@ -41,6 +41,9 @@ uuid = { workspace = true, default-features = true, features = ["serde", "v4", "
 # A guide write sets the airings it reads aside in an anonymous file.
 tempfile = { workspace = true, default-features = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, default-features = true, features = ["fs"] }
+
 [dev-dependencies]
 rstest.workspace = true
 # Paused-clock tests (the XMLTV download timeout).

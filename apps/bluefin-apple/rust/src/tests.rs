@@ -799,6 +799,8 @@ fn full_video_timeline_keeps_native_resume_position() {
     let request = request.join().unwrap();
     let posted: Value = serde_json::from_str(request.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert_eq!(posted["StartTimeTicks"], 0);
+    assert_eq!(posted["DeviceProfile"]["TranscodingProfiles"][0]["Container"], "mp4");
+    assert_eq!(posted["DeviceProfile"]["TranscodingProfiles"][1]["Container"], "ts");
     assert_eq!(planned["startOffsetTicks"], 0);
     assert_eq!(planned["startTicks"], 123_000_000);
     stream::stop(planned["proxyId"].as_str().unwrap()).unwrap();

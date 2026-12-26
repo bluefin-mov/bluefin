@@ -43,6 +43,14 @@ sha2 = "0.10"
 [profile.dev]
 debug = 1
 
+# A development-signed TV still has to sustain real-time 4K playback.
+# Keep the debugger attached without decoding every media frame at opt-level 0.
+[profile.dev.package.mesh-connect]
+opt-level = 2
+
+[profile.dev.package.bluefin-apple-core]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

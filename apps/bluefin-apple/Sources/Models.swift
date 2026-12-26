@@ -64,6 +64,10 @@ struct MediaItem: Codable, Identifiable, Hashable {
     var Number: String?
     var CurrentProgram: LiveProgram?
     var ChannelId: String?
+    var Status: String?
+    var DateCreated: String?
+    var ChannelName: String?
+    var EpisodeTitle: String?
     var TimerId: String?
     var StartDate: String?
     var EndDate: String?

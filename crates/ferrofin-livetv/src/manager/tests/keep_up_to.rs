@@ -5,7 +5,6 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, Utc};
-use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::live_tv::{
     BaseTimerInfoDto, LiveTvOptions, RecordingQuery, RecordingStatus, SeriesTimerInfoDto,
     TimerInfoDto,
@@ -134,7 +133,7 @@ async fn a_starting_recording_deletes_the_oldest_past_keep_up_to() {
         &mut active,
         &info,
         &target,
-        &MediaSourceInfo::default(),
+        None,
         (Some(&series), &options),
     )
     .await

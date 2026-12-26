@@ -15,9 +15,10 @@ pub struct Layout {
 }
 
 #[cfg(any(target_os = "tvos", test))]
-const TOOLS: [Entry; 3] = [
+const TOOLS: [Entry; 4] = [
     Entry::Page(Shelf::More),
     Entry::Page(Shelf::Search),
+    Entry::Page(Shelf::Settings),
     Entry::Connect,
 ];
 
@@ -39,6 +40,40 @@ impl Sidebar {
     pub fn apply(&self, nav: &mut Layout) {
         if let Some((_, entries)) = &self.preview {
             nav.entries.clone_from(entries);
+            return;
+        }
+        // Old layouts persisted More, Search and Connect. Insert Settings
+        // before Connect without discarding the other saved positions.
+        if let &[more, search, connect] = self.tools.as_slice()
+            && TOOLS.iter().all(|e| nav.entries.contains(e))
+            && [more, search, connect]
+                .iter()
+                .all(|&i| i < nav.entries.len())
+            && more != search
+            && more != connect
+            && search != connect
+        {
+            let mut slots = vec![(more, TOOLS[0]), (search, TOOLS[1]), (connect, TOOLS[3])];
+            if let Some(free) = (0..nav.entries.len())
+                .rev()
+                .find(|i| ![more, search, connect].contains(i))
+            {
+                let reserved = if free < connect { connect - 1 } else { connect };
+                for (i, _) in &mut slots {
+                    if free < *i {
+                        *i -= 1;
+                    }
+                    if *i >= reserved {
+                        *i += 1;
+                    }
+                }
+                slots.push((reserved, TOOLS[2]));
+            }
+            slots.sort_by_key(|&(i, _)| i);
+            nav.entries.retain(|e| !TOOLS.contains(e));
+            for (i, tool) in slots {
+                nav.entries.insert(i, tool);
+            }
             return;
         }
         if self.tools.len() != TOOLS.len() || !TOOLS.iter().all(|e| nav.entries.contains(e)) {
@@ -162,7 +197,7 @@ impl Layout {
             // Reserve the wordmark, rail insets and the overflow button.
             let overhead = if compact { 98. } else { 126. };
             let stride = if compact { 47. } else { 53. };
-            (((height - overhead) / stride) as usize).clamp(2, 11) - 1
+            (((height - overhead) / stride) as usize).clamp(2, if apple_tv { 12 } else { 11 }) - 1
         } else if top {
             // Icons and labels sit beside each other on a TV. Even the longest
             // labels need to fit after moving Audiobooks into the first slot.
@@ -170,10 +205,10 @@ impl Layout {
         } else {
             4
         };
-        // Keep both destinations reachable away from the Home header
+        // Keep utility destinations reachable away from the Home header
         // in the same wide rail without increasing its measured height.
         let pin_tools = top || (apple_tv && count >= 4);
-        let count = if pin_tools && side { count - 2 } else { count };
+        let count = if pin_tools && side { count - 3 } else { count };
         let mut entries: Vec<_> = order
             .iter()
             .copied()
@@ -183,7 +218,11 @@ impl Layout {
             .collect();
         entries.push(Entry::Page(Shelf::More));
         if pin_tools {
-            entries.extend([Entry::Page(Shelf::Search), Entry::Connect]);
+            entries.push(Entry::Page(Shelf::Search));
+            if apple_tv {
+                entries.push(Entry::Page(Shelf::Settings));
+            }
+            entries.push(Entry::Connect);
         }
         Self {
             side,
@@ -412,9 +451,11 @@ mod tests {
                 assert!(nav.entries.ends_with(&[
                     Entry::Page(Shelf::More),
                     Entry::Page(Shelf::Search),
+                    Entry::Page(Shelf::Settings),
                     Entry::Connect,
                 ]));
-                let more = nav.current(Shelf::Settings);
+                let more = nav.current(Shelf::More);
+                assert_eq!(nav.current(Shelf::Settings), more + 2);
                 assert_eq!(nav.entries[more], Entry::Page(Shelf::More));
                 assert_eq!(nav.current(Shelf::Search), more + 1);
             }

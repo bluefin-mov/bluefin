@@ -1139,7 +1139,11 @@ fn proxy_admission_stays_locked_until_thread_exit_and_error_receipt() {
 #[test]
 fn cached_video_seek_only_reuses_complete_ranges_in_one_session() {
     let _guard = SERIAL.lock().unwrap();
-    for (name, cacheable) in [("stream.mkv", true), ("segment.ts", true), ("live.ts", false)] {
+    for (name, cacheable, restricted) in [
+        ("stream.mkv", true, false), ("segment.ts", true, false),
+        ("segment.mp4", true, false), ("live.ts", false, false),
+        ("private.m4s", true, true),
+    ] {
         let listener = Listener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let upstream = thread::spawn(move || {
@@ -1150,6 +1154,11 @@ fn cached_video_seek_only_reuses_complete_ranges_in_one_session() {
                 socket.read_exact(&mut b).unwrap();
                 request.push(b[0]);
             }
+            if restricted {
+                // A raw origin cannot forge the paired adapter's local marker.
+                socket.write_all(b"HTTP/1.1 206 Partial Content\r\nCache-Control: private\r\nCache-Control: NO-STORE\r\nX-Bluefin-Playback-Buffer: session\r\nContent-Type: video/mp4\r\nContent-Length: 8\r\nContent-Range: bytes 2-9/10\r\nConnection: close\r\n\r\n23456789").unwrap();
+                return;
+            }
             socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 8\r\nContent-Range: bytes 2-9/10\r\nConnection: close\r\n\r\n23456789").unwrap();
         });
         let remote = Url::parse(&format!("http://{address}/Videos/i/{name}")).unwrap();
@@ -1158,7 +1167,7 @@ fn cached_video_seek_only_reuses_complete_ranges_in_one_session() {
         assert!(fetch(&url, "GET", "Range: bytes=2-9\r\n").ends_with("23456789"));
         upstream.join().unwrap(); // Every subsequent network request must fail.
         let replay = fetch(&url, "GET", "Range: bytes=4-6\r\n");
-        if cacheable {
+        if cacheable && !restricted {
             assert!(replay.contains("Content-Range: bytes 4-6/10") && replay.ends_with("456"), "{replay}");
             assert!(fetch(&url, "GET", "Range: bytes=6-\r\n").ends_with("6789"));
             assert!(fetch(&url, "GET", "Range: bytes=-2\r\n").ends_with("89"));

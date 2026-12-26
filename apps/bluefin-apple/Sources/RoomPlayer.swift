@@ -3,6 +3,40 @@ import AVKit
 import Combine
 import SwiftUI
 
+/// Keep the selected title on screen until playback actually advances.
+/// A requested rate or a ready playlist alone can still mean buffering.
+private struct VideoOpening: View {
+    @ObservedObject var playback: PlaybackController
+    @State private var artwork: UIImage?
+
+    var body: some View {
+        if playback.openingVideo {
+            ZStack {
+                BluefinStyle.background
+                if let artwork {
+                    GeometryReader { geo in
+                        Image(uiImage: artwork).resizable().scaledToFill()
+                            .frame(width: geo.size.width, height: geo.size.height).clipped()
+                            .overlay(Color.black.opacity(0.53))
+                    }
+                }
+                VStack(spacing: 16) {
+                    ProgressView().tint(.white)
+                    Text(playback.item.displayTitle).font(.headline).foregroundStyle(.white)
+                        .lineLimit(2).multilineTextAlignment(.center)
+                }.padding(.horizontal, 40)
+            }
+            .ignoresSafeArea().allowsHitTesting(false)
+            .task(id: playback.id) {
+                guard let session = playback.videoAccount else { return }
+                let image = await Artwork.nativeImage(for: playback.item, session: session,
+                                                      backdrop: true, thumbnailWidth: 1920)
+                if !Task.isCancelled { artwork = image }
+            }
+        }
+    }
+}
+
 #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
 /// Rust builds this immutable description from the browser's room and
 /// transport templates, including the real room order and GPUI mini metrics.
@@ -875,6 +909,9 @@ struct RoomPlayer: View {
                 RoomSeat(player: player, kind: options.kind, enlarged: options.fill)
                     .ignoresSafeArea().allowsHitTesting(false)
             }
+            if let playback, ready != nil, !native {
+                VideoOpening(playback: playback).id(playback.id)
+            }
             if !flat && ready == true && captions.enabled && !captions.text.isEmpty && !native {
                 Text(captions.text).multilineTextAlignment(.center).foregroundStyle(.white)
                     .padding(6).background(.black.opacity(0.75)).allowsHitTesting(false)
@@ -887,7 +924,7 @@ struct RoomPlayer: View {
             if !visible && ready != nil && status == nil && !quickKeys.isEmpty {
                 prompts.padding(television ? 60 : 22).frame(maxHeight: .infinity, alignment: .bottom)
             }
-            if playback?.recoveringVideo == true {
+            if playback?.recoveringVideo == true && playback?.started == true {
                 ProgressView("Resuming playback…").padding(24).cinemaGlass(24)
             }
             if visible || ready == nil || status != nil {
@@ -1051,6 +1088,9 @@ struct RoomPlayer: View {
                 activity += 1
                 if !guide.menu.isEmpty { backDeck() } else { visible.toggle() }
             }).ignoresSafeArea()
+            if let playback, !native {
+                VideoOpening(playback: playback).id(playback.id)
+            }
             if guide.stats && guide.menu != "information" {
                 summary.padding().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }

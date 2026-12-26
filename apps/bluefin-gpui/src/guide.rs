@@ -113,6 +113,7 @@ impl attached::Library {
         let Some(reply) = job.poll() else { return };
         self.schedule.action = None;
         self.schedule.message = match reply {
+            Ok(Change::Opened) => String::new(),
             Ok(Change::Recorded(id)) => {
                 self.schedule.recorded.insert(id);
                 "Recording scheduled.".into()
@@ -234,6 +235,7 @@ pub(super) struct Schedule {
 enum Change {
     Favorite(Uuid, bool),
     Recorded(Uuid),
+    Opened,
 }
 impl Schedule {
     pub fn clear_rows(&mut self) {
@@ -363,6 +365,7 @@ impl Library {
                 }
                 .into()
             }
+            Ok(Change::Opened) => String::new(),
             Ok(Change::Recorded(id)) => {
                 self.schedule.recorded.insert(id);
                 "Recording scheduled.".into()
@@ -501,6 +504,7 @@ impl Guide {
                 "guide-explore",
                 "search-field",
                 "guide-refresh",
+                "guide-recordings",
             ]
             .get(n)
             .copied()
@@ -827,6 +831,21 @@ impl Bluefin {
         self.selected = 0;
         self.guide.scroll = ScrollHandle::new();
     }
+    fn can_open_recordings(&self) -> bool {
+        cfg!(target_os = "tvos") && self.attached.connected
+    }
+    fn open_recordings(&mut self) {
+        if !self.can_open_recordings() || self.attached.schedule.action.is_some() {
+            return;
+        }
+        self.attached.schedule.action = Some(instance::run(async {
+            let reply = attached::request(serde_json::json!({"op":"recordings"})).await?;
+            if reply["opened"] != true {
+                return Err("Recordings unavailable".into());
+            }
+            Ok(Change::Opened)
+        }));
+    }
     fn refresh_guide(&mut self) {
         self.guide.directory = Default::default();
         self.error.clear();
@@ -846,7 +865,10 @@ impl Bluefin {
         if let Some(index) = self.guide.toolbar {
             match key {
                 "left" => self.guide.toolbar = Some(index.saturating_sub(1)),
-                "right" => self.guide.toolbar = Some((index + 1).min(6)),
+                "right" => {
+                    self.guide.toolbar =
+                        Some((index + 1).min(if self.can_open_recordings() { 7 } else { 6 }))
+                }
                 "up" | "tab" | "back" | "escape" => {
                     self.guide.toolbar = None;
                     self.in_menu = true
@@ -860,6 +882,7 @@ impl Bluefin {
                         self.searching = true;
                         self.guide.toolbar = None;
                     }
+                    7 => self.open_recordings(),
                     _ => self.refresh_guide(),
                 },
                 _ => {}

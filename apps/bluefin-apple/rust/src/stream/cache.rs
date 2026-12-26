@@ -41,15 +41,28 @@ pub(super) struct Fill {
 }
 
 impl Fill {
-    pub(super) fn new(id: usize, response: &reqwest::Response) -> Option<Self> {
+    pub(super) fn remaining(&self) -> u64 {
+        self.range.end - self.range.start
+    }
+
+    pub(super) fn new(id: usize, response: &reqwest::Response, mesh: bool) -> Option<Self> {
         let h = response.headers();
         let header = |k: &str| h.get(k)?.to_str().ok();
-        if h.contains_key("content-encoding")
-            || header("cache-control").is_some_and(|s| {
-                s.split(',')
-                    .any(|part| part.trim().eq_ignore_ascii_case("no-store"))
+        let permitted = if mesh {
+            // Only the pinned account adapter can issue this local marker.
+            header("x-bluefin-playback-buffer") == Some("session")
+        } else {
+            h.get_all("cache-control").iter().all(|value| {
+                value.to_str().is_ok_and(|s| {
+                    !s.split(',').any(|part| {
+                        let name = part.split('=').next().unwrap_or_default().trim();
+                        name.eq_ignore_ascii_case("no-store")
+                            || name.eq_ignore_ascii_case("no-cache")
+                    })
+                })
             })
-        {
+        };
+        if h.contains_key("content-encoding") || !permitted {
             return None;
         }
         let len: u64 = header("content-length")?.parse().ok()?;
@@ -208,7 +221,11 @@ impl Cache {
         } else {
             "200 OK".into()
         };
-        let headers = format!("HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n", entry.entity.mime,end-start);
+        let headers = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nCache-Control: no-store\r\nAccept-Ranges: bytes\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n",
+            entry.entity.mime,
+            end - start
+        );
         Some(Hit {
             file: self.file.clone(),
             spans,

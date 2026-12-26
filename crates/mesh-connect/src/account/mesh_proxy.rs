@@ -3,7 +3,7 @@
 //! only to the captured paired server; callers cannot choose a destination.
 use super::{Result, err, mesh_connection::Config};
 use crate::native::PqcConnection;
-use crate::protocol::{Envelope, ResponsePart};
+use crate::protocol::{COMPACT_ACCEPT, FRAME_HEADER};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -210,7 +210,7 @@ async fn serve(
     response_limit: Option<usize>,
 ) -> Result<()> {
     let request = read_request(local, host, cap).await;
-    let (method, path, headers) = match request {
+    let (method, path, mut headers) = match request {
         Ok(request) => request,
         Err(_) => {
             let _ = local
@@ -227,6 +227,9 @@ async fn serve(
             .await;
         return Err(failure());
     }
+    // Negotiate compact frames inside the authenticated peer connection.
+    // Keep specific content negotiation (e.g. image types) intact.
+    offer_binary(&mut headers);
     let mut lease = super::mesh_connection::channel(config, true)
         .await
         .map_err(|problem| problem.message())?;
@@ -235,7 +238,7 @@ async fn serve(
         connection.send(&json!({"version":1,"body":{"type":"media","session_id":config.session_id,
             "binding":connection.binding(),"request":{"method":method,"path":path,"headers":headers,"body":[]}}}))
             .await.map_err(|_|failure())?;
-        stream_response(connection,local,&method,response_limit).await
+        stream_response(connection,local,&method,response_limit,path.starts_with("/Videos/")).await
     }.await;
     // Only a fully consumed response is safe to reuse. Cancellation or an
     // incomplete local write drops the lease and closes that framed channel.
@@ -325,11 +328,52 @@ async fn read_request(
     }
     Ok((method, path, headers))
 }
+fn offer_binary(headers: &mut Vec<(String, String)>) {
+    if let Some((_, value)) = headers.iter_mut().find(|(k, _)| k == "accept") {
+        if value.trim() == "*/*" {
+            COMPACT_ACCEPT.clone_into(value);
+        }
+    } else {
+        headers.push(("accept".into(), COMPACT_ACCEPT.into()));
+    }
+}
+
+fn binary_response(headers: &[(String, String)]) -> Result<bool> {
+    let mut modes = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(FRAME_HEADER));
+    match (modes.next(), modes.next()) {
+        (None, None) => Ok(false), // existing peers use JSON response parts
+        (Some((_, value)), None) if value == "binary-v1" => Ok(true),
+        _ => Err(failure()),
+    }
+}
+
+// Keep no-store on the loopback HTTP hop. Only the native, unlinked
+// per-playback video buffer may keep bytes and only when upstream allows it.
+// The allow marker is local and cannot be supplied by a remote header.
+fn allows_playback_buffer(headers: &[(String, String)]) -> bool {
+    let mut policies = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("cache-control"));
+    let Some((_, policy)) = policies.next() else {
+        return true;
+    };
+    policies.next().is_none()
+        && policy.len() <= 2048
+        && !policy.chars().any(char::is_control)
+        && !policy.split(',').any(|part| {
+            let name = part.split('=').next().unwrap_or_default().trim();
+            name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache")
+        })
+}
+
 async fn stream_response(
     connection: &mut PqcConnection,
     local: &mut TcpStream,
     method: &str,
     response_limit: Option<usize>,
+    video: bool,
 ) -> Result<()> {
     let head: Value = connection.receive().await.map_err(|_| failure())?;
     if head["version"] != 1 || head["body"]["type"] != "response_head" {
@@ -344,8 +388,12 @@ async fn stream_response(
     if headers.len() > 32 {
         return Err(failure());
     }
+    let binary = binary_response(&headers)?;
     let mut output =
         format!("HTTP/1.1 {status} Response\r\nConnection: close\r\nCache-Control: no-store\r\n");
+    if video && method == "GET" && matches!(status, 200 | 206) && allows_playback_buffer(&headers) {
+        output.push_str("X-Bluefin-Playback-Buffer: session\r\n");
+    }
     let mut seen = std::collections::HashSet::new();
     for (key, value) in headers {
         let lower = key.to_ascii_lowercase();
@@ -390,8 +438,11 @@ async fn stream_response(
         .await
         .map_err(|_| failure())?;
     loop {
-        let frame: Envelope<ResponsePart> = connection.receive().await.map_err(|_| failure())?;
-        let Some(bytes) = frame.into_chunk().map_err(|_| failure())? else {
+        let Some(bytes) = connection
+            .receive_response_part(binary)
+            .await
+            .map_err(|_| failure())?
+        else {
             break;
         };
         if method == "HEAD" {
@@ -454,6 +505,41 @@ pub(super) fn stop_all() -> Result<()> {
 #[cfg(test)]
 mod sports_logo_tests {
     use super::media_path;
+
+    #[test]
+    fn media_negotiates_binary_without_overriding_specific_formats_or_legacy_replies() {
+        use super::*;
+        let mut headers = vec![("range".into(), "bytes=2-".into())];
+        offer_binary(&mut headers);
+        offer_binary(&mut headers);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[1].1, COMPACT_ACCEPT);
+        headers[1].1 = "image/jpeg".into();
+        offer_binary(&mut headers);
+        assert_eq!(headers[1].1, "image/jpeg");
+        headers[1].1 = "*/*".into();
+        offer_binary(&mut headers);
+        assert_eq!(headers[1].1, COMPACT_ACCEPT);
+        assert!(!binary_response(&[]).unwrap());
+        let frame = ("X-Bluefin-Frames".into(), "binary-v1".into());
+        assert!(binary_response(std::slice::from_ref(&frame)).unwrap());
+        assert!(binary_response(&[frame.clone(), frame]).is_err());
+        assert!(binary_response(&[(FRAME_HEADER.into(), "unknown".into())]).is_err());
+    }
+    #[test]
+    fn session_buffer_fails_closed_on_ambiguous_or_restricted_origin_policy() {
+        use super::allows_playback_buffer;
+        let policy = |v: &str| ("Cache-Control".into(), v.to_owned());
+        assert!(allows_playback_buffer(&[]));
+        assert!(allows_playback_buffer(&[policy("private")]));
+        for value in ["Private, NO-STORE", "no-cache", "no-cache=abc", "ab\rc"] {
+            assert!(!allows_playback_buffer(&[policy(value)]));
+        }
+        assert!(!allows_playback_buffer(&[
+            policy("private"),
+            policy("public")
+        ]));
+    }
     #[test]
     fn admits_only_canonical_authenticated_logo_hash() {
         let hash = "a".repeat(64);

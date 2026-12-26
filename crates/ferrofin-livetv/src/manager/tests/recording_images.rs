@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use ferrofin_model::data::BaseItemKind;
-use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::ImageType;
 use ferrofin_model::live_tv::{BaseTimerInfoDto, LiveTvOptions, TimerInfoDto};
 use ferrofin_traits::options::{InternalItemsQuery, ItemImageInfo};
@@ -74,7 +73,7 @@ async fn start(
             &mut timer,
             &info,
             target,
-            &MediaSourceInfo::default(),
+            None,
             (series, options),
         )
         .await

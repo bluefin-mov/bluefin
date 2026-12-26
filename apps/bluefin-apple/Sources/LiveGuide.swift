@@ -12,6 +12,7 @@ struct LiveGuideView: View {
     @State private var pages: [Int: ChannelPage] = [:]
     @State private var requests: [Int: UUID] = [:]
     @State private var pageTasks: [Int: Task<Void, Never>] = [:]
+    @State private var showRecordings = false
     @State private var total = 0
     @State private var anchorOffset = 0
     @State private var hours = Self.initialHours
@@ -230,6 +231,7 @@ struct LiveGuideView: View {
             selectedChannel = nil; selectedProgram = nil; changedFavorites = [:]; favoritePending = []
         }
         .onDisappear { stopRequests() }
+        .sheet(isPresented: $showRecordings) { DVRRecordingsView() }
         .sheet(isPresented: $discovering) {
             BluefinNavigation {
                 GuideDiscovery(channels: pages.keys.sorted().flatMap { pages[$0]?.channels ?? [] },
@@ -324,6 +326,7 @@ struct LiveGuideView: View {
                 .accessibilityIdentifier("guideDate")
                 .accessibilityValue(windowStart.ISO8601Format())
             Button(favorites ? "All channels" : "Favorites") { favorites.toggle() }
+            Button("Recordings") { showRecordings = true }
             guideSearch
             discoverButton
             if store.sports.available {
@@ -335,6 +338,9 @@ struct LiveGuideView: View {
         .focusSection()
         #else
         VStack(spacing: 10) {
+            Button { showRecordings = true } label: {
+                Label("Recordings", systemImage: "record.circle").frame(maxWidth: .infinity)
+            }.buttonStyle(.bordered)
             HStack(spacing: 12) {
                 Menu {
                     ForEach(0..<7) { offset in
@@ -1239,6 +1245,203 @@ struct GuideRecording: View {
                 scheduled = result.scheduled
                 failed = !scheduled
             } catch { if context == store.accountContext { failed = true } }
+        }
+    }
+}
+
+/// The guide and the GPUI host share the same account-scoped DVR.
+struct DVRRecordingsView: View {
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    var fromGPUI = false
+    private struct Page: Decodable, Sendable {
+        let Items: [MediaItem]
+        let TotalRecordCount: Int?
+        let canManage: Bool?
+    }
+    private struct Result: Decodable, Sendable { let removed: Bool }
+    enum Action: String {
+        case stop = "Stop recording", cancel = "Cancel scheduled recording", delete = "Delete recording"
+    }
+    private struct Change: Identifiable {
+        let id: String
+        let name: String
+        let action: Action
+        let owner: UUID
+    }
+    @State private var saved: [MediaItem] = []
+    @State private var scheduled: [MediaItem] = []
+    @State private var owner: UUID?
+    @State private var offset = 0
+    @State private var total = 0
+    @State private var canManage = false
+    @State private var change: Change?
+    @State private var upcoming = false
+    @State private var loading = false
+    @State private var error: String?
+    @State private var revision = UUID()
+    @ScaledMetric(relativeTo: .body) private var width: CGFloat = 124
+
+    static func active(_ item: MediaItem) -> Bool { item.Status == "InProgress" }
+    static func upcomingTimers(_ timers: [MediaItem]) -> [MediaItem] {
+        timers.filter { $0.Status == "New" || $0.Status == "Pending" }
+            .sorted { ($0.airingStart ?? .distantFuture) < ($1.airingStart ?? .distantFuture) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack {
+                Text("Recordings").font(.title.bold())
+                Spacer()
+                Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("Refresh recordings").disabled(loading)
+                Button("Done") { dismiss() }
+            }
+            Picker("View", selection: $upcoming) {
+                Text("Recordings").tag(false)
+                Text("Scheduled").tag(true)
+            }.pickerStyle(.segmented)
+            if let error { Text(error).font(.callout).foregroundStyle(.secondary) }
+            if owner == store.accountContext {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if upcoming {
+                            section("Scheduled", items: scheduled, timer: true)
+                        } else {
+                            section("Recording now", items: saved.filter(Self.active), timer: false)
+                            section("Saved", items: saved.filter { !Self.active($0) }, timer: false)
+                            if offset < total {
+                                Button("Show more recordings") { Task { await load(more: true) } }
+                                    .disabled(loading)
+                            }
+                        }
+                        if loading { ProgressView().frame(maxWidth: .infinity) }
+                        if !loading, error == nil, upcoming ? scheduled.isEmpty : saved.isEmpty {
+                            Text(upcoming ? "No upcoming recordings. Choose a program in the guide to schedule one." :
+                                 "No recordings yet. Choose Record in the Live TV guide to save a program.")
+                                .foregroundStyle(.secondary).padding(.vertical)
+                        }
+                    }.padding(.vertical, 14).padding(.horizontal, 8)
+                }.id(upcoming)
+            } else {
+                Spacer()
+                if loading { ProgressView().frame(maxWidth: .infinity) }
+            }
+        }
+        #if os(tvOS)
+        .padding(.horizontal, 80).padding(.vertical, 48)
+        #else
+        .padding()
+        #endif
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(BluefinStyle.background.ignoresSafeArea())
+        .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent)
+        .task(id: store.accountContext) {
+            owner = nil; saved = []; scheduled = []; canManage = false; change = nil
+            await load()
+        }
+        .alert(change?.action.rawValue ?? "", isPresented: Binding(
+            get: { change != nil }, set: { if !$0 { change = nil } }
+        ), presenting: change) { value in
+            Button(value.action.rawValue, role: .destructive) { Task { await apply(value) } }
+            Button("Keep", role: .cancel) {}
+        } message: { value in
+            Text(value.action == .stop ? "Stop “\(value.name)” and keep what has already been recorded?" :
+                 value.action == .delete ? "Permanently delete “\(value.name)” from this DVR?" :
+                 "Cancel the upcoming recording of “\(value.name)”?")
+        }
+    }
+
+    @ViewBuilder private func section(_ title: String, items: [MediaItem], timer: Bool) -> some View {
+        if !items.isEmpty {
+            Text(title).font(.headline)
+            ForEach(items) { item in
+                let active = Self.active(item)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 16) {
+                        if !timer {
+                            Artwork(item: item, backdrop: true, thumbnailWidth: 512)
+                                .frame(width: width, height: width * 9 / 16).clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(item.displayTitle).font(.headline).lineLimit(2)
+                            let detail = item.EpisodeTitle ?? (item.Type == "Episode" ? item.displaySubtitle : "")
+                            if !detail.isEmpty { Text(detail).lineLimit(2) }
+                            let date = active ? item.airingEnd : item.airingStart ?? item.DateCreated.flatMap(LiveProgram.date)
+                            if let date {
+                                Text((active ? "Recording until " : "") + date.formatted(date: active ? .omitted : .abbreviated, time: .shortened))
+                                    .font(.callout).foregroundStyle(active ? Color.red : Color.secondary)
+                            }
+                            if let name = item.ChannelName { Text(name).font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    HStack(spacing: 18) {
+                        if !timer {
+                            Button(item.resumeTicks > 0 ? "Resume" : active ? "Play from start" : "Play") { play(item) }
+                        }
+                        if canManage, let id = active ? item.TimerId : item.Id, let owner {
+                            let action: Action = timer ? .cancel : active ? .stop : .delete
+                            Button(action.rawValue) { change = Change(id: id, name: item.title, action: action, owner: owner) }
+                                .disabled(loading)
+                        }
+                    }.buttonStyle(.bordered)
+                }
+                .padding(18).frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 18))
+                #if os(tvOS)
+                .focusSection()
+                #endif
+            }
+        }
+    }
+
+    @MainActor private func load(more: Bool = false) async {
+        let id = UUID(), account = store.accountContext
+        revision = id; loading = true; error = nil
+        defer { if revision == id { loading = false } }
+        do {
+            let start = more ? offset : 0
+            let page: Page = try await store.authenticated("dvrRecordings", fields: ["startIndex":start])
+            guard revision == id, account == store.accountContext, !Task.isCancelled else { return }
+            var seen = Set<String>()
+            saved = ((more ? saved : []) + page.Items).filter { seen.insert($0.Id).inserted }
+            offset = start + page.Items.count
+            total = page.Items.isEmpty ? offset : page.TotalRecordCount ?? offset
+            canManage = page.canManage == true
+            owner = account
+            if more { return }
+            let timers: Page = try await store.authenticated("dvrTimers")
+            guard revision == id, account == store.accountContext, !Task.isCancelled else { return }
+            scheduled = Self.upcomingTimers(timers.Items)
+        } catch {
+            guard revision == id, account == store.accountContext, !Task.isCancelled else { return }
+            self.error = owner == nil ? "Couldn’t load recordings. Try refreshing." : "Couldn’t refresh the DVR. Try again."
+        }
+    }
+
+    @MainActor private func apply(_ value: Change) async {
+        guard !loading, canManage, store.accountContext == value.owner else { return }
+        loading = true
+        do {
+            let result: Result = try await store.authenticated(value.action == .delete ? "deleteRecording" : "cancelRecording",
+                                                                fields: ["itemId":value.id])
+            guard store.accountContext == value.owner else { return }
+            guard result.removed else { throw CancellationError() }
+            await load()
+        } catch {
+            guard store.accountContext == value.owner else { return }
+            loading = false; self.error = "Couldn’t confirm the change. Refresh the DVR before trying again."
+        }
+    }
+
+    @MainActor private func play(_ item: MediaItem) {
+        guard let owner, owner == store.accountContext else { return }
+        dismiss()
+        Task { @MainActor in
+            guard owner == store.accountContext else { return }
+            await store.play(item, fromGPUI: fromGPUI)
         }
     }
 }

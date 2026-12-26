@@ -588,6 +588,14 @@ import UIKit
             media.UserData?.IsFavorite = value
             _ = key(media)
             response = try JSONSerialization.data(withJSONObject:["favorite":value])
+        #if os(tvOS) && BLUEFIN_GPUI_TV
+        case "recordings":
+            guard input.count == 1, store.signedIn,
+                  GPUITelevision.shared.present({ DVRRecordingsView(fromGPUI: true) }) else {
+                throw CancellationError()
+            }
+            response = try JSONSerialization.data(withJSONObject: ["opened":true])
+        #endif
         case "record":
             guard let raw = input["key"] as? String, let id = UUID(uuidString:raw),
                   let program = programs[id], let channel = program.ChannelId,

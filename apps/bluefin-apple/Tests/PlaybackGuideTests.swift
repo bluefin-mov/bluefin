@@ -16,6 +16,16 @@ final class PlaybackGuideTests: XCTestCase {
         XCTAssertEqual(p.poll(waiting: true, at: 90, position: 3, buffered: 0), .wait)
         XCTAssertEqual(p.poll(waiting: true, at: 102, position: 3, buffered: 0), .recover)
     }
+    func testLoadingFragmentDoesNotRestartWhileBytesArrive() {
+        var policy = PlaybackWaitPolicy()
+        for t in 0...18 {
+            XCTAssertEqual(policy.poll(waiting: true, at: Double(t), position: 0,
+                                       buffered: 0, received: Int64(t * 8192)), .wait)
+        }
+        XCTAssertEqual(policy.poll(waiting: true, at: 30, position: 0,
+                                   buffered: 0, received: 18 * 8192), .recover)
+    }
+
     func testEpisodeBoundaryRequiresCurrentAndSameSeries() {
         let a = MediaItem(Id: "one", Type: "Episode", SeriesId: "series", ParentIndexNumber: 1)
         let b = MediaItem(Id: "two", Type: "Episode", SeriesId: "series", ParentIndexNumber: 2)

@@ -2302,6 +2302,16 @@ impl Bluefin {
                         this.changed(cx);
                     })),
             )
+            .when(cfg!(target_os = "tvos"), |d| {
+                d.child(
+                    tool("home-settings")
+                        .child(nav_icon(Shelf::Settings).size(px(23.)).text_color(rgb(ink)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.browse(Shelf::Settings);
+                            this.changed(cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .w(px(1.))
@@ -3656,7 +3666,10 @@ impl Render for Bluefin {
         }
         let scene = self.scene(w, cx, Layer::Resting);
         #[cfg(target_os = "tvos")]
-        let scene = scene.child(self.focus_overlay(w));
+        let scene = {
+            television::rendered(self);
+            scene.child(self.focus_overlay(w))
+        };
         scene
     }
 }

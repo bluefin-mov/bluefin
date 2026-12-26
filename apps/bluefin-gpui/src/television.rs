@@ -3,10 +3,11 @@ mod focus;
 use focus::Dispatch;
 pub(crate) use focus::Focus;
 use gpui::{Application, ApplicationHandle, Keystroke, WindowHandle};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 thread_local! {
+    static FIRST_FRAME: Cell<bool> = const { Cell::new(false) };
     static APPLICATION: RefCell<Option<ApplicationHandle>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<WindowHandle<Bluefin>>> = const { RefCell::new(None) };
 }
@@ -36,8 +37,31 @@ pub extern "C" fn bluefin_gpui_show() -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bluefin_gpui_draw() {
+pub extern "C" fn bluefin_gpui_draw() -> bool {
     gpui_platform_ios::ios::draw_embedded();
+    FIRST_FRAME.get()
+}
+
+// Keep drawing the real scene while the native launch view is visible. Use
+// the same selection and image cache as the rendered feature. Later library
+// refreshes and changes in recommendation order must never hide Home again.
+pub(super) fn rendered(ui: &Bluefin) {
+    if FIRST_FRAME.get() {
+        return;
+    }
+    if ui.home_root() && ui.detail.is_none() {
+        if ui.attached.loading_page() {
+            return;
+        }
+        if let Some(tile) = ui.feature(&ui.results()) {
+            for key in [attached::backdrop(tile), attached::logo(tile)].into_iter().flatten() {
+                if !ui.previews.failed(&key) && ui.previews.image_url(&key).is_none() {
+                    return;
+                }
+            }
+        }
+    }
+    FIRST_FRAME.set(true);
 }
 
 #[unsafe(no_mangle)]
@@ -223,6 +247,7 @@ pub extern "C" fn bluefin_gpui_refresh(reset: bool) {
         app.update(|cx| {
             let _ = window.update(cx, |ui, _, cx| {
                 if reset {
+                    FIRST_FRAME.set(false);
                     ui.attached = Default::default();
                     ui.downloads = Default::default();
                     ui.requests = Default::default();

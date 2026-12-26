@@ -272,11 +272,15 @@ import Network
     private var commandTargets: [(MPRemoteCommand, Any)] = []
     private var stopped = false
     private var teardownTask: Task<Void, Error>?
-    private var started = false
+    @Published private(set) var started = false
     private var initialSeekDone = false
     var immediateVideoPresentation = false
     private var videoPresentationReady = false
-    private var videoAutoplayPending = true
+    @Published private var videoAutoplayPending = true
+    var openingVideo: Bool {
+        !started && !stopped && failure == nil && item.Type != "Audio" &&
+            (videoAutoplayPending || isBuffering || player.rate > 0 || recoveringVideo)
+    }
     private var seekingInitialPosition = false
     @Published private(set) var skipSegments: [MediaSkipSegment] = []
     private var segmentRequest: Task<Void, Never>?
@@ -312,13 +316,22 @@ import Network
         let native = nativeAsset.map { AVPlayerItem(asset: $0) } ?? AVPlayerItem(url: url)
         if isSharedSong { native.preferredForwardBufferDuration = 6 }
         if plan != nil, item.Type != "Audio", item.Type != "TvChannel" {
-            native.preferredForwardBufferDuration = 30
+            // Request the first playable window first. Once time is moving,
+            // build the longer seek buffer in the background.
+            native.preferredForwardBufferDuration = 4
         }
         if limitedNetwork && item.Type != "Audio" {
             native.preferredForwardBufferDuration = 5
             native.preferredPeakBitRate = 900_000
         }
         native.externalMetadata = Self.displayMetadata(for: item)
+        // Queue the exact resume point before binding the item. AVFoundation
+        // can then request the target fragment immediately, without first
+        // downloading the opening scene or a multi-fragment preroll.
+        if plan != nil, item.Type != "Audio", item.Type != "TvChannel", initialTicks > 0 {
+            let target = CMTime(value: initialTicks, timescale: 10_000_000)
+            native.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        }
         currentNativeItem = native
         player = item.Type == "Audio" ? AVQueuePlayer(items: [native]) : AVPlayer(playerItem: native)
         #if !os(visionOS)
@@ -510,7 +523,11 @@ import Network
                     defer { self.seekingInitialPosition = false }
                     do { try AVAudioSession.sharedInstance().setActive(true) }
                     catch { self.failure = "The audio output could not be activated."; return }
-                    if self.initialTicks > 0 {
+                    // The queued seek may already have placed the item at the
+                    // saved frame. A second exact seek flushes that first buffer.
+                    let current = self.player.currentTime().seconds
+                    let atStart = current.isFinite && abs(current - Double(self.initialTicks) / 10_000_000) < 0.015
+                    if self.initialTicks > 0 && !atStart {
                         self.player.pause()
                         let position = CMTime(value: self.initialTicks, timescale: 10_000_000)
                         let completed = await self.player.seek(to: position, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -837,7 +854,8 @@ import Network
         let position = player.currentTime().seconds
         let buffered = native.loadedTimeRanges.map { $0.timeRangeValue }
             .first { $0.containsTime(player.currentTime()) }.map { $0.end.seconds - position } ?? 0
-        switch waitPolicy.poll(waiting: waiting, at: now, position: position, buffered: buffered) {
+        let received = waiting ? native.accessLog()?.events.last?.numberOfBytesTransferred ?? 0 : 0
+        switch waitPolicy.poll(waiting: waiting, at: now, position: position, buffered: buffered, received: received) {
         case .wait: break
         case .start:
             if initialSeekDone && native.status == .readyToPlay && player.rate > 0 {
@@ -875,6 +893,9 @@ import Network
               player.timeControlStatus == .playing, let native = currentNativeItem,
               native === player.currentItem, native.status == .readyToPlay else { return }
         started = true
+        if native.preferredForwardBufferDuration == 4, accountSession != nil, item.Type != "TvChannel" {
+            native.preferredForwardBufferDuration = 30
+        }
         lastReport = ProcessInfo.processInfo.systemUptime
         Task { await self.report("started") }
     }
@@ -907,8 +928,17 @@ import Network
             videoAutoplayPending = true
         } else if initialSeekDone || initialTicks == 0 && !seekingInitialPosition {
             videoAutoplayPending = false
-            player.play()
-            player.rate = presentationRate
+            if !started, item.Type != "Audio", item.Type != "TvChannel",
+               let native = currentNativeItem, native.status == .readyToPlay,
+               native.loadedTimeRanges.contains(where: {
+                   let now = player.currentTime()
+                   return $0.timeRangeValue.containsTime(now) && ($0.timeRangeValue.end - now).seconds >= 1
+               }) {
+                player.playImmediately(atRate: presentationRate)
+            } else {
+                player.play()
+                player.rate = presentationRate
+            }
         }
     }
     func seek(seconds: Double) {

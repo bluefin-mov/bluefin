@@ -82,6 +82,7 @@ pub(super) fn project(v: &Value) -> Value {
         "ProductionYear",
         "PremiereDate",
         "DateCreated",
+        "Status",
         "Genres",
         "ImageTags",
         "BackdropImageTags",
@@ -243,11 +244,59 @@ fn page(v: Value) -> Result<Value> {
     }
     Ok(json!({"Items":a.iter().map(project).collect::<Vec<_>>(),"TotalRecordCount":total}))
 }
+fn can_manage_dvr(api: &Api<'_>, user: &str) -> bool {
+    api.get(&["Users", user], vec![]).is_ok_and(|account| {
+        account["Id"].as_str().is_some_and(|id| {
+            id.replace('-', "")
+                .eq_ignore_ascii_case(&user.replace('-', ""))
+        }) && account["Policy"]["EnableLiveTvManagement"] == true
+    })
+}
+
 pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
     let v = api.v;
     let user = text(v, "userId")?;
     let mut q = vec![("userId", user.into())];
     match op {
+        "dvrRecordings" => {
+            q.push((
+                "startIndex",
+                count(v, "startIndex", 0, 1_000_000)?.to_string(),
+            ));
+            q.push(("limit", "80".into()));
+            q.push(("fields", "DateCreated,ChannelInfo".into()));
+            q.push(("enableUserData", "true".into()));
+            let mut result = page(api.get(&["LiveTv", "Recordings"], q)?)?;
+            result["canManage"] = json!(can_manage_dvr(api, user));
+            Ok(result)
+        }
+        "dvrTimers" => {
+            let timers = api.get(&["LiveTv", "Timers"], vec![])?;
+            let rows = timers["Items"]
+                .as_array()
+                .ok_or_else(|| err("Invalid schedule"))?;
+            Ok(json!({"Items":rows.iter().map(project).collect::<Vec<_>>()}))
+        }
+        "deleteRecording" | "cancelRecording" => {
+            let id = text(v, "itemId")?;
+            let key = uuid::Uuid::parse_str(id).map_err(|_| err("Invalid DVR selection"))?;
+            if key.is_nil() || !can_manage_dvr(api, user) {
+                return Err(err("Recording management unavailable"));
+            }
+            let resource = if op == "deleteRecording" {
+                "Recordings"
+            } else {
+                "Timers"
+            };
+            api.request(
+                Method::DELETE,
+                &["LiveTv", resource, &key.simple().to_string()],
+                vec![],
+                None,
+                true,
+            )?;
+            Ok(json!({"removed":true}))
+        }
         "recordProgram" => {
             let id = text(v, "programId")?;
             let channel = text(v, "channelId")?;
@@ -410,12 +459,7 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
             };
             let mut listings = page(result)?;
             if op == "livePrograms" && v["isSports"] == true {
-                let allowed = api.get(&["Users", user], vec![]).is_ok_and(|account| {
-                    account["Id"].as_str().is_some_and(|id| {
-                        id.replace('-', "")
-                            .eq_ignore_ascii_case(&user.replace('-', ""))
-                    }) && account["Policy"]["EnableLiveTvManagement"] == true
-                });
+                let allowed = can_manage_dvr(api, user);
                 listings["canRecord"] = json!(allowed);
             }
             Ok(listings)
@@ -526,6 +570,59 @@ mod integration_regressions {
             let paths = worker.join().unwrap();
             assert!(paths[0].contains("isSports=true") && paths[0].contains("userId=viewer"));
             assert!(paths[1].starts_with("GET /Users/viewer "));
+        }
+    }
+
+    #[test]
+    fn dvr_changes_require_matching_viewer_policy_and_distinct_timer_and_recording_routes() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+        let id = uuid::Uuid::from_u128(42).simple().to_string();
+        for (op, resource) in [
+            ("deleteRecording", "Recordings"),
+            ("cancelRecording", "Timers"),
+        ] {
+            for allowed in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let server = format!("http://{}", listener.local_addr().unwrap());
+                let worker = thread::spawn(move || {
+                    let mut paths = vec![];
+                    for _ in 0..if allowed { 2 } else { 1 } {
+                        let (mut conn, _) = listener.accept().unwrap();
+                        let mut request = [0u8; 8192];
+                        let n = conn.read(&mut request).unwrap();
+                        paths.push(
+                            String::from_utf8_lossy(&request[..n])
+                                .lines()
+                                .next()
+                                .unwrap()
+                                .to_owned(),
+                        );
+                        let body =
+                            json!({"Id":"viewer","Policy":{"EnableLiveTvManagement":allowed}})
+                                .to_string();
+                        write!(
+                            conn,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .unwrap();
+                    }
+                    paths
+                });
+                let request = json!({"operation":op,"server":server,"allowLocalHttp":true,"token":"sample","userId":"viewer","itemId":id});
+                let result = call(&Api::new(&request).unwrap(), op);
+                assert_eq!(result.is_ok(), allowed);
+                let paths = worker.join().unwrap();
+                assert!(paths[0].starts_with("GET /Users/viewer "));
+                if allowed {
+                    assert!(paths[1].starts_with(&format!("DELETE /LiveTv/{resource}/{id} ")));
+                }
+            }
         }
     }
 
