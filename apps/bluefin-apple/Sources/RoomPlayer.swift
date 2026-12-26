@@ -1679,8 +1679,9 @@ private extension RoomPlayer {
         guide.show(name)
         if name.isEmpty { focus = "extras"; return }
         guide.cursor = cinemaRows.first?.first ?? ""
-        if name == "episodes", let item = playback?.item, guide.episodes.contains(where: { $0.Id == item.Id }) {
-            guide.cursor = "episode-" + item.Id
+        if name == "episodes", let item = playback?.item,
+           let current = guide.episodes.first(where: { MediaItem.matchesID($0.Id, item.Id) }) {
+            guide.cursor = "episode-" + current.Id
         }
     }
     func backDeck() {
@@ -2160,7 +2161,7 @@ private extension RoomPlayer {
                 LazyVStack(spacing: 10) {
                     ForEach(guide.episodes, id: \.Id) { row in
                         let key = "episode-" + row.Id
-                        tapTarget(key) { episodeRow(row, guide.cursor == key && television) }.id(key)
+                        tapTarget(key) { episodeRow(row, guide.cursor == key && television) }.id(row.Id)
                     }
                     if guide.canLoadMore {
                         tapTarget("load-more") {
@@ -2168,8 +2169,16 @@ private extension RoomPlayer {
                         }.id("load-more")
                     }
                 }
-            }.onAppear { proxy.scrollTo(guide.cursor, anchor: .center) }
-                .onChange(of: guide.cursor) { key in proxy.scrollTo(key, anchor: .center) }
+            }.task(id: guide.cursor) {
+                // A lazy row needs the same ID as its ForEach even when it
+                // starts outside the viewport. Wait for the episode page to lay out.
+                let key = guide.cursor
+                guard key.hasPrefix("episode-") || key == "load-more" else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                let row = key == "load-more" ? key : String(key.dropFirst("episode-".count))
+                proxy.scrollTo(row, anchor: .center)
+            }
         }
     }
     func episodeRow(_ row: MediaItem, _ selected: Bool) -> some View {
