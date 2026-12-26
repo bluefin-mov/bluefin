@@ -3,6 +3,47 @@ import AVKit
 import Combine
 import SwiftUI
 
+/// Only input and the active control surface restart this deadline. AVPlayer
+/// notifications, the playhead and paused frames can all arrive repeatedly.
+struct PlayerControlIdle: Equatable {
+    let activity: Int
+    let menu: Bool
+
+    static func deadline(activity: Int, menu: Bool, held: Bool, blocked: Bool) -> Self? {
+        guard !held, !blocked else { return nil }
+        return Self(activity: activity, menu: menu)
+    }
+
+    var seconds: UInt64 { menu ? 12 : 4 }
+}
+
+private struct PlayerIdleFade: ViewModifier {
+    let activity: Int
+    let menu: Bool
+    let blocked: Bool
+    let dismiss: () -> Void
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @GestureState private var dragging = false
+
+    func body(content: Content) -> some View {
+        let deadline = PlayerControlIdle.deadline(activity: activity, menu: menu, held: dragging,
+                                                  blocked: blocked || voiceOver)
+        content
+            #if os(iOS)
+            .simultaneousGesture(DragGesture(minimumDistance: 1)
+                .updating($dragging) { _, active, _ in active = true })
+            #endif
+            .task(id: deadline) {
+                guard let deadline else { return }
+                do { try await Task.sleep(nanoseconds: deadline.seconds * 1_000_000_000) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                withAnimation(reduced ? nil : .easeOut(duration: 0.25)) { dismiss() }
+            }
+    }
+}
+
 /// Keep the selected title on screen until playback actually advances.
 /// A requested rate or a ready playlist alone can still mean buffering.
 private struct VideoOpening: View {
@@ -139,6 +180,7 @@ struct RoomPlayer: View {
     @State private var detail = ""
     private var pickingLights: Bool { detail == "choose-light" }
     private var lightOptions: Bool { detail == "light-options" }
+    @State private var groupReturnSelection: Int?
     @State private var groupName = ""
     @State private var members = Set<Int>()
     @State private var resumeAfterPower = false
@@ -198,6 +240,7 @@ struct RoomPlayer: View {
     }
 
     private func editGroup(_ existing: Bool) {
+        groupReturnSelection = bulbIndex
         if existing && localGroups.indices.contains(groupIndex) {
             let entry = localGroups[groupIndex]
             groupName = entry.name
@@ -208,6 +251,13 @@ struct RoomPlayer: View {
             members = []
         }
         editingLights = true
+    }
+    private func cancelGroupEdit() {
+        if let previous = groupReturnSelection { bulbIndex = min(previous, choices.count - 1) }
+        groupReturnSelection = nil
+        detail = television ? "choose-light" : ""
+        focus = television ? "fixture-\(bulbIndex)" : "bulb-power"
+        editingLights = false
     }
     private func storeGroup(_ removing: Bool) {
         var list = localGroups
@@ -220,15 +270,18 @@ struct RoomPlayer: View {
             bulbIndex = lamps.count + list.count
         }
         if let data = try? JSONEncoder().encode(groups.filter { $0.room != options.interior } + list) { savedGroups = data }
+        groupReturnSelection = nil
+        detail = television ? "choose-light" : ""
+        focus = television ? "fixture-\(bulbIndex)" : "bulb-power"
         editingLights = false
     }
     private var groupForm: some View {
         let name = groupName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let duplicate = name.caseInsensitiveCompare("Add group…") == .orderedSame || choices.enumerated().contains {
+        let duplicate = ["Add group", "Add group…"].contains { name.caseInsensitiveCompare($0) == .orderedSame } || choices.enumerated().contains {
             (groupIndex < 0 || $0.offset != bulbIndex) && $0.element.caseInsensitiveCompare(name) == .orderedSame
         }
         return VStack {
-            TextField("Group name", text: $groupName).padding()
+            TextField("Group name", text: $groupName).padding().accessibilityIdentifier("room-group-name")
             List(lamps.indices, id: \.self) { i in
                 Button {
                     if !members.insert(i).inserted { members.remove(i) }
@@ -237,12 +290,13 @@ struct RoomPlayer: View {
                 }
             }
             HStack {
-                Button("Cancel") { editingLights = false }
+                Button("Cancel", action: cancelGroupEdit).accessibilityIdentifier("room-group-cancel")
                 if localGroups.indices.contains(groupIndex) {
                     Button("Delete", role: .destructive) { storeGroup(true) }
                 }
                 Button("Save group") { storeGroup(false) }
                     .disabled(name.isEmpty || duplicate || name.count > 32 || members.isEmpty)
+                    .accessibilityIdentifier("room-group-save")
             }.padding()
         }.padding()
     }
@@ -258,6 +312,7 @@ struct RoomPlayer: View {
     @State private var panel = "playback"
     @State private var focus = "play"
     @State private var activity = 0
+    @State private var selectHeld = false
     @State private var started = false
     @State private var playing = false
     @State private var position = 0.0
@@ -581,17 +636,17 @@ struct RoomPlayer: View {
         case "lighting":
             if flat { return [modeKeys] }
             if !television {
+                if pickingLights { return [] }
                 if lightOptions { return [["fade"], ["bulb-reset"]] + (groupIndex >= 0 ? [["group-edit"]] : []) }
                 return detail == "light-color" ? [] : [["bulb-power"]]
             }
             if lightOptions {
                 var rows = [["fade"]]
                 if options.kind != 2 { rows.append(["glow"]) }
-                rows.append(["group-add"])
                 if groupIndex >= 0 { rows.append(["group-edit"]) }
                 return rows + [["bulb-reset"]]
             }
-            if pickingLights { return choices.indices.map { ["fixture-\($0)"] } }
+            if pickingLights { return [["group-add"]] + choices.indices.map { ["fixture-\($0)"] } }
             if detail == "mix" { return Self.channels.map { [$0] } }
             if detail == "light-color" {
                 return [["temperature"], Self.swatches.indices.map { "swatch-\($0)" }, ["mix"]]
@@ -603,6 +658,7 @@ struct RoomPlayer: View {
     private func press(_ key: UIPress.PressType, down: Bool, cancelled: Bool) {
         #if os(tvOS)
         if key == .select {
+            selectHeld = down && !cancelled
             if handleSkipPress(down, cancelled: cancelled) { return }
             if visible {
                 if !down && !cancelled {
@@ -797,6 +853,7 @@ struct RoomPlayer: View {
             if selected { Image(systemName: "checkmark") }
         }.font(playerControlFont).padding(.horizontal, 22).frame(height: 72)
             .playerFocus(focus == key, quiet: true).id(key)
+            .accessibilityElement(children: .combine).accessibilityIdentifier("room-" + key)
     }
 
     private var lightPicker: some View {
@@ -804,10 +861,11 @@ struct RoomPlayer: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 8) {
+                        optionRow("group-add").id("group-add")
                         ForEach(choices.indices, id: \.self) { i in lampChoice(i) }
                     }
                 }
-                .frame(height: min(472, CGFloat(choices.count) * 80))
+                .frame(height: min(472, CGFloat(choices.count + 1) * 80))
                 .onAppear { proxy.scrollTo(focus, anchor: .center) }
                 .onChange(of: focus) { key in proxy.scrollTo(key) }
             }
@@ -928,9 +986,18 @@ struct RoomPlayer: View {
                 HStack {
                     Text("Lights")
                     Spacer()
-                    Picker("Lights", selection: $bulbIndex) {
-                        ForEach(choices.indices, id: \.self) { i in Text(choices[i]).tag(i) }
-                    }.labelsHidden().tint(.white)
+                    Menu {
+                        Button("Add group", systemImage: "plus") { run("group-add") }
+                        ForEach(choices.indices, id: \.self) { i in
+                            Button { run("fixture-\(i)") } label: {
+                                if bulbIndex == i { Label(choices[i], systemImage: "checkmark") }
+                                else { Text(choices[i]) }
+                            }
+                        }
+                    } label: {
+                        Label(choices[min(bulbIndex, choices.count - 1)], systemImage: "chevron.down")
+                            .lineLimit(1)
+                    }.tint(.white).accessibilityLabel("Lights and groups")
                 }
                 HStack {
                     Text("Brightness")
@@ -1040,9 +1107,18 @@ struct RoomPlayer: View {
         }
         #if os(iOS)
         if panel == "lighting" && !flat {
-            if lightOptions {
-                if options.kind != 2 { screenLight }
+            if pickingLights {
                 optionRow("group-add")
+                ForEach(choices.indices, id: \.self) { i in
+                    Button { run("fixture-\(i)") } label: {
+                        HStack {
+                            Text(choices[i]); Spacer()
+                            if bulbIndex == i { Image(systemName: "checkmark") }
+                        }.padding(.horizontal, 14).frame(minHeight: 46)
+                    }.buttonStyle(PlayerButtonStyle())
+                }
+            } else if lightOptions {
+                if options.kind != 2 { screenLight }
             } else {
                 lampEditor
                 if detail.isEmpty {
@@ -1135,7 +1211,6 @@ struct RoomPlayer: View {
                 }
             }.frame(width: geo.size.width, height: geo.size.height)
             if !guide.menu.isEmpty {
-                if guide.menu == "information" || guide.menu == "episodes" { BluefinStyle.deepNavy.opacity(0.18).ignoresSafeArea() }
                 showMenu(geo.size)
             }
         }
@@ -1198,7 +1273,7 @@ struct RoomPlayer: View {
             if output.requested { VideoPlane(output: output).allowsHitTesting(false) }
             if flat {
                 CinemaSurface(player: player, zoom: flatZoom, capture: !native && !together && !editingLights,
-                              press: press, tap: { if visible { visible = false } else { open() } })
+                              press: press, tap: { if visible { dismissControls() } else { open() } })
                     .ignoresSafeArea().onAppear { ready = true }
             } else {
             let extended = extendedRoom
@@ -1214,9 +1289,9 @@ struct RoomPlayer: View {
             }, pan: { dx,dy,span in
                 options.camera.pan(dx,dy,span:span)
                 explored = true
-                if visible { visible = false }
-            }, menuOpen: television && visible, pinch: { options.camera.magnify($0); explored = true; visible = false },
-                tap: { hit in if hit { run(options.receiver ? "walk" : "receiver") } else if visible { visible = false } else { open() } },
+                if visible { dismissControls() }
+            }, menuOpen: television && visible, pinch: { options.camera.magnify($0); explored = true; if visible { dismissControls() } },
+                tap: { hit in if hit { run(options.receiver ? "walk" : "receiver") } else if visible { dismissControls() } else { open() } },
                 press: press, capture: !native && !together && !editingLights,
                 seeking: { [weak playback] in playback?.seekTarget != nil },
                 reportRate: guide.stats ? { roomRate = $0 } : nil).id(extended).ignoresSafeArea()
@@ -1246,7 +1321,11 @@ struct RoomPlayer: View {
                 ProgressView("Resuming playback…").padding(24).cinemaGlass(24)
             }
             if visible || status != nil {
-                controls.transition(.opacity)
+                controls
+                    .modifier(PlayerIdleFade(activity: activity, menu: panel != "playback" || !guide.menu.isEmpty,
+                        blocked: ready == nil || editingLights || together || preventIdleDismissal,
+                        dismiss: dismissControls))
+                    .transition(.opacity)
             } else if options.camera.buttonZoom || options.camera.holding {
                 Text("Zoom  \(options.camera.zoom, specifier: "%.1f")×").padding().roomGlass()
                     .foregroundStyle(.white).allowsHitTesting(false).frame(maxHeight: .infinity, alignment: .bottom).padding()
@@ -1299,13 +1378,10 @@ struct RoomPlayer: View {
             // A full-screen AVKit presentation temporarily covers this view.
             if !native && !together { captions.attach(nil); output.stop() }
         }
-        .task(id: activity) {
-            guard !compact, ready != nil, guide.menu.isEmpty else { return }
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if !Task.isCancelled && !scrubbing && panel == "playback" && guide.menu.isEmpty && status == nil && player.rate > 0 { visible = false }
-        }
         .onChange(of: panel == "remote" && visible) { options.remoteOpen = $0 }
-        .sheet(isPresented: $editingLights) { groupForm }
+        .sheet(isPresented: $editingLights, onDismiss: {
+            if groupReturnSelection != nil { cancelGroupEdit() }
+        }) { groupForm }
         .sheet(isPresented: $together) {
             if let playback {
                 BluefinNavigation {
@@ -1342,6 +1418,7 @@ struct RoomPlayer: View {
     @State private var position = 0.0
     @State private var duration = 0.0
     @State private var activity = 0
+    @State private var selectHeld = false
     @State private var native = false
     @State private var resumeNative = false
     @State private var playing = false
@@ -1377,6 +1454,7 @@ struct RoomPlayer: View {
         }
     }
     private func press(_ key: UIPress.PressType, _ down: Bool, _ cancelled: Bool) {
+        if key == .select { selectHeld = down && !cancelled }
         if key == .select && handleSkipPress(down, cancelled: cancelled) { return }
         guard !cancelled else { return }
         activity += 1
@@ -1425,6 +1503,9 @@ struct RoomPlayer: View {
                     }.frame(width: geo.size.width, height: geo.size.height)
                     if !guide.menu.isEmpty { showMenu(geo.size) }
                 }.padding(television ? 38 : 9)
+                    .modifier(PlayerIdleFade(activity: activity, menu: !guide.menu.isEmpty,
+                        blocked: preventIdleDismissal, dismiss: dismissControls))
+                    .transition(.opacity)
             } else if !quickKeys.isEmpty {
                 prompts.padding().frame(maxHeight: .infinity, alignment: .bottom)
             }
@@ -1433,7 +1514,7 @@ struct RoomPlayer: View {
         .onAppear {
             playback?.videoPresentationDidAppear()
         }
-        .onReceive(player.publisher(for: \.rate)) { playing = $0 > 0; activity += 1 }
+        .onReceive(player.publisher(for: \.rate)) { playing = $0 > 0 }
         .onReceive(playback?.$failure.eraseToAnyPublisher() ?? Empty<String?, Never>().eraseToAnyPublisher()) { status = $0 }
         .onReceive(playback?.$activeSkipSegment.eraseToAnyPublisher() ?? Empty<MediaSkipSegment?, Never>().eraseToAnyPublisher()) { marker = $0 }
         .onChange(of: quickKeys) { keys in
@@ -1441,10 +1522,6 @@ struct RoomPlayer: View {
         }
         .task(id: ObjectIdentifier(player)) { await observePosition() }
         .task(id: ObjectIdentifier(player)) { await guide.connect(playback, player: player) }
-        .task(id: activity) {
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            if !Task.isCancelled && !scrubbing && guide.menu.isEmpty && playing { visible = false }
-        }
         #if os(tvOS)
         .onExitCommand {
             if !guide.menu.isEmpty { backDeck() }
@@ -1458,6 +1535,23 @@ struct RoomPlayer: View {
 #endif
 
 private extension RoomPlayer {
+    var preventIdleDismissal: Bool {
+        // On TV the scrubber stays selected between button presses. On a
+        // touchscreen the slider owns a continuous drag until finger-up.
+        native || status != nil || selectHeld || (!television && scrubbing)
+    }
+
+    func dismissControls() {
+        visible = false
+        scrubbing = false
+        if !guide.menu.isEmpty { guide.show("") }
+        #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
+        panel = "playback"
+        detail = ""
+        #endif
+        focus = "play"
+    }
+
     // The observer token must be removed from the exact AVPlayer that issued
     // it. SwiftUI can reuse view state across a retry or an episode transition.
     @MainActor func observePosition() async {
@@ -1590,6 +1684,7 @@ private extension RoomPlayer {
         }
     }
     func backDeck() {
+        activity += 1
         switch guide.menu {
         case "episodes", "cast", "quality", "information":
             let previous = guide.menu

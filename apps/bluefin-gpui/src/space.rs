@@ -146,6 +146,9 @@ struct Scene {
     profiles: RefCell<Option<Vec<u8>>>,
     bulbs: RefCell<[geometry::fixtures::Settings; 6]>,
     selected_bulb: Cell<usize>,
+    fixture_fades: RefCell<[geometry::fixtures::FixtureFades; 6]>,
+    rendered_bulbs: Cell<geometry::fixtures::Settings>,
+    manual_fade: RefCell<geometry::fixtures::PowerFade>,
     groups: RefCell<controls::Groups>,
     lamp: Cell<[f32; 4]>,
     leds: Cell<room::VideoLeds>,
@@ -851,14 +854,14 @@ impl Scene {
             });
             self.dirty.set(true);
         }
-        let idle = motion::now() - self.activity.get() > 3250.
+        let delay = if self.root.has_attribute("data-edit") { 12_000. } else { 4_000. };
+        let idle = motion::now() - self.activity.get() > delay
             && self.drag.get().is_none()
             && self.pinch.get().is_none()
             && self.pull.get().is_none();
         if idle
             && !self.root.has_attribute("data-party")
-            && !self.root.has_attribute("data-edit")
-            && !self.root.has_attribute("data-hover")
+            && self.root.query_selector("#bulb-editor:not([hidden])").ok().flatten().is_none()
             && !self.root.has_attribute("data-seek")
             && !self.root.has_attribute("data-idle")
         {
@@ -914,8 +917,16 @@ impl Scene {
         };
         let previous = self.faded.get();
         let delta_light = target - previous;
-        let fading = delta_light.abs() > 0.004 && !self.reduced;
-        if delta_light != 0. {
+        let mut fading = delta_light.abs() > 0.004 && !self.reduced;
+        if !self.auto_dim.get() {
+            let (value, active) = self.manual_fade.borrow_mut().step(at, target);
+            self.faded.set(value);
+            fading = active;
+            if value != previous || active { self.dirty.set(true); }
+        } else {
+            self.manual_fade.borrow_mut().reset(previous);
+        }
+        if self.auto_dim.get() && delta_light != 0. {
             let t = if end || credits && dim {
                 1050.
             } else if dim {
@@ -934,6 +945,11 @@ impl Scene {
             {
                 self.sync();
             }
+            self.dirty.set(true);
+        }
+        let (bulbs, fixture_fading) = self.fixture_fades.borrow_mut()[self.room_id()]
+            .step(at, self.bulbs.borrow()[self.room_id()]);
+        if self.rendered_bulbs.replace(bulbs) != bulbs || fixture_fading {
             self.dirty.set(true);
         }
         let xr = self.xr.borrow();
@@ -1006,11 +1022,11 @@ impl Scene {
             || switching
             || changing
             || fading
+            || fixture_fading
             || moving
             || delta.abs() > 0.0001
             || (!idle
-                && !self.root.has_attribute("data-idle")
-                && !self.root.has_attribute("data-edit"))
+                && !self.root.has_attribute("data-idle"))
         {
             self.schedule();
         }
@@ -1237,7 +1253,17 @@ impl Scene {
         let send = |cmd| {
             let _ = self.tx.unbounded_send(cmd);
         };
+        if kind == "keydown" && event.target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .is_some_and(|target| target.closest(".bar").ok().flatten().is_some())
+        {
+            self.activity.set(motion::now());
+            flag(&self.root, "data-idle", false);
+            self.wake();
+        }
         if let Some(control) = key.as_deref().filter(|k| k.starts_with("bulb-")) {
+            self.activity.set(motion::now());
+            flag(&self.root, "data-idle", false);
             self.fixture_event(event, control, &kind);
             return;
         }
@@ -1836,6 +1862,9 @@ impl Gallery {
             closed: Cell::new(false),
             profiles: RefCell::default(),
             bulbs: RefCell::default(),
+            fixture_fades: Default::default(),
+            rendered_bulbs: Cell::new(Default::default()),
+            manual_fade: Default::default(),
             selected_bulb: Cell::new(0),
             groups: RefCell::new(controls::Groups::load()),
             lamp: Cell::new(ui.room.lamp()),

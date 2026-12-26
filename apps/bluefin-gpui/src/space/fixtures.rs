@@ -44,6 +44,27 @@ impl Bulb {
     }
 }
 
+#[path = "power.rs"]
+mod power;
+pub use power::PowerFade;
+
+#[derive(Default)]
+pub struct FixtureFades {
+    bulbs: [PowerFade; 30],
+}
+impl FixtureFades {
+    pub fn step(&mut self, now: f64, target: Settings) -> (Settings, bool) {
+        let mut active = false;
+        let mut output = target;
+        for (index, bulb) in output.iter_mut().enumerate() {
+            let (level, moving) = self.bulbs[index].step(now, f32::from(bulb.dimmed.min(100)));
+            bulb.dimmed = level.round().clamp(0., 100.) as u8;
+            active |= moving;
+        }
+        (output, active)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Bank {
     weights: Vec<u8>,
@@ -404,4 +425,53 @@ pub fn specular(
         }
     }
     (positions, energy)
+}
+
+#[cfg(test)]
+mod fade_tests {
+    use super::*;
+    #[test]
+    fn power_changes_take_one_second_and_reverse_from_current_level() {
+        let mut fade = PowerFade::default();
+        assert_eq!(fade.step(0., 1.), (1., false));
+        assert_eq!(fade.step(10., 0.), (1., true));
+        assert_eq!(fade.step(510., 0.), (0.5, true));
+        assert_eq!(fade.step(1010., 0.), (0., false));
+        assert_eq!(fade.step(1100., 1.), (0., true));
+        assert_eq!(fade.step(1600., 1.), (0.5, true));
+        assert_eq!(fade.step(1600., 0.), (0.5, true));
+        assert_eq!(fade.step(2100., 0.), (0.25, true));
+        assert_eq!(fade.step(2600., 0.), (0., false));
+        fade.reset(0.35);
+        assert_eq!(fade.step(3000., 0.), (0.35, true));
+        assert_eq!(fade.step(4000., 0.), (0., false));
+    }
+    #[test]
+    fn all_room_fixtures_and_groups_fade_without_changing_their_colors() {
+        for count in COUNTS {
+            let mut fade = FixtureFades::default();
+            let mut target = [Bulb {
+                color: Some(0x806040),
+                kelvin: 0,
+                dimmed: 0,
+            }; 30];
+            assert!(!fade.step(0., target).1);
+            for bulb in target.iter_mut().take(count) {
+                bulb.dimmed = 100;
+            }
+            assert!(fade.step(10., target).1);
+            let (middle, active) = fade.step(510., target);
+            assert!(active);
+            for (i, bulb) in middle.iter().enumerate() {
+                assert_eq!(bulb.dimmed, if i < count { 50 } else { 0 });
+                assert_eq!(bulb.color, Some(0x806040));
+            }
+            let (final_bulbs, moving) = fade.step(1010., target);
+            assert!(final_bulbs == target && !moving);
+            target[0].dimmed = 20;
+            assert!(fade.step(1200., target).1);
+            assert_eq!(fade.step(1700., target).0[0].dimmed, 60);
+            assert_eq!(fade.step(2200., target).0[0].dimmed, 20);
+        }
+    }
 }

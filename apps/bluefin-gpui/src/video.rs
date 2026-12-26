@@ -109,7 +109,9 @@ impl Bluefin {
                     br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM6 12h2m4 0h6M6 16h7m3 0h2" stroke="black" stroke-width="1.9" stroke-linecap="round" fill="none"/></svg>"#
                 )).on_click(cx.listener(|ui, _, _, cx| ui.video_tracks(cx)));
             (end.child(tracks), end_width + 44.)
-        } else { (end, end_width) };
+        } else {
+            (end, end_width)
+        };
         let quality = self
             .player
             .as_ref()
@@ -172,7 +174,7 @@ impl Bluefin {
             .flex_col()
             .items_center()
             .text_color(rgb(material::PLAYER_INK))
-            .child(header)
+            .child(self.video_control_surface(header, cx))
             .child(film);
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
         let stage = if !finished && let Some(p) = &self.player {
@@ -196,29 +198,32 @@ impl Bluefin {
                     |seconds: f64| format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60);
                 let time = s.position.clamp(0., s.duration);
                 stage = stage.child(
-                    div()
-                        .w_full()
-                        .max_w(px(720.))
-                        .flex()
-                        .gap_3()
-                        .items_center()
-                        .text_xs()
-                        .child(clock(time))
-                        .child(
-                            div()
-                                .flex_1()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(rgba(material::PLAYER_TRACK))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(rgb(PERIWINKLE))
-                                        .w(gpui::relative((time / s.duration) as f32)),
-                                ),
-                        )
-                        .child(format!("−{}", clock(s.duration - time))),
+                    self.video_control_surface(
+                        div()
+                            .w_full()
+                            .max_w(px(720.))
+                            .flex()
+                            .gap_3()
+                            .items_center()
+                            .text_xs()
+                            .child(clock(time))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(4.))
+                                    .rounded_full()
+                                    .bg(rgba(material::PLAYER_TRACK))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .rounded_full()
+                                            .bg(rgb(PERIWINKLE))
+                                            .w(gpui::relative((time / s.duration) as f32)),
+                                    ),
+                            )
+                            .child(format!("−{}", clock(s.duration - time))),
+                        cx,
+                    ),
                 );
                 controls = controls.child(seek("rewind", "−10", -10.));
             }
@@ -234,7 +239,7 @@ impl Bluefin {
             if timed {
                 controls = controls.child(seek("advance", "+10", 10.));
             }
-            stage.child(controls)
+            stage.child(self.video_control_surface(controls, cx))
         } else {
             stage
         };
@@ -253,22 +258,25 @@ impl Bluefin {
                 message
             };
         stage.child(
-            div()
-                .w_full()
-                .h(px(42.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .max_w_full()
-                        .text_xs()
-                        .text_center()
-                        .line_height(px(16.))
-                        .line_clamp(2)
-                        .child(note),
-                ),
+            self.video_control_surface(
+                div()
+                    .w_full()
+                    .h(px(42.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .max_w_full()
+                            .text_xs()
+                            .text_center()
+                            .line_height(px(16.))
+                            .line_clamp(2)
+                            .child(note),
+                    ),
+                cx,
+            ),
         )
     }
 }
