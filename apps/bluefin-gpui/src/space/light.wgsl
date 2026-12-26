@@ -5,6 +5,7 @@
 @group(0) @binding(1) var linearSampler:sampler;
 @group(0) @binding(2) var<uniform> rasterScale:vec4f;
 override NATIVE_LIGHT_SAMPLING:bool=false;
+override LINEAR_MOVIE:bool=false;
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
     return vec4f(f32((i<<1u)&2u)*2.-1.,f32(i&2u)*2.-1.,0.,1.);
 }
@@ -30,7 +31,11 @@ override NATIVE_LIGHT_SAMPLING:bool=false;
             // Bins outside the displayed video are black, not edge-clamped.
             if all(at>=vec2f(0.)) && all(at<size) {
                 let c=textureLoad(picture,vec2i(at),0).rgb;
-                sum+=select(pow((c+.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(.04045));
+                if LINEAR_MOVIE {
+                    sum+=max(c,vec3f(0.));
+                } else {
+                    sum+=select(pow((c+.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(.04045));
+                }
             }
         }
         return vec4f(sqrt(sum/16.),1.);

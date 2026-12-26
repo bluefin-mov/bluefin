@@ -31,3 +31,13 @@ internal fun nativeStreamMimeType(plan: org.json.JSONObject?): String? {
     val remote = plan?.optString("remoteUrl").orEmpty().substringBefore('?').substringBefore('#')
     return if (remote.endsWith(".m3u8", ignoreCase = true)) androidx.media3.common.MimeTypes.APPLICATION_M3U8 else null
 }
+
+/** Keep the latest pause or audio-focus decision while replacing a failed stream.
+ * Media3 retains playWhenReady across stop, setMediaItem and prepare. Explicitly
+ * calling play here would override a pause made while the plan was loading. */
+internal fun prepareRecoveredPlayback(player: androidx.media3.common.Player,
+    media: androidx.media3.common.MediaItem, positionMs: Long) {
+    player.stop()
+    player.setMediaItem(media, positionMs)
+    player.prepare()
+}

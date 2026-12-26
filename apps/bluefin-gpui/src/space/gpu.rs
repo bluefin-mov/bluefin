@@ -117,19 +117,29 @@ impl Pass {
         test: g::Surface<'static>,
         kit: &geometry::Kit<'_>,
         tv: &[u8],
+        #[cfg(not(target_family = "wasm"))] extended: bool,
         #[cfg(target_family = "wasm")] canvas: &HtmlCanvasElement,
         #[cfg(target_family = "wasm")] album: Option<&RenderImage>,
     ) -> Option<Self> {
         let d = &ctx.device;
         let cap = test.get_capabilities(&ctx.adapter);
-        let format = cap.formats.into_iter().find(|t| {
+        #[cfg(target_family = "wasm")]
+        let extended = false;
+        // Keep the two cached room maps at eight bits. Only the movie and
+        // final drawable need highlight headroom, even at 4K.
+        let format = cap.formats.iter().copied().find(|t| {
             matches!(
                 t,
                 g::TextureFormat::Rgba8Unorm | g::TextureFormat::Bgra8Unorm
             )
         })?;
         let mut config = test.get_default_config(&ctx.adapter, 1, 1)?;
-        config.format = format;
+        config.format = if extended {
+            cap.formats.contains(&g::TextureFormat::Rgba16Float)
+                .then_some(g::TextureFormat::Rgba16Float)?
+        } else {
+            format
+        };
         #[cfg(target_family = "wasm")]
         {
             config.usage |= g::TextureUsages::COPY_SRC;
@@ -159,7 +169,7 @@ impl Pass {
                 depth_compare:Some(g::CompareFunction::LessEqual),stencil:Default::default(),bias:Default::default()}),
         });
         #[cfg(not(target_family = "wasm"))]
-        let raster = native_raster::Raster::new(d, &ctx.queue, &shader, &native_layout, format);
+        let raster = native_raster::Raster::new(d, &ctx.queue, &shader, &native_layout, format, config.format);
         let integrator = d.create_shader_module(g::ShaderModuleDescriptor {
             label: Some("Video light sources"),
             source: g::ShaderSource::Wgsl(include_str!("light.wgsl").into()),
@@ -171,6 +181,10 @@ impl Pass {
             dst_factor: g::BlendFactor::OneMinusConstant,
             operation: g::BlendOperation::Add,
         };
+        let light_options = [
+            ("NATIVE_LIGHT_SAMPLING", 1.0),
+            ("LINEAR_MOVIE", if extended { 1.0 } else { 0.0 }),
+        ];
         let light_pipeline = |entry, temporal: bool| {
             d.create_render_pipeline(&g::RenderPipelineDescriptor {
                 label: Some(entry),
@@ -186,7 +200,7 @@ impl Pass {
                     entry_point: Some(entry),
                     compilation_options: g::PipelineCompilationOptions {
                         constants: if cfg!(target_vendor = "apple") && entry == "integrate" {
-                            &[("NATIVE_LIGHT_SAMPLING", 1.0)]
+                            &light_options
                         } else {
                             &[]
                         },
@@ -827,25 +841,22 @@ impl Pass {
         #[cfg(not(target_family = "wasm"))]
         if separate_movie {
             self.raster.resolve(&mut encoder, &color);
-            // Full-resolution depth contains the actual room and foreground.
-            // Only the receiver/movie receives a second material evaluation.
+            let size = frame.texture.size();
+            let aperture = &mut self.raster.aperture;
+            let resized = aperture.as_ref().is_none_or(|a| a.size() != size);
+            if resized {
+                *aperture = Some(native_raster::Aperture::new(d, &self.raster.picture, size));
+            }
+            let aperture = aperture.as_ref().unwrap();
             let [split, actor, _] = self.bounds;
-            if refresh {
-                let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
-                    label: Some("Native full-resolution occlusion"),
-                    depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
-                        view: depth,
-                        depth_ops: Some(g::Operations {
-                            load: g::LoadOp::Clear(1.),
-                            store: g::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+            if refresh || resized {
+                let mut pass = aperture.pass(&mut encoder);
                 pass.set_bind_group(0, &*group, &[]);
                 pass.set_vertex_buffer(0, mesh.slice(..));
-                pass.set_pipeline(&self.raster.depth_only);
+                pass.set_pipeline(&self.raster.silhouette);
+                // The tube extends under the wooden lip. Without the receiver
+                // in this pass, that hidden glass paints over the bezel.
+                pass.draw(split..actor, 1..2);
                 if let Some(indices) = &self.indices {
                     pass.set_index_buffer(
                         indices.slice(..),
@@ -878,16 +889,12 @@ impl Pass {
                         store: g::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: None,
-                    stencil_ops: None,
-                }),
                 ..Default::default()
             });
             pass.set_bind_group(0, &*group, &[]);
             pass.set_vertex_buffer(0, mesh.slice(..));
             pass.set_pipeline(&self.raster.picture);
+            pass.set_bind_group(1, &aperture.group, &[]);
             pass.draw(split..actor, 1..2);
         }
         #[cfg(target_family = "wasm")]

@@ -290,11 +290,10 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                                 val uri = Uri.parse(replacement.getString("url"))
                                 check(uri.scheme == "http" && uri.host == "127.0.0.1" && uri.userInfo == null && uri.fragment == null) { "Invalid native playback proxy" }
                                 check(replacement.optJSONObject("headers")?.length() in listOf(null, 0) && !replacement.optBoolean("nativeProbeRequired")) { "Unqualified replacement stream" }
-                                player.stop()
                                 firstFrame = false
-                                player.setMediaItem(MediaItem.Builder().setUri(uri).setMimeType(nativeStreamMimeType(replacement)).build(),
+                                prepareRecoveredPlayback(player,
+                                    MediaItem.Builder().setUri(uri).setMimeType(nativeStreamMimeType(replacement)).build(),
                                     VideoPlaybackPolicy.startPositionMs(ticks, replacement.optLong("startOffsetTicks")))
-                                player.prepare(); player.play()
                                 compatibilityInFlight = false
                                 guide.plan = replacement
                                 startAttempted = false; startConfirmed = false; lastStartAttempt = 0
@@ -302,7 +301,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                             } else {
                                 // Local/public HLS keeps its native ABR and existing timeline.
                                 val media = player.currentMediaItem ?: error("The stream was closed.")
-                                player.stop(); player.setMediaItem(media, current); player.prepare(); player.play()
+                                prepareRecoveredPlayback(player, media, current)
                             }
                         }
                     }

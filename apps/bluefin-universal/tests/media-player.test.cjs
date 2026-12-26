@@ -280,3 +280,55 @@ test('a growing download or contiguous buffer does not spend the HLS retry',asyn
   assert.deepEqual(s.actions,[0]);
   await s.binding.stopMedia(owner);
 });
+
+
+test('sustained playback replenishes recovery for later independent interruptions',async()=>{
+  const s=recoveringPlayer(),owner=await s.start();
+  s.video.onloadedmetadata();
+  s.fatal('networkError',503);s.fatal('mediaError');
+  assert.deepEqual(s.actions,[3,'repair']);
+  s.video.readyState=4;
+  for(let i=0;i<30;i++){s.video.currentTime+=1;s.timers[1000]();}
+  s.fatal('networkError',503);s.fatal('mediaError');
+  assert.deepEqual(s.actions,[3,'repair',33,'repair']);
+  assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,false);
+  // The second failure in this same interruption is still terminal.
+  s.fatal('networkError',503);
+  assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,true);
+  await s.binding.stopMedia(owner);
+});
+
+test('pause, seeks and a stationary decoder never replenish recovery',async()=>{
+  for(const mode of ['paused','seeking','stationary','jump']){
+    const s=recoveringPlayer(),owner=await s.start();
+    s.video.onloadedmetadata();s.fatal('networkError',503);
+    s.video.readyState=4;
+    for(let i=0;i<40;i++){
+      s.video.paused=mode==='paused';s.video.seeking=mode==='seeking';
+      if(mode!=='stationary')s.video.currentTime+=mode==='jump'?20:1;
+      s.timers[1000]();
+    }
+    s.fatal('networkError',503);
+    assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,true,mode);
+    assert.deepEqual(s.actions,[3],mode);
+    await s.binding.stopMedia(owner);
+  }
+});
+
+
+test('recovery needs continuous playback and still refuses denied access after recovery',async()=>{
+  const s=recoveringPlayer(),owner=await s.start();
+  s.video.onloadedmetadata();s.fatal('networkError',503);
+  s.video.readyState=4;
+  const advance=n=>{for(let i=0;i<n;i++){s.video.currentTime+=1;s.timers[1000]();}};
+  advance(20);s.video.paused=true;s.timers[1000]();s.video.paused=false;advance(20);
+  s.fatal('networkError',503);
+  assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,true);
+  assert.deepEqual(s.actions,[3]);
+  await s.binding.stopMedia(owner);
+  const next=await s.start();s.video.onloadedmetadata();s.fatal('networkError',503);
+  advance(30);s.fatal('networkError',403);
+  assert.equal(JSON.parse(s.binding.sampleMedia(next)).failed,true);
+  assert.deepEqual(s.actions,[3,3]);
+  await s.binding.stopMedia(next);
+});

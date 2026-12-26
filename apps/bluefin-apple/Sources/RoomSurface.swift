@@ -3,11 +3,42 @@ import AVFoundation
 import Metal
 import SwiftUI
 
-/// The room shader and Metal surface operate in 8-bit SDR. Ask AVFoundation
-/// to tone-map HDR before the pixel-format conversion, preserving detail and
-/// avoiding clipped highlights or treating HDR transfer values as SDR pixels.
-/// This configures only the room output, never the AVPlayer or AVPlayerLayer.
+/// Range is fixed for the renderer lifetime. AVFoundation, Core Video and
+/// the drawable must agree before the first pixel buffer is imported.
 enum RoomVideoConfiguration {
+    static func supportsExtendedVideo(nativeHDR: Bool, lowPower: Bool) -> Bool {
+        guard nativeHDR, !lowPower else { return false }
+        if #available(iOS 26.0, tvOS 26.0, *) { return true }
+        return false
+    }
+
+    static var extendedOutputSettings: [String: Any] {
+        [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_64RGBAHalf,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_Linear,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
+            ]
+        ]
+    }
+
+    static func configure(_ metal: CAMetalLayer, extended: Bool) {
+        if extended, #available(iOS 26.0, tvOS 26.0, *) {
+            metal.pixelFormat = .rgba16Float
+            metal.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+            metal.preferredDynamicRange = .high
+            metal.contentsHeadroom = 5
+            metal.toneMapMode = .ifSupported
+        } else {
+            metal.pixelFormat = .bgra8Unorm
+            metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        }
+    }
+
+    // On older or constrained systems request the system SDR conversion.
     static var pixelBufferAttributes: [String: Any] {
         [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -118,6 +149,7 @@ struct RoomSettings: Equatable {
     var fill = false
     var powerOff = false
     var remoteOpen = false
+    var hasPictureFit: Bool { kind == 0 || kind == 10 }
     var fit = 0
     var reduced = false
     var returning = false
@@ -160,7 +192,9 @@ private final class RoomRenderer: @unchecked Sendable {
         pressure.setEventHandler { bluefin_room_trim() }
         pressure.resume()
     }()
-    init(_ layer: CAMetalLayer) {
+    private let extended: Bool
+    init(_ layer: CAMetalLayer, extended: Bool) {
+        self.extended = extended
         self.layer = layer
         _ = Self.observePressure
     }
@@ -173,8 +207,8 @@ private final class RoomRenderer: @unchecked Sendable {
                     subdirectory: "GPUIWeb/dist") ?? Bundle.main.url(forResource: "furnishings", withExtension: "bin"),
                     let device = layer.device,
                     CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess else { return false }
-                renderer = bluefin_room_create(Unmanaged.passUnretained(layer).toOpaque(),
-                    url.deletingLastPathComponent().path, TimeZone.current.identifier)
+                renderer = bluefin_room_create_with_range(Unmanaged.passUnretained(layer).toOpaque(),
+                    url.deletingLastPathComponent().path, TimeZone.current.identifier, extended)
                 guard let renderer else { return false }
                 if kind == 0 { bluefin_room_prepare_den(renderer) }
                 return true
@@ -248,8 +282,9 @@ private final class RoomRenderer: @unchecked Sendable {
                     return rendered(renderer, newPicture: false, success: bluefin_room_draw(renderer, &frame, nil, nil))
                 }
                 var image: CVMetalTexture?
-                guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
-                      CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, .bgra8Unorm,
+                let expected = extended ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA
+                guard CVPixelBufferGetPixelFormatType(buffer) == expected,
+                      CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, extended ? .rgba16Float : .bgra8Unorm,
                         Int(frame.video_w), Int(frame.video_h), 0, &image) == kCVReturnSuccess,
                       let image, let texture = CVMetalTextureGetTexture(image) else { return .unavailable }
                 return withExtendedLifetime((image, texture)) {
@@ -267,6 +302,7 @@ struct RoomSurface: UIViewRepresentable {
     let player: AVPlayer
     let settings: RoomSettings
     let episode: Bool
+    let extended: Bool
     let ready: (Bool) -> Void
     let pan: (Float, Float, Float) -> Void
     let menuOpen: Bool
@@ -354,10 +390,9 @@ struct RoomSurface: UIViewRepresentable {
             super.init(frame: .zero)
             let metal = layer as! CAMetalLayer
             metal.device = MTLCreateSystemDefaultDevice()
-            metal.pixelFormat = .bgra8Unorm
-            metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            RoomVideoConfiguration.configure(metal, extended: owner.extended)
             metal.isOpaque = true
-            renderer = RoomRenderer(metal)
+            renderer = RoomRenderer(metal, extended: owner.extended)
             renderer.prepare(kind: owner.settings.kind) { [weak self] available in
                 guard let self, clock != nil else { return }
                 preparing = false
@@ -488,7 +523,9 @@ struct RoomSurface: UIViewRepresentable {
                 firstPlaying = nil
                 status = nil
                 failures = 0
-                let stream = AVPlayerItemVideoOutput(pixelBufferAttributes: RoomVideoConfiguration.pixelBufferAttributes)
+                let stream = owner.extended
+                    ? AVPlayerItemVideoOutput(outputSettings: RoomVideoConfiguration.extendedOutputSettings)
+                    : AVPlayerItemVideoOutput(pixelBufferAttributes: RoomVideoConfiguration.pixelBufferAttributes)
                 native.add(stream)
                 output = stream
                 dirty = true
@@ -601,20 +638,24 @@ struct RoomSeat: UIViewRepresentable {
     let player: AVPlayer
     let kind: Int
     let enlarged: Bool
+    let fit: Int
     func makeUIView(context: Context) -> Seat { Seat() }
     func updateUIView(_ seat: Seat, context: Context) {
         seat.video.player = player
         seat.kind = kind
         seat.enlarged = enlarged
+        seat.fit = fit
         seat.setNeedsLayout()
     }
     static func dismantleUIView(_ view: Seat, coordinator: ()) { view.video.player = nil }
 
     final class Seat: UIView {
         let video = AVPlayerLayer()
+        private let aperture = CALayer()
         private let photo = UIImageView()
         var kind = 0
         var enlarged = false
+        var fit = 0
         private var loaded = ""
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -624,7 +665,9 @@ struct RoomSeat: UIViewRepresentable {
             video.backgroundColor = UIColor.black.cgColor
             video.masksToBounds = true
             video.videoGravity = .resizeAspect
-            layer.addSublayer(video)
+            aperture.masksToBounds = true
+            layer.addSublayer(aperture)
+            aperture.addSublayer(video)
         }
         required init?(coder: NSCoder) { nil }
         override func layoutSubviews() {
@@ -640,9 +683,16 @@ struct RoomSeat: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             photo.frame = CGRect(x: CGFloat(r.left), y: CGFloat(r.top), width: CGFloat(r.width), height: CGFloat(r.height))
-            video.frame = photo.image == nil ? bounds :
+            aperture.frame = photo.image == nil ? bounds :
                 CGRect(x: CGFloat(r.x), y: CGFloat(r.y), width: CGFloat(r.w), height: CGFloat(r.h))
-            video.cornerRadius = kind == 0 ? video.bounds.height * 0.09 : 0
+            aperture.cornerRadius = kind == 0 ? aperture.bounds.height * 0.09 : 0
+            video.videoGravity = fit == 2 ? .resize : (fit == 1 ? .resizeAspectFill : .resizeAspect)
+            let size = video.player?.currentItem?.presentationSize ?? .zero
+            let box = aperture.bounds
+            let match = size.height > 0 && box.height > 0 &&
+                abs(size.width * box.height - box.width * size.height) <= box.width * size.height * 0.003
+            let inset = fit == 1 && match ? (1 - 1 / CGFloat(0.94)) / 2 : 0
+            video.frame = box.insetBy(dx: box.width * inset, dy: box.height * inset)
             CATransaction.commit()
         }
     }

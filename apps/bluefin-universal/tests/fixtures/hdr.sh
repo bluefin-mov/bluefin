@@ -1,6 +1,7 @@
 #!/bin/sh
-# Exercise decode, resolution, seek and teardown on the packaged libmpv.
-# The software surface is SDR. Verify actual HDR and surround on hardware.
+# Exercise decode, HDR-to-sRGB conversion, resolution, seek and teardown.
+# Requires libmpv with the FFmpeg zscale and tonemap filters.
+# The software surface is SDR. Verify HDR output and surround on hardware.
 set -eu
 cd "$(dirname "$0")/../.."
 fixtures=$(mktemp -d)

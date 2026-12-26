@@ -127,14 +127,21 @@ impl PictureFit {
         self.scale_aspect(width as f32 / height as f32)
     }
     pub fn scale_aspect(self, display_aspect: f32) -> [f32; 2] {
-        if !display_aspect.is_finite() || display_aspect <= 0. {
+        self.scale_for_screen(display_aspect, TUNR_ASPECT)
+    }
+    pub fn scale_for_screen(self, display_aspect: f32, screen_aspect: f32) -> [f32; 2] {
+        if !display_aspect.is_finite() || display_aspect <= 0.
+            || !screen_aspect.is_finite() || screen_aspect <= 0.
+        {
             return [1.; 2];
         }
-        let ratio = display_aspect / TUNR_ASPECT;
+        let ratio = display_aspect / screen_aspect;
         // Pixel-aspect metadata can round to a fractional scanline. Keep
         // an SD raster within half a line of 4:3 exactly edge to edge.
         if (ratio - 1.).abs() <= 0.5 / 480. {
-            return [1.; 2];
+            // Original already fills the glass. Give an explicit zoom the
+            // small, uniform overscan of a CRT (3% off each edge).
+            return [if self == Self::Zoom { 0.94 } else { 1. }; 2];
         }
         match self {
             Self::Original => [(1. / ratio).max(1.), ratio.max(1.)],
@@ -468,8 +475,10 @@ impl Mesh {
     }
 
     fn oled(&mut self, ratio: f32) {
-        let h = (1.67 / ratio).min(0.97);
-        let w = ratio * h;
+        // The OLED occupies the same wall span for every programme. The
+        // lower edge of a 16:9 panel clears the console and its diffuser.
+        let w = 1.67;
+        let h = w / ratio.max(16. / 9.);
         self.block(
             [0., 0.556, 0.],
             [w + 0.024, h + 0.024, 0.032],

@@ -733,15 +733,11 @@ impl Renderer {
         }
         let v = &s.video;
         let k = s.kind.get();
-        let ratio = if v.video_height() == 0 {
-            16. / 9.
+        let decoded = s.picture_aspect();
+        let ratio = if s.theater() || s.screen && k == 10 {
+            decoded
         } else {
-            let decoded = v.video_width() as f32 / v.video_height() as f32;
-            if s.theater() && decoded > 0. {
-                decoded
-            } else {
-                decoded.clamp(0.38, 3.5)
-            }
+            decoded.clamp(0.38, 3.5)
         };
         let key = (
             k,

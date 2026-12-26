@@ -153,6 +153,13 @@ final class RoomVideoConfigurationTests: XCTestCase {
         #endif
     }
 
+    func testOnlyDenAndPenthouseOfferPictureFitOnTheRemote() {
+        for kind in 0...10 {
+            let settings = RoomSettings.watching(kind: kind)
+            XCTAssertEqual(settings.hasPictureFit, kind == 0 || kind == 10)
+            XCTAssertEqual(settings.fit, 0)
+        }
+    }
     func testFrameScheduleDoesNotThrottleNormalDisplayTicks() {
         var schedule = RoomFrameSchedule()
         for tick in 1...120 {
@@ -174,6 +181,27 @@ final class RoomVideoConfigurationTests: XCTestCase {
         XCTAssertTrue(schedule.begin(4))
         XCTAssertFalse(schedule.begin(4.017))
         XCTAssertEqual(schedule.finish(), 4.017)
+    }
+
+    func testRoomExtendedOutputUsesLinearHalfFloatWithMatchingDrawable() {
+        XCTAssertFalse(RoomVideoConfiguration.supportsExtendedVideo(nativeHDR: false, lowPower: false))
+        XCTAssertFalse(RoomVideoConfiguration.supportsExtendedVideo(nativeHDR: true, lowPower: true))
+        let settings = RoomVideoConfiguration.extendedOutputSettings
+        XCTAssertEqual(settings[kCVPixelBufferPixelFormatTypeKey as String] as? UInt32, kCVPixelFormatType_64RGBAHalf)
+        let color = settings[AVVideoColorPropertiesKey] as? [String: String]
+        XCTAssertEqual(color?[AVVideoTransferFunctionKey], AVVideoTransferFunction_Linear)
+        XCTAssertEqual(color?[AVVideoColorPrimariesKey], AVVideoColorPrimaries_ITU_R_709_2)
+        XCTAssertNil(settings[kCVPixelBufferWidthKey as String])
+        XCTAssertNil(settings[kCVPixelBufferHeightKey as String])
+        if #available(iOS 26.0, tvOS 26.0, *) {
+            XCTAssertTrue(RoomVideoConfiguration.supportsExtendedVideo(nativeHDR: true, lowPower: false))
+            let layer = CAMetalLayer()
+            RoomVideoConfiguration.configure(layer, extended: true)
+            XCTAssertEqual(layer.pixelFormat, .rgba16Float)
+            XCTAssertEqual(layer.colorspace?.name, CGColorSpace.extendedLinearSRGB)
+            XCTAssertEqual(layer.preferredDynamicRange, .high)
+            XCTAssertGreaterThan(layer.contentsHeadroom, 1)
+        }
     }
 
     func testRoomOutputRequestsHardwareCompatibleSDRConversionAtSourceResolution() {

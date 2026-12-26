@@ -63,8 +63,8 @@ enum PlayerRoomMode: String, CaseIterable {
 
     var key: String { "mode-" + rawValue }
 
-    // The Metal room intentionally presents a tone-mapped SDR texture.
-    // In Auto preserve the native HDR video plane when the display can use it.
+    // Auto keeps dynamic metadata on the native path. Rooms On can also
+    // use extended linear light when the decoder and display support it.
     func prefersFlat(constrained: Bool, nativeHDR: Bool) -> Bool {
         self == .off || (self == .auto && (constrained || nativeHDR))
     }
@@ -118,6 +118,12 @@ struct RoomPlayer: View {
     var compact = false
     @Environment(\.accessibilityReduceMotion) private var reduced
     @State private var roomRate: Double?
+    @State private var extendedFailed = false
+    private var extendedRoom: Bool {
+        !extendedFailed && RoomVideoConfiguration.supportsExtendedVideo(
+            nativeHDR: playback?.prefersNativeHDR == true,
+            lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
+    }
     @State private var options: RoomSettings
     @State private var bulbIndex = 0
     private var lamps: [String] { layout.fixtures[options.interior] }
@@ -353,7 +359,7 @@ struct RoomPlayer: View {
         activity += 1
     }
     private func select(_ kind: Int, automatic: Bool = false) {
-        if options.kind != kind { ready = nil }
+        if options.kind != kind { ready = nil; options.fit = 0 }
         self.automatic = automatic
         options.returning = false
         bulbIndex = 0
@@ -390,7 +396,7 @@ struct RoomPlayer: View {
     private var viewKeys: [String] {
         layout.view.filter { key in
             switch key {
-            case "raster": return options.kind == 0
+            case "raster": return options.hasPictureFit
             case "receiver": return options.kind != 2
             case "lines", "curve": return options.kind == 0
             case "spin": return options.kind != 2
@@ -398,7 +404,7 @@ struct RoomPlayer: View {
             case "vr", "ar": return false
             default: return true
             }
-        } + (television ? (options.kind == 0 ? ["wide", "zoom"] : ["zoom"]) : [])
+        } + (television ? (options.hasPictureFit ? ["wide", "zoom"] : ["zoom"]) : [])
     }
     private var outputs: [String] {
         layout.outputs.filter { key in
@@ -488,6 +494,7 @@ struct RoomPlayer: View {
             options.walking = false
             center()
             options.camera = RoomCamera()
+            if options.kind == 10 { options.camera.zoom = 0.42 }
             explored = true
         case "skyline": center(); options.camera.yaw = -0.83; explored = true; open()
         case "receiver", "walk":
@@ -569,7 +576,7 @@ struct RoomPlayer: View {
         case "remote":
             var rows = [["tv-left", "tv-select", "tv-right"], ["quieter", "louder"]]
             if !flat {
-                if options.kind == 0 && !options.powerOff { rows.append(["raster"]) }
+                if options.hasPictureFit && !options.powerOff { rows.append(["raster"]) }
                 rows.append(["tv-power"])
             }
             return rows
@@ -1196,8 +1203,15 @@ struct RoomPlayer: View {
                               press: press, tap: { if visible { visible = false } else { open() } })
                     .ignoresSafeArea().onAppear { ready = true }
             } else {
-            RoomSurface(player: player, settings: options, episode: !movie, ready: {
-                ready = $0
+            let extended = extendedRoom
+            RoomSurface(player: player, settings: options, episode: !movie, extended: extended, ready: { success in
+                // Retry only the surface. Keep the same item, timeline and audio.
+                if !success && extended {
+                    extendedFailed = true
+                    ready = nil
+                } else {
+                    ready = success
+                }
                 activity += 1
             }, pan: { dx,dy,span in
                 options.camera.pan(dx,dy,span:span)
@@ -1207,19 +1221,15 @@ struct RoomPlayer: View {
                 tap: { hit in if hit { run(options.receiver ? "walk" : "receiver") } else if visible { visible = false } else { open() } },
                 press: press, capture: !native && !together && !editingLights,
                 seeking: { [weak playback] in playback?.seekTarget != nil },
-                reportRate: guide.stats ? { roomRate = $0 } : nil).ignoresSafeArea()
+                reportRate: guide.stats ? { roomRate = $0 } : nil).id(extended).ignoresSafeArea()
             }
-            if ready == nil && !native && !flat {
-                ZStack {
-                    Color(red: 0.15, green: 0.20, blue: 0.32).ignoresSafeArea()
-                    ProgressView("Opening " + RoomLayout.name(options.kind)).tint(.white)
-                        .padding(22).cinemaGlass(28)
-                }.allowsHitTesting(false)
-            } else if ready == false && !native {
-                RoomSeat(player: player, kind: options.kind, enlarged: options.fill)
+            // Present the same live player in its seat during shader startup.
+            // Unsupported textures can stay here without a second loading page.
+            if !flat && ready != true && !native {
+                RoomSeat(player: player, kind: options.kind, enlarged: options.fill, fit: options.fit)
                     .ignoresSafeArea().allowsHitTesting(false)
             }
-            if let playback, ready != nil, !native {
+            if let playback, !native {
                 VideoOpening(playback: playback).id(playback.id)
             }
             if !flat && ready == true && captions.enabled && !captions.text.isEmpty && !native {
@@ -1237,7 +1247,7 @@ struct RoomPlayer: View {
             if playback?.recoveringVideo == true && playback?.started == true {
                 ProgressView("Resuming playback…").padding(24).cinemaGlass(24)
             }
-            if visible || ready == nil || status != nil {
+            if visible || status != nil {
                 controls.transition(.opacity)
             } else if options.camera.buttonZoom || options.camera.holding {
                 Text("Zoom  \(options.camera.zoom, specifier: "%.1f")×").padding().roomGlass()
@@ -1943,7 +1953,12 @@ private extension RoomPlayer {
             info("Frame rate", frame.map { String(format: "%.3f fps", $0) })
             info("Format", format.isEmpty ? nil : format)
             info("Source range", video?.VideoRangeType ?? video?.VideoRange)
-            if !flat && playback?.sourceIsHDR == true { info("Presentation", "3D room · SDR tone mapping") }
+            #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
+            if !flat && playback?.sourceIsHDR == true {
+                info("Presentation", ready != true ? "Room · System video" :
+                        (extendedRoom ? "3D room · Extended range" : "3D room · SDR tone mapping"))
+            }
+            #endif
             Text("Audio").bold().padding(.top, 10).id("info-audio")
             info("Track", guide.audio.flatMap { player.currentItem?.currentMediaSelection.selectedMediaOption(in: $0)?.displayName } ?? audio?.DisplayTitle ?? audio?.Language)
             info("Source codec", audio?.Codec?.uppercased())

@@ -116,6 +116,7 @@ function stopLocal() {
   const video=media(),owned=owns(old);let failed=false;
   clearInterval(old.renew);
   clearInterval(old.watch);
+  old.local?.abort();
   if(owned){
     video.onloadedmetadata=video.onended=video.onerror=video.onplaying=null;
     // Source removal cannot depend on a decoder's destructor succeeding.
@@ -203,7 +204,12 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         if (!nativeHls) throw Error('This browser needs native HLS or MediaSource support');
         useHls = false;
       }
-      if (useHls) {
+      if (meshHandle && plan.method === 'LocalPlayback' && !plan.live && !plan.hls && globalThis.bluefinLocalPlayback) {
+        state.remotePlayback = video.disableRemotePlayback;
+        state.local = new AbortController();
+        globalThis.bluefinLocalPlayback(video, ack.route, plan, state.local.signal)
+          .catch(() => fail('This device could not decode the shared file. Choose a different version or request conversion from the library owner.'));
+      } else if (useHls) {
         // hls.js disables remote playback when attaching ManagedMediaSource.
         state.remotePlayback = video.disableRemotePlayback;
         // Ask for the resume fragment first. Waiting for fragment zero before
@@ -227,13 +233,14 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
             bitrate:Number.isFinite(rate)&&rate>0?Math.round(rate):undefined
           };
         });
-        // One repair per failure type for this exact source. Never re-register a
+        // One repair per failure type until playback is healthy again. Never re-register a
         // capability, seek to the original resume point, or revive retired media.
-        let retried=false,repaired=false;
+        let retried=false,repaired=false,healthy=0;
         const eligible=()=>current===state&&owns(state)&&!state.failed&&!state.eof;
         function recover(type,status) {
           if(!eligible())return;
           const hls=state.hls;
+          healthy=0;
           try {
             if(type==='networkError'&&!retried&&(!status||status===408||status===429||status>=500)){
               retried=true;
@@ -269,6 +276,13 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         state.watch=setInterval(()=>{
           if(!eligible())return;
           const sample=progress();
+          // A later outage gets a fresh repair after 30 advancing samples.
+          // Pausing, scrubbing, fresh downloads and a frozen decoder cannot
+          // reset the budget or turn an ongoing failure into a retry loop.
+          const advanced=sample[0]-last[0];
+          const playing=!video.paused&&!video.ended&&!video.seeking&&video.readyState>=3;
+          healthy=playing&&advanced>0&&advanced<=5*Math.max(1,video.playbackRate||1)?healthy+1:0;
+          if(healthy>=30){retried=repaired=false;healthy=0;}
           const waiting=!video.paused&&!video.ended&&!video.seeking&&video.readyState<3&&
             sample.every((value,i)=>value===last[i]);
           ticks=waiting?ticks+1:0;
