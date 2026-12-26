@@ -319,9 +319,9 @@ impl Bluefin {
                 Row::Phone=>("Use a CHIP-8 file on your phone".into(),"Scan a code, choose a .ch8 file on your phone and play it on this screen. Keep the phone page open.".into(),"Phone and your own game file required".into()),
                 Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Files=>("Add game files".into(),if cfg!(target_family="wasm"){"Choose your own .ch8 files to play here."}else{"Choose CHIP-8, NES, emulator files, Steam manifests or Moonlight shortcuts."}.into(),"Use only games you have permission to play".into()),
+                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Choose .ch8 games or your installed Steam app manifests (.acf)."}else if cfg!(target_family="wasm"){"Choose your own .ch8 files to play here."}else{"Choose CHIP-8, NES, emulator files, Steam manifests or Moonlight shortcuts."}.into(),"Use only games you have permission to play".into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Folder=>("Add a folder".into(),if cfg!(target_family="wasm"){"Choose a folder of .ch8 games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
+                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .ch8 games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .ch8 games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
                 #[cfg(not(any(target_os="tvos",target_family="wasm")))]
                 Row::Remember=>if g.library.remembered{("Forget remembered folder".into(),"Stop loading it on future launches. Games stay available until you close Bluefin.".into(),"This device only".into())}else{("Remember this folder".into(),"Add a folder first, then choose this to reload its games automatically.".into(),"This device only".into())},
                 Row::Page(n)=>(if n<g.offset{"Previous games"}else{"More games"}.into(),format!("Page {} of {}",n/shelf::PAGE+1,g.personal.len().div_ceil(shelf::PAGE)),String::new()),
@@ -703,6 +703,12 @@ impl Bluefin {
             return root.child(content.child(menu));
         }
         if let Play::Setup(r) = play {
+            #[allow(unused_mut)]
+            let mut label = r.title().to_owned();
+            #[cfg(target_family = "wasm")]
+            if let shelf::Route::LocalSteam(id) = r {
+                label = format!("{}  ·  Steam app {id}", g.rows[g.index].title)
+            }
             return root.child(
                 content.child(
                     div()
@@ -713,7 +719,7 @@ impl Bluefin {
                         .items_center()
                         .max_w(px(590.))
                         .child(
-                            text(r.title(), if tv { 32. } else { 24. }, WHITE)
+                            text(label, if tv { 32. } else { 24. }, WHITE)
                                 .font_weight(FontWeight::BOLD),
                         )
                         .child(

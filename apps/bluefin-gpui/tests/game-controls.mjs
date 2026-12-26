@@ -100,3 +100,25 @@ test('streaming handoff rejects credentials, invitation fragments, queries and n
     assert.equal(calls.length,0,value)
   }
 })
+test('desktop browsers include NAS-hosted clients, while touch Apple and Android use mobile options',()=>{
+  const c=harness()
+  const platform=()=>vm.runInContext('gamePlatform()',c)
+  c.window.location={protocol:'https:'}
+  assert.equal(platform(),3)
+  c.navigator.userAgent='iPhone'
+  assert.equal(platform(),1)
+  c.navigator.userAgent='Macintosh'
+  c.navigator.maxTouchPoints=5
+  assert.equal(platform(),1)
+  c.window.bluefinNativeButtons=true
+  assert.equal(platform(),2)
+})
+test('only matching numeric Steam app manifests are accepted, without launching anything',()=>{
+  const c=harness()
+  const parse=(name,id)=>{c.name=name;c.contents='"appid" "'+id+'"\n"name" "A game"\n"arguments" "-unused"'
+    return vm.runInContext('steamGame(name,contents)',c)}
+  assert.deepEqual(Array.from(parse('appmanifest_42.acf','42')),['A game',42])
+  for(const id of ['','0','4294967296','1/exec','-2','3?test'])
+    assert.equal(parse('appmanifest_'+id+'.acf',id),undefined)
+  assert.equal(parse('appmanifest_43.acf','42'),undefined)
+})

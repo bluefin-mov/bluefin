@@ -49,23 +49,43 @@ pub(super) enum Route {
     Steam,
     #[cfg(not(target_os = "tvos"))]
     Sunshine,
-    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    #[cfg(target_family = "wasm")]
     Web,
-    #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
+    #[cfg(target_family = "wasm")]
+    LocalSteam(u32),
+    #[cfg(not(target_os = "tvos"))]
     BigPicture,
     #[cfg(all(target_family = "wasm", not(feature = "static-site")))]
     Host,
 }
-#[cfg(all(target_family = "wasm", feature = "static-site"))]
+#[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/game-controls.js")]
 extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(js_name=openMoonlightWeb)]
     fn web_stream();
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name=gamePlatform)]
+    fn web_platform() -> u8;
 }
-const APPLE: bool = cfg!(target_os = "tvos")
-    || (cfg!(target_family = "wasm")
-        && !cfg!(feature = "static-site")
-        && !cfg!(feature = "web-admin"));
+pub(super) fn browser_desktop() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        web_platform() == 3
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        false
+    }
+}
+fn apple() -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        web_platform() == 1
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        cfg!(target_os = "tvos")
+    }
+}
 impl Route {
     pub fn title(self) -> &'static str {
         match self {
@@ -73,9 +93,11 @@ impl Route {
             Self::Steam => "Steam Link",
             #[cfg(not(target_os = "tvos"))]
             Self::Sunshine => "Set up Sunshine on your PC",
-            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            #[cfg(target_family = "wasm")]
+            Self::LocalSteam(_) => "Open your installed Steam game?",
+            #[cfg(target_family = "wasm")]
             Self::Web => "Moonlight Web",
-            #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
+            #[cfg(not(target_os = "tvos"))]
             Self::BigPicture => "Steam Big Picture",
             #[cfg(all(target_family = "wasm", not(feature = "static-site")))]
             Self::Host => "Host a party on the web",
@@ -93,11 +115,15 @@ impl Route {
             Self::Sunshine => {
                 "Install Sunshine on the computer running the games. Set up a local account there and pair your Moonlight client. Use a trusted network and only games you have permission to stream."
             }
-            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            #[cfg(target_family = "wasm")]
+            Self::LocalSteam(_) => {
+                "Only the numeric application ID is sent to your Steam client. Confirm the title and application ID before opening."
+            }
+            #[cfg(target_family = "wasm")]
             Self::Web => {
                 "Use your own Moonlight Web server paired with Sunshine. You’ll enter its HTTPS address and confirm before opening its player in another tab. The Sunshine settings page is a different service."
             }
-            #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
+            #[cfg(not(target_os = "tvos"))]
             Self::BigPicture => {
                 "Open the controller interface in your installed Steam client. To add individual games to Bluefin instead, choose My games and add the steamapps folder from your PC or SteamOS library."
             }
@@ -109,7 +135,7 @@ impl Route {
     }
     pub fn action(self) -> &'static str {
         match self {
-            Self::Moonlight | Self::Steam if APPLE => "View in App Store",
+            Self::Moonlight | Self::Steam if apple() => "View in App Store",
             Self::Moonlight => {
                 #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
                 if import::moonlight::available() {
@@ -120,9 +146,11 @@ impl Route {
             Self::Steam => "Get Steam Link",
             #[cfg(not(target_os = "tvos"))]
             Self::Sunshine => "Sunshine setup guide",
-            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            #[cfg(target_family = "wasm")]
+            Self::LocalSteam(_) => "Open game in Steam",
+            #[cfg(target_family = "wasm")]
             Self::Web => "Connect to my server",
-            #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
+            #[cfg(not(target_os = "tvos"))]
             Self::BigPicture => "Open Steam",
             #[cfg(all(target_family = "wasm", not(feature = "static-site")))]
             Self::Host => "Open Bluefin on the web",
@@ -148,14 +176,15 @@ impl Route {
                     g.notice = e.into()
                 }
             }
-            Self::Moonlight if APPLE => cx.open_url("https://apps.apple.com/app/id1000551566"),
-            Self::Steam if APPLE => cx.open_url("https://apps.apple.com/app/id1246969117"),
+            Self::Moonlight if apple() => cx.open_url("https://apps.apple.com/app/id1000551566"),
+            Self::Steam if apple() => cx.open_url("https://apps.apple.com/app/id1246969117"),
             Self::Steam => cx.open_url("https://store.steampowered.com/remoteplay/"),
             Self::Moonlight => cx.open_url("https://moonlight-stream.org/"),
             Self::Sunshine => cx.open_url("https://docs.lizardbyte.dev/projects/sunshine/latest/"),
-            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            #[cfg(target_family = "wasm")]
             Self::Web => web_stream(),
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(target_family = "wasm")]
+            Self::LocalSteam(id) => cx.open_url(&format!("steam://rungameid/{id}")),
             Self::BigPicture => cx.open_url("steam://open/bigpicture"),
             #[cfg(all(target_family = "wasm", not(feature = "static-site")))]
             Self::Host => cx.open_url("https://bluefin.mov/#games"),
@@ -186,10 +215,16 @@ impl Games {
             Group::Pc => {
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 rows.push(Route(self::Route::BigPicture));
+                #[cfg(target_family = "wasm")]
+                if browser_desktop() {
+                    rows.push(Route(self::Route::BigPicture))
+                }
                 rows.push(Route(self::Route::Moonlight));
                 rows.push(Route(self::Route::Steam));
-                #[cfg(all(target_family = "wasm", feature = "static-site"))]
-                rows.push(Route(self::Route::Web));
+                #[cfg(target_family = "wasm")]
+                if cfg!(feature = "static-site") || browser_desktop() {
+                    rows.push(Route(self::Route::Web));
+                }
                 #[cfg(not(target_os = "tvos"))]
                 rows.push(Route(self::Route::Sunshine));
             }
@@ -199,7 +234,7 @@ impl Games {
                     rows.push(Files);
                     if !cfg!(target_family = "wasm")
                         || cfg!(feature = "static-site")
-                        || cfg!(feature = "web-admin")
+                        || browser_desktop()
                     {
                         rows.push(Folder)
                     }

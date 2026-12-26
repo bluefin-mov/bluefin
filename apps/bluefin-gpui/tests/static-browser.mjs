@@ -662,7 +662,8 @@ try {
     await page.waitForTimeout(350)
     // Personal games must be opened by a file gesture. This program
     // draws a single hex glyph and loops without touching any service.
-    for (let i=0;i<6;++i) await page.keyboard.press('ArrowDown')
+    // All → 2 players → Party → Retro → My games. Add game files is first.
+    for (let i=0;i<4;++i) await page.keyboard.press('ArrowRight')
     const filePicker = page.waitForEvent('filechooser')
     await page.keyboard.press('Enter')
     await (await filePicker).setFiles({name:'local-test.ch8',mimeType:'application/octet-stream',

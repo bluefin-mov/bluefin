@@ -278,6 +278,8 @@ impl Default for Games {
 impl Games {
     fn personal_status(&self, index: usize) -> String {
         match &self.personal[index - BUILTINS] {
+            #[cfg(target_family = "wasm")]
+            Personal::WebSteam(id) => return format!("Steam required  ·  App {id}"),
             Personal::Chip(_) => "Play here  ·  No controller required",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Steam(_) => "Steam required  ·  Controls vary by game",
@@ -466,6 +468,8 @@ impl Games {
                 Play::Party(Box::new(game))
             }
             _ => match self.personal.get(index - BUILTINS) {
+                #[cfg(target_family = "wasm")]
+                Some(Personal::WebSteam(id)) => Play::Setup(shelf::Route::LocalSteam(*id)),
                 Some(Personal::Chip(data)) => {
                     self.cursor = 5;
                     let Some(vm) = chip::Machine::new(data) else {
