@@ -29,6 +29,7 @@ fn fetch(url: &str, method: &str, extra: &str) -> String {
 }
 fn state() -> Session {
     Session {
+        cache: None,
         origin: Url::parse("https://media.test/Videos/i/master.m3u8").unwrap(),
         prefix: "/Videos/i/".into(),
         auth: "secret".into(),
@@ -1133,4 +1134,41 @@ fn proxy_admission_stays_locked_until_thread_exit_and_error_receipt() {
         "Iroh tunnel cleanup unconfirmed"
     );
     stop("drain-lifetime-fixture").unwrap();
+}
+
+#[test]
+fn cached_video_seek_only_reuses_complete_ranges_in_one_session() {
+    let _guard = SERIAL.lock().unwrap();
+    for (name, cacheable) in [("stream.mkv", true), ("segment.ts", true), ("live.ts", false)] {
+        let listener = Listener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut b = [0];
+                socket.read_exact(&mut b).unwrap();
+                request.push(b[0]);
+            }
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 8\r\nContent-Range: bytes 2-9/10\r\nConnection: close\r\n\r\n23456789").unwrap();
+        });
+        let remote = Url::parse(&format!("http://{address}/Videos/i/{name}")).unwrap();
+        let open = || start_media(remote.clone(), "/Videos/i/".into(), "Bearer fixture".into(), None, cacheable, None).unwrap();
+        let (id, url) = open();
+        assert!(fetch(&url, "GET", "Range: bytes=2-9\r\n").ends_with("23456789"));
+        upstream.join().unwrap(); // Every subsequent network request must fail.
+        let replay = fetch(&url, "GET", "Range: bytes=4-6\r\n");
+        if cacheable {
+            assert!(replay.contains("Content-Range: bytes 4-6/10") && replay.ends_with("456"), "{replay}");
+            assert!(fetch(&url, "GET", "Range: bytes=6-\r\n").ends_with("6789"));
+            assert!(fetch(&url, "GET", "Range: bytes=-2\r\n").ends_with("89"));
+            assert!(fetch(&url, "GET", "Range: bytes=0-3\r\n").starts_with("HTTP/1.1 400"));
+        } else {
+            assert!(replay.starts_with("HTTP/1.1 400"));
+        }
+        stop(&id).unwrap();
+        let (id, url) = open();
+        assert!(fetch(&url, "GET", "Range: bytes=4-6\r\n").starts_with("HTTP/1.1 400"));
+        stop(&id).unwrap();
+    }
 }

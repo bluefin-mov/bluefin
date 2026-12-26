@@ -350,13 +350,18 @@ impl Decoder {
                         if GL_ENABLED.load(Ordering::Acquire) {
                             "auto-safe"
                         } else {
-                            "no"
+                            // The software renderer needs CPU-readable frames.
+                            // Ask mpv to copy them back when a decoder supports it.
+                            "auto-copy-safe"
                         },
                     ),
                     ("network-timeout", "10"),
                     ("cache", "yes"),
-                    ("demuxer-max-bytes", "32MiB"),
-                    ("demuxer-max-back-bytes", "8MiB"),
+                    // Seconds are a ceiling, not a startup requirement. Leave
+                    // enough space for bitrate peaks on high-quality originals.
+                    ("demuxer-readahead-secs", "12"),
+                    ("demuxer-max-bytes", "64MiB"),
+                    ("demuxer-max-back-bytes", "64MiB"),
                     ("access-references", if hls { "yes" } else { "no" }),
                     (
                         "demuxer-lavf-o",
@@ -398,7 +403,9 @@ impl Decoder {
                         error: Mutex::new(None),
                     });
                     GL_TICKETS.lock().unwrap().push(Arc::downgrade(&ticket));
-                    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                    // A GL owner normally claims on its next draw. Only the
+                    // unclaimed ticket can expire, never an active GL setup.
+                    let deadline = std::time::Instant::now() + Duration::from_millis(850);
                     loop {
                         let phase = ticket.phase.load(Ordering::Acquire);
                         if phase == 2 {

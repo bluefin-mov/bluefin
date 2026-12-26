@@ -2,6 +2,7 @@
 import Foundation
 import TVServices
 import Security
+import CryptoKit
 
 struct TopShelfSnapshot: Codable {
     struct Card: Codable {
@@ -16,6 +17,10 @@ struct TopShelfSnapshot: Codable {
     let generation: UUID
     let expires: Date
     var cards: [Card]
+    var videoPreviews: Bool? = nil
+    var previousGeneration: UUID? = nil
+    // Already pseudonymous. The server address and account never enter the URL.
+    var libraryIdentity: String? = nil
 
     static let group = "group.mov.bluefin.app.topshelf"
     static let preference = "bluefin.showLibraryInTopShelf"
@@ -45,7 +50,7 @@ struct TopShelfSnapshot: Codable {
     // preview. Never include a server URL, credential, or the user's playback state.
     private static func key(_ name: String? = nil) -> [CFString: Any]? {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "BluefinShelfGroup") as? String,
-              group.hasSuffix(".mov.bluefin.app.shelf-preview") else { return nil }
+              !group.contains("$"), group.hasSuffix(".shelf-preview") else { return nil }
         var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword,
             kSecAttrService: "bluefin.shelf.v1", kSecAttrAccessGroup: group]
         if let name { query[kSecAttrAccount] = name }
@@ -104,16 +109,26 @@ struct TopShelfSnapshot: Codable {
     private func slot(_ index: Int) -> String { (bank == true ? "a" : "b") + String(index) }
     #endif
 
+    // A successful local JPEG read in the host is insufficient. The extension
+    // has its own sandbox and must be able to reconstruct each image.
+    #if BLUEFIN_SHELF_KEYCHAIN
+    func sharedImage(for card: Card) -> Data? {
+        guard let index = cards.firstIndex(where: { $0.image == card.image }),
+              let bytes = Self.value(slot(index)), bytes.starts(with: card.image.uuidString.utf8),
+              (37...(128 * 1024 + 36)).contains(bytes.count) else { return nil }
+        return bytes.dropFirst(36)
+    }
+    #endif
+
     func imageURL(for card: Card) -> URL? {
         guard let folder else { return nil }
         let image = folder.appendingPathComponent(card.image.uuidString + ".jpg")
         #if BLUEFIN_SHELF_KEYCHAIN
         if !FileManager.default.isReadableFile(atPath: image.path) {
-            guard let index = cards.firstIndex(where: { $0.image == card.image }),
-                  let bytes = Self.value(slot(index)), bytes.starts(with: card.image.uuidString.utf8) else { return nil }
+            guard let jpeg = sharedImage(for: card) else { return nil }
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try bytes.dropFirst(36).write(to: image, options: .atomic)
+                try jpeg.write(to: image, options: .atomic)
             } catch { return nil }
         }
         #endif
@@ -165,20 +180,59 @@ struct TopShelfSnapshot: Codable {
         cards[index].previewLength = size
     }
 
-    func launchURL(for card: Card, play: Bool = false) -> URL? {
-        URL(string: "bluefin-shelf://\(play ? "play" : "item")/\(generation.uuidString)/\(card.image.uuidString)")
+    // tvOS retains items and can launch a previously returned action while
+    // the app restores its session. Key actions by library and title, never by
+    // the lifetime of a particular JPEG or the item's position on Home.
+    func identifier(for card: Card) -> String {
+        let key = (libraryIdentity ?? generation.uuidString) + "\u{0}" + card.id
+        return SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    static func itemID(for url: URL) -> String? {
-        guard url.scheme == "bluefin-shelf", ["item","play"].contains(url.host ?? ""), url.user == nil,
-              url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
-              let snapshot = read() else { return nil }
-        let path = url.pathComponents
-        guard path.count == 3, UUID(uuidString: path[1]) == snapshot.generation,
-              let image = UUID(uuidString: path[2]) else { return nil }
-        guard let card = snapshot.cards.first(where: { $0.image == image }),
+    func launchURL(for card: Card, play: Bool = false) -> URL? {
+        URL(string: "bluefin-shelf://\(play ? "play" : "item")/\(identifier(for: card))")
+    }
+
+    static func itemID(for url: URL) -> String? { read()?.resolve(url) }
+
+    func resolve(_ url: URL) -> String? {
+        guard expires > .now, url.scheme == "bluefin-shelf", ["item","play"].contains(url.host ?? ""),
+              url.user == nil, url.password == nil, url.port == nil, url.query == nil, url.fragment == nil,
+              let card = cards.first(where: { launchURL(for: $0, play: url.host == "play") == url }),
               url.host != "play" || card.playable == true else { return nil }
         return card.id
+    }
+
+    // Give Home time to read the previous result after a replacement.
+    // Sign-out and disabling previews still clear both generations at once.
+    func pruneArtwork() {
+        guard let directory = Self.directory,
+              let children = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        else { return }
+        for file in children {
+            guard let id = UUID(uuidString: file.lastPathComponent),
+                  id != generation, id != previousGeneration else { continue }
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    func content() -> TVTopShelfCarouselContent? {
+        guard expires > .now else { return nil }
+        let items = cards.compactMap { card -> TVTopShelfCarouselItem? in
+            guard let image = imageURL(for: card), let url = launchURL(for: card) else { return nil }
+            let item = TVTopShelfCarouselItem(identifier: identifier(for: card))
+            item.title = card.title
+            item.contextTitle = card.context ?? "Recently added"
+            item.expirationDate = expires
+            item.setImageURL(image, for: .screenScale1x)
+            item.setImageURL(image, for: .screenScale2x)
+            item.displayAction = TVTopShelfAction(url: url)
+            if card.playable == true, let play = launchURL(for: card, play: true) {
+                item.playAction = TVTopShelfAction(url: play)
+            }
+            if videoPreviews == true { item.previewVideoURL = previewURL(for: card) }
+            return item
+        }
+        return items.isEmpty ? nil : TVTopShelfCarouselContent(style: .actions, items: items)
     }
 
     static func clear() {

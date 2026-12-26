@@ -49,7 +49,7 @@ object Artwork {
         for (source in sources) {
             if (core.account != owner) return null
             val version = source.tag ?: "untagged-" + (System.currentTimeMillis() / 900_000)
-            val key = owner.scope + "/" + source.id + "/" + version
+            val key = owner.scope + "/" + source.id + (if (source.logo) "/logo/" else "/primary/") + version
             val cached = synchronized(monitor) { memory.get(key) }
             if (cached != null) return cached
             val epoch: Long
@@ -75,7 +75,7 @@ object Artwork {
                 check(core.account == owner)
                 val base = Uri.parse(owner.server)
                 check(base.scheme == "https" && !base.host.isNullOrBlank() && base.userInfo == null && base.query == null && base.fragment == null)
-                val url = base.buildUpon().appendPath("Items").appendPath(source.id).appendPath("Images").appendPath("Primary")
+                val url = base.buildUpon().appendPath("Items").appendPath(source.id).appendPath("Images").appendPath(if (source.logo) "Logo" else "Primary")
                     .appendQueryParameter("maxWidth", "512").appendQueryParameter("maxHeight", "512")
                     .apply { source.tag?.let { appendQueryParameter("tag", it) } }.build()
                 check(owner.meshSessionId != null) { "Reconnect this library with Bluefin Connect." }
@@ -183,7 +183,7 @@ fun ItemArtwork(item: LibraryItem, model: LibraryModel, modifier: Modifier) {
     LaunchedEffect(item.artworkSources, owner) {
         if (owner != null) bitmap = Artwork.fetch(model.core, owner, item.artworkSources)
     }
-    bitmap?.let { Image(it.asImageBitmap(), contentDescription = null, modifier = modifier, contentScale = ContentScale.Crop) }
+    bitmap?.let { Image(it.asImageBitmap(), contentDescription = null, modifier = modifier, contentScale = if (item.artworkSources.firstOrNull()?.logo == true) ContentScale.Fit else ContentScale.Crop) }
 }
 
 @Composable internal fun PublicChannelArtwork(channel: PublicLiveChannel, modifier: Modifier) {

@@ -305,7 +305,8 @@ open class MainActivity : ComponentActivity() {
             }
         }
     } else if (current != null) {
-        key(current.id) { PlaybackScreen(current, model, offline, queueIndex?.let { model.queue.drop(it).takeWhile { song -> song.audio } } ?: listOf(current)) { ended ->
+        key(current.id) { PlaybackScreen(current, model, offline, queueIndex?.let { model.queue.drop(it).takeWhile { song -> song.audio } } ?: listOf(current),
+            onEpisode = { episode -> queueIndex = null; offline = false; playing = episode }) { ended ->
             val next = queueIndex?.plus(1)
             if (ended && next != null && next < model.queue.size) { queueIndex = next; playing = model.queue[next] }
             else { playing = null; queueIndex = null }

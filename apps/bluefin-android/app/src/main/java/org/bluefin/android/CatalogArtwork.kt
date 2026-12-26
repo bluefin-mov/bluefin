@@ -2,7 +2,7 @@ package org.bluefin.android
 
 import org.json.JSONObject
 
-data class CatalogArtwork(val id: String, val tag: String? = null)
+data class CatalogArtwork(val id: String, val tag: String? = null, val logo: Boolean = false)
 fun catalogArtwork(value: JSONObject): List<CatalogArtwork> {
     val sources = mutableListOf<CatalogArtwork>()
     fun add(id: String?, tag: String?) {

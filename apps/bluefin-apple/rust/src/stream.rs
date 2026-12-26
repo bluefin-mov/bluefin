@@ -188,7 +188,9 @@ static STREAMS: OnceLock<Arc<Semaphore>> = OnceLock::new();
 fn proxies() -> &'static Mutex<HashMap<String, Proxy>> {
     PROXIES.get_or_init(Default::default)
 }
+mod cache;
 struct Session {
+    cache: Option<Arc<Mutex<cache::Cache>>>,
     origin: Url,
     prefix: String,
     auth: String,
@@ -424,6 +426,16 @@ pub(super) fn start_with_transport(
     auth: String,
     tunnel: Option<super::iroh_transport::Tunnel>,
 ) -> Result<(String, String)> {
+    start_media(remote, prefix, auth, tunnel, false, None)
+}
+pub(super) fn start_media(
+    remote: Url,
+    prefix: String,
+    auth: String,
+    tunnel: Option<super::iroh_transport::Tunnel>,
+    video: bool,
+    cache_root: Option<&str>,
+) -> Result<(String, String)> {
     let mut map = proxies().lock().map_err(|_| err("Proxy unavailable"))?;
     if map.len() >= 2 {
         return Err(err("Playback proxy limit reached"));
@@ -444,6 +456,11 @@ pub(super) fn start_with_transport(
         .map_err(|_| err("Loopback unavailable"))?;
     let local = format!("http://{address}/{id}");
     let mut state = Arc::new(Session {
+        cache: if video {
+            cache::Cache::open(cache_root)
+        } else {
+            None
+        },
         origin: remote.clone(),
         prefix,
         auth,
@@ -656,6 +673,19 @@ async fn transfer(
     if state.tunnel.is_none() {
         request = request.header("Authorization", &state.auth);
     }
+    let path = remote.path().to_ascii_lowercase();
+    let cache = state.cache.as_ref().filter(|_| {
+        !head
+            && !playlist_path
+            && [".mp4", ".mkv", ".ts", ".m4s"]
+                .iter()
+                .any(|ext| path.ends_with(ext))
+    });
+    let cached = cache.and_then(|c| c.lock().ok()?.lookup(id, range.as_deref()));
+    if let Some(hit) = cached {
+        *started = true;
+        return hit.send(socket).await;
+    }
     if let Some(r) = range {
         request = request.header("Range", r);
     }
@@ -728,9 +758,22 @@ async fn transfer(
         *started = true;
         write(socket, headers.as_bytes()).await?;
         if !head {
+            let mut fill = cache
+                .filter(|_| !playlist)
+                .and_then(|_| cache::Fill::new(id, &response));
             while let Some(chunk) = response.chunk().await.map_err(|_| err("Stream failed"))? {
                 for block in chunk.chunks(32768) {
                     write(socket, block).await?;
+                }
+                if let (Some(cache), Some(mut part)) = (cache, fill.take()) {
+                    let cache = Arc::clone(cache);
+                    fill = tokio::task::spawn_blocking(move || {
+                        cache.lock().ok()?.append(&mut part, &chunk)?;
+                        Some(part)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                 }
             }
         }

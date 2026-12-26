@@ -1,6 +1,8 @@
 import XCTest
 import AVFoundation
 #if os(tvOS)
+import UIKit
+import TVServices
 @testable import BluefinTV
 #else
 @testable import Bluefin
@@ -467,6 +469,60 @@ final class SectionRoutingTests: XCTestCase {
     }
 
     #if os(tvOS)
+    @MainActor func testTopShelfAcceptsPortraitArtworkWithoutStretching() throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 320)).image { context in
+            UIColor.yellow.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 200, height: 320))
+        }
+        let jpeg = try XCTUnwrap(TVTopShelfSync.widescreen(image))
+        let decoded = try XCTUnwrap(UIImage(data: jpeg))
+        XCTAssertEqual(decoded.size.width / decoded.size.height, 16.0 / 9.0, accuracy: 0.01)
+        XCTAssertLessThanOrEqual(jpeg.count, 128 * 1024)
+    }
+
+    #if BLUEFIN_SHELF_KEYCHAIN
+    @MainActor func testTopShelfStillsProduceNativeCardsWithActions() throws {
+        let card = TopShelfSnapshot.Card(id: "video", title: "Fixture", image: UUID(), playable: true)
+        var snapshot = TopShelfSnapshot(generation: UUID(), expires: .now.addingTimeInterval(3600), cards: [card])
+        let folder = try XCTUnwrap(snapshot.folder)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 160, height: 90)).image { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 160, height: 90))
+        }
+        let jpeg = try XCTUnwrap(TVTopShelfSync.widescreen(image))
+        try jpeg.write(to: folder.appendingPathComponent(card.image.uuidString + ".jpg"))
+        for clips in [false, true] {
+            snapshot.videoPreviews = clips
+            let content = try XCTUnwrap(snapshot.content())
+            XCTAssertEqual(content.style, .actions)
+            let item = try XCTUnwrap(content.items.first)
+            XCTAssertEqual(item.title, card.title)
+            XCTAssertEqual(item.contextTitle, "Recently added")
+            XCTAssertNil(item.previewVideoURL)
+            XCTAssertNotNil(item.playAction)
+            XCTAssertNotNil(item.displayAction)
+            let url = try XCTUnwrap(item.imageURL(for: .screenScale1x))
+            XCTAssertEqual(item.imageURL(for: .screenScale2x), url)
+            XCTAssertNotNil(UIImage(contentsOfFile: url.path))
+        }
+        snapshot.libraryIdentity = "library"
+        let play = try XCTUnwrap(snapshot.launchURL(for: card, play: true))
+        let updated = TopShelfSnapshot.Card(id: card.id, title: "Renamed", image: UUID(), playable: true)
+        var refreshed = TopShelfSnapshot(generation: UUID(), expires: snapshot.expires, cards: [updated],
+                                         libraryIdentity: snapshot.libraryIdentity)
+        XCTAssertEqual(refreshed.resolve(play), card.id)
+        XCTAssertEqual(refreshed.identifier(for: updated), snapshot.identifier(for: card))
+        refreshed.cards[0].playable = false
+        XCTAssertNil(refreshed.resolve(play))
+        refreshed.cards[0].playable = true
+        refreshed.libraryIdentity = "different"
+        XCTAssertNil(refreshed.resolve(play))
+        XCTAssertNil(TopShelfSnapshot(generation: UUID(), expires: .distantPast, cards: [card]).content())
+    }
+    #endif
+
     func testTopShelfOrdersByRelevanceAndKeepsOneEpisodePerSeries() {
         let ep = MediaItem(Id: "one", Type: "Episode", SeriesId: "show")
         let next = MediaItem(Id: "two", Type: "Episode", SeriesId: "show")

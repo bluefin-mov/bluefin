@@ -420,7 +420,7 @@ fn index(v: &Value, k: &str) -> Result<Option<i64>> {
 fn profile() -> Value {
     json!({"Name":"Bluefin Apple conservative SDR", "MaxStreamingBitrate":20000000,
     "DirectPlayProfiles":[{"Container":"mp4,m4v","Type":"Video","VideoCodec":"h264","AudioCodec":"aac,ac3,eac3"},{"Container":"mp3,aac,m4a,mp4,flac,wav,aiff","Type":"Audio","AudioCodec":"mp3,aac,flac,alac,pcm_s16le,pcm_s24le,pcm_s32le,pcm_s16be,pcm_s24be,pcm_s32be"}],
-    "TranscodingProfiles":[{"Container":"ts","Type":"Video","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac","MaxAudioChannels":"2","MinSegments":2,"BreakOnNonKeyFrames":false},{"Container":"ts","Type":"Audio","Protocol":"hls","AudioCodec":"aac","MaxAudioChannels":"2"}],
+    "TranscodingProfiles":[{"Container":"ts","Type":"Video","Protocol":"hls","VideoCodec":"h264","AudioCodec":"aac","MaxAudioChannels":"2","MinSegments":1,"BreakOnNonKeyFrames":false},{"Container":"ts","Type":"Audio","Protocol":"hls","AudioCodec":"aac","MaxAudioChannels":"2"}],
     "CodecProfiles":[{"Type":"Video","Codec":"h264","Conditions":[{"Condition":"EqualsAny","Property":"VideoProfile","Value":"high|main|baseline|constrained baseline","IsRequired":true},{"Condition":"LessThanEqual","Property":"VideoLevel","Value":"41","IsRequired":true},{"Condition":"EqualsAny","Property":"VideoRangeType","Value":"SDR","IsRequired":true},{"Condition":"LessThanEqual","Property":"VideoBitDepth","Value":"8","IsRequired":true},{"Condition":"LessThanEqual","Property":"Width","Value":"1920","IsRequired":true},{"Condition":"LessThanEqual","Property":"Height","Value":"1080","IsRequired":true}]}]})
 }
 fn playback_bitrate(v: &Value) -> Result<u64> {
@@ -434,7 +434,7 @@ fn playback_bitrate(v: &Value) -> Result<u64> {
         "automatic" => match v["networkClass"].as_str() {
             Some("constrained") => Ok(640_000),
             Some("cellular") => Ok(900_000),
-            _ => Ok(80_000_000),
+            _ => Ok(200_000_000),
         },
         "original" => Ok(200_000_000),
         "balanced" => Ok(12_000_000),
@@ -492,6 +492,39 @@ fn playback_url(base: &Url, raw: &str) -> Result<Url> {
     }
     Ok(u)
 }
+fn direct_video_allowed(v: &Value, audio: Option<i64>, subtitle: Option<i64>) -> bool {
+    v["compatibilityPlayback"] != true
+        && audio.is_none_or(|i| i < 0)
+        && subtitle.is_none_or(|i| i < 0)
+}
+
+// A server may offer several versions of a movie. Rank only truly playable
+// files ahead of converted versions. Never substitute a different edition
+// when the caller pinned a source or selected source-specific tracks.
+fn native_video_source(
+    source: &Value,
+    capabilities: &client_platform::VideoCapabilities,
+    bitrate: u64,
+) -> bool {
+    let container = source["Container"].as_str();
+    source["SupportsDirectPlay"] == true
+        && source["Bitrate"].as_u64().is_none_or(|n| n <= bitrate)
+        && (bitrate >= 80_000_000 || source["Bitrate"].as_u64().is_some_and(|n| n > 0))
+        && (matches!(container, Some("mp4" | "m4v"))
+            || (container == Some("mkv")
+                && match capabilities {
+                    client_platform::VideoCapabilities::Apple(c) => c.matroska,
+                    client_platform::VideoCapabilities::Android(_) => true,
+                }))
+        && source["MediaStreams"].as_array().is_some_and(|tracks| {
+            tracks.iter().any(|s| capabilities.accepts(s))
+                && tracks
+                    .iter()
+                    .filter(|s| s["Type"] == "Audio")
+                    .all(|s| s["IsExternal"] != true && capabilities.accepts_audio(s))
+        })
+}
+
 fn playback(api: &Api<'_>) -> Result<Value> {
     let v = api.v;
     let item = text(v, "itemId")?;
@@ -507,7 +540,7 @@ fn playback(api: &Api<'_>) -> Result<Value> {
     } else {
         ticks
     };
-    let b = json!({"UserId":user,"MediaSourceId":selected_source(v)?,"MaxStreamingBitrate":bitrate,"StartTimeTicks":server_start_ticks,"AudioStreamIndex":audio,"SubtitleStreamIndex":subtitle,"IsPlayback":true,"AutoOpenLiveStream":true,"EnableDirectPlay":audio.is_none_or(|index| index < 0) && subtitle.is_none_or(|index| index < 0),"EnableDirectStream":false,"EnableTranscoding":true,"DeviceProfile":device_profile});
+    let b = json!({"UserId":user,"MediaSourceId":selected_source(v)?,"MaxStreamingBitrate":bitrate,"StartTimeTicks":server_start_ticks,"AudioStreamIndex":audio,"SubtitleStreamIndex":subtitle,"IsPlayback":true,"AutoOpenLiveStream":true,"EnableDirectPlay":direct_video_allowed(v,audio,subtitle),"AllowVideoStreamCopy":true,"AllowAudioStreamCopy":true,"EnableDirectStream":false,"EnableTranscoding":true,"DeviceProfile":device_profile});
     let info = api.post(&["Items", item, "PlaybackInfo"], b)?;
     let result = plan_playback(api, &info);
     if let Err(error) = &result {
@@ -578,6 +611,11 @@ fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
         .collect::<Vec<_>>();
     if is_audio {
         sources.sort_by_key(|source| !client_platform::audio(v, source).unwrap_or(false));
+    } else if selected_source.is_none()
+        && direct_video_allowed(v, audio, subtitle)
+        && !sources.iter().any(|s| s["LiveStreamId"].is_string())
+    {
+        sources.sort_by_key(|source| !native_video_source(source, &capabilities, bitrate));
     }
     for source in sources {
         let id = source["Id"]
@@ -588,20 +626,8 @@ fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
         }
         let transcode = source["TranscodingUrl"].as_str();
         let streams = source["MediaStreams"].as_array();
-        let direct = source["SupportsDirectPlay"] == true
-            && audio.is_none_or(|index| index < 0)
-            && source["Bitrate"]
-                .as_u64()
-                .is_none_or(|value| value <= bitrate)
-            && (bitrate >= 80_000_000 || source["Bitrate"].as_u64().is_some_and(|rate| rate > 0))
-            && matches!(source["Container"].as_str(), Some("mp4" | "m4v"))
-            && streams.is_some_and(|s| {
-                s.iter().any(|s| capabilities.accepts(s))
-                    && s.iter()
-                        .filter(|s| s["Type"] == "Audio")
-                        .all(|s| capabilities.accepts_audio(s))
-            })
-            && subtitle.unwrap_or(-1) == -1;
+        let direct = direct_video_allowed(v, audio, subtitle)
+            && native_video_source(source, &capabilities, bitrate);
         let audio_direct =
             is_audio && client_platform::audio(v, source)? && audio.is_none_or(|index| index < 0);
         let (mut url, uses_transcode) = if is_audio {
@@ -623,7 +649,12 @@ fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
                 continue; // No validated audio plan; do not create a second universal session.
             }
         } else if direct {
-            let mut u = api.url(&["Videos", item, "stream.mp4"])?;
+            let file = if source["Container"] == "mkv" {
+                "stream.mkv"
+            } else {
+                "stream.mp4"
+            };
+            let mut u = api.url(&["Videos", item, file])?;
             u.query_pairs_mut()
                 .append_pair("Static", "true")
                 .append_pair("MediaSourceId", id);
@@ -658,14 +689,37 @@ fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
         } else {
             0
         };
-        let (proxy_id, local_url) = stream::start_with_transport(
+        let (proxy_id, local_url) = stream::start_media(
             url.clone(),
             prefix,
             api.auth(true)?,
             iroh_transport::Tunnel::from_request(api)?,
+            !is_audio && !source["LiveStreamId"].is_string() && source["IsInfiniteStream"] != true &&
+                (direct || hls) && v["networkClass"] != "constrained",
+            v["cacheRoot"].as_str(),
         )?;
         let mut result = json!({"playbackInfo":info,"source":source,"url":local_url,"remoteUrl":url.as_str(),"headers":{},"proxyId":proxy_id,"playSessionId":info["PlaySessionId"],"mediaSourceId":id,"startTicks":ticks,"startOffsetTicks":offset,"playMethod":if uses_transcode {"Transcode"} else {"DirectPlay"},"audioStreamIndex":audio,"subtitleStreamIndex":subtitle});
-        result["nativeProbeRequired"] = json!(
+        // Pass only a display name to the UI, never a path or authenticated URI.
+        if let Some(name) = source["Path"]
+            .as_str()
+            .filter(|p| !p.contains("://") && !p.contains(['?', '#']))
+            .and_then(|p| p.rsplit(['/', '\\']).next())
+            .filter(|n| !n.is_empty() && n.len() <= 512)
+        {
+            result["fileName"] = json!(name);
+        }
+        if uses_transcode {
+            if let Some((_, reasons)) = url
+                .query_pairs()
+                .find(|(k, _)| k.eq_ignore_ascii_case("TranscodeReasons"))
+            {
+                result["conversionReasons"] = json!(reasons);
+            }
+        }
+        let remux = direct && !is_audio && source["Container"] == "mkv"
+            && matches!(capabilities, client_platform::VideoCapabilities::Apple(_));
+        result["localRemux"] = json!(remux);
+        result["nativeProbeRequired"] = json!(remux ||
             !uses_transcode
                 && !is_audio
                 && streams.is_some_and(|ss| ss
@@ -686,6 +740,7 @@ fn plan_playback(api: &Api<'_>, info: &Value) -> Result<Value> {
 }
 /// JSON interface, also useful for non-FFI hosts. Synchronous and bounded.
 pub fn call(v: &Value) -> Result<Value> {
+    bluefin_mesh_connect::native::prefer_hybrid_https();
     let op = text(v, "operation")?;
     if op == "connectedLibraryDevice" {
         return connected_library_device::call(v);
@@ -1044,7 +1099,11 @@ pub fn call(v: &Value) -> Result<Value> {
     }
     if matches!(
         op,
-        "downloadStart" | "downloads" | "downloadCancel" | "downloadRemove" | "downloadRemoveLinked"
+        "downloadStart"
+            | "downloads"
+            | "downloadCancel"
+            | "downloadRemove"
+            | "downloadRemoveLinked"
     ) {
         return offline::call(v, op);
     }
@@ -1337,7 +1396,14 @@ pub fn call(v: &Value) -> Result<Value> {
         "item" => api
             .get(
                 &["Users", text(v, "userId")?, "Items", text(v, "itemId")?],
-                vec![("fields", premium::FIELDS.into())],
+                vec![(
+                    "fields",
+                    if v["playerDetails"] == true {
+                        format!("{},People", premium::FIELDS)
+                    } else {
+                        premium::FIELDS.into()
+                    },
+                )],
             )
             .map(|x| premium::project(&x)),
         "favorite" => {

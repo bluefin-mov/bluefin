@@ -145,6 +145,14 @@ pub(super) fn call(api: &Api<'_>, operation: &str) -> Result<Value> {
                 ("Limit", limit.to_string()),
             ];
             let (path, expected) = if operation == "seriesEpisodes" {
+                // The player needs at most the current and following episode on open.
+                // Never load an entire long-running show to find the next item.
+                if value["playerPage"] == true {
+                    query[1].1 = "Overview,PrimaryImageAspectRatio".into();
+                    if value.get("startItemId").is_some() {
+                        query.push(("StartItemId", identifier(value, "startItemId")?.into()));
+                    }
+                }
                 if value.get("seasonId").is_some_and(|id| !id.is_null()) {
                     query.push(("SeasonId", identifier(value, "seasonId")?.into()));
                 }

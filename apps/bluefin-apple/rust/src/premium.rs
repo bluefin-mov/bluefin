@@ -117,6 +117,10 @@ pub(super) fn project(v: &Value) -> Value {
         out["ProviderIds"] = catalog_library::provider_ids(&v["ProviderIds"]);
     }
     for (key, fields) in [
+        (
+            "People",
+            &["Id", "Name", "Role", "Type", "PrimaryImageTag"][..],
+        ),
         ("Chapters", &["Name", "StartPositionTicks", "ImageTag"][..]),
         (
             "MediaStreams",

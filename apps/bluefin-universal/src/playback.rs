@@ -159,10 +159,11 @@ fn profile(platform: Platform) -> Value {
         Platform::Native => "aac,mp3,opus,vorbis,flac,alac,pcm_s16le,ac3,eac3",
         Platform::Browser => "aac,mp3,opus,vorbis,flac,pcm_s16le",
     };
-    json!({"Name":"Bluefin Universal", "MaxStreamingBitrate":40000000,
+    let ceiling = if matches!(platform, Platform::Native) { 160_000_000 } else { 40_000_000 };
+    json!({"Name":"Bluefin Universal", "MaxStreamingBitrate":ceiling,
         "DirectPlayProfiles":[{"Container": if matches!(platform,Platform::Native) {"mp4,m4v,mkv,webm,ts"}else{"mp4,m4v,webm"},"Type":"Video","VideoCodec":video,"AudioCodec":audio},
           {"Container":"mp3,aac,m4a,flac,wav,ogg,opus,webm","Type":"Audio","AudioCodec":audio}],
-        "TranscodingProfiles":[{"Container":"ts","Type":"Video","VideoCodec":"h264","AudioCodec":"aac","Protocol":"hls","Context":"Streaming","MinSegments":2,"BreakOnNonKeyFrames":false},
+        "TranscodingProfiles":[{"Container":"ts","Type":"Video","VideoCodec":"h264","AudioCodec":"aac","Protocol":"hls","Context":"Streaming","MinSegments":1,"BreakOnNonKeyFrames":false},
           {"Container":"aac","Type":"Audio","AudioCodec":"aac","Protocol":"hls","Context":"Streaming"}],
         "SubtitleProfiles":[{"Format":"srt","Method":"Encode"},{"Format":"ass","Method":"Encode"},{"Format":"subrip","Method":"Encode"},{"Format":"pgssub","Method":"Encode"}]})
 }
@@ -240,7 +241,7 @@ fn browser_profile() -> Value {
             .unwrap_or(false);
     let transcode = if hls {
         json!([
-            {"Container":"ts","Type":"Video","VideoCodec":"h264","AudioCodec":"aac","Protocol":"hls","Context":"Streaming","MinSegments":2,"BreakOnNonKeyFrames":false},
+            {"Container":"ts","Type":"Video","VideoCodec":"h264","AudioCodec":"aac","Protocol":"hls","Context":"Streaming","MinSegments":1,"BreakOnNonKeyFrames":false},
             {"Container":"aac","Type":"Audio","AudioCodec":"aac","Protocol":"hls","Context":"Streaming"}
         ])
     } else {
@@ -253,7 +254,12 @@ fn browser_profile() -> Value {
 // Leave room for transport-stream packets, keyframe peaks and library traffic.
 // A browser's Wi-Fi/downlink estimate says nothing about the paired route.
 fn relay_budget(sample_bps: Option<u64>) -> u64 {
-    (sample_bps.unwrap_or(250_000).saturating_mul(3) / 5).clamp(135_000, 40_000_000)
+    // A cold connection has no sample, which is different from a measured
+    // slow route. Avoid negotiating an entire movie at the minimum tier.
+    match sample_bps {
+        None => 4_000_000,
+        Some(rate) => (rate.saturating_mul(3) / 5).clamp(135_000, 40_000_000),
+    }
 }
 
 fn relay_profile(profile: &mut Value, audio: bool, budget: u64) {
@@ -332,7 +338,9 @@ pub async fn negotiate(
         let rate = crate::mesh::payload_rate(&session.token);
         #[cfg(not(target_arch = "wasm32"))]
         let rate = None;
-        relay_profile(&mut device, item.kind == "Audio", relay_budget(rate));
+        let audio = item.kind == "Audio";
+        let budget = if audio && rate.is_none() { 150_000 } else { relay_budget(rate) };
+        relay_profile(&mut device, audio, budget);
     }
     let budget = device["MaxStreamingBitrate"].as_u64().unwrap_or(40_000_000);
     let mut request = json!({
@@ -345,9 +353,11 @@ pub async fn negotiate(
     if selection.audio.is_some() || selection.subtitle.is_some() {
         request["MediaSourceId"] = json!(item.id.simple().to_string());
     }
-    if relay && item.kind != "Audio" {
-        request["AllowVideoStreamCopy"] = json!(false);
-        request["AllowAudioStreamCopy"] = json!(false);
+    if matches!(item.kind.as_str(), "Movie" | "Episode" | "Video") {
+        // The server can preserve compatible video when only the audio
+        // needs conversion. A measured relay budget still takes priority.
+        request["AllowVideoStreamCopy"] = json!(!relay);
+        request["AllowAudioStreamCopy"] = json!(!relay);
     }
     let info = protocol::request(
         &session.base,
@@ -365,9 +375,7 @@ pub async fn negotiate(
         && selection.audio.is_none() && selection.subtitle.is_none()
         && let Some(sources) = info["MediaSources"].as_array()
         && info["BluefinReadOnly"] != true
-        && let Some(source) = sources.iter().find(|s| {
-            s["SupportsDirectPlay"] == true || s["TranscodingUrl"].is_string()
-        })
+        && let Some(source) = preferred_source(sources, &item, selection)
         && source["LiveStreamId"].is_null()
         && let Some(streams) = source["MediaStreams"].as_array().filter(|t| t.len() <= 256)
     {
@@ -425,6 +433,20 @@ pub async fn negotiate(
         }
     }
 }
+// Keep explicit tracks on their negotiated edition, and live sources in
+// server order. Use the same choice for track preferences and for playback.
+fn preferred_source<'a>(sources: &'a [Value], item: &Item, selection: Selection) -> Option<&'a Value> {
+    let force = selection.audio.is_some() || selection.subtitle.is_some_and(|n| n >= 0);
+    if selection.audio.is_none() && selection.subtitle.is_none()
+        && matches!(item.kind.as_str(), "Movie" | "Episode" | "Video")
+        && let Some(original) = sources.iter().find(|s| s["SupportsDirectPlay"] == true
+            && s["LiveStreamId"].is_null() && id(s, "Id").is_ok())
+    {
+        return Some(original);
+    }
+    sources.iter().find(|s| (!force && s["SupportsDirectPlay"] == true) || s["TranscodingUrl"].is_string())
+}
+
 pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -> Result<Plan> {
     if info.get("ErrorCode").is_some_and(|v| !v.is_null()) {
         return Err("Server could not prepare playback".into());
@@ -434,9 +456,7 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         .as_array()
         .filter(|s| s.len() <= 32)
         .ok_or("Missing or excessive media sources")?;
-    let source = sources
-        .iter()
-        .find(|s| s["SupportsDirectPlay"] == true || s["TranscodingUrl"].is_string())
+    let source = preferred_source(sources, &item, selection)
         .ok_or("No negotiated playable source")?;
     let media_source = id(source, "Id")?;
     let mut item = item;
@@ -805,6 +825,24 @@ impl QueueRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_unknown_route_is_distinct_from_a_measured_slow_route() {
+        assert_eq!(relay_budget(None), 4_000_000);
+        assert_eq!(relay_budget(Some(250_000)), 150_000);
+        assert_eq!(relay_budget(Some(20_000_000)), 12_000_000);
+        assert_eq!(relay_budget(Some(u64::MAX)), 40_000_000);
+    }
+
+    #[test]
+    fn prefer_native_video_without_overriding_a_track_or_a_live_order() {
+        let mut item = Item {kind:"Episode".into(), ..Default::default()};
+        let sources = [json!({"Id":"edition", "TranscodingUrl":"/converted"}), json!({"Id":"native","SupportsDirectPlay":true})];
+        assert_eq!(preferred_source(&sources,&item,Selection::default()).unwrap()["Id"],"native");
+        let with_track = Selection { audio:Some(2),..Default::default() };
+        assert_eq!(preferred_source(&sources,&item,with_track).unwrap()["Id"],"edition");
+        item.kind="TvChannel".into();
+        assert_eq!(preferred_source(&sources,&item,Selection::default()).unwrap()["Id"],"edition");
+    }
     #[test]
     fn negotiated_transcodes_pin_both_server_uuid_spellings_to_one_item() {
         let id = uuid::Uuid::from_u128(42);

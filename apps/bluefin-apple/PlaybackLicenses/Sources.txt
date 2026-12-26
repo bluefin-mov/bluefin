@@ -1,0 +1,13 @@
+Apple video playback
+
+Bluefin uses unmodified AetherEngine under LGPL v3 with the upstream Apple Store / DRM exception. The original terms and notices are included in this folder.
+https://github.com/RadicalMuffinMan/AetherEngine/tree/22179bb90bb688c704a1a4c72c2eadb893779785
+
+FFmpegBuild 3.19.3 provides the dynamic FFmpeg and libzvbi libraries under LGPL v2.1 or later. This folder also includes the notices for dav1d, zimg and the MIT-licensed part of libzvbi.
+https://github.com/superuser404notfound/FFmpegBuild/tree/719c466b737f227b491a3a2c63083dbac1969336
+
+LibDovi 2.2.0 and its implementation of dolby_vision use the MIT license.
+https://github.com/superuser404notfound/LibDovi/tree/caff700968700467c089a3f38c8b4180620518b5
+
+The application source and build instructions permit rebuilding with a modified package by changing the package reference in apps/bluefin-apple/project.yml and regenerating the project with XcodeGen.
+https://github.com/bluefin-mov/bluefin

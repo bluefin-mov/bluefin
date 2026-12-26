@@ -195,3 +195,56 @@ test('paired VOD uses page-owned HLS with Managed Media Source and retains nativ
   assert.match(s.video.src,/^\/media\//);
   await s.binding.stopMedia(next);
 });
+
+function recoveringPlayer(){
+  const s=setup(),actions=[],callbacks={},timers={};
+  s.context.setInterval=(f,ms)=>{timers[ms]=f;return ms;};
+  s.context.clearInterval=id=>delete timers[id];
+  s.video.canPlayType=()=>'';
+  s.context.Hls=class {
+    static isSupported(){return true;}
+    static Events={ERROR:'error',FRAG_CHANGED:'change'};
+    levels=[{}];
+    on(name,f){callbacks[name]=f;}
+    attachMedia(){} destroy(){} loadSource(){}
+    recoverMediaError(){actions.push('repair');}
+    startLoad(position){actions.push(position);}
+  };
+  const start=()=>s.binding.startMedia('https://server.example/','',
+    JSON.stringify({hls:true,selection:{position:3},offset:0}),false);
+  return {...s,start,actions,timers,fatal:(type,code)=>callbacks.error(null,{type,fatal:true,response:{code}})};
+}
+
+test('recover at the current position once and ignore retired HLS callbacks',async()=>{
+  const s=recoveringPlayer(),owner=await s.start();
+  s.video.onloadedmetadata();s.video.currentTime=18;
+  s.fatal('networkError',503);s.fatal('mediaError');
+  s.video.onloadedmetadata();
+  assert.equal(s.video.currentTime,18);
+  assert.deepEqual(s.actions,[18,'repair']);
+  assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,false);
+  s.fatal('mediaError');
+  assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,true);
+  await s.binding.stopMedia(owner);
+  assert.equal(s.timers[1000],undefined);
+  s.fatal('networkError',503);
+  assert.deepEqual(s.actions,[18,'repair']);
+});
+
+test('never retry denied HLS access or nudge a paused or seeking player',async()=>{
+  const s=recoveringPlayer(),owner=await s.start();
+  s.video.readyState=2;s.video.paused=true;
+  const wait=()=>{for(let i=0;i<15;i++)s.timers[1000]();};
+  wait();s.video.paused=false;s.video.seeking=true;wait();
+  assert.deepEqual(s.actions,[]);
+  s.fatal('networkError',403);
+  assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,true);
+  assert.deepEqual(s.actions,[]);
+  await s.binding.stopMedia(owner);
+  const next=await s.start();
+  s.video.seeking=false;wait();
+  assert.equal(s.actions.length,1);
+  wait();
+  assert.equal(JSON.parse(s.binding.sampleMedia(next)).failed,true);
+  await s.binding.stopMedia(next);
+});

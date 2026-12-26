@@ -265,7 +265,7 @@ fn automatic_playback_accounts_for_the_current_interface() {
     for (network, quality, expected) in [
         ("cellular", "automatic", 900_000),
         ("constrained", "automatic", 640_000),
-        ("wifi", "automatic", 80_000_000),
+        ("wifi", "automatic", 200_000_000),
         ("cellular", "original", 200_000_000),
         ("constrained", "balanced", 12_000_000),
         ("cellular", "dataSaver", 3_000_000),
@@ -279,7 +279,7 @@ fn automatic_playback_accounts_for_the_current_interface() {
 fn premium_playback_source_and_quality_reach_the_planner() {
     let _guard = stream::tests::SERIAL.lock().unwrap();
     for (quality, expected) in [
-        ("automatic", 80_000_000u64),
+        ("automatic", 200_000_000u64),
         ("original", 200_000_000),
         ("balanced", 12_000_000),
         ("dataSaver", 3_000_000),
@@ -1067,4 +1067,45 @@ fn recording_checks_the_program_and_posts_only_its_timer() {
     request["server"] = json!(server);
     assert!(call(&request).unwrap_err().contains("schedule changed"));
     worker.join().unwrap();
+}
+
+#[test]
+fn video_prioritizes_playable_versions_but_respects_track_and_source_choices() {
+    let _guard = stream::tests::SERIAL.lock().unwrap();
+    let mut request = json!({"operation":"playback","server":"https://example.com","token":"token","deviceId":"fixture",
+        "userId":"u","itemId":"i","mediaType":"Video","startTicks":123});
+    let mut info = json!({"PlaySessionId":"p","MediaSources":[
+        {"Id":"converted","TranscodingUrl":"Videos/i/master.m3u8?TranscodeReasons=AudioCodecNotSupported"},
+        {"Id":"native","Path":"/fixture/library/movie.mp4","Container":"mp4","SupportsDirectPlay":true,
+         "MediaStreams":[{"Type":"Video","Codec":"h264","Level":41,"BitDepth":8,"Width":1920,"Height":1080,
+            "VideoRangeType":"SDR","Profile":"High"},{"Type":"Audio","Channels":2,"Codec":"aac"}]}
+    ]});
+    let check = |request:&Value,info:&Value, expected:&str| {
+        let plan = plan_playback(&Api::new(request).unwrap(), info).unwrap();
+        stream::stop(plan["proxyId"].as_str().unwrap()).unwrap();
+        assert_eq!(plan["mediaSourceId"],expected);
+        if expected == "converted" { assert_eq!(plan["conversionReasons"],"AudioCodecNotSupported"); }
+        plan
+    };
+    assert_eq!(check(&request,&info,"native")["fileName"],"movie.mp4");
+    request["mediaSourceId"]=json!("converted");
+    check(&request,&info,"converted");
+    request["mediaSourceId"]=Value::Null;
+    request["compatibilityPlayback"]=json!(true);
+    check(&request,&info,"converted");
+    request["compatibilityPlayback"]=json!(false);
+    request["subtitleStreamIndex"]=json!(1);
+    check(&request,&info,"converted");
+    request["subtitleStreamIndex"]=json!(-1);
+    info["MediaSources"][1]["Container"]=json!("mkv");
+    check(&request,&info,"converted");
+    request["videoCapabilities"]=json!({"schemaVersion":1,"nativeProbeSupported":true,"localMatroska":true});
+    let remux = check(&request,&info,"native");
+    assert_eq!(remux["localRemux"],true);
+    assert_eq!(remux["nativeProbeRequired"],true);
+    request["clientPlatform"]=json!("android");
+    request["androidCapabilities"]=json!({"schemaVersion":1,"decoderMimeTypes":["video/avc","audio/mp4a-latm"],"nativeProbeSupported":false,"hdrQualified":false,"passthroughQualified":false});
+    assert!(check(&request,&info,"native")["remoteUrl"].as_str().unwrap().contains("stream.mkv"));
+    info["MediaSources"][1]["MediaStreams"][1]["IsExternal"]=json!(true);
+    check(&request,&info,"converted");
 }

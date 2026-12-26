@@ -5,6 +5,7 @@ name: BluefinShelf
 targets:
   BluefinTV:
     dependencies:REPLACE:
+      - package: AetherEngine
       - target: BluefinTopShelf
         embed: true
     settings:

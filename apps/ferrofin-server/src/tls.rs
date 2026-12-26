@@ -196,7 +196,14 @@ pub fn load_certificate(
         .map(|certificate| rustls::pki_types::CertificateDer::from(certificate.as_der().to_vec()))
         .collect();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(chain.key().as_der().to_vec().into());
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // Public HTTPS also accepts older browsers. Prefer the hybrid group
+    // explicitly, independent of upstream defaults. Connect uses its separate
+    // pinned, hybrid-only inner session in mesh-connect.
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .sort_by_key(|group| group.name() != rustls::NamedGroup::X25519MLKEM768);
+    let provider = Arc::new(provider);
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| CertificateError::Rejected(e.to_string()))?
@@ -762,6 +769,14 @@ mod tests {
                 .expect("handshake");
             let (_, session) = tls.get_ref();
             assert_eq!(session.alpn_protocol(), Some(&b"http/1.1"[..]));
+            assert_eq!(
+                session.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(
+                session.negotiated_key_exchange_group().map(|g| g.name()),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
             assert_eq!(
                 session.peer_certificates().map(|chain| chain[0].to_vec()),
                 Some(certificate.der.clone())

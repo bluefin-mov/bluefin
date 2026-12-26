@@ -23,6 +23,7 @@ pub mod peer_media;
 #[cfg(feature = "native-account")]
 pub mod peer_storage;
 mod tls;
+pub use tls::prefer_hybrid_https;
 pub use identity::verify_signature as verify_device_signature;
 pub use identity::{DeviceIdentity, verify_signature};
 

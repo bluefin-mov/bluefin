@@ -13,7 +13,8 @@ targets:
       base:
         CODE_SIGN_ENTITLEMENTS: PersonalTeam.entitlements
   BluefinTV:
-    dependencies:REPLACE: []
+    dependencies:REPLACE:
+      - package: AetherEngine
     settings:
       base:
         CODE_SIGN_ENTITLEMENTS: PersonalTeam.entitlements

@@ -7,6 +7,7 @@ pub(super) struct Capabilities {
     hevc: bool,
     av1: bool,
     probe: bool,
+    pub(super) matroska: bool,
     width: u64,
     height: u64,
 }
@@ -42,6 +43,7 @@ impl Capabilities {
             hevc: flag("hevcHardwareDecode")?,
             av1: flag("av1HardwareDecode")?,
             probe: flag("nativeProbeSupported")?,
+            matroska: flag("nativeProbeSupported")? && flag("localMatroska")?,
             width: dimension("maximumWidth", 1920, 7680)?,
             height: dimension("maximumHeight", 1080, 4320)?,
         })
@@ -115,6 +117,9 @@ impl Capabilities {
         let mut value = super::profile();
         if !self.probe {
             return value;
+        }
+        if self.matroska {
+            value["DirectPlayProfiles"][0]["Container"] = json!("mp4,m4v,mkv");
         }
         value["Name"] = json!("Bluefin native asset-probed playback");
         let mut codecs = vec!["h264"];

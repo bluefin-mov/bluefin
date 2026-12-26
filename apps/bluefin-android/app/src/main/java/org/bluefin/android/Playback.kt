@@ -1,5 +1,6 @@
 package org.bluefin.android
 
+import android.content.Context
 import android.media.MediaCodecList
 import android.net.Uri
 import androidx.annotation.OptIn
@@ -7,6 +8,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -46,7 +54,7 @@ fun decoderObservations(): JSONObject {
 
 @OptIn(UnstableApi::class)
 @Composable
-fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = false, audioQueue: List<LibraryItem> = listOf(item), freeLibrary: FreeLibraryPlayback? = null, publicChannel: PublicLivePlayback? = null, onFinished: (Boolean) -> Unit) {
+fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = false, audioQueue: List<LibraryItem> = listOf(item), freeLibrary: FreeLibraryPlayback? = null, publicChannel: PublicLivePlayback? = null, onEpisode: ((LibraryItem) -> Unit)? = null, onFinished: (Boolean) -> Unit) {
     if (freeLibrary?.audio == true) {
         FreeLibraryAudioScreen(freeLibrary, model) { onFinished(false) }
         return
@@ -66,8 +74,12 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
     val preview = remember(item.id, freeLibrary?.key) { model.demo && freeLibrary == null }
     val publicLive = publicChannel != null
 
+    val library = !preview && !offline && !publicLive && freeLibrary == null && owner != null
+    val guide = remember(item.id,owner) { PlayerGuide() }
     val player = remember(item.id) {
-        ExoPlayer.Builder(context).setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context)))
+        ExoPlayer.Builder(context)
+            .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 45_000, 800, 2_500).build())
+            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context)))
             .build().apply {
                 setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(if (item.audio) C.AUDIO_CONTENT_TYPE_MUSIC else C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
                 setHandleAudioBecomingNoisy(true)
@@ -120,6 +132,15 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             session.release(); player.release()
             // If the coroutine never started, there can be no captured plan.
             if (!readerStarted) foregroundVideoReaders.finished(lease)
+        }
+    }
+    LaunchedEffect(guide.plan, owner) {
+        if (!library || guide.plan == null || owner == null || item.type == "TvChannel") return@LaunchedEffect
+        // Ancillary reads must not block the play request or create a second decoder.
+        runCatching { guide.cues = cues(item,model.core.callOwned(owner,"mediaSegments",JSONObject().put("itemId",item.id))) }
+        if (item.type == "Episode" && item.seriesId != null) runCatching {
+            val query = JSONObject().put("seriesId",item.seriesId).put("playerPage",true).put("limit",2).put("startItemId",item.id)
+            guide.next = following(item,model.core.callOwned(owner,"seriesEpisodes",query).items())
         }
     }
     LaunchedEffect(item.id) {
@@ -209,9 +230,13 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 currentCoroutineContext().ensureActive()
                 checkAdmission()
                 status = p.optString("playMethod", "Playing")
+                guide.plan = p
             }
+            var stalledAt = 0L
+            var retry = false
+            var lastProgress = android.os.SystemClock.elapsedRealtime()
             while (!exit) {
-                val completed = withTimeoutOrNull(1000) {
+                val completed = withTimeoutOrNull(400) {
                     select {
                         finished.onAwait { true }
                         failed.onAwait { throw it }
@@ -219,8 +244,22 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 }
                 if (completed == null && !exit) {
                     checkAdmission()
-                    position = player.currentPosition.coerceAtLeast(0)
-                    if (!preview && !publicLive && freeLibrary == null && position % 10000 < 1000) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val current = player.currentPosition.coerceAtLeast(0)
+                    if (current != position || !player.playWhenReady || player.playbackState != Player.STATE_BUFFERING) {
+                        stalledAt = 0L
+                    } else if (stalledAt == 0L) stalledAt = now
+                    else if (now - stalledAt >= 12_000) {
+                        check(!retry) { "The stream isn’t responding. Check the connection and try again." }
+                        retry = true
+                        stalledAt = now
+                        player.stop()
+                        player.seekTo(current)
+                        player.prepare()
+                    }
+                    position = current
+                    if (library && now - lastProgress >= 10_000) {
+                        lastProgress = now
                         runCatching { model.core.callOwned(owner, "progress", fields().put("isPaused", !player.isPlaying)) }
                     }
                 }
@@ -254,27 +293,68 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             closing = false
             finished.await()
         }
-        onFinished(ended)
+        val requested = guide.pending ?: guide.next?.takeIf {
+            ended && context.getSharedPreferences("bluefin.video", Context.MODE_PRIVATE).getBoolean("autoplayNext",true)
+        }
+        if (library && !disposed && model.core.account == owner && onEpisode != null &&
+            requested != null && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) onEpisode(requested)
+        else onFinished(ended)
     }
     androidx.activity.compose.BackHandler { requestExit() }
-    Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(item.name, style = MaterialTheme.typography.headlineSmall)
-        Text(status)
+    val offset = (guide.plan?.optLong("startOffsetTicks") ?: 0) / 10000
+    val marker = guide.cues.firstOrNull { position + offset in it.start until it.end &&
+        (player.duration <= 0 || it.end <= player.duration + offset) }
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(
             factory = { context ->
                 PlayerView(context).apply {
                     applyBluefinPlayerColors()
                     this.player = player
                     useController = true
-                    controllerShowTimeoutMs = 5000
+                    controllerShowTimeoutMs = 4500
                     controllerHideOnTouch = true
+                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { guide.showing = it == android.view.View.VISIBLE })
                     requestFocus()
                 }
             },
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            update = { it.player = player; it.applyBluefinPlayerColors() }
+            modifier = Modifier.fillMaxSize(),
+            update = {
+                it.player = player
+                it.resizeMode = if (guide.zoom) androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                    else androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+                it.setShowSubtitleButton(true)
+                it.applyBluefinPlayerColors()
+            }
         )
-        Button(onClick = { requestExit() }, enabled = !closing) { Text(if (closing) "Closing…" else "Back to library") }
+        if (guide.showing || closing || failed.isCompleted || player.mediaItemCount == 0) {
+            Column(Modifier.align(Alignment.TopStart).fillMaxWidth().background(Color.Black.copy(alpha=0.64f)).padding(14.dp)) {
+                Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                    if (library) ItemArtwork(item.copy(artworkSources = listOf(CatalogArtwork(item.seriesId ?: item.id, logo=true))),
+                        model,Modifier.widthIn(max=132.dp).heightIn(max=54.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(item.name, color=Color.White, style=MaterialTheme.typography.titleMedium, maxLines=2)
+                        if (!library || guide.plan == null || failed.isCompleted || closing || player.mediaItemCount == 0) Text(status,color=Color.LightGray)
+                        else if (player.duration > position && player.isPlaying) {
+                            val eta = System.currentTimeMillis() + ((player.duration-position)/player.playbackParameters.speed).toLong()
+                            Text("Ends at " + android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(eta)),
+                                color=Color.LightGray,style=MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    if (library && guide.plan != null && !closing && player.mediaItemCount > 0) Button(onClick={ guide.menu = "More" }) { Text("More") }
+                    TextButton(onClick={requestExit()}, enabled=!closing) { Text(if (closing) "Closing…" else "Back to library",color=Color.White) }
+                }
+            }
+        }
+        if (!closing && !exit) Row(Modifier.align(Alignment.BottomEnd).padding(end=20.dp,bottom=if(guide.showing) 112.dp else 28.dp)
+            .horizontalScroll(rememberScrollState()).background(Color.Black.copy(alpha=0.54f),RoundedCornerShape(26.dp)),
+            horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+            if (marker != null) Button(onClick={ player.seekTo((marker.end-offset).coerceAtLeast(0)) }) { Text(marker.title) }
+            guide.next?.let { next ->
+                if (guide.showing || (player.duration > 0 && player.duration-position <= 30_000))
+                    Button(onClick={guide.pending=next;requestExit()}) { Text("Next episode") }
+            }
+        }
+        if (library && owner != null && !closing) PlayerMenu(guide,model,owner,item,player) { guide.pending=it;requestExit() }
     }
 }
 

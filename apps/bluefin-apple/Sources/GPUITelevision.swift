@@ -443,6 +443,7 @@ struct GPUITelevisionRoot: View {
     @EnvironmentObject private var nearby: MeshNearbyBrowser
     @Environment(\.scenePhase) private var phase
     @ObservedObject private var renderer = GPUITelevision.shared
+    @State private var shelfRequest: URL?
 
     var body: some View {
         ZStack {
@@ -454,6 +455,38 @@ struct GPUITelevisionRoot: View {
             }
         }
         .onAppear { renderer.open(store: store, nearby: nearby) }
+        .onOpenURL { url in
+            if url.scheme == "bluefin", url.host == "connect" {
+                Task { await store.openMeshPairingLink(url) }
+            } else if TopShelfSnapshot.itemID(for: url) != nil {
+                shelfRequest = url
+            }
+        }
+        .task(id: shelfRequest) {
+            guard let url = shelfRequest, let id = TopShelfSnapshot.itemID(for: url) else { return }
+            defer { if shelfRequest == url { shelfRequest = nil } }
+            // A cold launch can receive the Home Screen URL before session restoration.
+            for _ in 0..<100 where store.session == nil || !renderer.readyForShelf {
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard !Task.isCancelled, store.session != nil, !store.preview,
+                  TopShelfSnapshot.itemID(for: url) == id else { return }
+            let owner = store.accountContext
+            do {
+                let item = try await store.detail(MediaItem(Id: id))
+                guard !Task.isCancelled, store.accountContext == owner,
+                      MediaItem.identityKey(item.Id) == MediaItem.identityKey(id),
+                      TopShelfSnapshot.itemID(for: url) == id else { return }
+                if url.host == "play" && item.playsVideoOnSelection {
+                    await store.play(item)
+                } else {
+                    _ = renderer.present { ShelfDetail(item: item, owner: owner) }
+                }
+            } catch {
+                if !Task.isCancelled && store.accountContext == owner { store.error = "This title is no longer available." }
+            }
+        }
         .onChange(of: phase) { phase in
             if phase == .active { renderer.open(store: store, nearby: nearby) }
         }
@@ -463,7 +496,20 @@ struct GPUITelevisionRoot: View {
     }
 }
 
+private struct ShelfDetail: View {
+    let item: MediaItem
+    let owner: UUID
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        BluefinNavigation { DetailView(item: item, onBack: { dismiss() }) }
+            .onChange(of: store.playback?.id) { if $0 != nil { dismiss() } }
+            .onChange(of: store.accountContext) { if $0 != owner { dismiss() } }
+    }
+}
+
 @MainActor final class GPUITelevision: NSObject, ObservableObject {
+    fileprivate var readyForShelf: Bool { surface?.rootViewController != nil && !opening }
     @Published private(set) var failed = false
     static let shared = GPUITelevision()
     private weak var previous: UIWindow?
@@ -650,16 +696,9 @@ struct GPUITelevisionRoot: View {
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         publicPlayer = player
-        let controller: UIViewController
-        if RoomPolicy.shared.useRooms {
-            controller = UIHostingController(rootView: RoomPlayer(player: player, movie: movie, title: title, close: { [weak self] in
+        let controller = UIHostingController(rootView: RoomPlayer(player: player, movie: movie, title: title, close: { [weak self] in
                 self?.playback?.dismiss(animated: true)
             }))
-        } else {
-            let native = AVPlayerViewController()
-            native.player = player
-            controller = native
-        }
         controller.modalPresentationStyle = .fullScreen
         playback = controller
         #if DEBUG
@@ -694,7 +733,6 @@ struct GPUITelevisionRoot: View {
             }
         }
         root.present(controller, animated: true)
-        if controller is AVPlayerViewController { player.play() }
         return true
     }
 

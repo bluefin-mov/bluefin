@@ -16,6 +16,7 @@ final class NativePlaybackHTTP: @unchecked Sendable {
     let token = "native-test-only-token"
     let queue = DispatchQueue(label: "bluefin.tests.loopback")
     private let listener: NWListener
+    private let matroska: Bool
     private let video: Data
     private let audio: Data
     private var connections: [ObjectIdentifier: NWConnection] = [:]
@@ -31,8 +32,9 @@ final class NativePlaybackHTTP: @unchecked Sendable {
     var publicPaths: Set<String> = []
     private(set) var origin = ""
 
-    init(files: NativePlaybackFixtures.Files) throws {
-        video = try Data(contentsOf: files.video); audio = try Data(contentsOf: files.audio)
+    init(files: NativePlaybackFixtures.Files, mkv: URL? = nil) throws {
+        matroska = mkv != nil
+        video = try Data(contentsOf: mkv ?? files.video); audio = try Data(contentsOf: files.audio)
         guard video.count < 1_048_576, audio.count < 1_048_576 else {
             throw NativePlaybackFixtures.Failure.invalid("Fixture exceeds 1 MiB")
         }
@@ -153,11 +155,15 @@ final class NativePlaybackHTTP: @unchecked Sendable {
             json(["Id": parts[3], "Name": "Original synthetic tone", "Type": "Audio", "MediaType": "Audio"], connection)
         } else if parts.count == 3 && parts[0] == "Items" && parts[2] == "PlaybackInfo" {
             let id = parts[1]; let isVideo = id == "video"
-            var source: [String: Any] = ["Id": id, "Container": isVideo ? "mp4" : "m4a",
+            var source: [String: Any] = ["Id": id, "Container": isVideo ? (matroska ? "mkv" : "mp4") : "m4a",
                 "Protocol": "File", "SupportsDirectPlay": true, "Size": isVideo ? video.count : audio.count]
             source["MediaStreams"] = isVideo ? [["Type": "Video", "Codec": "h264", "Profile": "Baseline",
                 "Level": 30, "VideoRange": "SDR", "BitDepth": 8, "Width": 160, "Height": 90]] :
                 [["Type": "Audio", "Codec": "alac", "BitDepth": 16, "SampleRate": 44100, "Channels": 1]]
+            if isVideo && matroska, var streams = source["MediaStreams"] as? [[String: Any]] {
+                streams.append(["Type": "Audio", "Index": 1, "Channels": 2, "Codec": "aac"])
+                source["MediaStreams"] = streams
+            }
             let payload: [String: Any] = ["PlaySessionId": "native-session-\(id)", "MediaSources": [source]]
             if holdPlaybackInfoFor == id {
                 holdPlaybackInfoFor = nil
@@ -170,11 +176,11 @@ final class NativePlaybackHTTP: @unchecked Sendable {
         } else if path.hasPrefix("/Sessions/Playing") {
             send(Data(), status: "204 No Content", connection: connection)
         } else if ["/Items/audio/Download", "/Items/cancel/Download",
-                   "/Videos/video/stream.mp4", "/Audio/audio/stream.m4a"].contains(path) ||
+                   "/Videos/video/stream.mp4", "/Videos/video/stream.mkv", "/Audio/audio/stream.m4a"].contains(path) ||
                     (parts.count == 3 && parts[0] == "Audio" && UUID(uuidString: parts[1]) != nil && parts[2] == "stream.m4a"),
                   ["HEAD", "GET"].contains(request.method) {
             let bytes = parts[1] == "video" ? video : audio
-            let type = parts[1] == "video" ? "video/mp4" : "audio/mp4"
+            let type = parts[1] == "video" ? (matroska ? "video/x-matroska" : "video/mp4") : "audio/mp4"
             if parts[1] == "cancel" && parts[2] == "Download" {
                 // Send headers and a prefix, then await cancellation. No sleep or huge payload.
                 held = connection

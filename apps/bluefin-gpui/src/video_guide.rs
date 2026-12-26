@@ -1,0 +1,650 @@
+//! The guide is scoped to the player that requested it. No guide lookup
+//! is needed to start the decoder. Dropping a job cancels outstanding reads.
+use super::*;
+use bluefin_universal::{
+    protocol::{self, Item, Session},
+    service::{Command, Status},
+};
+use instance::Job;
+use serde_json::Value;
+use std::sync::{Mutex, Weak};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Segment {
+    label: &'static str,
+    start: f64,
+    end: f64,
+}
+fn segment(value: &Value, id: Uuid) -> Option<Segment> {
+    if let Some(owner) = value.get("ItemId")
+        && Uuid::parse_str(owner.as_str()?).ok()? != id
+    {
+        return None;
+    }
+    let label = match value["Type"].as_str().unwrap_or("") {
+        "Intro" => "Skip intro",
+        "Recap" => "Skip recap",
+        "Commercial" => "Skip commercial",
+        "Outro" => "Skip outro",
+        "Preview" => "Skip preview",
+        _ => match value["Type"].as_u64()? {
+            1 => "Skip commercial",
+            2 => "Skip preview",
+            3 => "Skip recap",
+            4 => "Skip outro",
+            5 => "Skip intro",
+            _ => return None,
+        },
+    };
+    let start = value["StartTicks"].as_u64()? as f64 / 1e7;
+    let end = value["EndTicks"].as_u64()? as f64 / 1e7;
+    (start < end).then_some(Segment { label, start, end })
+}
+fn active(markers: &[Segment], position: f64, duration: f64) -> Option<Segment> {
+    markers
+        .iter()
+        .copied()
+        .find(|m| m.start <= position && position < m.end && m.end <= duration)
+}
+fn following(page: &Value, id: Uuid, series: Uuid) -> Option<Item> {
+    let rows = page["Items"].as_array()?;
+    let current: Item = serde_json::from_value(rows.first()?.clone()).ok()?;
+    let next: Item = serde_json::from_value(rows.get(1)?.clone()).ok()?;
+    (current.id == id
+        && next.id != id
+        && !next.id.is_nil()
+        && [&current, &next]
+            .iter()
+            .all(|i| i.kind == "Episode" && i.series_id == Some(series)))
+    .then_some(next)
+}
+async fn get(
+    session: &Session,
+    path: String,
+    mut args: Vec<(&str, String)>,
+) -> Result<Value, String> {
+    args.push(("UserId", session.user.to_string()));
+    protocol::request(&session.base, &session.token, "GET", &path, &args, None).await
+}
+fn job<T: Send + 'static>(
+    future: impl std::future::Future<Output = Result<T, String>> + instance::Runnable + 'static,
+    cx: &mut Context<Bluefin>,
+) -> Option<Job<T>> {
+    let mut task = instance::run(future);
+    task.notify_on_completion(cx);
+    Some(task)
+}
+fn take<T>(task: &mut Option<Job<T>>) -> Option<Result<T, String>> {
+    let result = task.as_ref()?.poll()?;
+    *task = None;
+    Some(result)
+}
+#[derive(Default, Copy, Clone, PartialEq)]
+enum Panel {
+    #[default]
+    Closed,
+    More,
+    Seasons,
+    Episodes,
+    Cast,
+    Information,
+}
+#[derive(Default)]
+pub(super) struct Guide {
+    owner: Weak<Mutex<Status>>,
+    item: Option<Item>,
+    markers: Vec<Segment>,
+    next: Option<Item>,
+    logo: Option<Arc<RenderImage>>,
+    load_logo: Option<Job<image::RgbaImage>>,
+    load_markers: Option<Job<Vec<Segment>>>,
+    load_next: Option<Job<Option<Item>>>,
+    panel: Panel,
+    rows: Vec<Item>,
+    people: Vec<String>,
+    page: Option<Job<Value>>,
+    season: Option<Uuid>,
+    offset: usize,
+    more: bool,
+    failed: bool,
+    manual: bool,
+}
+impl Guide {
+    pub(super) fn clear(&mut self, w: &mut Window) {
+        if let Some(image) = self.logo.take() {
+            let _ = w.drop_image(image);
+        }
+        let manual = self.manual;
+        *self = Self {
+            manual,
+            ..Default::default()
+        };
+    }
+    fn start(&mut self, item: Item, session: &Session, cx: &mut Context<Bluefin>) {
+        let id = item.id;
+        let s = session.clone();
+        self.load_markers = job(
+            async move {
+                let v = get(
+                    &s,
+                    format!("MediaSegments/{id}"),
+                    vec![(
+                        "includeSegmentTypes",
+                        "Intro,Recap,Commercial,Outro,Preview".into(),
+                    )],
+                )
+                .await?;
+                Ok(v["Items"]
+                    .as_array()
+                    .or_else(|| v.as_array())
+                    .into_iter()
+                    .flatten()
+                    .take(512)
+                    .filter_map(|m| segment(m, id))
+                    .collect())
+            },
+            cx,
+        );
+        if let Some(series) = item.series_id.filter(|_| item.kind == "Episode") {
+            let s = session.clone();
+            self.load_next = job(
+                async move {
+                    let response = get(
+                        &s,
+                        format!("Shows/{series}/Episodes"),
+                        vec![("StartItemId", id.to_string()), ("Limit", "2".into())],
+                    )
+                    .await?;
+                    Ok(following(&response, id, series))
+                },
+                cx,
+            );
+        }
+        let s = session.clone();
+        let title = item.series_id.unwrap_or(id);
+        self.load_logo = job(
+            async move { super::cinema::decode_logo(protocol::title_logo(&s, title).await?) },
+            cx,
+        );
+        self.item = Some(item);
+    }
+    fn open(
+        &mut self,
+        panel: Panel,
+        season: Option<Uuid>,
+        offset: usize,
+        s: &Session,
+        cx: &mut Context<Bluefin>,
+    ) {
+        self.panel = panel;
+        self.page = None;
+        self.people.clear();
+        self.rows.clear();
+        self.failed = false;
+        self.season = season;
+        self.offset = offset;
+        self.more = false;
+        let Some(item) = self.item.as_ref() else {
+            return;
+        };
+        let mut args = vec![("StartIndex", offset.to_string()), ("Limit", "50".into())];
+        let path = match (panel, item.series_id, season) {
+            (Panel::Cast, _, _) => {
+                args = vec![("Fields", "People".into())];
+                format!(
+                    "Users/{}/Items/{}",
+                    s.user,
+                    item.series_id.unwrap_or(item.id)
+                )
+            }
+            (Panel::Seasons, Some(id), _) => format!("Shows/{id}/Seasons"),
+            (Panel::Episodes, Some(id), Some(season)) => {
+                args.push(("SeasonId", season.to_string()));
+                format!("Shows/{id}/Episodes")
+            }
+            _ => return,
+        };
+        let s = s.clone();
+        self.page = job(async move { get(&s, path, args).await }, cx);
+    }
+    fn poll(&mut self) {
+        if let Some(Ok(logo)) = take(&mut self.load_logo) {
+            self.logo = Some(image_for(logo));
+        }
+        if let Some(Ok(markers)) = take(&mut self.load_markers) {
+            self.markers = markers;
+        }
+        if let Some(Ok(next)) = take(&mut self.load_next) {
+            self.next = next;
+        }
+        let Some(response) = take(&mut self.page) else {
+            return;
+        };
+        let Ok(page) = response else {
+            self.failed = true;
+            return;
+        };
+        if self.panel == Panel::Cast {
+            self.people = page["People"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(200)
+                .filter_map(|p| {
+                    let name = p["Name"].as_str()?.trim();
+                    let role = p["Role"]
+                        .as_str()
+                        .or_else(|| p["Type"].as_str())
+                        .unwrap_or("");
+                    (!name.is_empty()).then(|| {
+                        if role.is_empty() {
+                            name.into()
+                        } else {
+                            format!("{name}  ·  {role}")
+                        }
+                    })
+                })
+                .collect();
+            return;
+        }
+        let series = self.item.as_ref().and_then(|i| i.series_id);
+        let Some(rows) = page["Items"].as_array() else {
+            self.failed = true;
+            return;
+        };
+        self.more = rows.len() >= 50
+            && page["TotalRecordCount"]
+                .as_u64()
+                .is_none_or(|n| n as usize > self.offset + 50);
+        self.rows = rows
+            .iter()
+            .take(50)
+            .filter_map(|v| serde_json::from_value::<Item>(v.clone()).ok())
+            .filter(|i| {
+                !i.id.is_nil()
+                    && match self.panel {
+                        Panel::Seasons => {
+                            i.kind == "Season" && i.series_id.or(i.parent_id) == series
+                        }
+                        Panel::Episodes => {
+                            i.kind == "Episode"
+                                && i.series_id == series
+                                && i.season_id.or(i.parent_id) == self.season
+                        }
+                        _ => false,
+                    }
+            })
+            .collect();
+    }
+}
+
+impl Bluefin {
+    fn choose_episode(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
+        let (Some(instance::Player::Library(_, session)), Some(current)) =
+            (&self.player, &self.playing)
+        else {
+            return;
+        };
+        if item.kind != "Episode"
+            || item.series_id.is_none()
+            || item.series_id != self.video_guide.item.as_ref().and_then(|i| i.series_id)
+        {
+            return;
+        }
+        if item.id.to_string() == current.id {
+            self.open_panel(Panel::Closed, None, 0, cx);
+            return;
+        }
+        let Some(mut tile) = instance::tile(
+            &item,
+            current.source_title.clone(),
+            Shelf::Series,
+            item.season_id,
+        ) else {
+            return;
+        };
+        tile.source = current.source.clone();
+        let owner = if tile.source == instance::DEVICE {
+            &mut self.on_device
+        } else {
+            &mut self.library
+        };
+        // The browser may have changed accounts while this view was open.
+        if !owner.session.as_ref().is_some_and(|s| {
+            s.base == session.base && s.user == session.user && s.token == session.token
+        }) {
+            return;
+        }
+        owner.objects.insert(item.id, item);
+        self.stop(w);
+        self.activate(tile, cx);
+        self.changed(cx);
+    }
+    fn open_panel(
+        &mut self,
+        target: Panel,
+        season: Option<Uuid>,
+        offset: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(instance::Player::Library(_, s)) = &self.player {
+            self.video_guide.open(target, season, offset, s, cx);
+            self.changed(cx);
+        }
+    }
+    pub(super) fn playback(
+        &mut self,
+        w: &mut Window,
+        moving: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Some(instance::Player::Library(service, session)) = &self.player else {
+            self.video_guide.clear(w);
+            return self.playback_surface(w, moving, cx);
+        };
+        let owner = Arc::downgrade(&service.status);
+        if !owner.ptr_eq(&self.video_guide.owner) {
+            self.video_guide.clear(w);
+            self.video_guide.owner = owner;
+        }
+        let status = service.snapshot();
+        if self.video_guide.item.is_none()
+            && let Some(plan) = &status.plan
+            && !plan.live
+            && matches!(plan.item.kind.as_str(), "Movie" | "Episode")
+        {
+            self.video_guide.start(plan.item.clone(), session, cx);
+        }
+        self.video_guide.poll();
+        if status.natural_completion
+            && !self.video_guide.manual
+            && let Some(next) = self.video_guide.next.take()
+        {
+            self.choose_episode(next, w, cx);
+            return div().size_full();
+        }
+        let surface = self.playback_surface(w, moving, cx);
+        let g = &self.video_guide;
+        let Some(item) = &g.item else { return surface };
+        let button = |key: &'static str, label: &'static str| {
+            div()
+                .id(key)
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_h(px(40.))
+                .px_3()
+                .rounded_full()
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(rgba(0x172337ee))
+                .hover(|d| d.bg(rgb(material::LILAC)).text_color(rgb(NAVY)))
+                .child(label)
+        };
+        let mut bar = div().flex().gap_1().items_center();
+        if let Some(marker) =
+            active(&g.markers, status.position, status.duration).filter(|_| status.plan.is_some())
+        {
+            bar = bar.child(button("marker-skip", marker.label).on_click(cx.listener(
+                move |this, _, _, _| {
+                    if let Some(instance::Player::Library(player, _)) = &this.player {
+                        let now = player.snapshot();
+                        if active(&this.video_guide.markers, now.position, now.duration)
+                            == Some(marker)
+                        {
+                            player.send(Command::Seek(marker.end));
+                        }
+                    }
+                },
+            )));
+        }
+        if g.next.is_some() {
+            bar = bar.child(button("play-next", "Next episode").on_click(cx.listener(
+                |this, _, w, cx| {
+                    if let Some(next) = this.video_guide.next.clone() {
+                        this.choose_episode(next, w, cx)
+                    }
+                },
+            )));
+        }
+        let panel = g.panel;
+        let toggle = if panel == Panel::Closed {
+            Panel::More
+        } else {
+            Panel::Closed
+        };
+        bar = bar.child(
+            button(
+                "video-more",
+                if panel == Panel::Closed {
+                    "More"
+                } else {
+                    "Close"
+                },
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.open_panel(toggle, None, 0, cx))),
+        );
+        let mut menu = div()
+            .absolute()
+            .right(px(16.))
+            .bottom(px(104.))
+            .flex()
+            .flex_col()
+            .items_end()
+            .gap_2()
+            .text_color(rgb(material::PAPER));
+        if panel != Panel::Closed {
+            let mut list = div()
+                .id("player-guide")
+                .w(px(
+                    (f32::from(w.viewport_size().width) - 32.).clamp(180., 415.)
+                ))
+                .max_h(px((f32::from(w.viewport_size().height) - 190.).max(110.)))
+                .overflow_y_scroll()
+                .bg(rgba(0x132033f7))
+                .rounded_2xl()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_sm();
+            let row = |n: usize| {
+                div()
+                    .id(("guide-item", n))
+                    .flex_none()
+                    .cursor_pointer()
+                    .rounded_lg()
+                    .p_3()
+                    .hover(|d| d.bg(rgb(material::LILAC)).text_color(rgb(NAVY)))
+            };
+            if let Some(logo) = &g.logo {
+                list = list.child(
+                    img(logo.clone())
+                        .w(px(152.))
+                        .h(px(60.))
+                        .flex_none()
+                        .object_fit(ObjectFit::Contain),
+                )
+            }
+            list = list.child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::BOLD)
+                    .p_2()
+                    .child(item.name.clone()),
+            );
+            if panel != Panel::More {
+                let back = if panel == Panel::Episodes {
+                    Panel::Seasons
+                } else {
+                    Panel::More
+                };
+                list = list.child(row(0).child("‹  Back").on_click(
+                    cx.listener(move |this, _, _, cx| this.open_panel(back, None, 0, cx)),
+                ));
+            }
+            if g.page.is_some() {
+                list = list.child("Loading…");
+            } else if g.failed {
+                list = list.child("This library couldn’t load the list.");
+            } else {
+                match panel {
+                    Panel::More => {
+                        for (idx, (name, target)) in [
+                            ("Episodes", Panel::Seasons),
+                            ("Cast & Crew", Panel::Cast),
+                            ("Playback Information", Panel::Information),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if target == Panel::Seasons && item.series_id.is_none() {
+                                continue;
+                            }
+                            list = list.child(row(idx + 1).child(name).on_click(cx.listener(
+                                move |this, _, _, cx| this.open_panel(target, None, 0, cx),
+                            )));
+                        }
+                        if item.kind == "Episode" {
+                            list = list.child(
+                                row(5)
+                                    .child(if g.manual {
+                                        "Autoplay next    Off"
+                                    } else {
+                                        "Autoplay next    On"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.video_guide.manual = !this.video_guide.manual;
+                                        this.changed(cx)
+                                    })),
+                            );
+                        }
+                    }
+                    Panel::Cast => {
+                        if g.people.is_empty() {
+                            list = list.child("No credits available.")
+                        }
+                        for person in &g.people {
+                            list = list.child(div().p_2().flex_none().child(person.clone()))
+                        }
+                    }
+                    Panel::Information => {
+                        if let Some(plan) = &status.plan {
+                            let q = &status.quality;
+                            for value in [
+                                format!("Playback    {}", plan.method),
+                                format!("Video    {}", q.video_codec),
+                                format!("Audio    {}", q.audio_codec),
+                                q.bitrate
+                                    .map(|v| format!("Stream    {:.1} Mbps", v as f64 / 1e6))
+                                    .unwrap_or_default(),
+                                format!(
+                                    "Player    {}",
+                                    if cfg!(target_family = "wasm") {
+                                        "Browser"
+                                    } else {
+                                        "libmpv"
+                                    }
+                                ),
+                            ] {
+                                if !value.is_empty() && !value.ends_with(' ') {
+                                    list = list.child(div().p_2().flex_none().child(value))
+                                }
+                            }
+                        } else {
+                            list = list.child(status.message.clone())
+                        }
+                    }
+                    Panel::Episodes | Panel::Seasons => {
+                        if g.rows.is_empty() {
+                            list = list.child("No entries available.")
+                        }
+                        for (index, i) in g.rows.iter().enumerate() {
+                            let id = i.id;
+                            let name = if i.id == item.id {
+                                format!("Playing  ·  {}", i.name)
+                            } else {
+                                i.name.clone()
+                            };
+                            list = list.child(row(index + 1).child(name).on_click(cx.listener(
+                                move |this, _, w, cx| {
+                                    if panel == Panel::Seasons {
+                                        this.open_panel(Panel::Episodes, Some(id), 0, cx)
+                                    } else if let Some(episode) =
+                                        this.video_guide.rows.iter().find(|e| e.id == id).cloned()
+                                    {
+                                        this.choose_episode(episode, w, cx)
+                                    }
+                                },
+                            )));
+                        }
+                        let season = g.season;
+                        for (index, (label, offset)) in [
+                            ("Previous page", g.offset.checked_sub(50)),
+                            ("More episodes", g.more.then_some(g.offset + 50)),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if let Some(offset) = offset {
+                                list = list.child(row(index + 55).child(label).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open_panel(panel, season, offset, cx)
+                                    }),
+                                ))
+                            }
+                        }
+                    }
+                    Panel::Closed => {}
+                }
+            }
+            menu = menu.child(list);
+        }
+        let open = panel != Panel::Closed
+            || status.paused
+            || status.natural_completion
+            || active(&g.markers, status.position, status.duration).is_some();
+        div()
+            .size_full()
+            .relative()
+            .group("cinema")
+            .child(surface)
+            .child(menu.child(bar).when(!open, |d| {
+                d.opacity(0.).group_hover("cinema", |d| d.opacity(1.))
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn prompts_follow_the_current_clock_and_item() {
+        let id = Uuid::from_u128(1);
+        let mut m =
+            json!({"ItemId":id,"Type":"Commercial","StartTicks":10000000,"EndTicks":30000000});
+        let list = [segment(&m, id).unwrap()];
+        assert_eq!(active(&list, 1., 5.).unwrap().label, "Skip commercial");
+        for pos in [0., 3., 5., f64::NAN] {
+            assert!(active(&list, pos, 5.).is_none())
+        }
+        assert!(active(&list, 1., 2.).is_none());
+        assert!(segment(&m, Uuid::nil()).is_none());
+        m["EndTicks"] = json!(0);
+        assert!(segment(&m, id).is_none());
+    }
+    #[test]
+    fn following_requires_current_and_successor_in_order_in_one_show() {
+        let (id, series, next) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let mut page = json!({"Items":[{"Id":id,"Type":"Episode","SeriesId":series},{"Id":next,"Type":"Episode","SeriesId":series}]});
+        assert_eq!(following(&page, id, series).unwrap().id, next);
+        assert!(following(&page, next, series).is_none());
+        page["Items"][1]["SeriesId"] = json!(Uuid::nil());
+        assert!(following(&page, id, series).is_none());
+    }
+}

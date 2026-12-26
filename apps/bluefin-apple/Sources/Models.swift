@@ -13,7 +13,7 @@ enum VideoQualityPreference: String, Codable, CaseIterable, Identifiable {
     }
     var maximumBitrate: Int {
         switch self {
-        case .automatic: return 80_000_000
+        case .automatic: return 200_000_000
         case .original: return 200_000_000
         case .balanced: return 12_000_000
         case .dataSaver: return 3_000_000
@@ -33,6 +33,14 @@ struct VideoOptionSelection: Codable, Equatable {
         if let audioStreamIndex { fields["audioStreamIndex"] = audioStreamIndex }
         return fields
     }
+}
+
+struct PlayerCredit: Codable, Hashable {
+    var Id: String?
+    var Name: String?
+    var Role: String?
+    var `Type`: String?
+    var PrimaryImageTag: String?
 }
 
 struct MediaItem: Codable, Identifiable, Hashable {
@@ -80,6 +88,7 @@ struct MediaItem: Codable, Identifiable, Hashable {
     var Artists: [String]?
     var ArtistItems: [MediaNamedItem]?
     var AlbumArtist: String?
+    var People: [PlayerCredit]?
     var MediaSources: [MediaSource]?
     var MediaStreams: [MediaStream]?
     static func identityKey(_ value: String) -> String {
@@ -161,6 +170,9 @@ struct MediaSource: Codable, Hashable {
     var MediaStreams: [MediaStream]?
     var LiveStreamId: String?
     var DefaultAudioStreamIndex: Int?
+    var Bitrate: Int?
+    var Size: Int64?
+    var RunTimeTicks: Int64?
 }
 
 struct MediaStream: Codable, Hashable {
@@ -178,6 +190,8 @@ struct MediaStream: Codable, Hashable {
     var Profile: String?
     var VideoRange: String?
     var VideoRangeType: String?
+    var AverageFrameRate: Double?
+    var RealFrameRate: Double?
     var Width: Int?
     var Height: Int?
 }
@@ -438,6 +452,9 @@ struct PlaybackPlan: Decodable {
     var audioStreamIndex: Int?
     var subtitleStreamIndex: Int?
     var nativeProbeRequired: Bool?
+    var localRemux: Bool?
+    var fileName: String?
+    var conversionReasons: String?
 }
 
 enum BluefinError: LocalizedError {
