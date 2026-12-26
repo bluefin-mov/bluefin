@@ -31,6 +31,10 @@ video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#00
     <div class="notice" role="status" hidden></div>
     <!--transport-->
     <div class="group tray" id="bf-picture" role="group" aria-label="TV and picture" hidden>
+      <strong class="panel-title">View</strong>
+      <span class="panel-label">3D Rooms</span>
+      <div class="row room-mode" role="group" aria-label="3D Rooms"><button data-action="rooms-on" aria-pressed="false">On</button><button data-action="rooms-off" aria-pressed="false">Off</button><button data-action="rooms-auto" aria-pressed="false">Automatic</button></div>
+      <span class="panel-label">Picture and position</span>
       <div class="row">
         <button class="tube" data-action="lines">Scan lines</button>
         <button class="tube" data-action="curve">Curve</button>
@@ -44,7 +48,14 @@ video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#00
         <button data-action="reset">Reset</button>
       </div>
     </div>
+    <div class="group tray" id="bf-rooms" role="group" aria-label="3D Rooms" hidden>
+      <strong class="panel-title">Rooms</strong>
+      <span class="panel-label">3D Rooms</span>
+      <div class="row room-mode" role="group" aria-label="3D Rooms"><button data-action="rooms-on" aria-pressed="false">On</button><button data-action="rooms-off" aria-pressed="false">Off</button><button data-action="rooms-auto" aria-pressed="false">Automatic</button></div>
+      <span class="panel-description">Automatic adapts to this device and connection. Your video keeps playing when you change views.</span>
+    </div>
     <div class="group tray" id="bf-lighting" role="group" aria-label="Room lighting" hidden>
+      <strong class="panel-title">Lighting</strong>
       <div class="row">
         <button data-action="power">Lights off</button>
         <button class="step" data-action="dim" aria-label="Dim room">−</button>
@@ -58,12 +69,12 @@ video[data-bluefin-tube]::cue {font-size:clamp(12px,3.3vmin,21px);background:#00
     </div>
     <div class="toolbar">
       <div class="group">
-        <button data-action="picture" aria-expanded="false" aria-controls="bf-picture"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="M7 21h10"/></svg>TV style</button>
+        <button data-action="picture" aria-expanded="false" aria-controls="bf-picture"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="3"/><path d="M7 21h10"/></svg>View</button>
         <button data-action="lighting" aria-expanded="false" aria-controls="bf-lighting"><svg viewBox="0 0 24 24"><path d="M9 17c0-4-4-4-4-9a7 7 0 0 1 14 0c0 5-4 5-4 9ZM10 21h4"/></svg>Lighting</button>
       </div>
       <div class="group">
         <button data-action="collapse" class="collapse" aria-label="Minimize to mini player" title="Minimize to mini player"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
-        <button data-action="room" title="Choose a room"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>Rooms</button>
+        <button data-action="rooms" aria-expanded="false" aria-controls="bf-rooms" title="3D Rooms"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>Rooms</button>
         <button data-action="native" title="Open the device video player"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>Native</button>
       </div>
     </div>

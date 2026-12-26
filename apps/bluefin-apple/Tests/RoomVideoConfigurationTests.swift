@@ -21,6 +21,28 @@ final class RoomVideoConfigurationTests: XCTestCase {
     }
     #endif
 
+    @MainActor func testPlayerRoomModesUseExistingPreferencesAndPreserveOtherSettings() async throws {
+        let name = "RoomModeTests-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        #if os(tvOS)
+        defaults.set(Data(#"{"gpui_glass":true,"sources":{"sample":false}}"#.utf8), forKey: PlayerRoomMode.preferenceKey)
+        #endif
+        XCTAssertEqual(PlayerRoomMode.current(in: defaults), .auto)
+        for mode in PlayerRoomMode.allCases {
+            XCTAssertTrue(mode.save(in: defaults))
+            XCTAssertEqual(PlayerRoomMode.current(in: defaults), mode)
+            XCTAssertEqual(RoomPolicy.useRooms(in: defaults, constrained: false), mode != .off)
+            XCTAssertEqual(RoomPolicy.useRooms(in: defaults, constrained: true), mode == .on)
+        }
+        #if os(tvOS)
+        let data = try XCTUnwrap(defaults.data(forKey: PlayerRoomMode.preferenceKey))
+        let settings = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(settings["gpui_glass"] as? Bool, true)
+        XCTAssertEqual((settings["sources"] as? [String: Bool])?["sample"], false)
+        #endif
+    }
+
     func testFrameScheduleDoesNotThrottleNormalDisplayTicks() {
         var schedule = RoomFrameSchedule()
         for tick in 1...120 {

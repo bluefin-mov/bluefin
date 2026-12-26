@@ -25,6 +25,29 @@ pub(super) fn save_rooms(mode: RoomMode) -> Result<(), String> {
     remember(ROOMS, mode.key(), "Could not save the 3D Rooms setting.")
 }
 
+pub(super) fn apply_room_preference(media: &HtmlVideoElement, mode: RoomMode) -> Result<bool, String> {
+    save_rooms(mode)?;
+    // A declined device-fullscreen request can leave an inline presentation
+    // marker. Explicit room choices retire that marker on this same decoder.
+    if !television::native(media) { presentation::cancel(media); }
+    let enabled = mode.use_rooms(|| rooms_ready().unwrap_or(false));
+    television::flag(media, DIRECT, !enabled);
+    television::flag(media, "data-plain-player", !enabled);
+    if enabled {
+        let _ = media.style().set_property("touch-action", "none");
+    } else {
+        // The fixed seat can cover the entire viewport while the room loads.
+        // Restore the decoder's original safe-area and gesture rules before
+        // the direct toolbar measures it, even when playback is paused.
+        clear_tube(media);
+        if let Some(style) = media.get_attribute("data-before-set") {
+            let _ = media.set_attribute("style", &style);
+        }
+    }
+    media.set_controls(!enabled);
+    Ok(enabled)
+}
+
 pub(super) fn direct(media: &HtmlVideoElement) -> bool {
     media.has_attribute(DIRECT)
 }
@@ -220,6 +243,7 @@ enum Update {
     #[cfg(feature = "static-site")]
     Tracks,
     Room,
+    Rooms(RoomMode),
     Light(crate::room::Light),
     Turn(f32, f32),
     Move,
@@ -315,16 +339,19 @@ impl Checkpoint {
         #[cfg(not(feature = "static-site"))]
         let volume = output.clone();
         let television = tile.screen_media();
-        let room_controls = television && !direct(media);
-        if room_controls {
-            let _ = media.style().set_property("touch-action", "none");
+        if television {
+            // Snapshot once per decoder attachment, before any room projection.
+            let _ = media.set_attribute("data-before-set", &media.style().css_text());
+            if !direct(media) {
+                let _ = media.style().set_property("touch-action", "none");
+            }
         }
         let captions = if television {
             captions::Captions::attach(media, tx.clone())
         } else {
             None
         };
-        let controls = room_controls
+        let controls = television
             .then(|| television::Controls::new(media, &tile.title, tx.clone()))
             .flatten();
         let swipe = std::cell::RefCell::new(super::dismiss::Pull::default());
@@ -1235,9 +1262,6 @@ impl LibraryVideo {
         let _ = media
             .style()
             .set_property("touch-action", "pan-x pinch-zoom");
-        if tile.screen_media() {
-            let _ = media.set_attribute("data-before-set", &media.style().css_text());
-        }
         let checkpoint = Checkpoint::attach(&media, tile)?;
         checkpoint.observe(media.clone(), true, cx);
         Some(Self(media, checkpoint))
@@ -1293,6 +1317,7 @@ impl Checkpoint {
                                 Update::Tracks => ui.video_tracks(cx),
                                 Update::State => (),
                                 Update::Room => ui.enter_room(cx),
+                                Update::Rooms(mode) => ui.choose_room_mode(mode, cx),
                                 Update::Light(key) => ui.room.adjust(key),
                                 Update::Zoom(step) => ui.room.studio.zoom_by(step),
                                 Update::Move => ui.room.studio.pan = !ui.room.studio.pan,
@@ -1470,6 +1495,12 @@ impl super::Bluefin {
 // origin, including when Safari scrolls it behind the browser bars. Keep the
 // decoder and glass in that same space. A fixed layer would add scrollY twice.
 pub(super) fn place_video(video: &HtmlVideoElement, b: gpui::Bounds<gpui::Pixels>, radius: f32) {
+    // A previously scheduled seat paint must not stretch a decoder that
+    // already switched back to direct playback. Mini previews still move.
+    if direct(video) && radius == 0. {
+        television::place_direct(video);
+        return;
+    }
     let css = video.style();
     let _ = css.set_property("position", "absolute");
     let _ = css.set_property("transform", "none");

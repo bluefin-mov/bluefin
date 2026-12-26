@@ -341,7 +341,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
         if (guide.showing || closing || failed.isCompleted || player.mediaItemCount == 0) {
-            Column(Modifier.align(Alignment.TopStart).fillMaxWidth().background(Color.Black.copy(alpha=0.64f)).padding(14.dp)) {
+            Column(Modifier.align(Alignment.TopStart).fillMaxWidth().background(PlayerGlass).padding(14.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(12.dp)) {
                     if (library) ItemArtwork(item.copy(artworkSources = listOf(CatalogArtwork(item.seriesId ?: item.id, logo=true))),
                         model,Modifier.widthIn(max=132.dp).heightIn(max=54.dp))
@@ -354,18 +354,18 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                                 color=Color.LightGray,style=MaterialTheme.typography.bodySmall)
                         }
                     }
-                    if (library && guide.plan != null && !closing && player.mediaItemCount > 0) Button(onClick={ guide.menu = "More" }) { Text("More") }
-                    TextButton(onClick={requestExit()}, enabled=!closing) { Text(if (closing) "Closing…" else "Back to library",color=Color.White) }
+                    if (library && guide.plan != null && !closing && player.mediaItemCount > 0) PlayerMenuButton(onClick={ guide.menu = "More" }) { Text("More") }
+                    PlayerMenuButton(onClick={requestExit()}, enabled=!closing) { Text(if (closing) "Closing…" else "Back to library",color=Color.White) }
                 }
             }
         }
         if (!closing && !exit) Row(Modifier.align(Alignment.BottomEnd).padding(end=20.dp,bottom=if(guide.showing) 112.dp else 28.dp)
-            .horizontalScroll(rememberScrollState()).background(Color.Black.copy(alpha=0.54f),RoundedCornerShape(26.dp)),
+            .horizontalScroll(rememberScrollState()).background(PlayerGlass,RoundedCornerShape(26.dp)),
             horizontalArrangement=Arrangement.spacedBy(10.dp)) {
-            if (marker != null) Button(onClick={ player.seekTo((marker.end-offset).coerceAtLeast(0)) }) { Text(marker.title) }
+            if (marker != null) PlayerMenuButton(onClick={ player.seekTo((marker.end-offset).coerceAtLeast(0)) }) { Text(marker.title) }
             guide.next?.let { next ->
                 if (guide.showing || (player.duration > 0 && player.duration-position <= 30_000))
-                    Button(onClick={guide.pending=next;requestExit()}) { Text("Next episode") }
+                    PlayerMenuButton(onClick={guide.pending=next;requestExit()}) { Text("Next episode") }
             }
         }
         if (library && owner != null && !closing) PlayerMenu(guide,model,owner,item,player) { guide.pending=it;requestExit() }

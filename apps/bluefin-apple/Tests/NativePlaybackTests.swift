@@ -672,6 +672,8 @@ import CryptoKit
         XCTAssertTrue(playback.isPlaying)
         print("Matroska playingMs=\(Int((ProcessInfo.processInfo.systemUptime - start) * 1000))")
         #if os(tvOS) && BLUEFIN_GPUI_TV
+        let savedMode = UserDefaults.standard.object(forKey: PlayerRoomMode.preferenceKey)
+        defer { UserDefaults.standard.set(savedMode, forKey: PlayerRoomMode.preferenceKey) }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let original = scene.windows.first(where: \.isKeyWindow)
         let window = UIWindow(windowScene: scene)
@@ -702,7 +704,7 @@ import CryptoKit
         let first = try XCTUnwrap(playback.player.currentItem)
         // The fixture has four consecutive skip prompts through 2.5 seconds.
         try await waitForPlayback(playback) { playback.player.currentTime().seconds > 2.6 && playback.activeSkipSegment == nil }
-        if !playback.useRooms {
+        if !RoomPolicy.shared.useRooms {
             try await waitForPlayback(playback) { find(CinemaSurface.Screen.self, in: window)?.video.isReadyForDisplay == true }
             let flat = try XCTUnwrap(find(CinemaSurface.Screen.self, in: window))
             try await changeMode(flat.owner.press)
@@ -713,8 +715,8 @@ import CryptoKit
 
         // From Play, Up lands on Remote. Left opens Lighting without going through More.
         try await send([.select, .upArrow, .leftArrow, .select, .leftArrow, .select], to: room.owner.press)
-        // The inline picker starts at All lights. Choose the first fixture and turn it on.
-        try await send([.rightArrow, .select, .select], to: room.owner.press)
+        // Choose the first fixture in the single-column list and turn it on.
+        try await send([.downArrow, .select, .select], to: room.owner.press)
         let interior = room.owner.settings.interior
         func lamps() -> [RoomBulb] { room.owner.settings.lamps[interior] }
         XCTAssertGreaterThan(room.owner.settings.light, 0)
@@ -722,15 +724,17 @@ import CryptoKit
         XCTAssertTrue(lamps().dropFirst().allSatisfy { $0.brightness == 0 })
         try await send([.downArrow, .leftArrow], to: room.owner.press)
         XCTAssertEqual(lamps().first?.brightness, 95)
-        try await send([.upArrow, .rightArrow, .select], to: room.owner.press)
+        try await send([.upArrow, .select], to: room.owner.press)
         XCTAssertEqual(lamps().first?.brightness, 0)
-        try await send([.select, .downArrow, .downArrow, .rightArrow], to: room.owner.press)
+        try await send([.select, .downArrow, .downArrow, .select, .rightArrow], to: room.owner.press)
         XCTAssertEqual(lamps().first?.brightness, 95)
         XCTAssertEqual(lamps().first?.kelvin, 2800)
         try await send([.downArrow, .rightArrow, .select], to: room.owner.press)
         XCTAssertEqual(lamps().first?.rgb, 0xff4242)
+        // Back returns to Color and warmth. Check Options and the return target.
+        try await send([.menu, .downArrow, .select, .menu, .upArrow], to: room.owner.press)
         // Select All lights. Toggling the group must restore each lamp's own brightness.
-        try await send([.upArrow, .upArrow, .upArrow, .select, .leftArrow, .select, .select], to: room.owner.press)
+        try await send([.upArrow, .upArrow, .upArrow, .select, .upArrow, .select, .select], to: room.owner.press)
         XCTAssertTrue(lamps().allSatisfy { $0.brightness == 0 })
         try await send([.select], to: room.owner.press)
         XCTAssertEqual(lamps().first?.brightness, 95)
@@ -738,14 +742,27 @@ import CryptoKit
         XCTAssertTrue(lamps().dropFirst().allSatisfy { $0.brightness == 100 })
         try await send([.menu, .rightArrow, .select], to: room.owner.press)
         try await waitForPlayback(playback) { room.owner.settings.remoteOpen }
-        // Back returns to the originating tool, so Right leads to View, then Left three times to Rooms.
-        try await send([.menu, .rightArrow, .select, .select], to: room.owner.press)
+        // Back returns to Remote, so Right opens View. Move to On from any saved mode.
+        try await send([.menu, .rightArrow, .select, .leftArrow, .leftArrow, .select], to: room.owner.press)
+        XCTAssertEqual(PlayerRoomMode.current(), .on)
+        // Look behind follows the distance controls in both the Den and Penthouse.
+        try await send([.downArrow, .downArrow, .select, .downArrow, .select], to: room.owner.press)
         XCTAssertTrue(room.owner.settings.rear)
-        try await send([.menu, .leftArrow, .leftArrow, .leftArrow, .select, .select], to: room.owner.press)
-        XCTAssertFalse(room.owner.settings.rear)
-        XCTAssertFalse(room.owner.menuOpen)
+        // Back returns to Camera position. Switch to Off without replacing the item.
+        try await send([.menu, .upArrow, .upArrow, .rightArrow, .select], to: room.owner.press)
+        try await waitForPlayback(playback) { find(CinemaSurface.Screen.self, in: window)?.video.isReadyForDisplay == true }
+        XCTAssertEqual(PlayerRoomMode.current(), .off)
         XCTAssertTrue(playback.player.currentItem === first)
-        try await changeMode(room.owner.press)
+        let flat = try XCTUnwrap(find(CinemaSurface.Screen.self, in: window))
+        try await send([.menu, .leftArrow, .leftArrow, .leftArrow, .select, .leftArrow, .select], to: flat.owner.press)
+        try await waitForPlayback(playback) { find(RoomSurface.Screen.self, in: window)?.hasPresentedFrame == true }
+        XCTAssertEqual(PlayerRoomMode.current(), .on)
+        let restored = try XCTUnwrap(find(RoomSurface.Screen.self, in: window))
+        try await send([.downArrow, .downArrow, .select], to: restored.owner.press)
+        XCTAssertFalse(restored.owner.settings.rear)
+        XCTAssertFalse(restored.owner.menuOpen)
+        XCTAssertTrue(playback.player.currentItem === first)
+        try await changeMode(restored.owner.press)
         try await waitForPlayback(playback) { find(CinemaSurface.Screen.self, in: window)?.video.isReadyForDisplay == true }
         XCTAssertTrue(playback.player.currentItem === first)
         let screen = try XCTUnwrap(find(CinemaSurface.Screen.self, in: window))

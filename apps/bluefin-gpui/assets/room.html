@@ -177,6 +177,30 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
  #bf-room[data-remote] .toolbar {flex-wrap:wrap}
  #bf-room[data-remote] .toolbar button {flex-basis:30%}
 }
+/* Keep the everyday controls visible; detailed adjustments open as rows. */
+#bf-room .panel-head {display:flex;width:100%;align-items:center;justify-content:space-between;gap:12px;padding-bottom:6px;border-bottom:1px solid #d6e1fa26}
+#bf-room .panel-head .panel-title {width:auto;padding:8px 6px;font-size:17px}
+#bf-room .panel-head [data-key=panel-done] {min-height:44px;padding:0 12px;font-weight:650;color:#d2d7ff;background:none;border-radius:10px}
+#bf-room :is(#room-view,#room-picture,#room-lighting) {width:100%;box-sizing:border-box;gap:0}
+#bf-room .deck:has(#room-view:not([hidden])) {max-width:410px;display:flex}
+#bf-room .deck:has(#room-view:not([hidden])) .toolbar {display:flex}
+#bf-room #room-view {max-height:calc(100dvh - 152px);overflow:auto;touch-action:pan-y}
+#bf-room .room-advanced {width:100%;box-sizing:border-box;border-top:1px solid #d6e1fa26;text-align:left;touch-action:pan-y}
+#bf-room .room-advanced summary {display:flex;align-items:center;justify-content:space-between;min-height:48px;padding:0 10px;box-sizing:border-box;cursor:pointer;list-style:none;color:white;font:600 14px system-ui;touch-action:manipulation}
+#bf-room .room-advanced summary::-webkit-details-marker {display:none}
+#bf-room .room-advanced summary::after {content:"+";font-size:19px;color:#c2cafa}
+#bf-room .room-advanced[open]>summary::after {content:"−"}
+#bf-room .room-advanced summary:focus-visible {outline:2px solid #b5baff;outline-offset:-2px;border-radius:9px;background:#939eff30}
+#bf-room .advanced-body {padding:0 6px 10px;box-sizing:border-box}
+#bf-room .advanced-body>.row {justify-content:flex-start;gap:2px;flex-wrap:wrap}
+#bf-room .advanced-body .row button,#bf-room .quick-actions button {border-radius:10px;min-height:44px;box-shadow:none}
+#bf-room .quick-actions {width:100%;box-sizing:border-box;padding:4px 6px 10px;justify-content:flex-start}
+#bf-room .room-list {display:flex;flex-direction:column;gap:0;padding:0 6px;box-sizing:border-box}
+#bf-room .room-list button {justify-content:flex-start!important;padding:10px!important;border-radius:9px!important;border-bottom:1px solid #d6e1fa19;min-height:44px!important;box-shadow:none}
+#bf-room #room-lighting .fixtures {padding-top:0;border:0}
+#bf-room .room-advanced:has(>.fixtures[hidden]) {display:none}
+#bf-room #room-lighting .bias {border-top:0;padding-bottom:8px}
+#bf-room #room-lighting .fixtures .row {min-height:44px}
 </style>
 <div class="lyric-screen"><span></span><strong></strong><span></span></div>
 <svg aria-hidden="true" width="0" height="0" style="position:absolute">
@@ -230,10 +254,15 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
   <div class="deck">
     <!--transport-->
     <div class="tray" id="room-picture" hidden>
+      <div class="panel-head"><strong class="panel-title">Rooms</strong><button data-key="panel-done" aria-label="Return to playback">Done</button></div>
+      <span class="panel-label">3D Rooms</span>
+      <div class="row room-mode" role="group" aria-label="3D Rooms"><button data-key="rooms-on" aria-pressed="false">On</button><button data-key="rooms-off" aria-pressed="false">Off</button><button data-key="rooms-auto" aria-pressed="false">Automatic</button></div>
+      <span class="panel-label">Choose your room</span>
       <div class="room-list" role="group" aria-label="Choose a room"></div>
-      <button data-tv data-key="match" title="Use the default room for this title">Automatic</button>
+      <button data-tv data-key="match" title="Use the default room for this title">Match this title</button>
     </div>
     <div class="tray" id="room-remote" role="group" aria-label="TV remote" hidden>
+      <div class="panel-head"><strong class="panel-title">TV remote</strong><button data-key="panel-done" aria-label="Return to playback">Done</button></div>
       <div class="keys">
         <button data-key="tv-power" aria-label="Turn TV off"><svg viewBox="0 0 24 24"><path d="M12 2v10M7 5a9 9 0 1 0 10 0"/></svg></button>
         <button data-key="tv-home" aria-label="Bluefin home">Bluefin</button>
@@ -254,17 +283,28 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
       <button data-key="raster">Aspect ratio <span>Original</span></button>
     </div>
     <div class="tray" id="room-view" hidden>
-      <div class="row"><button data-key="spin">Rear</button><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button></div>
-      <div class="row"><button data-key="far">Step back</button><button data-key="home">Center</button><button data-key="skyline" hidden>City view</button><button data-key="near">Closer</button></div>
-      <div class="row"><button data-key="zoom-tv" hidden>Fill with TV</button><button data-key="receiver">Listen</button><button data-key="walk">Watch</button><button data-key="explore">Explore</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
+      <div class="panel-head"><strong class="panel-title">View</strong><button data-key="panel-done" aria-label="Return to playback">Done</button></div>
+      <span class="panel-label">3D Rooms</span>
+      <div class="row room-mode" role="group" aria-label="3D Rooms"><button data-key="rooms-on" aria-pressed="false">On</button><button data-key="rooms-off" aria-pressed="false">Off</button><button data-key="rooms-auto" aria-pressed="false">Automatic</button></div>
+      <div class="row quick-actions"><button data-key="home">Center view</button><button data-key="zoom-tv" hidden>Fill with TV</button></div>
+      <details class="room-advanced"><summary data-key="advanced-camera">Camera</summary><div class="advanced-body">
+        <div class="row"><button data-key="far">Step back</button><button data-key="near">Closer</button><button data-key="spin">Rear</button><button data-key="skyline" hidden>City view</button></div>
+        <div class="row"><button data-key="receiver">Listen</button><button data-key="walk">Watch</button><button data-key="explore">Explore</button><button data-key="vr" hidden>Enter VR</button><button data-key="ar" hidden>View in AR</button></div>
+      </div></details>
+      <details class="room-advanced"><summary data-key="advanced-picture">Picture options</summary><div class="advanced-body">
+        <div class="row"><button data-key="lines">Scan lines</button><button data-key="curve">Curve</button></div>
+        <div class="row" data-tv><button data-key="native" title="Open fullscreen with the device's video controls">Device player</button></div>
+      </div></details>
     </div>
     <div class="tray" id="room-lighting" hidden>
+      <div class="panel-head"><strong class="panel-title">Lighting</strong><button data-key="panel-done" aria-label="Return to playback">Done</button></div>
       <div class="row"><button data-key="fade" aria-pressed="true">Auto dim</button></div>
       <div class="row bias" data-tv>
         <label for="bf-screen-light">TV glow</label>
         <input id="bf-screen-light" type="range" min="1" max="100" step="1" value="65" data-key="led-level">
         <output>65%</output>
       </div>
+      <details class="room-advanced"><summary data-key="advanced-lights">Individual lights &amp; groups</summary>
       <fieldset class="fixtures" hidden>
         <div class="row"><label for="bf-fixtures">Light</label><select id="bf-fixtures" data-key="bulb-select"></select><input aria-label="Custom color" id="bulb-rgb" data-key="bulb-rgb" type="color" value="#ffa75b"></div>
         <div class="row"><label for="bulb-level">Brightness</label><input type="range" id="bulb-level" data-key="bulb-level" min="0" max="100" value="100"><span>100%</span></div>
@@ -277,6 +317,7 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
           <span id="bulb-error" role="status"></span>
         </div>
       </fieldset>
+      </details>
     </div>
     <div class="tray" id="room-volume" hidden><div class="row"><button data-key="station-prev" hidden>Previous station</button><button data-key="station-next" hidden>Next station</button></div><div class="row"><button data-key="quieter">Quieter</button><button data-key="louder">Louder</button></div></div>
     <div class="toolbar">
@@ -288,7 +329,6 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
         <button data-tv data-key="collapse" class="collapse" aria-label="Minimize to mini player" title="Minimize to mini player"><svg viewBox="0 0 24 24"><path d="M5 9l7 7 7-7"/></svg></button>
         <button data-tv data-key="remote" aria-label="TV remote" aria-expanded="false" aria-controls="room-remote"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="11" r="3"/><path d="M10 6h.1M14 6h.1M10 17h4"/></svg>Remote</button>
         <button data-key="view" aria-expanded="false" aria-controls="room-view"><svg viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10"/></svg>View</button>
-        <button data-tv data-key="native" title="Open the device video player"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m10 9 5 3-5 3Z"/></svg>Native</button>
         <button data-radio data-key="volume" aria-controls="room-volume" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M3 9h4l6-5v16l-6-5H3zM17 9q3 3 0 6m3-9q5 6 0 12"/></svg>Volume</button>
       </div>
     </div>

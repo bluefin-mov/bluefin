@@ -446,6 +446,16 @@ impl Bluefin {
         self.rail_focus = None;
     }
     fn browse(&mut self, shelf: Shelf) {
+        // The native video player can change this preference while GPUI is
+        // suspended. Pick up just that choice without resetting the catalog.
+        if shelf == Shelf::Settings {
+            #[cfg(target_os = "tvos")]
+            if let Ok(prefs) = television::load_preferences() {
+                self.preferences.rooms = catalog::RoomMode::parse(prefs.gpui_rooms.as_deref());
+            }
+            #[cfg(target_family = "wasm")]
+            { self.preferences.rooms = host::room_mode(); }
+        }
         self.home.selection = None;
         self.home.shortcuts = ScrollHandle::new();
         if shelf == Shelf::Home {

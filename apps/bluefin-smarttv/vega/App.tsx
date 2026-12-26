@@ -483,6 +483,16 @@ export function App({deviceId}: Props) {
         borderColor:focused===label?palette.text:'transparent',backgroundColor:focused===label||first?palette.accent:palette.panel}}>
       <Text style={{color:focused===label||first?'#071828':palette.text,fontWeight:'600',fontSize:22}}>{label}</Text></Pressable>;
   }
+  function playerControl(label: string, action: () => Promise<unknown>) {
+    const selected = focused === label;
+    return <Pressable key={label} accessible accessibilityRole="button" accessibilityLabel={label}
+      onFocus={() => setFocused(label)} onPress={() => run(action)}
+      style={{paddingHorizontal:18,paddingVertical:13,margin:6,borderRadius:24,borderWidth:2,
+        borderColor:selected?'#B5BAF4':'rgba(245,247,252,0.12)',
+        backgroundColor:selected?'rgba(116,125,178,0.56)':'rgba(42,53,69,0.85)'}}>
+      <Text style={{color:'#F5F7FC',fontWeight:'600',fontSize:22}}>{label}</Text>
+    </Pressable>;
+  }
   function card(item:Item) {
     const progress=item.RunTimeTicks?Math.min(1,(item.UserData?.PlaybackPositionTicks||0)/item.RunTimeTicks):0;
     return <View key={item.Id} style={{width:210}}><Pressable accessible accessibilityRole="button" accessibilityLabel={item.Name}
@@ -642,7 +652,7 @@ export function App({deviceId}: Props) {
 
     {playing && !playerExpanded && !deviceConnect && control('Now Playing',async()=>{setPlayerExpanded(true);})}
     {playing && renderedPlayer ? <View accessibilityViewIsModal={playerExpanded} style={playerExpanded?{position:'absolute',top:0,bottom:0,left:0,right:0,zIndex:10,backgroundColor:palette.background,padding:television?24:12}:{position:'absolute',width:1,height:1,opacity:0}}>
-      <View style={{flexDirection:'row',justifyContent:'space-between'}}>{control('Done',async()=>setPlayerExpanded(false))}<Text style={{color:palette.text,fontSize:26}}>Now Playing</Text>{control('Stop',stop)}</View>
+      <View style={{flexDirection:'row',justifyContent:'space-between'}}>{playerControl('Done',async()=>setPlayerExpanded(false))}<Text style={{color:palette.text,fontSize:26}}>Now Playing</Text>{playerControl('Stop',stop)}</View>
       <View style={{flex:1}}><KeplerVideoSurfaceView style={{flex:1}} onSurfaceViewCreated={handle=>renderedPlayer.setSurfaceHandle(handle)} onSurfaceViewDestroyed={handle=>renderedPlayer.clearSurfaceHandle(handle)}/>
         {song&&sing&&<ScrollView style={{position:'absolute',top:0,bottom:0,left:0,right:0,backgroundColor:palette.background,padding:28}}>
           {!lyrics?<Text style={{color:palette.text}}>Finding lyrics…</Text>:!lyrics.length?
@@ -663,17 +673,17 @@ export function App({deviceId}: Props) {
       {publicNow&&<><Text style={{color:palette.text,fontSize:25}}>{publicNow.item.title}</Text><Text style={{color:palette.muted,fontSize:17}}>{publicNow.item.attribution}</Text></>}
       {publicKind.current!=='live'&&<Text accessibilityLabel="Playback elapsed time" style={{color:palette.muted,fontSize:20}}>{Math.floor(clock.position/60)}:{String(Math.floor(clock.position%60)).padStart(2,'0')} / {Math.floor(clock.duration/60)}:{String(Math.floor(clock.duration%60)).padStart(2,'0')}</Text>}
       <View style={{flexDirection:'row',flexWrap:'wrap'}}>
-        {song&&control(sing?'Close Sing':'Sing',async()=>setSing(!sing))}
-        {song&&sing&&[undefined,0,25,50,75,100].map(level=>control(
+        {song&&playerControl(sing?'Close Sing':'Sing',async()=>setSing(!sing))}
+        {song&&sing&&[undefined,0,25,50,75,100].map(level=>playerControl(
           (song.leadVocal===level?'✓ ':'')+(level===undefined?'Original':level===0?'Backing only':'Lead '+level+'%'),
           ()=>changeVocal(level)))}
-        {publicNow&&control('Previous chapter',()=>publicStep(-1))}
-        {control('Play / pause',async()=>{const p=video.current;if(p){if(p.paused)await p.play();else p.pause();}})}
-        {publicKind.current!=='live'&&<>{control('Back 10 seconds',()=>seek(-10))}{control('Forward 30 seconds',()=>seek(30))}</>}
-        {publicNow&&control('Next chapter',()=>publicStep(1))}
-        {publicNow&&control('Playing Next',async()=>setQueuePanel(value=>!value))}
+        {publicNow&&playerControl('Previous chapter',()=>publicStep(-1))}
+        {playerControl('Play / pause',async()=>{const p=video.current;if(p){if(p.paused)await p.play();else p.pause();}})}
+        {publicKind.current!=='live'&&<>{playerControl('Back 10 seconds',()=>seek(-10))}{playerControl('Forward 30 seconds',()=>seek(30))}</>}
+        {publicNow&&playerControl('Next chapter',()=>publicStep(1))}
+        {publicNow&&playerControl('Playing Next',async()=>setQueuePanel(value=>!value))}
       </View>
-      {publicNow&&queuePanel&&<FlatList style={{maxHeight:Math.max(120,dimensions.height*.35)}} data={publicNow.items} keyExtractor={(item:any)=>item.sourceId+'/'+item.id} initialNumToRender={10} windowSize={5} renderItem={({item,index})=>control((index===publicNow.index?'Playing: ':'')+(index+1)+'. '+item.title,()=>playPublicLibrary(item,publicNow.items,publicNow.parent,index))}/>}
+      {publicNow&&queuePanel&&<FlatList style={{maxHeight:Math.max(120,dimensions.height*.35)}} data={publicNow.items} keyExtractor={(item:any)=>item.sourceId+'/'+item.id} initialNumToRender={10} windowSize={5} renderItem={({item,index})=>playerControl((index===publicNow.index?'Playing: ':'')+(index+1)+'. '+item.title,()=>playPublicLibrary(item,publicNow.items,publicNow.parent,index))}/>}
     </View> : null}
   </View>;
 }
