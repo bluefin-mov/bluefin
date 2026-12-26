@@ -441,14 +441,14 @@ body:has(> #media-storage[open]) #connect-dialog {visibility:hidden;pointer-even
    Enable glass by capability and honor explicit accessibility choices. */
 #shell-lenses { position:absolute; width:0; height:0; pointer-events:none }
 :is(#update,#media-status,#playback-notice,#room-notice,.media-copy) {
-  --bf-glass-face:linear-gradient(160deg,#ffffff09,transparent 38%),rgba(28,41,59,.84);
-  --bf-glass-filter:blur(18px) saturate(1.15);
+  --bf-glass-face:linear-gradient(160deg,#ffffff05,transparent 38%),rgba(4,8,16,.63);
+  --bf-glass-filter:blur(16px) saturate(.90);
   background:var(--bf-glass-face);color:#fff;
 }
 #media {accent-color:#8088a5}
 :is(#update,#playback-notice,#room-notice,.media-copy) :is(button,a,summary):is(:focus-visible,[aria-pressed=true],[aria-selected=true]) {
-  outline:none!important;background:rgba(128,136,165,.63)!important;color:#fff!important;
-  box-shadow:inset 0 0 0 1px rgba(167,175,206,.68)!important;
+  outline:none!important;background:rgba(128,136,165,.43)!important;color:#fff!important;
+  box-shadow:inset 0 0 0 1px rgba(167,175,206,.52)!important;
 }
 @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
   body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice, #room-notice, .media-copy) {
@@ -495,7 +495,7 @@ body:has(> #media-storage[open]) #connect-dialog {visibility:hidden;pointer-even
     -webkit-backdrop-filter:none;backdrop-filter:none;
   }
   body:not([data-opaque]) :is(#update, #media-status:not(:empty), #playback-notice, #room-notice, .media-copy) {
-    background:#1c293b; -webkit-backdrop-filter:none; backdrop-filter:none;
+    background:#111825; -webkit-backdrop-filter:none; backdrop-filter:none;
   }
 }
 
@@ -694,21 +694,21 @@ body[data-player-docked] #work-credit { display:none }
 
 /* Player dialogs share the transport's contrast, independent of site theme. */
 #video-settings {
-  --tint:#fff;--faded:#d4dbe8;--panel:rgba(28,41,59,.84);--tile:#8088a51f;--ring:#a7afce68;
+  --tint:#fff;--faded:#d4dbe8;--panel:rgba(4,8,16,.63);--tile:#8088a51f;--ring:#a7afce68;
   color-scheme:dark;color:#fff;
-  background:linear-gradient(160deg,#ffffff09,transparent 38%),var(--panel);
+  background:linear-gradient(160deg,#ffffff05,transparent 38%),var(--panel);
   border-color:#dbe6ff40;box-shadow:inset 0 1px 1px #e4edff24,0 10px 28px #08111f40;
-  -webkit-backdrop-filter:blur(18px) saturate(1.15);backdrop-filter:blur(18px) saturate(1.15);
+  -webkit-backdrop-filter:blur(16px) saturate(.90);backdrop-filter:blur(16px) saturate(.90);
 }
 #video-settings header {color:#fff}
 #video-settings :is(button,select):focus-visible,#video-settings button:is([aria-pressed=true],[aria-selected=true]) {
-  outline:none;background:rgba(128,136,165,.63);color:#fff;opacity:1;
-  box-shadow:inset 0 0 0 1px rgba(167,175,206,.68);
+  outline:none;background:rgba(128,136,165,.43);color:#fff;opacity:1;
+  box-shadow:inset 0 0 0 1px rgba(167,175,206,.52);
 }
 #video-settings option:checked {background:#8088a5;color:#fff}
 body[data-opaque] :is(#video-settings,#update,#media-status,#playback-notice,#room-notice,.media-copy) {
-  --panel:#1c293b;background:#1c293b;-webkit-backdrop-filter:none;backdrop-filter:none;
+  --panel:#111825;background:#111825;-webkit-backdrop-filter:none;backdrop-filter:none;
 }
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
-  #video-settings {--panel:#1c293b;background:#1c293b;-webkit-backdrop-filter:none;backdrop-filter:none}
+  #video-settings {--panel:#111825;background:#111825;-webkit-backdrop-filter:none;backdrop-filter:none}
 }

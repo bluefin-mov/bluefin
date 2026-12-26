@@ -220,7 +220,7 @@ internal class PlayerGuide {
                             Row(Modifier.horizontalScroll(rememberScrollState())) {
                                 seasons.forEach { s -> FilterChip(selected = sameMedia(s.id,season),
                                     colors = FilterChipDefaults.filterChipColors(containerColor = Color.Transparent,
-                                        labelColor = PlayerWhite, selectedContainerColor = PlayerPeriwinkle.copy(alpha = .62f),
+                                        labelColor = PlayerWhite, selectedContainerColor = PlayerPeriwinkle.copy(alpha = .42f),
                                         selectedLabelColor = PlayerWhite),
                                     onClick = { season = s.id; start = 0 },label = { Text(s.name) }) }
                             }
@@ -228,7 +228,7 @@ internal class PlayerGuide {
                         if (start > 0) item { PlayerMenuButton(onClick={start -= 60}) { Text("Earlier episodes") } }
                         items(rows) { episode ->
                             PlayerMenuButton(onClick={ if (sameMedia(episode.id,item.id)) guide.menu="" else choose(episode) },
-                                modifier=Modifier.fillMaxWidth().background(if (sameMedia(episode.id,item.id)) PlayerPeriwinkle.copy(alpha = .62f)
+                                modifier=Modifier.fillMaxWidth().background(if (sameMedia(episode.id,item.id)) PlayerPeriwinkle.copy(alpha = .42f)
                                     else Color.Transparent,RoundedCornerShape(12.dp))) {
                                 ItemArtwork(episode,model,Modifier.size(78.dp,54.dp))
                                 Column(Modifier.weight(1f).padding(start=8.dp)) {

@@ -1,4 +1,4 @@
-:is(#bf-tv,#bf-room) {--bf-player-brand:#8088a5;--bf-player-selection:rgba(128,136,165,.63);--bf-player-edge:rgba(167,175,206,.68);--bf-player-glass:rgba(28,41,59,.84);--bf-glass-filter:blur(18px) saturate(1.15);color-scheme:dark;font:600 13px/1.15 Inter,system-ui,sans-serif;color:#f5f6fa;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+:is(#bf-tv,#bf-room) {--bf-player-brand:#8088a5;--bf-player-selection:rgba(128,136,165,.43);--bf-player-edge:rgba(167,175,206,.52);--bf-player-glass:rgba(4,8,16,.63);--bf-glass-filter:blur(16px) saturate(.90);color-scheme:dark;font:600 13px/1.15 Inter,system-ui,sans-serif;color:#f5f6fa;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
 :is(#bf-tv,#bf-room) button {all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:center;cursor:pointer;pointer-events:auto;touch-action:manipulation;text-align:center}
 :is(#bf-tv,#bf-room) button:focus-visible {outline:none;box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
 :is(#bf-tv,#bf-room) button * {pointer-events:none}
@@ -34,10 +34,10 @@
     backdrop-filter:var(--bf-glass-filter,blur(5px)) var(--bf-lens-deck,);
   }
 }
-/* WebGPU has already bent the pixels under these groups. Leave the
-   native backdrop filter for external video planes and other renderers. */
+/* WebGPU already supplies optical blur. Apply only inexpensive toning
+   here; external video planes receive the full native backdrop filter. */
 #bf-room[data-glass]:not([data-composite]):has(canvas[data-renderer="webgpu"]) .bar :is(.head .group,.deck) {
-  backdrop-filter:none;-webkit-backdrop-filter:none;
+  backdrop-filter:saturate(.90);-webkit-backdrop-filter:saturate(.90);
 }
 :is(#bf-tv,#bf-room)[data-glass] .bar button svg {filter:drop-shadow(0 1px 1px #000b)}
 #bf-room[data-glass] aside :is(button,input,[data-key=host]) {
@@ -148,13 +148,13 @@
  :is(#bf-tv,#bf-room) .seek {font-size:11px;gap:4px;padding:0 4px}
 }
 @media(prefers-reduced-motion:reduce){:is(#bf-tv,#bf-room) .bar,:is(#bf-tv,#bf-room) .bar button,#bf-room canvas {transition:none!important;transform:none!important}}
-@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p) {background:#1c293b!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p) {background:#111825!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
 
 /* One smoky surface for both presentations, with clear section hierarchy. */
 :is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {
- background:linear-gradient(160deg,#ffffff09,transparent 38%),var(--bf-player-glass)!important;
+ background:linear-gradient(160deg,#ffffff05,transparent 38%),var(--bf-player-glass)!important;
  color:#fff;border-color:#dbe6ff40;box-shadow:inset 0 1px 1px #e4edff24,0 10px 28px #08111f40;
- -webkit-backdrop-filter:blur(18px) saturate(115%);backdrop-filter:blur(18px) saturate(115%)
+ -webkit-backdrop-filter:var(--bf-glass-filter);backdrop-filter:var(--bf-glass-filter)
 }
 :is(#bf-tv,#bf-room) .panel-title {display:block;width:100%;box-sizing:border-box;text-align:left;padding:10px 10px 5px;font:700 17px/1.3 system-ui;color:white}
 :is(#bf-tv,#bf-room) .panel-label {display:block;width:100%;box-sizing:border-box;padding:10px 10px 4px;text-align:left;color:#e0e7f5;font:600 12px/1.3 system-ui}
@@ -166,7 +166,7 @@
 :is(#bf-tv,#bf-room) button:focus-visible {outline:none;box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
 :is(#bf-tv,#bf-room) :is(input,select,summary):focus-visible {outline:none!important;box-shadow:inset 0 0 0 1px var(--bf-player-edge)!important}
 :is(#bf-tv,#bf-room) :is(button,summary):is([aria-selected=true],[aria-checked=true],:focus-visible) {background:var(--bf-player-selection)!important;color:#fff!important;box-shadow:inset 0 0 0 1px var(--bf-player-edge)!important}
-#bf-room #room-remote .pad {background:#1c293b88}
+#bf-room #room-remote .pad {background:#11182566}
 #bf-room #room-remote .panel-title {text-align:center}
 #bf-room .toolbar [data-key=native] {display:none!important}
 #bf-tv[data-flat] .head,#bf-tv[data-flat] .target,#bf-tv[data-flat] #bf-playback,#bf-tv[data-flat] [data-action=lighting],#bf-tv[data-flat] [data-action=collapse],#bf-tv[data-flat] [data-action=native] {display:none!important}
@@ -179,5 +179,10 @@
 #bf-tv[data-flat] .toolbar button {flex:1;flex-direction:row;font-size:14px;min-height:44px}
 #bf-tv[data-flat] .tray {grid-area:auto;border:0}
 #bf-tv[data-flat] #bf-picture>.panel-label:last-of-type {display:none}
-@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {background:#1c293b!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
-body[data-opaque] :is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {background:#1c293b!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {background:#111825!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
+body[data-opaque] :is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p:not(:empty),[data-key=back-to-room]) {background:#111825!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+/* Artwork and title type float directly above the picture, never in a card. */
+:is(#bf-tv,#bf-room) .head :is(.picker,.name),:is(#bf-tv,#bf-room) :is(.title-logo,img.logo,img[data-logo]) {
+ background:none!important;border-color:transparent!important;box-shadow:none!important;
+ -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+}

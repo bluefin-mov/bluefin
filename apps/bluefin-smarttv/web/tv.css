@@ -277,10 +277,11 @@ body {
 /* Player-owned glass is independent of the browsing theme and the video
    surface. The brand tint is behind white labels rather than tinting icons. */
 #now {
-  --player-glass: rgba(28,41,59,.84);
-  --player-selection: rgba(128,136,165,.62);
+  --player-glass: rgba(4,8,16,.64);
+  --player-selection: rgba(128,136,165,.42);
   --player-edge: rgba(128,136,165,.18);
-  --player-ink: #f5f7fc;
+  --player-ink: #fff;
+  text-shadow: 0 1px 2px rgba(0,0,0,.95), 0 0 1px rgba(0,0,0,.8);
 }
 #now .playbar, #now #tracklist {
   background: var(--player-glass); color: var(--player-ink);
@@ -292,6 +293,7 @@ body {
 #now button {
   background: transparent; background-image: none !important;
   color: var(--player-ink); border: 1px solid transparent; border-radius: 18px;
+  text-shadow: inherit;
 }
 #now button:hover, #now button:focus, #now button[aria-pressed=true], #now button[aria-selected=true] {
   background: var(--player-selection); color: var(--player-ink);
@@ -308,7 +310,7 @@ body {
 #now progress, #now input[type=range] { accent-color: #8088a5; }
 #now .sing-lines mark { background: var(--player-selection); color: var(--player-ink); }
 @media (prefers-reduced-transparency:reduce), (prefers-contrast:more) {
-  #now { --player-glass:#1c293b; --player-selection:#5c667f; }
+  #now { --player-glass:#040810; --player-selection:#4f576d; }
 }
 @media (forced-colors:active) {
   #now .playbar, #now #tracklist { background:Canvas; color:CanvasText; border-color:CanvasText; }

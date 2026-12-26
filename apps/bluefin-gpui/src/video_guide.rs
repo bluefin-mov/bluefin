@@ -10,6 +10,27 @@ use serde_json::Value;
 use std::sync::{Mutex, Weak};
 use uuid::Uuid;
 
+// Bake the shadow once when the logo arrives. Only the visible strokes
+// contribute to it, so clear margins stay clear over the movie.
+fn guide_logo(mut logo: image::RgbaImage) -> image::RgbaImage {
+    use image::Pixel;
+    let (w, h) = logo.dimensions();
+    let alpha = image::GrayImage::from_fn(w, h, |x, y| image::Luma([logo[(x, y)][3]]));
+    let mask = image::imageops::fast_blur(&alpha, (h as f32 * 0.025).max(1.));
+    let offset = (h / 60).max(1);
+    for (x, y, ink) in logo.enumerate_pixels_mut() {
+        if y >= offset && ink[3] != 255 {
+            let strength = (u16::from(mask[(x, y - offset)][0]) * 42 / 100) as u8;
+            if strength > 0 {
+                let mut shadow = image::Rgba([17, 24, 37, strength]);
+                shadow.blend(ink);
+                *ink = shadow;
+            }
+        }
+    }
+    logo
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Segment {
     label: &'static str,
@@ -164,7 +185,9 @@ impl Guide {
         let s = session.clone();
         let title = item.series_id.unwrap_or(id);
         self.load_logo = job(
-            async move { super::cinema::decode_logo(protocol::title_logo(&s, title).await?) },
+            async move {
+                super::cinema::decode_logo(protocol::title_logo(&s, title).await?).map(guide_logo)
+            },
             cx,
         );
         self.item = Some(item);
@@ -367,6 +390,7 @@ impl Bluefin {
         let surface = self.playback_surface(w, moving, cx);
         let g = &self.video_guide;
         let Some(item) = &g.item else { return surface };
+        let glass = material::guide_glass(self.frame.as_deref(), self.preferences.glass);
         let button = |key: &'static str, label: &'static str| {
             div()
                 .id(key)
@@ -382,6 +406,7 @@ impl Bluefin {
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .map(material::player_button)
+                .bg(glass)
                 .child(label)
         };
         let mut bar = div().flex().gap_1().items_center();
@@ -446,6 +471,7 @@ impl Bluefin {
                 .max_h(px((f32::from(w.viewport_size().height) - 190.).max(110.)))
                 .overflow_y_scroll()
                 .map(material::player_surface)
+                .bg(glass)
                 .rounded_2xl()
                 .p_3()
                 .flex()
@@ -626,6 +652,17 @@ impl Bluefin {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn guide_logo_keeps_clear_corners_and_original_ink() {
+        let logo = image::RgbaImage::from_fn(100, 60, |x, y| {
+            image::Rgba([255, 255, 255, if (40..60).contains(&x) && (10..50).contains(&y) { 255 } else { 0 }])
+        });
+        let result = guide_logo(logo);
+        assert_eq!(result[(50, 30)].0, [255; 4]);
+        assert_eq!(result[(0, 0)][3], 0);
+        assert!((1..=107).contains(&result[(50, 50)][3]));
+    }
+
     #[test]
     fn prompts_follow_the_current_clock_and_item() {
         let id = Uuid::from_u128(1);

@@ -18,6 +18,7 @@ final class RoomVideoConfigurationTests: XCTestCase {
         defer { window.isHidden = true; original?.makeKey() }
         let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
         for reduced in [false, true] {
+            var panels = [[Double]]()
             for white in [false, true] {
                 let sample = ZStack {
                     (white ? Color.white : Color.black).ignoresSafeArea()
@@ -56,11 +57,18 @@ final class RoomVideoConfigurationTests: XCTestCase {
                 }
                 let icon = try pixel(100), focus = try pixel(62), panel = try pixel(10)
                 let ratio = (luminance(icon) + 0.05) / (luminance(focus) + 0.05)
-                print("Glass white=\(white) reduced=\(reduced) contrast=\(ratio) fill=\(focus.map { Int(($0 * 255).rounded()) })")
+                panels.append(panel)
+                print("Glass white=\(white) reduced=\(reduced) contrast=\(ratio) panel=\(panel.map { Int(($0 * 255).rounded()) }) fill=\(focus.map { Int(($0 * 255).rounded()) })")
                 XCTAssertGreaterThanOrEqual(ratio, 4.5)
                 XCTAssertGreaterThan(luminance(focus), luminance(panel))
                 XCTAssertLessThan(focus[2] - focus[0], 0.19, "Avoid a saturated blue focus fill")
                 XCTAssertGreaterThan(focus[2] - focus[0], 0.05)
+            }
+            let transmission = zip(panels[1], panels[0]).map { $0 - $1 }.reduce(0, +) / 3
+            if reduced {
+                XCTAssertLessThan(transmission, 0.03)
+            } else {
+                XCTAssertGreaterThan(transmission, 0.20, "The picture should be visible through the glass")
             }
         }
     }

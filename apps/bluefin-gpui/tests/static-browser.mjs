@@ -429,7 +429,7 @@ try {
     })
     // Playback notices need a contrast floor over video. Pairing retains clear glass.
     for (const [i, [fill, filter]] of surfaces.glass.entries()) {
-      assert.equal(fill, i < 3 ? 'rgba(28, 41, 59, 0.84)' : 'rgba(0, 0, 0, 0)')
+      assert.equal(fill, i < 3 ? 'rgba(4, 8, 16, 0.63)' : 'rgba(0, 0, 0, 0)')
       assert.match(filter, /blur\(/)
       assert.match(filter, /bf-shell-lens-(pill|deck)/)
     }
