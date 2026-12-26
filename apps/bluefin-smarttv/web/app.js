@@ -621,6 +621,7 @@
     return mapBounded(queue.queue,function(id){return request('/Items/'+id).catch(function(){return null;});}).then(function(items){items.forEach(function(item,index){if(item)content.appendChild(button((index===queue.cursor?'▶ ':'')+(item.Name||'Song'),function(){queue.cursor=index;return play(item);}));});focusFirst(content);});}
   var playbackControlsTimer = 0;
   var controlsVisible = false;
+  var playbackControlsHeld = false;
   function setControlsVisible(visible) {
     controlsVisible = visible;
     var bar = document.querySelector('.playbar');
@@ -637,13 +638,18 @@
     clearTimeout(playbackControlsTimer);
     setControlsVisible(true);
     playbackControlsTimer = setTimeout(function() {
-      if ((lease || publicPlaying) && !platform.position().paused && node('tracklist').children.length === 0) {
-        setControlsVisible(false);
-      }
-    }, 4500);
+      if (!(lease || publicPlaying) || playbackControlsHeld || singView) return;
+      // Paused video owns the same idle surface. Reading a track list gets
+      // a longer deadline, then returns focus to the player in one step.
+      var tracks = node('tracklist');
+      if (tracks.contains(document.activeElement)) node('now').focus();
+      tracks.textContent = '';
+      setControlsVisible(false);
+    }, node('tracklist').children.length ? 12000 : 4000);
   }
   function resetPlaybackControls() {
     clearTimeout(playbackControlsTimer);
+    playbackControlsHeld = false;
     setControlsVisible(false);
   }
   function publicOpen(kind,scope){
@@ -1004,7 +1010,7 @@
     (current&&current.MediaStreams||[]).filter(function(s){return s.Type==='Audio'||s.Type==='Subtitle';}).slice(0,32).forEach(function(track){host.appendChild(button('Source '+track.Type+' · '+(track.DisplayTitle||track.Language||track.Index),function(){var item=current,position=output().position().position;return play(item,Math.round(position*10000000),{audio:track.Type==='Audio'?track.Index:null,subtitle:track.Type==='Subtitle'?track.Index:null});}));});
     if(!host.children.length)host.appendChild(el('p','No selectable tracks are exposed by this stream.'));
     host.appendChild(button('Back to player',closeTracks));
-    focusFirst(host);
+    showPlaybackControls();focusFirst(host);
   }
   function closeTracks() {
     const back=singView?'sing':'tracks';
@@ -1017,6 +1023,7 @@
     if(viewName==='connect')return show('home');
     if (lease || publicPlaying) {
       if (node('tracklist').children.length) return closeTracks();
+      if (controlsVisible) return resetPlaybackControls();
       return stop();
     }
     if(publicSurface&&publicView){if(publicSurface.hasHistory())return publicSurface.back();return viewName==='home'?platform.exit():show('home');}
@@ -1131,7 +1138,7 @@
   node('resumeAccount').onclick=function(){guard(async function(){await acceptAccount(await accountClient.resume());});};
   node('discardAccount').onclick=function(){guard(async function(){await accountClient.discard();challenge=null;node('deviceChallenge').hidden=true;message('Saved connection retired.');});};
   document.querySelectorAll('[data-view]').forEach(function(node){node.onclick=function(){guard(function(){return show(node.dataset.view);});};});
-  document.getElementById('pause').onclick=function(){stopVoice(singView);guard(function(){return output().pause();});};document.getElementById('stop').onclick=function(){guard(stop);};document.getElementById('rewind').onclick=function(){guard(function(){seek(-10);});};document.getElementById('forward').onclick=function(){guard(function(){seek(30);});};document.getElementById('next').onclick=function(){guard(function(){return step('next');});};document.getElementById('previous').onclick=function(){guard(function(){return step('previous');});};document.getElementById('tracks').onclick=function(){guard(tracks);};node('upNext').onclick=function(){showPublicQueue();};
+  document.getElementById('pause').onclick=function(){stopVoice(singView);guard(function(){return output().pause();});};document.getElementById('stop').onclick=function(){guard(stop);};document.getElementById('rewind').onclick=function(){guard(function(){seek(-10);});};document.getElementById('forward').onclick=function(){guard(function(){seek(10);});};document.getElementById('next').onclick=function(){guard(function(){return step('next');});};document.getElementById('previous').onclick=function(){guard(function(){return step('previous');});};document.getElementById('tracks').onclick=function(){guard(tracks);};node('upNext').onclick=function(){showPublicQueue();};
   async function signOut(){
     stopGuideClock();const cleanup=stop(),retirement=accountClient.logout();
     if(catalogController)catalogController.abort();epoch++;token='';user='';leaseAvailable=false;searchState=null;searchFacets=null;homeHistory=null;
@@ -1142,20 +1149,44 @@
     location.reload();
   }
 
-  ['pointerdown', 'pointermove', 'touchstart', 'mousemove'].forEach(function(event) {
-    node('now').addEventListener(event, showPlaybackControls, {passive: true});
+  ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'touchstart', 'touchend', 'touchcancel', 'mousemove'].forEach(function(event) {
+    node('now').addEventListener(event, function() {
+      if (event === 'pointerdown' || event === 'touchstart') playbackControlsHeld = true;
+      if (event === 'pointerup' || event === 'pointercancel' || event === 'touchend' || event === 'touchcancel') playbackControlsHeld = false;
+      showPlaybackControls();
+    }, {passive: true});
+  });
+  ['pointerup', 'pointercancel', 'touchend', 'touchcancel'].forEach(function(event) {
+    document.addEventListener(event, function() {
+      if (!playbackControlsHeld) return;
+      playbackControlsHeld = false;showPlaybackControls();
+    }, {passive: true});
   });
   document.addEventListener('keydown',function(event){
+    var key=(event.key&&event.key!=='Unidentified'?event.key:null)||({37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown',13:'Enter',10009:'Back',461:'Back',415:'MediaPlay',19:'MediaPause',413:'MediaStop',412:'MediaRewind',417:'MediaFastForward',10232:'MediaTrackPrevious',10233:'MediaTrackNext',10252:'MediaPlayPause'}[event.keyCode]);
+    if(menuKey(key,event))return;
+    // Back must see the previous visibility. Waking the bar here would
+    // consume every Back press and make exiting the player impossible.
+    if(key==='Back'||key==='Escape'||key==='Backspace'&&event.target.tagName!=='INPUT'){
+      event.preventDefault();
+      if(!event.repeat)guard(remoteBack);
+      return;
+    }
     if (lease || publicPlaying) {
       var wasHidden = !controlsVisible;
       showPlaybackControls();
-      if (wasHidden && (event.key === 'Enter' || event.keyCode === 13)) {
+      if (wasHidden && /^(Enter|ArrowLeft|ArrowRight|ArrowUp|ArrowDown)$/.test(key)) {
         event.preventDefault();
         node('pause').focus();
         return;
       }
     }
-    var key=(event.key&&event.key!=='Unidentified'?event.key:null)||({37:'ArrowLeft',38:'ArrowUp',39:'ArrowRight',40:'ArrowDown',13:'Enter',10009:'Back',461:'Back',415:'MediaPlay',19:'MediaPause',413:'MediaStop',412:'MediaRewind',417:'MediaFastForward',10232:'MediaTrackPrevious',10233:'MediaTrackNext',10252:'MediaPlayPause'}[event.keyCode]);if(menuKey(key,event))return;if(/^Arrow/.test(key)){if(event.target.tagName==='SELECT')return;if(event.target.tagName==='INPUT'&&(key==='ArrowLeft'||key==='ArrowRight'))return;event.preventDefault();move(key);}else if(key==='Back'||key==='Escape'||key==='Backspace'&&event.target.tagName!=='INPUT'){event.preventDefault();guard(remoteBack);}else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();if(key!=='MediaPlay')stopVoice(singView);guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-10);}else if(key==='MediaFastForward'){seek(30);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
+    if(/^Arrow/.test(key)){
+      if(event.target.tagName==='SELECT')return;
+      if(event.target.tagName==='INPUT'&&(key==='ArrowLeft'||key==='ArrowRight'))return;
+      event.preventDefault();
+      move(key);
+    }else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();if(key!=='MediaPlay')stopVoice(singView);guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-10);}else if(key==='MediaFastForward'){seek(10);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
   document.addEventListener('visibilitychange',function(){if(document.hidden){if(deviceLinks)deviceLinks.suspend().catch(showError);if(publicSurface)publicSurface.cancel();resetPlaybackControls();guard(stop);guard(suspendAccount);token='';user='';requestControllers.forEach(function(c){c.abort();});}else if(!pageExited){accountLifecycle++;if(deviceLinks)deviceLinks.resume().catch(showError);guard(function(){return resumeAccount();});if(publicSurface&&publicView)guard(function(){return publicSurface.render();});if(token){if(guideClock)guideClock.update();message('Playback stopped while Bluefin was in the background. Select Play to resume.');}}});
   window.addEventListener('bluefin-library-progress',function(event){
     if(!pageExited)connectionProgress(event.detail?.message);
