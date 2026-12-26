@@ -1100,8 +1100,8 @@ struct RoomPlayer: View {
     private var controls: some View {
         GeometryReader { geo in
             VStack(spacing: 6) {
-                header
-                if !flat && geo.size.height > 420 && panel == "playback" && ready == true {
+                if guide.menu.isEmpty { header }
+                if guide.menu.isEmpty && !flat && geo.size.height > 420 && panel == "playback" && ready == true {
                     if explored {
                         button("center").frame(width: television ? 200 : 88).roomGlass()
                     } else if !television {
@@ -1113,8 +1113,9 @@ struct RoomPlayer: View {
                 Spacer(minLength: 0)
                 if let msg = status ?? output.notice { Text(msg).padding(10).roomGlass() }
                 if ready != nil || status != nil || (visible && panel != "playback") {
-                    if panel == "playback" { cinema(geo.size) }
-                    else {
+                    if panel == "playback" {
+                        if showsTransport(in: geo.size) { cinema(geo.size) }
+                    } else {
                         dock(height: geo.size.height)
                             .frame(maxWidth: .infinity, alignment: geo.size.width > 640 ? .trailing : .center)
                     }
@@ -1394,15 +1395,17 @@ struct RoomPlayer: View {
                 GeometryReader { geo in
                     VStack {
                         #if os(iOS)
-                        HStack {
-                            Button(action: close) { Image(systemName: "xmark").frame(width: 44, height: 44).cinemaGlass(22) }
-                                .accessibilityLabel("Close player")
-                            Spacer()
+                        if guide.menu.isEmpty {
+                            HStack {
+                                Button(action: close) { Image(systemName: "xmark").frame(width: 44, height: 44).cinemaGlass(22) }
+                                    .accessibilityLabel("Close player")
+                                Spacer()
+                            }
                         }
                         #endif
                         Spacer()
                         if let status { Text(status).padding().cinemaGlass(18) }
-                        cinema(geo.size)
+                        if showsTransport(in: geo.size) { cinema(geo.size) }
                     }.frame(width: geo.size.width, height: geo.size.height)
                     if !guide.menu.isEmpty { showMenu(geo.size) }
                 }.padding(television ? 38 : 9)
@@ -1945,10 +1948,16 @@ private extension RoomPlayer {
             summary
         }.padding(12)
     }
+    // Translucent menus should reveal the film, never another button.
+    // Keep the deck visible only when it has its own row below the menu.
+    func showsTransport(in size: CGSize) -> Bool {
+        guide.menu.isEmpty || (guide.menu != "episodes" && guide.menu != "information"
+            && size.width > 610 && size.height > 455)
+    }
     @ViewBuilder func showMenu(_ size: CGSize) -> some View {
         let infoPanel = guide.menu == "information"
         let large = infoPanel || guide.menu == "episodes"
-        let gap: CGFloat = !large && size.height > 455 ? (television ? 236 : 146) : 0
+        let gap: CGFloat = showsTransport(in: size) ? (television ? 236 : 146) : 0
         let available = max(145, size.height - gap)
         VStack(spacing: 0) {
             if guide.menu == "cast" { castStrip }
