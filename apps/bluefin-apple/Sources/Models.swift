@@ -65,6 +65,27 @@ struct MediaItem: Codable, Identifiable, Hashable {
     var CurrentProgram: LiveProgram?
     var ChannelId: String?
     var Status: String?
+    var CompletionPercentage: Double?
+    var Priority: Int?
+    var PrePaddingSeconds: Int?
+    var PostPaddingSeconds: Int?
+    var KeepUpTo: Int?
+    var SeriesTimerId: String?
+    var ProgramId: String?
+    var KeepUntil: String?
+    var PremiereDate: String?
+    var IsLive: Bool?
+    var IsNews: Bool?
+    var IsSports: Bool?
+    var IsSeries: Bool?
+    var IsMovie: Bool?
+    var IsKids: Bool?
+    var IsRepeat: Bool?
+    var IsPremiere: Bool?
+    var RecordAnyChannel: Bool?
+    var RecordAnyTime: Bool?
+    var RecordNewOnly: Bool?
+    var SkipEpisodesInLibrary: Bool?
     var DateCreated: String?
     var ChannelName: String?
     var EpisodeTitle: String?

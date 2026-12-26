@@ -1808,13 +1808,6 @@ impl Bluefin {
                 scroll: rail,
                 heading,
             } = self.rails.layout(&title);
-            let destination = rows.first().map(|t| t.shelf).filter(|s| {
-                self.shelf == Shelf::Home
-                    && *s != Shelf::Home
-                    && !title.starts_with("Continue")
-                    && rows.iter().all(|t| t.shelf == *s)
-            });
-            let personal = title.starts_with("My ") || title == "Following";
             let mut row = div()
                 .id(format!("artwork-shelf-{title}"))
                 .flex()
@@ -1827,10 +1820,11 @@ impl Bluefin {
                 .track_scroll(&rail);
             let landscape = surface::landscape_row(&rows);
             let book = (surface::is_book(&rows) || rows.is_empty()) && !landscape;
+            let media = book && surface::media_shelf(self.shelf);
             let ideal = if columns && index < 2 {
                 ((stage_width - 32.) / 6. - surface::GAP * 2. / 3.).floor()
             } else {
-                surface::card_width(book, compact, portrait)
+                surface::card_width(self.shelf, book, compact, portrait)
             };
             let grid = mode == 3;
             let two = mode == 2;
@@ -1917,6 +1911,9 @@ impl Bluefin {
                     let width = ideal;
                     let print = t.shelf == Shelf::Books || (book && surface::poster_title(t));
                     let artist = t.category == "MusicArtist";
+                    let radius = if media && print { 6. } else if media { 12. } else { 17. };
+                    let credit = if media { surface::media_credit(t) } else { &t.subtitle };
+                    let show_credit = !credit.is_empty() && (!print || media);
                     let height = if landscape && series::direct(t) {
                         width * 0.75
                     } else if print {
@@ -1933,7 +1930,7 @@ impl Bluefin {
                         .justify_between()
                         .w_full()
                         .h(px(height))
-                        .rounded(px(17.))
+                        .rounded(px(radius))
                         .overflow_hidden()
                         .bg(rgb(PERIWINKLE))
                         .text_color(rgb(NAVY));
@@ -1956,7 +1953,7 @@ impl Bluefin {
                     if let Some(poster) = poster {
                         cover = cover
                             .bg(rgba((PERIWINKLE << 8) | 28))
-                            .child(poster.card(17.));
+                            .child(poster.card(radius));
                     } else if let Some(art) = artwork {
                         cover = cover.bg(rgba((PERIWINKLE << 8) | 28));
                         if artist {
@@ -1972,7 +1969,7 @@ impl Bluefin {
                                         .object_fit(ObjectFit::Cover),
                                 );
                         } else {
-                            cover = cover.child(cinema::fitted(art, width, height, 17.));
+                            cover = cover.child(cinema::fitted(art, width, height, radius));
                         }
                     } else {
                         cover = cover
@@ -2046,7 +2043,7 @@ impl Bluefin {
                             div()
                                 .absolute()
                                 .inset_0()
-                                .rounded(px(17.))
+                                .rounded(px(radius))
                                 .when(artist, |d| d.rounded_full())
                                 .border(px(3.))
                                 .border_color(rgb(PERIWINKLE)),
@@ -2080,22 +2077,23 @@ impl Bluefin {
                                         .child(
                                             div()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .when(print, |d| d.line_clamp(2).text_ellipsis())
-                                                .when(!print, |d| d.truncate())
-                                                .text_size(px(if compact { 15. } else { 17. }))
+                                                .when(print && !show_credit, |d| d.line_clamp(2).text_ellipsis())
+                                                .when(!print || show_credit, |d| d.truncate())
+                                                .text_size(px(if media { 19. } else if compact { 15. } else { 17. }))
                                                 .line_height(px(21.))
                                                 .child(t.title.clone()),
                                         )
-                                        .when(!t.subtitle.is_empty() && !print, |d| {
+                                        .when(show_credit, |d| {
                                             d.child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(13.))
-                                                    .text_color(rgba((ink << 8) | 203))
+                                                    .text_size(px(if media { 16. } else { 13. }))
+                                                    .when(media, |d| d.line_height(px(21.)))
+                                                    .text_color(rgba((ink << 8) | if media { 222 } else { 203 }))
                                                     .child(if t.shelf == Shelf::Live {
                                                         t.category.clone()
                                                     } else {
-                                                        t.subtitle.clone()
+                                                        credit.to_owned()
                                                     }),
                                             )
                                         }),
@@ -2191,28 +2189,26 @@ impl Bluefin {
             } else if distant && heading.get() > px(0.) && !cfg!(target_os = "tvos") {
                 section.child(div().flex_none().h(heading.get()))
             } else {
+                let heading_label = div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .text_size(px(if compact { 22. } else { 26. }))
+                    .line_height(px(32.))
+                    .font_weight(FontWeight::BOLD);
                 #[cfg(target_os = "tvos")]
-                let section = section.child(self.home_heading(
-                    &deck,
-                    index,
-                    title,
-                    compact,
-                    destination,
-                    personal,
-                    cx,
-                ));
+                let section = {
+                    let moving = self.shelf_is_moving(&title);
+                    section.child(heading_label.child(div().min_w_0().truncate().child(title))
+                        .when(moving, |d| d.child(div().text_sm()
+                            .child("Up or Down to move · Select to drop · Back to cancel"))))
+                };
                 #[cfg(not(target_os = "tvos"))]
                 let section = section.on_children_prepainted(move |bounds, _, _| {
                     if let Some(title) = bounds.first() {
                         heading.set(title.size.height);
                     }
-                })
-                .child(div().id(("section",index)).flex().items_center().gap(px(6.))
-                    .text_size(px(if compact {22.} else {26.})).line_height(px(32.)).font_weight(FontWeight::BOLD)
-                    .child(title)
-                    .when_some(destination, |d,shelf| d.cursor_pointer().hover(|d| d.opacity(0.78))
-                        .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" stroke="black" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#).size(px(18.)).text_color(rgb(ink)))
-                        .on_click(cx.listener(move |this,_,_,cx|{this.browse(shelf);this.all_titles = personal && shelf.has_library();this.changed(cx);}))));
+                }).child(heading_label.child(title));
                 section
             };
             let section = section

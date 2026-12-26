@@ -137,6 +137,19 @@ impl Bank {
         weights.truncate(PROFILES * count);
         Some(Self { weights, count })
     }
+    // The fourth fixture in the Den has a patterned shade. Keep its traced
+    // fraction separate so its filter cannot darken a neighbouring light.
+    pub fn pendant_shares(&self) -> [f32; PROFILES] {
+        let mut shares = [0.; PROFILES];
+        if self.count >= 4 {
+            for (share, row) in shares.iter_mut().zip(self.weights.chunks_exact(self.count)) {
+                let total = row.iter().map(|&w| u32::from(w)).sum::<u32>();
+                *share = f32::from(row[3]) / total.max(1) as f32;
+            }
+        }
+        shares
+    }
+
     pub fn palette(&self, master: [f32; 4], bulbs: &Settings) -> Palette {
         let mut palette = [master; PROFILES + 1];
         if self.count == 0 || bulbs[..self.count].iter().all(|b| *b == Bulb::default()) {
@@ -291,6 +304,19 @@ mod tests {
             let mut points = vec![[0; 16]; (size - 640) / 6];
             let bank = Bank::read(PACK, room, &mut points).unwrap();
             let mut bulbs = Settings::default();
+            if room == 0 {
+                let shares = bank.pendant_shares();
+                assert_eq!(shares[3], 1.);
+                assert_eq!(shares[0], 0.);
+                let mut only_pendant = Settings::default();
+                for (j, bulb) in only_pendant.iter_mut().enumerate() {
+                    bulb.dimmed = if j == 3 { 0 } else { 100 };
+                }
+                let isolated = bank.palette([1.; 4], &only_pendant);
+                for (i, fraction) in shares.iter().enumerate() {
+                    assert!((isolated[i + 1][3] - fraction).abs() < 1e-5);
+                }
+            }
             let base = [1., 0.85, 0.6, 0.7];
             assert_eq!(bank.palette(base, &bulbs), [base; PROFILES + 1]);
             for bulb in &mut bulbs {

@@ -118,11 +118,7 @@ impl Layout {
             .find(|&&(p, i, _)| p == page && i == item)
             .map_or(1, |e| e.2);
         // A previously collapsed shelf must remain reachable after the upgrade.
-        if cfg!(target_os = "tvos") {
-            mode.max(1)
-        } else {
-            mode
-        }
+        mode.max(1)
     }
     pub fn mode(&self, shelf: Shelf, name: &str) -> u8 {
         self.get(key(shelf.title()), key(name))
@@ -214,53 +210,29 @@ impl Bluefin {
     }
 
     #[cfg(target_os = "tvos")]
-    pub(super) fn home_heading(
-        &self,
-        deck: &Deck,
-        index: usize,
-        title: String,
-        compact: bool,
-        destination: Option<Shelf>,
-        personal: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let lines = deck.lines.clone();
-        let id = lines[index].0;
-        div()
-            .id(("shelf-heading", id as usize))
-            .flex()
-            .items_center()
-            .gap_4()
-            .text_size(px(if compact { 22. } else { 26. }))
-            .line_height(px(32.))
-            .font_weight(FontWeight::BOLD)
-            .child(div().min_w_0().truncate().child(title))
-            .when(
-                self.shelves.moving.as_ref().is_some_and(|m| m.row == id),
-                |d| {
-                    d.child(
-                        div()
-                            .text_sm()
-                            .child("Up or Down to move · Select to drop · Back to cancel"),
-                    )
-                },
-            )
-            .on_click(cx.listener(move |ui, _, _, cx| {
-                if !ui.tv_focus.holding_heading()
-                    && let Some(shelf) = destination
-                {
-                    ui.browse(shelf);
-                    ui.all_titles = personal && shelf.has_library();
-                    ui.changed(cx);
-                } else if lines.len() > 1 {
-                    ui.shelves.moving = Some(Move {
-                        page: key(Shelf::Home.title()),
-                        row: id,
-                        order: lines.iter().map(|entry| entry.0).collect(),
-                    });
-                    cx.notify();
-                }
-            }))
+    pub(super) fn begin_shelf_move(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let order: Vec<_> = self
+            .display_groups(&self.results())
+            .iter()
+            .map(|(title, _)| key(title))
+            .collect();
+        if order.len() < 2 || index >= order.len() {
+            return false;
+        }
+        self.shelves.moving = Some(Move {
+            page: key(self.shelf.title()),
+            row: order[index],
+            order,
+        });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn shelf_is_moving(&self, title: &str) -> bool {
+        self.shelves
+            .moving
+            .as_ref()
+            .is_some_and(|m| m.row == key(title))
     }
 
     fn edit_shelf(
@@ -301,55 +273,127 @@ impl Bluefin {
         #[cfg(not(target_os = "tvos"))]
         let positions = lines.clone();
         #[cfg(not(target_os = "tvos"))]
-        let grip=div().size(px(44.)).flex_none().cursor_grab().flex().items_center().justify_center()
-            .child(gpui::svg().size(px(21.)).text_color(rgba((ink<<8)|180)).data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1" stroke="black" stroke-width="3.6" stroke-linecap="round"/></svg>"#))
-            .relative().child(gpui::canvas(move|bounds,w,_|{
-                    positions[index].1.set(bounds.center().y);
-                    w.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
-                },
-                move|bounds,grip,w,_|{
-                    let clip=w.content_mask().bounds;
-                    if !active && !bounds.intersects(&clip){return}
-                    let pointer=move |contact:Option<u64>,phase:TouchPhase,point:Point<Pixels>,w:&mut Window,cx:&mut App|{
-                        if phase==TouchPhase::Started {
-                            // A shelf can scroll beneath a floating bar. Its
-                            // grip must only acquire a visible contact. Once
-                            // acquired, a drag may continue outside the grip.
-                            if !bounds.contains(&point)||!grip.is_hovered_at(point,w){return}
+        let grip = div()
+            .min_w_0()
+            .flex_1()
+            .h_full()
+            .cursor_grab()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
+            )
+            .relative()
+            .child(
+                gpui::canvas(
+                    move |bounds, w, _| {
+                        positions[index].1.set(bounds.center().y);
+                        w.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
+                    },
+                    move |bounds, grip, w, _| {
+                        let clip = w.content_mask().bounds;
+                        if !active && !bounds.intersects(&clip) {
+                            return;
                         }
-                        let handled=owner.update(cx,|ui,cx|{
-                            if ui.shelf!=page{return false}
-                            if phase==TouchPhase::Started {
-                                if ui.shelves.drag.is_some(){return false}
-                                ui.shelves.drag=Some(Drag{id:contact,from:id,to:id,y:point.y,time:motion::now()});
-                            }else{
-                                let Some(drag)=ui.shelves.drag.as_mut().filter(|d|d.from==id && d.id==contact) else{return false};
-                                drag.y=point.y;
-                                drag.to=destination(&lines,point.y);
-                                if phase!=TouchPhase::Moved {
-                                    let to=drag.to;
-                                    ui.shelves.reset();
-                                    if phase==TouchPhase::Ended && id!=to{
-                                        ui.edit_shelf(lines.iter().map(|l|l.0).collect(),id,to,None,cx);
-                                    }
+                        let pointer = move |contact: Option<u64>,
+                                            phase: TouchPhase,
+                                            point: Point<Pixels>,
+                                            w: &mut Window,
+                                            cx: &mut App| {
+                            if phase == TouchPhase::Started {
+                                // A shelf can scroll beneath a floating bar. Its
+                                // grip must only acquire a visible contact. Once
+                                // acquired, a drag may continue outside the grip.
+                                if !bounds.contains(&point) || !grip.is_hovered_at(point, w) {
+                                    return;
                                 }
                             }
-                            cx.notify();
-                            true
-                        }).unwrap_or(false);
-                        if handled {w.prevent_default();cx.stop_propagation();}
-                    };
-                    #[cfg(not(target_os = "tvos"))]
-                    let touch=pointer.clone();
-                    #[cfg(not(target_os = "tvos"))]
-                    w.on_mouse_event(move|e:&gpui::TouchEvent,p,w,cx|if p==DispatchPhase::Capture {touch(Some(e.id.0),e.phase,e.position,w,cx)});
-                    let down=pointer.clone();
-                    w.on_mouse_event(move|e:&gpui::MouseDownEvent,p,w,cx|if p==DispatchPhase::Capture && e.button==MouseButton::Left {down(None,TouchPhase::Started,e.position,w,cx)});
-                    let up=pointer.clone();
-                    w.on_mouse_event(move|e:&gpui::MouseUpEvent,p,w,cx|if p==DispatchPhase::Capture && e.button==MouseButton::Left {up(None,TouchPhase::Ended,e.position,w,cx)});
-                    w.on_mouse_event(move|e:&gpui::MouseMoveEvent,p,w,cx|if p==DispatchPhase::Capture && e.pressed_button==Some(MouseButton::Left){pointer(None,TouchPhase::Moved,e.position,w,cx)});
-            }).absolute().inset_0());
-        let items = deck.lines.clone();
+                            let handled = owner
+                                .update(cx, |ui, cx| {
+                                    if ui.shelf != page {
+                                        return false;
+                                    }
+                                    if phase == TouchPhase::Started {
+                                        if ui.shelves.drag.is_some() {
+                                            return false;
+                                        }
+                                        ui.shelves.drag = Some(Drag {
+                                            id: contact,
+                                            from: id,
+                                            to: id,
+                                            y: point.y,
+                                            time: motion::now(),
+                                        });
+                                    } else {
+                                        let Some(drag) = ui
+                                            .shelves
+                                            .drag
+                                            .as_mut()
+                                            .filter(|d| d.from == id && d.id == contact)
+                                        else {
+                                            return false;
+                                        };
+                                        drag.y = point.y;
+                                        drag.to = destination(&lines, point.y);
+                                        if phase != TouchPhase::Moved {
+                                            let to = drag.to;
+                                            ui.shelves.reset();
+                                            if phase == TouchPhase::Ended && id != to {
+                                                ui.edit_shelf(
+                                                    lines.iter().map(|l| l.0).collect(),
+                                                    id,
+                                                    to,
+                                                    None,
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if handled {
+                                w.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        };
+                        #[cfg(not(target_os = "tvos"))]
+                        let touch = pointer.clone();
+                        #[cfg(not(target_os = "tvos"))]
+                        w.on_mouse_event(move |e: &gpui::TouchEvent, p, w, cx| {
+                            if p == DispatchPhase::Capture {
+                                touch(Some(e.id.0), e.phase, e.position, w, cx)
+                            }
+                        });
+                        let down = pointer.clone();
+                        w.on_mouse_event(move |e: &gpui::MouseDownEvent, p, w, cx| {
+                            if p == DispatchPhase::Capture && e.button == MouseButton::Left {
+                                down(None, TouchPhase::Started, e.position, w, cx)
+                            }
+                        });
+                        let up = pointer.clone();
+                        w.on_mouse_event(move |e: &gpui::MouseUpEvent, p, w, cx| {
+                            if p == DispatchPhase::Capture && e.button == MouseButton::Left {
+                                up(None, TouchPhase::Ended, e.position, w, cx)
+                            }
+                        });
+                        w.on_mouse_event(move |e: &gpui::MouseMoveEvent, p, w, cx| {
+                            if p == DispatchPhase::Capture
+                                && e.pressed_button == Some(MouseButton::Left)
+                            {
+                                pointer(None, TouchPhase::Moved, e.position, w, cx)
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
         let mut row = div()
             .id(format!("shelf-{id}"))
             .flex()
@@ -364,72 +408,19 @@ impl Bluefin {
             });
         #[cfg(target_os = "tvos")]
         {
-            let moving = self.shelves.moving.as_ref().is_some_and(|m| m.row == id);
             row = row.child(
                 div()
-                    .id(("shelf-heading", id as usize))
-                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .h_full()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(title),
-                    )
-                    .when(moving, |d| {
-                        d.child(
-                            div()
-                                .text_sm()
-                                .child("Move with Up or Down · Select to drop · Back to cancel"),
-                        )
-                    })
-                    .on_click(cx.listener(move |ui, _, _, cx| {
-                        if items.len() > 1 {
-                            ui.shelves.moving = Some(Move {
-                                page: key(page.title()),
-                                row: id,
-                                order: items.iter().map(|entry| entry.0).collect(),
-                            });
-                            cx.notify();
-                        }
-                    })),
+                    .truncate()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(title),
             );
         }
         #[cfg(not(target_os = "tvos"))]
         {
-            row = row.child(grip).child(
-                div()
-                    .id("collapse")
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .gap_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(title),
-                    )
-                    .child(div().text_sm().child(if mode == 0 { "›" } else { "⌄" }))
-                    .on_click(cx.listener(move |ui, _, _, cx| {
-                        ui.edit_shelf(
-                            items.iter().map(|l| l.0).collect(),
-                            id,
-                            id,
-                            Some(u8::from(mode == 0)),
-                            cx,
-                        );
-                    })),
-            );
+            row = row.child(grip);
         }
         let mut toggle = div()
             .flex()
@@ -548,6 +539,20 @@ fn destination(lines: &[(Key, Cell<Pixels>)], y: Pixels) -> Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_collapsed_rows_reopen_without_reordering_the_page() {
+        let mut layout = Layout::default();
+        let names = ["Drama", "Comedy"];
+        let page = key(Shelf::Movies.title());
+        let row = key(names[1]);
+        layout.change(page, names.map(key).to_vec(), row, row, Some(0));
+        let restored = Layout::from_values(layout.values());
+        assert_eq!(restored.mode(Shelf::Movies, names[1]), 1);
+        let mut ordered = names;
+        restored.sort(Shelf::Movies, &mut ordered, |s| s);
+        assert_eq!(ordered, names);
+    }
+
     #[test]
     fn remote_reordering_previews_then_drops_or_cancels() {
         let mut layout = Layout::default();

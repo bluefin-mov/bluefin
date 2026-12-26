@@ -342,8 +342,31 @@ impl Mesh {
         }
     }
     fn print_on_wall(&mut self, k: f32, y: f32, z: f32, w: f32, h: f32, chart: Chart) {
-        self.stock([k * 3.022, y, z], [0.052, h + 0.092, w + 0.092], TRIM);
-        self.stock([k * 2.996, y, z], [0.012, h + 0.023, w + 0.023], BRASS);
+        // Twelve quads, matching the two old backing blocks exactly. The
+        // opening is now genuinely hollow: wood returns project from the wall,
+        // the front rail catches light, and a gilt bevel meets recessed paper.
+        // Keep this topology stable for the per-vertex illumination packs.
+        let profile = [(0., 0.), (0., 0.068), (0.037, 0.068), (0.046, 0.064)];
+        for side in 0..4 {
+            for (band, pair) in profile.windows(2).enumerate() {
+                let [(a, depth), (b, next)] = [pair[0], pair[1]];
+                let [outward, front, _] = unit([next - depth, b - a, 0.]);
+                let local_normal = [
+                    [0., outward, front], [outward, 0., front],
+                    [0., -outward, front], [-outward, 0., front],
+                ][side];
+                let normal = [-k * local_normal[2], local_normal[1], k * local_normal[0]];
+                self.grid(1, 1, if band == 2 { BRASS } else { TRIM }, |u, v| {
+                    let (inset, relief) = pair[v as usize];
+                    let rx = w * 0.5 + 0.046 - inset;
+                    let ry = h * 0.5 + 0.046 - inset;
+                    let [along, height] = [
+                        [-rx, ry], [rx, ry], [rx, -ry], [-rx, -ry],
+                    ][(side + u as usize) % 4];
+                    ([k * (3.048 - relief), y + height, z + k * along], normal, [u, v])
+                });
+            }
+        }
         self.panel([k * 2.984, y, z], [0., 0., k * w], [0., h, 0.], chart, 145);
     }
     fn ceiling_spot(&mut self, pos: V, r: f32) {

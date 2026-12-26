@@ -31,6 +31,7 @@ fn density(cols: usize, rows: usize, finish: u32) -> (usize, usize) {
         (126, _, 10) => (3, 2),    // pinch pleats
         (252, 2, 9) => (2, 5),     // fern
         (218, 2..=6, _) => (2, 2), // heart-shaped trailing leaves
+        (250, 16, _) => (12, 2),  // rolled edge follows all sixteen scallops
         (189, 96, _) => (3, 1),    // scalloped glass
         (188 | 216 | 217 | 105 | 190 | 255, 16 | 32, 2..=16) => (3, 2),
         (_, 16 | 32 | 40, _) => (3, 1),

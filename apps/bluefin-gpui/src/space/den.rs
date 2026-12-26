@@ -908,7 +908,29 @@ impl Mesh {
             z += side
                 * (fold * (2. * ease((t - 2.) / 4.) - 1.)
                     + 0.016 * (u * 15. + v * 6.).cos() * skirt);
-            [x, y.max(0.026), z]
+            // Keep the valleys of each fold above the sofa's rounded core,
+            // including its 12 mm crown. Ease into contact over the last
+            // centimetre so that yarn highlights follow a continuous normal.
+            let mut point = [x, y.max(0.026), z];
+            for (centre, size) in [
+                ([1.04, 0.34, 1.67], [1.11, 0.56, 1.03]),
+                ([1.04, 0.72, 2.05], [1.08, 0.90, 0.38]),
+            ] {
+                let radius = (size[2] * 0.38_f32).min(0.152);
+                let offset = [0, 1, 2].map(|i| {
+                    let d = point[i] - centre[i];
+                    let half = size[i] * 0.5 - radius;
+                    d - d.clamp(-half, half)
+                });
+                let dist = (offset[0].powi(2) + offset[1].powi(2) + offset[2].powi(2)).sqrt();
+                let lift = radius + 0.018 - dist;
+                if lift > -0.010 && dist > 0. {
+                    let blend = (0.010 - lift.abs()).max(0.);
+                    let push = lift.max(0.) + blend * blend / 0.040;
+                    point = at(point, scale(offset, push / dist));
+                }
+            }
+            point
         };
         let (cols, rows) = (48, 48);
         // Accumulate arc length on each warp and weft. The swatch has

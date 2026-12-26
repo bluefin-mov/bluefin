@@ -742,6 +742,45 @@ fn den_transfer_distinguishes_shadow_from_light_bounced_around_furniture() {
 mod chair;
 
 #[test]
+fn den_sofa_knit_clears_the_seat_and_back_even_between_vertices() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
+    let mut count = 0;
+    for face in mesh.indices[..mesh.mirror_start as usize * 4].chunks_exact(12) {
+        let points = [0, 4, 8].map(|at| {
+            let idx = u32::from_le_bytes(face[at..at + 4].try_into().unwrap()) as usize;
+            &mesh.data[idx * STRIDE..][..STRIDE]
+        });
+        if (float(&points[0][44..]) * 255.).round() != 60. || float(&points[0][8..]) < 0. {
+            continue;
+        }
+        count += 1;
+        let [a, b, c] = points.map(|v| [float(v), float(&v[4..]), float(&v[8..]) - 0.83]);
+        for p in [
+            a,
+            std::array::from_fn(|i| (a[i] + b[i]) / 2.),
+            std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.),
+        ] {
+            // Each rounded cushion has a 12 mm crown beyond its core.
+            for (center, size) in [
+                ([1.04, 0.34, 1.67], [1.11, 0.56, 1.03]),
+                ([1.04, 0.72, 2.05], [1.08, 0.90, 0.38]),
+            ] {
+                let radius = (size[2] * 0.38_f32).min(0.152);
+                let d =
+                    [0, 1, 2].map(|i| ((p[i] - center[i]).abs() - size[i] / 2. + radius).max(0.));
+                let clearance = d[0].hypot(d[1]).hypot(d[2]) - radius;
+                assert!(
+                    clearance > 0.012,
+                    "sofa visible through throw at {p:?}, gap {clearance}"
+                );
+            }
+        }
+    }
+    assert!(count > 4000);
+}
+
+#[test]
 fn den_reading_chair_and_throw_face_the_rug_clear_of_the_sideboard() {
     let kit = Kit::read(SCENE).unwrap();
     let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
@@ -1171,7 +1210,7 @@ fn den_case_clears_wall_and_both_feet_rest_on_the_slab() {
 }
 
 #[test]
-fn den_mat_meets_the_recessed_print_and_opal_glass_surrounds_the_bulb() {
+fn den_mat_meets_the_recessed_print_and_stained_glass_leaves_the_bulb_exposed() {
     let kit = Kit::read(SCENE).unwrap();
     let mesh = Mesh::build(&kit, 0, true, 16. / 9., false, MODEL, 0).unwrap();
     let points = |code: u8| {
@@ -1212,10 +1251,51 @@ fn den_mat_meets_the_recessed_print_and_opal_glass_surrounds_the_bulb() {
     let shade = bounds(189, 4);
     let bulb = bounds(194, 4);
     assert!(shade[0] < bulb[0] && shade[1] > bulb[1]);
-    let diffuser = bounds(250, 4);
-    assert!(diffuser[0] > shade[0] && diffuser[1] < bulb[0]);
-    assert!(bounds(250, 0)[0] < 5.04 && bounds(250, 0)[1] > 5.66);
+    let trim = bounds(250, 4);
+    assert!(trim[0] < shade[0] && trim[1] < bulb[0]);
+    assert!(points(250).all(|v| {
+        let radius = (float(v) - 5.35).hypot(float(&v[8..]) - 1.03);
+        (0.349..0.359).contains(&radius)
+    }));
     assert!(points(189).all(|v| (float(v) - 5.35).hypot(float(&v[8..]) - 1.03) <= 0.3541));
+}
+
+#[test]
+fn wall_prints_have_a_recessed_opening_and_lit_three_dimensional_returns() {
+    let kit = Kit::read(SCENE).unwrap();
+    let mesh = Mesh::build(&kit, 1, false, 16. / 9., false, MODEL, 1).unwrap();
+    for k in [-1., 1.] {
+        let (y, w, h) = if k > 0. {
+            (2.031, 1.263, 0.811)
+        } else {
+            (2.171, 0.912, 1.033)
+        };
+        let vertices = || mesh.data.chunks_exact(STRIDE).take(mesh.split as usize);
+        let material = |v: &[u8]| (float(&v[44..]) * 255.).round() as u8;
+        let paper: Vec<_> = vertices()
+            .filter(|v| material(v) == 145 && float(v) * k > 2.9)
+            .collect();
+        assert!(!paper.is_empty(), "missing print on wall {k}");
+        assert!(paper.iter().all(|v| (float(v) * k - 2.984).abs() < 0.00001));
+        // The gilt bevel is in front of the paper at its outer edge and
+        // terminates precisely at the paper plane. Its normal faces into
+        // the opening, so it remains a solid reveal from an oblique seat.
+        let gilt: Vec<_> = vertices()
+            .filter(|v| {
+                material(v) == 198
+                    && (float(v) * k - 2.982).abs() < 0.0021
+                    && (float(&v[4..]) - y).abs() <= h * 0.5 + 0.01
+                    && (float(&v[8..]) - 0.117).abs() <= w * 0.5 + 0.01
+            })
+            .collect();
+        assert_eq!(gilt.len(), 16, "four separate bevel faces on wall {k}");
+        assert!(gilt.iter().any(|v| (float(v) * k - 2.98).abs() < 0.00001));
+        assert!(gilt.iter().any(|v| (float(v) * k - 2.984).abs() < 0.00001));
+        assert!(gilt.iter().all(|v| float(&v[12..]) * k < -0.5));
+        assert!(vertices().any(|v| material(v) == 197
+            && (float(v) * k - 3.048).abs() < 0.00001
+            && (float(&v[4..]) - (y + h * 0.5 + 0.046)).abs() < 0.00001));
+    }
 }
 
 #[test]

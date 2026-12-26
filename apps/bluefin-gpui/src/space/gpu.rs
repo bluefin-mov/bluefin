@@ -8,13 +8,20 @@ use g::util::DeviceExt;
 #[cfg(target_family = "wasm")]
 use gpui_wgpu::{WgpuContext, overlay, wgpu as g};
 
+#[cfg(not(target_family = "wasm"))]
+#[path = "native_raster.rs"]
+mod native_raster;
+
 pub struct Pass {
-    #[cfg(target_family = "wasm")]
     submitted: std::sync::Arc<std::sync::atomic::AtomicU32>,
     ctx: WgpuContext,
     surface: Option<g::Surface<'static>>,
     config: g::SurfaceConfiguration,
     pipeline: g::RenderPipeline,
+    #[cfg(not(target_family = "wasm"))]
+    raster: native_raster::Raster,
+    #[cfg(not(target_family = "wasm"))]
+    room_extent: Option<[u32; 2]>,
     #[cfg(target_family = "wasm")]
     optics: lens::Optics,
     uniform: g::Buffer,
@@ -74,6 +81,7 @@ fn image_view(ctx: &WgpuContext, pixels: &image::RgbaImage) -> g::TextureView {
 }
 const BASE_WORDS: usize = 136 + geometry::sky::WORDS;
 const UNIFORM_BYTES: usize = (BASE_WORDS
+    + geometry::fixtures::PROFILES
     + 4 * (geometry::fixtures::PROFILES + 4 + 2 * geometry::fixtures::GLOSS_LIGHTS))
     * 4;
 impl Pass {
@@ -130,8 +138,14 @@ impl Pass {
             label: Some("Listening room"),
             source: g::ShaderSource::Wgsl(include_str!("interior.wgsl").into()),
         });
+        #[cfg(not(target_family = "wasm"))]
+        let native_layout = native_raster::layout(d);
+        #[cfg(not(target_family = "wasm"))]
+        let material_layout = Some(&native_layout);
+        #[cfg(target_family = "wasm")]
+        let material_layout = None;
         let pipeline=d.create_render_pipeline(&g::RenderPipelineDescriptor{
-            label:Some("Listening room"),layout:None,
+            label:Some("Listening room"),layout:material_layout,
             vertex:g::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),
             buffers:&[g::VertexBufferLayout{array_stride:geometry::STRIDE as u64,step_mode:g::VertexStepMode::Vertex,
                 attributes:&g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4,6=>Unorm8x4,7=>Unorm8x4,8=>Unorm8x4]}]},
@@ -141,6 +155,8 @@ impl Pass {
             depth_stencil:Some(g::DepthStencilState{format:g::TextureFormat::Depth24Plus,depth_write_enabled:Some(true),
                 depth_compare:Some(g::CompareFunction::LessEqual),stencil:Default::default(),bias:Default::default()}),
         });
+        #[cfg(not(target_family = "wasm"))]
+        let raster = native_raster::Raster::new(d, &shader, &native_layout, format);
         let integrator = d.create_shader_module(g::ShaderModuleDescriptor {
             label: Some("Video light sources"),
             source: g::ShaderSource::Wgsl(include_str!("light.wgsl").into()),
@@ -239,6 +255,10 @@ impl Pass {
             surface: Some(surface),
             config,
             pipeline,
+            #[cfg(not(target_family = "wasm"))]
+            raster,
+            #[cfg(not(target_family = "wasm"))]
+            room_extent: None,
             #[cfg(target_family = "wasm")]
             optics,
             uniform,
@@ -254,7 +274,6 @@ impl Pass {
             #[cfg(target_family = "wasm")]
             readable: None,
             bank: Default::default(),
-            #[cfg(target_family = "wasm")]
             submitted: Default::default(),
             mesh: None,
             indices: None,
@@ -399,6 +418,8 @@ impl Pass {
     // or a decoded picture. A new Metal layer always gets a fresh surface.
     #[cfg(target_vendor = "apple")]
     pub(super) fn park(&mut self) {
+        self.raster.clear();
+        self.room_extent = None;
         self.surface = None;
         self.depth = None;
         self.group = None;
@@ -436,7 +457,11 @@ impl Pass {
         true
     }
 
-    #[cfg(target_family = "wasm")]
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn room_extent(&mut self, extent: [u32; 2]) {
+        self.room_extent = Some(extent);
+    }
+
     pub fn busy(&self) -> bool {
         self.submitted.load(std::sync::atomic::Ordering::Relaxed) >= 2
     }
@@ -470,6 +495,18 @@ impl Pass {
         };
         let color = frame.texture.create_view(&Default::default());
         let depth = self.depth.get_or_insert_with(|| depth(d, &frame.texture));
+        #[cfg(not(target_family = "wasm"))]
+        let separate_movie = self.room_extent.is_some_and(|extent| extent != [w, h]);
+        #[cfg(not(target_family = "wasm"))]
+        if separate_movie {
+            self.raster.prepare(d, &self.sampler, self.room_extent.unwrap());
+        }
+        let room_color = &color;
+        let room_depth = &*depth;
+        #[cfg(not(target_family = "wasm"))]
+        let (room_color, room_depth) = if separate_movie {
+            (self.raster.color.as_ref().unwrap(), self.raster.depth.as_ref().unwrap())
+        } else { (room_color, room_depth) };
         let group = self.group.get_or_insert_with(|| {
             let mut entries = vec![
                 g::BindGroupEntry {
@@ -518,7 +555,11 @@ impl Pass {
             geometry::fixtures::specular(s.room_id(), s.lighting(), &s.bulbs.borrow()[s.room_id()]);
         let (discs, flux) = receiver[12..].split_at_mut(4 * geometry::fixtures::GLOSS_LIGHTS);
         discs.copy_from_slice(lamps.as_flattened());
+        let (flux, pendant) = flux.split_at_mut(power.as_flattened().len());
         flux.copy_from_slice(power.as_flattened());
+        if s.room_id() == 0 {
+            pendant.copy_from_slice(&self.bank.pendant_shares());
+        }
         values[..16].copy_from_slice(&camera.projection);
         values[16..32].copy_from_slice(&camera.view);
         values[32..35].copy_from_slice(&camera.eye);
@@ -629,7 +670,7 @@ impl Pass {
             let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
                 label: Some("Room and screen"),
                 color_attachments: &[Some(g::RenderPassColorAttachment {
-                    view: &color,
+                    view: room_color,
                     resolve_target: None,
                     depth_slice: None,
                     ops: g::Operations {
@@ -638,7 +679,7 @@ impl Pass {
                     },
                 })],
                 depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
-                    view: depth,
+                    view: room_depth,
                     depth_ops: Some(g::Operations {
                         load: g::LoadOp::Clear(1.),
                         store: g::StoreOp::Discard,
@@ -698,11 +739,47 @@ impl Pass {
                 }
             }
         }
+        #[cfg(not(target_family = "wasm"))]
+        if separate_movie {
+            self.raster.resolve(&mut encoder, &color);
+            // Full-resolution depth contains the actual room and foreground.
+            // Only the receiver/movie receives a second material evaluation.
+            let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
+                label: Some("Native full-resolution occlusion"),
+                depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
+                    view: depth, depth_ops: Some(g::Operations { load: g::LoadOp::Clear(1.), store: g::StoreOp::Store }), stencil_ops: None,
+                }), ..Default::default()
+            });
+            let mesh = self.mesh.as_ref().unwrap();
+            let [split, actor, _] = self.bounds;
+            pass.set_bind_group(0, &*group, &[]);
+            pass.set_vertex_buffer(0, mesh.slice(..));
+            pass.set_pipeline(&self.raster.depth_only);
+            if let Some(indices) = &self.indices {
+                pass.set_index_buffer(indices.slice(..), if self.mirror_start != 0 { g::IndexFormat::Uint32 } else { g::IndexFormat::Uint16 });
+                self.plan.visible(false, moving, &camera.projection, &camera.view, camera.eye,
+                    |range| pass.draw_indexed(range, 0, 0..1));
+            } else { pass.draw(0..split, 0..1); }
+            drop(pass);
+            let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
+                label: Some("Native full-resolution movie"),
+                color_attachments: &[Some(g::RenderPassColorAttachment {
+                    view: &color, resolve_target: None, depth_slice: None,
+                    ops: g::Operations { load: g::LoadOp::Load, store: g::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
+                    view: depth, depth_ops: Some(g::Operations { load: g::LoadOp::Load, store: g::StoreOp::Discard }), stencil_ops: None,
+                }), ..Default::default()
+            });
+            pass.set_bind_group(0, &*group, &[]);
+            pass.set_vertex_buffer(0, mesh.slice(..));
+            pass.set_pipeline(&self.pipeline);
+            pass.draw(split..actor, 1..2);
+        }
         #[cfg(target_family = "wasm")]
         self.optics
             .composite(s, d, &self.sampler, &frame.texture, &color, &mut encoder);
         q.submit([encoder.finish()]);
-        #[cfg(target_family = "wasm")]
         {
             use std::sync::atomic::Ordering;
             let pending = self.submitted.clone();

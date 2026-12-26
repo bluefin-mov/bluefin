@@ -422,7 +422,12 @@ impl Bluefin {
         {
             ((viewport - 2. * GAP) / 3.).floor()
         } else {
-            card_width(is_book(items) && !landscape_row(items), compact, portrait)
+            card_width(
+                self.shelf,
+                is_book(items) && !landscape_row(items),
+                compact,
+                portrait,
+            )
         };
         let x = col as f32 * (width + GAP);
         let mut offset = rail.offset();
@@ -617,7 +622,38 @@ pub(super) fn landscape_row(items: &[&Tile]) -> bool {
     score > 0
 }
 
-pub(super) fn card_width(book: bool, compact: bool, portrait: bool) -> f32 {
+// Keep the catalog's portrait jackets, artist circles and square sleeves.
+// The remote and virtualized row must use exactly the same horizontal pitch.
+pub(super) fn media_shelf(shelf: crate::Shelf) -> bool {
+    use crate::Shelf::*;
+    cfg!(target_os = "tvos") && matches!(shelf, Music | Podcasts | Books | Audiobooks)
+}
+
+pub(super) fn media_credit(tile: &Tile) -> &str {
+    let subtitle = tile.subtitle.trim();
+    if tile.shelf == crate::Shelf::Music
+        && tile.category == "Audio"
+        && matches!(subtitle, "Audio" | "")
+    {
+        if let Some(album) = tile.plan["album"].as_str().map(str::trim)
+            && !album.is_empty()
+            && album != tile.title
+        {
+            return album;
+        }
+        return "Song";
+    }
+    if subtitle == tile.title { "" } else { subtitle }
+}
+
+pub(super) fn card_width(shelf: crate::Shelf, book: bool, compact: bool, portrait: bool) -> f32 {
+    if book && media_shelf(shelf) {
+        return if shelf == crate::Shelf::Books {
+            178.
+        } else {
+            198.
+        };
+    }
     match (book, portrait, compact) {
         (true, true, _) => 144.,
         (true, false, _) => 164.,

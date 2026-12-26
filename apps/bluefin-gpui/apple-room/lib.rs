@@ -19,6 +19,7 @@ mod geometry;
 mod gpu;
 #[path = "../src/receiver/instruments.rs"]
 mod instruments;
+mod frame_budget;
 mod layout;
 #[path = "../src/space/lounge.rs"]
 mod lounge;
@@ -254,7 +255,7 @@ pub struct Player {
     source: Vec<u8>,
     current: Option<(u32, u32)>,
     plane: [f32; 5],
-    budget: camera::FrameBudget,
+    budget: frame_budget::FrameBudget,
     last_camera: Option<camera::Camera>,
     last: f64,
     surface_frame: Option<g::Texture>,
@@ -415,12 +416,12 @@ impl Player {
             camera.eye,
             [f.yaw, f.pitch],
             f.zoom,
-            f.rate > 0.,
         );
         self.last_camera = Some(camera.clone());
+        self.pass.room_extent(extent);
         self.pass.draw(
             s,
-            extent,
+            [f.width, f.height],
             &camera,
             true,
             self.budget.moving,
@@ -491,6 +492,7 @@ mod metal {
                 && player.pass.attach(surface)
             {
                 player.scene = new_scene(zone);
+                player.budget = Default::default();
                 player.resumed = true;
                 return Some(*player);
             }
@@ -584,6 +586,48 @@ mod metal {
             (close, hit),
             (false, Some(camera::Target::Receiver(_))) | (true, Some(camera::Target::Television))
         )
+    }
+
+    /// # Safety
+    /// Called on the serial render queue with a live player. A busy GPU is a
+    /// retry condition, not a failed renderer or a reason to replace the player.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bluefin_room_busy(player: *mut Player, now_ms: f64) -> bool {
+        let Some(player) = (unsafe { player.as_mut() }) else {
+            return false;
+        };
+        // Completion callbacks are driven by poll on native wgpu. This never
+        // waits for GPU work and never blocks the UI or the decoder clock.
+        let _ = player.ctx.device.poll(g::PollType::Poll);
+        if player.pass.busy() {
+            player.budget.saturated(now_ms);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// # Safety
+    /// Called on the serial render queue with a live player. Returns an absolute
+    /// host-clock deadline in seconds, or zero when no recovery redraw is due.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bluefin_room_refine_at(player: *const Player) -> f64 {
+        (unsafe { player.as_ref() })
+            .and_then(|player| player.budget.refine_at())
+            .map_or(0., |at| at / 1000.)
+    }
+
+    /// # Safety
+    /// Called once on the serial render queue before presenting a picture.
+    /// Only the Den has a fixed aperture independent of the movie dimensions.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bluefin_room_prepare_den(player: *mut Player) {
+        if let Some(p) = unsafe { player.as_mut() } {
+            // This is only a warm-up. The first real frame still owns
+            // the start of the lights and curtain animation and can retry.
+            let _ = p.select(Frame { display_aspect: 4. / 3., ..Default::default() });
+            p.resumed = true;
+        }
     }
 
     /// # Safety
@@ -840,6 +884,19 @@ mod tests {
             scene.frame.rate = 1.;
         }
     }
+    #[test]
+    fn room_material_shader_parses_and_validates() {
+        let source = include_str!("../src/space/interior.wgsl");
+        let module = g::naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+        g::naga::valid::Validator::new(
+            g::naga::valid::ValidationFlags::all(),
+            g::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+    }
+
     #[test]
     fn room_shader_fits_apple_family_limits() {
         let shader = include_str!("../src/space/interior.wgsl");

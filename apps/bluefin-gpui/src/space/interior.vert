@@ -62,7 +62,8 @@ vec3 radiance(vec2 cell){
 // falloff. This runs on the room vertices only. The transport bake supplies
 // visibility and indirect light. Separate strip UVs drive the wall inlays.
 uniform vec4 panelBox,stripBox;
-out vec3 ledFlux;
+out vec4 ledFlux;
+uniform vec4 pendantShare[24];
 mat2x3 ledBank(vec3 point,vec3 normal,bool spread){
     bool calibrated=stripBox.z==0.;
     vec2 size=calibrated?vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y)*.957:stripBox.zw;
@@ -116,7 +117,13 @@ vec3 ledColor(vec3 c) {
 }
 void main(){
     transport=paths;
-    vec4 bulb=bulbs[min(int(pathTint.w*255.+.5),96)];
+    int profile=min(int(pathTint.w*255.+.5),96);
+    vec4 bulb=bulbs[profile];
+    ledFlux.w=0.;
+    if(finishId==5 && profile>0){
+        int id=profile-1;
+        ledFlux.w=pendantShare[id/4][id%4];
+    }
     bulbFlux=vec4(bulb.rgb*bulb.rgb*bulb.a,bulb.a);
     bool guest=visitor.w>0.;
     float angle=guest?-visitor.z:((material==56.||material>=84.)?0.:spin);
@@ -139,14 +146,14 @@ void main(){
         n=normalize(vec3(normal.x*2.96/(3.333-travel),0.,1.));
     }
     edgeLight=vec3(0.);
-    ledFlux=vec3(0.);
+    ledFlux.rgb=vec3(0.);
     bool tube=finishId<=6 || (finishId==7 && stripBox.y<-.14);
     if(material==52. && led && hasPicture && aperture.x>0. && !tube && finishId!=9) {
         int finish=int(albedo.b*255.+.5);
         bool spread=stripBox.z>0. && (finish==0 || (finish>=195 && finish<=200) ||
             finish==220 || finish==221 || finish==234 || finish==235);
         mat2x3 bank=ledBank(p,n,spread);
-        ledFlux=bank[0];
+        ledFlux.rgb=bank[0];
         if(finishId==10 && p.z< -1.38 && p.y<.67 && finish==255) {
             // Console lacquer reflects the covered strip along the shelf.
             edgeLight=diffuser(1.,.5+p.x/2.17);
@@ -154,7 +161,7 @@ void main(){
         else if(spread)edgeLight=bank[1];
         else edgeLight=perimeterColor(p-(finishId==10?vec3(0.,1.278,.13):vec3(0.,1.211,.714)));
     }
-    ledFlux=ledColor(ledFlux);
+    ledFlux.rgb=ledColor(ledFlux.rgb);
     edgeLight=ledColor(edgeLight);
     // Two neighbouring skyline bearings yield a continuous shadow as
     // the sun clears the roof. Occlusion is interpolated up the wall.
@@ -167,7 +174,7 @@ void main(){
         float rightEdge=paths[b];
         if(j>=4){left=distribution[a];}
         if(j>=3 && j<7){rightEdge=distribution[b];}
-        ledFlux=vec3(mix(left,rightEdge,fract(bearing)),remaining.x,remaining.y*510.);
+        ledFlux.rgb=vec3(mix(left,rightEdge,fract(bearing)),remaining.x,remaining.y*510.);
     }
     if(material==53. && albedo.r>.3 && albedo.r<.7){
         // Long gravity waves. Phase is shared with hull motion and normals.
@@ -251,7 +258,7 @@ void main(){
     // Rigid TV and stereo surfaces carry their own transfer. Interpolate
     // energy, preserving the independent dimmer colour at each vertex.
     if((material>=84. || material==30. || material==29. || material==22. || (material>=12. && material<=16.)) && pathTint.w>0.){
-        ledFlux=vec3(1.,remaining.w*remaining.w/128.,0.);
+        ledFlux.rgb=vec3(1.,remaining.w*remaining.w/128.,0.);
         screenFlux=paths*paths*vec4(2.,1.,.125,.03125);
     }
     uv=texcoord;
