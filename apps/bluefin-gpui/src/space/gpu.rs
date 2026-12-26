@@ -9,6 +9,9 @@ use g::util::DeviceExt;
 use gpui_wgpu::{WgpuContext, overlay, wgpu as g};
 
 #[cfg(not(target_family = "wasm"))]
+#[path = "native_picture.rs"]
+mod native_picture;
+#[cfg(not(target_family = "wasm"))]
 #[path = "native_raster.rs"]
 mod native_raster;
 
@@ -156,7 +159,7 @@ impl Pass {
                 depth_compare:Some(g::CompareFunction::LessEqual),stencil:Default::default(),bias:Default::default()}),
         });
         #[cfg(not(target_family = "wasm"))]
-        let raster = native_raster::Raster::new(d, &shader, &native_layout, format);
+        let raster = native_raster::Raster::new(d, &ctx.queue, &shader, &native_layout, format);
         let integrator = d.create_shader_module(g::ShaderModuleDescriptor {
             label: Some("Video light sources"),
             source: g::ShaderSource::Wgsl(include_str!("light.wgsl").into()),
@@ -181,7 +184,14 @@ impl Pass {
                 fragment: Some(g::FragmentState {
                     module: &integrator,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: g::PipelineCompilationOptions {
+                        constants: if cfg!(target_vendor = "apple") && entry == "integrate" {
+                            &[("NATIVE_LIGHT_SAMPLING", 1.0)]
+                        } else {
+                            &[]
+                        },
+                        ..Default::default()
+                    },
                     targets: &[Some(g::ColorTargetState {
                         format: g::TextureFormat::Rgba8Unorm,
                         blend: temporal.then_some(g::BlendState {
@@ -287,6 +297,10 @@ impl Pass {
         })
     }
     pub fn geometry(&mut self, m: &geometry::Mesh) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.raster.view = None;
+        }
         self.bank = m.bank.clone();
         self.mesh = Some(
             self.ctx
@@ -481,6 +495,10 @@ impl Pass {
         let q = &self.ctx.queue;
         if self.depth.is_none() || self.config.width != w || self.config.height != h {
             s.controls_changed.set(true);
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.raster.view = None;
+            }
             self.config.width = w;
             self.config.height = h;
             // Metal mutates the backing UIView's layer on configuration.
@@ -507,18 +525,32 @@ impl Pass {
         let color = frame.texture.create_view(&Default::default());
         let depth = self.depth.get_or_insert_with(|| depth(d, &frame.texture));
         #[cfg(not(target_family = "wasm"))]
-        let separate_movie = self.room_extent.is_some_and(|extent| extent != [w, h]);
+        let separate_movie = self.room_extent.is_some();
         #[cfg(not(target_family = "wasm"))]
-        if separate_movie {
-            self.raster.prepare(d, &self.sampler, self.room_extent.unwrap());
+        let bake = separate_movie
+            && !moving
+            && s.shutdown() == 0.
+            && !s.theater()
+            && picture
+            && people.iter().all(Option::is_none)
+            && (s.frame.light >= 0. || s.frame.time - s.start >= 2.2 || s.reduced());
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(extent) = self.room_extent {
+            self.raster
+                .prepare(d, &self.sampler, extent, &self.maps[11], bake);
         }
         let room_color = &color;
         let room_depth = &*depth;
         #[cfg(not(target_family = "wasm"))]
         let (room_color, room_depth) = if separate_movie {
-            (self.raster.color.as_ref().unwrap(), self.raster.depth.as_ref().unwrap())
-        } else { (room_color, room_depth) };
-        let group = self.group.get_or_insert_with(|| {
+            (
+                self.raster.color.as_ref().unwrap(),
+                self.raster.depth.as_ref().unwrap(),
+            )
+        } else {
+            (room_color, room_depth)
+        };
+        let bind = |light: Option<&g::TextureView>| {
             let mut entries = vec![
                 g::BindGroupEntry {
                     binding: 0,
@@ -536,7 +568,10 @@ impl Pass {
                 }
                 entries.push(g::BindGroupEntry {
                     binding: i as u32 + 2,
-                    resource: g::BindingResource::TextureView(view),
+                    resource: g::BindingResource::TextureView(match i {
+                        11 | 12 => light.unwrap_or(view),
+                        _ => view,
+                    }),
                 });
             }
             d.create_bind_group(&g::BindGroupDescriptor {
@@ -544,7 +579,8 @@ impl Pass {
                 layout: &self.pipeline.get_bind_group_layout(0),
                 entries: &entries,
             })
-        });
+        };
+        let group = self.group.get_or_insert_with(|| bind(None));
         let mut values = [0f32; UNIFORM_BYTES / 4 - 4];
         values[80..84].copy_from_slice(&self.plane[..4]);
         values[84..88].copy_from_slice(&self.strip);
@@ -677,7 +713,10 @@ impl Pass {
             });
             pass.draw(0..3, 0..1);
         }
-        {
+        let Some(mesh) = &self.mesh else { return false };
+        let draw_room = |encoder: &mut g::CommandEncoder,
+                         room_color: &g::TextureView,
+                         materials: &g::BindGroup| {
             let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
                 label: Some("Room and screen"),
                 color_attachments: &[Some(g::RenderPassColorAttachment {
@@ -700,8 +739,8 @@ impl Pass {
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &*group, &[]);
-            let Some(mesh) = &self.mesh else { return false };
+            pass.set_bind_group(0, materials, &[]);
+
             pass.set_vertex_buffer(0, mesh.slice(..));
             let [split, actor, count] = self.bounds;
             pass.draw(split..actor, 1..2);
@@ -749,42 +788,106 @@ impl Pass {
                     }
                 }
             }
-        }
+        };
+        #[cfg(target_family = "wasm")]
+        draw_room(&mut encoder, room_color, group);
+        #[cfg(not(target_family = "wasm"))]
+        let refresh = if bake {
+            // A pair of room-light references is enough for every video frame
+            // from the same seat. Geometry, lighting and viewpoint changes
+            // invalidate both the references and the occluder depth.
+            let view = native_raster::View {
+                pose: values[0..36].try_into().unwrap(),
+                controls: values[36..52].try_into().unwrap(),
+                lamps: s.frame.fixtures,
+                flags: s.frame.flags,
+                minute: (s.frame.utc / 60.) as i64,
+            };
+            if self.raster.view.as_ref() == Some(&view) {
+                false
+            } else {
+                draw_room(
+                    &mut encoder,
+                    room_color,
+                    &bind(Some(&self.raster.dark_source)),
+                );
+                draw_room(
+                    &mut encoder,
+                    self.raster.white.as_ref().unwrap(),
+                    &bind(Some(&self.raster.bright_source)),
+                );
+                self.raster.view = Some(view);
+                true
+            }
+        } else {
+            self.raster.view = None;
+            draw_room(&mut encoder, room_color, group);
+            true
+        };
         #[cfg(not(target_family = "wasm"))]
         if separate_movie {
             self.raster.resolve(&mut encoder, &color);
             // Full-resolution depth contains the actual room and foreground.
             // Only the receiver/movie receives a second material evaluation.
-            let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
-                label: Some("Native full-resolution occlusion"),
-                depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
-                    view: depth, depth_ops: Some(g::Operations { load: g::LoadOp::Clear(1.), store: g::StoreOp::Store }), stencil_ops: None,
-                }), ..Default::default()
-            });
-            let mesh = self.mesh.as_ref().unwrap();
             let [split, actor, _] = self.bounds;
-            pass.set_bind_group(0, &*group, &[]);
-            pass.set_vertex_buffer(0, mesh.slice(..));
-            pass.set_pipeline(&self.raster.depth_only);
-            if let Some(indices) = &self.indices {
-                pass.set_index_buffer(indices.slice(..), if self.mirror_start != 0 { g::IndexFormat::Uint32 } else { g::IndexFormat::Uint16 });
-                self.plan.visible(false, moving, &camera.projection, &camera.view, camera.eye,
-                    |range| pass.draw_indexed(range, 0, 0..1));
-            } else { pass.draw(0..split, 0..1); }
-            drop(pass);
+            if refresh {
+                let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
+                    label: Some("Native full-resolution occlusion"),
+                    depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(g::Operations {
+                            load: g::LoadOp::Clear(1.),
+                            store: g::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &*group, &[]);
+                pass.set_vertex_buffer(0, mesh.slice(..));
+                pass.set_pipeline(&self.raster.depth_only);
+                if let Some(indices) = &self.indices {
+                    pass.set_index_buffer(
+                        indices.slice(..),
+                        if self.mirror_start != 0 {
+                            g::IndexFormat::Uint32
+                        } else {
+                            g::IndexFormat::Uint16
+                        },
+                    );
+                    self.plan.visible(
+                        false,
+                        moving,
+                        &camera.projection,
+                        &camera.view,
+                        camera.eye,
+                        |range| pass.draw_indexed(range, 0, 0..1),
+                    );
+                } else {
+                    pass.draw(0..split, 0..1);
+                }
+            }
             let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
                 label: Some("Native full-resolution movie"),
                 color_attachments: &[Some(g::RenderPassColorAttachment {
-                    view: &color, resolve_target: None, depth_slice: None,
-                    ops: g::Operations { load: g::LoadOp::Load, store: g::StoreOp::Store },
+                    view: &color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: g::Operations {
+                        load: g::LoadOp::Load,
+                        store: g::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
-                    view: depth, depth_ops: Some(g::Operations { load: g::LoadOp::Load, store: g::StoreOp::Discard }), stencil_ops: None,
-                }), ..Default::default()
+                    view: depth,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                ..Default::default()
             });
             pass.set_bind_group(0, &*group, &[]);
             pass.set_vertex_buffer(0, mesh.slice(..));
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.raster.picture);
             pass.draw(split..actor, 1..2);
         }
         #[cfg(target_family = "wasm")]
