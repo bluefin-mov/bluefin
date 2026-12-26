@@ -1266,6 +1266,9 @@ pub fn call(v: &Value) -> Result<Value> {
             | "recordProgram"
             | "dvrRecordings"
             | "dvrTimers"
+            | "dvrSeriesTimers"
+            | "cancelSeriesTimer"
+            | "updateRecordingTimer"
             | "deleteRecording"
             | "cancelRecording"
     ) {

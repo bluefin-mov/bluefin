@@ -30,6 +30,65 @@ try {
       return program
     }
     compile('interior')
+    // Exercise the actual Den material with the lamp switched independently
+    // of incoming sky light, screen spill and a second light in the room.
+    s['pendant.vert'] = s['interior.vert'].split('void main(')[0] + s['light.vert'].slice(s['light.vert'].indexOf('void main('))
+    s['pendant.frag'] = s['interior.frag'].split('void main(){')[0] + `
+      uniform vec3 skyTest, screenTest;
+      uniform vec3 eyeTest;
+      uniform int checkMode;
+      void main() {
+        if(checkMode==1){color=vec4(pendantBeam(eyeTest),1.);return;}
+        if(checkMode>1){
+          vec4 opt=roomFinish(checkMode);
+          color=vec4(coatReturn(opt,eyeTest.x).r,bodyReturn(opt,eyeTest.x).r,opt.a,1.);
+          return;
+        }
+        color = pendant(vec3(5.35,1.91,1.34),vec3(0.,0.,1.),normalize(eyeTest),
+                        vec2(.028,.55),.001,skyTest,screenTest,189);
+      }`
+    const shade = compile('pendant')
+    gl.useProgram(shade)
+    gl.viewport(0,0,1,1)
+    gl.disable(gl.DITHER)
+    const uniform = name => gl.getUniformLocation(shade,name)
+    const black = [0,0,0]
+    const measure = (sky,screen,lamp,neighbor,view = [0,0,1]) => {
+      const probe = new Uint8Array(4)
+      gl.uniform3fv(uniform('skyTest'),sky)
+      gl.uniform3fv(uniform('screenTest'),screen)
+      gl.uniform3fv(uniform('eyeTest'),view)
+      gl.uniform4f(uniform('sourceDiscs[3]'),5.35,1.881,1.03,.097)
+      gl.uniform4f(uniform('sourcePower[3]'),...lamp,0)
+      gl.uniform4f(uniform('sourceDiscs[0]'),5.35,1.91,3.1,.13)
+      gl.uniform4f(uniform('sourcePower[0]'),...neighbor,0)
+      gl.drawArrays(gl.TRIANGLES,0,3)
+      gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,probe)
+      if(gl.getError()!==gl.NO_ERROR) throw Error('Den pendant readback failed')
+      return Array.from(probe.slice(0,3))
+    }
+    const pendant = {
+      dark:measure(black,black,black,black),
+      daylight:measure([.8,.8,.8],black,black,black),
+      screen:measure(black,[0,0,.5],black,black),
+      on:measure(black,black,[24,16,6],black),
+      aligned:measure(black,black,black,[5,4,3]),
+      away:measure(black,black,black,[5,4,3],[1,0,1])
+    }
+    // Aim rays from the bulb through the open lip, two panes and a lead seam.
+    gl.uniform1i(uniform('checkMode'),1)
+    const beam = (u,h) => {
+      const r=.354*(.953-(h-.38)*.103/.2)
+      return measure(black,black,black,black,[5.35+4*r*Math.sin(2*Math.PI*u),
+        1.881+4*(.322*h-.121),1.03+4*r*Math.cos(2*Math.PI*u)])
+    }
+    const rays={open:measure(black,black,black,black,[5.35,.8,1.03]),
+      ruby:beam(.03125,.578),opal:beam(.03125,.415),join:beam(0,.578)}
+    const finish = (id,cosine=1) => {
+      gl.uniform1i(uniform('checkMode'),id)
+      return measure(black,black,black,black,[cosine,0,0])
+    }
+    const optics={cloth:finish(60),brass:finish(244),wood:finish(243),rim:finish(243,.1)}
     const program = compile('light')
     gl.useProgram(program)
     gl.disable(gl.DITHER)
@@ -110,9 +169,23 @@ try {
     }
     const error=await device.popErrorScope()
     if (error) throw Error(error.message)
-    return samples
+    return {samples,pendant,rays,optics}
   },shaders)
-  for (const {mode,gpu,gl} of results) {
+  const {dark,daylight,screen,on,aligned,away}=results.pendant
+  assert.deepEqual(dark,[0,0,0])
+  assert(daylight[0]>30 && daylight[0]>daylight[2],JSON.stringify(results.pendant))
+  assert(screen[2]>20 && screen[0]===0)
+  assert(on[0]>daylight[0] && on[1]>daylight[1])
+  assert(aligned[0]>away[0]+10 && away[0]>0)
+  console.log('Den stained glass passed', results.pendant)
+  console.log('Transmission and finishes', results.rays, results.optics)
+  const {open,ruby,opal,join}=results.rays
+  assert.deepEqual(open,[255,255,255])
+  assert(ruby[0]>ruby[1] && opal[1]>ruby[1] && join[0]<ruby[0])
+  const {cloth,brass,wood,rim}=results.optics
+  assert(cloth[2]>wood[2] && brass[1]===0 && brass[0]>wood[0] && rim[0]>wood[0])
+  for (const [coat,body] of [cloth,brass,wood,rim]) assert(coat+body<=256)
+  for (const {mode,gpu,gl} of results.samples) {
     const expected = {on:255,off:0,letterbox:180,crop:0,gray:118,stripe:0}[mode]
     for (const [index,value] of gpu.entries()) {
       const stripe = mode==='stripe' && (index===0 || index===22)

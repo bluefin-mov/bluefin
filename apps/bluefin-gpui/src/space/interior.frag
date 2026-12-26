@@ -23,10 +23,10 @@ uniform vec4 panelBox,stripBox,phosphor[12];
 uniform float amplitude, spin;
 uniform bool composite, auditorium, cabinet, hasPicture, led, lines, curved;
 out vec4 color;
-in vec3 edgeLight,ledFlux;
+in vec3 edgeLight;
+in vec4 ledFlux;
 in vec4 transport;
 in vec4 bulbFlux;
-uniform vec4 pendantLight;
 uniform vec4 sourceDiscs[30], sourcePower[30];
 vec4 localBulb(){
     return vec4(sqrt(max(vec3(0.),bulbFlux.rgb)/max(1.e-7,bulbFlux.a)),bulbFlux.a);
@@ -912,8 +912,41 @@ vec4 cameo(vec2 q,float blur) {
     vec3 sheets=mix(arch,opal,smoothstep(.315-aa,.315+aa,q.y));
     return vec4(mix(ruby,sheets,smoothstep(.094-aa,.094+aa,gem)),lead);
 }
-vec4 pendant(vec3 p0,vec3 normal,vec2 st,float pitch0,float reflectedLux) {
-    vec3 eyeRay=normalize(eye.xyz-p0);
+// The fourth Den emitter is the pendant. The bulb palette indexes
+// baked mixtures, so recover this lamp's colour from its own area light.
+// The emitter radiance is flux divided by (disc area * pi).
+vec3 pendantPower() {
+    float r=sourceDiscs[3].w;
+    return sourcePower[3].rgb*(r*r*9.8696044/2.29);
+}
+vec4 pendant(vec3 p0,vec3 normal,vec3 eyeRay,vec2 st,float pitch0,vec3 sky,vec3 screen,int finish0) {
+    vec3 ray=reflect(-eyeRay,normal);
+    vec2 direction=probeDirection(ray);
+    vec3 lampPower=pendantPower();
+    // Gather exterior light independently of the switch. Include soft
+    // transmission through the far side and sharper reflections on this side.
+    vec3 roomLight=sky*(.085+.075*abs(normal.y))+screen*.68;
+    vec3 reflections=sky*(.15+reflectedField(p0,direction,1.,.15))+
+        screen*(.35+reflectedField(p0,direction,2.,.18));
+    for(int j=0;j<12;j++){
+        if(j==3){continue;}
+        vec4 disc=sourceDiscs[j];
+        vec3 delta=disc.xyz-p0;
+        float area=disc.w*disc.w;
+        vec3 power=sourcePower[j].rgb;
+        // Disc radiance times its approximate solid angle at the pane.
+        float incident=3.141593*area/(.08+dot(delta,delta));
+        roomLight+=power*incident*(.31+.69*abs(dot(normal,normalize(delta))));
+        reflections+=power*glint(ray,delta,disc.w,.04);
+    }
+    if(finish0==194){
+        vec3 globe=lampPower*(3.8+2.6*abs(dot(normal,eyeRay)))+.63*roomLight+.05*reflections;
+        return vec4(sqrt(globe/(1.+globe*.73)),1.);
+    }
+    if(finish0==250){
+        vec3 brass=vec3(.32,.18,.073)*(roomLight+.22*lampPower+.45*reflections);
+        return vec4(sqrt(brass/(1.+brass*.69)),1.);
+    }
     float cosine=clamp(abs(dot(normal,eyeRay)),0.,1.);
     vec4 pane=cameo(st,min(.026,pitch0*1.88));
     float sector=floor(st.x*16.);
@@ -925,15 +958,10 @@ vec4 pendant(vec3 p0,vec3 normal,vec2 st,float pitch0,float reflectedLux) {
     float optical=(.99-.38*swirl-.16*streak)/sqrt(.567+.433*cosine*cosine);
     vec3 trans=exp(log(pigment)*optical);
     vec3 bulb=vec3(5.35,1.881,1.03)-p0;
-    // Milk glass transmits irradiance diffusely. Depth stops the view
-    // ray at the nearest pane, so only the open base reveals the lamp.
-    vec3 lampPower=pendantLight.rgb*pendantLight.w;
     vec3 energy=lampPower*.41*abs(dot(normal,normalize(bulb)))/(.022+dot(bulb,bulb));
-    float sheen=.038+.42*pow(1.-cosine,5.);
-    float glint=pow(max(0.,dot(reflect(-eyeRay,normal),normalize(vec3(-2.,1.,-.2)))),32.);
-    float roomLight=reflectedLux;
-    vec3 flux=trans*(energy+roomLight)+sheen*roomLight*(1.+glint*4.);
-    vec3 solder=vec3(.108,.066,.044)*roomLight*(1.+glint*2.);
+    float sheen=.042+.72*pow(1.-cosine,5.);
+    vec3 flux=trans*(energy+roomLight)*(1.-sheen)+sheen*reflections;
+    vec3 solder=vec3(.108,.066,.044)*(roomLight+.055*energy)+.075*reflections;
     vec3 result=mix(flux,solder,pane.a);
     return vec4(sqrt(result/(1.+result*.69)),1.);
 }
@@ -950,12 +978,59 @@ vec3 pendantBeam(vec3 p0) {
     if(slope0>.574){h0=.78;h1=.93;r0=.64;r1=.38;}
     if(slope0>1.327){h0=.93;h1=1.;r0=.38;r1=.09;}
     float t0=clamp((.121+slope0*.354*r0-.322*h0)/max(.001,.322*(h1-h0)-slope0*.354*(r1-r0)),0.,1.);
-    vec4 pane=cameo(vec2(azimuth,mix(h0,h1,t0)),.068);
-    vec3 through=mix(pane.rgb,vec3(.81,.481,.205),.75)*(1.-.077*pane.a);
-    return mix(vec3(1.),through,smoothstep(-.46,-.23,slope0))*(1.-smoothstep(1.6,2.9,slope0));
+    float height=mix(h0,h1,t0);
+    float radial=mix(r0,r1,t0)*.354;
+    float lip=.020*(1.+cos(100.530965*azimuth));
+    if(length(ray0.xz)<radial && ray0.y<.201){return vec3(1.);}
+    vec4 pane=cameo(vec2(azimuth,height),.026);
+    vec2 normal2=normalize(vec2(.322*(h1-h0),.354*(r0-r1)));
+    float cosine=clamp(dot(normal2,normalize(vec2(1.,slope0))),0.,1.);
+    // Absorption along the refracted ray. Two air/glass interfaces and
+    // opaque solder leave an unfiltered cone below the scalloped lip.
+    float optical=1./sqrt(.567+.433*cosine*cosine);
+    float loss=.042+.958*pow(1.-cosine,5.);
+    vec3 through=exp(log(pane.rgb)*optical)*(1.-loss)*(1.-loss)*(1.-pane.a);
+    float edge=(.322*lip-.121)/.354;
+    return mix(vec3(1.),through,smoothstep(edge-.052,edge+.052,slope0))*(1.-smoothstep(5.8,6.4,slope0));
+}
+// Filter only this lamp's share of the precomputed incoming energy.
+// Never subtract light supplied by other fixtures, daylight or the screen.
+vec3 filterFixture(vec3 pos,vec3 linear,float fraction) {
+    vec3 incident=min(linear,pendantPower()*fraction);
+    if(max(max(incident.r,incident.g),incident.b)<.00001){return linear;}
+    return linear-incident*(1.-pendantBeam(pos));
+}
+// RGB is reflectance at normal incidence in linear light. Alpha is
+// perceptual roughness, shared by the picture, fixtures and probe lobes.
+vec4 roomFinish(int id) {
+    if(id==216 || id==244 || id==250){return vec4(.68,.40,.16,.33);} // aged brass
+    if(id==255 || id==217){return vec4(.046,.046,.046,.27);} // lacquer
+    if(id==243 || id==247 || id==197 || id==198){return vec4(.039,.039,.039,.40);} // sealed timber
+    if(id==184 || id==240 || id==191 || id==234 || id==235){return vec4(.041,.041,.041,.51);}
+    if(id==242 || id==248 || id==175 || id==176){return vec4(.043,.043,.043,.36);} // glazed art
+    if(id==188 || id==190){return vec4(.043,.043,.043,.32);}
+    if(id==218){return vec4(.036,.036,.036,.54);} // leaf cuticle
+    if(id==219 || id==193){return vec4(.026,.026,.026,.62);}
+    if(id==245 || id==246 || id==50){return vec4(.024,.024,.024,.80);}
+    if(id==105 || id==223 || id==249 || id==253){return vec4(.028,.028,.028,.85);}
+    if(id==57 || id==60 || id==241){return vec4(.019,.019,.019,.93);} // yarn and pile
+    return vec4(.04,.04,.04,.71);
+}
+// The specular share increases at grazing angles. Rough fibres scatter
+// the rim over a broader cone. Metals have no dyed diffuse layer.
+vec3 coatReturn(vec4 surface,float cosine) {
+    float rim=pow(1.-clamp(abs(cosine),0.,1.),5.);
+    return mix(surface.rgb,max(surface.rgb,vec3(1.-surface.a)),rim);
+}
+vec3 bodyReturn(vec4 surface,float cosine) {
+    return (1.-coatReturn(surface,cosine))*(1.-step(.5,surface.r));
 }
 void main(){
     vec4 houseLamp=localBulb();
+    if(finishId==5 && ledFlux.w>0. && houseLamp.w>0.){
+        vec3 linear=filterFixture(p,bulbFlux.rgb,ledFlux.w);
+        houseLamp.rgb=sqrt(max(vec3(0.),linear)/max(.0000001,houseLamp.w));
+    }
     vec3 N=normalize(n);
     vec3 observer=eye;
     bool polished=lookingGlass && finishId==10;
@@ -1041,7 +1116,8 @@ void main(){
     vec2 ratio=vec2(max(.01,aperture.x),max(.01,-aperture.y));
     vec2 path=vec2(shift.x*cs-shift.z*sn,-shift.y)*.031*ratio/max(ratio.x,ratio.y);
     vec2 beamUV=m==26&&curved?base.rg+path:uv;
-    float fieldPitch=length(vec2(dFdx(beamUV.y),dFdy(beamUV.y)));
+    vec2 beamDx=dFdx(beamUV),beamDy=dFdy(beamUV);
+    float fieldPitch=length(vec2(beamDx.y,beamDy.y));
     // The light guides stay fixed to the console top and the two upper returns.
     if (m==56 || (finishId==10 && m==52 && int(base.b*255.+.5)==233)) {
         if (!led) {color=vec4(.035,.038,.041,1.);return;}
@@ -2021,12 +2097,15 @@ void main(){
             float footprintUV=clamp(widthUV*.28,.001,.065);
             vec3 fibre=vec3(0.);
             for(int j=0;j<4;j++){
-                vec2 d=vec2(float(j%2)-.5,float(j/2)-.5)*2.*footprintUV;
+                vec2 screenTap=(du*(float(j%2)-.5)+dv*(float(j/2)-.5))*.5;
+                vec2 d=yarn?screenTap:vec2(float(j%2)-.5,float(j/2)-.5)*2.*footprintUV;
                 fibre+=(yarn?vec3(swatch(q+d,vec2(0.))):textureLod(printTex,vec2(.001)+fract(q+d)*.998,0.).rgb)*.25;
             }
             // The bake is six courses high. Align dye changes to chain
             // spaces, with one row of interlocking scallops at each change.
-            float fine=1.-smoothstep(.026,.173,widthUV);
+            // Match the anisotropic pixel footprint used by the Metal path.
+            float yarnArea=sqrt(abs(du.x*dv.y-du.y*dv.x));
+            float fine=1.-smoothstep(.026,.173,yarn?yarnArea:widthUV);
             if(yarn){
                 float row=uv.y*6.+.081*cos(uv.x*25.13274);
                 float band=fract((row+.14)/12.);
@@ -2210,6 +2289,8 @@ void main(){
         // Dedicated speaker materials. No colour or reflections are copied
         // from the photographed baffle. All source vectors are world-space.
         int finish=int(base.b*255.+.5);
+        vec4 surfaceOptics=roomFinish(finish);
+        vec3 bodyShare=bodyReturn(surfaceOptics,dot(N,V));
         if(finishId==10 && (finish==105 || finish==223)){
             // Nap changes direction in the folds and catches window light.
             float accent=step(222.5,float(finish));
@@ -2266,10 +2347,8 @@ void main(){
             vec3 recv=vec3(cs*N.x-sn*N.z,N.y,sn*N.x+cs*N.z);
             // Finite-area GGX highlights on the tube's receivers. Rough
             // cloth remains diffuse, polished metal reflects tinted light.
-            bool metal=finish==216;
-            bool polished=finish==255 || finish==217;
-            float roughness=metal?.34:(polished?.28:.69);
-            vec3 f0=metal?vec3(.68,.40,.16):vec3(.04);
+            float roughness=surfaceOptics.a;
+            vec3 f0=surfaceOptics.rgb;
             vec3 viewDir=vec3(cs*V.x-sn*V.z,V.y,sn*V.x+cs*V.z);
             vec3 lights[6]=vec3[6](cell0,cell1,cell2,cell3,cell4,cell5);
             vec3 incident=vec3(0.);
@@ -2395,11 +2474,11 @@ void main(){
                 }
             }
             float gain=min(2.38,indirect.x);
-            vec3 white=houseLamp.rgb*houseLamp.w;
+            vec3 white=tint*houseLamp.w;
             vec3 light=white*(.072+gain*1.24)+skylight*min(indirect.y,1.36);
             if(crt){light+=tubeLight;}else if(hasPicture){light+=pictureLight;}
             vec3 reflected=reflect(-V,N);
-            vec3 flux=paint*paint*(light+2.48*windowSun+.002);
+            vec3 flux=bodyShare*paint*paint*(light+2.48*windowSun);
             if(finish==200){
                 float filament=.48+.52*abs(dot(N,V));
                 flux+=white*vec3(4.72,4.24,3.625)*filament;
@@ -2407,7 +2486,7 @@ void main(){
             if(finish==197 || finish==198){
                 vec2 key=areaLight(source-p,N,V,gloss)+areaLight(overhead-p,N,V,gloss);
                 float grazing=pow(1.-clamp(abs(dot(N,V)),0.,1.),5.);
-                vec3 fresnel=mix(paint*paint,vec3(1.),grazing);
+                vec3 fresnel=coatReturn(surfaceOptics,dot(N,V));
                 flux+=fresnel*(white*min(.83,key.y*gain)*.7+light*(.057+.12*grazing));
                 float facing=pow(max(0.,dot(reflected,normalize(vec3(0.,1.26,-1.57)-p))),12.);
                 if(crt){flux+=tubeSpec;}else if(hasPicture){flux+=fresnel*pictureLight*screenFlux.a*facing;}
@@ -2419,26 +2498,17 @@ void main(){
                 flux+=amplitude*coveColor(p)*(.35*fall);
             }
             if(led && hasPicture){
-                flux+=paint*paint*(ledFlux*.8+edgeLight*.51*min(indirect.w,1.6));
+                flux+=paint*paint*(ledFlux.rgb*.8+edgeLight*.51*min(indirect.w,1.6));
             }
             if(finish!=200){flux+=bounce.rgb*(.037+paint*.68);}
             float trimMask=min(.97,spillMask*(.38*bounce.a+.21/(1.+103.*coveDist*coveDist)));
             color=vec4(sqrt(flux/(1.+flux*.69))*(1.-trimMask),1.-trimMask);return;
         }
         if(finish==191 || finish==192 || finish==193){brightness=.24+1.61*paths.x;}
-        if(finish==194){
-            vec3 bulbLight=houseLamp.rgb*houseLamp.w*(3.8+2.6*max(dot(N,V),0.));
-            color=vec4(sqrt(bulbLight/(1.+bulbLight*.73)),1.);return;
-        }
-        if(finish==189){color=pendant(p,N,uv,pixelWidth,.072*houseLamp.w+.011*daylight.x*paths.y);return;}
-        if(finish==250){
-            // Warm pressed opal under the pendant, brighter on axis.
-            vec2 d0=p.xz-vec2(5.35,1.03);
-            float r0=length(d0);
-            float prism=.986+.014*sin(297.*r0)*(1.-smoothstep(.002,.012,pixelWidth));
-            float fall0=prism*(.45+.93*exp(-19.*dot(d0,d0)))*(1.-.5*smoothstep(.279,.315,r0));
-            vec3 milk0=vec3(.93,.732,.461)*(houseLamp.rgb*houseLamp.w*fall0);
-            color=vec4(sqrt(milk0/(1.+.72*milk0)),1.);return;
+        if(finish==189 || finish==194 || finish==250){
+            vec3 spill=hasPicture?(crt?tubeLight:pictureLight):vec3(0.);
+            color=pendant(p,N,V,uv,pixelWidth,skylight,spill,finish);
+            return;
         }
         if(finish==190){
             float fleck=noise(floor(uv*vec2(340.,102.)));
@@ -2478,7 +2548,7 @@ void main(){
                 result+=albedo*pictureLight+screen*amplitude*screenFlux.a*shine*.24*tv.y;
                 if(led){
                     vec2 ledLight=areaLight(vec3(sign(p.x)*1.54,1.12,-1.669)-p,N,V,max(.39,r));
-                    result+=ledFlux*albedo+edgeLight*(albedo*(min(indirect.w,1.)+.11*ledLight.x)+shine*.17*ledLight.y);
+                    result+=ledFlux.rgb*albedo+edgeLight*(albedo*(min(indirect.w,1.)+.11*ledLight.x)+shine*.17*ledLight.y);
                 }
             }
             // The dark baffle reflects broad bands of the room at grazing
@@ -2537,7 +2607,7 @@ void main(){
             if(hasPicture){
                 result+=finishColor*pictureLight;
                 if(led){
-                    result+=finishColor*ledFlux*.49+edgeLight*(.155*wash+.025*min(1.,indirect.w))*(1.-.73*frame);
+                    result+=finishColor*ledFlux.rgb*.49+edgeLight*(.155*wash+.025*min(1.,indirect.w))*(1.-.73*frame);
                     if(shelf>.001){result+=diffuser(1.,.5+dx/2.17)*amplitude*shelf*.34;}
                 }
             }
@@ -2696,6 +2766,21 @@ void main(){
             }else if(finish==248){
                 photo=denSample(vec2(0.),vec2(512.,384.),uv)*vec3(1.44,1.57,1.67);
             }
+        }
+        // Recessed paper receives the narrow shadow of its physical mount.
+        // Work in each print's own opening, never the gallery atlas bounds.
+        if(finish==242 || finish==248 || finish==175 || finish==176){
+            vec2 paperUV=uv;
+            if(finish==248){
+                float smallPrint=step(.62,uv.x);
+                vec2 origin=mix(vec2(258.,2.),vec2(320.,2.),smallPrint);
+                vec2 extent=mix(vec2(50.,96.),vec2(10.,18.),smallPrint);
+                paperUV=(uv*vec2(512.,384.)-origin)/extent;
+            }
+            float edge=min(min(paperUV.x,1.-paperUV.x),min(paperUV.y,1.-paperUV.y));
+            float mount=.79+.21*smoothstep(.0,.018,edge);
+            float tooth=(noise(floor(p.xy*641.+p.z*197.))-.5)*(1.-smoothstep(.001,.006,pixelWidth));
+            photo*=mount*(1.+.025*tooth);
         }
         if(finish==219){
             // Each binding carries one dye index and its own print coordinates.
@@ -2877,13 +2962,18 @@ void main(){
             photo+=vec3(.32,.218,.132)*arris;
         }
         vec3 bouncedRGB=fieldDiffuse(p,N,0.);
-        vec3 sourceRGB=houseLamp.rgb*houseLamp.w;
-        vec3 energy=vec3(.002)+sourceRGB*(brightness*1.39)*(vec3(.82)+.85*bouncedRGB);
-        vec3 room=photo*photo*contact*energy*accessibility(p,N,finishId,finish);
+        vec3 sourceRGB=tint*houseLamp.w;
+        vec3 energy=sourceRGB*(brightness*1.39)*(vec3(.82)+.85*bouncedRGB);
+        vec3 room=bodyShare*photo*photo*contact*energy*accessibility(p,N,finishId,finish);
         float facing=clamp(abs(dot(N,V)),0.,1.);
         float shade=.82+.18*max(N.y,max(0.,N.z));
-        float grazing=pow(1.-facing,4.)*((finish==255 || finish==217)?.58:.09);
-        room=room*shade+((rug || finish==241)?vec3(0.):houseLamp.w*grazing*vec3(.041,.032,.025));
+        // A fibre rim scatters incident light in the yarn colour. It
+        // disappears when the room and picture are dark.
+        room*=shade;
+        if(surfaceOptics.a>.79){
+            float sheen=pow(1.-facing,3.)*(surfaceOptics.a-.74);
+            room+=sheen*photo*contact*(sourceRGB*min(1.,indirect.x)+skylight*min(1.,indirect.y));
+        }
         if(finish==188){
             if(finishId==5){
                 vec2 axis=vec2(1.641,-2.228);
@@ -2922,7 +3012,7 @@ void main(){
             }
         }
         if(abs(base.b-.608)<.003)room*=.58+.63*abs(dot(N,normalize(vec3(-.42,.83,.32))));
-        vec3 diffuse=photo*photo*.94+vec3(.004);
+        vec3 diffuse=bodyShare*photo*photo;
         vec3 sky=skylight*(finishId==5?.18:1.);
         room+=diffuse*(sky*min(indirect.y,1.3)+windowSun*2.95);
         room+=diffuse*dialLight(p,N,V);
@@ -2945,53 +3035,32 @@ void main(){
             photo=green;
         }
 
-        if(finishId==5 && houseLamp.w>.001 && p.x>3.80 && p.z> -1.12){
-            // Spectral correction of the traced, neutral practical. Other
-            // sources and the direct cone below the shade stay independent.
-            vec3 toBulb=vec3(5.35,1.881,1.03)-p;
-            float flux=max(0.,dot(N,normalize(toBulb)))/(.12+dot(toBulb,toBulb));
-            vec3 through=pendantBeam(p);
-            float visibility=min(1.,2.03*indirect.x);
-            float factor=min(.86,flux*1.35)*visibility;
-            vec3 warm=houseLamp.rgb*houseLamp.w*diffuse;
-            room=max(vec3(0.),room+warm*(through-vec3(.49))*factor);
-        }
-        // Use the calibrated practicals for varnish, aged brass and glaze.
-        // Woven cane has a much broader and weaker lobe than the lacquer.
-        if(finish==184 || finish==255 || finish==216 || finish==217 || finish==218 || finish==219 || cane){
-            vec3 properties=vec3(.47,.035,.046);
-            if(cane){properties=vec3(.81,.012,.009);}
-            if(finish==216){properties=vec3(.35,.32,.22);}
-            if(finish==217){properties=vec3(.27,.055,.17);}
-            if(finish==218){properties=vec3(.54,.036,.022);}
-            if(finish==219){properties=vec3(.62,.026,.014);}
-            vec2 key=areaLight(source-p,N,V,properties.x)+areaLight(overhead-p,N,V,properties.x);
-            vec3 specTint=mix(vec3(1.),vec3(1.,.68,.32),1.-step(.5,abs(base.b*255.-216.)));
-            room+=specTint*houseLamp.rgb*houseLamp.w*min(properties.z,key.y*properties.y);
-            // A polished surface can catch the window and the moving picture
-            // even with the house lights at zero. Occlusion follows the bake.
+        // Smooth coats resolve the window, picture and individual fixtures.
+        // The reflected share is already reserved in bodyShare above.
+        if(surfaceOptics.a<.70 && finish!=188){
             vec3 reflected=reflect(-V,N);
-            float gloss=1.-properties.x;
-            float rim=pow(1.-clamp(abs(dot(N,V)),0.,1.),5.);
-            float response=gloss*mix(properties.y,1.,rim);
-            float windowAxis=abs(reflected.x);
+            float roughness=surfaceOptics.a;
+            vec3 response=coatReturn(surfaceOptics,facing);
             vec2 ambientUV=probeDirection(reflected);
-            vec3 bulbLobe=reflectedField(p,ambientUV,0.,properties.x)*tint*houseLamp.w*min(1.,indirect.x*2.);
-            vec3 skyLobe=reflectedField(p,ambientUV,1.,properties.x)*skylight*min(1.,indirect.y*2.);
-            room+=specTint*response*(.44*bulbLobe+.35*skyLobe);
-            if(properties.x<.46){room+=specTint*response*fixtureImage(p,reflected,properties.x)*min(1.,indirect.x*2.); }
-            room+=skylight*response*min(indirect.y,.52)*windowAxis*windowAxis;
+            float visible=min(1.,indirect.x*2.);
+            vec3 bulbLobe=reflectedField(p,ambientUV,0.,roughness)*sourceRGB*visible;
+            vec3 skyLobe=reflectedField(p,ambientUV,1.,roughness)*skylight*min(1.,indirect.y*2.);
+            room+=response*(.44*bulbLobe+.35*skyLobe);
+            if(roughness<.46){
+                room+=response*fixtureImage(p,reflected,roughness)*visible;
+            }
+            room+=skylight*response*min(indirect.y,.52)*reflected.x*reflected.x;
             if(hasPicture && !crt){
                 vec3 center=panelBox.xyz+vec3(0.,.722,cabinetZ());
                 vec2 size=vec2(panelBox.w,-panelBox.w*aperture.x/aperture.y);
-                vec3 glossRay=displayRay(p,reflected,center,size,.034+.32*properties.x);
-                room+=specTint*response*glossRay*screenFlux.a*amplitude;
+                vec3 glossRay=displayRay(p,reflected,center,size,.034+.32*roughness);
+                room+=response*glossRay*screenFlux.a*amplitude;
             }
         }
         if(hasPicture && !crt){
             vec3 pigment=mix(diffuse,photo*vec3(.59,.63,.7),.29);
             room+=pigment*pictureLight;
-            if(led)room+=diffuse*(edgeLight*min(indirect.w,2.)*.47+ledFlux*min(1.,.18+3.*indirect.w));
+            if(led)room+=diffuse*(edgeLight*min(indirect.w,2.)*.47+ledFlux.rgb*min(1.,.18+3.*indirect.w));
         }
         if(crt && hasPicture){
             if(finishId==5 && (rug || finish==241)){
@@ -3011,6 +3080,11 @@ void main(){
                     room+=photo*tubeLight*(.022+.17*grazed)*contact;
                 }
             }
+        }
+        if(finishId==5 && yarn){
+            float grazing=pow(1.-clamp(abs(dot(N,V)),0.,1.),3.);
+            vec3 fibreLight=sky*min(indirect.y,1.3)+houseLamp.rgb*houseLamp.w*min(indirect.x,1.4)+pictureLight*.35;
+            room+=photo*fibreLight*(.035+.14*grazing);
         }
         if(finishId==10 && (finish==105 || finish==223 || rug)){
             // Soft grazing light on short fibres, with the same visibility
@@ -3042,7 +3116,7 @@ void main(){
             vec3 local=vec3(ca*off.x-sa*off.z,off.y,sa*off.x+ca*off.z);
             float gap=stripBox.y-local.z;
             float scatter=finishId==10?.037:.105;
-            room+=ledFlux*scatter*(.57+photo)*(.76+.24*min(1.,indirect.w));
+            room+=ledFlux.rgb*scatter*(.57+photo)*(.76+.24*min(1.,indirect.w));
             if(gap>0. && gap<1.65){
                 float fan=auditorium?.19:.49;
                 vec2 span=stripBox.zw*.5*(1.+fan*gap);
@@ -3163,9 +3237,25 @@ void main(){
     if(m==23)emission=tint*houseLamp.w*2.;
     // The component UVs occupy the upper square. Meter faces, dial glass
     // and the light behind the printing remain separate from the casing.
+    bool denSpeakerWood=false;
     if (m==84) {
         a=texture(hardware,uv).rgb;
         shine=.08;
+        vec3 local=p-rack.xyz;
+        denSpeakerWood=finishId==5 && abs(abs(local.x)-.7375)<.166 && local.y>-.09 &&
+            ((abs(N.x)>.55 && abs(abs(local.x)-.7375)>.135) ||
+             (N.y>.55 && local.y>.32) || (N.z>.55 && local.z>.046));
+        if(denSpeakerWood){
+            vec2 grainUV=abs(N.x)>.55?local.zy:local.xy;
+            if(N.y>.55){grainUV=local.xz;}
+            vec2 tile=(.003+.994*fract(grainUV*vec2(2.8,.79)))/vec2(1.,3.);
+            vec3 wood=textureLod(timber,tile,0.).rgb;
+            vec2 slope=textureLod(timber,tile+vec2(0.,1./3.),0.).xy*2.-1.;
+            vec3 tangent=abs(N.x)>.55?vec3(0.,0.,1.):vec3(1.,0.,0.);
+            N=normalize(N+.13*(slope.x*tangent+slope.y*cross(N,tangent)));
+            a=vec3(.20,.103,.047)+wood*vec3(.48,.34,.23);
+            shine=.055;
+        }
     }
     if (m==85 || m==91 || m==92) {
         float lines=noise(floor(p.xy*vec2(510.,8700.)));
@@ -3308,9 +3398,12 @@ void main(){
     if(m==38) {shine=.36;a*=.94+.06*noise(floor(uv*450.));}
     if(m==39) emission=a*(.23+houseLamp.w*1.9);
     if(m==20 || m==26){
+        float faceCoverage=1.;
         if(m==26 && base.b<.5){
             vec2 q=max((abs(uv-.5)-vec2(.429,.407))/vec2(.071,.093),vec2(0.));
-            if(dot(q,q)>1.){color=vec4(.039,.035,.033,1.);return;}
+            float edgeWidth=max(.00001,2.*dot(q,(abs(du)+abs(dv))/vec2(.071,.093)));
+            faceCoverage=1.-smoothstep(1.-.5*edgeWidth,1.+.5*edgeWidth,dot(q,q));
+            if(faceCoverage<=0.){color=vec4(.039,.035,.033,1.);return;}
         }
         // One raster per field. Suppress frequencies beyond the local
         // Nyquist limit instead of changing the tube when the viewer moves.
@@ -3322,11 +3415,10 @@ void main(){
         float footprint=fieldPitch*fields;
         float modulation=raster*(1.-smoothstep(.28,.51,footprint));
         float scan=beamUV.y*fields;
-        float delta=fract(scan)-.5;
-        float sigma2=.064+footprint*footprint/12.;
-        float beam=exp(-.5*delta*delta/sigma2);
-        float shade=(1.-.046*raster)*mix(1.,.60+.40*beam,modulation);
-        vec2 phosphor=beamUV-vec2(0.,modulation*delta/fields);
+        // Keep the field average stable while unresolved scanlines fade out.
+        float shade=1.-.09*raster+.09*modulation*cos(scan*6.2831853);
+        // Keep the decoded image continuous; the beam changes luminance only.
+        vec2 phosphor=beamUV;
         float fresnel=.043+.957*pow(1.-clamp(abs(dot(N,V)),0.,1.),5.);
         vec3 reflected=reflect(-V,N);
         float bulb=pow(max(0.,dot(reflected,normalize(source-p))),68.);
@@ -3338,9 +3430,12 @@ void main(){
         float border=tube*smoothstep(.69,1.04,rolloff);
         float veil=(.012+.048*border+.19*rimLight)*houseLamp.w*tube;
         float paneThrough=mix(1.,sqrt(glassThrough(abs(dot(N,V)))),tube);
-        float transmission=(auditorium?feet.y:1.)*paneThrough*shade*(1.-glint)*(1.-.17*border-veil);
         vec2 pictureUV=(phosphor-.5)*rasterScale+.5;
-        bool outside=any(greaterThan(abs(pictureUV-.5),vec2(.5)));
+        vec2 pictureWidth=max(vec2(.000001),(abs(beamDx)+abs(beamDy))*abs(rasterScale));
+        vec2 pictureEdge=smoothstep(-.5*pictureWidth,.5*pictureWidth,.5-abs(pictureUV-.5));
+        float pictureCoverage=pictureEdge.x*pictureEdge.y;
+        float transmission=(auditorium?feet.y:1.)*paneThrough*shade*(1.-glint)*(1.-.17*border-veil)*pictureCoverage*faceCoverage;
+        bool outside=pictureCoverage<=0.;
         bool heritage=m==26 && finishId==5 && base.b>.5;
         vec3 reflection=glint*houseLamp.rgb+veil*vec3(.86,.94,1.);
         if(heritage){
@@ -3365,6 +3460,8 @@ void main(){
             vec3 spec=fresnel*reflectedRoom;
             reflection=sqrt(backing+spec/(1.+spec))+houseLamp.rgb*glint;
         }
+        if(!heritage){reflection+=vec3(.012,.015,.014)*paneThrough*(1.-pictureCoverage);}
+        reflection=mix(vec3(.039,.035,.033),reflection,faceCoverage);
         if(shutdown>0.){
             vec2 beam=abs(phosphor-.5);
             float height=.005+.495*(1.-smoothstep(0.,.49,shutdown));
@@ -3376,8 +3473,7 @@ void main(){
             color=vec4(reflection+fading*transmission,1.);return;
         }
         if(outside){
-            if(heritage){color=vec4(reflection,1.);return;}
-            color=vec4(reflection+vec3(.012,.015,.014)*paneThrough,1.);return;
+            color=vec4(reflection,1.);return;
         }
         if(composite){
             // The browser composites a protected decoder underneath this
@@ -3465,7 +3561,7 @@ void main(){
         if(m==84){
             vec3 offset=p-rack.xyz;
             float driver=abs(abs(offset.x)-.7375);
-            if(driver<.157 && offset.y>0. && offset.z<.046){
+            if(!denSpeakerWood && driver<.157 && offset.y>0. && offset.z<.046){
                 // Woven diaphragm, rubber roll and recessed dust cap.
                 float cone=length(vec2(driver,offset.y-.141))/.119;
                 float dust=1.-smoothstep(.17,.23,cone);
@@ -3502,6 +3598,7 @@ void main(){
         float housing=1.-step(84.,float(m));
         float fade=mix(1.,turned,housing);
         float gloss=mix(.35,.175,max(socket,step(90.,float(m))));
+        if(denSpeakerWood){gloss=.43;}
         vec2 knobUV=probeDirection(reflect(-V,N));
         vec3 energyRGB=houseLamp.w*tint*min(1.65,2.75*screenFlux.x);
         vec3 sunReturn=skylight*min(1.65,2.35*screenFlux.y);

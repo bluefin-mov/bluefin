@@ -591,7 +591,7 @@ import UIKit
         #if os(tvOS) && BLUEFIN_GPUI_TV
         case "recordings":
             guard input.count == 1, store.signedIn,
-                  GPUITelevision.shared.present({ DVRRecordingsView(fromGPUI: true) }) else {
+                  GPUITelevision.shared.present(fullScreen: true, { DVRRecordingsView(fromGPUI: true) }) else {
                 throw CancellationError()
             }
             response = try JSONSerialization.data(withJSONObject: ["opened":true])

@@ -24,7 +24,6 @@ struct Map {
     page: Option<Page>,
     parents: Vec<(Page, GlobalElementId)>,
     visible: bool,
-    holding_heading: bool,
     cadence: crate::tv_direction::Cadence,
     last_body: Option<GlobalElementId>,
     frames: Vec<[f32; 5]>,
@@ -115,8 +114,7 @@ fn reveal(c: &TvControl, show_top: bool) -> bool {
         // Leave the next row inside UIKit's visible focus area. Ending
         // every move at the last pixel forces a failed movement and breaks
         // tvOS momentum. Reserve space only on pages that can scroll.
-        let inset = if max.y > px(0.) && (card(c) || card_button(c) || label(c) == "shelf-heading")
-        {
+        let inset = if max.y > px(0.) && (card(c) || card_button(c)) {
             ((view.size.height - bounds.size.height - px(16.)) * 0.5)
                 .clamp(px(0.), view.size.height * 0.23)
         } else {
@@ -185,14 +183,6 @@ impl Map {
         if let Some(c) = self.current().filter(|c| !menu(c)) {
             return Some(c);
         }
-        // Moving a shelf changes the index of its parent. Keep focus on
-        // the same title through preview, cancellation and drop.
-        if let Some(id) = self.current.as_ref().and_then(|id| id.last())
-            && part(id).0 == "shelf-heading"
-            && let Some(heading) = body().find(|c| c.id.last() == Some(id))
-        {
-            return Some(heading);
-        }
         // Async updates can move a poster to a different shelf. Prefer
         // its stable media identity to the first button on the page.
         if let Some(id) = self.current.as_ref().and_then(|id| id.last())
@@ -256,16 +246,7 @@ impl Map {
     ) -> Option<TvControl> {
         let fast = self.cadence.step(direction, std::time::Instant::now());
         let current = self.current()?;
-        let mut aim = self.aim.unwrap_or_else(|| {
-            // The shelf heading stretches across several columns. After
-            // visiting its layout buttons, Down should start at the first
-            // poster under the label, not in the middle of the shelf.
-            if label(current) == "shelf-heading" || index(current, "section").is_some() {
-                current.bounds.left().into()
-            } else {
-                current.bounds.center().x.into()
-            }
-        });
+        let mut aim = self.aim.unwrap_or_else(|| current.bounds.center().x.into());
         // Go straight to the first result after typing. Up from that row
         // still reaches the filters. With no results, use the active filter.
         if matches!(direction, Direction::Down)
@@ -311,11 +292,7 @@ impl Map {
         // nested buttons and the jump between a title and its first poster
         // need the full painted tree and the remembered horizontal aim.
         let retain_column = direction.vertical()
-            && (self.aim.is_some()
-                || label(current) == "shelf-heading"
-                || index(current, "section").is_some()
-                || label(current) == "search-field"
-                || feature(current));
+            && (self.aim.is_some() || label(current) == "search-field" || feature(current));
         let proposed = native.and_then(|i| self.controls.get(i)).filter(|c| {
             !retain_column
                 && !feature_row
@@ -324,22 +301,20 @@ impl Map {
                 && direction.score(current.bounds, c.bounds, aim).is_some()
         });
         // While UIKit is repeating, move by content row. The first step
-        // still reaches every heading and Info button. Reversal, a pause
+        // still reaches the Info buttons. Reversal, a pause
         // or a new button press restores precision immediately.
-        let rapid_row = (fast
-            && (card(current) || card_button(current) || label(current) == "shelf-heading"))
-            .then(|| {
-                self.controls
-                    .iter()
-                    .filter(|c| card(c))
-                    .filter_map(|c| {
-                        direction
-                            .score(current.bounds, c.bounds, aim)
-                            .map(|score| (score, c))
-                    })
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                    .map(|(_, c)| c)
-            });
+        let rapid_row = (fast && (card(current) || card_button(current))).then(|| {
+            self.controls
+                .iter()
+                .filter(|c| card(c))
+                .filter_map(|c| {
+                    direction
+                        .score(current.bounds, c.bounds, aim)
+                        .map(|score| (score, c))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, c)| c)
+        });
         let next = self
             .controls
             .iter()
@@ -408,7 +383,14 @@ impl Map {
         }
     }
 
-    fn paint(&mut self, w: &mut Window, page: Page, slot: Option<usize>, selected: usize) {
+    fn paint(
+        &mut self,
+        w: &mut Window,
+        page: Page,
+        slot: Option<usize>,
+        selected: usize,
+        background: Option<&GlobalElementId>,
+    ) {
         self.enter(page.clone());
         // Right from any sidebar row returns to the saved control.
         // Resolve it before replacing the previous frame's controls.
@@ -437,7 +419,10 @@ impl Map {
             self.aim = None;
         }
         self.current = Some(focus.id.clone());
-        if self.reveal(&focus) {
+        // A page change or a newly populated row can replace the provisional
+        // target. Paint the new button on the next frame, never over its label.
+        let button = (!menu(&focus) && !card(&focus)).then_some(&focus.id);
+        if self.reveal(&focus) || background != button {
             w.request_animation_frame();
         }
         let bounds = focus.bounds;
@@ -449,13 +434,10 @@ impl Map {
         if self.visible {
             self.publish_frames(w, &focus);
         }
-        // The sidebar paints its own solid selection. Never draw a second
-        // focus outline over that selection or over the glass button rims.
-        if menu(&focus) || !self.visible {
-            return;
-        }
-        let rect = bounds.intersect(&visible);
-        if card(&focus) {
+        // Only artwork needs a foreground indicator. The sidebar keeps
+        // its own selection and all other controls own their background.
+        if self.visible && card(&focus) && !menu(&focus) {
+            let rect = bounds.intersect(&visible);
             w.paint_quad(gpui::quad(
                 rect.dilate(px(3.)).intersect(&visible_area(w)),
                 px(19.),
@@ -464,18 +446,12 @@ impl Map {
                 rgb(PERIWINKLE),
                 BorderStyle::Solid,
             ));
-        } else {
-            let radius = (rect.size.height * 0.5).min(px(22.));
-            w.paint_quad(
-                gpui::fill(rect, rgba((PERIWINKLE << 8) | 95))
-                    .corner_radii(gpui::Corners::all(radius)),
-            );
         }
     }
 }
 
 impl Bluefin {
-    pub(crate) fn focus_overlay(&self, w: &Window) -> impl IntoElement + use<> {
+    pub(crate) fn focus_overlay(&self, w: &mut Window) -> impl IntoElement + use<> {
         let map = self.tv_focus.0.clone();
         let page = Page::new(self);
         let selected = self.selected;
@@ -494,6 +470,30 @@ impl Bluefin {
         });
         let reading = self.reader.is_some();
         let playing = self.player.is_some();
+        let mut background = None;
+        if !reading && !playing && slot.is_none() {
+            let m = map.borrow();
+            if m.page.as_ref() == Some(&page) {
+                let target = if m.current().is_some_and(menu) {
+                    m.controls
+                        .iter()
+                        .find(|c| Some(&c.id) == m.last_body.as_ref())
+                } else {
+                    m.current()
+                };
+                if let Some(button) = target.filter(|c| !menu(c) && !card(c)) {
+                    // Leave the artwork visible through the glass. Its rim and
+                    // contents are drawn after this translucent base layer.
+                    let tint = if self.preferences.glass {
+                        rgba((PERIWINKLE << 8) | 132)
+                    } else {
+                        rgb(PERIWINKLE)
+                    };
+                    w.set_tv_background(button.id.clone(), tint);
+                    background = Some(button.id.clone());
+                }
+            }
+        }
         gpui::canvas(
             |_, _, _| (),
             move |_, _, w, _| {
@@ -509,7 +509,8 @@ impl Bluefin {
                     ];
                     send_frames(&READER, 0, true);
                 } else if !playing {
-                    map.borrow_mut().paint(w, page, slot, selected);
+                    map.borrow_mut()
+                        .paint(w, page, slot, selected, background.as_ref());
                 }
             },
         )
@@ -694,9 +695,26 @@ impl Bluefin {
         if !self.tv_focus.0.borrow().visible {
             return Dispatch::Handled;
         }
-        self.tv_focus.0.borrow_mut().holding_heading = key == "i" && label(&c) == "shelf-heading";
-        if key == "i" && label(&c) == "shelf-heading" {
-            return Dispatch::Activate(c);
+        // The label is never a remote stop. Hold the leading card to
+        // reorder its shelf. Other cards retain their detail shortcut.
+        if key == "i" && card(&c) && self.detail.is_none() {
+            let group = |v: &TvControl| {
+                v.id.iter()
+                    .find_map(|id| part(id).0.strip_prefix("category-")?.parse::<usize>().ok())
+            };
+            if let Some(row) = group(&c) {
+                let first = self
+                    .tv_focus
+                    .0
+                    .borrow()
+                    .controls
+                    .iter()
+                    .find(|v| card(v) && group(v) == Some(row))
+                    .is_some_and(|v| v.id == c.id);
+                if first && self.begin_shelf_move(row, cx) {
+                    return Dispatch::Handled;
+                }
+            }
         }
         if key == "i" {
             if let Some(tile) = self.focused_card(&c).or_else(|| {
@@ -752,10 +770,6 @@ pub(super) enum Dispatch {
 }
 
 impl Focus {
-    pub(crate) fn holding_heading(&self) -> bool {
-        self.0.borrow().holding_heading
-    }
-
     // Edit changes the row index. Keep the arrow attached to the section
     // the viewer moved, falling back to its title at a list boundary.
     pub(crate) fn follow_section(&self, row: usize) {
@@ -779,14 +793,6 @@ impl Focus {
             let (name, number) = part(c.id.last().unwrap());
             if let Some(i) = index(c, "nav") {
                 format!("menu-{i}")
-            } else if name == "shelf-heading" {
-                let row = map
-                    .controls
-                    .iter()
-                    .filter(|v| label(v) == name)
-                    .position(|v| v.id == c.id)
-                    .unwrap_or_default();
-                format!("shelf-heading-{row}")
             } else if card(c) {
                 let i = map
                     .controls

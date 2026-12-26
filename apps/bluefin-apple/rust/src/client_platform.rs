@@ -72,11 +72,98 @@ impl VideoCapabilities {
 
 pub(super) struct AndroidCapabilities {
     mimes: Vec<String>,
+    video: Vec<AndroidVideoProfile>,
+}
+struct AndroidVideoProfile {
+    codec: String,
+    profile: String,
+    width: u64,
+    height: u64,
+    fps: f64,
+    level: u64,
+    depth: u64,
+    bitrate: u64,
+}
+impl AndroidVideoProfile {
+    fn read(v: &Value, mimes: &[String]) -> Result<Self> {
+        let codec = text(v, "codec")?;
+        let profile = text(v, "profile")?;
+        let valid = match codec {
+            "h264" => {
+                mimes.iter().any(|m| m == "video/avc")
+                    && matches!(profile, "baseline" | "main" | "high")
+            }
+            "hevc" => {
+                mimes.iter().any(|m| m == "video/hevc") && matches!(profile, "main" | "main 10")
+            }
+            "av1" => mimes.iter().any(|m| m == "video/av01") && profile == "main",
+            _ => false,
+        };
+        let number = |key: &str, low, high| {
+            v[key]
+                .as_u64()
+                .filter(|n| (low..=high).contains(n))
+                .ok_or_else(|| err("Invalid Android video capability"))
+        };
+        let width = number("maximumWidth", 256, 3840)?;
+        let height = number("maximumHeight", 144, 2160)?;
+        let fps = v["maximumFrameRate"]
+            .as_f64()
+            .filter(|n| n.is_finite() && (1.0..=60.0).contains(n))
+            .ok_or_else(|| err("Invalid Android frame rate"))?;
+        let level = number("maximumLevel", 0, 186)?;
+        let depth = number("bitDepth", 8, 10)?;
+        let bitrate = number("maximumBitrate", 1, 2_000_000_000)?;
+        if !valid
+            || depth != if profile == "main 10" { 10 } else { 8 }
+            || (codec == "h264" && !(10..=62).contains(&level))
+            || (codec == "hevc" && !(30..=186).contains(&level))
+            || (codec == "av1" && level != 0)
+        {
+            return Err(err("Unqualified Android video profile"));
+        }
+        Ok(Self {
+            codec: codec.into(),
+            profile: profile.into(),
+            width,
+            height,
+            fps,
+            level,
+            depth,
+            bitrate,
+        })
+    }
+    fn accepts(&self, s: &Value) -> bool {
+        let profile = s["Profile"].as_str().unwrap_or("").to_ascii_lowercase();
+        let profile = match profile.as_str() {
+            "main10" => "main 10",
+            "constrained baseline" => "baseline",
+            v => v,
+        };
+        s["Codec"] == self.codec
+            && profile == self.profile
+            && s["Width"]
+                .as_u64()
+                .is_some_and(|n| n > 0 && n <= self.width)
+            && s["Height"]
+                .as_u64()
+                .is_some_and(|n| n > 0 && n <= self.height)
+            && s["BitDepth"].as_u64().is_some_and(|n| n == self.depth)
+            && (self.level == 0
+                || s["Level"]
+                    .as_f64()
+                    .is_some_and(|n| n > 0.0 && n <= self.level as f64))
+            && s["RealFrameRate"]
+                .as_f64()
+                .or_else(|| s["AverageFrameRate"].as_f64())
+                .is_some_and(|n| n.is_finite() && n > 0.0 && n <= self.fps)
+            && s["BitRate"].as_u64().is_none_or(|n| n <= self.bitrate)
+    }
 }
 impl AndroidCapabilities {
     fn read(v: &Value) -> Result<Self> {
         let Some(caps) = v.get("androidCapabilities").filter(|c| !c.is_null()) else {
-            return Ok(Self { mimes: Vec::new() });
+            return Ok(Self { mimes: Vec::new(), video: Vec::new() });
         };
         let mimes = caps["decoderMimeTypes"]
             .as_array()
@@ -106,12 +193,33 @@ impl AndroidCapabilities {
                     .ok_or_else(|| err("Invalid Android decoder MIME type"))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { mimes })
+        let video = match caps.get("videoProfiles").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(v) => v
+                .as_array()
+                .filter(|v| v.len() <= 32)
+                .ok_or_else(|| err("Invalid Android video profile list"))?
+                .iter()
+                .map(|v| AndroidVideoProfile::read(v, &mimes))
+                .collect::<Result<Vec<_>>>()?,
+        };
+        Ok(Self { mimes, video })
     }
     fn has(&self, mime: &str) -> bool {
         self.mimes.iter().any(|v| v == mime)
     }
     fn accepts(&self, s: &Value) -> bool {
+        if s["Type"] != "Video"
+            || s["VideoRangeType"]
+                .as_str()
+                .or_else(|| s["VideoRange"].as_str())
+                != Some("SDR")
+        {
+            return false;
+        }
+        if self.video.iter().any(|p| p.accepts(s)) {
+            return true;
+        }
         self.has("video/avc")
             && s["Type"] == "Video"
             && s["Codec"] == "h264"
@@ -169,7 +277,7 @@ impl AndroidCapabilities {
     }
     fn profile(&self) -> Value {
         let mut value = super::profile();
-        value["Name"] = json!("Bluefin Android Media3 conservative SDR");
+        value["Name"] = json!("Bluefin Android Media3 observed SDR");
         let mut direct = Vec::new();
         if self.has("video/avc") && self.has("audio/mp4a-latm") {
             direct.push(json!({"Container":"mp4,m4v,mkv","Type":"Video","VideoCodec":"h264","AudioCodec":"aac"}));
@@ -183,6 +291,42 @@ impl AndroidCapabilities {
             if self.audio_codec(codec) {
                 direct.push(json!({"Container":containers,"Type":"Audio","AudioCodec":codec}));
             }
+        }
+        for codec in ["hevc", "av1"] {
+            if self.has("audio/mp4a-latm") && self.video.iter().any(|v| v.codec == codec) {
+                direct.push(json!({"Container":"mp4,m4v,mkv","Type":"Video","VideoCodec":codec,"AudioCodec":"aac"}));
+            }
+        }
+        let profiles = value["CodecProfiles"].as_array_mut().unwrap();
+        for codec in ["h264", "hevc", "av1"] {
+            let qualified: Vec<_> = self.video.iter().filter(|v| v.codec == codec).collect();
+            if qualified.is_empty() {
+                continue;
+            }
+            let width = qualified.iter().map(|v| v.width).max().unwrap();
+            let height = qualified.iter().map(|v| v.height).max().unwrap();
+            let level = qualified.iter().map(|v| v.level).max().unwrap();
+            let fps = qualified.iter().map(|v| v.fps).fold(0.0, f64::max);
+            let depth = qualified.iter().map(|v| v.depth).max().unwrap();
+            let mut names: Vec<_> = qualified.iter().map(|v| v.profile.clone()).collect();
+            if codec == "h264" && names.iter().any(|v| v == "baseline") {
+                names.push("constrained baseline".into());
+            }
+            names.sort();
+            names.dedup();
+            let mut conditions = vec![
+                json!({"Condition":"EqualsAny","Property":"VideoProfile","Value":names.join("|"),"IsRequired":true}),
+                json!({"Condition":"LessThanEqual","Property":"Width","Value":width.to_string(),"IsRequired":true}),
+                json!({"Condition":"LessThanEqual","Property":"Height","Value":height.to_string(),"IsRequired":true}),
+                json!({"Condition":"LessThanEqual","Property":"VideoFramerate","Value":fps.to_string(),"IsRequired":true}),
+                json!({"Condition":"LessThanEqual","Property":"VideoBitDepth","Value":depth.to_string(),"IsRequired":true}),
+                json!({"Condition":"EqualsAny","Property":"VideoRangeType","Value":"SDR","IsRequired":true}),
+            ];
+            if level > 0 {
+                conditions.push(json!({"Condition":"LessThanEqual","Property":"VideoLevel","Value":level.to_string(),"IsRequired":true}));
+            }
+            profiles.retain(|p| p["Type"] != "Video" || p["Codec"] != codec);
+            profiles.push(json!({"Type":"Video","Codec":codec,"Conditions":conditions}));
         }
         value["DirectPlayProfiles"] = json!(direct);
         value["CodecProfiles"].as_array_mut().unwrap().push(json!({"Type":"Audio","Codec":"aac","Conditions":[
@@ -264,5 +408,61 @@ mod tests {
                 assert_eq!(entry["Container"], "flac");
             }
         }
+    }
+    fn observed_android() -> Value {
+        let mut v = android();
+        v["androidCapabilities"]["videoProfiles"] = json!([
+            {"codec":"h264","profile":"high","maximumWidth":3840,"maximumHeight":2160,"maximumFrameRate":60,"maximumLevel":52,"bitDepth":8,"maximumBitrate":120000000},
+            {"codec":"hevc","profile":"main 10","maximumWidth":3840,"maximumHeight":2160,"maximumFrameRate":30,"maximumLevel":153,"bitDepth":10,"maximumBitrate":80000000}
+        ]);
+        v
+    }
+    #[test]
+    fn android_native_4k_uses_the_reported_codec_profile_size_and_cadence() {
+        let v = observed_android();
+        let caps = VideoCapabilities::read(&v).unwrap();
+        let mut s = json!({"Type":"Video","Codec":"h264","Profile":"High","Width":3840,"Height":2160,"Level":51,"BitDepth":8,"VideoRangeType":"SDR","RealFrameRate":59.94});
+        assert!(caps.accepts(&s));
+        s["RealFrameRate"] = json!(120.0);
+        assert!(!caps.accepts(&s));
+        s["RealFrameRate"] = json!(23.976);
+        s["Codec"] = json!("hevc");
+        s["Profile"] = json!("Main 10");
+        s["BitDepth"] = json!(10);
+        s["Level"] = json!(153);
+        assert!(caps.accepts(&s));
+        for (key, value) in [
+            ("VideoRangeType", json!("HDR10")),
+            ("Level", json!(156)),
+            ("BitRate", json!(100000000)),
+            ("RealFrameRate", json!(60.0)),
+        ] {
+            let mut other = s.clone();
+            other[key] = value;
+            assert!(!caps.accepts(&other), "{key}");
+        }
+        let profile = caps.profile();
+        assert!(profile["DirectPlayProfiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["VideoCodec"] == "hevc"));
+        assert!(!profile.to_string().contains("HDR10"));
+    }
+    #[test]
+    fn android_rejects_contradictory_or_unbounded_decoder_observations() {
+        for (key, value) in [
+            ("codec", json!("unknown")),
+            ("maximumWidth", json!(7680)),
+            ("maximumFrameRate", json!(120)),
+            ("bitDepth", json!(10)),
+        ] {
+            let mut v = observed_android();
+            v["androidCapabilities"]["videoProfiles"][0][key] = value;
+            assert!(VideoCapabilities::read(&v).is_err(), "{key}");
+        }
+        let mut v = observed_android();
+        v["androidCapabilities"]["decoderMimeTypes"] = json!(["video/avc"]);
+        assert!(VideoCapabilities::read(&v).is_err());
     }
 }

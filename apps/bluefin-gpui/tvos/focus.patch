@@ -1,27 +1,30 @@
 --- original/gpui-0.3.0/src/window.rs
 +++ patched/gpui-0.3.0/src/window.rs
-@@ -1051,6 +1051,8 @@
+@@ -1051,6 +1051,9 @@
  }
 
  pub(crate) struct Frame {
++    pub(crate) tv_background: Option<(GlobalElementId, crate::Rgba)>,
 +    pub(crate) tv_controls: Vec<crate::TvControl>,
 +    pub(crate) tv_scroll: Vec<crate::ScrollHandle>,
      pub(crate) focus: Option<FocusId>,
      pub(crate) window_active: bool,
      pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
-@@ -1113,6 +1115,8 @@
+@@ -1113,6 +1116,9 @@
              window_active: false,
              element_states: FxHashMap::default(),
              accessed_element_states: Vec::new(),
++            tv_background: None,
 +            tv_controls: Vec::new(),
 +            tv_scroll: Vec::new(),
              mouse_listeners: Vec::new(),
              dispatch_tree,
              scene: Scene::default(),
-@@ -1141,6 +1145,8 @@
+@@ -1141,6 +1147,9 @@
      pub(crate) fn clear(&mut self) {
          self.element_states.clear();
          self.accessed_element_states.clear();
++        self.tv_background = None;
 +        self.tv_controls.clear();
 +        self.tv_scroll.clear();
          self.mouse_listeners.clear();
@@ -29,7 +32,7 @@
          self.scene.clear();
 --- original/gpui-0.3.0/src/elements/div.rs
 +++ patched/gpui-0.3.0/src/elements/div.rs
-@@ -1782,6 +1782,35 @@
+@@ -1782,6 +1782,40 @@
 
  pub(crate) type BackGestureListener =
      Box<dyn Fn(&BackGestureEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
@@ -57,6 +60,11 @@
 +}
 +
 +impl Window {
++    /// Set the control's own fill before GPUI paints its border and children.
++    pub fn set_tv_background(&mut self, id: GlobalElementId, color: crate::Rgba) {
++        self.next_frame.tv_background = Some((id, color));
++    }
++
 +    /// Called by the focus overlay after the root view has painted.
 +    pub fn drain_tv_controls(&mut self) -> impl Iterator<Item = TvControl> + '_ {
 +        self.next_frame.tv_controls.drain(..)
@@ -65,7 +73,22 @@
 
  pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
-@@ -2700,6 +2729,17 @@
+@@ -2635,7 +2669,13 @@
+                 let mut element_state =
+                     element_state.map(|element_state| element_state.unwrap_or_default());
+
+-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
++                let mut style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
++                if let Some((id, color)) = &window.next_frame.tv_background
++                    && global_id == Some(id)
++                    && !self.click_listeners.is_empty()
++                {
++                    style.background = Some((*color).into());
++                }
+
+                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+                 if let Some(debug_selector) = &self.debug_selector {
+@@ -2700,6 +2740,17 @@
                                                  );
                                              }
 
@@ -83,7 +106,7 @@
                                              self.paint_mouse_listeners(
                                                  hitbox,
                                                  element_state.as_mut(),
-@@ -2726,7 +2766,13 @@
+@@ -2726,7 +2777,13 @@
                                              }
                                          }
 

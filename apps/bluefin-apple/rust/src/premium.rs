@@ -232,7 +232,146 @@ pub(super) fn project(v: &Value) -> Value {
     }
     out
 }
+fn dvr_id(value: &Value) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(value.as_str()?)
+        .ok()
+        .filter(|id| !id.is_nil())
+}
+
+fn dvr_project(v: &Value) -> Value {
+    let mut out = project(v);
+    for field in [
+        "Priority",
+        "PrePaddingSeconds",
+        "PostPaddingSeconds",
+        "KeepUpTo",
+        "SeriesTimerId",
+        "ProgramId",
+        "KeepUntil",
+        "RecordAnyChannel",
+        "RecordAnyTime",
+        "RecordNewOnly",
+        "SkipEpisodesInLibrary",
+        "CompletionPercentage",
+        "OfficialRating",
+    ] {
+        if let Some(value) = v.get(field) {
+            out[field] = value.clone();
+        }
+    }
+    // Timer DTOs carry the episode or match-up on the guide event. Never
+    // forward a whole ProgramInfo or MediaSource (server paths and URLs).
+    let guide = &v["ProgramInfo"];
+    for field in [
+        "EpisodeTitle",
+        "Overview",
+        "Genres",
+        "PremiereDate",
+        "IsLive",
+        "IsNews",
+        "IsSports",
+        "IsMovie",
+        "IsSeries",
+        "IsKids",
+        "IsRepeat",
+        "IsPremiere",
+        "ImageTags",
+        "OfficialRating",
+        "IndexNumber",
+        "ParentIndexNumber",
+        "SeriesName",
+    ] {
+        let value = &v[field];
+        if !value.is_null() && value != "" && !value.as_array().is_some_and(Vec::is_empty) {
+            out[field] = value.clone();
+        } else if let Some(value) = guide.get(field) {
+            out[field] = value.clone();
+        }
+    }
+    // Multiple alternate editions can share a title. Only count the file
+    // that belongs to this recording. A growing capture's probe is stale.
+    let selected = dvr_id(&v["Id"]).and_then(|id| {
+        v["MediaSources"]
+            .as_array()?
+            .iter()
+            .find(|s| dvr_id(&s["Id"]) == Some(id))
+    });
+    if let Some(source) = selected {
+        let mut file = json!({"Id":source["Id"],"Container":source["Container"]});
+        if v["Status"] != "InProgress" {
+            for field in ["Size", "Bitrate", "RunTimeTicks"] {
+                if let Some(value) = source.get(field) {
+                    file[field] = value.clone();
+                }
+            }
+        }
+        if source["MediaStreams"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty())
+        {
+            out["MediaStreams"] = project(source)["MediaStreams"].take();
+        }
+        file["MediaStreams"] = out["MediaStreams"].clone();
+        out["MediaSources"] = json!([file]);
+    }
+    out
+}
+
+fn dvr_management_id(api: &Api<'_>, user: &str) -> Result<uuid::Uuid> {
+    let key = dvr_id(&api.v["itemId"]).ok_or_else(|| err("Invalid DVR selection"))?;
+    if !can_manage_dvr(api, user) {
+        return Err(err("Recording management unavailable"));
+    }
+    Ok(key)
+}
+
+fn update_recording_timer(api: &Api<'_>, user: &str) -> Result<Value> {
+    let padding = |field: &str| {
+        api.v[field]
+            .as_u64()
+            .filter(|s| *s <= 3600)
+            .ok_or_else(|| err("Invalid recording padding"))
+    };
+    let (pre, post) = (
+        padding("prePaddingSeconds")?,
+        padding("postPaddingSeconds")?,
+    );
+    let key = dvr_management_id(api, user)?;
+    let id = key.simple().to_string();
+    let path = ["LiveTv", "Timers", &id];
+    let read = || {
+        let timer = api.get(&path, vec![])?;
+        if dvr_id(&timer["Id"]) != Some(key)
+            || !matches!(timer["Status"].as_str(), Some("New" | "Pending"))
+        {
+            return Err(err("This recording is no longer scheduled"));
+        }
+        Ok(timer)
+    };
+    let original = read()?;
+    let mut body = json!({"Id":id,"PrePaddingSeconds":pre,"PostPaddingSeconds":post});
+    for field in ["IsPrePaddingRequired", "IsPostPaddingRequired"] {
+        body[field] = json!(original[field].as_bool().unwrap_or(false));
+    }
+    api.request(Method::POST, &path, vec![], Some(body), true)?;
+    // The server can acknowledge an edit while ignoring it if capture began.
+    let updated = read()?;
+    if updated["PrePaddingSeconds"] != pre
+        || updated["PostPaddingSeconds"] != post
+        || ["ChannelId", "StartDate", "EndDate", "ProgramId"]
+            .iter()
+            .any(|k| original[*k] != updated[*k])
+    {
+        return Err(err("Could not confirm the schedule change"));
+    }
+    Ok(json!({"updated":true}))
+}
+
 fn page(v: Value) -> Result<Value> {
+    page_by(v, project)
+}
+
+fn page_by(v: Value, projection: fn(&Value) -> Value) -> Result<Value> {
     let a = v["Items"]
         .as_array()
         .ok_or_else(|| err("Invalid items response"))?;
@@ -242,7 +381,7 @@ fn page(v: Value) -> Result<Value> {
     if a.len() > 200 {
         return Err(err("Server page exceeds limit"));
     }
-    Ok(json!({"Items":a.iter().map(project).collect::<Vec<_>>(),"TotalRecordCount":total}))
+    Ok(json!({"Items":a.iter().map(projection).collect::<Vec<_>>(),"TotalRecordCount":total}))
 }
 fn can_manage_dvr(api: &Api<'_>, user: &str) -> bool {
     api.get(&["Users", user], vec![]).is_ok_and(|account| {
@@ -264,29 +403,45 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                 count(v, "startIndex", 0, 1_000_000)?.to_string(),
             ));
             q.push(("limit", "80".into()));
-            q.push(("fields", "DateCreated,ChannelInfo".into()));
+            q.push((
+                "fields",
+                "DateCreated,Overview,Genres,MediaSources,MediaStreams,ChannelInfo".into(),
+            ));
             q.push(("enableUserData", "true".into()));
-            let mut result = page(api.get(&["LiveTv", "Recordings"], q)?)?;
+            let mut result = page_by(api.get(&["LiveTv", "Recordings"], q)?, dvr_project)?;
             result["canManage"] = json!(can_manage_dvr(api, user));
             Ok(result)
         }
-        "dvrTimers" => {
-            let timers = api.get(&["LiveTv", "Timers"], vec![])?;
+        "dvrTimers" | "dvrSeriesTimers" => {
+            let resource = if op == "dvrTimers" {
+                "Timers"
+            } else {
+                "SeriesTimers"
+            };
+            let timers = api.get(&["LiveTv", resource], vec![])?;
             let rows = timers["Items"]
                 .as_array()
                 .ok_or_else(|| err("Invalid schedule"))?;
-            Ok(json!({"Items":rows.iter().map(project).collect::<Vec<_>>()}))
+            Ok(json!({"Items":rows.iter().map(dvr_project).collect::<Vec<_>>()}))
         }
-        "deleteRecording" | "cancelRecording" => {
-            let id = text(v, "itemId")?;
-            let key = uuid::Uuid::parse_str(id).map_err(|_| err("Invalid DVR selection"))?;
-            if key.is_nil() || !can_manage_dvr(api, user) {
-                return Err(err("Recording management unavailable"));
-            }
-            let resource = if op == "deleteRecording" {
-                "Recordings"
-            } else {
-                "Timers"
+        "updateRecordingTimer" => update_recording_timer(api, user),
+        "deleteRecording" | "cancelRecording" | "cancelSeriesTimer" => {
+            let key = dvr_management_id(api, user)?;
+            let resource = match op {
+                "deleteRecording" => "Recordings",
+                "cancelSeriesTimer" => {
+                    let schedule = api.get(&["LiveTv", "Timers"], vec![])?;
+                    let rows = schedule["Items"]
+                        .as_array()
+                        .ok_or_else(|| err("Invalid schedule"))?;
+                    if rows.iter().any(|row| {
+                        dvr_id(&row["SeriesTimerId"]) == Some(key) && row["Status"] == "InProgress"
+                    }) {
+                        return Err(err("Wait for this series to finish recording"));
+                    }
+                    "SeriesTimers"
+                }
+                _ => "Timers",
             };
             api.request(
                 Method::DELETE,
@@ -570,6 +725,124 @@ mod integration_regressions {
             let paths = worker.join().unwrap();
             assert!(paths[0].contains("isSports=true") && paths[0].contains("userId=viewer"));
             assert!(paths[1].starts_with("GET /Users/viewer "));
+        }
+    }
+
+    #[test]
+    fn dvr_metadata_selects_one_matching_file_hides_private_paths_and_active_size() {
+        let key = uuid::Uuid::from_u128(32);
+        let mut row = json!({
+            "Id":key.simple().to_string(), "Type":"Episode", "Path":"private",
+            "UserData":{"PlaybackPositionTicks":1234}, "MediaSources":[
+                {"Id":uuid::Uuid::from_u128(35).simple().to_string(),"Size":456},
+                {"Id":key.to_string(),"Size":789,"Container":"ts","Path":"private",
+                 "MediaStreams":[{"Type":"Video","Width":1920,"DeliveryUrl":"private"}]}
+            ]
+        });
+        let item = dvr_project(&row);
+        assert_eq!(item["MediaSources"].as_array().unwrap().len(), 1);
+        assert_eq!(item["MediaSources"][0]["Size"], 789);
+        assert_eq!(item["MediaStreams"][0]["Width"], 1920);
+        assert_eq!(item["UserData"]["PlaybackPositionTicks"], 1234);
+        assert!(!item.to_string().contains("private"));
+        row["Status"] = json!("InProgress");
+        row["CompletionPercentage"] = json!(60.2);
+        let active = dvr_project(&row);
+        assert_eq!(active["CompletionPercentage"], 60.2);
+        assert!(active["MediaSources"][0].get("Size").is_none());
+        row["Id"] = json!(uuid::Uuid::from_u128(38).to_string());
+        assert!(dvr_project(&row).get("MediaSources").is_none());
+        let timer = dvr_project(&json!({"IsLive":false,"PostPaddingSeconds":120,
+            "ProgramInfo":{"EpisodeTitle":"Home vs Away","Genres":["Sports"],"IsLive":true,"Path":"private"}}));
+        assert_eq!(timer["EpisodeTitle"], "Home vs Away");
+        assert_eq!(timer["IsLive"], false);
+        assert_eq!(timer["PostPaddingSeconds"], 120);
+        assert!(!timer.to_string().contains("private"));
+    }
+
+    #[test]
+    fn dvr_edits_validate_input_recheck_schedule_and_protect_active_series() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+        let id = uuid::Uuid::from_u128(7).simple().to_string();
+        for (op, status, ok) in [
+            ("updateRecordingTimer", "New", true),
+            ("updateRecordingTimer", "InProgress", false),
+            ("updateRecordingTimer", "Cancelled", false),
+            ("updateRecordingTimer", "Ignored", false),
+            ("cancelSeriesTimer", "InProgress", false),
+            ("cancelSeriesTimer", "New", true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let schedule = json!({"Items":[{"SeriesTimerId":id,"Status":status}]});
+            let mut before = json!({"Id":id,"Status":status,"IsPrePaddingRequired":true,"PrePaddingSeconds":10,"PostPaddingSeconds":5});
+            let mut replies = vec![json!({"Id":"viewer","Policy":{"EnableLiveTvManagement":true}})];
+            if op == "cancelSeriesTimer" {
+                replies.push(schedule);
+                if ok {
+                    replies.push(json!({}));
+                }
+            } else {
+                if status == "Ignored" {
+                    before["Status"] = json!("New");
+                }
+                replies.push(before.clone());
+                if ok || status == "Ignored" {
+                    replies.push(json!({}));
+                    if ok {
+                        before["PrePaddingSeconds"] = json!(30);
+                        before["PostPaddingSeconds"] = json!(300);
+                    }
+                    replies.push(before);
+                }
+            }
+            let worker = thread::spawn(move || {
+                let mut paths = vec![];
+                for response in replies {
+                    let (mut conn, _) = listener.accept().unwrap();
+                    let mut request = [0u8; 8192];
+                    let n = conn.read(&mut request).unwrap();
+                    paths.push(
+                        String::from_utf8_lossy(&request[..n])
+                            .lines()
+                            .next()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                    let body = response.to_string();
+                    write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                }
+                paths
+            });
+            let mut request = json!({"operation":op,"server":server,"allowLocalHttp":true,"token":"sample","userId":"viewer","itemId":id,"prePaddingSeconds":30,"postPaddingSeconds":300});
+            assert_eq!(call(&Api::new(&request).unwrap(), op).is_ok(), ok);
+            let paths = worker.join().unwrap();
+            if op == "updateRecordingTimer" {
+                assert!(paths[1].starts_with(&format!("GET /LiveTv/Timers/{id} ")));
+                if ok {
+                    assert!(paths[2].starts_with(&format!("POST /LiveTv/Timers/{id} ")));
+                    assert_eq!(paths[3], paths[1]);
+                }
+                for bad in [json!(-1), json!(3601), json!("60"), Value::Null] {
+                    request["prePaddingSeconds"] = bad;
+                    assert!(call(&Api::new(&request).unwrap(), op)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("Invalid recording padding"));
+                }
+            } else if ok {
+                assert!(paths[2].starts_with(&format!("DELETE /LiveTv/SeriesTimers/{id} ")));
+            }
         }
     }
 

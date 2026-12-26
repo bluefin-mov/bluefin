@@ -615,22 +615,22 @@ impl Mesh {
 
 impl Mesh {
     pub(super) fn shade_glass(&mut self) {
-        // A shallow opal dish shields the filament when viewed from
-        // below the scalloped opening. A bronze retaining ring supports it.
-        self.vessel(
-            [5.35, 1.767, 1.03],
-            [0.317, 0.036, 0.317],
-            [0.; 4],
-            250,
-            &[(0., 0.), (0.125, 0.46), (0.46, 0.81), (1., 1.)],
-        );
-        self.vessel(
-            [5.35, 1.797, 1.03],
-            [0.357, 0.009, 0.357],
-            [0.; 4],
-            247,
-            &[(0., 0.88), (0.5, 0.895), (1., 0.998)],
-        );
+        // Roll the bronze binding around the scalloped edge, leaving the
+        // lamp visible from below. The two arcs retain the receiver counts
+        // of the existing light pack. No triangles span the opening.
+        for (rows, start, span) in [(3, 0., 0.6), (2, 0.6, 0.4)] {
+            self.grid(16, rows, 250, |u, v| {
+                let (sin, cos) = (TAU * u).sin_cos();
+                let (rise, radial) = (TAU * (start + v * span)).sin_cos();
+                let radius = 0.354 + 0.004 * radial;
+                let lip = 1.76 + 0.322 * 0.020 * (1. + (TAU * 16. * u).cos());
+                (
+                    [5.35 + radius * sin, lip + 0.004 * rise, 1.03 + radius * cos],
+                    [radial * sin, rise, radial * cos],
+                    [u, start + v * span],
+                )
+            });
+        }
         let glass = [310., 36., 318., 44.];
         self.vessel(
             [5.35, 1.76, 1.03],

@@ -231,7 +231,7 @@ struct LiveGuideView: View {
             selectedChannel = nil; selectedProgram = nil; changedFavorites = [:]; favoritePending = []
         }
         .onDisappear { stopRequests() }
-        .sheet(isPresented: $showRecordings) { DVRRecordingsView() }
+        .fullScreenCover(isPresented: $showRecordings) { DVRRecordingsView() }
         .sheet(isPresented: $discovering) {
             BluefinNavigation {
                 GuideDiscovery(channels: pages.keys.sorted().flatMap { pages[$0]?.channels ?? [] },
@@ -1249,7 +1249,22 @@ struct GuideRecording: View {
     }
 }
 
-/// The guide and the GPUI host share the same account-scoped DVR.
+// GPUI's TV canvas is 1440 points wide. tvOS hosts this page at 1920.
+// Use the same 210-point rail, 32-point radius and PAPER foreground.
+private enum DVRLayout {
+    #if os(tvOS)
+    static let television = true
+    static let ink = Color(uiColor: BluefinStyle.uiColor(0xeef3fa))
+    #else
+    static let television = false
+    static let ink = BluefinStyle.moonSilver
+    #endif
+    static func size(_ value: CGFloat) -> CGFloat { television ? (value * 4 / 3).rounded() : value }
+    static let railWidth = size(210)
+    static let margin: CGFloat = television ? 30 : 20
+}
+
+/// A single account-scoped home for the library's recordings and schedules.
 struct DVRRecordingsView: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dismiss) private var dismiss
@@ -1260,188 +1275,598 @@ struct DVRRecordingsView: View {
         let canManage: Bool?
     }
     private struct Result: Decodable, Sendable { let removed: Bool }
-    enum Action: String {
-        case stop = "Stop recording", cancel = "Cancel scheduled recording", delete = "Delete recording"
+    private struct Update: Decodable, Sendable { let updated: Bool }
+    enum Category: String, CaseIterable, Identifiable, Hashable {
+        case all = "All recordings", now = "Recording now", watching = "Continue watching"
+        case saved = "Saved", scheduled = "Scheduled", series = "Series recordings"
+        var shortLabel: String {
+            switch self {
+            case .watching: "Resume"
+            case .series: "Series"
+            case .now: "Recording"
+            case .all: "All recordings"
+            default: rawValue
+            }
+        }
+        var id: Self { self }
+        var icon: String {
+            switch self {
+            case .all: "rectangle.stack"
+            case .now: "record.circle"
+            case .watching: "play.circle"
+            case .saved: "checkmark.rectangle.stack"
+            case .scheduled: "calendar"
+            case .series: "square.stack"
+            }
+        }
     }
-    private struct Change: Identifiable {
-        let id: String
-        let name: String
-        let action: Action
-        let owner: UUID
-    }
+    enum Filter: String, CaseIterable { case all = "All programs", unwatched = "Unwatched", watched = "Watched", movies = "Movies", shows = "TV shows", sports = "Sports" }
+    enum Sort: String, CaseIterable { case newest = "Newest first", oldest = "Oldest first", title = "Title A–Z" }
+    enum Action: String { case stop = "Stop recording", cancel = "Cancel recording", delete = "Delete recording", stopSeries = "Stop series recording" }
+    private struct Change: Identifiable { let id: String; let name: String; let action: Action; let owner: UUID }
+    private enum Focus: Hashable { case category(Category), item(String), action(String), toolbar(String) }
     @State private var saved: [MediaItem] = []
     @State private var scheduled: [MediaItem] = []
+    @State private var series: [MediaItem] = []
     @State private var owner: UUID?
     @State private var offset = 0
     @State private var total = 0
     @State private var canManage = false
     @State private var change: Change?
-    @State private var upcoming = false
+    @State private var category = Category.all
+    @State private var filter = Filter.all
+    @State private var sort = Sort.newest
+    @State private var selectedID: String?
     @State private var loading = false
     @State private var error: String?
     @State private var revision = UUID()
-    @ScaledMetric(relativeTo: .body) private var width: CGFloat = 124
-
+    @State private var editingPadding = false
+    @FocusState private var focused: Focus?
+    private let ink = DVRLayout.ink
     static func active(_ item: MediaItem) -> Bool { item.Status == "InProgress" }
     static func upcomingTimers(_ timers: [MediaItem]) -> [MediaItem] {
         timers.filter { $0.Status == "New" || $0.Status == "Pending" }
             .sorted { ($0.airingStart ?? .distantFuture) < ($1.airingStart ?? .distantFuture) }
     }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
-                Text("Recordings").font(.title.bold())
-                Spacer()
-                Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }
-                    .accessibilityLabel("Refresh recordings").disabled(loading)
-                Button("Done") { dismiss() }
+    private var timed: Bool { category == .scheduled }
+    private var rules: Bool { category == .series }
+    private var allRows: [MediaItem] {
+        switch category {
+        case .all: saved
+        case .now: saved.filter(Self.active)
+        case .watching: saved.filter { $0.resumeTicks > 0 && $0.UserData?.Played != true }
+        case .saved: saved.filter { !Self.active($0) }
+        case .scheduled: scheduled
+        case .series: series
+        }
+    }
+    private var rows: [MediaItem] {
+        allRows.filter { item in
+            if timed || rules { return true }
+            switch filter {
+            case .all: return true
+            case .unwatched: return item.UserData?.Played != true
+            case .watched: return item.UserData?.Played == true
+            case .movies: return item.IsMovie == true || item.Type == "Movie"
+            case .shows: return item.IsSeries == true || item.Type == "Episode"
+            case .sports: return item.IsSports == true || item.Genres?.contains(where: { $0.localizedCaseInsensitiveContains("sport") }) == true
             }
-            Picker("View", selection: $upcoming) {
-                Text("Recordings").tag(false)
-                Text("Scheduled").tag(true)
-            }.pickerStyle(.segmented)
-            if let error { Text(error).font(.callout).foregroundStyle(.secondary) }
-            if owner == store.accountContext {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
-                        if upcoming {
-                            section("Scheduled", items: scheduled, timer: true)
-                        } else {
-                            section("Recording now", items: saved.filter(Self.active), timer: false)
-                            section("Saved", items: saved.filter { !Self.active($0) }, timer: false)
-                            if offset < total {
-                                Button("Show more recordings") { Task { await load(more: true) } }
-                                    .disabled(loading)
-                            }
-                        }
-                        if loading { ProgressView().frame(maxWidth: .infinity) }
-                        if !loading, error == nil, upcoming ? scheduled.isEmpty : saved.isEmpty {
-                            Text(upcoming ? "No upcoming recordings. Choose a program in the guide to schedule one." :
-                                 "No recordings yet. Choose Record in the Live TV guide to save a program.")
-                                .foregroundStyle(.secondary).padding(.vertical)
-                        }
-                    }.padding(.vertical, 14).padding(.horizontal, 8)
-                }.id(upcoming)
-            } else {
-                Spacer()
-                if loading { ProgressView().frame(maxWidth: .infinity) }
+        }.sorted { a, b in
+            if timed { return (a.airingStart ?? .distantFuture) < (b.airingStart ?? .distantFuture) }
+            if category == .all, Self.active(a) != Self.active(b) { return Self.active(a) }
+            if rules || sort == .title { return a.displayTitle.localizedStandardCompare(b.displayTitle) == .orderedAscending }
+            let left = a.airingStart ?? a.DateCreated.flatMap(LiveProgram.date) ?? .distantPast
+            let right = b.airingStart ?? b.DateCreated.flatMap(LiveProgram.date) ?? .distantPast
+            return sort == .oldest ? left < right : left > right
+        }
+    }
+    private var selected: MediaItem? { rows.first { $0.Id == selectedID } ?? rows.first }
+    var body: some View {
+        GeometryReader { geometry in
+            #if os(tvOS)
+            wide(width: geometry.size.width)
+            #else
+            if geometry.size.width >= 850 { wide(width: geometry.size.width) } else { phone }
+            #endif
+        }
+        #if os(tvOS)
+        .ignoresSafeArea(.container)
+        #endif
+        .foregroundStyle(ink).tint(BluefinStyle.brand)
+        .background(BluefinStyle.deepNavy.ignoresSafeArea()).preferredColorScheme(.dark)
+        .task(id: store.accountContext) {
+            owner = nil; saved = []; scheduled = []; series = []; canManage = false; selectedID = nil; change = nil
+            await load()
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { return }
+                if !loading && !editingPadding && change == nil { await load() }
+            }
+        }
+        .onChange(of: focused) { value in if case .item(let id) = value { selectedID = id; editingPadding = false } }
+        .onChange(of: category) { _ in resetSelection() }
+        .onChange(of: filter) { _ in resetSelection() }
+        .onChange(of: sort) { _ in resetSelection() }
+        .alert(change?.action.rawValue ?? "", isPresented: Binding(get: { change != nil }, set: { if !$0 { change = nil } }), presenting: change) { value in
+            Button(value.action.rawValue, role: .destructive) { Task { await apply(value) } }
+            Button("Keep", role: .cancel) {}
+        } message: { value in Text(confirmation(value)) }
+        #if os(tvOS)
+        .onExitCommand {
+            if case .some(.action(_)) = focused, let id = selected?.Id { focused = .item(id) }
+            else { dismiss() }
+        }
+        #endif
+    }
+    private func wide(width: CGFloat) -> some View {
+        let railWidth = DVRLayout.railWidth
+        return HStack(alignment: .top, spacing: DVRLayout.television ? 30 : 18) {
+            rail.frame(width: railWidth)
+            VStack(alignment: .leading, spacing: 18) {
+                header
+                if let error { Label(error, systemImage: "exclamationmark.circle").font(.system(size: DVRLayout.size(16))).foregroundStyle(ink.opacity(0.75)) }
+                if owner == store.accountContext {
+                    HStack(alignment: .top, spacing: 28) {
+                        recordingList.frame(width: max(280, (width - railWidth - 2 * DVRLayout.margin - 58) * 0.48))
+                        if let item = selected { detail(item).frame(maxWidth: .infinity, alignment: .topLeading) }
+                        else { emptyState.frame(maxWidth: .infinity, maxHeight: .infinity) }
+                    }
+                } else {
+                    if loading {
+                        ProgressView("Loading recordings").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+            }
+        }
+        .padding(DVRLayout.margin)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+    private var rail: some View {
+        VStack(alignment: .leading, spacing: DVRLayout.size(3)) {
+            HStack(spacing: 11) {
+                BluefinMark().frame(width: DVRLayout.size(40), height: DVRLayout.size(40))
+                Text("bluefin").font(.system(size: DVRLayout.size(26), weight: .bold))
+            }.padding(DVRLayout.size(12))
+            Button { dismiss() } label: { Label("Live TV", systemImage: "chevron.left").frame(maxWidth: .infinity, alignment: .leading) }
+                .buttonStyle(DVRControlStyle(navigation: true)).padding(.bottom, 12)
+            miniHeading("DVR").padding(.leading, 18).padding(.bottom, 6)
+            ForEach(Category.allCases) { value in
+                Button { category = value } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: value.icon).frame(width: 24)
+                        Text(value.shortLabel).lineLimit(1).minimumScaleFactor(0.9)
+                        Spacer(minLength: 0)
+                        let n = count(value)
+                        if n > 0 { Text(String(n)).font(.system(size: DVRLayout.size(14))).monospacedDigit().opacity(0.7) }
+                    }
+                }.buttonStyle(DVRControlStyle(selected: category == value, navigation: true)).focused($focused, equals: .category(value))
+            }
+            Spacer(minLength: 18)
+        }.frame(maxHeight: .infinity).padding(DVRLayout.size(6))
+            .background {
+                RoundedRectangle(cornerRadius: DVRLayout.size(32)).fill(Color.white.opacity(0.025))
+                    .overlay(RoundedRectangle(cornerRadius: DVRLayout.size(32)).strokeBorder(Color.white.opacity(0.06)))
+            }
+        #if os(tvOS)
+        .focusSection()
+        #endif
+    }
+    private var header: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(category == .all ? "Recordings" : category.rawValue)
+                    .font(.system(size: DVRLayout.size(24), weight: .bold)).lineLimit(1).minimumScaleFactor(0.75)
+            }
+            Spacer(minLength: 6)
+            if owner != nil && !timed && !rules {
+                Button { cycleFilter() } label: { Label(filter.rawValue, systemImage: "line.3.horizontal.decrease") }
+                    .buttonStyle(DVRControlStyle(compact: true)).focused($focused, equals: .toolbar("filter"))
+                Button { cycleSort() } label: { Label(sort.rawValue, systemImage: "arrow.up.arrow.down") }
+                    .buttonStyle(DVRControlStyle(compact: true)).focused($focused, equals: .toolbar("sort"))
+            }
+            Button { Task { await load() } } label: {
+                Image(systemName: "arrow.clockwise").frame(width: 24, height: 24)
+            }.buttonStyle(DVRControlStyle(compact: true)).disabled(loading).accessibilityLabel("Refresh DVR")
+                .focused($focused, equals: .toolbar("refresh"))
+        }.frame(minHeight: 64)
+    }
+    private var recordingList: some View {
+        let entries = rows
+        let firstActive = entries.first(where: Self.active)?.Id
+        let firstSaved = entries.first(where: { !Self.active($0) })?.Id
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    HStack { Text("\(entries.count) \(rules ? "series" : timed ? "upcoming" : "programs")"); Spacer(); if category == .watching { Text("Your account") } }
+                        .font(.system(size: DVRLayout.size(14))).foregroundStyle(ink.opacity(0.76)).padding(.horizontal, 6)
+                    ForEach(entries) { item in
+                        if category == .all, item.Id == firstActive { miniHeading("Recording now") }
+                        if category == .all, item.Id == firstSaved { miniHeading("Saved recordings") }
+                        row(item).id(item.Id)
+                    }
+                    if !timed && !rules && offset < total { Button("Load more recordings") { Task { await load(more: true) } }.buttonStyle(DVRControlStyle()).disabled(loading) }
+
+                }.padding(.vertical, 8)
+            }.onChange(of: focused) { value in
+                if case .item(let id) = value { withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(id, anchor: .center) } }
             }
         }
         #if os(tvOS)
-        .padding(.horizontal, 80).padding(.vertical, 48)
-        #else
-        .padding()
+        .focusSection()
         #endif
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(BluefinStyle.background.ignoresSafeArea())
-        .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent)
-        .task(id: store.accountContext) {
-            owner = nil; saved = []; scheduled = []; canManage = false; change = nil
-            await load()
-        }
-        .alert(change?.action.rawValue ?? "", isPresented: Binding(
-            get: { change != nil }, set: { if !$0 { change = nil } }
-        ), presenting: change) { value in
-            Button(value.action.rawValue, role: .destructive) { Task { await apply(value) } }
-            Button("Keep", role: .cancel) {}
-        } message: { value in
-            Text(value.action == .stop ? "Stop “\(value.name)” and keep what has already been recorded?" :
-                 value.action == .delete ? "Permanently delete “\(value.name)” from this DVR?" :
-                 "Cancel the upcoming recording of “\(value.name)”?")
-        }
     }
-
-    @ViewBuilder private func section(_ title: String, items: [MediaItem], timer: Bool) -> some View {
-        if !items.isEmpty {
-            Text(title).font(.headline)
-            ForEach(items) { item in
-                let active = Self.active(item)
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack(spacing: 16) {
-                        if !timer {
-                            Artwork(item: item, backdrop: true, thumbnailWidth: 512)
-                                .frame(width: width, height: width * 9 / 16).clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(item.displayTitle).font(.headline).lineLimit(2)
-                            let detail = item.EpisodeTitle ?? (item.Type == "Episode" ? item.displaySubtitle : "")
-                            if !detail.isEmpty { Text(detail).lineLimit(2) }
-                            let date = active ? item.airingEnd : item.airingStart ?? item.DateCreated.flatMap(LiveProgram.date)
-                            if let date {
-                                Text((active ? "Recording until " : "") + date.formatted(date: active ? .omitted : .abbreviated, time: .shortened))
-                                    .font(.callout).foregroundStyle(active ? Color.red : Color.secondary)
-                            }
-                            if let name = item.ChannelName { Text(name).font(.caption).foregroundStyle(.secondary) }
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    HStack(spacing: 18) {
-                        if !timer {
-                            Button(item.resumeTicks > 0 ? "Resume" : active ? "Play from start" : "Play") { play(item) }
-                        }
-                        if canManage, let id = active ? item.TimerId : item.Id, let owner {
-                            let action: Action = timer ? .cancel : active ? .stop : .delete
-                            Button(action.rawValue) { change = Change(id: id, name: item.title, action: action, owner: owner) }
-                                .disabled(loading)
-                        }
-                    }.buttonStyle(.bordered)
+    private func row(_ item: MediaItem) -> some View {
+        Button {
+            selectedID = item.Id
+            #if os(tvOS)
+            if !timed && !rules { focused = .action("play") }
+            else if canManage && !(rules && seriesIsActive(item)) {
+                focused = .action(timed && editablePadding(item) ? "padding" : "manage")
+            }
+            #endif
+        } label: {
+            HStack(spacing: 16) {
+                if !rules { Artwork(item: artItem(item), backdrop: true, thumbnailWidth: 512).frame(width: DVRLayout.size(132), height: DVRLayout.size(74)).clipped().clipShape(RoundedRectangle(cornerRadius: 10)) }
+                else { Image(systemName: "square.stack").font(.system(size: DVRLayout.size(30))).frame(width: 60, height: 70).foregroundStyle(BluefinStyle.brand) }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(item.displayTitle).font(.system(size: DVRLayout.size(19), weight: .semibold)).lineLimit(1)
+                    if let text = episode(item), text != item.displayTitle { Text(text).font(.system(size: DVRLayout.size(16))).lineLimit(2).opacity(0.9) }
+                    Text(rowSubtitle(item)).font(.system(size: DVRLayout.size(13))).lineLimit(1).opacity(0.82)
+                    if !rules && !timed && (Self.active(item) || item.progress > 0) { progressBar(Self.active(item) ? completion(item) : item.progress, height: 3) }
                 }
-                .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.065), in: RoundedRectangle(cornerRadius: 18))
-                #if os(tvOS)
-                .focusSection()
-                #endif
+                Spacer(minLength: 0)
+                if Self.active(item) { Circle().fill(Color.red).frame(width: 7, height: 7) }
+                else if item.UserData?.Played == true { Image(systemName: "checkmark.circle.fill").font(.system(size: DVRLayout.size(16))) }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }.buttonStyle(DVRControlStyle(selected: selectedID == item.Id, row: true)).focused($focused, equals: .item(item.Id))
+            .accessibilityLabel([item.displayTitle, episode(item), rowSubtitle(item)].compactMap { $0 }.joined(separator: ", "))
+    }
+    private func detail(_ item: MediaItem) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                if !rules {
+                    Artwork(item: artItem(item), backdrop: true, thumbnailWidth: 1280).aspectRatio(16.0 / 9, contentMode: .fit)
+                        .frame(maxWidth: .infinity).clipped().clipShape(RoundedRectangle(cornerRadius: 19))
+                        .overlay(alignment: .bottomLeading) {
+                            if Self.active(item) { Label("RECORDING", systemImage: "record.circle.fill").font(.system(size: DVRLayout.size(12), weight: .bold)).tracking(1)
+                                .padding(.horizontal, 13).padding(.vertical, 8).background(BluefinStyle.deepNavy.opacity(0.9), in: Capsule()).padding(14) }
+                        }
+                }
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(item.displayTitle).font(.system(size: DVRLayout.size(24), weight: .bold)).lineLimit(2)
+                    if let text = episode(item), text != item.displayTitle { Text(text).font(.system(size: DVRLayout.size(18), weight: .medium)).lineLimit(2) }
+                    Text(detailSubtitle(item)).font(.system(size: DVRLayout.size(16))).foregroundStyle(ink.opacity(0.7))
+                }
+                actions(item)
+                if !rules && !timed { recordedProgress(item) }
+                if let overview = item.Overview, !overview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { Text(overview).font(.system(size: DVRLayout.size(17))).lineSpacing(5).foregroundStyle(ink.opacity(0.8)).fixedSize(horizontal: false, vertical: true) }
+                if rules { seriesInfo(item) } else if timed { timerInfo(item) } else { technicalInfo(item) }
+            }.padding(.horizontal, 5).padding(.vertical, 8)
+        }.id(item.Id)
+        #if os(tvOS)
+        .focusSection()
+        #endif
+    }
+    @ViewBuilder private func actions(_ item: MediaItem) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if !timed && !rules {
+                HStack(spacing: 12) {
+                    Button { play(item) } label: { Label(item.resumeTicks > 0 ? "Resume" : "Play", systemImage: "play.fill") }
+                        .buttonStyle(DVRControlStyle(primary: true)).focused($focused, equals: .action("play"))
+                    if item.resumeTicks > 0 { Button("Start over") { play(item, beginning: true) }.buttonStyle(DVRControlStyle()).focused($focused, equals: .action("start")) }
+                }
+            }
+            if timed && canManage && editablePadding(item) {
+                Button { editingPadding.toggle() } label: { Label("Recording options", systemImage: "slider.horizontal.3") }
+                    .buttonStyle(DVRControlStyle()).focused($focused, equals: .action("padding"))
+                if editingPadding { paddingOptions(item) }
+            }
+            if canManage, let owner {
+                let action: Action = rules ? .stopSeries : timed ? .cancel : Self.active(item) ? .stop : .delete
+                let id = Self.active(item) ? item.TimerId : item.Id
+                if let id {
+                    Button { change = Change(id: id, name: episode(item) ?? item.title, action: action, owner: owner) } label: {
+                        Label(action.rawValue, systemImage: rules || timed || Self.active(item) ? "stop.circle" : "trash")
+                    }.buttonStyle(DVRControlStyle()).disabled(loading || (rules && seriesIsActive(item)))
+                        .focused($focused, equals: .action("manage"))
+                }
+                if rules && seriesIsActive(item) { Text("A recording in this series is running. Stop that recording first to change this series.")
+                    .font(.system(size: DVRLayout.size(14))).foregroundStyle(ink.opacity(0.81)) }
             }
         }
     }
-
+    @ViewBuilder private func recordedProgress(_ item: MediaItem) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if Self.active(item) {
+                HStack { Text("Recording in progress"); Spacer(); if item.CompletionPercentage != nil { Text("\(Int(Self.recordingProgress(item) * 100))% of broadcast") } }
+                if item.CompletionPercentage != nil { progressBar(completion(item), height: 5) }
+            } else if item.UserData?.Played == true { Label("Watched", systemImage: "checkmark.circle") }
+            else if item.resumeTicks > 0 {
+                HStack { Text("Watched \(minutes(item.resumeTicks))"); Spacer(); if let n = item.RunTimeTicks { Text("\(minutes(max(0, n - item.resumeTicks))) remaining") } }
+                progressBar(item.progress, height: 5)
+            }
+        }.font(.system(size: DVRLayout.size(14))).foregroundStyle(ink.opacity(0.7))
+    }
+    @ViewBuilder private func technicalInfo(_ item: MediaItem) -> some View {
+        let source = item.MediaSources?.first
+        let streams = source?.MediaStreams ?? item.MediaStreams ?? []
+        let video = streams.first { $0.Type == "Video" }
+        let audio = streams.first { $0.Type == "Audio" }
+        let resolution = video.flatMap { v in v.Width.flatMap { w in v.Height.map { h in "\(w) × \(h)" } } }
+        let audioLabel = audio.flatMap { a in a.Codec.map { $0.uppercased() + (a.Channels.map { " · \($0) ch" } ?? "") } }
+        let size = Self.active(item) ? nil : source?.Size.flatMap { $0 > 0 ? ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) : nil }
+        let bitrate = source?.Bitrate.flatMap { $0 > 0 ? String(format: "%.1f Mbps", Double($0) / 1_000_000) : nil }
+        let tags = [resolution, video?.Codec?.uppercased(), audioLabel, source?.Container?.uppercased(), size, bitrate].compactMap { $0 }
+        if !tags.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                miniHeading("Recording details")
+                Text(tags.joined(separator: "  ·  ")).font(.system(size: DVRLayout.size(14))).foregroundStyle(ink.opacity(0.81)).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+    private func timerInfo(_ item: MediaItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            miniHeading("Recording schedule")
+            if let date = item.airingStart { info("Starts", value: dateTime(date)) }
+            if let date = item.airingEnd { info("Ends", value: dateTime(date)) }
+            if let n = item.PrePaddingSeconds { info("Start early", value: padding(n)) }
+            if let n = item.PostPaddingSeconds { info("Finish late", value: padding(n)) }
+            if let n = item.Priority { info("Priority", value: String(n)) }
+            if item.SeriesTimerId?.isEmpty == false { Label("Part of a series recording", systemImage: "square.stack").font(.system(size: DVRLayout.size(14))) }
+        }
+    }
+    private func seriesInfo(_ item: MediaItem) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            miniHeading("Series recording")
+            if let newOnly = item.RecordNewOnly { info("Episodes", value: newOnly ? "New episodes only" : "New episodes and repeats") }
+            if let anyChannel = item.RecordAnyChannel { info("Channel", value: anyChannel ? "Any channel" : item.ChannelName ?? "Selected channel") }
+            if let anyTime = item.RecordAnyTime { info("Airing", value: anyTime ? "Any time" : "Selected time") }
+            if item.SkipEpisodesInLibrary == true { info("Already in library", value: "Skip") }
+            if let count = item.KeepUpTo, count > 0 { info("Keep", value: "Up to \(count) recordings") }
+            if let priority = item.Priority { info("Priority", value: String(priority)) }
+            if let n = item.PrePaddingSeconds { info("Start early", value: padding(n)) }
+            if let n = item.PostPaddingSeconds { info("Finish late", value: padding(n)) }
+            let upcoming = scheduled.filter { $0.SeriesTimerId.map { MediaItem.matchesID($0, item.Id) } == true }
+            if !upcoming.isEmpty { info("Upcoming", value: "\(upcoming.count) scheduled") }
+            Text("Saved episodes stay in your library when a series recording is stopped.").font(.system(size: DVRLayout.size(14))).foregroundStyle(ink.opacity(0.78))
+        }
+    }
+    private func paddingOptions(_ item: MediaItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button("Start early · \(padding(item.PrePaddingSeconds ?? 0))") {
+                Task { await updatePadding(item, before: nextPadding(item.PrePaddingSeconds ?? 0), after: item.PostPaddingSeconds ?? 0) }
+            }.buttonStyle(DVRControlStyle(compact: true)).disabled(loading)
+            Button("Finish late · \(padding(item.PostPaddingSeconds ?? 0))") {
+                Task { await updatePadding(item, before: item.PrePaddingSeconds ?? 0, after: nextPadding(item.PostPaddingSeconds ?? 0)) }
+            }.buttonStyle(DVRControlStyle(compact: true)).disabled(loading)
+            Text("Select to cycle through 0, 1, 2, 5, 10 and 30 minutes.").font(.system(size: DVRLayout.size(12))).foregroundStyle(ink.opacity(0.76))
+        }
+    }
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: category.icon).font(.system(size: DVRLayout.size(38))).foregroundStyle(BluefinStyle.brand)
+            Text(loading ? "Loading programs" : "No \(category.rawValue.lowercased())").font(.system(size: DVRLayout.size(22), weight: .semibold))
+            Text(timed || rules ? "Choose a program in the Live TV guide to set up a recording." : filter == .all ? "Programs you record from Live TV will appear here." : "Choose All programs to see the rest of your DVR.")
+                .font(.system(size: DVRLayout.size(15))).foregroundStyle(ink.opacity(0.78)).multilineTextAlignment(.center)
+        }.padding(26)
+    }
+    private var phone: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack { Text("Recordings").font(.title2.bold()); Spacer(); Button("Done") { dismiss() }.buttonStyle(DVRControlStyle(compact: true)) }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack { ForEach(Category.allCases) { value in Button(value.rawValue) { category = value }.buttonStyle(DVRControlStyle(selected: category == value, compact: true)) } }
+            }
+            if !timed && !rules {
+                HStack {
+                    Button(filter.rawValue) { cycleFilter() }.buttonStyle(DVRControlStyle(compact: true))
+                    Button(sort.rawValue) { cycleSort() }.buttonStyle(DVRControlStyle(compact: true))
+                    Button { Task { await load() } } label: { Image(systemName: "arrow.clockwise") }.buttonStyle(DVRControlStyle(compact: true)).disabled(loading)
+                }
+            }
+            if let error { Text(error).font(.caption).foregroundStyle(.secondary) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 15) {
+                    ForEach(rows) { item in
+                        VStack(alignment: .leading, spacing: 12) {
+                            row(item)
+                            if selected?.Id == item.Id {
+                                if let overview = item.Overview { Text(overview).font(.callout).foregroundStyle(.secondary) }
+                                actions(item)
+                                if timed { timerInfo(item) } else if rules { seriesInfo(item) } else { recordedProgress(item); technicalInfo(item) }
+                            }
+                        }
+                    }
+                    if rows.isEmpty { emptyState }
+                    if !timed && !rules && offset < total { Button("Load more recordings") { Task { await load(more: true) } }.disabled(loading) }
+                }
+            }
+        }.padding(18)
+    }
+    private func info(_ name: String, value: String) -> some View {
+        HStack(alignment: .firstTextBaseline) { Text(name).foregroundStyle(ink.opacity(0.76)); Spacer(minLength: 18); Text(value).multilineTextAlignment(.trailing) }.font(.system(size: DVRLayout.size(15)))
+    }
+    private func miniHeading(_ title: String) -> some View { Text(title).font(.system(size: DVRLayout.size(13), weight: .semibold)).tracking(1).foregroundStyle(ink.opacity(0.78)).padding(.top, 7) }
+    private func progressBar(_ value: Double, height: CGFloat) -> some View {
+        GeometryReader { geometry in Capsule().fill(ink.opacity(0.13)).overlay(alignment: .leading) { Capsule().fill(BluefinStyle.brand).frame(width: geometry.size.width * min(1, max(0, value))) } }.frame(height: height)
+    }
+    private func count(_ value: Category) -> Int {
+        switch value {
+        case .all: max(saved.count, total)
+        case .now: saved.filter(Self.active).count
+        case .watching: saved.filter { $0.resumeTicks > 0 && $0.UserData?.Played != true }.count
+        case .saved: saved.filter { !Self.active($0) }.count
+        case .scheduled: scheduled.count
+        case .series: series.count
+        }
+    }
+    static func recordingProgress(_ item: MediaItem) -> Double {
+        guard let value = item.CompletionPercentage, value.isFinite else { return 0 }
+        return min(1, max(0, value / 100))
+    }
+    private func completion(_ item: MediaItem) -> Double { Self.recordingProgress(item) }
+    private func episode(_ item: MediaItem) -> String? {
+        if let title = item.EpisodeTitle, !title.isEmpty { return title }
+        if item.Type == "Episode", item.displaySubtitle != item.displayTitle { return item.displaySubtitle }
+        return nil
+    }
+    private func minutes(_ ticks: Int64) -> String { let value = max(0, ticks / 600_000_000); return value >= 60 ? "\(value / 60)h \(value % 60)m" : "\(value)m" }
+    private func dateTime(_ date: Date) -> String { date.formatted(date: .abbreviated, time: .shortened) }
+    private func detailSubtitle(_ item: MediaItem) -> String {
+        var values = [String]()
+        if let name = item.ChannelName, !name.isEmpty { values.append(name) }
+        if let date = item.airingStart ?? item.DateCreated.flatMap(LiveProgram.date) { values.append(dateTime(date)) }
+        if let n = item.RunTimeTicks ?? item.MediaSources?.first?.RunTimeTicks, n > 0 { values.append(minutes(n)) }
+        else if let start = item.airingStart, let end = item.airingEnd, end > start { values.append(minutes(Int64(end.timeIntervalSince(start) * 10_000_000))) }
+        if item.IsLive == true { values.append("Live broadcast") }
+        if item.IsRepeat == true { values.append("Repeat") }
+        if item.IsPremiere == true { values.append("Premiere") }
+        return values.joined(separator: " · ")
+    }
+    private func rowSubtitle(_ item: MediaItem) -> String {
+        if rules { return item.RecordNewOnly == true ? "New episodes only" : item.RecordNewOnly == false ? "New episodes and repeats" : "Series recording" }
+        var values = [String]()
+        if Self.active(item) { values.append(item.airingEnd.map { "Until " + $0.formatted(date: .omitted, time: .shortened) } ?? "Recording") }
+        else if let date = item.airingStart ?? item.DateCreated.flatMap(LiveProgram.date) { values.append(date.formatted(.dateTime.month(.abbreviated).day().hour().minute())) }
+        if let channel = item.ChannelName, !channel.isEmpty { values.append(channel) }
+        if item.UserData?.Played == true { values.append("Watched") }
+        return values.joined(separator: " · ")
+    }
+    static func imageItem(_ item: MediaItem, scheduled: Bool) -> MediaItem {
+        guard scheduled else { return item }
+        let program = item.ProgramId.flatMap { $0.isEmpty ? nil : $0 }
+        let series = item.SeriesId.flatMap { $0.isEmpty ? nil : $0 }
+        let channel = item.ChannelId.flatMap { $0.isEmpty ? nil : $0 }
+        if let program {
+            return MediaItem(Id: program, Name: item.Name, Type: item.Type,
+                             ImageTags: item.ImageTags, BackdropImageTags: item.BackdropImageTags,
+                             ParentBackdropItemId: item.ParentBackdropItemId,
+                             ParentBackdropImageTags: item.ParentBackdropImageTags,
+                             ParentPrimaryImageItemId: item.ParentPrimaryImageItemId,
+                             ParentPrimaryImageTag: item.ParentPrimaryImageTag)
+        }
+        if let series {
+            return MediaItem(Id: series, Name: item.Name, Type: "Series",
+                             ImageTags: item.SeriesPrimaryImageTag.map { ["Primary": $0] })
+        }
+        if let channel { return MediaItem(Id: channel, Name: item.ChannelName, Type: "TvChannel") }
+        // Timers have no media artwork endpoint. Omit image tags when the
+        // guide provides no programme, series or channel identity.
+        return MediaItem(Id: "", Name: item.Name, Type: item.Type)
+    }
+    private func artItem(_ item: MediaItem) -> MediaItem { Self.imageItem(item, scheduled: timed) }
+    private func seriesIsActive(_ item: MediaItem) -> Bool { saved.contains { Self.active($0) && $0.SeriesTimerId.map { MediaItem.matchesID($0, item.Id) } == true } }
+    private func cycleFilter() { let values = Filter.allCases; filter = values[(values.firstIndex(of: filter)! + 1) % values.count] }
+    private func cycleSort() { let values = Sort.allCases; sort = values[(values.firstIndex(of: sort)! + 1) % values.count] }
+    private func resetSelection() { selectedID = rows.first?.Id; editingPadding = false }
+    private func editablePadding(_ item: MediaItem) -> Bool { item.PrePaddingSeconds != nil && item.PostPaddingSeconds != nil }
+    private func nextPadding(_ value: Int) -> Int { [0, 60, 120, 300, 600, 1800].first { $0 > value } ?? 0 }
+    private func padding(_ value: Int) -> String { value == 0 ? "On time" : value % 60 == 0 ? "\(value / 60) min" : "\(value) sec" }
+    private func confirmation(_ value: Change) -> String {
+        switch value.action {
+        case .stop: "Stop “\(value.name)” and keep everything recorded so far?"
+        case .delete: "Permanently delete “\(value.name)” from this DVR?"
+        case .cancel: "Cancel the upcoming recording of “\(value.name)”?"
+        case .stopSeries: "Stop recording “\(value.name)”? This ends any recording in progress and cancels future episodes. Saved recordings stay in your library."
+        }
+    }
     @MainActor private func load(more: Bool = false) async {
         let id = UUID(), account = store.accountContext
+        let focusFirst = owner == nil
         revision = id; loading = true; error = nil
         defer { if revision == id { loading = false } }
         do {
             let start = more ? offset : 0
-            let page: Page = try await store.authenticated("dvrRecordings", fields: ["startIndex":start])
+            let page: Page = try await store.authenticated("dvrRecordings", fields: ["startIndex": start])
             guard revision == id, account == store.accountContext, !Task.isCancelled else { return }
             var seen = Set<String>()
             saved = ((more ? saved : []) + page.Items).filter { seen.insert($0.Id).inserted }
             offset = start + page.Items.count
             total = page.Items.isEmpty ? offset : page.TotalRecordCount ?? offset
-            canManage = page.canManage == true
-            owner = account
-            if more { return }
-            let timers: Page = try await store.authenticated("dvrTimers")
-            guard revision == id, account == store.accountContext, !Task.isCancelled else { return }
-            scheduled = Self.upcomingTimers(timers.Items)
+            canManage = page.canManage == true; owner = account
+            if !more {
+                let timers: Page = try await store.authenticated("dvrTimers")
+                guard revision == id, account == store.accountContext, !Task.isCancelled else { return }
+                scheduled = Self.upcomingTimers(timers.Items)
+                let rules: Page = try await store.authenticated("dvrSeriesTimers")
+                guard revision == id, account == store.accountContext, !Task.isCancelled else { return }
+                series = rules.Items
+            }
+            let available = rows
+            if !available.contains(where: { $0.Id == selectedID }) { selectedID = available.first?.Id }
+            #if os(tvOS)
+            if focusFirst, let selectedID, category == .all { focused = .item(selectedID) }
+            #endif
         } catch {
             guard revision == id, account == store.accountContext, !Task.isCancelled else { return }
-            self.error = owner == nil ? "Couldn’t load recordings. Try refreshing." : "Couldn’t refresh the DVR. Try again."
+            canManage = false; self.error = "Couldn’t refresh the DVR. Try refreshing to reconnect."
         }
     }
-
     @MainActor private func apply(_ value: Change) async {
         guard !loading, canManage, store.accountContext == value.owner else { return }
         loading = true
         do {
-            let result: Result = try await store.authenticated(value.action == .delete ? "deleteRecording" : "cancelRecording",
-                                                                fields: ["itemId":value.id])
+            let rights: Page = try await store.authenticated("dvrRecordings", fields: ["startIndex": 0])
+            guard store.accountContext == value.owner, rights.canManage == true else { throw CancellationError() }
+            let op = value.action == .stopSeries ? "cancelSeriesTimer" : value.action == .delete ? "deleteRecording" : "cancelRecording"
+            let result: Result = try await store.authenticated(op, fields: ["itemId": value.id])
             guard store.accountContext == value.owner else { return }
             guard result.removed else { throw CancellationError() }
-            await load()
+            change = nil; await load()
         } catch {
             guard store.accountContext == value.owner else { return }
-            loading = false; self.error = "Couldn’t confirm the change. Refresh the DVR before trying again."
+            loading = false; canManage = false; self.error = "Couldn’t confirm the change. Refresh the DVR before trying again."
         }
     }
-
-    @MainActor private func play(_ item: MediaItem) {
+    @MainActor private func updatePadding(_ item: MediaItem, before: Int, after: Int) async {
+        guard !loading, canManage, owner == store.accountContext else { return }
+        let context = store.accountContext; loading = true
+        do {
+            let result: Update = try await store.authenticated("updateRecordingTimer", fields: ["itemId": item.Id, "prePaddingSeconds": before, "postPaddingSeconds": after])
+            guard context == store.accountContext, result.updated else { throw CancellationError() }
+            await load()
+        } catch {
+            guard context == store.accountContext else { return }
+            loading = false; canManage = false; self.error = "Couldn’t update the recording options. Refresh the DVR before trying again."
+        }
+    }
+    @MainActor private func play(_ item: MediaItem, beginning: Bool = false) {
         guard let owner, owner == store.accountContext else { return }
         dismiss()
-        Task { @MainActor in
-            guard owner == store.accountContext else { return }
-            await store.play(item, fromGPUI: fromGPUI)
+        Task { @MainActor in guard owner == store.accountContext else { return }; await store.play(item, fromBeginning: beginning, fromGPUI: fromGPUI) }
+    }
+}
+
+/// One periwinkle surface follows focus across navigation, rows and actions.
+private struct DVRControlStyle: ButtonStyle {
+    var selected = false
+    var primary = false
+    var compact = false
+    var row = false
+    var navigation = false
+    func makeBody(configuration: Configuration) -> some View { Face(configuration: configuration, selected: selected, primary: primary, compact: compact, row: row, navigation: navigation) }
+    private struct Face: View {
+        let configuration: ButtonStyleConfiguration
+        let selected: Bool
+        let primary: Bool
+        let compact: Bool
+        let row: Bool
+        let navigation: Bool
+        @Environment(\.isFocused) private var focused
+        @Environment(\.isEnabled) private var enabled
+        var body: some View {
+            configuration.label.font(.system(size: DVRLayout.size(compact ? 16 : 17), weight: .semibold))
+                .frame(minHeight: DVRLayout.television ? (navigation ? 40 : 34) : nil)
+                .padding(.horizontal, row ? 12 : navigation ? 18 : 20).padding(.vertical, compact ? 12 : 14)
+                .foregroundStyle(focused ? BluefinStyle.deepNavy : DVRLayout.ink)
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: row ? 13 : 38)
+                    shape.fill(focused ? BluefinStyle.brand : Color.white.opacity(selected ? 0.10 : navigation ? 0 : primary ? 0.11 : row ? 0.06 : 0.015))
+                        .overlay(shape.strokeBorder(Color.white.opacity(row || navigation || focused ? 0 : 0.09)))
+                }
+                .opacity(enabled ? configuration.isPressed ? 0.72 : 1 : 0.4)
+                .scaleEffect(configuration.isPressed ? 0.98 : 1).animation(.easeOut(duration: 0.12), value: focused)
+                #if os(tvOS)
+                .focusEffectDisabled()
+                #endif
         }
     }
 }

@@ -18,6 +18,9 @@ typedef struct {
 } BluefinRoomFrame;
 
 void *bluefin_room_create(void *layer, const char *folder, const char *zone);
+bool bluefin_room_busy(void *room, double now_ms);
+double bluefin_room_refine_at(const void *room);
+void bluefin_room_prepare_den(void *room);
 bool bluefin_room_draw(void *room, const BluefinRoomFrame *frame, void *texture, const void *owner);
 void bluefin_room_destroy(void *room);
 void bluefin_room_trim(void);

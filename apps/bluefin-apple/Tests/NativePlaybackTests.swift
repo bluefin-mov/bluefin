@@ -594,6 +594,28 @@ import CryptoKit
         XCTAssertEqual(rows.filter(DVRRecordingsView.active).map(\.Id), ["1"])
     }
 
+    func testDVRMetadataAndProgramArtwork() throws {
+        let dto = #"{"Id":"timer","ChannelId":"station","ProgramId":"guide","SeriesId":"series","EpisodeTitle":"Home vs Away","CompletionPercentage":64.5,"PostPaddingSeconds":300,"MediaSources":[{"Size":6073741824}],"ImageTags":{"Primary":"tag"}}"#
+        var item = try JSONDecoder().decode(MediaItem.self, from: Data(dto.utf8))
+        XCTAssertEqual(item.MediaSources?.first?.Size, 6_073_741_824)
+        XCTAssertEqual(item.PostPaddingSeconds, 300)
+        XCTAssertEqual(DVRRecordingsView.recordingProgress(item), 0.645, accuracy: 0.001)
+        item.CompletionPercentage = 120
+        XCTAssertEqual(DVRRecordingsView.recordingProgress(item), 1)
+        item.CompletionPercentage = .nan
+        XCTAssertEqual(DVRRecordingsView.recordingProgress(item), 0)
+        XCTAssertEqual(DVRRecordingsView.imageItem(item, scheduled: false).Id, "timer")
+        let program = DVRRecordingsView.imageItem(item, scheduled: true)
+        XCTAssertEqual(program.Id, "guide")
+        XCTAssertEqual(program.ImageTags?["Primary"], "tag")
+        item.ProgramId = nil
+        XCTAssertEqual(DVRRecordingsView.imageItem(item, scheduled: true).Id, "series")
+        item.SeriesId = nil
+        XCTAssertEqual(DVRRecordingsView.imageItem(item, scheduled: true).Id, "station")
+        item.ChannelId = nil
+        XCTAssertNil(DVRRecordingsView.imageItem(item, scheduled: true).ImageTags)
+    }
+
     func testVideoPauseBeforeReadinessCancelsAutoplay() async throws {
         let item = MediaItem(Id: "video", Name: "Paused launch", Type: "Movie", RunTimeTicks: 30_000_000)
         let playback = try PlaybackController(item: item, url: files.video, plan: nil, session: nil,
@@ -664,22 +686,65 @@ import CryptoKit
             }
             return nil
         }
-        func changeMode(_ press: (UIPress.PressType, Bool, Bool) -> Void) async throws {
-            // Show controls, move to More, then choose Native / Return to room.
-            let actions: [UIPress.PressType] = [.select, .upArrow, .rightArrow, .rightArrow, .rightArrow, .select]
-            let count = 2 + (playback.videoAccount == nil ? 0 : 1) + (playback.onVideoOptions == nil ? 0 : 1)
-            for key in actions + Array(repeating: .downArrow, count: count) + [.select] {
+        func send(_ keys: [UIPress.PressType], to press: (UIPress.PressType, Bool, Bool) -> Void) async throws {
+            for key in keys {
                 press(key, true, false)
                 press(key, false, false)
                 try await Task.sleep(nanoseconds: 75_000_000)
             }
         }
+        func changeMode(_ press: (UIPress.PressType, Bool, Bool) -> Void) async throws {
+            // More is the last tool. Native / Return to room follows the playback options.
+            let actions: [UIPress.PressType] = [.select, .upArrow] + Array(repeating: .rightArrow, count: 6) + [.select]
+            let count = 2 + (playback.videoAccount == nil ? 0 : 1) + (playback.onVideoOptions == nil ? 0 : 1)
+            try await send(actions + Array(repeating: .downArrow, count: count) + [.select], to: press)
+        }
         let first = try XCTUnwrap(playback.player.currentItem)
-        try await waitForPlayback(playback) { find(RoomSurface.Screen.self, in: window)?.hasPresentedFrame == true }
-        let room = try XCTUnwrap(find(RoomSurface.Screen.self, in: window))
         // The fixture has four consecutive skip prompts through 2.5 seconds.
         try await waitForPlayback(playback) { playback.player.currentTime().seconds > 2.6 && playback.activeSkipSegment == nil }
+        if !playback.useRooms {
+            try await waitForPlayback(playback) { find(CinemaSurface.Screen.self, in: window)?.video.isReadyForDisplay == true }
+            let flat = try XCTUnwrap(find(CinemaSurface.Screen.self, in: window))
+            try await changeMode(flat.owner.press)
+        }
+        try await waitForPlayback(playback) { find(RoomSurface.Screen.self, in: window)?.hasPresentedFrame == true }
+        let room = try XCTUnwrap(find(RoomSurface.Screen.self, in: window))
         let before = playback.player.currentTime().seconds
+
+        // From Play, Up lands on Remote. Left opens Lighting without going through More.
+        try await send([.select, .upArrow, .leftArrow, .select, .leftArrow, .select], to: room.owner.press)
+        // The inline picker starts at All lights. Choose the first fixture and turn it on.
+        try await send([.rightArrow, .select, .select], to: room.owner.press)
+        let interior = room.owner.settings.interior
+        func lamps() -> [RoomBulb] { room.owner.settings.lamps[interior] }
+        XCTAssertGreaterThan(room.owner.settings.light, 0)
+        XCTAssertEqual(lamps().first?.brightness, 100)
+        XCTAssertTrue(lamps().dropFirst().allSatisfy { $0.brightness == 0 })
+        try await send([.downArrow, .leftArrow], to: room.owner.press)
+        XCTAssertEqual(lamps().first?.brightness, 95)
+        try await send([.upArrow, .rightArrow, .select], to: room.owner.press)
+        XCTAssertEqual(lamps().first?.brightness, 0)
+        try await send([.select, .downArrow, .downArrow, .rightArrow], to: room.owner.press)
+        XCTAssertEqual(lamps().first?.brightness, 95)
+        XCTAssertEqual(lamps().first?.kelvin, 2800)
+        try await send([.downArrow, .rightArrow, .select], to: room.owner.press)
+        XCTAssertEqual(lamps().first?.rgb, 0xff4242)
+        // Select All lights. Toggling the group must restore each lamp's own brightness.
+        try await send([.upArrow, .upArrow, .upArrow, .select, .leftArrow, .select, .select], to: room.owner.press)
+        XCTAssertTrue(lamps().allSatisfy { $0.brightness == 0 })
+        try await send([.select], to: room.owner.press)
+        XCTAssertEqual(lamps().first?.brightness, 95)
+        XCTAssertEqual(lamps().first?.rgb, 0xff4242)
+        XCTAssertTrue(lamps().dropFirst().allSatisfy { $0.brightness == 100 })
+        try await send([.menu, .rightArrow, .select], to: room.owner.press)
+        try await waitForPlayback(playback) { room.owner.settings.remoteOpen }
+        // Back returns to the originating tool, so Right leads to View, then Left three times to Rooms.
+        try await send([.menu, .rightArrow, .select, .select], to: room.owner.press)
+        XCTAssertTrue(room.owner.settings.rear)
+        try await send([.menu, .leftArrow, .leftArrow, .leftArrow, .select, .select], to: room.owner.press)
+        XCTAssertFalse(room.owner.settings.rear)
+        XCTAssertFalse(room.owner.menuOpen)
+        XCTAssertTrue(playback.player.currentItem === first)
         try await changeMode(room.owner.press)
         try await waitForPlayback(playback) { find(CinemaSurface.Screen.self, in: window)?.video.isReadyForDisplay == true }
         XCTAssertTrue(playback.player.currentItem === first)

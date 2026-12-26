@@ -548,6 +548,7 @@ impl View<'_, '_> {
                 .child(
                     div()
                         .text_sm()
+                        .when(self.app.television, |d| d.text_size(px(17.)))
                         .text_color(rgb(if live {
                             self.ink
                         } else {
@@ -589,7 +590,8 @@ impl View<'_, '_> {
                     };
                     let badge = self.participant(&short, false, false);
                     let points = div()
-                        .text_size(px(25.))
+                        .flex_none()
+                        .text_size(px(if self.app.television { 32. } else { 25. }))
                         .font_weight(FontWeight::BOLD)
                         .child(score);
                     let cell = div()
@@ -758,7 +760,7 @@ impl View<'_, '_> {
                                     linear_color_stop(rgba((self.ink << 8) | 15), 1.),
                                 ))
                                 .child(panel)
-                                .child(material::chevron(self.ink));
+                                .when(!self.app.television, |d| d.child(material::chevron(self.ink)));
                             column = column.child(card);
                         }
                     }

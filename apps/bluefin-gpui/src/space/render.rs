@@ -2,6 +2,7 @@ use super::*;
 use web_sys::{WebGl2RenderingContext as Gl, WebGlProgram, WebGlTexture, WebGlUniformLocation};
 
 struct GlPass {
+    software: bool,
     bank: geometry::fixtures::Bank,
     gl: Gl,
     program: WebGlProgram,
@@ -286,10 +287,16 @@ impl GlPass {
         tv: &[u8],
         album: Option<&RenderImage>,
     ) -> Result<Self, JsValue> {
+        // A forced room on the software fallback shares a CPU with the
+        // browser compositor. Avoid multisampling a high-DPI canvas there.
+        let software = canvas
+            .owner_document()
+            .and_then(|doc| doc.query_selector("canvas[data-gpui-software]").ok().flatten())
+            .is_some();
         let options = js_sys::Object::new();
         for (name, enabled) in [
             ("alpha", true),
-            ("antialias", true),
+            ("antialias", !software),
             ("xrCompatible", true),
             ("depth", true),
         ] {
@@ -316,9 +323,9 @@ impl GlPass {
             "eye",
             "lamp",
             "bulbs[0]",
+            "pendantShare[0]",
             "sourceDiscs[0]",
             "sourcePower[0]",
-            "pendantLight",
             "spin",
             "feet",
             "aperture",
@@ -486,6 +493,7 @@ impl GlPass {
         gl.enable(Gl::DEPTH_TEST);
         gl.depth_func(Gl::LEQUAL);
         Ok(Self {
+            software,
             bank: Default::default(),
             gl,
             program,
@@ -920,8 +928,10 @@ impl Renderer {
             geometry::fixtures::specular(s.room_id(), s.lighting(), &s.bulbs.borrow()[s.room_id()]);
         gl.uniform4fv_with_f32_array(u.get("sourceDiscs[0]"), lamps.as_flattened());
         gl.uniform4fv_with_f32_array(u.get("sourcePower[0]"), power.as_flattened());
-        gl.uniform4fv_with_f32_array(u.get("pendantLight"), &bulbs[4]);
         gl.uniform4fv_with_f32_array(u.get("bulbs[0]"), bulbs.as_flattened());
+        if s.room_id() == 0 {
+            gl.uniform4fv_with_f32_array(u.get("pendantShare[0]"), &driver.bank.pendant_shares());
+        }
         gl.uniform4fv_with_f32_array(u.get("panelBox"), &self.plane[..4]);
         gl.uniform4fv_with_f32_array(u.get("stripBox"), &self.strip);
         gl.uniform4fv_with_f32_array(
@@ -1075,6 +1085,11 @@ impl Renderer {
             [w, h] = layout.extent;
         }
         let density = web_sys::window().map_or(1., |w| w.device_pixel_ratio() as f32);
+        let density = if matches!(&self.driver, Driver::Gl(gl) if gl.software) {
+            density.min(1.)
+        } else {
+            density
+        };
         let [cw, ch] = self.budget.extent(
             motion::now(),
             [(w * density) as u32, (h * density) as u32],

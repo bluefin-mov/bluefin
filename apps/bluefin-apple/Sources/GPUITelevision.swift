@@ -551,15 +551,20 @@ private struct ShelfDetail: View {
     private var showingLibraryPlayer = false
     private var openedBefore = false
 
-    func present<Content: View>(@ViewBuilder _ content: () -> Content) -> Bool {
+    func present<Content: View>(fullScreen: Bool = false, @ViewBuilder _ content: () -> Content) -> Bool {
         guard let store, let nearby, let root = surface?.rootViewController, root.presentedViewController == nil,
               sheet == nil, playback == nil else { return false }
         // A new hosting controller does not inherit RootView's pairing environment.
         let controller = UIHostingController(rootView: content().environmentObject(store).environmentObject(nearby)
             .foregroundStyle(BluefinStyle.text).tint(BluefinStyle.accent))
+        if fullScreen {
+            controller.modalPresentationStyle = .fullScreen
+            controller.view.backgroundColor = BluefinStyle.uiColor(BluefinStyle.navy)
+            controller.view.isOpaque = true
+        }
         sheet = controller
         remote.setActive(false)
-        root.present(controller, animated:true)
+        root.present(controller, animated: !fullScreen)
         return true
     }
 

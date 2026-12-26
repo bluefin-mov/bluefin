@@ -3,6 +3,23 @@ import AVFoundation
 import Metal
 import SwiftUI
 
+/// The room shader and Metal surface operate in 8-bit SDR. Ask AVFoundation
+/// to tone-map HDR before the pixel-format conversion, preserving detail and
+/// avoiding clipped highlights or treating HDR transfer values as SDR pixels.
+/// This configures only the room output, never the AVPlayer or AVPlayerLayer.
+enum RoomVideoConfiguration {
+    static var pixelBufferAttributes: [String: Any] {
+        [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            kCVImageBufferColorPrimariesKey as String: kCVImageBufferColorPrimaries_ITU_R_709_2,
+            kCVImageBufferTransferFunctionKey as String: kCVImageBufferTransferFunction_ITU_R_709_2,
+            kCVImageBufferYCbCrMatrixKey as String: kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        ]
+    }
+}
+
 /// A Select click and a pan are independent inputs on the Siri Remote.
 /// Only a click with no drag opens the controls. Ending or cancelling a
 /// drag leaves the lens where the user put it and restores normal panning.
@@ -33,7 +50,13 @@ struct RoomCamera: Equatable {
 }
 
 struct RoomBulb: Equatable {
-    var brightness = 100
+    private(set) var lastBrightness = 100
+    var brightness = 100 {
+        didSet { if brightness > 0 { lastBrightness = brightness } }
+    }
+    mutating func setPower(_ on: Bool) {
+        brightness = on ? lastBrightness : 0
+    }
     var kelvin = 0
     var rgb: UInt32?
     var word: UInt32 {
@@ -45,6 +68,27 @@ struct RoomBulb: Equatable {
 struct RoomSettings: Equatable {
     var lamps = RoomLayout.shared.fixtures.map { Array(repeating: RoomBulb(), count: $0.count) }
     var interior: Int { RoomLayout.shared.interiors[kind] }
+
+    // The wide Den seat is for looking around. On a TV, the small CRT
+    // needs a tighter, slightly lower shot for watching an episode.
+    static func watching(kind: Int) -> Self {
+        var settings = Self(kind: kind)
+        settings.centerCamera()
+        return settings
+    }
+
+    mutating func centerCamera() {
+        camera = RoomCamera()
+        #if os(tvOS)
+        if kind == 0 && !walking && !receiver {
+            camera.zoom = 3.45
+            // Aim at the glass, offset from the cabinet by the tuning dials.
+            // Positive pitch looks down in the room projection.
+            camera.pitch = 0.038
+            camera.yaw = -0.032
+        }
+        #endif
+    }
 
     var camera = RoomCamera()
     var kind: Int
@@ -79,15 +123,37 @@ struct RoomSettings: Equatable {
     var returning = false
 }
 
+/// Keep one render in progress and one replaceable display deadline. A draw
+/// that finishes just after vsync can immediately service the latest tick,
+/// without accumulating old camera snapshots or decoded pictures.
+struct RoomFrameSchedule {
+    private var inFlight = false
+    private var latest: CFTimeInterval?
+
+    mutating func begin(_ target: CFTimeInterval) -> Bool {
+        guard !inFlight else { latest = target; return false }
+        inFlight = true
+        return true
+    }
+    mutating func finish() -> CFTimeInterval? {
+        defer { latest = nil; inFlight = false }
+        return latest
+    }
+}
+
 /// The decoder and its clock stay on the same AVPlayerItem. Only a Metal
 /// texture crosses to the Rust renderer. A busy GPU drops stale display
 /// callbacks instead of queuing frames or blocking navigation.
 private final class RoomRenderer: @unchecked Sendable {
+    enum Result { case presented(refineAt: CFTimeInterval?, newPicture: Bool), idle, waiting, busy, unavailable }
     private let work = DispatchQueue(label: "mov.bluefin.room", qos: .userInteractive)
     private var renderer: UnsafeMutableRawPointer?
     private var cache: CVMetalTextureCache?
     private let layer: CAMetalLayer
-    private var attempted = false
+    // Accessed only on work. An item switch invalidates all decoder metadata.
+    private weak var source: AVPlayerItemVideoOutput?
+    private var size: (UInt32, UInt32) = (0, 0)
+    private var displaySize: CGSize = .zero
 
     private static let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
     private static let observePressure: Void = {
@@ -98,11 +164,34 @@ private final class RoomRenderer: @unchecked Sendable {
         self.layer = layer
         _ = Self.observePressure
     }
-    func stop() {
+    // Start Metal and read room assets while AVFoundation buffers and
+    // seeks. A decoded picture must never wait in the pipeline-build queue.
+    func prepare(kind: Int, ready: @escaping @MainActor (Bool) -> Void) {
         work.async { [self] in
+            let available = autoreleasepool { () -> Bool in
+                guard let url = Bundle.main.url(forResource: "furnishings", withExtension: "bin",
+                    subdirectory: "GPUIWeb/dist") ?? Bundle.main.url(forResource: "furnishings", withExtension: "bin"),
+                    let device = layer.device,
+                    CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess else { return false }
+                renderer = bluefin_room_create(Unmanaged.passUnretained(layer).toOpaque(),
+                    url.deletingLastPathComponent().path, TimeZone.current.identifier)
+                guard let renderer else { return false }
+                if kind == 0 { bluefin_room_prepare_den(renderer) }
+                return true
+            }
+            DispatchQueue.main.async { ready(available) }
+        }
+    }
+
+    func stop(detach: @escaping @MainActor () -> Void) {
+        work.async { [self] in
+            // A final decoder pull must finish before AVFoundation detaches
+            // its output. Never wait for this queue from the main thread.
+            DispatchQueue.main.async { detach() }
             if let renderer { bluefin_room_destroy(renderer) }
             renderer = nil
             cache = nil
+            source = nil
         }
     }
 
@@ -113,32 +202,63 @@ private final class RoomRenderer: @unchecked Sendable {
         }
     }
 
-    func submit(_ params: BluefinRoomFrame, buffer: CVPixelBuffer?, done: @escaping @MainActor (Bool) -> Void) {
+    private func rendered(_ renderer: UnsafeMutableRawPointer, newPicture: Bool, success: Bool) -> Result {
+        guard success else { return .unavailable }
+        let refineAt = bluefin_room_refine_at(renderer)
+        return .presented(refineAt: refineAt > 0 ? refineAt : nil, newPicture: newPicture)
+    }
+
+    func submit(_ params: BluefinRoomFrame, output: AVPlayerItemVideoOutput, redraw: Bool,
+                done: @escaping @MainActor (Result) -> Void) {
         work.async { [self] in
-            let success = autoreleasepool { () -> Bool in
-                if !attempted {
-                    attempted = true
-                    guard let url = Bundle.main.url(forResource: "furnishings", withExtension: "bin",
-                        subdirectory: "GPUIWeb/dist") ?? Bundle.main.url(forResource: "furnishings", withExtension: "bin"),
-                        let device = layer.device,
-                        CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess else { return false }
-                    renderer = bluefin_room_create(Unmanaged.passUnretained(layer).toOpaque(),
-                        url.deletingLastPathComponent().path, TimeZone.current.identifier)
+            let result = autoreleasepool { () -> Result in
+                guard let renderer, let cache else { return .unavailable }
+                if source !== output {
+                    source = output
+                    size = (0, 0)
+                    displaySize = .zero
                 }
-                guard let renderer, let cache else { return false }
                 var frame = params
-                guard let buffer else { return bluefin_room_draw(renderer, &frame, nil, nil) }
+                frame.time = max(frame.time, CACurrentMediaTime())
+                let time = output.itemTime(forHostTime: frame.time)
+                let newPicture = time.isNumeric && output.hasNewPixelBuffer(forItemTime: time)
+                if !newPicture && size.0 == 0 { return .waiting }
+                guard newPicture || redraw else { return .idle }
+                // Poll before consuming the decoder's frame. In particular, a
+                // paused final picture must still be available after a retry.
+                if bluefin_room_busy(renderer, frame.time * 1000) { return .busy }
+                var presented = CMTime.invalid
+                var buffer = newPicture ? output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &presented) : nil
+                // Discard pre-seek frames while the decoder flushes.
+                if presented.isNumeric && abs(presented.seconds - time.seconds) > 0.25 { buffer = nil }
+                if let buffer {
+                    size = (UInt32(CVPixelBufferGetWidth(buffer)), UInt32(CVPixelBufferGetHeight(buffer)))
+                    displaySize = CVImageBufferGetDisplaySize(buffer)
+                } else if size.0 == 0 { return .waiting }
+                else if !redraw { return .idle }
+                (frame.video_w, frame.video_h) = size
+                if frame.display_aspect <= 0 && displaySize.width > 0 && displaySize.height > 0 {
+                    frame.display_aspect = Float(displaySize.width / displaySize.height)
+                }
+                frame.utc = Date().timeIntervalSince1970
+                frame.offset = Int32(TimeZone.current.secondsFromGMT() / 60)
+                frame.seconds = time.seconds.isFinite ? time.seconds : 0
+                if frame.seconds >= frame.duration && frame.duration > 0 { frame.flags |= 16 }
+                guard let buffer else {
+                    return rendered(renderer, newPicture: false, success: bluefin_room_draw(renderer, &frame, nil, nil))
+                }
                 var image: CVMetalTexture?
                 guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
                       CVMetalTextureCacheCreateTextureFromImage(nil, cache, buffer, nil, .bgra8Unorm,
                         Int(frame.video_w), Int(frame.video_h), 0, &image) == kCVReturnSuccess,
-                      let image, let texture = CVMetalTextureGetTexture(image) else { return false }
+                      let image, let texture = CVMetalTextureGetTexture(image) else { return .unavailable }
                 return withExtendedLifetime((image, texture)) {
-                    bluefin_room_draw(renderer, &frame, Unmanaged.passUnretained(texture as AnyObject).toOpaque(),
-                        Unmanaged.passUnretained(image).toOpaque())
+                    rendered(renderer, newPicture: true, success: bluefin_room_draw(renderer, &frame,
+                        Unmanaged.passUnretained(texture as AnyObject).toOpaque(),
+                        Unmanaged.passUnretained(image).toOpaque()))
                 }
             }
-            DispatchQueue.main.async { done(success) }
+            DispatchQueue.main.async { done(result) }
         }
     }
 }
@@ -155,6 +275,7 @@ struct RoomSurface: UIViewRepresentable {
     let press: (UIPress.PressType, Bool, Bool) -> Void
     let capture: Bool
     var seeking: () -> Bool = { false }
+    var reportRate: ((Double) -> Void)? = nil
 
     func makeUIView(context: Context) -> Screen { Screen(self) }
     func updateUIView(_ screen: Screen, context: Context) {
@@ -178,12 +299,33 @@ struct RoomSurface: UIViewRepresentable {
         private var clock: CADisplayLink?
         private weak var item: AVPlayerItem?
         private var output: AVPlayerItemVideoOutput?
-        private var busy = false
-        private var size: (UInt32, UInt32) = (0, 0)
-        private var displaySize: CGSize = .zero
+        private var preparing = true
+        private var schedule = RoomFrameSchedule()
+        private var sampleStart: CFTimeInterval?
+        private var pictures = 0
+        private func measure(_ picture: Bool) {
+            guard let report = owner.reportRate, owner.player.rate > 0 else {
+                sampleStart = nil
+                return
+            }
+            // Count submissions of distinct decoder images. Redrawing the
+            // camera or the same paused frame cannot increase this rate.
+            let now = CACurrentMediaTime()
+            guard let start = sampleStart else {
+                if picture { sampleStart = now; pictures = 0 }
+                return
+            }
+            if picture { pictures += 1 }
+            if now - start >= 3 {
+                report(Double(pictures) / (now - start))
+                sampleStart = now
+                pictures = 0
+            }
+        }
         private var status: Bool?
         private var failures = 0
         var refineAfter: CFTimeInterval?
+        private var recoveryRefineAt: CFTimeInterval?
         var cameraChanged = false
         private var shutdown = 0.0
         private var powerTime = 0.0
@@ -192,7 +334,16 @@ struct RoomSurface: UIViewRepresentable {
         private var firstPlaying: CFTimeInterval?
         private var lastSecond = -1
         override class var layerClass: AnyClass { CAMetalLayer.self }
-        override func layoutSubviews() { super.layoutSubviews(); dirty = true }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            // tvOS may use a 1080p logical canvas on a 4K output. Metal needs
+            // native pixels rather than the UIKit compatibility scale.
+            if let scale = window?.screen.nativeScale, scale > 0 {
+                contentScaleFactor = scale
+                layer.contentsScale = scale
+            }
+            dirty = true
+        }
         override func didMoveToWindow() {
             super.didMoveToWindow()
             clock?.isPaused = window == nil
@@ -204,8 +355,14 @@ struct RoomSurface: UIViewRepresentable {
             let metal = layer as! CAMetalLayer
             metal.device = MTLCreateSystemDefaultDevice()
             metal.pixelFormat = .bgra8Unorm
+            metal.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
             metal.isOpaque = true
             renderer = RoomRenderer(metal)
+            renderer.prepare(kind: owner.settings.kind) { [weak self] available in
+                guard let self, clock != nil else { return }
+                preparing = false
+                if !available { report(false) }
+            }
             let drag = UIPanGestureRecognizer(target: self, action: #selector(dragged))
             #if os(tvOS)
             drag.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirect.rawValue)]
@@ -224,9 +381,11 @@ struct RoomSurface: UIViewRepresentable {
         func stop() {
             clock?.invalidate()
             clock = nil
-            if let output { item?.remove(output) }
+            renderer.stop { [item, output] in
+                if let output { item?.remove(output) }
+            }
             output = nil
-            renderer.stop()
+            item = nil
         }
         #if os(tvOS)
         override var canBecomeFocused: Bool { owner.capture }
@@ -311,86 +470,67 @@ struct RoomSurface: UIViewRepresentable {
             failures = 0
             currentKind = -1
         }
-        var hasPresentedFrame: Bool { status == true && size.0 > 0 }
+        var hasPresentedFrame: Bool { status == true && item != nil && item === owner.player.currentItem }
         private func report(_ ok: Bool) {
             if status != ok { status = ok; owner.ready(ok) }
         }
         @objc private func displayFrame(_ link: CADisplayLink) {
-            guard !busy, !owner.seeking(), window != nil, bounds.width > 0, bounds.height > 0,
+            submitFrame(at: link.targetTimestamp)
+        }
+        private func submitFrame(at targetTime: CFTimeInterval) {
+            guard clock != nil, !owner.seeking(), window != nil, bounds.width > 0, bounds.height > 0,
                   UIApplication.shared.applicationState == .active,
-                  let native = owner.player.currentItem else { return }
+                  let native = owner.player.currentItem, schedule.begin(targetTime) else { return }
             if item !== native {
                 if let output { item?.remove(output) }
                 item = native
+                sampleStart = nil
                 firstPlaying = nil
-                size = (0, 0)
-                displaySize = .zero
-                let stream = AVPlayerItemVideoOutput(pixelBufferAttributes: [
-                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                    kCVPixelBufferMetalCompatibilityKey as String: true,
-                    kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String:Any]
-                ])
+                status = nil
+                failures = 0
+                let stream = AVPlayerItemVideoOutput(pixelBufferAttributes: RoomVideoConfiguration.pixelBufferAttributes)
                 native.add(stream)
                 output = stream
                 dirty = true
             }
-            guard let output else { return }
-            let time = output.itemTime(forHostTime: link.targetTimestamp)
-            var presented = CMTime.invalid
-            var buffer = output.hasNewPixelBuffer(forItemTime: time) ?
-                output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: &presented) : nil
-            // Keep the previous texture while the decoder flushes pre-seek frames.
-            if presented.isNumeric && abs(presented.seconds - time.seconds) > 0.25 { buffer = nil }
-            if let buffer {
-                size = (UInt32(CVPixelBufferGetWidth(buffer)), UInt32(CVPixelBufferGetHeight(buffer)))
-                displaySize = CVImageBufferGetDisplaySize(buffer)
-            }
-            if size.0 == 0 {
-                if owner.player.timeControlStatus == .playing {
-                    if let firstPlaying {
-                        if link.timestamp - firstPlaying > 3 { report(false) }
-                    } else { firstPlaying = link.timestamp }
-                }
-                return
-            }
+            guard !preparing, let output else { _ = schedule.finish(); return }
+            let timestamp = max(targetTime, CACurrentMediaTime())
             let options = owner.settings
-            if currentKind != options.kind { currentKind = options.kind; lastChange = link.timestamp }
-            let animate = !options.reduced && link.timestamp - lastChange < 2.4
-            let tick = options.kind == 10 && lastSecond != Int(link.timestamp)
+            if currentKind != options.kind { currentKind = options.kind; lastChange = timestamp }
+            let animate = !options.reduced && timestamp - lastChange < 2.4
+            let tick = options.kind == 10 && lastSecond != Int(timestamp)
             // A paused decoder won't deliver another picture to restore full detail.
             if cameraChanged {
                 cameraChanged = false
-                refineAfter = link.timestamp + 0.25
-            } else if let refineAfter, link.timestamp >= refineAfter {
+                refineAfter = timestamp + 0.25
+            } else if let refineAfter, timestamp >= refineAfter {
                 self.refineAfter = nil
+                dirty = true
+            }
+            if let recoveryRefineAt, timestamp >= recoveryRefineAt {
+                self.recoveryRefineAt = nil
                 dirty = true
             }
             let target = options.powerOff ? 1.0 : 0.0
             if shutdown != target {
-                let step = options.reduced ? 1.0 : min(0.06, max(0, link.timestamp - powerTime)) / 0.36
+                let step = options.reduced ? 1.0 : min(0.06, max(0, timestamp - powerTime)) / 0.36
                 shutdown = target == 1 ? min(1, shutdown + step) : max(0, shutdown - step)
                 dirty = true
             }
-            powerTime = link.timestamp
-            guard buffer != nil || dirty || animate || tick else { return }
-            lastSecond = Int(link.timestamp)
+            powerTime = timestamp
+            let redraw = dirty || animate || tick
+            lastSecond = Int(timestamp)
             dirty = false
-            let scale = window?.screen.scale ?? 1
+            let scale = window?.screen.nativeScale ?? contentScaleFactor
             var f = BluefinRoomFrame()
-            f.time = link.timestamp
-            f.utc = Date().timeIntervalSince1970
-            f.offset = Int32(TimeZone.current.secondsFromGMT()/60)
-            f.seconds = time.seconds.isFinite ? time.seconds : 0
+            f.time = timestamp
             f.duration = native.duration.seconds
             f.width = UInt32((bounds.width * scale).rounded())
             f.height = UInt32((bounds.height * scale).rounded())
-            (f.video_w, f.video_h) = size
-            // SD transfers can share the exact same buffer dimensions
-            // while representing either a 4:3 or an anamorphic 16:9 image.
+            // Anamorphic transfers can share the same decoder dimensions.
             let presentation = native.presentationSize
-            let picture = presentation.width > 0 && presentation.height > 0 ? presentation : displaySize
-            if picture.width > 0 && picture.height > 0 {
-                f.display_aspect = Float(picture.width / picture.height)
+            if presentation.width > 0 && presentation.height > 0 {
+                f.display_aspect = Float(presentation.width / presentation.height)
             }
             f.kind = UInt32(options.kind)
             f.yaw = options.camera.yaw
@@ -413,18 +553,41 @@ struct RoomSurface: UIViewRepresentable {
             if options.lines { f.flags |= 2 }
             if options.reduced { f.flags |= 4 }
             if options.fill { f.flags |= 8 }
-            if f.seconds >= f.duration && f.duration > 0 { f.flags |= 16 }
             if owner.episode { f.flags |= 32 }
             if options.walking { f.flags |= 64 }
             if options.autoWhite { f.flags |= 128 }
             if options.rear { f.flags |= 1024 }
             if options.returning { f.flags |= 2048 }
             if options.receiver { f.flags |= 4096 }
-            busy = true
-            renderer.submit(f, buffer: buffer) { [weak self] success in
+            renderer.submit(f, output: output, redraw: redraw) { [weak self] result in
                 guard let self, clock != nil else { return }
-                busy = false
-                guard owner.settings.kind == options.kind, item === native else { dirty = true; return }
+                defer {
+                    if let next = self.schedule.finish() { self.submitFrame(at: next) }
+                }
+                guard owner.settings.kind == options.kind, owner.player.currentItem === native else {
+                    dirty = true
+                    return
+                }
+                if case .presented(_, let picture) = result {
+                    measure(picture)
+                } else if sampleStart != nil {
+                    measure(false)
+                }
+                if case .idle = result { return }
+                if case .waiting = result {
+                    if owner.player.timeControlStatus == .playing {
+                        if let firstPlaying {
+                            if timestamp - firstPlaying > 3 { report(false) }
+                        } else { firstPlaying = timestamp }
+                    }
+                    return
+                }
+                if case .busy = result { dirty = true; return }
+                let success: Bool
+                if case .presented(let refineAt, _) = result {
+                    recoveryRefineAt = refineAt
+                    success = true
+                } else { success = false }
                 failures = success ? 0 : failures + 1
                 if success || failures > 2 { report(success) }
                 if !success && failures <= 2 { dirty = true }

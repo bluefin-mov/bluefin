@@ -72,6 +72,7 @@ struct RoomPlayer: View {
     var minimize: (() -> Void)?
     var compact = false
     @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var roomRate: Double?
     @State private var options: RoomSettings
     @State private var bulbIndex = 0
     private var lamps: [String] { layout.fixtures[options.interior] }
@@ -83,6 +84,7 @@ struct RoomPlayer: View {
     @AppStorage("bluefin.room.groups.v1") private var savedGroups = Data()
     @State private var editingLights = false
     @State private var pickingLights = false
+    @State private var mixingColor = false
     @State private var groupName = ""
     @State private var members = Set<Int>()
     @State private var resumeAfterPower = false
@@ -96,25 +98,51 @@ struct RoomPlayer: View {
     }
     private var selectedLamp: Int { affected.filter { lamps.indices.contains($0) }.min() ?? 0 }
     private var bulb: RoomBulb { options.lamps[options.interior][selectedLamp] }
-    private func setBulb(_ lamp: RoomBulb, reset: Bool = false) {
-        let interior = options.interior, old = bulb, chosen = affected
+    // Apply a group change to each fixture independently, retaining its own
+    // last nonzero brightness and color when switching the group off and on.
+    private func updateLights(_ change: (inout RoomBulb) -> Void) {
+        let interior = options.interior, chosen = affected
         var next = options.lamps[interior]
         for i in next.indices {
-            if !chosen.contains(i) {
-                if options.light < 0 { next[i].brightness = 0 }
-            } else if reset {
-                next[i] = RoomBulb()
-            } else {
-                if lamp.brightness != old.brightness { next[i].brightness = lamp.brightness }
-                if lamp.kelvin != old.kelvin || lamp.rgb != old.rgb {
-                    next[i].kelvin = lamp.kelvin
-                    next[i].rgb = lamp.rgb
-                }
-            }
+            if chosen.contains(i) { change(&next[i]) }
+            else if options.light < 0 { next[i].setPower(false) }
         }
         options.lamps[interior] = next
         if options.light <= 0 { options.light = 1 }
     }
+
+    private var lightLevel: Int {
+        guard options.light > 0 else { return 0 }
+        let fixtures = options.lamps[options.interior]
+        return affected.compactMap { fixtures.indices.contains($0) ? fixtures[$0].brightness : nil }.max() ?? 0
+    }
+    private var lightsOn: Bool { lightLevel > 0 }
+    private static let swatches: [(name: String, rgb: UInt32)] = [
+        ("Amber", 0xff9b40), ("Red", 0xff4242), ("Pink", 0xff67ba), ("Violet", 0xb079ff),
+        ("Blue", 0x517aff), ("Aqua", 0x3ed5ff), ("Green", 0x4de589)
+    ]
+    private static let channels = ["Red", "Green", "Blue"]
+    private func setColor(_ rgb: UInt32) {
+        updateLights { $0.rgb = rgb; $0.kelvin = 0; $0.setPower(true) }
+    }
+    private func adjustLight(_ key: String, by direction: Int) {
+        switch key {
+        case "brightness":
+            let value = min(100, max(0, lightLevel + 5 * direction))
+            updateLights { $0.brightness = value }
+        case "temperature":
+            let value = min(9000, max(1800, (bulb.kelvin == 0 ? 2700 : bulb.kelvin) + 100 * direction))
+            updateLights { $0.rgb = nil; $0.kelvin = value; $0.setPower(true) }
+        case "glow": options.gain += 0.05 * Float(direction)
+        default:
+            guard let i = Self.channels.firstIndex(of: key) else { return }
+            let shift = (2 - i) * 8
+            let rgb = bulb.rgb ?? 0xffae67
+            let value = min(255, max(0, Int((rgb >> shift) & 255) + direction * 17))
+            setColor((rgb & ~(UInt32(255) << shift)) | (UInt32(value) << shift))
+        }
+    }
+
     private func editGroup(_ existing: Bool) {
         if existing && localGroups.indices.contains(groupIndex) {
             let entry = localGroups[groupIndex]
@@ -207,7 +235,7 @@ struct RoomPlayer: View {
         #if os(tvOS)
         _visible = State(initialValue: false)
         #endif
-        _options = State(initialValue: RoomSettings(kind: movie ? 10 : 0))
+        _options = State(initialValue: RoomSettings.watching(kind: movie ? 10 : 0))
     }
     private var television: Bool {
         #if os(tvOS)
@@ -232,23 +260,26 @@ struct RoomPlayer: View {
         activity += 1
     }
     private func open(_ next: String = "playback") {
+        let previous = panel
+        pickingLights = false
+        mixingColor = false
         panel = next == panel ? "playback" : next
         activity += 1
         visible = true
         switch panel {
         case "picture": focus = "room-\(options.kind)"
-        case "lighting": focus = "fade"
+        case "lighting": focus = television ? "choose-light" : "fade"
         case "remote":
             options.receiver = false
             options.walking = false
             center()
             focus = "tv-select"
         case "view": focus = viewKeys.first ?? "view"
-        default: focus = "play"
+        default: focus = roomTools.contains(previous) ? previous : "play"
         }
     }
     private func center() {
-        options.camera = RoomCamera()
+        options.centerCamera()
         options.fill = false
         options.rear = false
         options.step(0, reset: true)
@@ -301,7 +332,7 @@ struct RoomPlayer: View {
             case "vr", "ar": return false
             default: return true
             }
-        } + (television ? ["zoom"] : [])
+        } + (television ? (options.kind == 0 ? ["wide", "zoom"] : ["zoom"]) : [])
     }
     private var outputs: [String] {
         layout.outputs.filter { key in
@@ -315,7 +346,7 @@ struct RoomPlayer: View {
     }
     private var toolbar: [String] {
         #if os(tvOS) && BLUEFIN_GPUI_TV
-        layout.toolbar
+        roomTools + layout.toolbar.filter { !roomTools.contains($0) }
         #else
         layout.toolbar.map { $0 == "collapse" && minimize == nil ? "close" : $0 }
         #endif
@@ -375,6 +406,12 @@ struct RoomPlayer: View {
         case "curve": options.curve.toggle()
         case "far", "near": options.step(key == "near" ? 0.19 : -0.19); explored = true
         case "home", "center": center()
+        case "wide":
+            options.receiver = false
+            options.walking = false
+            center()
+            options.camera = RoomCamera()
+            explored = true
         case "skyline": center(); options.camera.yaw = -0.83; explored = true; open()
         case "receiver", "walk":
             options.walking = false
@@ -382,7 +419,16 @@ struct RoomPlayer: View {
             center()
             panel = "playback"
             visible = false
-        case "zoom-tv": if flat { flatZoom.toggle() } else { options.receiver = false; options.fill.toggle() }
+        case "zoom-tv":
+            if flat { flatZoom.toggle() }
+            else {
+                let fill = !options.fill
+                options.receiver = false
+                options.walking = false
+                center()
+                if fill { options.camera = RoomCamera() }
+                options.fill = fill
+            }
         case "explore": options.receiver = false; options.walking.toggle(); center()
         case "zoom": options.camera.buttonZoom = true; visible = false
         case "power":
@@ -399,32 +445,24 @@ struct RoomPlayer: View {
             options.autoWhite = false
             options.hue = (options.hue + 1) % layout.hues
             options.light = max(0.2, options.light)
-        case "choose-light": pickingLights = true
-        case "bulb-reset": setBulb(RoomBulb(), reset: true)
-        case "bulb-all":
-            let index = options.interior
-            options.lamps[index] = Array(repeating: RoomBulb(), count: lamps.count)
-            if options.light <= 0 { options.light = lastLight }
-        case "bulb-dark", "bulb-bright":
-            var b = bulb
-            b.brightness = min(100, max(0, b.brightness + (key == "bulb-dark" ? -5 : 5)))
-            setBulb(b)
-        case "bulb-warm", "bulb-cool":
-            var b = bulb
-            b.rgb = nil
-            b.kelvin = min(9000, max(1800, (b.kelvin == 0 ? 2700 : b.kelvin) + (key == "bulb-warm" ? -100 : 100)))
-            setBulb(b)
-        case "bulb-red", "bulb-green", "bulb-blue":
-            var b = bulb
-            let shift: UInt32 = key == "bulb-red" ? 16 : (key == "bulb-green" ? 8 : 0)
-            let rgb = b.rgb ?? 0
-            let channel = (rgb >> shift) & 255
-            let next = channel == 255 ? 0 : min(255, channel + 17)
-            b.rgb = (rgb & ~(UInt32(255) << shift)) | (next << shift)
-            b.kelvin = 0
-            setBulb(b)
-        case "less": options.gain -= 0.1
-        case "more": options.gain += 0.1
+        case "choose-light":
+            pickingLights = true
+            focus = "fixture-\(bulbIndex)"
+        case "group-add": editGroup(false)
+        case "bulb-power":
+            let on = !lightsOn
+            updateLights { $0.setPower(on) }
+        case "bulb-reset": updateLights { $0 = RoomBulb() }
+        case "mix": mixingColor = true; focus = Self.channels[0]
+        case "done-mixing": mixingColor = false; focus = "mix"
+        case "brightness", "temperature", "glow", "Red", "Green", "Blue":
+            adjustLight(key, by: 1)
+        case _ where key.hasPrefix("fixture-"):
+            if let i = Int(key.dropFirst(8)), choices.indices.contains(i) { bulbIndex = i }
+            pickingLights = false
+            focus = "bulb-power"
+        case _ where key.hasPrefix("swatch-"):
+            if let i = Int(key.dropFirst(7)), Self.swatches.indices.contains(i) { setColor(Self.swatches[i].rgb) }
         default:
             if key.hasPrefix("room-"), let kind = Int(key.dropFirst(5)), layout.rooms.contains(kind) { select(kind) }
         }
@@ -437,19 +475,24 @@ struct RoomPlayer: View {
             return stride(from: 0, to: rooms.count, by: 4).map { Array(rooms.dropFirst($0).prefix(4)) } + [["match"]]
         case "view":
             return [viewKeys.filter { ["spin","lines","curve"].contains($0) },
-                    viewKeys.filter { ["far","home","skyline","near"].contains($0) },
+                    viewKeys.filter { ["far","home","skyline","near","wide"].contains($0) },
                     viewKeys.filter { ["zoom-tv","receiver","walk","explore","zoom"].contains($0) }].filter { !$0.isEmpty }
         case "remote":
             var rows = [["tv-power","tv-up","tv-back"],["tv-left","tv-select","tv-right"],["quieter","tv-down","louder"]]
             if options.kind == 0 && !options.powerOff { rows.append(["raster"]) }
             return rows
         case "lighting":
-            if !television { return [["fade"]] }
-            var rows = [["fade","choose-light"] + (groupIndex >= 0 ? ["group-edit"] : [])]
-            if options.kind != 2 { rows.append(["less","more"]) }
-            return rows + [["bulb-reset"],
-                            ["bulb-dark","bulb-bright","bulb-warm","bulb-cool"],
-                            ["bulb-red","bulb-green","bulb-blue"]]
+            if !television { return [["bulb-power", "fade"]] }
+            if pickingLights {
+                let keys = choices.indices.map { "fixture-\($0)" }
+                return stride(from: 0, to: keys.count, by: 2).map { Array(keys.dropFirst($0).prefix(2)) }
+            }
+            if mixingColor { return Self.channels.map { [$0] } + [["done-mixing"]] }
+            var rows = [["choose-light","bulb-power","fade"], ["brightness"], ["temperature"]]
+            rows.append(Self.swatches.indices.map { "swatch-\($0)" } + ["mix"])
+            if options.kind != 2 { rows.append(["glow"]) }
+            rows.append(["bulb-reset", "group-add"] + (groupIndex >= 0 ? ["group-edit"] : []))
+            return rows
         default: return [transport]
         }
     }
@@ -481,24 +524,17 @@ struct RoomPlayer: View {
         if key == .menu {
             if options.camera.buttonZoom { options.camera.buttonZoom = false }
             else if visible && !guide.menu.isEmpty { backDeck() }
+            else if visible && pickingLights { pickingLights = false; focus = "choose-light" }
+            else if visible && mixingColor { run("done-mixing") }
             else if visible && panel != "playback" { open() }
             else if visible { visible = false; panel = "playback"; scrubbing = false }
             else { close() }
         } else if key == .playPause { toggle() }
         else if visible && !options.camera.holding {
-            if panel == "playback" { moveDeck(key); activity += 1; return }
-            let headerKeys = outputs + (explored && panel == "playback" ? ["center"] : [])
-            let rows = ([headerKeys] + menuRows + [toolbar]).filter { !$0.isEmpty }
-            guard let r = rows.firstIndex(where: { $0.contains(focus) }),
-                  let c = rows[r].firstIndex(of: focus) else { open(); return }
-            if key == .leftArrow || key == .rightArrow {
-                let flat = rows.flatMap { $0 }
-                let index = flat.firstIndex(of: focus) ?? 0
-                focus = flat[max(0, min(flat.count-1, index + (key == .leftArrow ? -1 : 1)))]
-            } else {
-                let next = rows[max(0, min(rows.count-1, r + (key == .upArrow ? -1 : 1)))]
-                focus = next[min(next.count-1, c * next.count / rows[r].count)]
-            }
+            if panel == "lighting", (key == .leftArrow || key == .rightArrow),
+               ["brightness", "temperature", "glow"].contains(focus) || Self.channels.contains(focus) {
+                adjustLight(focus, by: key == .leftArrow ? -1 : 1)
+            } else { moveDeck(key) }
             activity += 1
         } else if flat {
             if key == .leftArrow || key == .rightArrow { seek(position + (key == .leftArrow ? -10 : 10)) }
@@ -537,6 +573,7 @@ struct RoomPlayer: View {
         case "raster": return "Aspect ratio · " + ["Original", "Zoom to fill", "Stretch to fill"][options.fit]
         case "spin": return options.rear ? "Front" : "Rear"
         case "lines": return "Scan lines"
+        case "wide": return "Wide view"
         case "far": return "Step back"
         case "home", "center": return "Center"
         case "skyline": return "City view"
@@ -546,28 +583,30 @@ struct RoomPlayer: View {
         case "walk": return "Watch"
         case "explore": return options.walking ? "Sit down" : "Explore"
         case "power": return "Room"
-        case "fade": return "Auto dim"
+        case "fade": return options.light < 0 ? "Auto dim on" : "Auto dim off"
         case "auto": return "Auto white"
         case "dim": return "Dim room"
         case "bright": return "Brighten room"
-        case "choose-light": return "Lights ▾"
-        case "bulb-reset": return "Reset light"
-        case "bulb-all": return "Reset all lights"
-        case "bulb-dark": return "Dim"
-        case "bulb-bright": return "Brighten"
-        case "bulb-warm": return "Warmer"
-        case "bulb-cool": return "Cooler"
-        case "bulb-red": return "Red " + String(((bulb.rgb ?? 0) >> 16) & 255)
-        case "bulb-green": return "Green " + String(((bulb.rgb ?? 0) >> 8) & 255)
-        case "bulb-blue": return "Blue " + String((bulb.rgb ?? 0) & 255)
-        case "less": return "−"
-        case "more": return "+"
+        case "choose-light": return choices[min(bulbIndex, choices.count - 1)]
+        case "bulb-power": return lightsOn ? "Turn off" : "Turn on"
+        case "bulb-reset": return bulbIndex == 0 ? "Reset all lights" : "Reset light"
+        case "mix": return "Custom"
+        case "done-mixing": return "Done"
+        case "group-add": return "Add group"
+        case "native": return television ? "Full screen" : "Native"
         default: return key.capitalized
         }
     }
     private func symbol(_ key: String) -> String? {
         switch key {
         case "remote": return "av.remote"
+        case "bulb-power": return television ? "power" : nil
+        case "choose-light": return "lightbulb"
+        case "fade": return television ? "moon" : nil
+        case "bulb-reset": return television ? "arrow.counterclockwise" : nil
+        case "group-add": return "plus"
+        case "group-edit": return television ? "pencil" : nil
+        case "mix": return "slider.horizontal.3"
         case "tv-power": return "power"
         case "tv-select": return "circle.circle"
         case "tv-left": return "chevron.left"
@@ -599,13 +638,140 @@ struct RoomPlayer: View {
         case "power": return options.light > 0
         case "auto": return options.autoWhite
         case "fade": return options.light < 0
+        case "bulb-power": return lightsOn
         case "match": return automatic
         case "lines": return options.lines
         case "curve": return options.curve
         default: return key == panel || key == "room-\(options.kind)"
         }
     }
+    #if os(tvOS)
+    private func tvButton(_ key: String, titled: Bool) -> some View {
+        let focused = focus == key
+        let active = selected(key)
+        let icon = symbol(key)
+        let lightAction = panel == "lighting" && !toolbar.contains(key) && !outputs.contains(key)
+        let showText = titled || icon == nil || lightAction || key.hasPrefix("tv-")
+        return HStack(spacing: 12) {
+            if let icon {
+                Image(systemName: icon).font(.system(size: showText ? 27 : 31, weight: .semibold))
+            }
+            if showText {
+                Text(label(key)).lineLimit(1).minimumScaleFactor(0.78)
+            }
+            if key == "choose-light" { Image(systemName: "chevron.down").imageScale(.small) }
+        }
+        .font(playerControlFont).padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, minHeight: 72)
+        .playerFocus(focused, active: active)
+        .accessibilityElement(children: .combine).accessibilityLabel(label(key))
+        .accessibilityIdentifier("room-" + key)
+        .accessibilityAddTraits(active ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private func lampChoice(_ index: Int) -> some View {
+        let key = "fixture-\(index)"
+        let selected = bulbIndex == index
+        let group = index == 0 || index > lamps.count
+        return HStack(spacing: 14) {
+            Image(systemName: group ? "lightbulb.2" : "lightbulb").frame(width: 40)
+            Text(choices[index]).lineLimit(1).minimumScaleFactor(0.8)
+            Spacer()
+            if selected { Image(systemName: "checkmark") }
+        }.font(playerControlFont).padding(.horizontal, 22).frame(height: 72)
+            .playerFocus(focus == key, active: selected).id(key)
+    }
+
+    private var lightPicker: some View {
+        VStack(spacing: 14) {
+            Text("Lights and groups").font(playerControlFont)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 8) {
+                        ForEach(Array(stride(from: 0, to: choices.count, by: 2)), id: \.self) { i in
+                            HStack(spacing: 10) {
+                                lampChoice(i)
+                                if i + 1 < choices.count { lampChoice(i + 1) }
+                            }
+                        }
+                    }
+                }
+                .frame(height: min(472, CGFloat((choices.count + 1) / 2) * 80))
+                .onAppear { proxy.scrollTo(focus, anchor: .center) }
+                .onChange(of: focus) { key in proxy.scrollTo(key) }
+            }
+        }
+    }
+
+    private func lightBar(_ key: String, title: String, value: String, fraction: Double, colors: [Color]) -> some View {
+        let focused = key == focus
+        return HStack(spacing: 20) {
+            Text(title).frame(width: 220, alignment: .leading)
+            Image(systemName: "chevron.left").imageScale(.small)
+            GeometryReader { geo in
+                let x = max(0, geo.size.width - 28) * CGFloat(fraction)
+                ZStack(alignment: .leading) {
+                    Capsule().fill(focused ? Color.black.opacity(0.16) : Color.white.opacity(0.22))
+                    Capsule().fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                        .frame(width: colors.count == 1 ? x + 14 : geo.size.width)
+                    Circle().fill(Color.white).frame(width: 28, height: 28)
+                        .shadow(color: .black.opacity(0.45), radius: 3, y: 1).offset(x: x)
+                }.frame(height: 16)
+            }.frame(height: 16)
+            Image(systemName: "chevron.right").imageScale(.small)
+            Text(value).monospacedDigit().frame(width: 140, alignment: .trailing)
+        }.font(playerControlFont).padding(.horizontal, 26).frame(height: 68)
+            .playerFocus(focused).accessibilityElement(children: .ignore)
+            .accessibilityLabel(title).accessibilityValue(value).accessibilityIdentifier("room-" + key)
+            .accessibilityAdjustableAction { direction in adjustLight(key, by: direction == .increment ? 1 : -1) }
+    }
+    private func colorChip(_ i: Int) -> some View {
+        let chip = Self.swatches[i]
+        let rgb = chip.rgb
+        let key = "swatch-\(i)"
+        let color = Color(red: Double(rgb >> 16) / 255, green: Double((rgb >> 8) & 255) / 255, blue: Double(rgb & 255) / 255)
+        return Circle().fill(color).frame(width: 46, height: 46)
+            .overlay { if bulb.rgb == rgb { Image(systemName: "checkmark").font(playerControlFont).foregroundStyle(.black) } }
+            .frame(maxWidth: .infinity, minHeight: 68).playerFocus(focus == key)
+            .accessibilityLabel(chip.name).accessibilityIdentifier("room-" + key)
+    }
+
+    @ViewBuilder private var lightControls: some View {
+        if pickingLights { lightPicker }
+        else if mixingColor {
+            Text("Custom color").font(playerControlFont)
+            ForEach(Self.channels.indices, id: \.self) { i in
+                let value = Int(((bulb.rgb ?? 0xffae67) >> (8 * (2 - i))) & 255)
+                lightBar(Self.channels[i], title: Self.channels[i], value: String(value), fraction: Double(value) / 255,
+                         colors: [[Color.red, Color.green, Color.blue][i]])
+            }
+            button("done-mixing")
+        } else {
+            HStack(spacing: 10) {
+                button("choose-light")
+                button("bulb-power").frame(width: 238)
+                button("fade").frame(width: 290)
+            }
+            lightBar("brightness", title: "Brightness", value: options.light < 0 ? "Auto" : "\(lightLevel)%", fraction: Double(lightLevel) / 100, colors: [accent])
+            lightBar("temperature", title: "White tone", value: bulb.rgb != nil ? "Color" : (bulb.kelvin == 0 ? "Default" : "\(bulb.kelvin) K"),
+                     fraction: Double((bulb.kelvin == 0 ? 2700 : bulb.kelvin) - 1800) / 7200, colors: [.orange, .white, .cyan])
+            HStack(spacing: 10) {
+                ForEach(Self.swatches.indices, id: \.self) { i in colorChip(i) }
+                button("mix").frame(width: 215)
+            }
+            if options.kind != 2 {
+                lightBar("glow", title: options.kind == 10 ? "Light strip" : "TV glow",
+                         value: "\(Int((options.gain * 100).rounded()))%", fraction: Double(options.gain), colors: [accent])
+            }
+            row(menuRows.last ?? [])
+        }
+    }
+    #endif
+
     private func button(_ key: String, titled: Bool = false) -> some View {
+        #if os(tvOS)
+        return tvButton(key, titled: titled)
+        #else
         let focused = television && focus == key
         let active = selected(key)
         let disabled = (key == "cc" && !captions.available) || (key == "raster" && options.powerOff)
@@ -629,9 +795,6 @@ struct RoomPlayer: View {
             }
         }
         .contentShape(Rectangle()).opacity(disabled ? 0.42 : 1)
-        #if os(tvOS)
-        return button.accessibilityLabel(label(key))
-        #else
         return Button { run(key) } label: { button }.buttonStyle(.plain)
             .accessibilityLabel(label(key)).accessibilityIdentifier("room-" + key)
             .accessibilityAddTraits(active ? .isSelected : []).disabled(disabled)
@@ -652,24 +815,14 @@ struct RoomPlayer: View {
         }
         .padding(.horizontal, 10).font(.system(size: television ? 24 : 12, weight: .medium)).monospacedDigit()
     }
+    #if os(iOS)
     private var screenLight: some View {
         HStack {
             Text(options.kind == 10 ? "Light strip brightness" : "TV glow")
-            #if os(iOS)
             Slider(value: $options.gain, in: 0.01...1, step: 0.01).accessibilityLabel(options.kind == 10 ? "Light strip brightness" : "TV glow")
-            #else
-            button("less").frame(width: 80)
-            ProgressView(value: options.gain)
-            button("more").frame(width: 80)
-            #endif
             Text("\(Int((options.gain*100).rounded()))%").monospacedDigit()
         }.padding(.horizontal, 10).font(.system(size: television ? 24 : 13, weight: .semibold))
     }
-    private var lightLabel: String {
-        let mode = bulb.rgb != nil ? "Color" : (bulb.kelvin > 0 ? "\(bulb.kelvin) K" : "Room white")
-        return "\(choices[min(bulbIndex, choices.count-1)])   ·   \(bulb.brightness)%   ·   \(mode)"
-    }
-    #if os(iOS)
     private var lampEditor: some View {
         VStack {
             HStack {
@@ -687,23 +840,20 @@ struct RoomPlayer: View {
                     var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, alpha: CGFloat = 0
                     guard UIColor(value).getRed(&r, green: &g, blue: &b, alpha: &alpha) else { return }
                     func byte(_ c: CGFloat) -> UInt32 { UInt32((255*min(1,max(0,c))).rounded()) }
-                    var updated = bulb
-                    updated.rgb = (byte(r) << 16) | (byte(g) << 8) | byte(b)
-                    updated.kelvin = 0
-                    setBulb(updated)
+                    setColor((byte(r) << 16) | (byte(g) << 8) | byte(b))
                 }), supportsOpacity: false).labelsHidden()
             }
             HStack {
                 Text("Brightness")
-                Slider(value: Binding(get: { Double(bulb.brightness) }, set: { v in
-                    var b = bulb; b.brightness = Int(v); setBulb(b)
+                Slider(value: Binding(get: { Double(lightLevel) }, set: { v in
+                    updateLights { $0.brightness = Int(v) }
                 }), in: 0...100, step: 1)
-                Text("\(bulb.brightness)%")
+                Text(options.light < 0 ? "Auto" : "\(lightLevel)%")
             }
             HStack {
                 Text("White")
                 Slider(value: Binding(get: { Double(bulb.kelvin == 0 ? 2700 : bulb.kelvin) }, set: { v in
-                    var b = bulb; b.kelvin = Int(v); b.rgb = nil; setBulb(b)
+                    updateLights { $0.kelvin = Int(v); $0.rgb = nil; $0.setPower(true) }
                 }), in: 1800...9000, step: 50)
                 Text(bulb.kelvin > 0 ? "\(bulb.kelvin) K" : (bulb.rgb == nil ? "Room" : "Color"))
             }
@@ -712,7 +862,7 @@ struct RoomPlayer: View {
     }
     #endif
     @ViewBuilder private func row(_ keys: [String]) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: television ? 10 : 3) {
             ForEach(keys, id: \.self) { key in
                 if key == "raster" && !television {
                     button(key)
@@ -736,9 +886,7 @@ struct RoomPlayer: View {
             button("match")
         } else {
             ForEach(menuRows, id: \.self) { keys in
-                if keys.first == "bulb-reset" { Text(lightLabel).monospacedDigit() }
-                if keys.first == "less" { screenLight }
-                else if keys.first == "raster" && !television {
+                if keys.first == "raster" && !television {
                     button("raster")
                     row(Array(keys.dropFirst()))
                 } else { row(keys) }
@@ -749,23 +897,29 @@ struct RoomPlayer: View {
         }
     }
     private func dock(height: CGFloat) -> some View {
-        VStack(spacing: 4) {
-            if panel == "playback" || television {
+        VStack(spacing: television ? 10 : 4) {
+            #if os(tvOS)
+            if panel == "lighting" { lightControls } else { selection }
+            #else
+            if panel == "playback" {
                 selection
             } else {
                 let ideal: CGFloat = panel == "picture" ? 376 : (panel == "view" ? 188 : 336)
                 ScrollView { VStack(spacing: 3) { selection } }
                     .frame(height: max(52, min(ideal, height - 134)))
             }
-            Divider().background(.white.opacity(0.2))
-            HStack(spacing: 3) {
-                ForEach(toolbar, id: \.self) { key in
-                    let iconOnly = key == "collapse" || key == "close"
-                    button(key, titled: !iconOnly).frame(width: iconOnly ? (television ? 80 : 44) : nil)
+            #endif
+            if !pickingLights && !mixingColor {
+                Divider().background(.white.opacity(0.2))
+                HStack(spacing: television ? 8 : 3) {
+                    ForEach(toolbar, id: \.self) { key in
+                        let iconOnly = key == "collapse" || key == "close"
+                        button(key, titled: !iconOnly).frame(width: iconOnly ? (television ? 80 : 44) : nil)
+                    }
                 }
             }
         }
-        .padding(television ? 18 : 8).frame(maxWidth: television ? 1190 : 422)
+        .padding(television ? 22 : 8).frame(maxWidth: television ? 1190 : 422)
         .roomGlass().accessibilityElement(children: .contain).accessibilityIdentifier("bluefinRoomControls")
     }
     private var header: some View {
@@ -786,7 +940,7 @@ struct RoomPlayer: View {
                         .font(.system(size: television ? 32 : 14, weight: .semibold))
                         .frame(maxWidth: .infinity).shadow(radius: 3)
                 } else { Spacer() }
-                if !outputs.isEmpty {
+                if !outputs.isEmpty && !pickingLights && !mixingColor {
                     HStack(spacing: 2) {
                         ForEach(outputs, id: \.self) { key in
                             #if os(iOS)
@@ -796,7 +950,7 @@ struct RoomPlayer: View {
                             button(key).frame(width: 90)
                             #endif
                         }
-                    }.padding(2).roomGlass()
+                    }.padding(television ? 5 : 2).roomGlass(radius: television ? 44 : 28)
                 }
             } else { Spacer() }
         }
@@ -858,7 +1012,7 @@ struct RoomPlayer: View {
             }
         }
         .buttonStyle(.plain).foregroundStyle(.primary).padding(.horizontal, 8)
-        .frame(height: layout.height).roomGlass(radius: layout.height / 2, adaptive: true)
+        .frame(height: layout.height).roomGlass(radius: layout.height / 2)
         .accessibilityElement(children: .contain).accessibilityIdentifier("bluefinMiniPlayer")
         .overlay(alignment: .top) {
             if let msg = output.notice {
@@ -898,7 +1052,8 @@ struct RoomPlayer: View {
             }, menuOpen: television && visible, pinch: { options.camera.magnify($0); explored = true; visible = false },
                 tap: { hit in if hit { run(options.receiver ? "walk" : "receiver") } else if visible { visible = false } else { open() } },
                 press: press, capture: !native && !together && !editingLights,
-                seeking: { [weak playback] in playback?.seekTarget != nil }).ignoresSafeArea()
+                seeking: { [weak playback] in playback?.seekTarget != nil },
+                reportRate: guide.stats ? { roomRate = $0 } : nil).ignoresSafeArea()
             }
             if ready == nil && !native && !flat {
                 ZStack {
@@ -955,6 +1110,9 @@ struct RoomPlayer: View {
             if !flat && !output.requested { output.layer.player = nil }
         }
         .onAppear {
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["BLUEFIN_ROOM_STATS"] == "1" { guide.stats = true }
+            #endif
             options.reduced = reduced
             if !started {
                 started = true
@@ -984,14 +1142,6 @@ struct RoomPlayer: View {
             if !Task.isCancelled && !scrubbing && panel == "playback" && guide.menu.isEmpty && status == nil && player.rate > 0 { visible = false }
         }
         .onChange(of: panel == "remote" && visible) { options.remoteOpen = $0 }
-        #if os(tvOS)
-        .confirmationDialog("Lights", isPresented: $pickingLights) {
-            ForEach(choices.indices, id: \.self) { i in
-                Button(choices[i]) { bulbIndex = i; activity += 1 }
-            }
-            Button("Add group…") { editGroup(false) }
-        }
-        #endif
         .sheet(isPresented: $editingLights) { groupForm }
         .sheet(isPresented: $together) {
             if let playback {
@@ -1202,6 +1352,14 @@ private extension RoomPlayer {
         if localVideo { keys.append("speed") }
         return keys + ["extras"]
     }
+    // The visible strip, focus order and Back destination use the same room actions.
+    var roomTools: [String] {
+        #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
+        return layout.toolbar.filter { ["picture", "lighting", "remote", "view"].contains($0) }
+        #else
+        return []
+        #endif
+    }
     var moreKeys: [String] {
         var keys = [String]()
         if episodeControls { keys.append("episodes") }
@@ -1210,7 +1368,8 @@ private extension RoomPlayer {
         keys += ["zoom-tv", "information"]
         if episodeControls { keys.append("autoplay") }
         #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
-        return keys + ["native"] + toolbar.filter { $0 != "native" } + (flat ? [] : ["expand"]) + ["system"]
+        let otherTools = toolbar.filter { $0 != "native" && !roomTools.contains($0) }
+        return keys + ["native"] + otherTools + (flat ? [] : ["expand"]) + ["system"]
         #else
         return keys + ["system"]
         #endif
@@ -1240,12 +1399,21 @@ private extension RoomPlayer {
         }
     }
     var cinemaRows: [[String]] {
+        #if os(tvOS) && (BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS)
+        if panel != "playback" {
+            if pickingLights || mixingColor { return menuRows }
+            return ([outputs] + menuRows + [toolbar]).filter { !$0.isEmpty }
+        }
+        #endif
         switch guide.menu {
         case "episodes":
             return ([guide.seasons.map { "season-" + $0.Id }] + guide.episodes.map { ["episode-" + $0.Id] } +
                 (guide.canLoadMore ? [["load-more"]] : [])).filter { !$0.isEmpty }
         case "cast": return [guide.credits.indices.map { "person-\($0)" }].filter { !$0.isEmpty }
-        case "": return [outputs + (explored ? ["center"] : []), quickKeys, deckTools, deckTransport + (duration > 0 ? ["scrub"] : [])].filter { !$0.isEmpty }
+        case "":
+            let header = outputs + (explored && !flat ? ["center"] : [])
+            let transport = deckTransport + (duration > 0 ? ["scrub"] : [])
+            return [header, quickKeys, roomTools + deckTools, transport].filter { !$0.isEmpty }
         default: return optionKeys.map { [$0] }
         }
     }
@@ -1274,7 +1442,9 @@ private extension RoomPlayer {
         let rows = cinemaRows
         guard let r = rows.firstIndex(where: { $0.contains(current) }),
               let c = rows[r].firstIndex(of: current) else {
-            if guide.menu.isEmpty { focus = "play" } else { guide.cursor = rows.first?.first ?? "" }
+            if guide.menu.isEmpty {
+                focus = rows.contains(where: { $0.contains("play") }) ? "play" : (rows.first?.first ?? "")
+            } else { guide.cursor = rows.first?.first ?? "" }
             return
         }
         let horizontal = key == .leftArrow || key == .rightArrow
@@ -1433,6 +1603,7 @@ private extension RoomPlayer {
 private extension RoomPlayer {
     var unit: CGFloat { television ? 78 : 44 }
     var toolSize: CGFloat { television ? 31 : 19 }
+    var playerControlFont: Font { .system(size: 26, weight: .semibold) }
     var accent: Color { Color(red: 0.19, green: 0.72, blue: 1) }
     @ViewBuilder func tapTarget<Content: View>(_ key: String, @ViewBuilder content: () -> Content) -> some View {
         #if os(tvOS)
@@ -1442,22 +1613,28 @@ private extension RoomPlayer {
             .accessibilityIdentifier("player-" + key)
         #endif
     }
-    func toolStrip(_ keys: [String]) -> some View {
+    func toolStrip(_ keys: [String], titled: Bool = false) -> some View {
         HStack(spacing: 0) {
             ForEach(keys, id: \.self) { key in
                 let active = television && (guide.menu.isEmpty ? focus == key : guide.menu == key || key == "extras" && !deckTools.contains(guide.menu))
                 tapTarget(key) {
-                    Image(systemName: deckIcon(key)).font(.system(size: toolSize, weight: .semibold))
-                        .frame(width: unit, height: unit)
-                        .foregroundStyle(active ? .black : .white)
-                        .background(active ? Color.white : Color.clear, in: Circle())
-                        .accessibilityLabel(deckTitle(key))
+                    HStack(spacing: 10) {
+                        Image(systemName: deckIcon(key)).font(.system(size: toolSize, weight: .semibold))
+                        if titled {
+                            Text(deckTitle(key)).font(playerControlFont).lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, titled ? 22 : 0)
+                    .frame(width: titled ? nil : unit, height: unit)
+                    .foregroundStyle(active ? .black : .white)
+                    .background(active ? Color.white : Color.clear, in: Capsule())
+                    .accessibilityLabel(deckTitle(key))
                 }
                 .overlay(alignment: .top) {
-                    if active && guide.menu.isEmpty {
-                        Text(deckTitle(key)).font(.system(size: 22, weight: .medium)).fixedSize()
-                            .padding(9).background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
-                            .offset(y: -58)
+                    if !titled && active && guide.menu.isEmpty && deckTools.contains(key) {
+                        Text(deckTitle(key)).font(playerControlFont).fixedSize()
+                            .padding(.horizontal, 18).padding(.vertical, 10).cinemaGlass(28)
+                            .offset(y: -68)
                     }
                 }
             }
@@ -1483,7 +1660,7 @@ private extension RoomPlayer {
                 }.frame(height: focus == "scrub" ? 18 : 12)
                 #endif
                 Text(time(duration))
-            }.monospacedDigit().font(.system(size: television ? 27 : 13, weight: .semibold))
+            }.monospacedDigit().font(television ? playerControlFont : .system(size: 13, weight: .semibold))
                 .padding(.horizontal, television ? 32 : 13).frame(height: unit + (television ? 10 : 2))
                 .cinemaGlass(unit).overlay(Capsule().strokeBorder(focus == "scrub" ? accent : .clear, lineWidth: 3))
         }
@@ -1498,7 +1675,7 @@ private extension RoomPlayer {
                 Text(title).font(.system(size: television ? 41 : 19, weight: .bold)).lineLimit(1)
             }
             if let item = playback?.item, item.Type == "Episode" {
-                Text(item.displaySubtitle).lineLimit(1).font(.system(size: television ? 29 : 15, weight: .semibold))
+                Text(item.displaySubtitle).lineLimit(television ? 2 : 1).font(.system(size: television ? 26 : 15, weight: .semibold))
             }
             if duration > position {
                 let end = Date().addingTimeInterval((duration - position) / Double(max(0.25, playback?.presentationRate ?? 1)))
@@ -1516,7 +1693,7 @@ private extension RoomPlayer {
                         Text(deckTitle(key)).lineLimit(1)
                         Image(systemName: "forward.end.fill").imageScale(.small)
                     }
-                        .font(.system(size: television ? 25 : 15, weight: .semibold))
+                        .font(television ? playerControlFont : .system(size: 15, weight: .semibold))
                         .padding(.horizontal, television ? 26 : 18).frame(height: television ? 60 : 44)
                         .fixedSize(horizontal: true, vertical: true)
                         .foregroundStyle((focus == key || !visible && quickKeys.first == key) ? .black : .white)
@@ -1529,13 +1706,25 @@ private extension RoomPlayer {
         VStack(spacing: television ? 20 : 7) {
             if !quickKeys.isEmpty && guide.menu.isEmpty { prompts.padding(.bottom, television ? 38 : 0) }
             if size.width > 610 {
-                HStack(alignment: .bottom, spacing: 16) { identity; Spacer(minLength: 0); toolStrip(deckTools) }
+                HStack(alignment: .bottom, spacing: 16) {
+                    identity
+                    Spacer(minLength: 0)
+                    if !roomTools.isEmpty { toolStrip(roomTools, titled: television).fixedSize() }
+                    toolStrip(deckTools)
+                }
                 HStack(spacing: television ? 20 : 10) { toolStrip(deckTransport); seekStrip; if duration <= 0 { Spacer() } }
             } else {
                 identity.frame(maxWidth: .infinity, alignment: .leading)
                 seekStrip
                 toolStrip(deckTransport)
                 toolStrip(deckTools)
+                #if os(iOS) && (BLUEFIN_GPUI_FIRST || BLUEFIN_ROOMS)
+                if !roomTools.isEmpty {
+                    HStack(spacing: 2) {
+                        ForEach(roomTools, id: \.self) { key in button(key, titled: true) }
+                    }.padding(4).cinemaGlass(26)
+                }
+                #endif
             }
         }.padding(television ? 22 : 2).frame(maxWidth: .infinity)
             .shadow(color: .black.opacity(0.65), radius: 5, y: 2)
@@ -1545,6 +1734,11 @@ private extension RoomPlayer {
         if let p = playback {
             HStack {
                 Text(p.playMethod == "DirectPlay" ? "Direct Play" : "Server stream")
+                #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
+                if !flat, playing, guide.stats, let roomRate {
+                    Text("Room \(roomRate, specifier: "%.1f") fps")
+                }
+                #endif
                 if let native = player.currentItem {
                     let current = player.currentTime()
                     let span = native.loadedTimeRanges.map { $0.timeRangeValue }.first { $0.containsTime(current) }
@@ -1613,7 +1807,7 @@ private extension RoomPlayer {
                 VStack(alignment: .leading, spacing: television ? 18 : 8) {
                     HStack {
                         Text(guide.menu == "episodes" ? playback?.item.displayTitle ?? "Episodes" : deckTitle(guide.menu))
-                            .font(.system(size: television ? 34 : 19, weight: .bold)).lineLimit(1)
+                            .font(.system(size: television ? 32 : 19, weight: .bold)).lineLimit(1)
                         Spacer()
                         #if os(iOS)
                         Button("Back") { backDeck() }.frame(minHeight: 44)
@@ -1632,7 +1826,7 @@ private extension RoomPlayer {
                                 .onChange(of: guide.cursor) { id in proxy.scrollTo(id, anchor: .top) }
                         }
                     } else { choiceList.frame(height: min(max(unit, available - (television ? 132 : 90)), CGFloat(optionKeys.count) * (unit + 4))) }
-                }.padding(television ? 26 : 12)
+                }.font(television ? playerControlFont : .body).padding(television ? 26 : 12)
                     .frame(maxWidth: infoPanel ? 1250 : (large ? 910 : (television ? 635 : 390)), maxHeight: available)
                     .fixedSize(horizontal: false, vertical: !large)
                     .cinemaGlass(television ? 40 : 22)
@@ -1652,10 +1846,9 @@ private extension RoomPlayer {
                                 Text(deckTitle(key)).lineLimit(2).minimumScaleFactor(0.75)
                                 Spacer()
                                 Text(deckValue(key)).opacity(0.85)
-                            }.font(.system(size: television ? 27 : 16, weight: .semibold))
-                                .padding(.horizontal, 16).frame(minHeight: unit)
-                                .foregroundStyle(selected ? .black : .white)
-                                .background(selected ? Color.white : Color.clear, in: RoundedRectangle(cornerRadius: 20))
+                            }.font(television ? playerControlFont : .system(size: 16, weight: .semibold))
+                                .padding(.horizontal, television ? 24 : 16).frame(minHeight: unit)
+                                .playerFocus(selected)
                         }.id(key)
                     }
                 }
@@ -1673,7 +1866,7 @@ private extension RoomPlayer {
                         let key = "season-" + season.Id
                         let active = television && guide.cursor == key
                         tapTarget(key) {
-                            Text(season.title).font(.system(size: television ? 26 : 15, weight: .semibold))
+                            Text(season.title).font(television ? playerControlFont : .system(size: 15, weight: .semibold))
                                 .padding(.horizontal, 20).frame(minHeight: television ? 66 : 44)
                                 .foregroundStyle(active ? .black : .white)
                                 .background(active ? .white : (guide.seasonID == season.Id ? accent.opacity(0.6) : Color.clear), in: Capsule())
@@ -1765,27 +1958,34 @@ private extension RoomPlayer {
                 let credit = guide.credits[index]
                 Text([credit.Name, credit.Role, credit.Type].compactMap { $0 }.joined(separator: " · ")).font(.callout)
             }
-        }.padding(18).background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 26))
+        }.padding(18).cinemaGlass(32)
     }
 }
 
 private extension View {
+    func playerFocus(_ focused: Bool, active: Bool = false) -> some View {
+        foregroundStyle(focused ? Color.black : Color.white)
+            .background(focused ? Color.white : Color.white.opacity(active ? 0.22 : 0.07), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(active ? 0.4 : 0), lineWidth: 2))
+    }
     func cinemaGlass(_ radius: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return background(Color(red: 0.07, green: 0.09, blue: 0.14).opacity(0.82), in: shape)
+        let tint = Color(red: 0.06, green: 0.08, blue: 0.12)
+        #if os(tvOS)
+        return background(tint.opacity(0.79), in: shape)
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 1.5))
+        #else
+        return background(tint.opacity(0.82), in: shape)
             .overlay(shape.strokeBorder(Color.white.opacity(0.13), lineWidth: 1))
+        #endif
     }
 }
 
 #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
 private extension View {
-    @ViewBuilder func roomGlass(radius: CGFloat = 28, adaptive: Bool = false) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        if #available(iOS 26, tvOS 26, *) {
-            glassEffect(adaptive ? .regular : .clear, in: shape)
-        } else {
-            background(.ultraThinMaterial, in: shape).overlay(shape.strokeBorder(.white.opacity(0.22)))
-        }
+    func roomGlass(radius: CGFloat = 28) -> some View {
+        cinemaGlass(radius)
     }
     #if os(iOS)
     @ViewBuilder func persistentRoomImmersion(_ immersive: Bool) -> some View {
@@ -1880,7 +2080,7 @@ struct TelevisionDock: View {
             }
         }.font(.system(size: 31, weight: .semibold)).padding(.horizontal, 14)
             .frame(width: layout.maxWidth * 2, height: layout.height * 2)
-            .roomGlass(radius: layout.height, adaptive: true).environment(\.colorScheme, .dark)
+            .roomGlass(radius: layout.height).environment(\.colorScheme, .dark)
             .accessibilityElement(children: .contain).accessibilityIdentifier("bluefinMiniPlayer")
             .onReceive(dock.player.publisher(for: \.rate)) { playing = $0 > 0 }
     }
