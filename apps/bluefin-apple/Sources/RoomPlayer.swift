@@ -63,6 +63,12 @@ enum PlayerRoomMode: String, CaseIterable {
 
     var key: String { "mode-" + rawValue }
 
+    // The Metal room intentionally presents a tone-mapped SDR texture.
+    // In Auto preserve the native HDR video plane when the display can use it.
+    func prefersFlat(constrained: Bool, nativeHDR: Bool) -> Bool {
+        self == .off || (self == .auto && (constrained || nativeHDR))
+    }
+
     #if os(tvOS)
     static let preferenceKey = "bluefin.gpui.publicPreferences.v1"
     #else
@@ -267,8 +273,10 @@ struct RoomPlayer: View {
 
     init(player: AVPlayer, playback: PlaybackController? = nil, movie: Bool, title: String = "", close: @escaping () -> Void,
          minimize: (() -> Void)? = nil, compact: Bool = false) {
-        _roomMode = State(initialValue: PlayerRoomMode.current())
-        _flat = State(initialValue: !RoomPolicy.shared.useRooms)
+        let mode = PlayerRoomMode.current()
+        _roomMode = State(initialValue: mode)
+        _flat = State(initialValue: mode.prefersFlat(constrained: RoomPolicy.shared.constrained,
+                                                     nativeHDR: playback?.prefersNativeHDR == true))
         self.player = player
         self.playback = playback
         self.movie = movie
@@ -304,7 +312,7 @@ struct RoomPlayer: View {
         activity += 1
     }
     private func setRoomMode(_ mode: PlayerRoomMode) {
-        let fullScreen = mode == .off || (mode == .auto && RoomPolicy.shared.constrained)
+        let fullScreen = mode.prefersFlat(constrained: RoomPolicy.shared.constrained, nativeHDR: playback?.prefersNativeHDR == true)
         roomMode = mode
         if flat != fullScreen {
             flat = fullScreen
@@ -1934,10 +1942,14 @@ private extension RoomPlayer {
             if let w = video?.Width, let h = video?.Height { info("Resolution", "\(w) × \(h)") }
             info("Frame rate", frame.map { String(format: "%.3f fps", $0) })
             info("Format", format.isEmpty ? nil : format)
-            info("HDR", video?.VideoRangeType ?? video?.VideoRange)
+            info("Source range", video?.VideoRangeType ?? video?.VideoRange)
+            if !flat && playback?.sourceIsHDR == true { info("Presentation", "3D room · SDR tone mapping") }
             Text("Audio").bold().padding(.top, 10).id("info-audio")
             info("Track", guide.audio.flatMap { player.currentItem?.currentMediaSelection.selectedMediaOption(in: $0)?.displayName } ?? audio?.DisplayTitle ?? audio?.Language)
             info("Source codec", audio?.Codec?.uppercased())
+            info("On-device audio", playback?.remux?.audioDelivery)
+            let channels = AVAudioSession.sharedInstance().outputNumberOfChannels
+            if (1...8).contains(channels) { info("Output channels", String(channels)) }
             info("Source channels", audio?.Channels.map { $0 == 2 ? "Stereo" : String($0) })
             Text("File").bold().padding(.top, 10).id("info-file")
             info("Name", playback?.fileName ?? playback?.item.title ?? streamTitle)

@@ -1059,6 +1059,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "image-extraction",
     "trickplay",
     "video-stream-copy",
+    "audio-mp4-mux",
     "recording-postprocessing",
     "recording-images",
     "recording-keep-up-to",
@@ -2910,7 +2911,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    DynamicHlsController.cs GetVideoArguments, \
                    EncodingHelper.GetProgressiveVideoArguments). Which client request leads \
                    to a transcode job, and the audio copy, are not part of this row",
-        date: "2026-11-03",
+        date: "2026-12-26",
         divergences: &[
             "Once a client has declared range types, a Dolby Vision stream with a base layer \
              (every Dolby Vision range type but profile 5's DOVI) copied to a client that \
@@ -2928,6 +2929,29 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              (VideoCodec=copy, a user who may not transcode) on an ffmpeg without the filters \
              gets upstream's arguments. Deliberate divergence (owner decision 2026-10-31, \
              gl-737).",
+            "A valid source range explicitly listed by a client that also declares generic \
+             DOVI decoding preserves all of its \
+             dynamic HDR metadata, including DOVIWithHDR10Plus and DOVIWithELHDR10Plus, \
+             where upstream's combination rules can strip it even with that exact \
+             capability. Invalid Dolby Vision configurations and clients that declare only \
+             fallback ranges retain the removal rules and the existing fMP4 capability gate. \
+             Deliberate divergence for maximum supported source quality (2026-12-26).",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "audio-mp4-mux",
+        upstream_file: "Jellyfin.Api/Controllers/DynamicHlsController.cs",
+        upstream_method: "GetAudioArguments",
+        ferrofin: "Only the experimental MP4 audio-mux flag in apps/ferrofin-server \
+                   planner.rs build_arguments: actual negotiated Opus, DTS and TrueHD, \
+                   including copied source audio, require -strict -2; FLAC requires it \
+                   before ffmpeg 6.0. No codec capabilities, copy permissions, channel \
+                   limits, bitrate limits or the other audio arguments are changed",
+        date: "2026-12-26",
+        divergences: &[
+            "The flag is limited to normalized MP4 outputs, where it is required, rather \
+             than emitted for other containers as well. An unknown ffmpeg version takes \
+             the conservative experimental FLAC flag instead of assuming ffmpeg 6.0.",
         ],
     },
     VerifiedSubsystem {

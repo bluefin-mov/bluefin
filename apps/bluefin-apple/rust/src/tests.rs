@@ -1111,3 +1111,66 @@ fn video_prioritizes_playable_versions_but_respects_track_and_source_choices() {
     info["MediaSources"][1]["MediaStreams"][1]["IsExternal"]=json!(true);
     check(&request,&info,"converted");
 }
+
+#[test]
+fn adaptive_quality_keeps_explicit_limits_and_low_data_mode() {
+    let mut request = json!({"quality":"automatic","networkClass":"cellular","adaptivePlayback":true});
+    assert_eq!(playback_bitrate(&request).unwrap(), 200_000_000);
+    request["compatibilityPlayback"] = json!(true);
+    request["recoveryBitrate"] = json!(4_500_000);
+    assert_eq!(playback_bitrate(&request).unwrap(), 4_500_000);
+    request["networkClass"] = json!("constrained");
+    assert_eq!(playback_bitrate(&request).unwrap(), 640_000);
+    request["quality"] = json!("original");
+    assert_eq!(playback_bitrate(&request).unwrap(), 200_000_000);
+}
+
+#[test]
+fn local_surround_and_profile7_are_scoped_to_matroska() {
+    let request = json!({"videoCapabilities":{"schemaVersion":1,"nativeProbeSupported":true,"localMatroska":true,
+        "hevcHardwareDecode":true,"maximumWidth":3840,"maximumHeight":2160,"outputChannels":8,
+        "hdrPlaybackEligible":true,"hdrModes":["dolby_vision","hdr10"]}});
+    let caps = client_platform::VideoCapabilities::read(&request).unwrap();
+    let profile = caps.profile();
+    assert_eq!(profile["TranscodingProfiles"][0]["MaxAudioChannels"], "8");
+    for entry in profile["DirectPlayProfiles"].as_array().unwrap() {
+        assert_eq!(entry["AudioCodec"].as_str().unwrap().contains("truehd"),entry["Container"] == "mkv");
+    }
+    let mut source = json!({"SupportsDirectPlay":true,"Container":"mkv","Bitrate":56_000_000,
+        "MediaStreams":[{"Type":"Video","Codec":"hevc","Width":3840,"Height":2160,"Profile":"Main 10","BitDepth":10,
+        "VideoRangeType":"DOVIWithEL","DvProfile":7,"ElPresentFlag":1,"DvBlSignalCompatibilityId":6},
+        {"Type":"Audio","Channels":8,"Codec":"truehd"}]});
+    for codec in ["truehd","dts","eac3","ac3","flac","opus"] {
+        source["MediaStreams"][1]["Codec"] = json!(codec);
+        assert!(native_video_source(&source,&caps,200_000_000),"{codec}");
+    }
+    assert!(!native_video_source(&source,&caps,12_000_000));
+    source["Container"]=json!("mp4");
+    assert!(!native_video_source(&source,&caps,200_000_000));
+    source["Container"]=json!("mkv");
+    source["MediaStreams"][0]["BlPresentFlag"]=json!(0);
+    assert!(!native_video_source(&source,&caps,200_000_000));
+    source["MediaStreams"][0]["VideoRangeType"]=json!("HDR10");
+    source["MediaStreams"][1]["IsExternal"]=json!(true);
+    assert!(!native_video_source(&source,&caps,200_000_000));
+}
+
+#[test]
+fn movie_version_selection_respects_display_and_bandwidth() {
+    let mut request=json!({"videoCapabilities":{"schemaVersion":1,"nativeProbeSupported":true,"hevcHardwareDecode":true,
+        "hdrPlaybackEligible":true,"hdrModes":["hdr10"],"maximumWidth":3840,"maximumHeight":2160}});
+    let mut sdr=json!({"SupportsDirectPlay":true,"Container":"mp4","Bitrate":16_000_000,
+        "MediaStreams":[{"Type":"Video","Codec":"hevc","Width":3840,"Height":2160,"Profile":"main 10","BitDepth":10,
+        "VideoRangeType":"SDR"},{"Type":"Audio","Codec":"eac3"}]});
+    let mut hdr=sdr.clone();
+    hdr["MediaStreams"][0]["VideoRangeType"]=json!("HDR10Plus");
+    hdr["Bitrate"]=json!(15_000_000);
+    let caps=client_platform::VideoCapabilities::read(&request).unwrap();
+    assert!(source_quality(&hdr,&caps,200_000_000) > source_quality(&sdr,&caps,200_000_000));
+    request["videoCapabilities"]["hdrPlaybackEligible"]=json!(false);
+    let caps=client_platform::VideoCapabilities::read(&request).unwrap();
+    assert!(source_quality(&hdr,&caps,200_000_000) < source_quality(&sdr,&caps,200_000_000));
+    sdr["Bitrate"]=json!(10_000_000);
+    sdr["MediaStreams"][0]["Width"]=json!(1920);
+    assert!(source_quality(&hdr,&caps,12_000_000) < source_quality(&sdr,&caps,12_000_000));
+}

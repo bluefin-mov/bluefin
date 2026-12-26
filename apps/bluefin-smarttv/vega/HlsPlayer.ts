@@ -75,7 +75,11 @@ export function createAdaptive(video: VideoPlayer, onError: () => void, resource
     }
   }
   const hls = new Hls({enableWorker:false,progressive:false,lowLatencyMode:false,startPosition:startPosition ?? -1,
-    loader:GrantLoader as any,backBufferLength:30,maxBufferLength:30});
+    loader:GrantLoader as any,backBufferLength:30,maxBufferLength:30,
+    // Leave quality automatic. Admission and the native MSE decoder still
+    // decide codec support; these conservative estimates only guide ABR.
+    startLevel:-1,abrEwmaDefaultEstimate:1_000_000,abrBandWidthFactor:0.8,abrBandWidthUpFactor:0.7,
+    testBandwidth:true,maxBufferSize:32*1024*1024,maxMaxBufferLength:60});
   const media = video as any;
   media.getAttribute = (name: string) => name === 'src' ? video.src : null;
   media.removeAttribute = (name: string) => { if (name === 'src') video.src = ''; };

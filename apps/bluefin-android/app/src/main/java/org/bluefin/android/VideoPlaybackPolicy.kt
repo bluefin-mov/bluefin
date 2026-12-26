@@ -10,6 +10,28 @@ internal object VideoPlaybackPolicy {
     fun targetBufferBytes(maxHeapBytes: Long): Int = (maxHeapBytes / 3)
         .coerceIn(4L * 1024 * 1024, 64L * 1024 * 1024).toInt()
 
+    fun canRecover(error: Int): Boolean = error in setOf(
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_DECODING_RESOURCES_RECLAIMED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_INIT_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_OFFLOAD_WRITE_FAILED,
+    )
+
+    /** Recover below both observed delivery speed and the stalled source.
+     * HLS continues adapting normally; this is for a single direct rendition. */
+    fun recoveryBitrate(estimatedBitsPerSecond: Long, sourceBitsPerSecond: Long): Long {
+        val delivery = if (estimatedBitsPerSecond > 0) estimatedBitsPerSecond.coerceAtMost(200_000_000) * 7 / 10 else 3_000_000
+        val source = if (sourceBitsPerSecond > 0) sourceBitsPerSecond.coerceAtMost(200_000_000) * 6 / 10 else 12_000_000
+        return minOf(delivery, source, 12_000_000).coerceIn(320_000, 12_000_000)
+    }
+
     fun startPositionMs(positionTicks: Long, offsetTicks: Long): Long {
         val position = positionTicks.coerceAtLeast(0)
         val offset = offsetTicks.coerceAtLeast(0)
@@ -40,4 +62,21 @@ internal class VideoPlaybackWatchdog {
             Action.RETRY
         }
     }
+}
+
+/** Capture source-specific selections before retiring a stalled decoder. */
+internal fun recoveryPlaybackRequest(itemId: String, previous: org.json.JSONObject, positionMs: Long,
+    observed: org.json.JSONObject, estimate: Long, network: String): org.json.JSONObject {
+    val offset = previous.optLong("startOffsetTicks")
+    require(positionMs >= 0 && offset >= 0 && positionMs <= (Long.MAX_VALUE - offset) / 10_000) { "Invalid playback position" }
+    val request = org.json.JSONObject().put("itemId", itemId).put("mediaType", "Video")
+        .put("mediaSourceId", previous.getString("mediaSourceId"))
+        .put("startTicks", positionMs * 10_000 + offset).put("fullVideoTimeline", true)
+        .put("adaptivePlayback", true).put("compatibilityPlayback", true).put("networkClass", network)
+        .put("recoveryBitrate", VideoPlaybackPolicy.recoveryBitrate(estimate, previous.optJSONObject("source")?.optLong("Bitrate") ?: 0))
+        .put("androidCapabilities", observed)
+    for (key in listOf("audioStreamIndex", "subtitleStreamIndex")) {
+        if (previous.has(key) && !previous.isNull(key)) request.put(key, previous.get(key))
+    }
+    return request
 }

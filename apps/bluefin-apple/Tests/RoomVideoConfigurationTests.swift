@@ -9,6 +9,51 @@ import XCTest
 #endif
 
 final class RoomVideoConfigurationTests: XCTestCase {
+    func testAutoKeepsHDRNativeButExplicitRoomChoiceWins() {
+        XCTAssertTrue(PlayerRoomMode.auto.prefersFlat(constrained: false, nativeHDR: true))
+        XCTAssertFalse(PlayerRoomMode.on.prefersFlat(constrained: false, nativeHDR: true))
+        XCTAssertFalse(PlayerRoomMode.auto.prefersFlat(constrained: false, nativeHDR: false))
+        XCTAssertTrue(PlayerRoomMode.auto.prefersFlat(constrained: true, nativeHDR: false))
+        XCTAssertTrue(PlayerRoomMode.off.prefersFlat(constrained: false, nativeHDR: false))
+        XCTAssertEqual(VideoDeviceCapabilities.channelBed(32), 2)
+        XCTAssertEqual(VideoDeviceCapabilities.channelBed(6), 6)
+        XCTAssertEqual(VideoDeviceCapabilities.channelBed(8), 8)
+    }
+    func testDirectAutoCanRecoverFromSustainedUnderDelivery() {
+        var policy = PlaybackWaitPolicy()
+        for second in 0...6 {
+            let action = policy.poll(waiting: true, at: Double(second), position: 60,
+                                     buffered: 0.2, received: Int64(1_000_000 + second * 250_000),
+                                     directAutoBitrate: 10_000_000)
+            XCTAssertEqual(action, second < 6 ? .wait : .recover)
+        }
+        XCTAssertEqual(policy.deliveryRate, 2_000_000)
+        for (bitrate, bytes) in [(10_000_000, 1_500_000), (nil, 250_000)] as [(Int?, Int)] {
+            policy = PlaybackWaitPolicy()
+            for second in 0...15 {
+                XCTAssertEqual(policy.poll(waiting: true, at: Double(second), position: 60,
+                    buffered: 0, received: Int64((second + 1) * bytes), directAutoBitrate: bitrate), .wait)
+            }
+        }
+        // A seek, pause, counter discontinuity or growing buffer breaks the sample.
+        policy = PlaybackWaitPolicy()
+        for t in 0...20 {
+            XCTAssertEqual(policy.poll(waiting: t != 10, at: Double(t), position: t < 5 ? 0 : 90,
+                buffered: t == 18 ? 1 : 0, received: Int64((t % 14 + 1) * 40_000),
+                directAutoBitrate: 10_000_000), .wait)
+        }
+    }
+
+    func testNetworkRecoveryDoesNotOverrideQualityOrTrustLoopbackThroughput() {
+        for mode in [VideoQualityPreference.original, .balanced, .dataSaver] {
+            XCTAssertNil(VideoNetworkPolicy.recoveryLimit(quality: mode, source: 12_000_000, throughput: 500_000))
+        }
+        XCTAssertEqual(VideoNetworkPolicy.recoveryLimit(quality: .automatic, source: 30_000_000, throughput: 4_000_000), 3_000_000)
+        XCTAssertEqual(VideoNetworkPolicy.recoveryLimit(quality: .automatic, source: 30_000_000, throughput: 1e12), 20_000_000)
+        XCTAssertEqual(VideoNetworkPolicy.recoveryLimit(quality: .automatic, source: nil, throughput: .nan), 8_000_000)
+        XCTAssertEqual(VideoNetworkPolicy.forwardSeconds(bitrate: 12_000_000, lowMemory: false), 30)
+        XCTAssertEqual(VideoNetworkPolicy.forwardSeconds(bitrate: 100_000_000, lowMemory: true), 5)
+    }
     @MainActor func testPlaybackGlassContrastOverBlackAndWhiteVideo() async throws {
         // Sample the same layers used by the transport, including the actual
         // foreground and focus fill. Keep the sample away from rounded edges.

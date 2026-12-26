@@ -365,3 +365,23 @@ The top-right More menu starts with Bluefin Connect. Connected Live TV channels 
 These are source contracts. Final acceptance requires the matching current JNI/APK and actual device execution; old scaffold JNI, parser tests or earlier package receipts do not establish runtime playback or visual quality.
 
 Foreground mesh recovery observes Android default-route and link-property changes, including a Wi-Fi to cellular handover where both routes have internet access. It notifies the shared iroh pool immediately, checks the current protected connection every 15 seconds while healthy, and retries only native-classified transient failures with jitter and an 8-second maximum delay. Authorization, peer-identity, relay-policy and configuration refusals stop recovery for that account lifetime. Backgrounding cancels the recovery driver; the app resumes it on return without promising an unrestricted background connection. One bounded native health request may remain in flight, and its result cannot update a replaced account.
+
+## Native display, sound and adaptive playback
+
+Rebuild JNI together with the app because playback observation schema v2 needs the matching shared core.
+Video admission intersects hardware decoder formats with the active display's enabled HDR types
+(and the current display mode on API 34+). HDR10, HLG and HDR10+ stay native when observed.
+Dolby Vision additionally requires an observed profile 5 or 8 decoder and rejects enhancement
+layers or unknown profile-8 base compatibility. Verify the resulting signal on the actual
+display and receiver.
+
+Encoded surround requires the media usage's actual output route and a positive direct-format
+query. On API 29–32, a bounded zero-volume silence probe identifies the routed device before
+querying it. API 33+ uses the routing-policy API. AAC surround additionally requires a matching
+LC decoder and a direct multichannel PCM path. Unknown routes keep the conservative stereo
+fallback. JOC transport support does not by itself certify audible Dolby Atmos.
+
+Media3 retains its native HLS adaptation and decoder fallback. A stalled direct library rendition
+or a recoverable decoder/audio-route failure can request one measured-bandwidth compatibility
+stream, retaining the selected source, tracks and absolute resume position. Authentication,
+permission and DRM errors never trigger this retry. Capability reads run off the UI thread.

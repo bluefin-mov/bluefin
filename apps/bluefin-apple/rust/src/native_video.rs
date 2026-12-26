@@ -2,12 +2,33 @@
 //! Expanded formats require the host to probe the authorized asset with its decoder.
 use super::*;
 
+// Only offered with the local Matroska engine. Some of these codecs are
+// decoded into a channel bed, not delivered as their original bitstream.
+const BRIDGE_AUDIO: &[&str] = &[
+    "truehd",
+    "dts",
+    "dca",
+    "flac",
+    "alac",
+    "opus",
+    "vorbis",
+    "mp3",
+    "mp2",
+    "pcm_s16le",
+    "pcm_s24le",
+    "pcm_s32le",
+];
+
 #[derive(Default)]
 pub(super) struct Capabilities {
     hevc: bool,
     av1: bool,
     probe: bool,
     pub(super) matroska: bool,
+    hdr10: bool,
+    dolby_vision: bool,
+    hlg: bool,
+    output_channels: u64,
     width: u64,
     height: u64,
 }
@@ -39,7 +60,24 @@ impl Capabilities {
                     .ok_or_else(|| err("Invalid video dimension")),
             }
         };
+        let hdr = flag("hdrPlaybackEligible")?;
+        let supports = |mode: &str| {
+            hdr && value["hdrModes"]
+                .as_array()
+                .is_some_and(|modes| modes.iter().any(|v| v == mode))
+        };
+        // A virtual HDMI route may expose dozens of channels. That does
+        // not establish the receiver layout or any bitstream capability.
+        let channels = match count(value, "outputChannels", 2, 256)? {
+            6 => 6,
+            8 => 8,
+            _ => 2,
+        };
         Ok(Self {
+            hdr10: supports("hdr10"),
+            dolby_vision: supports("dolby_vision"),
+            hlg: supports("hlg"),
+            output_channels: channels,
             hevc: flag("hevcHardwareDecode")?,
             av1: flag("av1HardwareDecode")?,
             probe: flag("nativeProbeSupported")?,
@@ -107,6 +145,49 @@ impl Capabilities {
             _ => false,
         }
     }
+    /// Profile 7 is a local MKV conversion, never a native MP4 claim.
+    /// The engine can convert the RPU to 8.1 or use the HDR10 base layer.
+    pub(super) fn accepts_matroska_video(&self, stream: &Value) -> bool {
+        if !self.matroska
+            || stream["Codec"] != "hevc"
+            || stream["DvProfile"] != 7
+            || stream["BitDepth"] != 10
+            || !matches!(
+                stream["VideoRangeType"].as_str(),
+                Some("DOVIWithEL" | "DOVIWithELHDR10Plus")
+            )
+            || !(stream["ElPresentFlag"] == true || stream["ElPresentFlag"] == 1)
+            || ["BlPresentFlag", "RpuPresentFlag"]
+                .iter()
+                .any(|k| stream[*k] == false || stream[*k] == 0)
+            || !matches!(stream["DvBlSignalCompatibilityId"].as_u64(), None | Some(6))
+        {
+            return false;
+        }
+        let mut base = stream.clone();
+        base["VideoRangeType"] = json!("HDR10");
+        self.accepts(&base)
+    }
+    pub(super) fn accepts_matroska_audio(&self, s: &Value) -> bool {
+        self.matroska
+            && s["Channels"].as_u64().is_some_and(|n| (1..=8).contains(&n))
+            && s["Codec"]
+                .as_str()
+                .is_some_and(|v| BRIDGE_AUDIO.contains(&v))
+    }
+    pub(super) fn preferred_range(&self, video: &Value) -> u8 {
+        match video["VideoRangeType"]
+            .as_str()
+            .or_else(|| video["VideoRange"].as_str())
+        {
+            Some(mode) if mode.starts_with("DOVI") && self.dolby_vision => 4,
+            Some("HDR10Plus" | "DOVIWithHDR10Plus" | "DOVIWithELHDR10Plus") if self.hdr10 => 3,
+            Some("HDR10" | "DOVIWithHDR10" | "DOVIWithEL") if self.hdr10 => 2,
+            Some("HLG" | "DOVIWithHLG") if self.hlg => 2,
+            Some("SDR" | "DOVIWithSDR") => 1,
+            _ => 0, // decoder needs a compatible base or native tone mapping
+        }
+    }
     pub(super) fn requires_probe(&self, s: &Value) -> bool {
         s["Codec"] != "h264"
             || s["Width"].as_u64().is_some_and(|n| n > 1920)
@@ -118,9 +199,6 @@ impl Capabilities {
         if !self.probe {
             return value;
         }
-        if self.matroska {
-            value["DirectPlayProfiles"][0]["Container"] = json!("mp4,m4v,mkv");
-        }
         value["Name"] = json!("Bluefin native asset-probed playback");
         let mut codecs = vec!["h264"];
         if self.hevc {
@@ -130,17 +208,40 @@ impl Capabilities {
             codecs.push("av1");
         }
         value["DirectPlayProfiles"][0]["VideoCodec"] = json!(codecs.join(","));
+        if self.matroska {
+            let mut mkv = value["DirectPlayProfiles"][0].clone();
+            mkv["Container"] = json!("mkv");
+            mkv["AudioCodec"] = json!(format!("aac,ac3,eac3,{}", BRIDGE_AUDIO.join(",")));
+            value["DirectPlayProfiles"]
+                .as_array_mut()
+                .unwrap()
+                .push(mkv);
+        }
+        if self.output_channels > 2 {
+            value["TranscodingProfiles"][0]["MaxAudioChannels"] =
+                json!(self.output_channels.to_string());
+        }
         value["CodecProfiles"][0]["Conditions"][1]["Value"] = json!("52");
         value["CodecProfiles"][0]["Conditions"][4]["Value"] = json!(self.width.to_string());
         value["CodecProfiles"][0]["Conditions"][5]["Value"] = json!(self.height.to_string());
         for codec in codecs.into_iter().skip(1) {
-            value["CodecProfiles"].as_array_mut().unwrap().push(json!({"Type":"Video","Codec":codec,"Conditions":[
+            let ranges = "SDR|HDR10|HLG|HDR10Plus|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR|DOVIWithHDR10Plus";
+            let mut profile = json!({"Type":"Video","Codec":codec,"Conditions":[
                 {"Condition":"EqualsAny","Property":"VideoProfile","Value":"main|main 10","IsRequired":true},
                 {"Condition":"LessThanEqual","Property":"Width","Value":self.width.to_string(),"IsRequired":true},
                 {"Condition":"LessThanEqual","Property":"Height","Value":self.height.to_string(),"IsRequired":true},
                 {"Condition":"LessThanEqual","Property":"VideoBitDepth","Value":"10","IsRequired":true},
-                {"Condition":"EqualsAny","Property":"VideoRangeType","Value":"SDR|HDR10|HLG|HDR10Plus|DOVI|DOVIWithHDR10|DOVIWithHLG|DOVIWithSDR|DOVIWithHDR10Plus","IsRequired":true}
-            ]}));
+                {"Condition":"EqualsAny","Property":"VideoRangeType","Value":ranges,"IsRequired":true}
+            ]});
+            if codec == "hevc" && self.matroska {
+                let mut mkv = profile.clone();
+                mkv["Container"] = json!("mkv");
+                mkv["Conditions"][4]["Value"] =
+                    json!(format!("{ranges}|DOVIWithEL|DOVIWithELHDR10Plus"));
+                value["CodecProfiles"].as_array_mut().unwrap().push(mkv);
+                profile["Container"] = json!("mp4,m4v");
+            }
+            value["CodecProfiles"].as_array_mut().unwrap().push(profile);
         }
         value
     }

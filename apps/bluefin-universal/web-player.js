@@ -2,6 +2,54 @@
 export function preferredVideoStreams(descriptor) {
   return globalThis.bluefinPreferredStreams?.(descriptor) || ''
 }
+// Runtime probes only. A decoder accepting an E-AC-3 file is not evidence
+// of an Atmos receiver. Keep the original mix on the native audio element.
+export async function browserPlaybackCapabilities() {
+  const video = media()
+  const connection = navigator.connection
+  const limited = connection?.saveData || ['slow-2g','2g','3g'].includes(connection?.effectiveType)
+  const capabilities = { limited: !!limited }
+  if (limited) {
+    const down = Number(connection?.downlink)
+    const ceiling = connection.saveData ? 1500000 : 2400000
+    capabilities.budget = down > 0 ? Math.min(ceiling, Math.max(200000, Math.floor(down * 650000))) :
+      ({'slow-2g':200000,'2g':350000,'3g':1500000}[connection.effectiveType] || ceiling)
+  }
+  if (!video || !navigator.mediaCapabilities?.decodingInfo) return JSON.stringify(capabilities)
+  const direct = !globalThis.bluefinStreamOptions || video.hasAttribute('data-bluefin-direct')
+  const hdr = direct && (globalThis.matchMedia?.('(video-dynamic-range: high)')?.matches ||
+    globalThis.matchMedia?.('(dynamic-range: high)')?.matches)
+  const probes = []
+  function probe(key, codec, transferFunction) {
+    const contentType = 'video/mp4; codecs="' + codec + '"'
+    if (video.canPlayType(contentType) !== 'probably') return
+    probes.push((async () => {
+      try {
+        const result = await navigator.mediaCapabilities.decodingInfo({type:'file', video:{
+          contentType, width:3840, height:2160, bitrate:35000000, framerate:30,
+          ...(transferFunction ? {colorGamut:'rec2020',transferFunction} : {})
+        }})
+        if (result.supported && result.smooth) {
+          capabilities[key] = true
+          if (result.powerEfficient) capabilities.efficientUhd = true
+        }
+      } catch {}
+    })())
+  }
+  for (const [name, codec] of [['hevc','hvc1.2.4.L153.B0'],['av1','av01.0.12M.10'],['vp9','vp09.02.51.10']]) {
+    probe(name, codec)
+    if (hdr) {
+      probe(name + 'Pq', codec, 'pq')
+      probe(name + 'Hlg', codec, 'hlg')
+    }
+  }
+  if (hdr) probe('dolbyVision5', 'dvh1.05.06', 'pq')
+  // A slow or broken capability service must not block Play.
+  let timeout
+  await Promise.race([Promise.all(probes), new Promise(done => { timeout = setTimeout(done, 250) })])
+  clearTimeout(timeout)
+  return JSON.stringify(capabilities)
+}
 let current = null;
 let revision = 0, transition = Promise.resolve();
 const retirements = new WeakMap();
@@ -161,7 +209,8 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         // Ask for the resume fragment first. Waiting for fragment zero before
         // seeking costs a full extra download on a paired library.
         const startPosition = plan.live ? -1 : bookmark;
-        state.hls=new Hls({startPosition,enableWorker:false,maxBufferLength:plan.live?20:30,maxMaxBufferLength:plan.live?40:60,backBufferLength:plan.live?10:60,maxBufferSize:(plan.live?32:64)*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:20000,fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1});
+        state.hls=new Hls({...globalThis.bluefinStreamOptions?.(video),startPosition,enableWorker:false,maxBufferLength:plan.live?20:30,maxMaxBufferLength:plan.live?40:60,backBufferLength:plan.live?10:60,maxBufferSize:(plan.live?32:64)*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:20000,fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1});
+        globalThis.bluefinWatchDecoder?.(video,state.hls,Hls.Events);
         // The playing fragment can lag several downloads behind the ABR
         // decision. Use its bytes and media duration, never network speed.
         state.hls.on(Hls.Events.FRAG_CHANGED,(_, {frag})=>{

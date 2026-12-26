@@ -14,6 +14,13 @@ struct VideoDeviceCapabilities: Codable, Equatable {
     let losslessAtmos: Bool
     let maximumWidth: Int?
     let maximumHeight: Int?
+    var outputChannels: Int = 2
+
+    // An HDMI virtual endpoint may report 32 channels. That is not an
+    // observed 7.1 layout. Do not infer object passthrough from PCM counts.
+    static func channelBed(_ count: Int) -> Int {
+        count == 6 || count == 8 ? count : 2
+    }
 
     static let conservative = Self(schemaVersion: 1, hevcHardwareDecode: false, av1HardwareDecode: false, nativeProbeSupported: false,
         hdrPlaybackEligible: false, hdrModes: [], dolbyVisionProfiles: [],
@@ -49,7 +56,8 @@ struct VideoDeviceCapabilities: Codable, Equatable {
             hevcHardwareDecode: hevc, av1HardwareDecode: av1, nativeProbeSupported: true,
             hdrPlaybackEligible: eligible, hdrModes: names,
             dolbyVisionProfiles: names.contains("dolby_vision") ? (av1 ? [5, 8, 10] : [5, 8]) : [],
-            losslessAtmos: false, maximumWidth: hevc || av1 ? 3840 : 1920, maximumHeight: hevc || av1 ? 2160 : 1080)
+            losslessAtmos: false, maximumWidth: hevc || av1 ? 3840 : 1920, maximumHeight: hevc || av1 ? 2160 : 1080,
+            outputChannels: channelBed(AVAudioSession.sharedInstance().maximumOutputNumberOfChannels))
         #else
         return conservative
         #endif

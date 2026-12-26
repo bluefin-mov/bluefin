@@ -396,10 +396,11 @@ class MusicService : MediaLibraryService() {
                         check(local.scheme == "file" && local.authority.isNullOrEmpty())
                         local
                     } else {
+                        val observed = withContext(Dispatchers.Default) { decoderObservations(this@MusicService) }
                         withContext(NonCancellable) {
                             plan = core.callOwned(owner, "playback", JSONObject().put("itemId", item.id)
                                 .put("startTicks", item.ticks).put("mediaType", "Audio")
-                                .put("androidCapabilities", decoderObservations()).apply { if (iroh != null) put("iroh", iroh) })
+                                .put("androidCapabilities", observed).apply { if (iroh != null) put("iroh", iroh) })
                         }
                         val p = requireNotNull(plan)
                         val local = Uri.parse(p.getString("url"))

@@ -7,8 +7,8 @@ import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Ask the codec about the complete SDR format, including its size and cadence. */
-internal fun videoDecoderProfiles(codecs: Array<MediaCodecInfo>): JSONArray {
+/** Query complete codec formats; HDR additionally requires the active display. */
+internal fun videoDecoderProfiles(codecs: Array<MediaCodecInfo>, displayRanges: Set<String> = emptySet()): JSONArray {
     val result = JSONArray()
     val seen = mutableSetOf<String>()
     val definitions = listOf(
@@ -17,8 +17,16 @@ internal fun videoDecoderProfiles(codecs: Array<MediaCodecInfo>): JSONArray {
         Triple("video/avc", "high", MediaCodecInfo.CodecProfileLevel.AVCProfileHigh),
         Triple("video/hevc", "main", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain),
         Triple("video/hevc", "main 10", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10),
-        Triple("video/av01", "main", MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8)
+        Triple("video/av01", "main", MediaCodecInfo.CodecProfileLevel.AV1ProfileMain8),
+        Triple("video/av01", "main 10", MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10),
+        Triple("video/hevc", "main 10", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10),
+        Triple("video/hevc", "main 10", MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus),
+        Triple("video/av01", "main 10", MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10),
+        Triple("video/av01", "main 10", MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus)
     )
+    val hdrProfiles = setOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
+        MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus,
+        MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus)
     for (codec in codecs.filter { !it.isEncoder }) {
         val hardware = if (Build.VERSION.SDK_INT >= 29) codec.isHardwareAccelerated else
             !codec.name.startsWith("OMX.google.") && !codec.name.startsWith("c2.android.")
@@ -41,16 +49,60 @@ internal fun videoDecoderProfiles(codecs: Array<MediaCodecInfo>): JSONArray {
                     val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                         setInteger(MediaFormat.KEY_PROFILE, nativeProfile)
                         setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                        if (nativeProfile in hdrProfiles) {
+                            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
+                            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                        }
                     }
                     if (!runCatching { caps.isFormatSupported(format) &&
                                 video.areSizeAndRateSupported(width, height, fps.toDouble()) }.getOrDefault(false)) continue
                     val codecName = when (mime) { "video/avc" -> "h264"; "video/hevc" -> "hevc"; else -> "av1" }
-                    val key = "$codecName/$profile/$width/$height/$fps/$level"
+                    val ranges = if (nativeProfile in hdrProfiles) mutableListOf<String>() else mutableListOf("SDR")
+                    if (profile == "main 10") {
+                        for ((range, transfer) in listOf("HDR10" to MediaFormat.COLOR_TRANSFER_ST2084,
+                            "HLG" to MediaFormat.COLOR_TRANSFER_HLG, "HDR10Plus" to MediaFormat.COLOR_TRANSFER_ST2084)) {
+                            if (range !in displayRanges) continue
+                            val hdrProfile = if (range == "HDR10Plus") {
+                                if (mime == "video/hevc") MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+                                else MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus
+                            } else if (range == "HDR10") {
+                                if (mime == "video/hevc") MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+                                else MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10
+                            } else nativeProfile
+                            if (caps.profileLevels.none { it.profile == hdrProfile }) continue
+                            val hdr = MediaFormat.createVideoFormat(mime, width, height).apply {
+                                setInteger(MediaFormat.KEY_PROFILE, hdrProfile); setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                                setInteger(MediaFormat.KEY_COLOR_TRANSFER, transfer)
+                                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                            }
+                            if (runCatching { caps.isFormatSupported(hdr) }.getOrDefault(false)) ranges.add(range)
+                        }
+                    }
+                    val dolby = mutableListOf<Int>()
+                    if (mime == "video/hevc" && profile == "main 10" && "DOVI" in displayRanges) {
+                        for ((number, dvProfile) in listOf(5 to MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheStn,
+                            8 to MediaCodecInfo.CodecProfileLevel.DolbyVisionProfileDvheSt)) {
+                            val dv = MediaFormat.createVideoFormat("video/dolby-vision", width, height).apply {
+                                setInteger(MediaFormat.KEY_PROFILE, dvProfile); setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                            }
+                            if (codecs.any { candidate -> !candidate.isEncoder && "video/dolby-vision" in candidate.supportedTypes &&
+                                (Build.VERSION.SDK_INT < 29 || candidate.isHardwareAccelerated) && runCatching {
+                                    val caps = candidate.getCapabilitiesForType("video/dolby-vision")
+                                    caps.profileLevels.any { it.profile == dvProfile } && caps.isFormatSupported(dv) &&
+                                        caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
+                                }.getOrDefault(false) }) dolby.add(number)
+                        }
+                        if (dolby.isNotEmpty()) ranges.addAll(listOf("DOVI","DOVIWithHDR10","DOVIWithHLG","DOVIWithSDR","DOVIWithHDR10Plus"))
+                    }
+                    if (ranges.isEmpty()) continue
+                    val key = "$codecName/$profile/$width/$height/$fps/$level/${ranges.joinToString()}/${dolby.joinToString()}"
                     if (seen.add(key) && result.length() < 32) result.put(JSONObject()
                         .put("codec", codecName).put("profile", profile).put("maximumWidth", width)
                         .put("maximumHeight", height).put("maximumFrameRate", fps)
                         .put("maximumLevel", level).put("bitDepth", if (profile == "main 10") 10 else 8)
-                        .put("maximumBitrate", maximumBitrate))
+                        .put("maximumBitrate", maximumBitrate).put("videoRangeTypes", JSONArray(ranges)).put("dolbyVisionProfiles", JSONArray(dolby)))
                     found = true
                     break
                 }

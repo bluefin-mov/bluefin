@@ -212,6 +212,40 @@ pub struct Snapshot {
     pub render_path: String,
 }
 
+// Probe the installed build once, off the renderer thread. Neither a codec
+// name nor the input channel count proves passthrough or HDMI support.
+pub(crate) fn decoders() -> Option<&'static std::collections::HashSet<String>> {
+    static CODECS: std::sync::OnceLock<Option<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    CODECS.get_or_init(|| {
+        let api = Api::load().ok()?;
+        // SAFETY: this private handle never loads media, opens a renderer or
+        // crosses threads. The loaded library outlives its destruction.
+        let handle = unsafe { (api.create)() };
+        if handle.is_null() {
+            return None;
+        }
+        let codecs = (|| {
+            for (key, value) in [("config", "no"), ("terminal", "no"),
+                ("load-scripts", "no"), ("vo", "null"), ("ao", "null")] {
+                api.option(handle, key, value).ok()?;
+            }
+            // SAFETY: the handle is live, configured and not initialized.
+            if unsafe { (api.initialize)(handle) } < 0 {
+                return None;
+            }
+            let entries: Vec<serde_json::Value> =
+                serde_json::from_str(&api.text(handle, "decoder-list")).ok()?;
+            let names: std::collections::HashSet<_> = entries.iter()
+                .filter_map(|v| v["codec"].as_str().map(str::to_owned)).collect();
+            (!names.is_empty()).then_some(names)
+        })();
+        // SAFETY: the private handle is no longer in use.
+        unsafe { (api.destroy)(handle) };
+        codecs
+    }).as_ref()
+}
+
 /// Preserve display aspect and bound both axes and total pixel allocation (4K SDR).
 pub fn render_size(width: f64, height: f64) -> Option<[usize; 2]> {
     if !width.is_finite() || !height.is_finite() || width < 1.0 || height < 1.0 {
@@ -236,6 +270,9 @@ pub(crate) struct GlTicket {
 }
 static GL_ENABLED: AtomicBool = AtomicBool::new(false);
 static GL_TICKETS: Mutex<Vec<std::sync::Weak<GlTicket>>> = Mutex::new(Vec::new());
+pub(crate) fn tone_maps_hdr() -> bool {
+    GL_ENABLED.load(Ordering::Acquire)
+}
 pub fn enable_gl(enabled: bool) {
     GL_ENABLED.store(enabled, Ordering::Release);
 }
@@ -345,6 +382,9 @@ impl Decoder {
                     // never play an audible frame before our first poll.
                     ("pause", if start_paused { "yes" } else { "no" }),
                     ("video-timing-offset", "0"),
+                    // Negotiate PCM layout with the active output. Retain the
+                    // system's stereo fallback if no route layout is known.
+                    ("audio-channels", "auto-safe"),
                     (
                         "hwdec",
                         if GL_ENABLED.load(Ordering::Acquire) {

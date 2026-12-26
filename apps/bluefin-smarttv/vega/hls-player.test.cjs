@@ -85,3 +85,12 @@ test('Vega provides VOD initial position before source loading and leaves live a
   }
   for(const startPosition of [-1,NaN,Infinity,604801])assert.throws(()=>fixture({startPosition}),/Invalid video start/);
 });
+
+test('Vega keeps measured automatic bitrate selection and bounded TV buffers',{skip:!supported},async()=>{
+  const f=fixture();await f.open();const c=f.player.config;
+  assert.equal(c.startLevel,-1);assert.equal(c.testBandwidth,true);
+  assert.equal(c.abrEwmaDefaultEstimate,1000000);
+  assert(c.abrBandWidthUpFactor<c.abrBandWidthFactor && c.abrBandWidthFactor<1);
+  assert.equal(c.maxBufferSize,32*1024*1024);assert.equal(c.maxMaxBufferLength,60);
+  await f.adaptive.destroy();
+});

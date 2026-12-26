@@ -824,7 +824,7 @@ struct PublicPlaybackProgress {
     func play(_ item: MediaItem, fromBeginning: Bool = false, startAtTicks: Int64? = nil,
               queueIndex: Int? = nil, videoOptions: VideoOptionSelection? = nil, publicSample: Bool = false,
               freeLibrary: FreeLibraryItem? = nil, freeAudioQueue: [FreeLibraryItem]? = nil,
-              freeAudioBook: FreeLibraryItem? = nil, fromGPUI: Bool = false, recovering: Bool = false) async {
+              freeAudioBook: FreeLibraryItem? = nil, fromGPUI: Bool = false, recovering: Bool = false, recoveryBitrate: Int? = nil) async {
         guard !startingPlayback, !signingOut else { return }
         startFailure = nil
         playbackNotice = nil
@@ -972,7 +972,11 @@ struct PublicPlaybackProgress {
                     // VOD seeks in the native item timeline. A served manifest's query
                     // string alone cannot prove that its media begins at that position.
                     fields["fullVideoTimeline"] = item.Type != "TvChannel"
-                    if recovering { fields["compatibilityPlayback"] = true }
+                    fields["adaptivePlayback"] = item.Type != "TvChannel"
+                    if recovering {
+                        fields["compatibilityPlayback"] = true
+                        if let recoveryBitrate { fields["recoveryBitrate"] = recoveryBitrate }
+                    }
                     if let path = meshRecovery.playbackNetworkClass {
                         fields["networkClass"] = path
                     }
@@ -1000,7 +1004,8 @@ struct PublicPlaybackProgress {
                             guard plan.source?.MediaStreams?.contains(where: { $0.Type == "Audio" }) == true else {
                                 throw BluefinError.message("Use compatibility playback for silent video.")
                             }
-                            let local = try await LocalVideoSession.open(candidate, start: ticks)
+                            let local = try await LocalVideoSession.open(candidate, start: ticks,
+                                audioIndex: plan.audioStreamIndex.flatMap { $0 >= 0 ? $0 : nil } ?? plan.source?.DefaultAudioStreamIndex)
                             remux = local
                             admittedAsset = AVURLAsset(url: local.url)
                         } else {
@@ -1028,7 +1033,9 @@ struct PublicPlaybackProgress {
                 guard accountGeneration == generation, playbackRevision == revision else { throw CancellationError() }
                 let controller = try PlaybackController(item: item, url: url, plan: plan, session: session,
                                                         nativeAsset: admittedAsset,
-                                                        limitedNetwork: fields["networkClass"] != nil && (videoOptions?.quality ?? .automatic) == .automatic)
+                                                        limitedNetwork: (fields["networkClass"] as? String == "constrained" ||
+                                                            (item.Type == "TvChannel" && fields["networkClass"] != nil))
+                                                            && (videoOptions?.quality ?? .automatic) == .automatic)
                 try pending.transfer()
                 controller.remux = remux
                 remux = nil
@@ -1050,7 +1057,8 @@ struct PublicPlaybackProgress {
                                       self.accountGeneration == generation, controller.roomControlID == nil else { return }
                                 var choice = controller.videoSelection
                                 choice.mediaSourceID = controller.selectedMediaSourceID
-                                await self.play(item, startAtTicks: ticks, videoOptions: choice, fromGPUI: fromGPUI, recovering: true)
+                                await self.play(item, startAtTicks: ticks, videoOptions: choice, fromGPUI: fromGPUI, recovering: true,
+                                                recoveryBitrate: controller.recoveryBitrate)
                                 if self.playback === controller {
                                     controller.recoveringVideo = false
                                     controller.failure = "The library could not resume this stream. Try a different quality."
