@@ -160,3 +160,24 @@ test('Sing is opt-in, preserves the song clock, and only accepts valid audio lev
   assert(!('leadVocal' in JSON.parse(calls.filter(c=>c.path.endsWith('/leases')).at(-1).body).playback));
   await s.stop();
 });
+
+test('Vega library video uses one full timeline and reports absolute resume progress',async()=>{
+  const {s,calls}=fixture();await s.connect('MC1-FIXTURE');
+  await s.acquire(id,'video',3625500000);
+  const plan=JSON.parse(calls.find(c=>c.path.endsWith('/leases')).body);
+  assert.equal(plan.playback.startTicks,0);
+  await s.report(364.5,true);
+  const progress=JSON.parse(calls.find(c=>c.path.endsWith('/Progress')).body);
+  assert.equal(progress.PositionTicks,3645000000);assert.equal(progress.IsPaused,true);
+  await s.stop();
+});
+test('Vega audio keeps its clipped song offset and live keeps its existing timeline contract',async()=>{
+  for(const [kind,live,start] of [['audio',false,30e7],['video',true,0]]){
+    const {s,calls}=fixture();await s.connect('MC1-FIXTURE');
+    await s.acquire(id,kind,start,{},live);await s.report(7,false);
+    const plan=JSON.parse(calls.find(c=>c.path.endsWith('/leases')).body);
+    assert.equal(plan.playback.startTicks,start);
+    assert.equal(JSON.parse(calls.find(c=>c.path.endsWith('/Progress')).body).PositionTicks,start+7e7);
+    await s.stop();
+  }
+});

@@ -90,6 +90,7 @@ function create({engine,account,element,ended,failed}){
       }
     }
     const player=owner.hls=new Hls({enableWorker:false,progressive:false,lowLatencyMode:false,loader:Loader,
+      startPosition:owner.startPosition===null?-1:owner.startPosition,
       maxBufferSize:SEGMENT,backBufferLength:30,maxBufferLength:30,maxMaxBufferLength:30});
     await new Promise((resolve,reject)=>{
       const timer=setTimeout(()=>reject(Error('The TV decoder did not finish preparation.')),30000);
@@ -103,7 +104,9 @@ function create({engine,account,element,ended,failed}){
         const transient=(status>=500 && status<600) || /LoadTimeOut$/i.test(data.details||'');
         try{
           if(prepared && !retried && transient && data.type==='networkError'){
-            retried=true;player.startLoad(element.currentTime);return;
+            retried=true;
+            if(player.latestLevelDetails?.live)player.startLoad();else player.startLoad(element.currentTime);
+            return;
           }
           if(prepared && !recovered && data.type==='mediaError'){
             recovered=true;player.recoverMediaError();return;
@@ -166,11 +169,12 @@ function create({engine,account,element,ended,failed}){
     await owner.pump;owner.wire?.free();if(owner.url)URL.revokeObjectURL(owner.url);
     for(const [event,handler]of owner.listeners)element.removeEventListener(event,handler);
   }
-  return {async play(path,kind,current){
+  return {async play(path,kind,current,startPosition=null){
+    if(startPosition!==null&&(kind!=='video'||!Number.isFinite(startPosition)||startPosition<0||startPosition>604800))throw Error('Invalid video start position.');
     await stop();const api=await engine(),captured=account.session;
     if(!captured||!current())throw Error('Playback was cancelled.');
     resource(path,path);
-    const owner={api,account:captured,root:new URL(path,ROOT).href,current,revision,closed:false,cancels:new Set(),listeners:[],reads:0};state=owner;
+    const owner={api,account:captured,startPosition,root:new URL(path,ROOT).href,current,revision,closed:false,cancels:new Set(),listeners:[],reads:0};state=owner;
     const done=()=>{if(live(owner))ended?.();},bad=()=>fault(owner,Error('This TV rejected the negotiated library stream.'));
     owner.listeners=[['ended',done],['error',bad]];for(const [event,handler]of owner.listeners)element.addEventListener(event,handler);
     try{if(kind==='video')await hls(owner);else await audio(owner);

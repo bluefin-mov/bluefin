@@ -919,7 +919,7 @@ test('library video tiles start the admitted player once and keep Details indepe
    return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
   }
  },{apply:request=>request.op==='lease'?{playback:{startTicks:request.startTicks}}:{},prepare:({context})=>{
-  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());active=true;plays.push({path,kind});},stop:async()=>{active=false;},active:()=>active,position:()=>({position:23,duration:60,paused:false})})};
+  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live,startPosition)=>{assert(live());active=true;plays.push({path,kind,startPosition});},stop:async()=>{active=false;},active:()=>active,position:()=>({position:23,duration:60,paused:false})})};
  }});
  await t.ui.resumeAccount();
  t.content.textContent='';t.ui.renderItems([movie],t.content);
@@ -931,7 +931,7 @@ test('library video tiles start the admitted player once and keep Details indepe
  assert.equal(leases.length,0);
  t.content.textContent='';t.ui.renderItems([movie],t.content);
  t.content.querySelector('.tile').onclick();await until(()=>plays.length===1);
- assert.equal(leases.length,1);assert.equal(leases[0].playback.startTicks,230000000);
+ assert.equal(leases.length,1);assert.equal(leases[0].playback.startTicks,0);assert.equal(plays[0].startPosition,23);
  assert.equal(plays[0].kind,'video');assert.equal(t.ui.state().current.Id,id);
  await t.ui.stop();
 });
@@ -960,11 +960,11 @@ for(const kind of ['Video','Trailer'])test('library '+kind+' artwork uses the ex
    return json({mediaUrl:'/Bluefin/TV/v1/media/'+grant+'/0',releaseUrl:'/Bluefin/TV/v1/leases/'+grant,playSessionId:'fixture-session'});
   }
  },{apply:request=>request.op==='lease'?{playback:{kind:request.kind,startTicks:request.startTicks}}:{},prepare:({context})=>{
-  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live)=>{assert(live());active=true;plays.push({path,kind});},stop:async()=>{active=false;},active:()=>active,position:()=>({position:12,duration:60,paused:false})})};
+  let active=false;context.BluefinTVAccountMedia={create:()=>({play:async(path,kind,live,startPosition)=>{assert(live());active=true;plays.push({path,kind,startPosition});},stop:async()=>{active=false;},active:()=>active,position:()=>({position:12,duration:60,paused:false})})};
  }});
  await t.ui.resumeAccount();t.content.textContent='';t.ui.renderItems([item],t.content);
  t.content.querySelector('.tile').onclick();await until(()=>plays.length===1);
- assert.equal(leases.length,1);assert.equal(leases[0].playback.kind,'video');assert.equal(leases[0].playback.startTicks,120000000);
+ assert.equal(leases.length,1);assert.equal(leases[0].playback.kind,'video');assert.equal(leases[0].playback.startTicks,0);assert.equal(plays[0].startPosition,12);
  assert.equal(plays[0].kind,'video');assert.equal(t.ui.state().current.Type,kind);await t.ui.stop();
 });
 

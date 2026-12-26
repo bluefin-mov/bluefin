@@ -370,6 +370,12 @@ impl Decoder {
                 ] {
                     api.option(handle, key, value)?;
                 }
+                // This handle opens one item. Give the demuxer the relative
+                // bookmark before loadfile so playback never starts at zero
+                // while waiting for a later FILE_LOADED event to issue a seek.
+                if position.is_finite() && position > 0.0 {
+                    api.option(handle, "start", &format!("{position:.6}"))?;
+                }
                 if hls {
                     api.option(handle, "demuxer-lavf-format", "hls")?;
                 }
@@ -541,7 +547,6 @@ impl Decoder {
             } else {
                 let _ = ready_tx.send(Ok(()));
             }
-            let mut initial_seek = Some(position);
             let mut reducing_center = false;
             let mut next_quality = Instant::now();
             while !end.load(Ordering::Acquire) {
@@ -628,12 +633,6 @@ impl Decoder {
                             ));
                         }
                     }
-                }
-                if shared.lock().unwrap().loaded
-                    && let Some(seconds) = initial_seek.take()
-                    && seconds > 0.0
-                {
-                    let _ = api.command(handle, &["seek", &seconds.to_string(), "absolute+exact"]);
                 }
                 // Synchronous client operations may stall. Never hold a mutex
                 // read by the UI/render owner across any of these calls.

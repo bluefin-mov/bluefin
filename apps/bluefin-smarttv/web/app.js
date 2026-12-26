@@ -803,6 +803,9 @@
       playbackOpener=opener;
       if(prepared)return prepared;
       const body=policy.apply({op:'lease',item:item.Id,kind:kind,startTicks:start||0});
+      // Library VOD keeps one absolute timeline. Select its first fragment
+      // locally, before the decoder loads, instead of clipping at the server.
+      if(kind==='video'&&item.Type!=='TvChannel')body.playback.startTicks=0;
       if(selection){body.playback.audioStreamIndex=selection.audio;body.playback.subtitleStreamIndex=selection.subtitle;}
       return request('/Bluefin/TV/v1/leases','POST',body);
     }).then(async function(result){
@@ -818,7 +821,7 @@
       accountMedia ||= window.BluefinTVAccountMedia.create({engine:window.BluefinTVDeviceEngine.load,account:accountClient,element:node('video'),
         ended:function(){guard(stop);},failed:function(error){guard(stop);showError(error);}});
       node('playingTitle').textContent=item.Name||'Now playing';node('now').hidden=false;document.body.classList.add('playing');
-      await accountMedia.play(path,kind,function(){return captured===accountClient.session&&own===playbackGeneration&&!document.hidden;});
+      await accountMedia.play(path,kind,function(){return captured===accountClient.session&&own===playbackGeneration&&!document.hidden;},kind==='video'&&item.Type!=='TvChannel'?(start||0)/1e7:null);
       showPlaybackControls();node('pause').focus();message('');return report('/Sessions/Playing');
     }).catch(async function(error){
       if(pending&&captured===accountClient.session)await request(grantURL(pending.releaseUrl,true),'DELETE').catch(()=>{});

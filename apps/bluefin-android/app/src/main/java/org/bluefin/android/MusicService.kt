@@ -409,13 +409,15 @@ class MusicService : MediaLibraryService() {
                     }
                     ensureActive()
                     check(core.account == owner && (!fromCar || !core.cleanupPending && !foregroundVideoReaders.isActive))
-                    player.setMediaItem(MediaItem.Builder().setUri(uri).setMediaId(java.util.UUID.randomUUID().toString())
-                        .setMediaMetadata(MediaMetadata.Builder().setTitle(item.name).build()).build())
+                    player.setMediaItem(MediaItem.Builder().setUri(uri).setMimeType(nativeStreamMimeType(plan))
+                        .setMediaId(java.util.UUID.randomUUID().toString())
+                        .setMediaMetadata(MediaMetadata.Builder().setTitle(item.name).build()).build(),
+                        VideoPlaybackPolicy.startPositionMs(item.ticks, plan?.optLong("startOffsetTicks") ?: 0))
                     singTrack = SingTrack(item.id.takeIf { !offline && owner != null && plan != null },
                         (plan?.optLong("startOffsetTicks") ?: 0L) / 10000,
                         if (!offline && plan != null) item.artworkSources else emptyList(),
                         plan?.optString("mediaSourceId")?.takeIf { it.isNotBlank() && it != "null" })
-                    player.seekTo((item.ticks - (plan?.optLong("startOffsetTicks") ?: 0)).coerceAtLeast(0) / 10000); player.prepare(); player.play()
+                    player.prepare(); player.play()
                     preparing = false
                     onUpdateNotification(session, true)
                     getSystemService(android.app.NotificationManager::class.java)?.cancel(PREPARING_NOTIFICATION)

@@ -120,12 +120,83 @@ struct PlaybackContext {
     jobs: Arc<PlaybackJobs>,
     operations: RequiredOperations,
 }
-/// The safe profile encodes each selected stream. Silent video does not need
-/// an audio-transcoding grant; pin ownership never supplies either permission.
+/// Keep the existing transcode authorization for fallback, and require
+/// remux permission for every request on a copy-capable lease.
 #[derive(Clone, Copy)]
 struct RequiredOperations {
     audio_transcoding: bool,
     video_transcoding: bool,
+    remuxing: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct StreamCopy {
+    video: bool,
+    audio: bool,
+}
+
+impl StreamCopy {
+    // A lease still points to the same constrained HLS route. Only suggest
+    // stream copy when the pinned input fits the TV profile. Unknown formats,
+    // mixes, burn-in and budget overruns retain the compatibility encoder.
+    fn for_tv(
+        source: &ferrofin_model::dto::MediaSourceInfo,
+        request: &bluefin_tv_playback::PlaybackOptions,
+        remuxing: bool,
+    ) -> Self {
+        use ferrofin_model::entities::MediaStreamType;
+        if !remuxing
+            || request.kind != MediaKind::Video
+            || request.lead_vocal.is_some()
+            || !source
+                .bitrate
+                .is_some_and(|n| n > 0 && n as u32 <= request.max_bitrate)
+        {
+            return Self::default();
+        }
+        let video = request.subtitle_stream_index.is_none()
+            && source.video_stream().is_some_and(|s| {
+                !s.is_external
+                    && !s.is_interlaced
+                    && s.video_range_type() == ferrofin_model::data::VideoRangeType::Sdr
+                    && s.codec
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("h264"))
+                    && matches!(s.width, Some(1..=1920))
+                    && matches!(s.height, Some(1..=1080))
+                    && s.level.is_some_and(|l| l > 0.0 && l <= 42.0)
+                    && matches!(
+                        s.profile.as_deref(),
+                        Some("High" | "Main" | "Baseline" | "Constrained Baseline")
+                    )
+                    && s.pixel_format.as_deref() == Some("yuv420p")
+                    && s.bit_depth.is_none_or(|depth| depth == 8)
+            });
+        // The planner can select a different default when no index was
+        // supplied. In that case all candidate tracks must be safe to copy.
+        let mut tracks = source
+            .media_streams
+            .iter()
+            .filter(|s| {
+                s.stream_type == MediaStreamType::Audio
+                    && request
+                        .audio_stream_index
+                        .is_none_or(|n| s.index == i32::from(n))
+            })
+            .peekable();
+        let audio = tracks.peek().is_some()
+            && tracks.all(|s| {
+                !s.is_external
+                    && matches!(s.channels, Some(1..=2))
+                    && s.codec
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case("aac"))
+                    && s.profile
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case("LC"))
+            });
+        Self { video, audio }
+    }
 }
 fn failure(error: crate::error::ApiError) -> Failure {
     use axum::response::IntoResponse;
@@ -351,7 +422,7 @@ impl Backend {
     }
 }
 impl PlaybackView {
-    async fn require_operations(&self, operations: RequiredOperations) -> Result<(), Failure> {
+    async fn require_operations(&self, operations: RequiredOperations) -> Result<bool, Failure> {
         let policy = self
             .state
             .media_sources
@@ -361,10 +432,11 @@ impl PlaybackView {
         if !policy.enable_media_playback
             || (operations.audio_transcoding && !policy.playback.audio_transcoding)
             || (operations.video_transcoding && !policy.playback.video_transcoding)
+            || (operations.remuxing && !policy.playback.remuxing)
         {
             return Err(StatusCode::FORBIDDEN);
         }
-        Ok(())
+        Ok(policy.playback.remuxing)
     }
     async fn plan(
         &self,
@@ -373,6 +445,7 @@ impl PlaybackView {
         item: Uuid,
         selected_id: &str,
         request: &LeaseRequest,
+        copy: StreamCopy,
     ) -> Result<Value, Failure> {
         // Server-owned formats are hints only; existing planner permissions still apply.
         let profile = json!({"Name":"Bluefin TV safe v1","MaxStreamingBitrate":request.playback.max_bitrate,
@@ -383,7 +456,7 @@ impl PlaybackView {
         let body = json!({"DeviceProfile":profile,"MediaSourceId":selected_id,"MaxStreamingBitrate":request.playback.max_bitrate,"MaxAudioChannels":2,
             "StartTimeTicks":request.playback.start_ticks,"AudioStreamIndex":request.playback.audio_stream_index,
             "SubtitleStreamIndex":request.playback.subtitle_stream_index,"EnableDirectPlay":false,"EnableDirectStream":false,
-            "EnableTranscoding":true,"AllowVideoStreamCopy":false,"AllowAudioStreamCopy":false,
+            "EnableTranscoding":true,"AllowVideoStreamCopy":copy.video,"AllowAudioStreamCopy":copy.audio,
             "AutoOpenLiveStream":false,"AlwaysBurnInSubtitleWhenTranscoding":true});
         let plan_request = self.request(
             transport,
@@ -536,15 +609,18 @@ impl PlaybackBackend for Backend {
             .get_stream_media_source(item, Some(&selected_id), None, None)
             .await
             .map_err(|error| failure(error.into()))?;
-        let operations = RequiredOperations {
+        let mut operations = RequiredOperations {
             audio_transcoding: captured.media_streams.iter().any(|stream| {
                 stream.stream_type == ferrofin_model::entities::MediaStreamType::Audio
             }),
             video_transcoding: request.playback.kind == MediaKind::Video,
+            remuxing: false,
         };
-        playback.require_operations(operations).await?;
+        let may_remux = playback.require_operations(operations).await?;
+        let copy = StreamCopy::for_tv(&captured, &request.playback, may_remux);
+        operations.remuxing = copy.video || copy.audio;
         let plan = playback
-            .plan(transport, auth.clone(), item, &selected_id, &request)
+            .plan(transport, auth.clone(), item, &selected_id, &request, copy)
             .await?;
         let play_session = plan["PlaySessionId"]
             .as_str()
@@ -571,6 +647,7 @@ impl PlaybackBackend for Backend {
             source["TranscodingUrl"].as_str().unwrap(),
             &request.item_id,
             &play_session,
+            copy,
         )?;
         let root_uri = format!("{root_uri}&deviceid={job_device}");
         let device = auth.device_id.clone().unwrap();
@@ -734,7 +811,12 @@ impl PlaybackBackend for Backend {
         let _ = session.jobs.stop().await;
     }
 }
-fn canonical_route(raw: &str, item: &str, session: &str) -> Result<String, Failure> {
+fn canonical_route(
+    raw: &str,
+    item: &str,
+    session: &str,
+    copy: StreamCopy,
+) -> Result<String, Failure> {
     if !raw.starts_with('/') || raw.starts_with("//") || raw.contains(['\\', '#']) {
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -766,12 +848,19 @@ fn canonical_route(raw: &str, item: &str, session: &str) -> Result<String, Failu
         ("enabletrickplay", "false"),
         ("enablesubtitlesinmanifest", "false"),
         ("enableadaptivebitratestreaming", "false"),
-        ("allowvideostreamcopy", "false"),
-        ("allowaudiostreamcopy", "false"),
         ("maxvideobitdepth", "8"),
         ("h264-rangetype", "SDR"),
     ] {
         fields.insert(key.into(), value.into());
+    }
+    // Never lift an explicit veto from PlaybackInfo (e.g. remote policy).
+    for (flag, allowed) in [
+        ("allowvideostreamcopy", copy.video),
+        ("allowaudiostreamcopy", copy.audio),
+    ] {
+        if !allowed || fields.get(flag).is_some_and(|v| v != "true") {
+            fields.insert(flag.into(), "false".into());
+        }
     }
     // StreamInfo emits lowercase controller names; the private router uses
     // their registered spelling and has no outer path-normalization layer.
@@ -825,23 +914,117 @@ pub fn register(
 mod tests {
     use super::*;
     #[test]
+    fn tv_copy_requires_pinned_compatible_streams_and_permission() {
+        use ferrofin_model::{
+            dto::MediaSourceInfo, entities::MediaStreamType, entities_media::MediaStream,
+        };
+        let mut source = MediaSourceInfo {
+            bitrate: Some(5_000_000),
+            media_streams: vec![
+                MediaStream {
+                    stream_type: MediaStreamType::Video,
+                    codec: Some("h264".into()),
+                    width: Some(1920),
+                    height: Some(1080),
+                    level: Some(41.0),
+                    profile: Some("High".into()),
+                    pixel_format: Some("yuv420p".into()),
+                    ..Default::default()
+                },
+                MediaStream {
+                    stream_type: MediaStreamType::Audio,
+                    index: 1,
+                    codec: Some("aac".into()),
+                    channels: Some(2),
+                    profile: Some("LC".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut request = bluefin_tv_playback::PlaybackOptions {
+            kind: MediaKind::Video,
+            max_bitrate: 8_000_000,
+            start_ticks: 0,
+            audio_stream_index: Some(1),
+            subtitle_stream_index: None,
+            lead_vocal: None,
+            media_source_id: None,
+        };
+        assert_eq!(
+            StreamCopy::for_tv(&source, &request, false),
+            StreamCopy::default()
+        );
+        assert_eq!(
+            StreamCopy::for_tv(&source, &request, true),
+            StreamCopy {
+                video: true,
+                audio: true
+            }
+        );
+        request.subtitle_stream_index = Some(2);
+        assert!(!StreamCopy::for_tv(&source, &request, true).video);
+        request.subtitle_stream_index = None;
+        source.media_streams[1].is_external = true;
+        assert_eq!(
+            StreamCopy::for_tv(&source, &request, true),
+            StreamCopy {
+                video: true,
+                audio: false
+            }
+        );
+        source.media_streams[0].bit_depth = Some(10);
+        assert_eq!(
+            StreamCopy::for_tv(&source, &request, true),
+            StreamCopy::default()
+        );
+        source.media_streams[0].bit_depth = Some(8);
+        source.bitrate = Some(10_000_000);
+        assert_eq!(
+            StreamCopy::for_tv(&source, &request, true),
+            StreamCopy::default()
+        );
+        source.bitrate = None;
+        assert_eq!(
+            StreamCopy::for_tv(&source, &request, true),
+            StreamCopy::default()
+        );
+    }
+
+    #[test]
     fn planner_urls_are_local_fixed_and_credential_free() {
         let item = "00000000000000000000000000000001";
         let session = "00000000000000000000000000000002";
         let uri = format!(
             "/Videos/{item}/master.m3u8?ApiKey=secret&PlaySessionId={session}&VideoCodec=h264%2Caac"
         );
-        let clean = canonical_route(&uri, item, session).unwrap();
+        let clean = canonical_route(&uri, item, session, StreamCopy::default()).unwrap();
         assert!(!clean.contains("secret"));
         assert!(!clean.contains("ApiKey"));
         assert!(clean.contains("videocodec=h264,aac"));
+        assert!(clean.contains("allowvideostreamcopy=false"));
+        let permitted = StreamCopy {
+            video: true,
+            audio: false,
+        };
+        let remux = canonical_route(&uri, item, session, permitted).unwrap();
+        assert!(!remux.contains("allowvideostreamcopy=false"));
+        assert!(remux.contains("allowaudiostreamcopy=false"));
+        let forced = canonical_route(
+            &format!("{uri}&AllowVideoStreamCopy=false"),
+            item,
+            session,
+            permitted,
+        )
+        .unwrap();
+        assert!(forced.contains("allowvideostreamcopy=false"));
         for path in [
             "https://example.com/stream",
             "//example.com/stream",
             "/Videos/%2e%2e/stream",
             "/Videos/../stream",
         ] {
-            assert!(canonical_route(path, item, session).is_err());
+            assert!(canonical_route(path, item, session, StreamCopy::default()).is_err());
         }
     }
 }
@@ -1284,6 +1467,7 @@ mod permission_router_tests {
                     operations: RequiredOperations {
                         audio_transcoding: true,
                         video_transcoding: false,
+                        remuxing: false,
                     },
                     client: self.0.state.client_address_of(t.extensions(), t.headers()),
                     mesh_endpoint: t
@@ -1449,6 +1633,7 @@ mod permission_router_tests {
             path,
             body,
             &super::super::bluefin_mesh_accounts::MeshAuthorization {
+                library_user: Uuid::nil(),
                 token: token.into(),
                 device_id: (*device).into(),
                 viewer: None,

@@ -145,14 +145,16 @@ export class Session {
     if (typeof path !== 'string' || !new RegExp(release ? `^/Bluefin/TV/v1/leases/${grant}$` : `^/Bluefin/TV/v1/media/${grant}/[0-9]+$`).test(path)) throw Error('Invalid grant route.');
     return path;
   }
-  async acquire(id, kind, startTicks = 0, tracks = {}) {
+  async acquire(id, kind, startTicks = 0, tracks = {}, live = false) {
     if(!this.#playback)throw Error(this.#playbackReason);
     if (!this.#token || !/^[a-f0-9]{32}$/i.test(id) || !['audio','video'].includes(kind) || !Number.isSafeInteger(startTicks) || startTicks < 0 || startTicks > 6048000000000) throw Error('Invalid playback request.');
+    if(typeof live!=='boolean')throw Error('Invalid playback timeline.');
+    const offset=kind==='video'&&!live?0:startTicks;
     if(tracks.leadVocal!==undefined&&(kind!=='audio'||!Number.isInteger(tracks.leadVocal)||tracks.leadVocal<0||tracks.leadVocal>100||tracks.audio!=null||tracks.subtitle!=null))throw Error('Invalid lead vocal level.');
     const stopped = this.stop(), epoch = this.#epoch;
     await stopped; if (epoch !== this.#epoch) throw Error('Playback cancelled.');
     for (const index of [tracks.audio,tracks.subtitle]) if (index != null && (!Number.isSafeInteger(index) || index < 0 || index > 1024)) throw Error('Invalid track');
-    const lease = await this.request('/Bluefin/TV/v1/leases', 'POST', {version:1,itemId:id,playback:{kind,maxBitrate:8000000,startTicks,leadVocal:tracks.leadVocal,audioStreamIndex:tracks.audio ?? null,subtitleStreamIndex:tracks.subtitle ?? null}});
+    const lease = await this.request('/Bluefin/TV/v1/leases', 'POST', {version:1,itemId:id,playback:{kind,maxBitrate:8000000,startTicks:offset,leadVocal:tracks.leadVocal,audioStreamIndex:tracks.audio ?? null,subtitleStreamIndex:tracks.subtitle ?? null}});
     // Retain a valid release route even when another response field is invalid.
     this.route(lease.releaseUrl, true);
     try {
@@ -161,7 +163,7 @@ export class Session {
       const media=await this.account.media(url,kind);
       if(epoch!==this.#epoch||!this.#token)throw Error('Playback cancelled.');
       if(typeof media?.url!=='string'||!/^http:\/\/127\.0\.0\.1:[0-9]+\/[a-f0-9]{64}\/Bluefin\/TV\/v1\/media\/[a-f0-9]{64}\/[0-9]+$/.test(media.url))throw Error('Invalid native PQ media bridge.');
-      this.#lease = {...lease, itemId:id, startTicks}; return media.url;
+      this.#lease = {...lease, itemId:id, startTicks:offset}; return media.url;
     } catch (e) { await this.request(lease.releaseUrl, 'DELETE').catch(() => {}); throw e; }
   }
   async report(position, paused, stopped = false) {

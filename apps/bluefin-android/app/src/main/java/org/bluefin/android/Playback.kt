@@ -14,25 +14,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.media3.common.AudioAttributes
-import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -46,10 +41,11 @@ import org.json.JSONObject
 
 /** Observations only. Decoder presence does not prove an individual stream is playable. */
 fun decoderObservations(): JSONObject {
-    val types = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-        .filter { !it.isEncoder }.flatMap { it.supportedTypes.toList() }.distinct().sorted() }.getOrDefault(emptyList())
+    val codecs = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrDefault(emptyArray())
+    val types = codecs.filter { !it.isEncoder }.flatMap { it.supportedTypes.toList() }.distinct().sorted()
     return JSONObject().put("schemaVersion", 1).put("decoderMimeTypes", JSONArray(types))
         .put("nativeProbeSupported", false).put("hdrQualified", false).put("passthroughQualified", false)
+        .put("videoProfiles", runCatching { videoDecoderProfiles(codecs) }.getOrElse { JSONArray() })
 }
 
 @OptIn(UnstableApi::class)
@@ -76,15 +72,8 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
 
     val library = !preview && !offline && !publicLive && freeLibrary == null && owner != null
     val guide = remember(item.id,owner) { PlayerGuide() }
-    val player = remember(item.id) {
-        ExoPlayer.Builder(context)
-            .setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(15_000, 45_000, 800, 2_500).build())
-            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(context)))
-            .build().apply {
-                setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(if (item.audio) C.AUDIO_CONTENT_TYPE_MUSIC else C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
-                setHandleAudioBecomingNoisy(true)
-            }
-    }
+    val player = remember(item.id) { nativeVideoPlayer(context, item.audio) }
+    var firstFrame by remember(player) { mutableStateOf(false) }
     val session = remember(player) { MediaSession.Builder(context, player).build() }
     var position by remember(player) { mutableStateOf(0L) }
     val finished = remember(player) { CompletableDeferred<Unit>() }
@@ -116,6 +105,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
         val lease = foregroundVideoReaders.register { requestExit() }
         readerLease = lease
         val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() { firstFrame = true }
             override fun onPlayerError(error: PlaybackException) {
                 stopReader()
                 failed.complete(error)
@@ -148,6 +138,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
         val lease = readerLease
         var plan: JSONObject? = null
         var startAttempted = false
+        var reportJob: Job? = null
         var showError = false
         fun checkAdmission() {
             if (exit || disposed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || model.core.account != owner ||
@@ -211,7 +202,8 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 // Retrieve any native resource IDs even if the screen is dismissed during a bounded JNI call.
                 withContext(NonCancellable) {
                     plan = model.core.callOwned(owner, "playback", JSONObject().put("itemId", item.id).put("startTicks", item.ticks)
-                        .put("mediaType", if (item.audio) "Audio" else "Video").put("androidCapabilities", decoderObservations())
+                        .put("mediaType", if (item.audio) "Audio" else "Video")
+                        .put("fullVideoTimeline", item.type != "TvChannel").put("androidCapabilities", decoderObservations())
                         .apply { model.irohConfig()?.let { put("iroh", it) } })
                 }
                 currentCoroutineContext().ensureActive()
@@ -221,19 +213,17 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 check(uri.scheme == "http" && uri.host == "127.0.0.1" && uri.userInfo == null && uri.fragment == null) { "Native core did not return its loopback stream proxy" }
                 check(p.optJSONObject("headers")?.length() in listOf(null, 0)) { "Unexpected player credentials" }
                 check(!p.optBoolean("nativeProbeRequired")) { "This stream needs an unqualified native asset probe" }
-                player.setMediaItem(MediaItem.fromUri(uri))
-                player.seekTo(((item.ticks - p.optLong("startOffsetTicks")).coerceAtLeast(0)) / 10000)
+                // Admit the saved position before the first load. This avoids
+                // opening the beginning and then flushing it to seek elsewhere.
+                player.setMediaItem(MediaItem.Builder().setUri(uri).setMimeType(nativeStreamMimeType(p)).build(),
+                    VideoPlaybackPolicy.startPositionMs(item.ticks, p.optLong("startOffsetTicks")))
                 player.prepare(); player.play()
-                // A failed response can still mean the server accepted the start report.
-                startAttempted = true
-                model.core.callOwned(owner, "started", fields())
-                currentCoroutineContext().ensureActive()
-                checkAdmission()
                 status = p.optString("playMethod", "Playing")
                 guide.plan = p
             }
-            var stalledAt = 0L
-            var retry = false
+            val watchdog = VideoPlaybackWatchdog()
+            var startConfirmed = false
+            var lastStartAttempt = 0L
             var lastProgress = android.os.SystemClock.elapsedRealtime()
             while (!exit) {
                 val completed = withTimeoutOrNull(400) {
@@ -246,21 +236,38 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                     checkAdmission()
                     val now = android.os.SystemClock.elapsedRealtime()
                     val current = player.currentPosition.coerceAtLeast(0)
-                    if (current != position || !player.playWhenReady || player.playbackState != Player.STATE_BUFFERING) {
-                        stalledAt = 0L
-                    } else if (stalledAt == 0L) stalledAt = now
-                    else if (now - stalledAt >= 12_000) {
-                        check(!retry) { "The stream isn’t responding. Check the connection and try again." }
-                        retry = true
-                        stalledAt = now
-                        player.stop()
-                        player.seekTo(current)
-                        player.prepare()
+                    when (watchdog.poll(now, player.playWhenReady,
+                        player.playbackState == Player.STATE_BUFFERING, current, player.bufferedPosition)) {
+                        VideoPlaybackWatchdog.Action.WAIT -> Unit
+                        VideoPlaybackWatchdog.Action.FAIL -> error("The stream isn’t responding. Check the connection and try again.")
+                        VideoPlaybackWatchdog.Action.RETRY -> {
+                            // Keep the chosen source, quality and last visible
+                            // frame while Media3 reconnects the same stream.
+                            val media = player.currentMediaItem ?: error("The stream was closed.")
+                            player.stop()
+                            player.setMediaItem(media, current)
+                            player.prepare()
+                            player.play()
+                        }
                     }
                     position = current
-                    if (library && now - lastProgress >= 10_000) {
+                    if (library && firstFrame && player.isPlaying && !startConfirmed && reportJob?.isActive != true &&
+                        (!startAttempted || now - lastStartAttempt >= 10_000)) {
+                        // A server failure must not interrupt native playback.
+                        // Record a start only once a frame is actually playing.
+                        startAttempted = true
+                        lastStartAttempt = now
+                        val snapshot = fields().put("isPaused", false)
+                        reportJob = launch {
+                            startConfirmed = runCatching {
+                                model.core.callOwned(owner, "started", snapshot)
+                            }.isSuccess
+                        }
+                    }
+                    if (library && startConfirmed && reportJob?.isActive != true && now - lastProgress >= 10_000) {
                         lastProgress = now
-                        runCatching { model.core.callOwned(owner, "progress", fields().put("isPaused", !player.isPlaying)) }
+                        val snapshot = fields().put("isPaused", !player.isPlaying)
+                        reportJob = launch { runCatching { model.core.callOwned(owner, "progress", snapshot) } }
                     }
                 }
             }
@@ -275,6 +282,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             try {
                 stopReader()
                 withContext(NonCancellable) {
+                    reportJob?.join()
                     if (plan != null) {
                         if (startAttempted) runCatching { model.core.callOwned(owner, "stopped", fields()) }
                         val release = runCatching { model.core.callOwned(owner, "releasePlayback", fields()) }
@@ -313,6 +321,8 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                     useController = true
                     controllerShowTimeoutMs = 4500
                     controllerHideOnTouch = true
+                    setKeepContentOnPlayerReset(true)
+                    setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
                     setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { guide.showing = it == android.view.View.VISIBLE })
                     requestFocus()
                 }
@@ -326,6 +336,10 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 it.applyBluefinPlayerColors()
             }
         )
+        if (!firstFrame && !closing && !exit && !failed.isCompleted && (library || freeLibrary != null)) {
+            ItemArtwork(item, model, Modifier.fillMaxSize())
+            CircularProgressIndicator(Modifier.align(Alignment.Center))
+        }
         if (guide.showing || closing || failed.isCompleted || player.mediaItemCount == 0) {
             Column(Modifier.align(Alignment.TopStart).fillMaxWidth().background(Color.Black.copy(alpha=0.64f)).padding(14.dp)) {
                 Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(12.dp)) {
