@@ -78,6 +78,8 @@ globalThis.bluefinWatchDecoder = watchDecoder
 globalThis.bluefinStartStream = startStream
 globalThis.bluefinStopStream = stopStream
 
+// Remember only the fixed destination while the normal passkey gate runs.
+globalThis.bluefinOpenGames = location.hash === '#games'
 let invitation = ''
 if (location.hash.startsWith('#bluefin-connect=')) {
   invitation = location.hash.slice('#bluefin-connect='.length)

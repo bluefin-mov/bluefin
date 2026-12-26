@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<title>Game night · Bluefin</title>
+<style>
+@font-face{font-family:Inter;src:url(/assets/BUILD_ID/inter-latin.woff2)}
+*{box-sizing:border-box}
+body{background:linear-gradient(155deg,#12354b,#061321);color:#f3f8ff;margin:0;min-height:100dvh;display:grid;place-items:center;font:17px/1.45 Inter,system-ui,sans-serif}
+main{padding: max(18px,env(safe-area-inset-top)) 18px max(18px,env(safe-area-inset-bottom));width:min(100%,480px);text-align:center}
+header{color:#85f2cc;letter-spacing:.08em;font-size:.8rem;font-weight:650}
+h1{font-size:1.8rem;line-height:1.2;margin:16px 0 4px}
+p{margin:10px 0 20px;color:#c1d7e8}
+button{cursor:pointer;touch-action:manipulation;min-height:52px;font:inherit;font-weight:650;border:0;border-radius:24px;padding:.6rem 1.25rem;background:#85f2cc;color:#071828}
+button:disabled{cursor:default;opacity:.6}
+#leave{margin-top:20px;color:white;background:#203c53}
+#keys{display:grid;gap:10px;grid-template-columns:repeat(2,1fr)}
+#keys button{min-height:16dvh;border-radius:16px;color:white;background:#213f59;font-size:2rem}
+#keys button[aria-pressed=true],#keys button:active{background:#85f2cc;color:#071828}
+#keys.hex{grid-template-columns:repeat(4,1fr)}
+#keys.hex button{min-height:8dvh;font-size:1.2rem;padding:.4rem}
+canvas{width:100%;image-rendering:pixelated;background:#07111e;margin-bottom:12px}
+@media(orientation:landscape) and (max-height:540px){main{width:min(100%,800px)}main.play{display:grid;gap:4px 12px;grid-template-columns:1fr 1fr;align-items:center}main.play header,main.play h1{display:none}#keys{grid-column:2;grid-row:1/span 4}}
+</style>
+<main>
+<header>BLUEFIN &nbsp; / &nbsp; GAME NIGHT</header>
+<h1>Join this game</h1>
+<p id="status" role="status">Only join someone you trust. This connects to their game over Bluefin Connect. No library access or account needed.</p>
+<canvas width="64" height="32" aria-label="Remote game screen" hidden></canvas>
+<button id="choose" hidden>Choose a .ch8 game</button>
+<input type="file" accept=".ch8" hidden>
+<div id="keys"></div>
+<button id="join">Join game</button>
+<button id="leave" hidden>Leave game</button>
+</main>
+<script type="module" src="/assets/BUILD_ID/play.js"></script>
+</html>

@@ -17,6 +17,8 @@ pub struct Preferences {
     pub removed: BTreeSet<String>,
     pub custom_sources: Vec<serde_json::Value>,
     pub tab_order: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpui_puzzles: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gpui_shelves: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -51,6 +53,7 @@ impl Default for Preferences {
             removed: BTreeSet::new(),
             custom_sources: Vec::new(),
             tab_order: vec![],
+            gpui_puzzles: None,
             gpui_shelves: vec![],
             gpui_tv_tools: vec![],
             gpui_top_bar: None,

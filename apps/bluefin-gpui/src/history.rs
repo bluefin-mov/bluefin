@@ -14,6 +14,7 @@ struct Route {
     title: Option<String>,
     reader: bool,
     player: bool,
+    game: bool,
     room: bool,
     settings: &'static str,
 }
@@ -28,6 +29,7 @@ impl Route {
             title: app.detail.as_ref().map(|t| t.id.clone()),
             reader: app.reader.is_some(),
             player: app.player.is_some(),
+            game: app.games.active(),
             room: app.room_separate(),
             settings: if app.shelf == Shelf::Settings {
                 app.settings.title()
@@ -148,6 +150,7 @@ impl Bluefin {
         let Some(index) = self.trail.pending.take() else {
             if self.data_pending
                 || self.trail.entries.is_empty()
+                || self.trail.entries[self.trail.at].route.game != self.games.active()
                 || self.trail.entries[self.trail.at].route.player != self.player.is_some()
                 || self.trail.entries[self.trail.at].route.room != self.room_separate()
             {
@@ -173,6 +176,7 @@ impl Bluefin {
         self.searching = false;
         self.marked = None;
         w.stop_touch_momentum();
+        if !target.game { self.games.leave(); }
         if !target.room {
             self.room.gallery = None;
         }

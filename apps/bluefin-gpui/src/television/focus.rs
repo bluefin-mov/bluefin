@@ -211,6 +211,7 @@ impl Map {
                 _ if page.detail.is_some() => {
                     label(c) == "feature-start" || index(c, "catalog-action") == Some(0)
                 }
+                Shelf::Games => index(c, "game") == Some(selected),
                 Shelf::More => index(c, "open-section") == Some(selected),
                 Shelf::Settings => index(c, "setting") == Some(selected),
                 Shelf::Search => label(c) == "search-field",
@@ -468,7 +469,7 @@ impl Bluefin {
                 .unwrap_or_else(|| nav.current(self.shelf))
                 .min(nav.entries.len() - 1)
         });
-        let reading = self.reader.is_some();
+        let reading = self.reader.is_some() || self.games.active();
         let playing = self.player.is_some();
         let mut background = None;
         if !reading && !playing && slot.is_none() {
@@ -529,7 +530,7 @@ impl Bluefin {
     }
 
     fn track_control(&mut self, c: &TvControl) {
-        if let Some(i) = ["title", "setting", "destination", "guide-channel"]
+        if let Some(i) = ["title", "setting", "destination", "guide-channel", "game"]
             .into_iter()
             .find_map(|key| index(c, key))
         {
@@ -557,7 +558,8 @@ impl Bluefin {
         if self.in_menu || !matches!(key, "up" | "down") {
             self.tv_focus.0.borrow_mut().cadence = Default::default();
         }
-        if self.reader.is_some() || self.player.is_some() || self.searching {
+        if self.reader.is_some() || self.player.is_some() || self.searching
+            || self.games.active() {
             return Dispatch::Key;
         }
         if self.move_shelf_key(key, cx) {
@@ -785,7 +787,9 @@ impl Focus {
 
     pub(super) fn description(&self, ui: &Bluefin) -> String {
         let map = self.0.borrow();
-        let kind = if ui.player.is_some() {
+        let kind = if ui.games.active() {
+            ui.games.control_description()
+        } else if ui.player.is_some() {
             "player".into()
         } else if let Some(reader) = &ui.reader {
             reader.focus_description().into()

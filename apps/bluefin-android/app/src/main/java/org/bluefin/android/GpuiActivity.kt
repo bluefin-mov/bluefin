@@ -9,6 +9,8 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.OpenableColumns
+import android.webkit.ValueCallback
 import android.view.KeyEvent
 import android.view.View
 import android.webkit.CookieManager
@@ -63,6 +65,27 @@ class GpuiActivity : ComponentActivity() {
     private var youtube: ComposeView? = null
     private val reads = mutableMapOf<String, kotlinx.coroutines.Job>()
     private var highlights: kotlinx.coroutines.Job? = null
+    private var gameFiles: ValueCallback<Array<Uri>>? = null
+    private val pickGames = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val callback = gameFiles ?: return@registerForActivityResult
+        lifecycleScope.launch {
+            val files = withContext(Dispatchers.IO) {
+                uris.take(64).filter { uri ->
+                    if (uri.scheme != "content") return@filter false
+                    try {
+                        val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+                        contentResolver.query(uri, columns, null, null, null)?.use { c ->
+                            c.moveToFirst() && !c.isNull(1) && gpuiGameFile(c.getString(0), c.getLong(1))
+                        } == true
+                    } catch (_: RuntimeException) { false }
+                }
+            }
+            if (gameFiles === callback) {
+                gameFiles = null
+                callback.onReceiveValue(if (web?.url == policy.entry && files.isNotEmpty()) files.toTypedArray() else null)
+            }
+        }
+    }
     private val connect = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         connecting = false
         // A signed-in library or explicit Sources request needs the native
@@ -135,6 +158,7 @@ class GpuiActivity : ComponentActivity() {
                                     unavailable()
                                     return@evaluateJavascript
                                 }
+                                view.evaluateJavascript("window.bluefinNativeButtons = true", null)
                                 ready = true
                                 focusInput()
                             }
@@ -316,6 +340,22 @@ class GpuiActivity : ComponentActivity() {
             }
         }
         view.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                // Accept only the game picker of this session's local document.
+                // Never retain URI permissions or enable general file URL access.
+                if (view !== web || !ready || view.url != policy.entry || gameFiles != null ||
+                    params.mode != FileChooserParams.MODE_OPEN_MULTIPLE || params.isCaptureEnabled) return false
+                gameFiles = callback
+                try {
+                    pickGames.launch(arrayOf("*/*"))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    gameFiles = null
+                    callback.onReceiveValue(null)
+                    message("No file picker available")
+                }
+                return true
+            }
+
             override fun onShowCustomView(view: View, callback: CustomViewCallback) {
                 if (fullscreen != null || isFinishing || web == null) { callback.onCustomViewHidden(); return }
                 fullscreen = view
@@ -393,10 +433,14 @@ class GpuiActivity : ComponentActivity() {
         if (youtube != null) { closeYouTube(); return }
         if (fullscreen != null) { hideFullscreen(); return }
         val now = SystemClock.elapsedRealtime()
-        if (!ready || now < exitUntil) { finish(); return }
-        exitUntil = now + 2500
-        web?.evaluateJavascript(ESCAPE, null)
-        message("Press Back again for Android features")
+        val view = web
+        if (!ready || view == null || now < exitUntil) { finish(); return }
+        view.evaluateJavascript(ESCAPE) { game ->
+            if (web === view && !isFinishing && game != "true") {
+                exitUntil = now + 2500
+                message("Press Back again for Android features")
+            }
+        }
     }
 
     override fun onStart() {
@@ -438,6 +482,8 @@ class GpuiActivity : ComponentActivity() {
     private fun destroyWebView() {
         val view = web ?: return
         web = null
+        gameFiles?.onReceiveValue(null)
+        gameFiles = null
         closeYouTube()
         reads.values.toList().forEach { it.cancel() }
         reads.clear()
@@ -469,9 +515,11 @@ class GpuiActivity : ComponentActivity() {
           return document.querySelector('body > canvas') && document.querySelector('body > textarea') ? 1 : 0
         })()"""
         const val ESCAPE = """(() => {
+          const game = window.bluefinPlayingGame === true
           const input = document.querySelector('textarea')
           for (const type of ['keydown','keyup'])
             input?.dispatchEvent(new KeyboardEvent(type, {key:'Escape',code:'Escape',bubbles:true,cancelable:true}))
+          return game
         })()"""
     }
 }
@@ -498,8 +546,12 @@ private fun workerScript(assets: AssetManager): WebResourceResponse = try {
     ), assets.open("gpui/media-worker.js"))
 } catch (_: IOException) { denied() }
 
+internal fun gpuiGameFile(name: String?, size: Long) =
+    name != null && name.length in 5..255 && name.endsWith(".ch8", ignoreCase = true) && size in 2L..3584L
+
 internal fun gpuiRemoteKey(key: Int): Int? = when (key) {
     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A -> KeyEvent.KEYCODE_ENTER
+    KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_START -> KeyEvent.KEYCODE_ESCAPE
     KeyEvent.KEYCODE_MENU -> KeyEvent.KEYCODE_TAB
     KeyEvent.KEYCODE_SEARCH -> KeyEvent.KEYCODE_SLASH
     KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_UP,

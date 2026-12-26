@@ -35,6 +35,10 @@ import WebKit
     func testOnlyDisplayAndPublicPreferencesSurviveReopening() async throws {
         XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.navigation.v1", #"["Music","Home"]"#))
         XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.sports.v1", "[]"))
+        XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.puzzles.v1", "[null,37]"))
+        XCTAssertTrue(GPUIWebSession.validated("bluefin.gpui.puzzles.v1", "[[543,5,[1,2,2,0,0,0,0,0,0,0,0,0,0,0,0,0]],37]"))
+        XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.puzzles.v1", #"["game.ch8",37]"#))
+        XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.puzzles.v1", "[[1,0,[9]],2]"))
         XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.navigation.v1", #"["https://example.com"]"#))
         XCTAssertFalse(GPUIWebSession.validated("bluefin.gpui.topBar", "yes"))
         for mode in ["auto", "on", "off"] {

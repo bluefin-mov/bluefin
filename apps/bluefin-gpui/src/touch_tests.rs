@@ -1199,3 +1199,57 @@ fn home_library_runtime() {
         })
         .unwrap();
 }
+
+#[test]
+fn games_take_input_restore_progress_and_release_focus() {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |r, _, _| r.browse(Shelf::Games))
+        .unwrap();
+    p.draw();
+    p.tap(133., 156.);
+    assert_eq!(p.read(|r| r.games.turns()), Some(0));
+    p.tap(152., 390.);
+    assert_eq!(p.read(|r| r.games.turns()), Some(1));
+    dispatch(&mut p, "right");
+    dispatch(&mut p, "enter");
+    assert_eq!(p.read(|r| r.games.turns()), Some(2));
+    dispatch(&mut p, "escape");
+    dispatch(&mut p, "escape");
+    assert!(!p.read(|r| r.games.active()));
+    dispatch(&mut p, "enter");
+    assert_eq!(p.read(|r| r.games.turns()), Some(2));
+    dispatch(&mut p, "escape");
+    dispatch(&mut p, "down");
+    dispatch(&mut p, "enter");
+    assert_eq!(p.read(|r| r.games.turns()), Some(0));
+    dispatch(&mut p, "escape");
+    dispatch(&mut p, "escape");
+    dispatch(&mut p, "left");
+    assert!(p.read(|r| r.in_menu));
+}
+#[test]
+fn games_tv_remote_opens_all_four_without_media_search() {
+    let mut p = Phone::at(1280., 720.);
+    p.window
+        .update(&mut p.app, |r, _, _| {
+            r.television = true;
+            r.browse(Shelf::Search);
+            assert!(!search::FACETS.iter().any(|(_, label)| *label == "Games"));
+            r.query = "Lightwell".into();
+            assert!(!r.results().iter().any(|g| g.shelf == Shelf::Games));
+            r.browse(Shelf::Games);
+            r.in_menu = false;
+        })
+        .unwrap();
+    for i in 0..4 {
+        assert_eq!(p.read(|r| r.selected), i);
+        dispatch(&mut p, "enter");
+        assert!(p.read(|r| r.games.active()));
+        for key in ["right", "enter", "escape", "escape"] {
+            dispatch(&mut p, key)
+        }
+        assert!(!p.read(|r| r.games.active()));
+        dispatch(&mut p, "down");
+    }
+}

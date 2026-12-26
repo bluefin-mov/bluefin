@@ -199,6 +199,7 @@ private struct GPUIWebView: UIViewRepresentable {
     private let onNative: () -> Void
     private var roomObservation: AnyCancellable?
     private var modeObservation: AnyCancellable?
+    private var gameDisplayObservation: AnyCancellable?
     private var outputObservation: NSKeyValueObservation?
     private var startup: Task<Void, Never>?
 
@@ -215,7 +216,7 @@ private struct GPUIWebView: UIViewRepresentable {
 
     // The web view gets a fresh origin for each account. Persist only device
     // layout and public channel/league choices. Never snapshot browser storage.
-    static let preferenceKeys = ["bluefin.gpui.navigation.v1", "bluefin.gpui.shelves.v1", "bluefin.gpui.sports.v1", "bluefin.gpui.shows",
+    static let preferenceKeys = ["bluefin.gpui.puzzles.v1", "bluefin.gpui.navigation.v1", "bluefin.gpui.shelves.v1", "bluefin.gpui.sports.v1", "bluefin.gpui.shows",
                                  "bluefin.gpui.favoriteChannels", "bluefin.gpui.captions.v1", "bluefin.gpui.topBar", "bluefin.gpui.glass", "bluefin.gpui.rooms", "bluefin.gpui.skipHolidays",
                                  "bluefin.freeLibraries.v1", "bluefin.freeTV.enabled"]
     private static let preferencePrefix = "bluefin.sharedUI."
@@ -223,6 +224,8 @@ private struct GPUIWebView: UIViewRepresentable {
     static func validated(_ key: String, _ raw: String) -> Bool {
         guard preferenceKeys.contains(key), raw.utf8.count <= 12_288 else { return false }
         switch key {
+        case "bluefin.gpui.puzzles.v1":
+            return raw.utf8.count <= 256 && raw.range(of: #"^\[(?:null|\[\d{1,10},\d{1,10},\[[0-3](?:,[0-3]){15}\]\]),\d{1,10}\]\z"#, options: .regularExpression) != nil
         case "bluefin.gpui.rooms": return ["auto", "on", "off"].contains(raw)
         case "bluefin.gpui.captions.v1": return raw == "on" || raw == "off"
         case "bluefin.gpui.shows":
@@ -340,6 +343,7 @@ private struct GPUIWebView: UIViewRepresentable {
         active = false
         roomObservation = nil
         modeObservation = nil
+        gameDisplayObservation = nil
         outputObservation = nil
         library?.close()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "bluefinPage", contentWorld: .page)
@@ -474,6 +478,16 @@ private struct GPUIWebView: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard active, webView.url == entry else { return }
+        // iOS reports capture (including mirroring) without identifying the
+        // receiver. Don't infer AirPlay video from an audio route.
+        gameDisplayObservation = NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)
+            .map { _ in () }.prepend(()).sink { [weak self, weak webView] _ in
+                Task { @MainActor [weak self, weak webView] in
+                    guard let self, self.active, let webView, webView.url == self.entry else { return }
+                    let shared = webView.window?.windowScene?.screen.isCaptured ?? UIScreen.main.isCaptured
+                    webView.evaluateJavaScript("window.bluefinScreenShared = \(shared)")
+                }
+            }
         modeObservation = NotificationCenter.default.publisher(for: Notification.Name("BluefinPlayerRoomModeChanged"))
             .sink { [weak self, weak webView] notification in
                 guard let self, let webView, webView.url == self.entry,
