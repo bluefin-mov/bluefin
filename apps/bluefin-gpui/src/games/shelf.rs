@@ -199,7 +199,7 @@ impl Games {
         let party = || (PARTIES..BUILTINS).map(Game);
         match self.group {
             Group::All => {
-                rows.extend([0, 4, 7, 8].map(Game));
+                rows.extend([0, BEACON, 4, 7, 8].map(Game));
                 rows.extend(party());
                 rows.extend([9, 2, 5, 6, 1, 3].map(Game));
                 rows.extend((CLASSICS..PARTIES).map(Game));

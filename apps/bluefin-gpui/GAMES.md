@@ -6,11 +6,12 @@ Choose **All**, **2 players**, **Party**, **Retro**, **My games** or **PC play**
 
 ## Included games
 
-The TV, native desktop and public web hosts include all 19 titles. Seventeen can run without an internet connection after loading. The two party rooms need Bluefin Connect and two to four guest phones. On a packaged phone or NAS client, choose **Party → Host a party on the web** to open the web host.
+The TV, native desktop and public web hosts include all 20 titles. Eighteen can run without an internet connection after loading. The two party rooms need Bluefin Connect and two to four guest phones. On a packaged phone or NAS client, choose **Party → Host a party on the web** to open the web host.
 
 | Game | How to play |
 | --- | --- |
 | Lightwell | Rotate pipes until all tiles connect to the lamp. The board resumes locally. |
+| Beacon Sprint | Carry the mail to 12 lighthouses. Pick Left or Right to keep running and Down to stop. Use Select, Jump, Up or Space to leap. Jump against a wall to kick away, or collect a blue updraft to jump again in midair. Avoid red drones. Press Jump after finishing to advance. Your next route saves locally. |
 | Prism Break | Move or drag the paddle to bounce the ball through bricks. Catch powerups and clear the board. |
 | Chess | Select a piece and its destination. Castle by choosing the king's destination. Choose among four promotions. |
 | Checkers | Capture whenever possible. Continue jumps with the same piece. Reach the last rank to become a king. |
