@@ -483,7 +483,18 @@ impl Pass {
             s.controls_changed.set(true);
             self.config.width = w;
             self.config.height = h;
-            surface.configure(d, &self.config);
+            // Metal mutates the backing UIView's layer on configuration.
+            // Only hop queues on initial attach, resize or surface recovery.
+            // Shader preparation, decoding and all ordinary draws stay off main.
+            let config = &self.config;
+            #[cfg(target_vendor = "apple")]
+            if objc2::MainThreadMarker::new().is_some() {
+                surface.configure(d, config);
+            } else {
+                dispatch2::DispatchQueue::main().exec_sync(|| surface.configure(d, config));
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            surface.configure(d, config);
             self.depth = None;
         }
         let frame = match surface.get_current_texture() {
