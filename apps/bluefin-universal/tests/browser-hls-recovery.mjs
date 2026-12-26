@@ -30,7 +30,7 @@ if(synthetic){
     '#EXT-X-STREAM-INF:BANDWIDTH=730000,RESOLUTION=640x360,CODECS="avc1.42c01e,mp4a.40.2"\nhigh/index.m3u8\n')
 }
 const origin='https://playback.example'
-const browser=await engines[engine].launch(engine==='chromium'?{args:['--autoplay-policy=no-user-gesture-required']}:undefined)
+const browser=await engines[engine].launch(engine==='chromium'?{args:['--autoplay-policy=document-user-activation-required']}:undefined)
 try {
   const page=await browser.newPage()
   const errors=[],segments=[]
@@ -40,7 +40,7 @@ try {
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url())
     assert.equal(url.origin,origin)
-    if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<video id="media" muted playsinline></video><span id="media-status"></span>'})
+    if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<button>Resume</button><video id="media" playsinline></video><span id="media-status"></span>'})
     if(url.pathname==='/binding.js')return route.fulfill({contentType:'text/javascript',body:readFileSync(new URL('../web-player.js',import.meta.url),'utf8')})
     if(url.pathname==='/stream-options.js')return route.fulfill({contentType:'text/javascript',body:readFileSync(new URL('../../bluefin-gpui/site/streams.js',import.meta.url),'utf8')})
     const file=resolve(fixture,'.'+url.pathname)
@@ -79,8 +79,23 @@ try {
     const {streamOptions}=await import('/stream-options.js')
     globalThis.bluefinStreamOptions=streamOptions
     window.binding=await import('/binding.js')
-    window.owner=await binding.startMedia(location.origin,'',JSON.stringify({hls:true,selection:{position},offset:0}),false,paired?'bluefin-mesh-v1:'+'a'.repeat(64):undefined)
+    // Exercise an audible, user-initiated start. Planning and registering
+    // a linked stream finish asynchronously, outside the input handler.
+    window.prepared=new Promise((resolve,reject)=>{
+      document.querySelector('button').onclick=async()=>{
+        try {
+          await new Promise(done=>setTimeout(done,1250))
+          window.owner=await binding.startMedia(location.origin,'',JSON.stringify({
+            hls:true,selection:{position},offset:0
+          }),false,paired?'bluefin-mesh-v1:'+'a'.repeat(64):undefined)
+          resolve()
+        } catch(error) {reject(error)}
+      }
+    })
   },{position:bookmark,paired:synthetic})
+  await page.getByRole('button',{name:'Resume'}).click()
+  await page.evaluate(()=>window.prepared)
+  assert.equal(await page.locator('video').evaluate(video=>video.muted),false)
   if(synthetic){
     await page.waitForFunction(()=>!!decoder.levels?.length,null,{timeout:15000})
     // Keep the first segment pending. The real binding must preserve its

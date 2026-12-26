@@ -1,8 +1,9 @@
 import React, {useEffect, useRef, useState} from 'react';
-import {AccessibilityInfo, AppState, BackHandler, FlatList, Pressable, Image, Linking, ScrollView, Text, TextInput, useColorScheme, useWindowDimensions, View} from 'react-native';
+import {Animated, AccessibilityInfo, AppState, BackHandler, FlatList, Pressable, Image, Linking, ScrollView, Text, TextInput, useColorScheme, useWindowDimensions, View} from 'react-native';
 import {VideoPlayer, KeplerVideoSurfaceView} from '@amazon-devices/react-native-w3cmedia';
 import {useComponentInstance, AsyncStorage} from '@amazon-devices/react-native-kepler';
 import tvAccount from './account-client.cjs';
+import playerControls from './player-controls.cjs';
 import {Session, categories, searchScopes, searchLanes, mergeSearchPage} from './session.mjs';
 import {createAdaptive as hlsPlayer, createPublicAdaptive, createPublicLibraryAdaptive} from './HlsPlayer';
 import publicChannels from './public-live.json';
@@ -92,6 +93,23 @@ export function App({deviceId}: Props) {
   const publicKind=useRef<'live'|'library'|null>(null),publicQueue=useRef<any>(null),publicClient=useRef<any>(null),publicDirectory=useRef<any>(null);
   const [publicNow,setPublicNow]=useState<any>(null),[guestConnect,setGuestConnect]=useState(false),[playerExpanded,setPlayerExpanded]=useState(true);
   const [clock,setClock]=useState({position:0,duration:0}),[queuePanel,setQueuePanel]=useState(false);
+  const [controlsVisible,setControlsVisible]=useState(true),[controlActivity,setControlActivity]=useState(0);
+  const controlOpacity=useRef(new Animated.Value(1)).current;
+  const videoSurface=!song&&!['audio','audiobook'].includes(publicNow?.item.kind);
+  const inset=television?24:12;
+  function revealControls() { setControlsVisible(true);setControlActivity(value=>value+1); }
+  useEffect(()=>{
+    if(!playing||!playerExpanded)return;
+    setControlsVisible(true);
+    if(!videoSurface)return;
+    const timer=setTimeout(()=>setControlsVisible(false),playerControls.controlDelay(queuePanel||sing));
+    return ()=>clearTimeout(timer);
+  },[playing,playerExpanded,controlActivity,queuePanel,sing,videoSurface,publicNow]);
+  useEffect(()=>{
+    const animation=Animated.timing(controlOpacity,{toValue:controlsVisible?1:0,duration:220,useNativeDriver:true});
+    animation.start();return ()=>animation.stop();
+  },[controlsVisible,controlOpacity]);
+
   if(!publicClient.current)publicClient.current=createPublicClient({seed:reviewedCatalog,configuration:publicService,storage:AsyncStorage,
     context:()=>session.current,freeTVEnabled:()=>publicEnabled.current,changed:()=>{const current=publicQueue.current,live=publicDirectory.current;if(current&&(!publicClient.current.visible(current.items[current.index])||current.parent&&!publicClient.current.visible(current.parent))||live&&(!publicClient.current.directoryAvailable()||live.country!==publicClient.current.preferences().directoryCountry))void stop();}});
   useEffect(()=>{void publicClient.current.init();return()=>publicClient.current.cancel();},[]);
@@ -488,6 +506,18 @@ export function App({deviceId}: Props) {
     const meshClock = setInterval(() => { if (active.current) void deviceLinks.refresh(); }, 1200);
     return () => { active.current=false;void deviceLinks.deactivate(); clearInterval(meshClock); browseController.current?.abort();++browseEpoch.current;lifecycle.remove(); back.remove(); clearInterval(progress);clearInterval(playbackClock);publicClient.current.cancel(); void suspendAccount().catch(()=>{}); void stop(); };
   },[]);
+  // Consume Back from the innermost layer first. The existing session
+  // handler remains responsible for actually stopping the video.
+  useEffect(()=>{
+    if(!playing||!playerExpanded||!videoSurface||!controlsVisible)return;
+    const subscription=BackHandler.addEventListener('hardwareBackPress',()=>{
+      if(deviceConnectOpen.current)return false;
+      if(queuePanel)setQueuePanel(false);
+      else setControlsVisible(false);
+      return true;
+    });
+    return ()=>subscription.remove();
+  },[playing,playerExpanded,videoSurface,controlsVisible,queuePanel]);
   function control(label: string, action: () => Promise<unknown>, first = false, catalogue=false) {
     return <Pressable key={label} accessible accessibilityRole="button" accessibilityLabel={label} hasTVPreferredFocus={first}
       onFocus={() => setFocused(label)} onPress={() => catalogue?browseAction(action):run(action)}
@@ -498,7 +528,7 @@ export function App({deviceId}: Props) {
   function playerControl(label: string, action: () => Promise<unknown>, inHeader = false) {
     const selected = focused === label;
     return <Pressable key={label} accessible accessibilityRole="button" accessibilityLabel={label}
-      onFocus={() => setFocused(label)} onPress={() => run(action)}
+      onFocus={() => {setFocused(label);revealControls();}} onPress={() => run(()=>playerControls.controlPress(controlsVisible,revealControls,action))}
       style={{paddingHorizontal:18,paddingVertical:13,margin:6,borderRadius:24,borderWidth:1,
         borderColor:selected?'rgba(128,136,165,0.78)':'rgba(128,136,165,0.18)',
         backgroundColor:selected?(playerOpaque?'#4F576D':'rgba(128,136,165,0.42)'):inHeader?'transparent':playerOpaque?'#040810':'rgba(4,8,16,0.64)'}}>
@@ -534,7 +564,7 @@ export function App({deviceId}: Props) {
       {control('Back to search',async()=>{setFilterPanel(null);},false,true)}
     </View>;
   }
-  function seek(delta: number) { if(publicKind.current==='live')return Promise.resolve();const p = video.current; if (p && Number.isFinite(p.duration)) p.currentTime = Math.max(0,Math.min(p.duration,p.currentTime+delta)); return Promise.resolve(); }
+  function seek(delta: number) { if(publicKind.current==='live')return Promise.resolve();const p = video.current;if(p){const target=playerControls.seekTarget(p.currentTime,p.duration,delta);if(target!==null)p.currentTime=target;}return Promise.resolve(); }
   useEffect(()=>{
     if(!sing||!song||!playerExpanded)return;
     const controller=new AbortController(),account=session.current;
@@ -663,8 +693,8 @@ export function App({deviceId}: Props) {
     </ScrollView></View>}
 
     {playing && !playerExpanded && !deviceConnect && control('Now Playing',async()=>{setPlayerExpanded(true);})}
-    {playing && renderedPlayer ? <View accessibilityViewIsModal={playerExpanded} style={playerExpanded?{position:'absolute',top:0,bottom:0,left:0,right:0,zIndex:10,backgroundColor:palette.background,padding:television?24:12}:{position:'absolute',width:1,height:1,opacity:0}}>
-      <View style={{flexDirection:'row',justifyContent:'space-between',backgroundColor:playerOpaque?'#040810':'rgba(4,8,16,0.64)',borderRadius:26,padding:6,borderWidth:1,borderColor:'rgba(128,136,165,0.18)'}}>{playerControl('Done',async()=>setPlayerExpanded(false),true)}<Text style={{color:'#FFFFFF',fontSize:26,textShadowColor:'rgba(0,0,0,0.95)',textShadowOffset:{width:0,height:1},textShadowRadius:2}}>Now Playing</Text>{playerControl('Stop',stop,true)}</View>
+    {playing && renderedPlayer ? <View accessibilityViewIsModal={playerExpanded} style={playerExpanded?{position:'absolute',top:0,bottom:0,left:0,right:0,zIndex:10,backgroundColor:videoSurface?'#000000':palette.background,padding:videoSurface?0:inset}:{position:'absolute',width:1,height:1,opacity:0}}>
+      <Animated.View style={{...(videoSurface?{position:'absolute' as const,top:inset,left:inset,right:inset,zIndex:2}:{}),opacity:controlOpacity,flexDirection:'row',justifyContent:'space-between',backgroundColor:playerOpaque?'#040810':'rgba(4,8,16,0.64)',borderRadius:26,padding:6,borderWidth:1,borderColor:'rgba(128,136,165,0.18)'}}>{playerControl('Done',async()=>setPlayerExpanded(false),true)}<Text style={{color:'#FFFFFF',fontSize:26,textShadowColor:'rgba(0,0,0,0.95)',textShadowOffset:{width:0,height:1},textShadowRadius:2}}>Now Playing</Text>{playerControl('Stop',stop,true)}</Animated.View>
       <View style={{flex:1}}><KeplerVideoSurfaceView style={{flex:1}} onSurfaceViewCreated={handle=>renderedPlayer.setSurfaceHandle(handle)} onSurfaceViewDestroyed={handle=>renderedPlayer.clearSurfaceHandle(handle)}/>
         {song&&sing&&<ScrollView style={{position:'absolute',top:0,bottom:0,left:0,right:0,backgroundColor:palette.background,padding:28}}>
           {!lyrics?<Text style={{color:palette.text}}>Finding lyrics…</Text>:!lyrics.length?
@@ -682,8 +712,12 @@ export function App({deviceId}: Props) {
           <Text style={{color:palette.text,fontSize:30,textAlign:'center'}}>{publicNow.item.title}</Text><Text style={{color:palette.muted,fontSize:22}}>{publicNow.item.creator}</Text>
         </View>}
       </View>
-      {publicNow&&<><Text style={{color:palette.text,fontSize:25}}>{publicNow.item.title}</Text><Text style={{color:palette.muted,fontSize:17}}>{publicNow.item.attribution}</Text></>}
-      {publicKind.current!=='live'&&<Text accessibilityLabel="Playback elapsed time" style={{color:palette.muted,fontSize:20}}>{Math.floor(clock.position/60)}:{String(Math.floor(clock.position%60)).padStart(2,'0')} / {Math.floor(clock.duration/60)}:{String(Math.floor(clock.duration%60)).padStart(2,'0')}</Text>}
+      <Animated.View style={{
+        ...(videoSurface?{position:'absolute' as const,bottom:inset,left:inset,right:inset,zIndex:2,
+          borderRadius:26,padding:12,backgroundColor:playerOpaque?'#040810':'rgba(4,8,16,0.64)'}:{}),
+        opacity:controlOpacity}}>
+      {publicNow&&<><Text style={{color:videoSurface?'#FFFFFF':palette.text,fontSize:25}}>{publicNow.item.title}</Text><Text style={{color:videoSurface?'#EAEDF6':palette.muted,fontSize:17}}>{publicNow.item.attribution}</Text></>}
+      {publicKind.current!=='live'&&<Text accessibilityLabel="Playback elapsed time" style={{color:videoSurface?'#EAEDF6':palette.muted,fontSize:20}}>{Math.floor(clock.position/60)}:{String(Math.floor(clock.position%60)).padStart(2,'0')} / {Math.floor(clock.duration/60)}:{String(Math.floor(clock.duration%60)).padStart(2,'0')}</Text>}
       <View style={{flexDirection:'row',flexWrap:'wrap'}}>
         {song&&playerControl(sing?'Close Sing':'Sing',async()=>setSing(!sing))}
         {song&&sing&&[undefined,0,25,50,75,100].map(level=>playerControl(
@@ -691,11 +725,12 @@ export function App({deviceId}: Props) {
           ()=>changeVocal(level)))}
         {publicNow&&playerControl('Previous chapter',()=>publicStep(-1))}
         {playerControl('Play / pause',async()=>{const p=video.current;if(p){if(p.paused)await p.play();else p.pause();}})}
-        {publicKind.current!=='live'&&<>{playerControl('Back 10 seconds',()=>seek(-10))}{playerControl('Forward 30 seconds',()=>seek(30))}</>}
+        {publicKind.current!=='live'&&<>{playerControl('Back 10 seconds',()=>seek(-10))}{playerControl('Forward 10 seconds',()=>seek(10))}</>}
         {publicNow&&playerControl('Next chapter',()=>publicStep(1))}
         {publicNow&&playerControl('Playing Next',async()=>setQueuePanel(value=>!value))}
       </View>
       {publicNow&&queuePanel&&<FlatList style={{maxHeight:Math.max(120,dimensions.height*.35)}} data={publicNow.items} keyExtractor={(item:any)=>item.sourceId+'/'+item.id} initialNumToRender={10} windowSize={5} renderItem={({item,index})=>playerControl((index===publicNow.index?'Playing: ':'')+(index+1)+'. '+item.title,()=>playPublicLibrary(item,publicNow.items,publicNow.parent,index))}/>}
+      </Animated.View>
     </View> : null}
   </View>;
 }
