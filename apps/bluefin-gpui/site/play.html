@@ -21,6 +21,8 @@ button:disabled{cursor:default;opacity:.6}
 #keys button[aria-pressed=true],#keys button:active{background:#85f2cc;color:#071828}
 #keys.hex{grid-template-columns:repeat(4,1fr)}
 #keys.hex button{min-height:8dvh;font-size:1.2rem;padding:.4rem}
+#caption{display:block;width:100%;min-height:110px;border-radius:14px;padding:14px;margin-bottom:12px;font:inherit;color:#f3f8ff;background:#213f59;border:1px solid #85f2cc}form[hidden]{display:none}
+#board{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1;margin:12px 0}#board[hidden]{display:none}#board .square{padding:0;min-height:0;min-width:0;border-radius:0;font-size:1.5rem;border:2px solid transparent}#board .dark{background:#436778}#board .light{background:#b7cad5}#board .black-piece{color:#101c31;text-shadow:0 0 2px #fff}#board .white-piece{color:white;text-shadow:0 1px 3px #000}#board .square[aria-pressed=true]{border-color:#ffca60;background:#268e77}#board .square:disabled{opacity:1}#promote{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
 canvas{width:100%;image-rendering:pixelated;background:#07111e;margin-bottom:12px}
 @media(orientation:landscape) and (max-height:540px){main{width:min(100%,800px)}main.play{display:grid;gap:4px 12px;grid-template-columns:1fr 1fr;align-items:center}main.play header,main.play h1{display:none}#keys{grid-column:2;grid-row:1/span 4}}
 </style>
@@ -31,6 +33,8 @@ canvas{width:100%;image-rendering:pixelated;background:#07111e;margin-bottom:12p
 <canvas width="64" height="32" aria-label="Remote game screen" hidden></canvas>
 <button id="choose" hidden>Choose a .ch8 game</button>
 <input type="file" accept=".ch8" hidden>
+<form id="caption-form" hidden><label for="caption">Your caption</label><textarea id="caption" maxlength="60" rows="3" autocomplete="off"></textarea><button id="caption-submit" type="submit">Send caption</button></form>
+<div id="board" aria-label="Game board" hidden></div><div id="promote"></div>
 <div id="keys"></div>
 <button id="join">Join game</button>
 <button id="leave" hidden>Leave game</button>

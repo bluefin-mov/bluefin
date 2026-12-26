@@ -11,7 +11,7 @@ pub enum Personal {
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     Moonlight(Moonlight),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-    Nes(Vec<u8>, std::path::PathBuf),
+    Nes(std::path::PathBuf),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     Emulator(std::path::PathBuf),
 }
@@ -84,26 +84,22 @@ fn read(path: std::path::PathBuf) -> Option<(String, Personal)> {
             }
         }
         "nes" => {
-            // Unsupported mappers remain available through the system emulator.
-            const MAX_NES: u64 = 2 * 1024 * 1024 + 16;
-            if meta.len() <= MAX_NES {
-                let mut bytes = Vec::new();
-                std::fs::File::open(&path)
-                    .ok()?
-                    .take(MAX_NES + 1)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                if bytes.len() <= MAX_NES as usize && super::nes::supported(&bytes) {
-                    Personal::Nes(bytes, path)
-                } else {
-                    Personal::Emulator(path)
-                }
+            let mut header = [0; 16];
+            let ok = std::fs::File::open(&path)
+                .ok()?
+                .read_exact(&mut header)
+                .is_ok();
+            if ok && header[..4] == *b"NES\x1a" && meta.len() <= MAX_NES {
+                Personal::Nes(path)
             } else {
                 Personal::Emulator(path)
             }
         }
-        "gb" | "gbc" | "gba" | "sfc" | "smc" | "n64" | "z64" | "gen" | "sms" | "gg" | "nds"
-        | "pce" => Personal::Emulator(path),
+        "gb" | "gbc" | "gba" | "sfc" | "smc" | "n64" | "z64" | "v64" | "gen" | "md" | "sms"
+        | "gg" | "nds" | "pce" | "iso" | "cue" | "bin" | "chd" | "cso" | "pbp" | "gdi" | "m3u"
+        | "zip" | "7z" | "3ds" | "cia" | "wbfs" | "rvz" | "gcm" | "wad" | "dol" => {
+            Personal::Emulator(path)
+        }
         _ => return None,
     };
     Some((name, game))
@@ -119,14 +115,34 @@ impl Games {
             })
             .take(72)
             .collect();
-        if title.trim().is_empty() || self.personal.len() >= 64 {
+        if title.trim().is_empty() || self.personal.len() >= PERSONAL_LIMIT {
+            return;
+        }
+        let duplicate =
+            self.personal
+                .iter()
+                .enumerate()
+                .any(|(i, existing)| match (existing, &game) {
+                    (Personal::Chip(a), Personal::Chip(b)) => {
+                        self.rows[BUILTINS + i].title == title && a == b
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    (Personal::Steam(a), Personal::Steam(b)) => a == b,
+                    #[cfg(not(target_family = "wasm"))]
+                    (
+                        Personal::Nes(a) | Personal::Emulator(a),
+                        Personal::Nes(b) | Personal::Emulator(b),
+                    ) => a == b,
+                    _ => false,
+                });
+        if duplicate {
             return;
         }
         let hint = match &game {
             Personal::Chip(_) if CONNECT => "CHIP-8  ·  Hex keypad  ·  Optional phone control",
             Personal::Chip(_) => "CHIP-8  ·  Hex keypad",
             #[cfg(not(target_family = "wasm"))]
-            Personal::Nes(_, _) => {
+            Personal::Nes(_) => {
                 "NES  ·  Keyboard or controller  ·  Play here or open your emulator"
             }
             #[cfg(not(target_family = "wasm"))]
@@ -159,31 +175,143 @@ impl Games {
 extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(catch,js_name=pickChips)]
     async fn pick_chips() -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    #[wasm_bindgen::prelude::wasm_bindgen(catch,js_name=pickChipFolder)]
+    async fn pick_chip_folder() -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
 }
 
+/// Bounds keep mounted libraries responsive and avoid loading ROMs during catalog scans.
+pub(super) const PERSONAL_LIMIT: usize = 5000;
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+const MAX_NES: u64 = 2 * 1024 * 1024 + 16;
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+pub(super) fn load_nes(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_NES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_NES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= MAX_NES as usize && super::nes::supported(&bytes)).then_some(bytes)
+}
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+#[derive(Default)]
+pub(super) struct Scan {
+    pub(super) games: Vec<(String, Personal)>,
+    pub(super) truncated: bool,
+    pub(super) skipped: usize,
+    pub(super) inspected: usize,
+}
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+impl Scan {
+    pub(super) fn message(&self, added: usize) -> String {
+        let mut message = if added == 0 {
+            "No new supported games found. Choose your ROM, mounted library or Steam folder.".into()
+        } else {
+            format!("Added {added} games from this folder and its subfolders")
+        };
+        if self.truncated {
+            message
+                .push_str(". Scan limit reached. Add a smaller subfolder for the remaining games.")
+        }
+        if self.skipped > 0 {
+            message.push_str(&format!(
+                ". Skipped {} unreadable or unsupported entries",
+                self.skipped
+            ))
+        }
+        message
+    }
+}
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+pub(super) fn scan_folder(folder: std::path::PathBuf) -> Scan {
+    const ENTRY_LIMIT: usize = 200_000;
+    const DEPTH_LIMIT: usize = 12;
+    let mut scan = Scan::default();
+    if !folder.is_absolute() || !folder.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        scan.skipped = 1;
+        return scan;
+    }
+    let mut stack = vec![(folder, 0)];
+    while let Some((folder, depth)) = stack.pop() {
+        let steamapps = folder.file_name().is_some_and(|n| n == "steamapps");
+        let Ok(iter) = std::fs::read_dir(folder) else {
+            scan.skipped += 1;
+            continue;
+        };
+        let mut entries = Vec::new();
+        for entry in iter {
+            if scan.inspected >= ENTRY_LIMIT {
+                scan.truncated = true;
+                break;
+            }
+            scan.inspected += 1;
+            match entry {
+                Ok(e) => entries.push(e),
+                Err(_) => scan.skipped += 1,
+            }
+        }
+        entries.sort_by_key(|e| e.file_name());
+        let mut dirs = Vec::new();
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                scan.skipped += 1;
+                continue;
+            };
+            if kind.is_dir() {
+                // Steam manifests are outside common/, compatibility prefixes and caches.
+                let name = entry.file_name();
+                if steamapps
+                    && matches!(
+                        name.to_str(),
+                        Some("common" | "downloading" | "temp" | "workshop")
+                    )
+                {
+                    continue;
+                }
+                if matches!(
+                    name.to_str(),
+                    Some("compatdata" | "shadercache" | "node_modules" | ".git")
+                ) {
+                    continue;
+                }
+                if depth < DEPTH_LIMIT {
+                    dirs.push((entry.path(), depth + 1))
+                } else {
+                    scan.truncated = true
+                }
+            } else if kind.is_file() {
+                if let Some(game) = read(entry.path()) {
+                    scan.games.push(game);
+                    if scan.games.len() >= PERSONAL_LIMIT {
+                        scan.truncated = true;
+                        return scan;
+                    }
+                } else {
+                    scan.skipped += 1;
+                }
+            } else {
+                scan.skipped += 1;
+            }
+        }
+        if scan.inspected >= ENTRY_LIMIT {
+            break;
+        }
+        stack.extend(dirs.into_iter().rev());
+    }
+    scan
+}
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 pub(super) fn read_folder(folder: std::path::PathBuf) -> Vec<(String, Personal)> {
-    let Ok(meta) = folder.symlink_metadata() else {
-        return vec![];
-    };
-    if !folder.is_absolute() || !meta.is_dir() {
-        return vec![];
-    }
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return vec![];
-    };
-    let mut files: Vec<_> = entries
-        .take(4096)
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|e| e.path())
-        .collect();
-    files.sort();
-    files.into_iter().filter_map(read).take(64).collect()
+    scan_folder(folder).games
 }
 
 impl Bluefin {
-    /// Scan only the user-selected folder. No recursive traversal or executable imports.
+    /// Scan the selected folder and bounded subfolders, without launching files.
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     pub(super) fn add_game_folder(&mut self, cx: &mut Context<Self>) {
         let dialog = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -193,25 +321,82 @@ impl Bluefin {
             prompt: Some("Add game folder".into()),
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = dialog.await else { return; };
-            let Some(folder) = paths.into_iter().next() else { return; };
+            let Ok(Ok(Some(paths))) = dialog.await else {
+                return;
+            };
+            let Some(folder) = paths.into_iter().next() else {
+                return;
+            };
             let candidate = folder.clone();
-            let added = cx.background_executor().spawn(async move { read_folder(folder) }).await;
+            let mut added = cx
+                .background_executor()
+                .spawn(async move { scan_folder(folder) })
+                .await;
             let _ = this.update(cx, |app, cx| {
                 let g = &mut app.games;
                 g.library.candidate = Some(candidate);
                 let before = g.personal.len();
-                for (name, game) in added { g.add(name, game); }
+                for (name, game) in added.games.drain(..) {
+                    g.add(name, game);
+                }
                 let count = g.personal.len() - before;
-                g.notice = if count == 0 { "No supported games found. Choose the folder containing game files or Steam manifests.".into() }
-                    else { format!("Added {count} for this session") };
+                g.notice = added.message(count);
+                if g.personal.len() >= PERSONAL_LIMIT {
+                    g.notice.push_str(
+                        ". Library limit reached. Restart Bluefin to choose another collection.",
+                    );
+                }
                 if count > 0 && app.shelf == Shelf::Games && !g.active() {
-                    app.selected = BUILTINS + before;
-                    app.scroll.scroll_to_item(app.selected + 1);
+                    app.show_import(before);
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
+    }
+    #[cfg(target_family = "wasm")]
+    pub(super) fn add_web_folder(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let Ok(value) = pick_chip_folder().await else {
+                return;
+            };
+            let source = js_sys::Array::from(&value);
+            let capped = source.length() >= PERSONAL_LIMIT as u32;
+            let games: Vec<_> = source
+                .iter()
+                .take(PERSONAL_LIMIT)
+                .filter_map(|pair| {
+                    let pair = js_sys::Array::from(&pair);
+                    let name = pair.get(0).as_string()?;
+                    let bytes = js_sys::Uint8Array::new(&pair.get(1));
+                    (2..=chip::LIMIT as u32)
+                        .contains(&bytes.length())
+                        .then(|| (name, Personal::Chip(bytes.to_vec())))
+                })
+                .collect();
+            let _ = this.update(cx, |app, cx| {
+                let g = &mut app.games;
+                let before = g.personal.len();
+                for (name, game) in games {
+                    g.add(name, game)
+                }
+                let count = g.personal.len() - before;
+                g.notice = if count > 0 {
+                    format!("Added {count} CHIP-8 games from this folder for this session")
+                } else {
+                    "No new CHIP-8 files found in this folder".into()
+                };
+                if capped || g.personal.len() >= PERSONAL_LIMIT {
+                    g.notice
+                        .push_str(". Limit 5,000 games. Choose a smaller folder for more.");
+                }
+                if count > 0 && app.shelf == Shelf::Games && !g.active() {
+                    app.show_import(before);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
     #[cfg(not(target_os = "tvos"))]
     pub(super) fn add_games(&mut self, cx: &mut Context<Self>) {
@@ -232,7 +417,7 @@ impl Bluefin {
                     .spawn(async move {
                         paths
                             .into_iter()
-                            .take(64)
+                            .take(PERSONAL_LIMIT)
                             .filter_map(read)
                             .collect::<Vec<_>>()
                     })
@@ -245,6 +430,7 @@ impl Bluefin {
                 };
                 js_sys::Array::from(&value)
                     .iter()
+                    .take(PERSONAL_LIMIT)
                     .filter_map(|pair| {
                         let pair = js_sys::Array::from(&pair);
                         let name = pair.get(0).as_string()?;
@@ -263,13 +449,12 @@ impl Bluefin {
                 }
                 let count = g.personal.len() - before;
                 g.notice = if count == 0 {
-                    "Choose a supported file. Limit 64 per session.".into()
+                    "Choose a supported file. Up to 5,000 personal games per session.".into()
                 } else {
                     format!("Added {count} for this session")
                 };
                 if count > 0 && app.shelf == Shelf::Games && !g.active() {
-                    app.selected = BUILTINS + before;
-                    app.scroll.scroll_to_item(app.selected + 1);
+                    app.show_import(before);
                 }
                 cx.notify();
             });
@@ -340,7 +525,7 @@ fn import_accepts_supported_local_data_without_launching_anything() {
 
 #[cfg(all(test, not(any(target_family = "wasm", target_os = "tvos"))))]
 #[test]
-fn folder_scan_is_bounded_nonrecursive_and_never_launches() {
+fn folder_scan_is_nested_deterministic_and_never_launches() {
     let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir(&root).unwrap();
     for i in 0..70 {
@@ -349,8 +534,9 @@ fn folder_scan_is_bounded_nonrecursive_and_never_launches() {
     std::fs::create_dir(root.join("nested")).unwrap();
     std::fs::write(root.join("nested/hidden.ch8"), [0x12, 0]).unwrap();
     let games = read_folder(root.clone());
-    assert_eq!(games.len(), 64);
-    assert!(games.iter().all(|(n, _)| n != "hidden"));
+    assert_eq!(games.len(), 71);
+    assert!(games.iter().any(|(n, _)| n == "hidden"));
+    assert!(games.windows(2).take(69).all(|p| p[0].0 < p[1].0));
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(root.join("00.ch8"), root.join("link.ch8")).unwrap();
@@ -358,5 +544,80 @@ fn folder_scan_is_bounded_nonrecursive_and_never_launches() {
         std::os::unix::fs::symlink(root.join("nested"), root.join("linked-folder")).unwrap();
         assert!(read_folder(root.join("linked-folder")).is_empty());
     }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(test, not(any(target_family = "wasm", target_os = "tvos"))))]
+#[test]
+fn nested_steam_library_skips_installed_content_and_loads_manifests() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let steam = root.join("SteamLibrary/steamapps");
+    std::fs::create_dir_all(steam.join("common/Game/bin")).unwrap();
+    std::fs::create_dir_all(root.join("romm/roms/nes")).unwrap();
+    std::fs::write(
+        steam.join("appmanifest_42.acf"),
+        b"\"appid\" \"42\"\n\"name\" \"Owned game\"",
+    )
+    .unwrap();
+    std::fs::write(steam.join("common/Game/bin/resources.bin"), b"not a ROM").unwrap();
+    std::fs::write(root.join("romm/roms/nes/Example.ch8"), [0x12, 0]).unwrap();
+    let result = scan_folder(root.clone());
+    assert_eq!(result.games.len(), 2);
+    assert!(
+        result
+            .games
+            .iter()
+            .any(|(n, g)| n == "Owned game" && matches!(g, Personal::Steam(42)))
+    );
+    assert!(!result.truncated);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[cfg(all(test, not(any(target_family = "wasm", target_os = "tvos"))))]
+#[test]
+fn nes_catalog_retains_path_and_defers_loading_until_selected() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("Local.nes");
+    let mut header = [0u8; 16];
+    header[..4].copy_from_slice(b"NES\x1a");
+    header[4] = 1;
+    std::fs::write(&path, header).unwrap();
+    // The catalog reads the header. Playing still requires a complete supported cartridge.
+    assert!(matches!(read(path.clone()),Some((_,Personal::Nes(p))) if p==path));
+    std::fs::write(&path, b"invalid").unwrap();
+    assert!(load_nes(&path).is_none());
+    assert!(matches!(
+        read(path.clone()),
+        Some((_, Personal::Emulator(_)))
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[cfg(all(test, not(any(target_family = "wasm", target_os = "tvos"))))]
+#[test]
+fn library_reports_limits_and_deduplicates_repeated_imports() {
+    let mut g = Games::default();
+    g.add("Local".into(), Personal::Chip(vec![0x12, 0]));
+    g.add("Local".into(), Personal::Chip(vec![0x12, 0]));
+    g.add("First".into(), Personal::Steam(42));
+    g.add("Same game".into(), Personal::Steam(42));
+    assert_eq!(g.personal.len(), 2);
+    let report = Scan {
+        truncated: true,
+        skipped: 2,
+        ..Scan::default()
+    };
+    assert!(report.message(5).contains("Scan limit reached"));
+    assert!(report.message(5).contains("Skipped 2"));
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let mut nested = root.clone();
+    for _ in 0..14 {
+        nested = nested.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+    }
+    std::fs::write(nested.join("Deep.ch8"), [0x12, 0]).unwrap();
+    let report = scan_folder(root.clone());
+    assert!(report.truncated);
+    assert!(report.games.is_empty());
     std::fs::remove_dir_all(root).unwrap();
 }

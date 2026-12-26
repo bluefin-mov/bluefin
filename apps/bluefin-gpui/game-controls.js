@@ -1,21 +1,55 @@
-// Local files never leave the device. No filesystem permission or persistent handle.
-export function pickChips() {
+// Chosen files stay on this device. Folder access lasts for this selection.
+export function pickChips() { return chooseChips(false) }
+export function pickChipFolder() { return chooseChips(true) }
+function chooseChips(folder) {
   return new Promise((resolve, reject) => {
     const input = document.createElement('input')
     input.type = 'file'
     input.multiple = true
     input.accept = '.ch8'
+    if (folder) input.webkitdirectory = true
     input.oncancel = () => reject(new Error('Cancelled'))
     input.onchange = async () => {
       const games = []
-      for (const file of Array.from(input.files).slice(0, 64)) {
-        if (!/\.ch8$/i.test(file.name) || file.size < 2 || file.size > 3584) continue
-        try { games.push([file.name.slice(0,-4), new Uint8Array(await file.arrayBuffer())]) } catch {}
+      const files = input.files ?? []
+      for (let i = 0; i < Math.min(files.length, 200000) && games.length < 5000; i++) {
+        const file = files[i]
+        if (!/\.ch8$/i.test(file.name) || /[\/\\]/.test(file.name) || file.size < 2 || file.size > 3584) continue
+        const relative = folder ? file.webkitRelativePath || file.name : file.name
+        const parts = relative.split('/')
+        if (parts.length > 14 || parts.some(p => p === '..' || p === '.' || !p) || relative.includes('\\') || relative.length > 4096) continue
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer())
+          if (bytes.length < 2 || bytes.length > 3584) continue
+          games.push([file.name.slice(0, -4), bytes])
+        } catch {}
       }
       resolve(games)
     }
     input.click()
   })
+}
+
+// The address comes directly from the person opening their streaming client.
+// Run synchronously during the click so browser popup protection remains intact.
+export function openMoonlightWeb() {
+  const raw = window.prompt('Enter the HTTPS address of your Moonlight Web client. Your gaming PC needs Sunshine running. Example: https://games.example.org/')
+  if (raw == null) return false
+  const invalid = () => {
+    window.alert?.('Enter an HTTPS address without a username, password, query or invitation fragment.')
+    return false
+  }
+  let url
+  try {
+    if (!raw.trim() || /[\u0000-\u0020\u007f\\?#]/.test(raw)) return invalid()
+    url = new URL(raw)
+    if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash || url.search) return invalid()
+  } catch { return invalid() }
+  if (!window.confirm('Open Moonlight Web at ' + url.host + url.pathname + '? Pair with your own Sunshine computer there. Bluefin has not checked its connection or game availability.')) return false
+  const opened = window.open(url.href, '_blank', 'noopener,noreferrer')
+  // noopener may cause the browser to return null even when it opened the tab.
+  if (opened) opened.opener = null
+  return true
 }
 
 export function controllers() {

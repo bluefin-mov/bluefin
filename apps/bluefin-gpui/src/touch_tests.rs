@@ -1207,7 +1207,7 @@ fn games_take_input_restore_progress_and_release_focus() {
         .update(&mut p.app, |r, _, _| r.browse(Shelf::Games))
         .unwrap();
     p.draw();
-    p.tap(133., 156.);
+    p.tap(133., 221.);
     assert_eq!(p.read(|r| r.games.turns()), Some(0));
     p.tap(152., 390.);
     assert_eq!(p.read(|r| r.games.turns()), Some(1));
@@ -1229,7 +1229,7 @@ fn games_take_input_restore_progress_and_release_focus() {
     assert!(p.read(|r| r.in_menu));
 }
 #[test]
-fn games_tv_remote_opens_all_four_without_media_search() {
+fn games_tv_remote_opens_full_library_without_media_search() {
     let mut p = Phone::at(1280., 720.);
     p.window
         .update(&mut p.app, |r, _, _| {
@@ -1242,7 +1242,7 @@ fn games_tv_remote_opens_all_four_without_media_search() {
             r.in_menu = false;
         })
         .unwrap();
-    for i in 0..4 {
+    for i in 0..p.read(|r| r.games.rows.len()) {
         assert_eq!(p.read(|r| r.selected), i);
         dispatch(&mut p, "enter");
         assert!(p.read(|r| r.games.active()));

@@ -192,7 +192,7 @@ impl Channel {
         mut receive: impl FnMut(&[u8]) -> bool,
         wake: Option<std::sync::Arc<tokio::sync::Notify>>,
     ) {
-        let max = if wake.is_some() { 257 } else { MAX };
+        let max = if wake.is_some() { 2048 } else { MAX };
         let rate = if wake.is_some() { 256 } else { 80 };
         let (mut rx, mut tx) = tokio::io::split(self.0.stream.io());
         let read = async {

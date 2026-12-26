@@ -46,3 +46,57 @@ test('unmapped controllers and policy denial do not produce gameplay input',()=>
   c.navigator.getGamepads=()=>{throw new Error('policy')}
   assert.equal(read(c),0)
 })
+
+function picker(files, folder=false, cancel=false) {
+  const c=harness()
+  let input
+  c.document.createElement=()=>input={files,click(){if(cancel)this.oncancel();else this.onchange()}}
+  const result=vm.runInContext(folder?'pickChipFolder()':'pickChips()',c)
+  return {result,input}
+}
+const file=(name,size=2,relative=name)=>({name,size,webkitRelativePath:relative,arrayBuffer:async()=>new Uint8Array(size).buffer})
+test('folder picker accepts nested local CHIP-8 files and filters unsupported or oversized files',async()=>{
+  const {input,result}=picker([file('Local.ch8',2,'roms/system/Local.ch8'),file('image.jpg'),file('oversize.ch8',3585),file('empty.ch8',0),file('bad.ch8',2,'roms/../bad.ch8')],true)
+  assert.equal(input.webkitdirectory,true)
+  assert.equal(input.multiple,true)
+  const games=await result
+  assert.equal(games.length,1)
+  assert.equal(games[0][0],'Local')
+  assert.equal(games[0][1].length,2)
+})
+test('file selection supports empty, cancellation, unreadable and changed byte lengths',async()=>{
+  assert.equal((await picker([]).result).length,0)
+  await assert.rejects(picker([],false,true).result,/Cancelled/)
+  const unreadable={...file('bad.ch8'),arrayBuffer:async()=>{throw Error('unavailable')}}
+  const resized={...file('resized.ch8'),arrayBuffer:async()=>new Uint8Array(3585).buffer}
+  assert.equal((await picker([unreadable,resized]).result).length,0)
+})
+test('folder cap counts supported files and enforces the 5000 game bound',async()=>{
+  const files=[file('ignored.png'),...Array.from({length:5001},(_,i)=>file(i+'.ch8'))]
+  assert.equal((await picker(files,true).result).length,5000)
+})
+function moonlight(raw,agree=true) {
+  const c=harness(),calls=[]
+  c.URL=URL
+  c.window.prompt=()=>raw
+  c.window.confirm=message=>{calls.push(['confirm',message]);return agree}
+  c.window.open=(...args)=>{calls.push(['open',...args]);return null}
+  const result=vm.runInContext('openMoonlightWeb()',c)
+  return {calls,result}
+}
+test('streaming handoff requires an explicitly confirmed HTTPS client and strips opener access',()=>{
+  const {calls,result}=moonlight('https://gaming.example.org:8443/client/')
+  assert.equal(result,true)
+  assert.equal(calls.length,2)
+  assert.match(calls[0][1],/gaming\.example\.org:8443\/client\//)
+  assert.deepEqual(calls[1],['open','https://gaming.example.org:8443/client/','_blank','noopener,noreferrer'])
+  assert.equal(moonlight('https://gaming.example.org/',false).calls.length,1)
+  assert.equal(moonlight(null).calls.length,0)
+})
+test('streaming handoff rejects credentials, invitation fragments, queries and non-HTTPS addresses',()=>{
+  for(const value of ['javascript:alert(1)','data:text/html,hi','http://pc.local','https://user:password@gaming.example.org/','https://gaming.example.org/?token=example','https://gaming.example.org/#invite','https://gaming.example.org/?','https://gaming.example.org/#','https://gaming.example.org/\nother','https:\\gaming.example.org','/client/','']) {
+    const {result,calls}=moonlight(value)
+    assert.equal(result,false,value)
+    assert.equal(calls.length,0,value)
+  }
+})

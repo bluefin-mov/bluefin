@@ -75,6 +75,10 @@ function finish(message) {
   game?.free()
   game = undefined
   choose.hidden = true
+  $('#caption-form').hidden = true
+  $('#board').hidden = true
+  $('#promote').replaceChildren()
+  partyEpoch = -1
   status.textContent = message
   keys.replaceChildren()
   $('main').classList.remove('play')
@@ -119,8 +123,92 @@ function controls(kind) {
   })
 }
 
+let partyEpoch = -1
+function partySend(value) {
+  const frame=[5,...new TextEncoder().encode(JSON.stringify(value))]
+  if(frame.length>256)return
+  pending = [frame]
+  module.wakeGameGuest?.()
+}
+function receiveParty(frame) {
+  if (frame.length > 2048) throw Error()
+  const p = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(frame.subarray(1)))
+  if (!Number.isInteger(p.epoch) || !Number.isInteger(p.phase) || p.phase<0 || p.phase>4 ||
+      !Array.isArray(p.options) || p.options.length>4 ||
+      p.options.some(x=>typeof x!=='string'||x.length>240) || typeof p.prompt!=='string' || p.prompt.length>200) throw Error()
+  mode = 5
+  canvas.hidden = choose.hidden = true
+  $('main').classList.add('play')
+  const fresh = p.epoch !== partyEpoch
+  if (fresh) {pending=[];keys.replaceChildren();$('#caption').value='';partyEpoch=p.epoch}
+  $('h1').textContent = 'Player '+(p.seat+1)+' · '+p.score+' points'
+  $('#caption-form').hidden = p.phase!==1 || p.paused
+  $('#caption').disabled = $('#caption-submit').disabled = !!p.paused
+  status.textContent = p.paused ? 'The host paused this game.' : p.phase===0 ? 'You joined. Look at the shared screen and wait for the host to start.' :
+    p.phase===1 ? p.prompt + (p.submitted ? ' · Caption received. You can change it until voting opens.' : ' · Write your caption below.') :
+    p.phase===2 ? p.prompt + (p.vote ? ' · Vote received.' : ' · Pick your favourite. You cannot vote for your own caption.') :
+    p.phase===3 ? 'Results are on the shared screen. Wait for the next round.' : 'Game over. The scores are on the shared screen.'
+  if (p.phase===2 && fresh) {
+    keys.classList.remove('hex')
+    p.options.forEach((label,i)=>{
+      const button=document.createElement('button')
+      button.textContent=label
+      button.style.fontSize='1.1rem'
+      button.onclick=()=>partySend({epoch:p.epoch,vote:i+1})
+      keys.append(button)
+    })
+  }
+  for (let i=0;i<keys.children.length;i++) {
+    keys.children[i].disabled=p.phase!==2||!!p.paused||p.own===i+1
+    keys.children[i].setAttribute('aria-pressed',String(p.vote===i+1))
+  }
+}
+$('#caption-form').onsubmit = event => {
+  event.preventDefault()
+  const text=$('#caption').value.normalize('NFC').replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu,'').trim()
+  if(text && new TextEncoder().encode(text).length<=240) partySend({epoch:partyEpoch,text})
+}
+function boardSend(frame,input) {
+  pending=[[6,frame[1],frame[2],input]]
+  module.wakeGameGuest?.()
+}
+function receiveBoard(frame) {
+  if(frame.length!==72 || frame[3]>1 || frame[4]>1 || frame[5]>1 || frame[6]>64 || frame[7]>1)throw Error()
+  mode=6
+  canvas.hidden=choose.hidden=$('#caption-form').hidden=true
+  keys.replaceChildren()
+  $('#board').hidden=false
+  $('#board').replaceChildren()
+  $('#promote').replaceChildren()
+  $('h1').textContent=frame[7]?'Chess · Black':'Checkers · Player 2'
+  status.textContent=frame[4]?'Game over. See the shared screen for the result.':frame[3]?(frame[5]?'Choose a promotion piece.':'Your turn. Tap a piece, then a destination.'):'Waiting for Player 1.'
+  const names={p:'Pawn',r:'Rook',n:'Knight',b:'Bishop',q:'Queen',k:'King',c:'Man'}
+  for(let screen=0;screen<64;screen++) {
+    const i=63-screen,c=String.fromCharCode(frame[8+i]),piece=c.toLowerCase()
+    if(c!=='.'&&!Object.hasOwn(names,piece))throw Error()
+    const cell=document.createElement('button')
+    cell.className='square '+((Math.floor(i/8)+i%8)%2?'dark':'light')
+    const black=c===c.toLowerCase()
+    cell.classList.add(black?'black-piece':'white-piece')
+    cell.textContent=c==='.'?'':frame[7]?piece.toUpperCase():piece==='k'?'K':'●'
+    const file='abcdefgh'[i%8], rank=8-Math.floor(i/8)
+    cell.setAttribute('aria-label',file+rank+(c==='.'?' empty':' '+(black?'Black ':'White ')+(frame[7]?names[piece]:piece==='k'?'King':'Man')))
+    cell.setAttribute('aria-pressed',String(frame[6]===i))
+    cell.disabled=frame[3]!==1||frame[4]===1||frame[5]===1
+    cell.onclick=()=>boardSend(frame,i)
+    $('#board').append(cell)
+  }
+  if(frame[3]===1&&frame[5]===1&&!frame[4]) {
+    for(const [i,label]of ['Queen','Rook','Bishop','Knight'].entries()) {
+      const button=document.createElement('button');button.textContent=label
+      button.onclick=()=>boardSend(frame,64+i);$('#promote').append(button)
+    }
+  }
+}
 function receive(frame) {
   if (closed) return
+  if (frame[0] === 6) { receiveBoard(frame); return }
+  if (frame[0] === 5) { receiveParty(frame); return }
   if (mode && mode !== frame[0]) throw Error()
   if (!mode) controls(frame[0])
   if (mode === 3) {

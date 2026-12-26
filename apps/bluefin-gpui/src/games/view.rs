@@ -1,21 +1,21 @@
 use super::*;
 
-const MINT: u32 = 0x85f2cc;
-const WHITE: u32 = 0xf3f8ff;
-const MUTED: u32 = 0xb5c9de;
-const PANEL: u32 = 0x16334b;
-const COLORS: [u32; 8] = [
+pub(super) const MINT: u32 = 0x85f2cc;
+pub(super) const WHITE: u32 = 0xf3f8ff;
+pub(super) const MUTED: u32 = 0xb5c9de;
+pub(super) const PANEL: u32 = 0x16334b;
+pub(super) const COLORS: [u32; 8] = [
     MINT, 0xffaf81, 0xb4a5ff, 0x84d9ff, 0xf8da7f, 0xff99c7, 0xb7ea87, 0xf4f6ff,
 ];
 
-fn text(label: impl Into<gpui::SharedString>, size: f32, color: u32) -> gpui::Div {
+pub(super) fn text(label: impl Into<gpui::SharedString>, size: f32, color: u32) -> gpui::Div {
     div()
         .text_size(px(size))
         .line_height(px(size * 1.3))
         .text_color(rgb(color))
         .child(label.into())
 }
-fn action(
+pub(super) fn action(
     id: &'static str,
     label: impl Into<gpui::SharedString>,
     primary: bool,
@@ -61,6 +61,52 @@ fn cover(index: usize, s: f32) -> gpui::Div {
             0x0e689f,
             0x142664,
             "M7 8l-7 46M57 8l7 46M17 12h12M45 12h5M13 24h7M36 24h17M23 54l9-18 9 18-9-3z",
+        ),
+        4 => (
+            0x9a397f,
+            0x431d6a,
+            "M6 9h52v20H6zM6 19h52M23 9v10M41 9v10M14 19v10M32 19v10M50 19v10M28 54h25M33 41a4 4 0 1 0 8 0a4 4 0 1 0-8 0",
+        ),
+        5 => (
+            0x03657c,
+            0x103455,
+            "M8 42h16V16h20v23h10M7 47v-9M50 15h6v6h-6z",
+        ),
+        6 => (
+            0x9f5626,
+            0x552469,
+            "M32 7l7 15 16 2-12 12 3 15-14-8-14 8 3-15L9 24l16-2z",
+        ),
+        7 => (
+            0x2b7066,
+            0x0f3e49,
+            "M16 54h32l-4-8H20zM22 46l3-15-8-10 6-5 9 4 9-4 6 5-8 10 3 15M24 31h16M32 5v14M26 11h12",
+        ),
+        8 => (
+            0xb04a42,
+            0x552648,
+            "M25 29a12 12 0 1 1 .1 0M39 57a12 12 0 1 1 .1 0M31 45h16M17 17h16",
+        ),
+        9 => (
+            0x3f5caa,
+            0x16274d,
+            "M15 56V9l32 8-32 10M25 54l12-19 14 19zM5 55h20",
+        ),
+        i if (PARTIES..BUILTINS).contains(&i) => (
+            0xb13c74,
+            0x49228a,
+            if i == PARTIES {
+                "M7 9h50v32H31L17 53V41H7zM19 25h1M31 25h1M43 25h1"
+            } else {
+                "M9 15l8 8 13-14M36 17h17M9 40l8 8 13-14M36 42h17"
+            },
+        ),
+        i if (CLASSICS..PARTIES).contains(&i) => (
+            [
+                0x367256, 0x6f419d, 0x495ace, 0x816121, 0x486344, 0x9a3358, 0x9a4a24,
+            ][i - CLASSICS],
+            0x132644,
+            "M8 9h48v45H8zM18 9v17h28V9M18 41h11M23 36v10M39 44h.2M46 38h.2",
         ),
         _ => (
             0x485978,
@@ -143,12 +189,12 @@ impl Bluefin {
         } else {
             "Keyboard"
         };
-        let controls = if g.pad.status & 128 != 0 {
+        let controls: String = if g.pad.status & 128 != 0 {
             format!("{primary}  +  Controller connected")
         } else if self.television {
-            "Remote ready  ·  Pair a controller in Settings".into()
+            "Siri Remote ready   ·   Right changes category".into()
         } else {
-            format!("{primary}  ·  Press a gamepad button to connect")
+            format!("{BUILTINS} games   ·   {primary} or controller")
         };
         let secondary = if ink == NAVY { 0x405470 } else { MUTED };
         let mut header = div().flex().flex_col().gap_1().flex_none().px_1().py_2();
@@ -157,10 +203,57 @@ impl Bluefin {
                 text("Games", if wide { 34. } else { 26. }, ink).font_weight(FontWeight::BOLD),
             )
         }
-        header = header.child(text(controls, 15., secondary));
+        header = header.child(text(controls, 14., secondary));
+        let mut tabs = div().flex().flex_wrap().gap_1().mt_1();
+        for (id, (group, label)) in Group::TABS.into_iter().enumerate() {
+            let active = group == g.group;
+            tabs = tabs.child(
+                div()
+                    .id(("game-group", id))
+                    .px(px(if wide { 15. } else { 9. }))
+                    .h(px(if wide { 42. } else { 34. }))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if active {
+                        rgb(if ink == NAVY { 0x116659 } else { MINT })
+                    } else {
+                        rgba((ink << 8) | 19)
+                    })
+                    .hover(|d| d.opacity(0.8))
+                    .child(
+                        text(
+                            label,
+                            if wide { 16. } else { 13. },
+                            if active {
+                                if ink == NAVY { WHITE } else { NAVY }
+                            } else {
+                                ink
+                            },
+                        )
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| app.game_group(group, cx))),
+            );
+        }
+        header = header.child(tabs);
+        if g.group == Group::Library && !g.personal.is_empty() {
+            header = header.child(text(
+                format!(
+                    "{} personal games   ·   Page {} of {}",
+                    g.personal.len(),
+                    g.offset / shelf::PAGE + 1,
+                    g.personal.len().div_ceil(shelf::PAGE)
+                ),
+                14.,
+                secondary,
+            ))
+        }
         if g.sharing() {
             header = header.child(text(
-                "Screen shared  ·  Use the controls here. Turn-based games work best.",
+                "Screen mirroring or recording detected. Keep using this device to play.",
                 15.,
                 secondary,
             ))
@@ -181,8 +274,7 @@ impl Bluefin {
             .track_scroll(&self.scroll)
             .when_some(insets, |d, (a, b)| d.pt(a).pb(b))
             .child(header);
-        let n = g.rows.len();
-        for i in 0..=g.last_row() {
+        for (i, entry) in g.shelf().into_iter().enumerate() {
             let selected = !cfg!(target_os = "tvos") && !self.in_menu && self.selected == i;
             let mut row = div()
                 .id(("game", i))
@@ -206,94 +298,33 @@ impl Bluefin {
                 .cursor_pointer()
                 .hover(|d| d.bg(rgba(0x7297bb30)))
                 .on_click(cx.listener(move |app, _, _, cx| app.launch_game(i, cx)));
-            let (title, hint, tag) = if i < n {
-                let t = &g.rows[i];
-                let play = if i == 0 && g.saved != Value::Null {
-                    "Resume"
-                } else if i == 1 {
-                    "2 players"
-                } else if i == 2 {
-                    "1–5 players"
-                } else {
-                    "Play"
-                };
-                let inputs = if self.television {
-                    "Remote or controller"
-                } else if touch {
-                    "Touch or controller"
-                } else {
-                    "Keyboard, mouse or controller"
-                };
-                let tag = if i >= BUILTINS {
-                    g.personal_status(i)
-                } else if g.sharing() && i == 3 {
-                    format!("Slower pace  ·  {inputs}")
-                } else {
-                    format!("{play}  ·  {inputs}")
-                };
-                row = row.child(cover(i, if wide { 84. } else { 58. }));
-                let hint = if !CONNECT && i == 2 {
-                    "Eight quick sums. Beat your last score.".into()
-                } else if !CONNECT && i >= BUILTINS {
-                    "CHIP-8  ·  Hex keypad".into()
-                } else {
-                    t.description.clone()
-                };
-                let tag = if !CONNECT && i == 2 {
-                    format!("Solo  ·  {inputs}")
-                } else {
-                    tag
-                };
-                (t.title.clone(), hint, tag)
-            } else if i == n {
-                (
-                    if g.pad.status & 256 != 0 {
-                        "Sharing detected"
-                    } else if g.shared {
-                        "Mirroring on"
-                    } else {
-                        "Using AirPlay or casting?"
-                    }
-                    .into(),
-                    if g.pad.status & 256 != 0 {
-                        "Keep playing on this device."
-                    } else if g.shared {
-                        "Select to turn off shared-screen tips."
-                    } else {
-                        "Show shared-screen tips for this device."
-                    }
-                    .into(),
-                    String::new(),
-                )
-            } else if CONNECT && i == n + 1 {
-                ("Play from a phone".into(),"Open a private Connect room. Run your own CHIP-8 game on a phone and play it here.".into(),"Phone required  ·  Game files stay on the phone".into())
-            } else if i == n + 1 + usize::from(CONNECT) {
-                ("Add games".into(),if cfg!(target_family="wasm"){"Choose your own CHIP-8 files (.ch8)."}else{"Choose NES, CHIP-8, Steam shortcuts or manifests, emulator files or Moonlight profiles."}.into(),"Only add games you have permission to use. Session only.".into())
-            } else if i + 1 == g.last_row()
-                && !cfg!(any(target_family = "wasm", target_os = "tvos"))
-            {
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                {
-                    if g.library.remembered {
-                        ("Forget remembered folder".into(), "Stop loading this folder on future launches. Current games stay until you close Bluefin.".into(), "Stored only on this device".into())
-                    } else {
-                        ("Remember this folder".into(), "Choose Add a folder first. Remember it to reload games next time you open Games.".into(), "Optional  ·  Stored only on this device".into())
-                    }
+            let (title,hint,tag):(String,String,String) = match entry {
+                Row::Game(id)=>{
+                    let t=&g.rows[id];
+                    let input=if self.television {"Remote or controller"}else if touch {"Touch or controller"}else{"Keyboard or controller"};
+                    let mode=match id{
+                        0 if !g.saved.is_null()=>"Resume",
+                        1|9|14=>"2 players here",
+                        2 if CONNECT=>"Solo or invite phones",
+                        7|8 if CONNECT=>"2 players here or online",
+                        7|8=>"2 players here",
+                        _=>"Play",
+                    };
+                    let tag=if id>=BUILTINS{g.personal_status(id)}
+                    else if id>=PARTIES{"2–4 phones required   ·   Scan to join".into()}
+                    else{format!("{mode}  ·  {input}")};
+                    row=row.child(cover(id,if wide{72.}else{54.}));
+                    (t.title.clone(),t.description.clone(),tag)
                 }
-                #[cfg(any(target_family = "wasm", target_os = "tvos"))]
-                unreachable!()
-            } else if i == g.last_row() {
-                (
-                    "Play from a PC".into(),
-                    "Pair a computer or choose a game in Moonlight.".into(),
-                    "Moonlight and an authorized host required".into(),
-                )
-            } else {
-                (
-                    "Add a folder".into(),
-                    "Choose a Steam steamapps folder or your own game directory.".into(),
-                    "Up to 64 games  ·  No subfolders  ·  Session only".into(),
-                )
+                Row::Phone=>("Use a CHIP-8 file on your phone".into(),"Scan a code, choose a .ch8 file on your phone and play it on this screen. Keep the phone page open.".into(),"Phone and your own game file required".into()),
+                Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
+                #[cfg(not(target_os="tvos"))]
+                Row::Files=>("Add game files".into(),if cfg!(target_family="wasm"){"Choose your own .ch8 files to play here."}else{"Choose CHIP-8, NES, emulator files, Steam manifests or Moonlight shortcuts."}.into(),"Use only games you have permission to play".into()),
+                #[cfg(not(target_os="tvos"))]
+                Row::Folder=>("Add a folder".into(),if cfg!(target_family="wasm"){"Choose a folder of .ch8 games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
+                #[cfg(not(any(target_os="tvos",target_family="wasm")))]
+                Row::Remember=>if g.library.remembered{("Forget remembered folder".into(),"Stop loading it on future launches. Games stay available until you close Bluefin.".into(),"This device only".into())}else{("Remember this folder".into(),"Add a folder first, then choose this to reload its games automatically.".into(),"This device only".into())},
+                Row::Page(n)=>(if n<g.offset{"Previous games"}else{"More games"}.into(),format!("Page {} of {}",n/shelf::PAGE+1,g.personal.len().div_ceil(shelf::PAGE)),String::new()),
             };
             let mut copy = div()
                 .flex()
@@ -537,9 +568,8 @@ impl Bluefin {
             .clamp(39., 126.);
         let play = g.play.as_ref().unwrap();
         let title = match play {
-            Play::Display => "Play from a phone".to_string(),
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Play::Computer { .. } => "Play from a PC".to_string(),
+            Play::Display => "CHIP-8 from your phone".to_string(),
+            Play::Setup(route) => route.title().to_string(),
             _ => g.rows[g.index].title.clone(),
         };
         let mut root = div()
@@ -626,10 +656,39 @@ impl Bluefin {
                             .child(text(include_str!("TETANES-LICENSE-MIT"), 13., MUTED)),
                     );
             }
+            if let Play::Chip(_) = play
+                && (CLASSICS..PARTIES).contains(&g.index)
+            {
+                menu = menu.child(
+                    text(
+                        format!(
+                            "{}   ·   CC0   ·   CHIP-8 Community Archive",
+                            collection::author(g.index - CLASSICS)
+                        ),
+                        14.,
+                        MUTED,
+                    )
+                    .text_center(),
+                );
+            }
+            if matches!(play, Play::Table(_)) && g.index == 7 {
+                menu = menu.child(
+                    div()
+                        .id("chess-license")
+                        .w(px((width - 48.).clamp(220., 600.)))
+                        .max_h(px(95.))
+                        .overflow_y_scroll()
+                        .child(text(
+                            include_str!("table/COZY-CHESS-LICENSE-MIT"),
+                            12.,
+                            MUTED,
+                        )),
+                );
+            }
             if g.can_invite() {
                 menu = menu.child(
                     text(
-                        if matches!(play, Play::Chip(_)) {
+                        if matches!(play,Play::Table(_)){ "Share a private code. You play first and your opponent plays on their phone." }else if matches!(play, Play::Chip(_)) {
                             "Connect shares this game screen and keypad with one phone."
                         } else {
                             "Up to four phones can answer over Bluefin Connect."
@@ -643,7 +702,36 @@ impl Bluefin {
             }
             return root.child(content.child(menu));
         }
+        if let Play::Setup(r) = play {
+            return root.child(
+                content.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .my_auto()
+                        .items_center()
+                        .max_w(px(590.))
+                        .child(
+                            text(r.title(), if tv { 32. } else { 24. }, WHITE)
+                                .font_weight(FontWeight::BOLD),
+                        )
+                        .child(
+                            text(r.explanation(), if tv { 22. } else { 17. }, MUTED).text_center(),
+                        )
+                        .child(action("activate-service", r.action(), true, "enter", cx))
+                        .child(action("cancel-service", "Back", false, "escape", cx)),
+                ),
+            );
+        }
         let (status, help) = match play {
+            Play::Setup(_) | Play::Table(_) | Play::Party(_) | Play::Arcade(_) => {
+                (String::new(), "")
+            }
+            Play::Chip(_) if (CLASSICS..PARTIES).contains(&g.index) => (
+                format!("{}  ·  CC0", collection::author(g.index - CLASSICS)),
+                collection::help(g.index - CLASSICS),
+            ),
             Play::Light(b) => (
                 format!(
                     "{} / 16 lit   ·   {} {}",
@@ -714,15 +802,6 @@ impl Bluefin {
                 },
             ),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Play::Computer { installed } => (
-                if *installed {
-                    "Open Moonlight?"
-                } else {
-                    "Set up Moonlight"
-                }
-                .into(),
-                "Use your own computer running Sunshine. Only stream games you have permission to play.",
-            ),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Play::External => (
                 "Open another app?".into(),
@@ -745,7 +824,9 @@ impl Bluefin {
             )
             .child(action(
                 "game-menu",
-                if matches!(play, Play::Chip(_) | Play::Quiz(_))
+                if matches!(play, Play::Table(_)) && g.can_invite() && g.room.is_none() {
+                    "Menu · Invite"
+                } else if matches!(play, Play::Chip(_) | Play::Quiz(_))
                     && g.room.is_none()
                     && g.can_invite()
                     && width > 460.
@@ -759,20 +840,48 @@ impl Bluefin {
                 cx,
             ));
         content = content.child(heading);
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .flex_none()
-            .gap_2()
-            .child(
+        let mut body = div().flex().flex_col().items_center().flex_none().gap_2();
+        if !status.is_empty() {
+            body = body.child(
                 text(status, if tv { 24. } else { 16. }, MINT).font_weight(FontWeight::SEMIBOLD),
             );
+        }
         let done = g.finished();
-        if !tight && !done {
+        if !tight && !done && !help.is_empty() {
             body = body.child(text(help, if tv { 20. } else { 15. }, MUTED).text_center())
         }
+        let inner_width = if side && g.room.is_some() {
+            (width - if tv { 304. } else { 242. }).max(260.)
+        } else {
+            width
+        };
+        let inner_height = (height - 78.).max(165.);
         body = match play {
+            Play::Setup(_) => unreachable!(),
+            Play::Arcade(a) => body.child(a.view(inner_width, inner_height, g.cursor, cx)),
+            Play::Table(t) => body.child(t.view(inner_width, inner_height, g.cursor, cx)),
+            Play::Party(p) => {
+                body.child(p.view(inner_width, inner_height, g.cursor, g.room.as_ref(), cx))
+            }
+            Play::Chip(_) if (CLASSICS..PARTIES).contains(&g.index) => {
+                let i = g.index - CLASSICS;
+                let picture = (inner_width - if side { 294. } else { 36. })
+                    .min(if side {
+                        (inner_height - 85.) * 2.
+                    } else {
+                        (inner_height - 267.) * 2.
+                    })
+                    .clamp(164., 820.);
+                let mut panel = div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .when(!side, |d| d.flex_col());
+                if let Some(frame) = &g.image {
+                    panel = panel.child(img(frame.clone()).w(px(picture)).h(px(picture * 0.5)))
+                }
+                body.child(panel.child(collection::controls_at(i, g.cursor, cx)))
+            }
             Play::Light(_) | Play::Pairs(_) => body.child(self.game_grid(size, cx)),
             Play::Run(r) => body.child(
                 self.course(
@@ -820,28 +929,6 @@ impl Bluefin {
                 }
             }
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Play::Computer { installed } => body
-                .child(text(
-                    if *installed {
-                        "Choose your paired PC and game in Moonlight."
-                    } else {
-                        "Install Moonlight on this device and pair it with your PC."
-                    },
-                    17.,
-                    WHITE,
-                ))
-                .child(action(
-                    "open-pc",
-                    if *installed {
-                        "Open Moonlight"
-                    } else {
-                        "Visit Moonlight website"
-                    },
-                    true,
-                    "enter",
-                    cx,
-                ))
-                .child(action("cancel-pc", "Cancel", false, "escape", cx)),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Play::External => body
                 .child(text(g.rows[g.index].description.clone(), 18., WHITE))
