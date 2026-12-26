@@ -131,7 +131,7 @@ This inventory covers the shared view in this app, its two web entry points and 
 
 | Check | Coverage |
 | --- | --- |
-| `cargo +1.100.1 test --offline --locked --features render-tests --lib` | The regular suite runs offline. Opt-in tests require their own fixtures or network access. |
+| `cargo +1.101.0 test --offline --locked --features render-tests --lib` | The regular suite runs offline. Opt-in tests require their own fixtures or network access. |
 | [Navigation audit](src/navigation_audit.rs) | Nine checks cover bottom, sidebar and top navigation, all 14 destinations, deferred activation, cancellation, guide, 19 search scopes, unlinked TV and collection choices, Settings and public source rows. |
 | [Touch tests](src/touch_tests.rs) | Axis selection, cancellation, momentum, first menu tap, details and playback targets. |
 | `BLUEFIN_TEST_FFMPEG="$(command -v ffmpeg)" node --test tests/*.test.mjs` | 27 passed, including generated audio, lyrics, quality, output, provider and YouTube tests. |
