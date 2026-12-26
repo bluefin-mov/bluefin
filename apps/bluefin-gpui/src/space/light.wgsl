@@ -4,6 +4,7 @@
 @group(0) @binding(0) var picture:texture_2d<f32>;
 @group(0) @binding(1) var linearSampler:sampler;
 @group(0) @binding(2) var<uniform> rasterScale:vec4f;
+override NATIVE_LIGHT_SAMPLING:bool=false;
 @vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
     return vec4f(f32((i<<1u)&2u)*2.-1.,f32(i&2u)*2.-1.,0.,1.);
 }
@@ -15,6 +16,25 @@
     let size=vec2f(textureDimensions(picture));
     let span=size*rasterScale.xy/vec2f(96.,64.);
     let lo=floor(pixel.xy)*span+.5*size*(1.-rasterScale.xy);
+    if NATIVE_LIGHT_SAMPLING {
+        // Limit only indirect light estimation to 4x4 samples per bin.
+        // Stagger strata across bins to avoid aliasing thin stripes. Keep
+        // the offsets fixed across frames so a still image never flickers.
+        let cell=floor(pixel.xy);
+        let phase=fract(cell*vec2f(.75487767,.56984029));
+        var sum=vec3f(0.);
+        for(var j=0;j<16;j++){
+            let grid=vec2f(f32(j%4),f32(j/4));
+            let jitter=fract(phase+grid.yx*vec2f(.618034,.414214));
+            let at=lo+span*(grid+.1+.8*jitter)*.25;
+            // Bins outside the displayed video are black, not edge-clamped.
+            if all(at>=vec2f(0.)) && all(at<size) {
+                let c=textureLoad(picture,vec2i(at),0).rgb;
+                sum+=select(pow((c+.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(.04045));
+            }
+        }
+        return vec4f(sqrt(sum/16.),1.);
+    }
     let hi=lo+span;
     let start=vec2i(max(floor(lo),vec2f(0.)));
     let end=vec2i(min(ceil(hi),size));

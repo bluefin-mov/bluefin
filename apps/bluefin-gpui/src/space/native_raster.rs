@@ -3,14 +3,29 @@
 use super::*;
 
 const RESOLVE: &str = r#"
-struct Vertex { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+struct Vertex { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) tint: vec3f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> Vertex {
     let p = array(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.))[i];
-    return Vertex(vec4f(p, 0., 1.), p * vec2f(.5, -.5) + .5);
+    // The final row of the integration map holds the six emitter cells
+    // in square-root encoded linear RGB. Integrate once per vertex.
+    var energy=vec3f(0.);
+    for(var j=0;j<6;j++) {
+        let c=textureLoad(zones, vec2i(j,4),0).rgb;
+        energy+=c*c;
+    }
+    return Vertex(vec4f(p, 0., 1.), p * vec2f(.5, -.5) + .5,energy/6.);
 }
 @group(0) @binding(0) var room: texture_2d<f32>;
 @group(0) @binding(1) var linear: sampler;
-@fragment fn fs(v: Vertex) -> @location(0) vec4f { return textureSample(room, linear, v.uv); }
+@group(0) @binding(2) var lit: texture_2d<f32>;
+@group(0) @binding(3) var zones: texture_2d<f32>;
+@fragment fn fs(v: Vertex) -> @location(0) vec4f {
+    let base=textureSample(room,linear,v.uv).rgb;
+    let white=textureSample(lit,linear,v.uv).rgb;
+    // Bake the response of each surface to unit screen light. Interpolate
+    // energy, not gamma-encoded colors, so black frames add no light.
+    return vec4f(sqrt(mix(base*base,white*white,v.tint)),1.);
+}
 "#;
 
 pub(super) fn layout(d: &g::Device) -> g::PipelineLayout {
@@ -51,7 +66,23 @@ pub(super) fn layout(d: &g::Device) -> g::PipelineLayout {
     })
 }
 
+// Do not include the movie timestamp, VU meters or sky animation here.
+// The screen and its light are sampled from the current decoder image.
+#[derive(PartialEq)]
+pub(super) struct View {
+    pub pose: [f32; 36],
+    pub controls: [f32; 16],
+    pub lamps: [u32; 30],
+    pub flags: u32,
+    pub minute: i64,
+}
+
 pub(super) struct Raster {
+    pub view: Option<View>,
+    pub white: Option<g::TextureView>,
+    pub picture: g::RenderPipeline,
+    pub dark_source: g::TextureView,
+    pub bright_source: g::TextureView,
     pub extent: [u32; 2],
     format: g::TextureFormat,
     pub color: Option<g::TextureView>,
@@ -63,6 +94,7 @@ pub(super) struct Raster {
 impl Raster {
     pub fn new(
         d: &g::Device,
+        q: &g::Queue,
         shader: &g::ShaderModule,
         layout: &g::PipelineLayout,
         format: g::TextureFormat,
@@ -105,7 +137,35 @@ impl Raster {
             multiview_mask: None,
             cache: None,
         });
+        let sample = |value| {
+            let data = [value, value, value, 255];
+            d.create_texture_with_data(
+                q,
+                &g::TextureDescriptor {
+                    label: Some("Screen illumination reference"),
+                    size: g::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: g::TextureDimension::D2,
+                    format: g::TextureFormat::Rgba8Unorm,
+                    usage: g::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                g::util::TextureDataOrder::LayerMajor,
+                &data,
+            )
+            .create_view(&Default::default())
+        };
         Self {
+            view: None,
+            white: None,
+            dark_source: sample(0),
+            bright_source: sample(255),
+            picture: native_picture::pipeline(d, layout, format),
             extent: [0; 2],
             format,
             color: None,
@@ -116,16 +176,39 @@ impl Raster {
         }
     }
     pub fn clear(&mut self) {
+        self.view = None;
+        self.white = None;
         self.color = None;
         self.depth = None;
         self.group = None;
         self.extent = [0; 2];
     }
-    pub fn prepare(&mut self, d: &g::Device, sampler: &g::Sampler, extent: [u32; 2]) {
-        if self.extent == extent && self.color.is_some() {
+    pub fn prepare(
+        &mut self,
+        d: &g::Device,
+        sampler: &g::Sampler,
+        extent: [u32; 2],
+        zones: &g::TextureView,
+        bake: bool,
+    ) {
+        if self.extent == extent && self.color.is_some() && self.white.is_some() == bake {
             return;
         }
+        self.view = None;
         self.extent = extent;
+        self.white = bake.then(|| {
+            texture(
+                d,
+                g::Extent3d {
+                    width: extent[0],
+                    height: extent[1],
+                    depth_or_array_layers: 1,
+                },
+                self.format,
+                g::TextureUsages::RENDER_ATTACHMENT | g::TextureUsages::TEXTURE_BINDING,
+            )
+            .create_view(&Default::default())
+        });
         let color = texture(
             d,
             g::Extent3d {
@@ -149,6 +232,16 @@ impl Raster {
                 g::BindGroupEntry {
                     binding: 1,
                     resource: g::BindingResource::Sampler(sampler),
+                },
+                g::BindGroupEntry {
+                    binding: 2,
+                    resource: g::BindingResource::TextureView(
+                        self.white.as_ref().unwrap_or(&color),
+                    ),
+                },
+                g::BindGroupEntry {
+                    binding: 3,
+                    resource: g::BindingResource::TextureView(zones),
                 },
             ],
         }));
@@ -177,6 +270,53 @@ impl Raster {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn read_center(d: &g::Device, q: &g::Queue, image: &g::Texture) -> [u8; 4] {
+        let bytes = d.create_buffer(&g::BufferDescriptor {
+            label: Some("Native renderer pixel readback"),
+            size: 256,
+            usage: g::BufferUsages::COPY_DST | g::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = d.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            g::TexelCopyTextureInfo {
+                texture: image,
+                mip_level: 0,
+                origin: g::Origin3d {
+                    x: image.width() / 2,
+                    y: image.height() / 2,
+                    z: 0,
+                },
+                aspect: g::TextureAspect::All,
+            },
+            g::TexelCopyBufferInfo {
+                buffer: &bytes,
+                layout: g::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            g::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        q.submit([encoder.finish()]);
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        bytes
+            .slice(..)
+            .map_async(g::MapMode::Read, move |result| send.send(result).unwrap());
+        d.poll(g::PollType::wait_indefinitely()).unwrap();
+        recv.recv().unwrap().unwrap();
+        let mapped = bytes.slice(..).get_mapped_range();
+        let pixel = mapped[..4].try_into().unwrap();
+        drop(mapped);
+        bytes.unmap();
+        pixel
+    }
+
     #[test]
     #[ignore = "requires a graphics adapter; run with --features wgpu/vulkan on Linux"]
     fn native_room_pipelines_validate_on_a_real_device() {
@@ -197,7 +337,13 @@ mod tests {
             label: Some("Actual room shader"),
             source: g::ShaderSource::Wgsl(include_str!("interior.wgsl").into()),
         });
-        let mut raster = Raster::new(&d, &shader, &material_layout, g::TextureFormat::Rgba8Unorm);
+        let mut raster = Raster::new(
+            &d,
+            &q,
+            &shader,
+            &material_layout,
+            g::TextureFormat::Rgba8Unorm,
+        );
         let pipeline = d.create_render_pipeline(&g::RenderPipelineDescriptor {
             label: Some("Actual movie pipeline"), layout: Some(&material_layout),
             vertex: g::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(),
@@ -214,13 +360,43 @@ mod tests {
             mag_filter: g::FilterMode::Linear,
             ..Default::default()
         });
-        raster.prepare(&d, &sampler, [64, 36]);
+        let zones = texture(
+            &d,
+            g::Extent3d {
+                width: 12,
+                height: 5,
+                depth_or_array_layers: 1,
+            },
+            g::TextureFormat::Rgba8Unorm,
+            g::TextureUsages::TEXTURE_BINDING,
+        )
+        .create_view(&Default::default());
+        raster.prepare(&d, &sampler, [64, 36], &zones, true);
         let uniform = d.create_buffer(&g::BufferDescriptor {
             label: None,
             size: UNIFORM_BYTES as u64,
-            usage: g::BufferUsages::UNIFORM,
+            usage: g::BufferUsages::UNIFORM | g::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mut parameters = vec![0f32; UNIFORM_BYTES / 4];
+        parameters[..2].copy_from_slice(&[1., 1.]);
+        for offset in [4, 20] {
+            for diagonal in [0, 5, 10, 15] {
+                parameters[offset + diagonal] = 1.;
+            }
+        }
+        parameters[14] = 0.1;
+        parameters[38] = 1.;
+        parameters[48] = 6.;
+        parameters[49] = 1.;
+        q.write_buffer(
+            &uniform,
+            0,
+            &parameters
+                .iter()
+                .flat_map(|n| n.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
         let view = raster.color.as_ref().unwrap();
         let entries: Vec<_> = (0..16)
             .filter(|&binding| binding != 8)
@@ -229,6 +405,7 @@ mod tests {
                 resource: match binding {
                     0 => uniform.as_entire_binding(),
                     1 => g::BindingResource::Sampler(&sampler),
+                    6 => g::BindingResource::TextureView(&raster.bright_source),
                     _ => g::BindingResource::TextureView(view),
                 },
             })
@@ -241,9 +418,24 @@ mod tests {
         let vertices = d.create_buffer(&g::BufferDescriptor {
             label: None,
             size: 6 * geometry::STRIDE as u64,
-            usage: g::BufferUsages::VERTEX,
+            usage: g::BufferUsages::VERTEX | g::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let mut movie_vertices = vec![0u8; 6 * geometry::STRIDE];
+        for (vertex, [x, y, u, v]) in movie_vertices.chunks_exact_mut(geometry::STRIDE).zip([
+            [-0.7, 0.7, 0., 0.],
+            [0.7, 0.7, 1., 0.],
+            [0.7, -0.7, 1., 1.],
+            [-0.7, 0.7, 0., 0.],
+            [0.7, -0.7, 1., 1.],
+            [-0.7, -0.7, 0., 1.],
+        ]) {
+            let values = [x, y - 0.722, 1.59, 0., 0., 1., u, v, 20.];
+            for (bytes, value) in vertex.chunks_exact_mut(4).zip(values) {
+                bytes.copy_from_slice(&f32::to_le_bytes(value));
+            }
+        }
+        q.write_buffer(&vertices, 0, &movie_vertices);
         let target = texture(
             &d,
             g::Extent3d {
@@ -252,7 +444,7 @@ mod tests {
                 depth_or_array_layers: 1,
             },
             g::TextureFormat::Rgba8Unorm,
-            g::TextureUsages::RENDER_ATTACHMENT,
+            g::TextureUsages::RENDER_ATTACHMENT | g::TextureUsages::COPY_SRC,
         );
         let target_depth = depth(&d, &target);
         let target = target.create_view(&Default::default());
@@ -296,13 +488,150 @@ mod tests {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&pipeline);
+            pass.set_pipeline(&raster.picture);
             pass.set_bind_group(0, &group, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.draw(0..6, 1..2);
         }
         q.submit([encoder.finish()]);
         d.poll(g::PollType::wait_indefinitely()).unwrap();
+        let pixel = read_center(&d, &q, target.texture());
+        assert!(
+            pixel[..3].iter().all(|&channel| channel >= 250),
+            "native_picture did not shade the visible white movie: {pixel:?}"
+        );
+        let error = pollster::block_on(errors.pop());
+        assert!(error.is_none(), "{error:?}");
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter; run with --features wgpu/vulkan on Linux"]
+    fn native_room_resolve_preserves_ambient_and_tracks_colored_screen_energy() {
+        let instance = g::Instance::new(g::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&g::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .expect("software graphics adapter");
+        let (d, q) =
+            pollster::block_on(adapter.request_device(&g::DeviceDescriptor::default())).unwrap();
+        let errors = d.push_error_scope(g::ErrorFilter::Validation);
+        let shader = d.create_shader_module(g::ShaderModuleDescriptor {
+            label: Some("Actual room shader"),
+            source: g::ShaderSource::Wgsl(include_str!("interior.wgsl").into()),
+        });
+        let mut raster = Raster::new(&d, &q, &shader, &layout(&d), g::TextureFormat::Rgba8Unorm);
+        let sampler = d.create_sampler(&g::SamplerDescriptor {
+            min_filter: g::FilterMode::Linear,
+            mag_filter: g::FilterMode::Linear,
+            ..Default::default()
+        });
+        let zones = texture(
+            &d,
+            g::Extent3d {
+                width: 12,
+                height: 5,
+                depth_or_array_layers: 1,
+            },
+            g::TextureFormat::Rgba8Unorm,
+            g::TextureUsages::TEXTURE_BINDING | g::TextureUsages::COPY_DST,
+        );
+        raster.prepare(
+            &d,
+            &sampler,
+            [8, 8],
+            &zones.create_view(&Default::default()),
+            true,
+        );
+        let ambient = [32u8, 64, 96];
+        let lit = [160u8, 200, 224];
+        let mut encoder = d.create_command_encoder(&Default::default());
+        for (view, rgb) in [
+            (raster.color.as_ref().unwrap(), ambient),
+            (raster.white.as_ref().unwrap(), lit),
+        ] {
+            let _pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
+                color_attachments: &[Some(g::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: g::Operations {
+                        load: g::LoadOp::Clear(g::Color {
+                            r: rgb[0] as f64 / 255.,
+                            g: rgb[1] as f64 / 255.,
+                            b: rgb[2] as f64 / 255.,
+                            a: 1.,
+                        }),
+                        store: g::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        q.submit([encoder.finish()]);
+        let target = texture(
+            &d,
+            g::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            g::TextureFormat::Rgba8Unorm,
+            g::TextureUsages::RENDER_ATTACHMENT | g::TextureUsages::COPY_SRC,
+        );
+        for (name, cells) in [
+            ("black", [[0u8; 3]; 6]),
+            ("white", [[255u8; 3]; 6]),
+            ("colored", [[255u8, 128, 0]; 6]),
+            (
+                "mixed",
+                [
+                    [255, 0, 0],
+                    [0, 255, 0],
+                    [0, 0, 255],
+                    [255, 255, 255],
+                    [0, 0, 0],
+                    [128, 64, 32],
+                ],
+            ),
+        ] {
+            // Other rows and the unused half of the map are deliberately
+            // white; only the six designated emitter cells may contribute.
+            let mut map = vec![255u8; 12 * 5 * 4];
+            for (index, rgb) in cells.iter().enumerate() {
+                map[(4 * 12 + index) * 4..(4 * 12 + index) * 4 + 3].copy_from_slice(rgb);
+            }
+            q.write_texture(
+                zones.as_image_copy(),
+                &map,
+                g::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(48),
+                    rows_per_image: None,
+                },
+                zones.size(),
+            );
+            let mut encoder = d.create_command_encoder(&Default::default());
+            raster.resolve(&mut encoder, &target.create_view(&Default::default()));
+            q.submit([encoder.finish()]);
+            let pixel = read_center(&d, &q, &target);
+            for channel in 0..3 {
+                let energy = cells
+                    .iter()
+                    .map(|rgb| (rgb[channel] as f64 / 255.).powi(2))
+                    .sum::<f64>()
+                    / 6.;
+                let a = ambient[channel] as f64 / 255.;
+                let b = lit[channel] as f64 / 255.;
+                let expected = ((a * a + (b * b - a * a) * energy).sqrt() * 255.).round() as u8;
+                assert!(
+                    (pixel[channel] as i16 - expected as i16).abs() <= 1,
+                    "{name} channel {channel}: got {pixel:?}, expected {expected}"
+                );
+            }
+            assert_eq!(pixel[3], 255);
+            eprintln!("native room {name} resolve pixel {pixel:?}");
+        }
         let error = pollster::block_on(errors.pop());
         assert!(error.is_none(), "{error:?}");
     }

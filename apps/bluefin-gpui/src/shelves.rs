@@ -228,6 +228,7 @@ impl Bluefin {
         true
     }
 
+    #[cfg(target_os = "tvos")]
     pub(super) fn shelf_is_moving(&self, title: &str) -> bool {
         self.shelves
             .moving
