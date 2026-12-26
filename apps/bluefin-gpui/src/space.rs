@@ -44,6 +44,7 @@ enum Command {
     Next,
     Lines,
     Curve,
+    Rooms(crate::catalog::RoomMode),
 }
 type Frame = Closure<dyn FnMut(f64, JsValue)>;
 type Listener = Closure<dyn FnMut(web_sys::Event)>;
@@ -389,7 +390,24 @@ impl Scene {
     fn follower(&self) -> bool {
         self.party.borrow().as_ref().is_some_and(|p| p.follower())
     }
+    fn return_to_playback(&self) {
+        let opener = ["picture", "lighting", "view", "volume", "remote"].into_iter()
+            .filter_map(|key| self.button(key))
+            .find(|button| button.get_attribute("aria-expanded").as_deref() == Some("true"));
+        self.tray("playback");
+        if let Some(button) = opener.and_then(|button| button.dyn_into::<HtmlElement>().ok()) {
+            let _ = button.focus();
+        }
+    }
     fn tray(&self, selected: &str) {
+        television::sync_room_mode(&self.root);
+        if let Ok(sections) = self.root.query_selector_all("details.room-advanced[open]") {
+            for index in 0..sections.length() {
+                if let Some(section) = sections.item(index).and_then(|node| node.dyn_into::<web_sys::Element>().ok()) {
+                    let _ = section.remove_attribute("open");
+                }
+            }
+        }
         self.controls_changed.set(true);
         for name in [
             "playback", "picture", "lighting", "view", "volume", "remote",
@@ -1483,6 +1501,9 @@ impl Scene {
         }
         if let Some(e) = event.dyn_ref::<web_sys::KeyboardEvent>() {
             e.stop_propagation();
+            // Native summary, button and slider behavior keeps keyboard input
+            // inside the menu. Camera shortcuts belong to the room surface.
+            if key.is_some() && e.key() != "Escape" { return; }
             match e.key().as_str() {
                 "w" | "ArrowUp" => self.walk(0.1, 0.),
                 "s" | "ArrowDown" => self.walk(-0.1, 0.),
@@ -1491,7 +1512,7 @@ impl Scene {
                 "Escape" if self.root.has_attribute("data-party") => {
                     flag(&self.root, "data-party", false)
                 }
-                "Escape" if self.root.has_attribute("data-edit") => self.tray("playback"),
+                "Escape" if self.root.has_attribute("data-edit") => self.return_to_playback(),
                 "Escape" if self.screen && television::expanded(&self.video) => {
                     television::collapse(&self.video);
                 }
@@ -1513,6 +1534,10 @@ impl Scene {
                 return;
             }
             match k {
+                "panel-done" => self.return_to_playback(),
+                "rooms-on" | "rooms-off" | "rooms-auto" => {
+                    send(Command::Rooms(crate::catalog::RoomMode::parse(k.strip_prefix("rooms-"))));
+                }
                 "close" => send(Command::Close),
                 "collapse" => send(Command::Minimize),
                 "minimize" => {
@@ -2111,6 +2136,25 @@ impl Bluefin {
         }
     }
 
+    pub(super) fn choose_room_mode(&mut self, mode: crate::catalog::RoomMode, cx: &mut Context<Self>) {
+        let Some(media) = self.room.gallery.as_ref().map(|g| g.scene.video.clone()).or_else(|| self.video_element()) else { return };
+        match host::apply_room_preference(&media, mode) {
+            Ok(enabled) => {
+                self.preferences.rooms = mode;
+                if enabled { self.enter_room(cx); } else {
+                    self.room.gallery = None;
+                    television::reveal_direct(&media);
+                }
+                self.changed(cx);
+            }
+            Err(message) => {
+                if let Some(gallery) = &self.room.gallery {
+                    if let Ok(Some(label)) = gallery.scene.root.query_selector("p.notice") { label.set_text_content(Some(&message)); }
+                } else { television::preference_error(&media, &message); }
+            }
+        }
+    }
+
     fn start_room(&mut self, primary: bool, cx: &mut Context<Self>) {
         if self.room.gallery.is_some() {
             return;
@@ -2124,7 +2168,9 @@ impl Bluefin {
                 v
             }
         };
-        if host::direct(&media) || self.preferences.rooms == crate::catalog::RoomMode::Off {
+        // The current element has already latched its route from the shared
+        // preference. The settings screen may still have the previous title’s value.
+        if host::direct(&media) || host::room_mode() == crate::catalog::RoomMode::Off {
             return;
         }
         let screen =
@@ -2153,6 +2199,7 @@ impl Bluefin {
                             return;
                         }
                         match action {
+                            Command::Rooms(mode) => ui.choose_room_mode(mode, cx),
                             Command::Remote => (),
                             Command::Ready => host::television::hide(&scene.video),
                             Command::Close | Command::Failed => {

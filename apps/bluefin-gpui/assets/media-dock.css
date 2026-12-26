@@ -149,3 +149,31 @@
 }
 @media(prefers-reduced-motion:reduce){:is(#bf-tv,#bf-room) .bar,:is(#bf-tv,#bf-room) .bar button,#bf-room canvas {transition:none!important;transform:none!important}}
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span,p) {background:#071828!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}
+
+/* One smoky surface for both presentations, with clear section hierarchy. */
+:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span) {
+ background:linear-gradient(145deg,#41536acc,#253449db)!important;
+ color:#fff;border-color:#dbe6ff40;box-shadow:inset 0 1px 1px #e4edff24,0 10px 28px #08111f40;
+ -webkit-backdrop-filter:blur(18px) saturate(115%);backdrop-filter:blur(18px) saturate(115%)
+}
+:is(#bf-tv,#bf-room) .panel-title {display:block;width:100%;box-sizing:border-box;text-align:left;padding:10px 10px 5px;font:700 17px/1.3 system-ui;color:white}
+:is(#bf-tv,#bf-room) .panel-label {display:block;width:100%;box-sizing:border-box;padding:10px 10px 4px;text-align:left;color:#e0e7f5;font:600 12px/1.3 system-ui}
+:is(#bf-tv,#bf-room) .panel-description {padding:8px 10px 12px;color:#d2dcec;font:400 13px/1.45 system-ui;text-align:left}
+:is(#bf-tv,#bf-room) .room-mode {width:100%;box-sizing:border-box;padding:3px 6px 8px;gap:5px;flex-wrap:nowrap}
+:is(#bf-tv,#bf-room) .room-mode button {flex:1;min-height:44px;border-radius:16px;background:#b5c7eb12!important;font:600 13px system-ui;color:white}
+:is(#bf-tv,#bf-room) .bar button:is([aria-pressed=true],[aria-expanded=true],:focus-visible) {background:#939eff42!important;box-shadow:inset 0 0 0 1px #b8c0ff73!important;color:white}
+:is(#bf-tv,#bf-room) button:focus-visible {outline:2px solid #b5baff;outline-offset:1px}
+#bf-room #room-remote .pad {background:#24364d7a}
+#bf-room #room-remote .panel-title {text-align:center}
+#bf-room .toolbar [data-key=native] {display:none!important}
+#bf-tv[data-flat] .head,#bf-tv[data-flat] .target,#bf-tv[data-flat] #bf-playback,#bf-tv[data-flat] [data-action=lighting],#bf-tv[data-flat] [data-action=collapse],#bf-tv[data-flat] [data-action=native] {display:none!important}
+#bf-tv[data-flat] {z-index:38}
+#bf-tv[data-flat] .deck {display:flex;left:auto;right:12px;top:calc(64px + env(safe-area-inset-top,0px));bottom:auto;width:min(360px,calc(100% - 24px));max-height:calc(100% - 76px - env(safe-area-inset-top,0px));padding:6px;overflow:auto}
+#bf-tv[data-flat]:not([data-edit]) .deck {width:min(202px,calc(100% - 24px))}
+#bf-tv[data-flat] .toolbar {display:flex;width:100%;border:0;gap:4px;padding:0;order:-1}
+#bf-tv[data-flat] .tray:not([hidden]) {min-height:0;flex:1 1 auto;overflow-y:auto;justify-content:flex-start}
+#bf-tv[data-flat] .toolbar .group {display:contents}
+#bf-tv[data-flat] .toolbar button {flex:1;flex-direction:row;font-size:14px;min-height:44px}
+#bf-tv[data-flat] .tray {grid-area:auto;border:0}
+#bf-tv[data-flat] #bf-picture>.panel-label:last-of-type {display:none}
+@media(prefers-reduced-transparency:reduce),(prefers-contrast:more){:is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide button,.guide span) {background:#29394f!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important}}

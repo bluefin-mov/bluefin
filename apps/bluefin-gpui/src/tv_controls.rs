@@ -228,6 +228,10 @@ fn notice(root: &HtmlElement, message: &str) {
     }
 }
 
+pub(crate) fn preference_error(video: &HtmlVideoElement, message: &str) {
+    if let Some(root) = panel(video) { notice(&root, message); }
+}
+
 pub(crate) fn airplay(v: &HtmlVideoElement, panel: &HtmlElement) {
     #[cfg(feature = "static-site")]
     if super::can_route() {
@@ -370,7 +374,8 @@ pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
 }
 
 fn tray(root: &HtmlElement, selected: &str) {
-    for name in ["playback", "picture", "lighting"] {
+    sync_room_mode(root);
+    for name in ["playback", "picture", "lighting", "rooms"] {
         let active = selected == name;
         if let Ok(Some(group)) = root.query_selector(&format!("#bf-{name}")) {
             flag(&group, "hidden", !active);
@@ -382,6 +387,19 @@ fn tray(root: &HtmlElement, selected: &str) {
         }
     }
     flag(root, "data-edit", selected != "playback");
+}
+
+pub(crate) fn sync_room_mode(root: &HtmlElement) {
+    let mode = super::room_mode().key();
+    for choice in ["on", "off", "auto"] {
+        if let Ok(buttons) = root.query_selector_all(&format!("[data-key=rooms-{choice}],[data-action=rooms-{choice}]")) {
+            for i in 0..buttons.length() {
+                if let Some(button) = buttons.item(i).and_then(|node| node.dyn_into::<web_sys::Element>().ok()) {
+                    let _ = button.set_attribute("aria-pressed", if choice == mode { "true" } else { "false" });
+                }
+            }
+        }
+    }
 }
 
 // Reflect the decoder state immediately, including changes initiated by
@@ -491,6 +509,10 @@ impl Drop for Idle {
     }
 }
 const MEDIA: &[&str] = &[
+    "pointerdown",
+    "pointermove",
+    "loadedmetadata",
+    "resize",
     "timeupdate",
     "playing",
     "pause",
@@ -515,6 +537,7 @@ impl Controls {
         root.set_hidden(true);
         dock(&root, include_str!("../assets/television.html"), false);
         doc.body()?.append_child(&root).ok()?;
+        if super::direct(video) { place_direct(video); }
         if let Ok(Some(name)) = root.query_selector(".name") {
             name.set_text_content(Some(title));
         }
@@ -533,6 +556,18 @@ impl Controls {
         let mut suppress = false;
         let listener = Closure::wrap(Box::new(move |event: web_sys::Event| {
             let kind = event.type_();
+            if matches!(kind.as_str(), "pointerdown" | "pointermove")
+                && event.target().as_ref().is_some_and(|t| t == v.unchecked_ref::<web_sys::EventTarget>())
+            {
+                if super::direct(&v) {
+                    idle.reveal(&panel, &v);
+                }
+                return;
+            }
+            if super::direct(&v) && kind != "timeupdate" {
+                place_direct(&v);
+            }
+            if kind == "resize" || kind == "scroll" { return; }
             if kind == "timeupdate" || kind == "durationchange" {
                 update_time(&panel, &v);
                 return;
@@ -653,7 +688,7 @@ impl Controls {
                 }
                 idle.reveal(&panel, &v);
                 notice(&panel, "");
-                if matches!(action.as_str(), "picture" | "lighting") {
+                if matches!(action.as_str(), "picture" | "lighting" | "rooms") {
                     let open = target.get_attribute("aria-expanded").as_deref() == Some("true");
                     tray(&panel, if open { "playback" } else { &action });
                     return;
@@ -671,6 +706,7 @@ impl Controls {
                     }
                 }
                 let update = match action.as_str() {
+                    "rooms-on" | "rooms-off" | "rooms-auto" => Update::Rooms(crate::catalog::RoomMode::parse(action.strip_prefix("rooms-"))),
                     "minimize" | "collapse" => {
                         collapse(&v);
                         Update::Gesture(crate::dismiss::Drag::Release(true))
@@ -831,6 +867,11 @@ impl Controls {
                 .add_event_listener_with_callback(name, listener.as_ref().unchecked_ref())
                 .ok()?;
         }
+        if let Some(window) = web_sys::window() {
+            for name in ["resize", "scroll"] {
+                let _ = window.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
+            }
+        }
         Some(Self {
             root,
             listener,
@@ -841,6 +882,11 @@ impl Controls {
 
 impl Drop for Controls {
     fn drop(&mut self) {
+        if let Some(window) = web_sys::window() {
+            for name in ["resize", "scroll"] {
+                let _ = window.remove_event_listener_with_callback(name, self.listener.as_ref().unchecked_ref());
+            }
+        }
         if let Some(d) = self.root.owner_document() {
             for name in FULLSCREEN_EVENTS {
                 let _ = d.remove_event_listener_with_callback(
@@ -877,6 +923,45 @@ pub(crate) fn hide(video: &HtmlVideoElement) {
     }
 }
 
+/// Keep presentation choices reachable over the existing flat decoder.
+/// The browser retains its native transport and caption controls here.
+pub(crate) fn place_direct(video: &HtmlVideoElement) {
+    let Some(root) = panel(video) else { return };
+    if matches!(video.get_attribute("data-native-player").as_deref(), Some("fullscreen" | "video")) || native(video) { hide(video); return; }
+    let area = video.get_bounding_client_rect();
+    if video.hidden() || area.width() < 80. || area.height() < 80. { root.set_hidden(true); return; }
+    let first = !root.has_attribute("data-flat") || root.hidden();
+    flag(&root, "data-flat", true);
+    // Anchor controls to the player viewport, not the letterboxed image.
+    // In portrait the image alone may only be 180 points high.
+    let style = if video.style().get_property_value("position").as_deref() == Ok("fixed") {
+        String::from("position:fixed;inset:0")
+    } else {
+        format!("position:fixed;left:{}px;top:{}px;width:{}px;height:{}px", area.left(), area.top(), area.width(), area.height())
+    };
+    if root.get_attribute("style").as_deref() != Some(style.as_str()) { let _ = root.set_attribute("style", &style); }
+    root.set_hidden(false);
+    if first { sync_room_mode(&root); }
+}
+
+pub(crate) fn reveal_direct(video: &HtmlVideoElement) {
+    place_direct(video);
+    let Some(root) = panel(video) else { return };
+    let video = video.clone();
+    // A switch may have left a tray open on the hidden flat toolbar.
+    // Return to the two shortcuts and restart the normal idle timer.
+    tray(&root, "playback");
+    if let Ok(event) = web_sys::Event::new("reveal") {
+        let _ = root.dispatch_event(&event);
+    }
+    // Reposition after the room removes its projected decoder plane. This
+    // also runs for paused playback, which has no future timeupdate to help.
+    let next = Closure::once_into_js(move || {
+        if root.is_connected() && video.is_connected() && super::direct(&video) { place_direct(&video); }
+    });
+    if let Some(window) = web_sys::window() { let _ = window.request_animation_frame(next.unchecked_ref()); }
+}
+
 pub(crate) fn flag(e: &web_sys::Element, key: &str, enabled: bool) {
     if e.has_attribute(key) == enabled {
         return;
@@ -911,6 +996,7 @@ thread_local! {
 }
 pub(crate) fn place(video: &HtmlVideoElement, area: Bounds<Pixels>, options: Options) {
     let Some(root) = panel(video) else { return };
+    flag(&root, "data-flat", false);
     let paused = video.paused();
     let active = video.has_attribute("data-cc-active");
     let available = video.has_attribute("data-cc-available");

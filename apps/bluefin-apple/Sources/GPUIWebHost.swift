@@ -198,6 +198,7 @@ private struct GPUIWebView: UIViewRepresentable {
     private let onYouTube: (URL) -> Void
     private let onNative: () -> Void
     private var roomObservation: AnyCancellable?
+    private var modeObservation: AnyCancellable?
     private var outputObservation: NSKeyValueObservation?
     private var startup: Task<Void, Never>?
 
@@ -269,6 +270,14 @@ private struct GPUIWebView: UIViewRepresentable {
             const bytes = Uint8Array.from(atob('\(seed)'), c => c.charCodeAt(0))
             const stored = JSON.parse(new TextDecoder().decode(bytes))
             for (const [k,v] of Object.entries(stored)) localStorage.setItem(k,v)
+            // Native playback covers the library without unloading its page.
+            // Keep the last sent value current so a subsequent change back
+            // to the previous setting is still sent to the native host.
+            window.addEventListener('bluefin-native-room-mode', ({detail}) => {
+                if (!['auto','on','off'].includes(detail)) return
+                localStorage.setItem('bluefin.gpui.rooms', detail)
+                stored['bluefin.gpui.rooms'] = detail
+            })
             window.addEventListener('bluefin-preferences', () => {
                 for (const key of \(keys)) {
                     let raw = localStorage.getItem(key)
@@ -330,6 +339,7 @@ private struct GPUIWebView: UIViewRepresentable {
     func close(_ view: WKWebView) {
         active = false
         roomObservation = nil
+        modeObservation = nil
         outputObservation = nil
         library?.close()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "bluefinPage", contentWorld: .page)
@@ -464,6 +474,18 @@ private struct GPUIWebView: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard active, webView.url == entry else { return }
+        modeObservation = NotificationCenter.default.publisher(for: Notification.Name("BluefinPlayerRoomModeChanged"))
+            .sink { [weak self, weak webView] notification in
+                guard let self, let webView, webView.url == self.entry,
+                      let mode = notification.object as? String,
+                      Self.validated("bluefin.gpui.rooms", mode) else { return }
+                Task { @MainActor [weak self, weak webView] in
+                    guard let self, let webView, webView.url == self.entry else { return }
+                    _ = try? await webView.callAsyncJavaScript(
+                        "window.dispatchEvent(new CustomEvent('bluefin-native-room-mode', {detail:mode}))",
+                        arguments: ["mode": mode], in: nil, contentWorld: .page)
+                }
+            }
         roomObservation = RoomPolicy.shared.$constrained.sink { [weak self, weak webView] limited in
             guard let self, self.active, let webView, webView.url == self.entry else { return }
             webView.evaluateJavaScript("window.__bluefinConstrained = \(limited)")

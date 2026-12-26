@@ -163,6 +163,25 @@ try {
         assert(await clip.evaluate(v => v.controls))
         assert.equal(await page.locator('#bf-room').count(), 0)
         assert(!received.slice(mark).some(path => /(?:furnishings|fixtures|lunar|heritage|bay)\.bin$/.test(path)))
+        // Presentation changes must preserve the actual decoder and playhead.
+        const original = await clip.elementHandle()
+        const before = await clip.evaluate(v => ({src:v.currentSrc,time:v.currentTime}))
+        await page.locator('#bf-tv[data-flat] [data-action=picture]').click()
+        for (const mode of ['on','off','auto']) {
+          assert(await page.locator(`#bf-picture [data-action=rooms-${mode}]`).isVisible())
+        }
+        await page.locator('#bf-tv[data-flat] [data-action=rooms]').click()
+        assert(await page.locator('#bf-rooms [data-action=rooms-auto]').isVisible())
+        await page.locator('#bf-rooms .room-mode [data-action=rooms-on]').click()
+        await page.waitForSelector('#bf-room[data-ready]', {timeout:45000})
+        assert(await original.evaluate(v => v.isConnected && !v.hasAttribute('data-bluefin-direct')))
+        await page.locator('#bf-room [data-key=view]').click()
+        await page.locator('#room-view [data-key=rooms-off]').click()
+        await page.waitForSelector('#bf-tv[data-flat]:not([hidden])')
+        assert.equal(await page.locator('#bf-room').count(), 0)
+        assert(await original.evaluate((v,b) => v.isConnected && v.currentSrc===b.src && v.currentTime>=b.time && !v.paused,before))
+        assert(await clip.evaluate(v => v.controls))
+        assert(await clip.evaluate(v => document.elementFromPoint(36,32) !== v), 'Video intercepted Back')
         await page.touchscreen.tap(36, 32)
         await page.waitForFunction(() => !document.querySelector('video[src^="blob:"]'))
         await page.waitForTimeout(450)
@@ -220,6 +239,7 @@ try {
           el.dispatchEvent(new Event('input', {bubbles:true}))
         }, value)
         await hit('lighting')
+        await hit('advanced-lights')
         const fixtures = page.locator('#bf-fixtures')
         assert(await fixtures.locator('option').count() >= 2)
         // Reset restores the room even if automatic dimming already
@@ -302,6 +322,22 @@ try {
         return result
       })
       assert.deepEqual(pip,[true,'inline','inline',false,'picture-in-picture',false,true])
+      if (roomFrames) {
+        // Paused presentations cannot rely on the next timeupdate for their toolbar.
+        const pausedAt = await decoder.evaluate(v => v.currentTime)
+        await decoder.evaluate(v => v.dispatchEvent(new Event('volumechange')))
+        await page.locator('#bf-room [data-key=view]').click()
+        await page.locator('#room-view [data-key=rooms-off]').click()
+        await page.waitForFunction(v => v.isConnected && v.hasAttribute('data-bluefin-direct')
+          && !document.querySelector('#bf-room'), decoder)
+        assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.rooms')), 'off')
+        await page.locator('#bf-tv[data-flat] [data-action=rooms]').click()
+        await page.locator('#bf-rooms .room-mode [data-action=rooms-on]').click()
+        await page.waitForSelector('#bf-room[data-ready]', {timeout:45000})
+        assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.rooms')), 'on')
+        assert(await decoder.evaluate(v => v.isConnected && v.paused && !v.hasAttribute('data-bluefin-direct')))
+        assert(Math.abs(await decoder.evaluate(v => v.currentTime) - pausedAt) < 0.05)
+      }
       await page.locator('#bf-room [data-key=collapse]').evaluate(el => el.click())
       await page.waitForFunction(v => !document.querySelector('#bf-room') &&
         v.isConnected && v.getBoundingClientRect().width === 80, decoder, {timeout:45000})
