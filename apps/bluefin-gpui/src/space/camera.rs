@@ -64,6 +64,11 @@ impl Camera {
             }
             let fit = 1.88 * (origin[2] - cabinet - z) * aspect / span;
             focal = focal.min(if room == 4 { fit } else { fit.max(1.07 * long) });
+            if room == 5 && width > 0. {
+                // Keep the same viewing angle across programmes, including
+                // scope movies. Leave room for the bezel on both sides.
+                focal = 1.8 * (origin[2] - cabinet - z) * aspect.min(16. / 9.) / width;
+            }
         }
         let f = if zoom < 1. {
             // Keep some zoom-out travel without ever reaching fisheye angles.

@@ -3,6 +3,7 @@
 use super::*;
 
 const RESOLVE: &str = r#"
+override EXTENDED:bool=false;
 struct Vertex { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1) tint: vec3f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> Vertex {
     let p = array(vec2f(-1., -1.), vec2f(3., -1.), vec2f(-1., 3.))[i];
@@ -24,9 +25,24 @@ struct Vertex { @builtin(position) p: vec4f, @location(0) uv: vec2f, @location(1
     let white=textureSample(lit,linear,v.uv).rgb;
     // Bake the response of each surface to unit screen light. Interpolate
     // energy, not gamma-encoded colors, so black frames add no light.
-    return vec4f(sqrt(mix(base*base,white*white,v.tint)),1.);
+    let rgb=sqrt(mix(base*base,white*white,v.tint));
+    if EXTENDED {
+        return vec4f(select(pow((rgb+.055)/1.055,vec3f(2.4)),rgb/12.92,rgb<=vec3f(.04045)),1.);
+    }
+    return vec4f(rgb,1.);
 }
 "#;
+
+pub(super) fn output_options(output: g::TextureFormat) -> g::PipelineCompilationOptions<'static> {
+    g::PipelineCompilationOptions {
+        constants: if output == g::TextureFormat::Rgba16Float {
+            &[("EXTENDED", 1.0)]
+        } else {
+            &[]
+        },
+        ..Default::default()
+    }
+}
 
 pub(super) fn layout(d: &g::Device) -> g::PipelineLayout {
     // Explicit layout is shared by both native pipelines. An automatically
@@ -77,6 +93,80 @@ pub(super) struct View {
     pub minute: i64,
 }
 
+// Cache the aperture, including room occluders and the receiver bezel, at
+// drawable resolution. Only a camera/scene change needs the four samples.
+// The decoder and room lighting still shade once per pixel. The multisample
+// attachments stay tile-local on hardware that supports memoryless textures.
+pub(super) struct Aperture {
+    samples: g::TextureView,
+    depth: g::TextureView,
+    resolved: g::TextureView,
+    pub group: g::BindGroup,
+}
+
+impl Aperture {
+    pub fn size(&self) -> g::Extent3d {
+        self.resolved.texture().size()
+    }
+
+    pub fn new(d: &g::Device, picture: &g::RenderPipeline, size: g::Extent3d) -> Self {
+        let temporary = |format| {
+            d.create_texture(&g::TextureDescriptor {
+                label: Some("Temporary TV silhouette"),
+                size,
+                mip_level_count: 1,
+                sample_count: 4,
+                dimension: g::TextureDimension::D2,
+                format,
+                usage: g::TextureUsages::RENDER_ATTACHMENT | g::TextureUsages::TRANSIENT,
+                view_formats: &[],
+            }).create_view(&Default::default())
+        };
+        let resolved = texture(
+            d, size, g::TextureFormat::R8Unorm,
+            g::TextureUsages::RENDER_ATTACHMENT | g::TextureUsages::TEXTURE_BINDING,
+        ).create_view(&Default::default());
+        let group = d.create_bind_group(&g::BindGroupDescriptor {
+            label: Some("TV aperture coverage"),
+            layout: &picture.get_bind_group_layout(1),
+            entries: &[g::BindGroupEntry {
+                binding: 0,
+                resource: g::BindingResource::TextureView(&resolved),
+            }],
+        });
+        Self {
+            samples: temporary(g::TextureFormat::R8Unorm),
+            depth: temporary(g::TextureFormat::Depth24Plus),
+            resolved,
+            group,
+        }
+    }
+
+    pub fn pass<'a>(&self, encoder: &'a mut g::CommandEncoder) -> g::RenderPass<'a> {
+        encoder.begin_render_pass(&g::RenderPassDescriptor {
+            label: Some("TV aperture coverage"),
+            color_attachments: &[Some(g::RenderPassColorAttachment {
+                view: &self.samples,
+                resolve_target: Some(&self.resolved),
+                depth_slice: None,
+                ops: g::Operations {
+                    load: g::LoadOp::Clear(g::Color::BLACK),
+                    store: g::StoreOp::Discard,
+                },
+            })],
+            depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
+                view: &self.depth,
+                depth_ops: Some(g::Operations {
+                    load: g::LoadOp::Clear(1.),
+                    store: g::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        })
+    }
+}
+
 pub(super) struct Raster {
     pub view: Option<View>,
     pub white: Option<g::TextureView>,
@@ -89,7 +179,8 @@ pub(super) struct Raster {
     pub depth: Option<g::TextureView>,
     group: Option<g::BindGroup>,
     copy: g::RenderPipeline,
-    pub depth_only: g::RenderPipeline,
+    pub silhouette: g::RenderPipeline,
+    pub aperture: Option<Aperture>,
 }
 impl Raster {
     pub fn new(
@@ -98,13 +189,30 @@ impl Raster {
         shader: &g::ShaderModule,
         layout: &g::PipelineLayout,
         format: g::TextureFormat,
+        output: g::TextureFormat,
     ) -> Self {
-        let depth_only = d.create_render_pipeline(&g::RenderPipelineDescriptor {
+        let coverage = d.create_shader_module(g::ShaderModuleDescriptor {
+            label: Some("TV silhouette"),
+            source: g::ShaderSource::Wgsl(r#"
+                @fragment fn fs(@location(3) @interpolate(flat, either) batch: vec2i) -> @location(0) f32 {
+                    return select(0., 1., batch.x == 20 || batch.x == 26);
+                }
+            "#.into()),
+        });
+        let silhouette = d.create_render_pipeline(&g::RenderPipelineDescriptor {
             label: Some("Native room occlusion"), layout: Some(layout),
-            vertex: g::VertexState { module: shader, entry_point: Some("vs"), compilation_options: Default::default(),
+            vertex: g::VertexState { module: shader, entry_point: Some("vs"),
+                compilation_options: Default::default(),
                 buffers: &[g::VertexBufferLayout { array_stride: geometry::STRIDE as u64, step_mode: g::VertexStepMode::Vertex,
                     attributes: &g::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32,4=>Float32x3,5=>Unorm8x4,6=>Unorm8x4,7=>Unorm8x4,8=>Unorm8x4] }] },
-            fragment: None, primitive: Default::default(), multisample: Default::default(), multiview_mask: None, cache: None,
+            fragment: Some(g::FragmentState {
+                module: &coverage, entry_point: Some("fs"), compilation_options: Default::default(),
+                targets: &[Some(g::ColorTargetState {
+                    format: g::TextureFormat::R8Unorm, blend: None, write_mask: g::ColorWrites::RED,
+                })],
+            }),
+            primitive: Default::default(), multisample: g::MultisampleState { count: 4, ..Default::default() },
+            multiview_mask: None, cache: None,
             depth_stencil: Some(g::DepthStencilState { format: g::TextureFormat::Depth24Plus, depth_write_enabled: Some(true),
                 depth_compare: Some(g::CompareFunction::LessEqual), stencil: Default::default(), bias: Default::default() }),
         });
@@ -124,9 +232,9 @@ impl Raster {
             fragment: Some(g::FragmentState {
                 module: &blit,
                 entry_point: Some("fs"),
-                compilation_options: Default::default(),
+                compilation_options: output_options(output),
                 targets: &[Some(g::ColorTargetState {
-                    format,
+                    format: output,
                     blend: None,
                     write_mask: g::ColorWrites::ALL,
                 })],
@@ -165,14 +273,15 @@ impl Raster {
             white: None,
             dark_source: sample(0),
             bright_source: sample(255),
-            picture: native_picture::pipeline(d, layout, format),
+            picture: native_picture::pipeline(d, &silhouette.get_bind_group_layout(0), output),
             extent: [0; 2],
             format,
             color: None,
             depth: None,
             group: None,
             copy,
-            depth_only,
+            silhouette,
+            aperture: None,
         }
     }
     pub fn clear(&mut self) {
@@ -180,6 +289,7 @@ impl Raster {
         self.white = None;
         self.color = None;
         self.depth = None;
+        self.aperture = None;
         self.group = None;
         self.extent = [0; 2];
     }
@@ -271,6 +381,10 @@ impl Raster {
 mod tests {
     use super::*;
     fn read_center(d: &g::Device, q: &g::Queue, image: &g::Texture) -> [u8; 4] {
+        read_pixel(d, q, image, image.width() / 2)
+    }
+
+    fn read_pixel(d: &g::Device, q: &g::Queue, image: &g::Texture, x: u32) -> [u8; 4] {
         let bytes = d.create_buffer(&g::BufferDescriptor {
             label: Some("Native renderer pixel readback"),
             size: 256,
@@ -283,7 +397,7 @@ mod tests {
                 texture: image,
                 mip_level: 0,
                 origin: g::Origin3d {
-                    x: image.width() / 2,
+                    x,
                     y: image.height() / 2,
                     z: 0,
                 },
@@ -322,7 +436,7 @@ mod tests {
     fn native_room_pipelines_validate_on_a_real_device() {
         let instance = g::Instance::new(g::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&g::RequestAdapterOptions {
-            force_fallback_adapter: true,
+            force_fallback_adapter: !cfg!(target_vendor = "apple"),
             ..Default::default()
         }))
         .expect("software graphics adapter");
@@ -331,6 +445,12 @@ mod tests {
             ..Default::default()
         }))
         .unwrap();
+        for format in [g::TextureFormat::Rgba8Unorm, g::TextureFormat::Rgba16Float] {
+            verify_movie(&d, &q, format);
+        }
+    }
+
+    fn verify_movie(d: &g::Device, q: &g::Queue, format: g::TextureFormat) {
         let errors = d.push_error_scope(g::ErrorFilter::Validation);
         let material_layout = layout(&d);
         let shader = d.create_shader_module(g::ShaderModuleDescriptor {
@@ -343,6 +463,7 @@ mod tests {
             &shader,
             &material_layout,
             g::TextureFormat::Rgba8Unorm,
+            format,
         );
         let pipeline = d.create_render_pipeline(&g::RenderPipelineDescriptor {
             label: Some("Actual movie pipeline"), layout: Some(&material_layout),
@@ -398,6 +519,16 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         let view = raster.color.as_ref().unwrap();
+        // Linear RGBA16F (4, 2, 1, 1). A hidden SDR clamp would lose both
+        // red and green highlight levels even on a floating point surface.
+        let movie = d.create_texture_with_data(q, &g::TextureDescriptor {
+            label: Some("Highlight test"),
+            size: g::Extent3d { width:1, height:1, depth_or_array_layers:1 },
+            mip_level_count:1, sample_count:1, dimension:g::TextureDimension::D2,
+            format:g::TextureFormat::Rgba16Float, usage:g::TextureUsages::TEXTURE_BINDING,
+            view_formats:&[],
+        }, g::util::TextureDataOrder::LayerMajor, &[0,68,0,64,0,60,0,60])
+            .create_view(&Default::default());
         let entries: Vec<_> = (0..16)
             .filter(|&binding| binding != 8)
             .map(|binding| g::BindGroupEntry {
@@ -405,6 +536,7 @@ mod tests {
                 resource: match binding {
                     0 => uniform.as_entire_binding(),
                     1 => g::BindingResource::Sampler(&sampler),
+                    6 if format == g::TextureFormat::Rgba16Float => g::BindingResource::TextureView(&movie),
                     6 => g::BindingResource::TextureView(&raster.bright_source),
                     _ => g::BindingResource::TextureView(view),
                 },
@@ -417,7 +549,7 @@ mod tests {
         });
         let vertices = d.create_buffer(&g::BufferDescriptor {
             label: None,
-            size: 6 * geometry::STRIDE as u64,
+            size: 12 * geometry::STRIDE as u64,
             usage: g::BufferUsages::VERTEX | g::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -435,6 +567,17 @@ mod tests {
                 bytes.copy_from_slice(&f32::to_le_bytes(value));
             }
         }
+        // Place the near edge of an opaque bezel halfway through pixel 80.
+        // Verify the interior, the fractional boundary and hidden glass.
+        let mut bezel = movie_vertices.clone();
+        for vertex in bezel.chunks_exact_mut(geometry::STRIDE) {
+            if f32::from_le_bytes(vertex[..4].try_into().unwrap()) < 0. {
+                vertex[..4].copy_from_slice(&(16.5f32 / 64.).to_le_bytes());
+            }
+            vertex[8..12].copy_from_slice(&1.49f32.to_le_bytes());
+            vertex[32..36].copy_from_slice(&1f32.to_le_bytes());
+        }
+        movie_vertices.extend(bezel);
         q.write_buffer(&vertices, 0, &movie_vertices);
         let target = texture(
             &d,
@@ -443,29 +586,19 @@ mod tests {
                 height: 72,
                 depth_or_array_layers: 1,
             },
-            g::TextureFormat::Rgba8Unorm,
+            format,
             g::TextureUsages::RENDER_ATTACHMENT | g::TextureUsages::COPY_SRC,
         );
-        let target_depth = depth(&d, &target);
+        let aperture = Aperture::new(d, &raster.picture, target.size());
         let target = target.create_view(&Default::default());
         let mut encoder = d.create_command_encoder(&Default::default());
         raster.resolve(&mut encoder, &target);
         {
-            let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
-                depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
-                    view: &target_depth,
-                    depth_ops: Some(g::Operations {
-                        load: g::LoadOp::Clear(1.),
-                        store: g::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(&raster.depth_only);
+            let mut pass = aperture.pass(&mut encoder);
+            pass.set_pipeline(&raster.silhouette);
             pass.set_bind_group(0, &group, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.draw(0..6, 0..1);
+            pass.draw(0..12, 1..2);
         }
         {
             let mut pass = encoder.begin_render_pass(&g::RenderPassDescriptor {
@@ -478,17 +611,10 @@ mod tests {
                         store: g::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: Some(g::RenderPassDepthStencilAttachment {
-                    view: &target_depth,
-                    depth_ops: Some(g::Operations {
-                        load: g::LoadOp::Load,
-                        store: g::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
                 ..Default::default()
             });
             pass.set_pipeline(&raster.picture);
+            pass.set_bind_group(1, &aperture.group, &[]);
             pass.set_bind_group(0, &group, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             pass.draw(0..6, 1..2);
@@ -496,10 +622,19 @@ mod tests {
         q.submit([encoder.finish()]);
         d.poll(g::PollType::wait_indefinitely()).unwrap();
         let pixel = read_center(&d, &q, target.texture());
-        assert!(
-            pixel[..3].iter().all(|&channel| channel >= 250),
-            "native_picture did not shade the visible white movie: {pixel:?}"
-        );
+        if format == g::TextureFormat::Rgba16Float {
+            let red = u16::from_le_bytes([pixel[0], pixel[1]]);
+            let green = u16::from_le_bytes([pixel[2], pixel[3]]);
+            assert!((0x4300..=0x4500).contains(&red) && (0x3f00..=0x4100).contains(&green),
+                "expected unclipped HDR picture (4, 2), got {red:x}, {green:x}");
+        } else {
+            assert!(pixel[..3].iter().all(|&channel| channel >= 250),
+                "native_picture did not shade the visible white movie: {pixel:?}");
+            let edge = read_pixel(d, q, target.texture(), 80)[0];
+            let hidden = read_pixel(d, q, target.texture(), 81)[0];
+            assert!((120..=136).contains(&edge), "edge coverage {edge}");
+            assert_eq!(hidden, 0);
+        }
         let error = pollster::block_on(errors.pop());
         assert!(error.is_none(), "{error:?}");
     }
@@ -520,7 +655,7 @@ mod tests {
             label: Some("Actual room shader"),
             source: g::ShaderSource::Wgsl(include_str!("interior.wgsl").into()),
         });
-        let mut raster = Raster::new(&d, &q, &shader, &layout(&d), g::TextureFormat::Rgba8Unorm);
+        let mut raster = Raster::new(&d, &q, &shader, &layout(&d), g::TextureFormat::Rgba8Unorm, g::TextureFormat::Rgba8Unorm);
         let sampler = d.create_sampler(&g::SamplerDescriptor {
             min_filter: g::FilterMode::Linear,
             mag_filter: g::FilterMode::Linear,

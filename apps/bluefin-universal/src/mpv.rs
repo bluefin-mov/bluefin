@@ -209,7 +209,9 @@ pub struct Snapshot {
     pub quality: Quality,
     pub hwdec: String,
     pub source_transfer: String,
+    pub output_transfer: String,
     pub render_path: String,
+    pub tone_mapped: bool,
 }
 
 // Probe the installed build once, off the renderer thread. Neither a codec
@@ -257,6 +259,10 @@ pub fn render_size(width: f64, height: f64) -> Option<[usize; 2]> {
         (height * scale).round().max(1.0) as usize,
     ])
 }
+
+// Keep linear-light processing in float until tone mapping and gamut conversion
+// finish. Explicit BT.709 output tags prevent a later scaler treating SDR as HDR.
+const SOFTWARE_HDR_FILTER: &str = "@bluefin-hdr:lavfi=[zscale=t=linear:npl=100,format=gbrpf32le,tonemap=tonemap=mobius:desat=2,zscale=p=bt709:t=iec61966-2-1:r=full,format=gbrp]";
 
 // A ticket is a lease, not a transferable render context. The decoder owns the
 // core and library until the GL owner acknowledges retirement (phase 3). Only
@@ -526,6 +532,10 @@ impl Decoder {
                                 size = [dimensions[0] as i32, dimensions[1] as i32];
                                 stride = dimensions[0] * 4;
                                 buffer.resize(dimensions[0] * dimensions[1], 0);
+                            } else {
+                                // Reconfiguration may temporarily withdraw the
+                                // surface until HDR conversion is ready.
+                                buffer.clear();
                             }
                             if !buffer.is_empty() && (renderer_api.render_update)(render) & 1 != 0 {
                                 let mut params = [
@@ -589,6 +599,8 @@ impl Decoder {
             }
             let mut reducing_center = false;
             let mut next_quality = Instant::now();
+            let mut software_transfer = String::new();
+            let mut software_tone_mapped = false;
             while !end.load(Ordering::Acquire) {
                 for command in rx.try_iter() {
                     let result = match command {
@@ -693,6 +705,33 @@ impl Decoder {
                     video_width.unwrap_or(0.0) as usize,
                     api.number(handle, "video-params/h").unwrap_or(0.0) as usize,
                 ];
+                // The software API only converts/scales pixels. Its RGB8
+                // destination cannot carry PQ/HLG, and GPU tone-mapping options
+                // do not affect it. Install a source-aware conversion before
+                // publishing the first render dimensions, including GL fallback.
+                let source_transfer = api.text(handle, "video-params/gamma");
+                if gpu.is_none()
+                    && !source_transfer.is_empty()
+                    && source_transfer != software_transfer
+                {
+                    if software_tone_mapped {
+                        let _ = api.command(handle, &["vf", "remove", "@bluefin-hdr"]);
+                    }
+                    software_tone_mapped = matches!(source_transfer.as_str(), "pq" | "hlg");
+                    if software_tone_mapped {
+                        if let Err(error) = api.command(handle, &["vf", "add", SOFTWARE_HDR_FILTER])
+                        {
+                            let mut s = shared.lock().unwrap();
+                            s.failed = true;
+                            s.error = Some(format!(
+                                "HDR conversion is unavailable in this libmpv build: {error}"
+                            ));
+                            end.store(true, Ordering::Release);
+                            continue;
+                        }
+                    }
+                    software_transfer = source_transfer.clone();
+                }
                 let display_size = render_size(
                     api.number(handle, "video-out-params/dw").unwrap_or(0.0),
                     api.number(handle, "video-out-params/dh").unwrap_or(0.0),
@@ -708,7 +747,12 @@ impl Decoder {
                     api.quality(handle)
                 });
                 let hwdec = api.text(handle, "hwdec-current");
-                let source_transfer = api.text(handle, "video-params/gamma");
+                let output_transfer = api.text(handle, "video-out-params/gamma");
+                let display_size = if software_tone_mapped && output_transfer != "srgb" {
+                    [0, 0]
+                } else {
+                    display_size
+                };
                 let audio_channels = api
                     .number(handle, "audio-params/channel-count")
                     .unwrap_or(0.0) as usize;
@@ -728,6 +772,9 @@ impl Decoder {
                     }
                     s.hwdec = hwdec;
                     s.source_transfer = source_transfer;
+                    s.output_transfer = output_transfer;
+                    s.tone_mapped = software_tone_mapped
+                        || gpu.is_some() && matches!(s.source_transfer.as_str(), "pq" | "hlg");
                     s.render_path = if gpu.is_some() {
                         "OpenGL RGBA8 SDR"
                     } else {

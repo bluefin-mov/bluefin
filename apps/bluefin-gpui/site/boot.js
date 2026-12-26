@@ -70,6 +70,8 @@ globalThis.bluefinCanLoadHls = () => !!globalThis.MediaSource?.isTypeSupported(
 globalThis.bluefinUseHls = video => !('webkitShowPlaybackTargetPicker' in video) &&
   video.canPlayType('application/vnd.apple.mpegurl') === 'maybe' &&
   !!globalThis.MediaSource?.isTypeSupported('video/mp4; codecs="avc1.42E01E"')
+import { playSharedFile } from './shared-file.js'
+globalThis.bluefinLocalPlayback = playSharedFile
 globalThis.bluefinLoadHls = () => import('./hls.min.js')
 globalThis.bluefinStreamOptions = streamOptions
 globalThis.bluefinWatchDecoder = watchDecoder

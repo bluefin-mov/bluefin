@@ -1131,6 +1131,7 @@ fn den_remote_changes_the_raster_without_scaling_the_receiver() {
             let [x, y] = fit.scale(width, height);
             match fit {
                 Original => assert_eq!(x.min(y), 1.),
+                Zoom if width * 3 == height * 4 => assert_eq!([x, y], [0.94; 2]),
                 Zoom => assert_eq!(x.max(y), 1.),
                 Stretch => assert_eq!([x, y], [1., 1.]),
             }
@@ -1150,9 +1151,9 @@ fn den_remote_changes_the_raster_without_scaling_the_receiver() {
         (1440, 1080),
         (853, 640),
     ] {
-        for mode in [Original, Zoom, Stretch] {
-            assert_eq!(mode.scale(w, h), [1.; 2]);
-        }
+        assert_eq!(Original.scale(w, h), [1.; 2]);
+        assert_eq!(Zoom.scale(w, h), [0.94; 2]);
+        assert_eq!(Stretch.scale(w, h), [1.; 2]);
     }
     // A padded 16:9 transfer is still a wide source. Zoom removes the
     // outer eighth on each side without changing the centre picture.

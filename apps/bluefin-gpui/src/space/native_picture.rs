@@ -3,6 +3,14 @@
 use super::*;
 
 const PICTURE: &str = r#"
+override EXTENDED:bool=false;
+fn surface(rgb:vec3f)->vec4f {
+    if EXTENDED {
+        let c=max(vec3f(0.),rgb);
+        return vec4f(select(pow((c+.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(.04045)),1.);
+    }
+    return vec4f(rgb,1.);
+}
 struct PictureVertex {
     @builtin(position) position:vec4f,
     @location(0) p:vec3f,
@@ -47,7 +55,12 @@ fn probe(ray:vec3f,row:f32)->vec3f {
     let encoded=textureSampleLevel(roomProbe,linearSampler,at/vec2f(976.,820.),0.).rgb;
     return (exp2(8.*encoded)-1.)*.0625;
 }
+@group(1) @binding(0) var aperture: texture_2d<f32>;
 @fragment fn fs(i:PictureVertex)->@location(0) vec4f {
+    let mask=textureLoad(aperture,vec2i(i.position.xy),0).r;
+    return vec4f(shade(i).rgb,mask);
+}
+fn shade(i:PictureVertex)->vec4f {
     let n=normalize(i.n);let v=normalize(scene.eye.xyz-i.p);
     let sn=sin(scene.eye.w);let cs=cos(scene.eye.w);
     let inside=refract(-v,n,.65789474);
@@ -65,7 +78,7 @@ fn probe(ray:vec3f,row:f32)->vec3f {
         let q=max((abs(i.uv-.5)-vec2f(.429,.407))/vec2f(.071,.093),vec2f(0.));
         let aa=max(.00001,2.*dot(q,(abs(du)+abs(dv))/vec2f(.071,.093)));
         face=1.-smoothstep(1.-.5*aa,1.+.5*aa,dot(q,q));
-        if(face<=0.){return vec4f(.039,.035,.033,1.);}
+        if(face<=0.){return surface(vec3f(.039,.035,.033));}
     }
     let level=i.light.a;
     let lamp=sqrt(max(vec3f(0.),i.light.rgb)/max(.0000001,level));
@@ -117,7 +130,7 @@ fn probe(ray:vec3f,row:f32)->vec3f {
     reflection=mix(vec3f(.039,.035,.033),reflection,face);
     var signal=vec3f(.045,.061,.085);
     if(scene.media.y>.5 && coverage>0.){signal=image(pictureUV);}
-    if(heritage && scene.media.y<=.5){return vec4f(reflection,1.);}
+    if(heritage && scene.media.y<=.5){return surface(reflection);}
     let shutdown=scene.rasterScale.z;
     if(shutdown>0.){
         let spot=abs(beamUV-.5);
@@ -125,18 +138,23 @@ fn probe(ray:vec3f,row:f32)->vec3f {
         let w=.006+.494*(1.-smoothstep(.48,.84,shutdown));
         let residual=(1.-smoothstep(h,h+.006,spot.y))*(1.-smoothstep(w,w+.006,spot.x));
         let flash=residual*smoothstep(.20,.53,shutdown)*(1.-smoothstep(.8,1.,shutdown));
-        let fading=mix(signal*(1.-shutdown),signal*residual+vec3f(flash),tube);
-        return vec4f(reflection+fading*transmission,1.);
+        signal=mix(signal*(1.-shutdown),signal*residual+vec3f(flash),tube);
+    }
+    // AVFoundation has already decoded the movie into linear light. Apply
+    // the glass attenuation in energy units, preserving values above white.
+    if EXTENDED && scene.media.y>.5 && coverage>0. {
+        return vec4f(surface(reflection).rgb+signal*transmission*transmission,1.);
     }
     let emitted=signal*transmission;
-    if(heritage){return vec4f(sqrt(emitted*emitted+reflection*reflection),1.);}
-    return vec4f(emitted+reflection,1.);
+    if(shutdown>0.){return surface(reflection+emitted);}
+    if(heritage){return surface(sqrt(emitted*emitted+reflection*reflection));}
+    return surface(emitted+reflection);
 }
 "#;
 
 pub(super) fn pipeline(
     d: &g::Device,
-    layout: &g::PipelineLayout,
+    materials: &g::BindGroupLayout,
     format: g::TextureFormat,
 ) -> g::RenderPipeline {
     // Reuse the actual uniform definition, including future layout additions.
@@ -149,8 +167,26 @@ pub(super) fn pipeline(
         label: Some("Native decoded picture"),
         source: g::ShaderSource::Wgsl(format!("{header}\n{PICTURE}").into()),
     });
+    let aperture = d.create_bind_group_layout(&g::BindGroupLayoutDescriptor {
+        label: Some("TV aperture"),
+        entries: &[g::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: g::ShaderStages::FRAGMENT,
+            ty: g::BindingType::Texture {
+                sample_type: g::TextureSampleType::Float { filterable: false },
+                view_dimension: g::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let layout = d.create_pipeline_layout(&g::PipelineLayoutDescriptor {
+        label: Some("Native decoded picture"),
+        bind_group_layouts: &[Some(materials), Some(&aperture)],
+        immediate_size: 0,
+    });
     d.create_render_pipeline(&g::RenderPipelineDescriptor {
-        label: Some("Native decoded picture"), layout: Some(layout),
+        label: Some("Native decoded picture"), layout: Some(&layout),
         vertex: g::VertexState {
             module: &shader, entry_point: Some("vs"), compilation_options: Default::default(),
             buffers: &[g::VertexBufferLayout {
@@ -159,13 +195,11 @@ pub(super) fn pipeline(
             }],
         },
         fragment: Some(g::FragmentState {
-            module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
-            targets: &[Some(g::ColorTargetState { format, blend: None, write_mask: g::ColorWrites::ALL })],
+            module: &shader, entry_point: Some("fs"),
+            compilation_options: super::native_raster::output_options(format),
+            targets: &[Some(g::ColorTargetState { format, blend: Some(g::BlendState::ALPHA_BLENDING), write_mask: g::ColorWrites::ALL })],
         }),
         primitive: Default::default(), multisample: Default::default(), multiview_mask: None, cache: None,
-        depth_stencil: Some(g::DepthStencilState {
-            format: g::TextureFormat::Depth24Plus, depth_write_enabled: Some(false),
-            depth_compare: Some(g::CompareFunction::LessEqual), stencil: Default::default(), bias: Default::default(),
-        }),
+        depth_stencil: None,
     })
 }

@@ -108,3 +108,51 @@ fn opens_at_the_bookmark_and_accepts_the_first_manual_seek() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+#[ignore = "requires a PQ or HLG HEVC fixture, libmpv and its zscale/tonemap filters"]
+fn software_hdr_is_converted_to_sdr_before_presentation() {
+    bluefin_universal::mpv::enable_gl(false);
+    let decoder = Decoder::start(
+        std::env::var("BLUEFIN_QUALITY_FIXTURE").unwrap(),
+        0.0,
+        true,
+        false,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = decoder.snapshot();
+        assert!(!state.failed, "{:?}", state.error);
+        if let Some(frame) = decoder.frame() {
+            assert_eq!(frame.size, [1920, 1080]);
+            assert!(
+                matches!(state.source_transfer.as_str(), "pq" | "hlg"),
+                "{}",
+                state.source_transfer
+            );
+            assert!(state.tone_mapped, "HDR was copied without tone mapping");
+            assert_eq!(
+                state.output_transfer, "srgb",
+                "the GUI surface requires sRGB"
+            );
+            assert!(frame.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+            // The generated bars must retain distinct colored regions.
+            let colors: std::collections::HashSet<_> = frame
+                .rgba
+                .chunks_exact(4)
+                .step_by(1024)
+                .map(|p| [p[0] / 16, p[1] / 16, p[2] / 16])
+                .collect();
+            assert!(colors.len() >= 8, "lost color/detail during conversion");
+            break;
+        }
+        assert!(Instant::now() < deadline, "no tone-mapped frame");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    decoder.stop();
+    while !decoder.snapshot().stopped {
+        assert!(Instant::now() < deadline, "decoder did not retire");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

@@ -207,7 +207,7 @@ impl Scene {
         [channel(16), channel(8), channel(0), level]
     }
     fn raster_scale(&self) -> [f32; 2] {
-        if !matches!(self.room_id(), 0 | 1) {
+        if !matches!(self.room_id(), 0 | 1 | 5) {
             return [1.; 2];
         }
         use geometry::PictureFit::*;
@@ -216,7 +216,12 @@ impl Scene {
             2 => Stretch,
             _ => Original,
         };
-        fit.scale_aspect(self.frame.picture_aspect())
+        let picture = self.frame.picture_aspect();
+        if self.room_id() == 5 {
+            fit.scale_for_screen(picture, picture.max(16. / 9.))
+        } else {
+            fit.scale_aspect(picture)
+        }
     }
     fn sky_uniforms(&self) -> geometry::sky::Uniforms {
         let f = self.frame;
@@ -247,6 +252,7 @@ impl Scene {
 pub struct Player {
     #[cfg(target_vendor = "apple")]
     instance: g::Instance,
+    extended: bool,
     resumed: bool,
     ctx: WgpuContext,
     pass: gpu::Pass,
@@ -291,7 +297,7 @@ impl Player {
             &kit,
             f.kind as usize,
             true,
-            if id == 4 {
+            if matches!(id, 4 | 5) {
                 ratio
             } else {
                 ratio.clamp(0.38, 3.5)
@@ -483,9 +489,9 @@ mod metal {
         }
     }
 
-    async unsafe fn create(layer: *mut c_void, path: &Path, zone: &str) -> Option<Player> {
+    async unsafe fn create(layer: *mut c_void, path: &Path, zone: &str, extended: bool) -> Option<Player> {
         let cached = WARM.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(mut player) = cached.filter(|p| p.path == path && !p.ctx.device_lost()) {
+        if let Some(mut player) = cached.filter(|p| p.extended == extended && p.path == path && !p.ctx.device_lost()) {
             // SAFETY: create's caller retains the new layer until destroy.
             let target = g::SurfaceTargetUnsafe::CoreAnimationLayer(layer);
             if let Ok(surface) = unsafe { player.instance.create_surface_unsafe(target) }
@@ -532,10 +538,11 @@ mod metal {
             adapter,
             lost,
         };
-        let pass = gpu::Pass::build(ctx.clone(), surface, &kit, &[]).await?;
+        let pass = gpu::Pass::build(ctx.clone(), surface, &kit, &[], extended).await?;
         let scene = new_scene(zone);
         Some(Player {
             instance,
+            extended,
             resumed: false,
             ctx,
             pass,
@@ -555,17 +562,18 @@ mod metal {
     /// # Safety
     /// Pass a live CAMetalLayer, a bundle folder and a time zone as C strings.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn bluefin_room_create(
+    pub unsafe extern "C" fn bluefin_room_create_with_range(
         layer: *mut c_void,
         path: *const c_char,
         zone: *const c_char,
+        extended: bool,
     ) -> *mut Player {
         if layer.is_null() || path.is_null() || zone.is_null() {
             return std::ptr::null_mut();
         }
         let path = unsafe { CStr::from_ptr(path) }.to_string_lossy();
         let zone = unsafe { CStr::from_ptr(zone) }.to_string_lossy();
-        pollster::block_on(unsafe { create(layer, Path::new(path.as_ref()), &zone) })
+        pollster::block_on(unsafe { create(layer, Path::new(path.as_ref()), &zone, extended) })
             .map_or(std::ptr::null_mut(), |v| Box::into_raw(Box::new(v)))
     }
 
@@ -632,7 +640,7 @@ mod metal {
 
     /// # Safety
     /// A unique live renderer, its frame parameters, and either a matching
-    /// Core Video BGRA8 Metal texture and owner, or two nulls for redraw.
+    /// Core Video Metal texture (BGRA8 for SDR, linear RGBA16F for EDR) and owner, or two nulls for redraw.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn bluefin_room_draw(
         player: *mut Player,
@@ -655,7 +663,11 @@ mod metal {
             if owner.is_null() {
                 return false;
             }
-            let format = g::TextureFormat::Bgra8Unorm;
+            let format = if p.extended {
+                g::TextureFormat::Rgba16Float
+            } else {
+                g::TextureFormat::Bgra8Unorm
+            };
             let size = g::Extent3d {
                 width: f.video_w,
                 height: f.video_h,
@@ -812,25 +824,57 @@ mod tests {
         use geometry::PictureFit::Original;
         assert_eq!(std::mem::offset_of!(Frame, display_aspect), 220);
         assert_eq!(std::mem::size_of::<Frame>(), 224);
-        for (height, sar) in [(480, 8. / 9.), (576, 16. / 15.)] {
+        for (width, height, sar) in [(704, 480, 10. / 11.), (720, 480, 8. / 9.), (720, 576, 16. / 15.)] {
             let mut f = Frame {
-                video_w: 720,
+                video_w: width,
                 video_h: height,
-                display_aspect: 720. * sar / height as f32,
+                display_aspect: width as f32 * sar / height as f32,
                 ..Frame::default()
             };
             assert_eq!(Original.scale_aspect(f.picture_aspect()), [1., 1.]);
+            assert_eq!(geometry::PictureFit::Zoom.scale_aspect(f.picture_aspect()), [0.94; 2]);
             f.display_aspect = 16. / 9.;
             let [u, v] = Original.scale_aspect(f.picture_aspect());
             assert_eq!(u, 1.);
             assert!((v - 4. / 3.).abs() < 1e-6);
             for missing in [0., f32::NAN, -1.] {
                 f.display_aspect = missing;
-                assert_eq!(f.picture_aspect(), 720. / height as f32);
+                assert_eq!(f.picture_aspect(), width as f32 / height as f32);
             }
-            assert_eq!((f.video_w, f.video_h), (720, height));
+            assert_eq!((f.video_w, f.video_h), (width, height));
         }
     }
+    #[test]
+    fn penthouse_keeps_a_fixed_width_and_pillarboxes_narrow_pictures() {
+        use geometry::PictureFit::{Original, Stretch, Zoom};
+        let kit = geometry::Kit::read(include_bytes!("../assets/cabinets/furnishings.bin")).unwrap();
+        for aspect in [9. / 16., 4. / 3., 16. / 9., 2.4, 3.8] {
+            let mesh = geometry::Mesh::build(&kit, 10, true, aspect, false, &[], 5).unwrap();
+            let [x, y, z, w, h] = mesh.plane;
+            assert_eq!(w, 1.67);
+            let panel = w / h;
+            assert!((panel - aspect.max(16. / 9.)).abs() < 1e-5);
+            let [u, v] = Original.scale_for_screen(aspect, panel);
+            assert!((panel * v / u - aspect).abs() < 1e-5);
+            if aspect < panel - 0.001 {
+                assert!(u > 1. && v == 1.);
+                let [u, v] = Zoom.scale_for_screen(aspect, panel);
+                assert!(u == 1. && v < 1.);
+                assert!((panel * v / u - aspect).abs() < 1e-5);
+            }
+            assert_eq!(Stretch.scale_for_screen(aspect, panel), [1.; 2]);
+            let c = camera::Camera::new(5, geometry::seat(5), [0.; 2], 16. / 9., 1., true, mesh.plane);
+            for sign in [-1., 1.] {
+                let [px, py, d] = c.project(
+                    [x + sign * w / 2., y + 0.722 + sign * h / 2., z + geometry::cabinet_z(5)],
+                    1., 1.,
+                );
+                assert!((px / d - (0.5 + sign * 0.45)).abs() < 0.001);
+                assert!((0.049..0.951).contains(&(py / d)));
+            }
+        }
+    }
+
     #[test]
     fn every_selection_has_an_in_bounds_screen_and_shared_name() {
         for kind in 0..catalog::TELEVISIONS.len() as u32 {

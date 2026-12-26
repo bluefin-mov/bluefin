@@ -63,14 +63,14 @@ fn web_and_native_controls_share_the_room_templates() {
     for (group, expected) in [
         ("outputs", "pip airplay party mic"),
         ("transport", "cc rewind play forward expand"),
-        ("toolbar", "picture lighting collapse remote view native"),
+        ("toolbar", "picture lighting collapse remote view"),
         (
             "view",
-            "spin lines curve far home skyline near zoom-tv receiver walk explore vr ar",
+            "panel-done rooms-on rooms-off rooms-auto home zoom-tv far near spin skyline receiver walk explore vr ar lines curve native",
         ),
         (
             "lighting",
-            "fade bulb-reset bulb-edit bulb-cancel bulb-delete bulb-save",
+            "panel-done fade bulb-reset bulb-edit bulb-cancel bulb-delete bulb-save",
         ),
     ] {
         assert_eq!(

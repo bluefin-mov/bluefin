@@ -40,8 +40,9 @@ a television entered Dolby Vision or that an AVR received Atmos.
   Mode and explicit quality limits still apply.
 * On tvOS, fullscreen video supplies the asset's display criteria to the
   window when Match Content is enabled. Auto favors fullscreen for direct
-  HDR on an eligible display. Selecting a room explicitly keeps the
-  room's SDR presentation. Playback Information distinguishes the source
+  HDR on an eligible display. Selecting a room explicitly allows a
+  high dynamic range Metal presentation on compatible systems.
+  Playback Information distinguishes the source
   range, local audio conversion and system output channels.
 * For compatible Apple Matroska files, AetherEngine can adapt a Dolby
   Vision profile 7 stream with a usable HDR10 base. This path may produce
@@ -57,6 +58,8 @@ a television entered Dolby Vision or that an AVR received Atmos.
   Auto, sustained dropped frames can temporarily cap quality. Successful
   decoding releases that cap. Desktop checks the installed libmpv decoders
   and lets mpv select the output channel layout. The GPUI surface is SDR.
+  The software renderer converts PQ and HLG to sRGB in floating point
+  before handing frames to the 8-bit surface.
 * The server preserves compatible dynamic metadata on stream copy. A
   Dolby Vision format with a fallback base can be advertised for that
   base alone. Preserving the Dolby Vision configuration requires a decoder
@@ -80,12 +83,24 @@ Switching views keeps the current player and playback position. On tvOS the
 room, lighting, remote and view controls sit beside the playback tools.
 Check that Back restores focus to the tool that opened each panel.
 
-The room uses a Metal texture at the decoder's output dimensions. AVFoundation
-converts HDR for the room's 8-bit SDR surface. Fullscreen playback can still
-use native HDR. The renderer keeps at most two GPU submissions in flight and
+The room uses a Metal texture at the decoder's output dimensions. On eligible
+iOS and tvOS 26 devices, direct HDR in an explicit room uses linear half-float
+video and an extended-range drawable. The compositor maps the result to
+available headroom. Native fullscreen remains the path for dynamic Dolby
+Vision output. Older displays and a failed extended-range surface use the
+system SDR conversion. The renderer keeps at most two GPU submissions in flight and
 retains the latest pending image. Its resolution budget follows camera motion
 and sustained GPU pressure. A paused picture gets a redraw as the budget
 recovers. Check both motion and the paused image on the target device.
+
+The Den uses the original cabinet mesh to mask the curved phosphor surface.
+The native renderer caches four samples of visibility per drawable pixel.
+The 4∶3 aperture follows presentation dimensions, including non-square pixels.
+Original shows the full picture. For a matching picture, Zoom crops 3% on each
+edge. The Penthouse uses a fixed-width panel with a minimum aspect of 16∶9.
+Original centers narrower video between black bars. Zoom crops to fill the
+panel, while Stretch changes the picture proportions. For wider movies only
+the height of the panel changes. Test each mode on the same paused frame.
 
 To verify the Den, run `node tests/room-radiance.mjs` in `apps/bluefin-gpui`
 with Playwright Chromium installed. Check the open lower edge from below,

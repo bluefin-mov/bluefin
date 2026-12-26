@@ -380,8 +380,18 @@ impl Scene {
             self.fit
                 .get()
                 .scale(self.video.video_width(), self.video.video_height())
+        } else if self.screen && self.kind.get() == 10 {
+            let picture = self.picture_aspect();
+            self.fit.get().scale_for_screen(picture, picture.max(16. / 9.))
         } else {
             [1.; 2]
+        }
+    }
+    fn picture_aspect(&self) -> f32 {
+        if self.video.video_width() > 0 && self.video.video_height() > 0 {
+            self.video.video_width() as f32 / self.video.video_height() as f32
+        } else {
+            16. / 9.
         }
     }
     fn theater(&self) -> bool {

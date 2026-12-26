@@ -17,7 +17,7 @@ typedef struct {
     float display_aspect;
 } BluefinRoomFrame;
 
-void *bluefin_room_create(void *layer, const char *folder, const char *zone);
+void *bluefin_room_create_with_range(void *layer, const char *folder, const char *zone, bool extended);
 bool bluefin_room_busy(void *room, double now_ms);
 double bluefin_room_refine_at(const void *room);
 void bluefin_room_prepare_den(void *room);

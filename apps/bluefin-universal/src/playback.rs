@@ -529,6 +529,23 @@ pub async fn negotiate(
         }
     }
 }
+fn playback_source(sources: &[Value], allow_local: bool) -> Result<(&Value, bool)> {
+    if let Some(source) = sources.iter().find(|s| {
+        s["SupportsDirectPlay"] == true || s["TranscodingUrl"].is_string()
+    }) {
+        return Ok((source, false));
+    }
+    if allow_local && let Some(source) = sources.iter().find(|s| {
+        s["LiveStreamId"].is_null() && s["TranscodingUrl"].is_null()
+            && s["RequiresOpening"] != true && s["IsInfiniteStream"] != true
+            && matches!(s["Protocol"].as_str(), None | Some("File" | "file"))
+            && s["Container"].as_str().is_some_and(|v| !v.is_empty())
+    }) {
+        return Ok((source, true));
+    }
+    Err("No negotiated playable source".into())
+}
+
 // Compare only editions the server already approved for direct play. Keep
 // the original order on ties and never infer audio quality from commentary.
 fn video_rank(source: &Value) -> (u64, bool, u64, u64) {
@@ -572,8 +589,13 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         .as_array()
         .filter(|s| s.len() <= 32)
         .ok_or("Missing or excessive media sources")?;
-    let source = preferred_source(sources, &item, selection)
-        .ok_or("No negotiated playable source")?;
+    // A read grant can lack a server-side conversion target. Fetch only the
+    // negotiated item's static bytes. Never use a server-supplied file path.
+    let eligible = crate::mesh::is_mesh(&session.token) && item.kind != "TvChannel";
+    let (source, local) = match preferred_source(sources, &item, selection) {
+        Some(source) => (source, false),
+        None => playback_source(sources, eligible)?,
+    };
     let media_source = id(source, "Id")?;
     let mut item = item;
     // A tile can omit duration or refer to a different edition. The selected
@@ -590,7 +612,7 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
     };
     let mut prefix = format!("{}{family}/{}/", session.base.path(), item.id.simple());
     let force = selection.audio.is_some() || selection.subtitle.is_some_and(|s| s >= 0);
-    let (url, method) = if !live && !force && source["SupportsDirectPlay"] == true {
+    let (url, method) = if local || (!live && !force && source["SupportsDirectPlay"] == true) {
         let mut url = session
             .base
             .join(&format!(
@@ -607,7 +629,7 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
             .append_pair("Static", "true")
             .append_pair("MediaSourceId", &media_source)
             .append_pair("PlaySessionId", &play_session);
-        (url, "DirectPlay")
+        (url, if local { "LocalPlayback" } else if info["BluefinReadOnly"] == true { "ReadOnly" } else { "DirectPlay" })
     } else {
         let raw = source["TranscodingUrl"]
             .as_str()
@@ -699,6 +721,10 @@ pub async fn report(
     position: f64,
     paused: bool,
 ) -> Result<()> {
+    // A downstream play must not change the original account's watch history.
+    if matches!(plan.method.as_str(), "LocalPlayback" | "ReadOnly") {
+        return Ok(());
+    }
     let path = match phase {
         "started" => "Sessions/Playing",
         "progress" => "Sessions/Playing/Progress",
@@ -941,6 +967,22 @@ impl QueueRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_playback_requires_a_paired_file_and_prefers_negotiated_sources() {
+        let file = json!({"Container":"mkv","Protocol":"File","SupportsDirectPlay":false});
+        assert!(playback_source(std::slice::from_ref(&file), true).unwrap().1);
+        assert!(playback_source(std::slice::from_ref(&file), false).is_err());
+        for field in [json!({"Protocol":"Http"}), json!({"LiveStreamId":"tuner"}),
+            json!({"RequiresOpening":true}), json!({"IsInfiniteStream":true})] {
+            let mut excluded = file.clone();
+            excluded.as_object_mut().unwrap().extend(field.as_object().unwrap().clone());
+            assert!(playback_source(&[excluded], true).is_err());
+        }
+        for available in [json!({"SupportsDirectPlay":true}), json!({"TranscodingUrl":"/playlist"})] {
+            assert!(!playback_source(&[file.clone(), available], true).unwrap().1);
+        }
+    }
+
     #[test]
     fn video_ranges_require_the_matching_probe_and_keep_relay_limits() {
         let mut device = json!({"MaxStreamingBitrate":750000,
