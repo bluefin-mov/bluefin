@@ -61,7 +61,20 @@ function instrument(mode) {
   })
   if (mode === 'normal') {
     const frame = window.requestAnimationFrame.bind(window)
-    window.requestAnimationFrame = callback => frame(t => callback(window.heldFrame ?? t))
+    window.requestAnimationFrame = callback => frame(t => {
+      const clock = window.controlledDisplayTime
+      if (clock) {
+        // Every callback in a display frame receives the same timestamp.
+        // Slow screenshots and software draws must not exhaust the fling
+        // before the six display callbacks under test have been observed.
+        if (clock.frame !== t) {
+          clock.frame = t
+          clock.time += 1000 / 60
+        }
+        t = clock.time
+      }
+      callback(window.heldFrame ?? t)
+    })
   }
   hook(GPUCommandEncoder.prototype, 'beginRenderPass', (run, args) => {
     const pass = run(...args)
@@ -284,7 +297,10 @@ async function check(mode) {
       const held = await page.screenshot({ clip })
       await page.waitForTimeout(100)
       assert(held.equals(await page.screenshot({ clip })), 'Late callbacks must not move a held frame')
-      await page.evaluate(() => { delete window.heldFrame })
+      await page.evaluate(() => {
+        window.controlledDisplayTime = { time: window.heldFrame, frame: null }
+        delete window.heldFrame
+      })
       const coast = await page.evaluate(async () => {
         const samples = []
         for (let i = 0; i < 6; i++) {
@@ -296,6 +312,7 @@ async function check(mode) {
       assert(coast.slice(1).every((v, i) => v === coast[i] + 1),
         'Visible momentum must follow display callbacks even without focus: ' + coast)
       assert(!held.equals(await page.screenshot({ clip })), 'Momentum must resume on the next display frame')
+      await page.evaluate(() => { delete window.controlledDisplayTime })
     }
     if (mode === 'lost') {
       await page.evaluate(() => {

@@ -65,9 +65,10 @@ impl Camera {
             let fit = 1.88 * (origin[2] - cabinet - z) * aspect / span;
             focal = focal.min(if room == 4 { fit } else { fit.max(1.07 * long) });
             if room == 5 && width > 0. {
-                // Keep the same viewing angle across programmes, including
-                // scope movies. Leave room for the bezel on both sides.
-                focal = 1.8 * (origin[2] - cabinet - z) * aspect.min(16. / 9.) / width;
+                // Stay at the seat's normal field of view. Only widen it
+                // when the panel would otherwise clip on an extreme aspect.
+                let limit = 1.8 * (origin[2] - cabinet - z) * aspect.min(16. / 9.) / width;
+                focal = focal.min(limit);
             }
         }
         let f = if zoom < 1. {

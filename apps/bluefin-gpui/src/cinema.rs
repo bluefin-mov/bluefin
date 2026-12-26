@@ -11,6 +11,7 @@ pub(super) struct Stage {
     pub(super) ink: u32,
     pub(super) bleed: f32,
     pub(super) guide_insets: Option<(f32, f32)>,
+    home_height: Option<f32>,
     stacked: bool,
     short: bool,
     pub(super) width: f32,
@@ -52,6 +53,7 @@ impl Stage {
             ink: material::PAPER,
             bleed: 0.,
             guide_insets: None,
+            home_height: None,
             stacked: w <= h || width < 486.,
             short: h < 540.,
             width,
@@ -63,6 +65,33 @@ impl Stage {
         self.full_screen = true;
         self.width = width;
         self
+    }
+
+    // Reserve the Home toolbar, shortcut row and their actual layout gaps.
+    // A source image never decides whether navigation fits in the viewport.
+    pub fn home(mut self, compact: bool, top: bool, insets: Option<(f32, f32)>) -> Self {
+        if self.stacked {
+            return self;
+        }
+        let edges = insets.map_or_else(
+            || {
+                if self.full_screen {
+                    0.
+                } else if compact {
+                    20.
+                } else {
+                    44.
+                }
+            },
+            |(start, end)| start + end,
+        );
+        let toolbar = if top { 0. } else { 50. + 12. };
+        self.home_height = Some((self.height - edges - toolbar - 42. - 12. - 8.).max(128.));
+        self
+    }
+
+    fn card_radius(self) -> f32 {
+        if self.home_height.is_some() { material::PANEL_RADIUS } else { 28. }
     }
 
     fn video(self) -> Frame {
@@ -119,7 +148,7 @@ impl Stage {
         .max(176.);
         let art_width = ideal.min(budget * 16. / 9.).min((width - 242.).max(0.));
         let art_height = art_width * 9. / 16.;
-        let height = art_height.max(if tight { 202. } else { 290. });
+        let height = self.home_height.unwrap_or_else(|| art_height.max(if tight { 202. } else { 290. }));
         let copy_width = (width - art_width - 1.55 * inset).min(820.);
         Frame {
             height,
@@ -483,7 +512,9 @@ impl Bluefin {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let (key, art) = visual;
-        let mut scene = div().absolute().inset_0().overflow_hidden();
+        let home_panel = stage.home_height.is_some();
+        let mut scene = div().absolute().inset_0().overflow_hidden()
+            .when(home_panel, |d| d.rounded(px(stage.card_radius())));
         if let Some(key) = key {
             scene = scene.when_some(self.previews.visible_url(key, cx), |d, layer| {
                 d.child(layer)
@@ -492,16 +523,33 @@ impl Bluefin {
         if let Some(art) = art {
             let size = art.size(0);
             let wide = size.width.0 > size.height.0;
-            if video && wide {
+            if video && (wide || home_panel) {
                 // A soft local shadow belongs to the copy, never the entire still.
-                let r = if stage.full_screen || stage.bleed > 0. {
+                let r = if home_panel {
+                    stage.card_radius()
+                } else if stage.full_screen || stage.bleed > 0. {
                     0.
                 } else if frame.tight {
                     24.
                 } else {
                     34.
                 };
-                scene = scene.child(fitted(art.clone(), frame.art_width, frame.art_height, r));
+                scene = if home_panel {
+                    // The image paints its own rounded bounds. A parent's
+                    // overflow clip does not round the texture on every host.
+                    scene.child(
+                        gpui::img(art.clone())
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(frame.art_width))
+                            .h(px(frame.art_height))
+                            .rounded(px(r))
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                } else {
+                    scene.child(fitted(art.clone(), frame.art_width, frame.art_height, r))
+                };
                 if stage.width >= 590. {
                     let shade = (exposure(&art) * 5 / 4).min(205);
                     #[cfg(not(target_os = "tvos"))]
@@ -558,7 +606,10 @@ impl Bluefin {
             }
         } else {
             if video && self.home_root() && self.detail.is_none() {
-                scene = scene.child(home::backdrop(tile, frame.art_width, frame.art_height));
+                scene = scene.child(home::backdrop(
+                    tile, frame.art_width, frame.art_height,
+                    if home_panel { stage.card_radius() } else { 0. },
+                ));
             }
             scene = scene.when_some(self.previews.visible(tile, cx), |d, layer| d.child(layer));
             if !video
@@ -630,10 +681,12 @@ impl Bluefin {
         let frame = if video {
             let mut f = stage.video();
             f.art_width += stage.bleed * 2.;
-            // Thumbnail encoders round dimensions to whole blocks. Keep
-            // the reserved height for near-16:9 frames, including during
-            // loading. The image itself always fits at its exact aspect.
-            if (on_home && t.source == requests::SOURCE) || (ratio - 16. / 9.).abs() < 0.02 {
+            // The Home panel owns the bounds, even while artwork is loading.
+            // Other pages may still size their stills to the source aspect.
+            if let Some(height) = stage.home_height {
+                f.art_height = height;
+                f.font = f.font.min(height * 0.14).max(19.);
+            } else if (on_home && t.source == requests::SOURCE) || (ratio - 16. / 9.).abs() < 0.02 {
                 // Explore can return a poster, a title mark or a still.
                 // Reserve the same space while it loads so an arriving
                 // cover cannot shift every shelf during a swipe.
@@ -1041,14 +1094,18 @@ impl Bluefin {
             .flex_col()
             .flex_none()
             .w_full()
-            .when(!separate, |d| d.rounded(px(28.)).overflow_hidden().h(px(height)).pl(px(inset)))
-            .when(video && stage.bleed>0., |d|d.mx(px(-stage.bleed)).w(px(frame.art_width)).rounded_none())
+            .when(!separate, |d| d.rounded(px(stage.card_radius())).overflow_hidden().h(px(height)).pl(px(inset)))
+            .when(video && stage.bleed > 0., |d| {
+                d.mx(px(-stage.bleed))
+                    .w(px(frame.art_width))
+                    .when(!on_home || stage.home_height.is_none(), |d| d.rounded_none())
+            })
             .when(separate, |d| d.pt(px(frame.art_height)).items_center())
             .when(stage.stacked && !video, |d| d.pt(px(frame.art_height)))
             .when(!separate && video, |d| d.bg(rgb(NAVY)).text_color(rgb(material::PAPER)))
             .when(!video, |d| d.justify_center())
             .when(video && !separate, |d| {
-                d.when(stage.full_screen, |d| d.rounded_none())
+                d.when(stage.full_screen && !on_home, |d| d.rounded_none())
                     .justify_end()
                     .pb(px(arrow_bottom))
             })

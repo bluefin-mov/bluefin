@@ -3,6 +3,9 @@
 use super::*;
 use gpui::relative;
 
+/// Shared by the navigation rail and the full-width Home feature.
+pub(super) const PANEL_RADIUS: f32 = 32.;
+
 #[cfg(target_os = "tvos")]
 pub(super) fn gradient(
     angle: f32,

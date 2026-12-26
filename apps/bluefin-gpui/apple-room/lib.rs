@@ -869,7 +869,11 @@ mod tests {
                     [x + sign * w / 2., y + 0.722 + sign * h / 2., z + geometry::cabinet_z(5)],
                     1., 1.,
                 );
-                assert!((px / d - (0.5 + sign * 0.45)).abs() < 0.001);
+                // Use the lounge lens at the sofa, including for scope films.
+                // The TV stays the same width without zooming in to fill the view.
+                let seated_width = w * 1.11 / (2. * (c.eye[2] - z - geometry::cabinet_z(5)));
+                assert!((0.40..0.50).contains(&seated_width));
+                assert!((px / d - (0.5 + sign * seated_width / 2.)).abs() < 0.001);
                 assert!((0.049..0.951).contains(&(py / d)));
             }
         }

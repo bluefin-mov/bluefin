@@ -118,18 +118,21 @@ final class RoomVideoConfigurationTests: XCTestCase {
         }
     }
 
-    #if os(tvOS)
-    func testWatchingDenKeepsAWideViewForExploration() {
-        var settings = RoomSettings.watching(kind: 0)
-        XCTAssertGreaterThan(settings.camera.zoom, 3)
-        XCTAssertGreaterThan(settings.camera.pitch, 0)
-        XCTAssertLessThan(settings.camera.yaw, 0)
-        settings.walking = true
-        settings.centerCamera()
-        XCTAssertEqual(settings.camera, RoomCamera())
-        XCTAssertEqual(RoomSettings.watching(kind: 10).camera, RoomCamera())
+    func testOpeningAndRecenteringUseTheSameSeatInEveryRoom() {
+        for kind in 0...10 {
+            var settings = RoomSettings(kind: kind)
+            XCTAssertEqual(settings.camera, RoomCamera())
+            XCTAssertEqual(settings.camera.zoom, 1)
+            XCTAssertFalse(settings.fill)
+            settings.camera.magnify(3.45)
+            settings.camera.pitch = 0.04
+            settings.camera.yaw = -0.03
+            settings.fit = 1
+            settings.centerCamera()
+            XCTAssertEqual(settings.camera, RoomCamera())
+            XCTAssertEqual(settings.fit, 1)
+        }
     }
-    #endif
 
     @MainActor func testPlayerRoomModesUseExistingPreferencesAndPreserveOtherSettings() async throws {
         let name = "RoomModeTests-" + UUID().uuidString
@@ -155,7 +158,7 @@ final class RoomVideoConfigurationTests: XCTestCase {
 
     func testOnlyDenAndPenthouseOfferPictureFitOnTheRemote() {
         for kind in 0...10 {
-            let settings = RoomSettings.watching(kind: kind)
+            let settings = RoomSettings(kind: kind)
             XCTAssertEqual(settings.hasPictureFit, kind == 0 || kind == 10)
             XCTAssertEqual(settings.fit, 0)
         }

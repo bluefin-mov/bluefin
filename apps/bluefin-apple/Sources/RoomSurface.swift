@@ -100,25 +100,10 @@ struct RoomSettings: Equatable {
     var lamps = RoomLayout.shared.fixtures.map { Array(repeating: RoomBulb(), count: $0.count) }
     var interior: Int { RoomLayout.shared.interiors[kind] }
 
-    // The wide Den seat is for looking around. On a TV, the small CRT
-    // needs a tighter, slightly lower shot for watching an episode.
-    static func watching(kind: Int) -> Self {
-        var settings = Self(kind: kind)
-        settings.centerCamera()
-        return settings
-    }
-
+    // The camera starts at the room's authored seat. Only an explicit
+    // camera action can move closer, independently of the picture fit.
     mutating func centerCamera() {
         camera = RoomCamera()
-        #if os(tvOS)
-        if kind == 0 && !walking && !receiver {
-            camera.zoom = 3.45
-            // Aim at the glass, offset from the cabinet by the tuning dials.
-            // Positive pitch looks down in the room projection.
-            camera.pitch = 0.038
-            camera.yaw = -0.032
-        }
-        #endif
     }
 
     var camera = RoomCamera()

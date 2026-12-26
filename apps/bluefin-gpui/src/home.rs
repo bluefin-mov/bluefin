@@ -182,7 +182,6 @@ impl Bluefin {
         self.home.waiting_for_library == Some(true) && self.library.rows.is_empty()
     }
 
-
     pub(super) fn home_root(&self) -> bool {
         self.shelf == Shelf::Home
             && self.parent.is_none()
@@ -413,7 +412,7 @@ pub(super) fn badge(
 }
 
 // Keep locally selected videos and titles without cleared artwork legible.
-pub(super) fn backdrop(tile: &Tile, width: f32, height: f32) -> gpui::Div {
+pub(super) fn backdrop(tile: &Tile, width: f32, height: f32, radius: f32) -> gpui::Div {
     let art = jacket::wave_size(width * 1.15);
     let seed = tile
         .id
@@ -425,6 +424,7 @@ pub(super) fn backdrop(tile: &Tile, width: f32, height: f32) -> gpui::Div {
         .left_0()
         .w(px(width))
         .h(px(height))
+        .rounded(px(radius))
         .overflow_hidden()
         .bg(gpui::linear_gradient(
             205.,
@@ -434,12 +434,20 @@ pub(super) fn backdrop(tile: &Tile, width: f32, height: f32) -> gpui::Div {
         .child(
             div()
                 .absolute()
-                .top(px(-art * 0.33))
-                .right(px(-art * 0.08))
+                .inset_0()
+                .left(px(radius))
+                .right(px(radius))
+                .overflow_hidden()
                 .child(
-                    jacket::waves(seed, false)
-                        .size(px(art))
-                        .text_color(rgba((SILVER << 8) | 70)),
+                    div()
+                        .absolute()
+                        .top(px(-art * 0.33))
+                        .right(px(-art * 0.08))
+                        .child(
+                            jacket::waves(seed, false)
+                                .size(px(art))
+                                .text_color(rgba((SILVER << 8) | 70)),
+                        ),
                 ),
         )
 }
