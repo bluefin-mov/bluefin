@@ -289,6 +289,11 @@ impl Map {
         // The carousel arrows and the action pills can sit at different
         // heights when a feature switches between video and cover art.
         let feature_row = feature(current) && !direction.vertical();
+        // The carousel controls share a logical row with the Home actions,
+        // even if a book cover places the arrows below the Play button.
+        let leave_home_feature = direction.vertical()
+            && feature(current)
+            && self.page.as_ref().is_some_and(|p| p.shelf == Shelf::Home && p.detail.is_none());
         // Prefer UIKit's target for ordinary movement. Virtualized rows,
         // nested buttons and the jump between a title and its first poster
         // need the full painted tree and the remembered horizontal aim.
@@ -329,6 +334,7 @@ impl Map {
                     Direction::Up if secondary(c, current) => -1.,
                     _ if card_button(c) => return None,
                     _ if feature_row && !feature(c) => return None,
+                    _ if leave_home_feature && feature(c) => return None,
                     _ if proposed.is_some_and(|target| std::ptr::eq(c, target)) => -0.5,
                     Direction::Right
                         if feature_row && c.bounds.left() >= current.bounds.right() =>

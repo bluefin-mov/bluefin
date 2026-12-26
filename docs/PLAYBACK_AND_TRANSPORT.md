@@ -93,6 +93,10 @@ retains the latest pending image. Its resolution budget follows camera motion
 and sustained GPU pressure. A paused picture gets a redraw as the budget
 recovers. Check both motion and the paused image on the target device.
 
+Rooms open at the seated view. Center restores that view without changing
+the picture fit. Fill with TV, camera zoom and viewing distance are explicit
+controls, independent of the aspect ratio of the programme.
+
 The Den uses the original cabinet mesh to mask the curved phosphor surface.
 The native renderer caches four samples of visibility per drawable pixel.
 The 4∶3 aperture follows presentation dimensions, including non-square pixels.

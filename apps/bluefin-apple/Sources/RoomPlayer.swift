@@ -293,7 +293,7 @@ struct RoomPlayer: View {
         #if os(tvOS)
         _visible = State(initialValue: false)
         #endif
-        _options = State(initialValue: RoomSettings.watching(kind: movie ? 10 : 0))
+        _options = State(initialValue: RoomSettings(kind: movie ? 10 : 0))
     }
     private var television: Bool {
         #if os(tvOS)
@@ -493,8 +493,7 @@ struct RoomPlayer: View {
             options.receiver = false
             options.walking = false
             center()
-            options.camera = RoomCamera()
-            if options.kind == 10 { options.camera.zoom = 0.42 }
+            options.camera.zoom = 0.42
             explored = true
         case "skyline": center(); options.camera.yaw = -0.83; explored = true; open()
         case "receiver", "walk":
@@ -510,7 +509,6 @@ struct RoomPlayer: View {
                 options.receiver = false
                 options.walking = false
                 center()
-                if fill { options.camera = RoomCamera() }
                 options.fill = fill
             }
         case "explore": options.receiver = false; options.walking.toggle(); center()

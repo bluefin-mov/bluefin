@@ -1225,7 +1225,7 @@ impl Bluefin {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tint = |alpha| rgba((ink << 8) | alpha);
-        let radius = if nav.side { 32. } else { 34. };
+        let radius = if nav.side { material::PANEL_RADIUS } else { 34. };
         let mut rail = div()
             .id("menu")
             .relative()
@@ -2493,6 +2493,11 @@ impl Bluefin {
         };
         let home = self.shelf == Shelf::Home && self.parent.is_none();
         let home_tiles = home.then(|| self.results());
+        let stage = if home && !portrait {
+            stage.home(compact, top, scroll_insets.map(|(a, b)| (a.into(), b.into())))
+        } else {
+            stage
+        };
         let pinned_home =
             home && portrait && !top && scroll_insets.is_some() && stage.height > 420.;
         // Keep the field and first category row above the software keyboard.
@@ -3093,7 +3098,7 @@ impl Bluefin {
             if let Some(first) = self.feature(&filtered) {
                 header = header.child(self.feature_card(first, stage, false, filtered.len() > 1, cx));
             }
-            if self.home_root() && !self.television {
+            if self.home_root() {
                 header = header.child(self.home_shortcuts(
                     ink,
                     viewport.is_some() && !cfg!(target_os = "tvos"),

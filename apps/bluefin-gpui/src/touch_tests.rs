@@ -1253,3 +1253,72 @@ fn games_tv_remote_opens_all_four_without_media_search() {
         dispatch(&mut p, "down");
     }
 }
+
+
+#[test]
+fn home_shortcuts_remain_visible_after_episode_art_loads_on_tv_and_desktop() {
+    for (width, height, television) in [
+        (1280., 720., true),
+        (1920., 1080., true),
+        (1280., 720., false),
+        (2560., 1080., false),
+    ] {
+        let mut p = Phone::at(width, height);
+        p.window
+            .update(&mut p.app, |ui, _, cx| {
+                ui.television = television;
+                let tile = ui
+                    .items
+                    .iter()
+                    .find(|t| t.id == "sample-bunny")
+                    .unwrap()
+                    .clone();
+                ui.items = vec![tile.clone()];
+                ui.home.discoveries.clear();
+                ui.browse(Shelf::Home);
+                ui.home.selection = Some(surface::Target::from(&tile));
+                ui.changed(cx);
+            })
+            .unwrap();
+        let mut initial = None;
+        for (w, h) in [(1600, 900), (400, 300), (1920, 800), (400, 500)] {
+            p.window
+                .update(&mut p.app, |ui, _, cx| {
+                    *ui.bunny = image_for(image::RgbaImage::from_pixel(
+                        w,
+                        h,
+                        image::Rgba([40, 80, 120, 255]),
+                    ));
+                    ui.changed(cx);
+                })
+                .unwrap();
+            p.draw();
+            assert_eq!(
+                p.read(|ui| ui.feature(&ui.results()).unwrap().id.clone()),
+                "sample-bunny"
+            );
+            let shortcuts = p.read(|ui| ui.home.shortcuts.bounds());
+            assert!(
+                shortcuts.size.height >= px(42.),
+                "{width}x{height} television={television}"
+            );
+            assert!(
+                shortcuts.top() > px(0.) && shortcuts.bottom() <= px(height),
+                "Shortcuts left viewport: {shortcuts:?}"
+            );
+            if let Some(before) = initial {
+                assert_eq!(shortcuts, before, "Artwork aspect moved the Home shortcuts");
+            } else {
+                initial = Some(shortcuts);
+            }
+        }
+        let shortcuts = initial.unwrap();
+        // Activate the same painted click target used by the tvOS focus map.
+        let movies = p.read(|ui| {
+            let online = ui.home.online.available(&ui.preferences);
+            shortcuts.left() + px(if online { 154. + 8. + 45. } else { 45. })
+        });
+        p.tap(movies.into(), shortcuts.center().y.into());
+        assert_eq!(p.read(|ui| ui.shelf), Shelf::Movies);
+    }
+}

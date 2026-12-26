@@ -355,6 +355,21 @@ import XCTest
         expect("Home page previous-feature")
     }
 
+    func testHomeShortcutsFitBelowTheFeatureAndOpenOnSelect() {
+        launch()
+        press(.right)
+        expect("Home page feature-start", atTop: true)
+        press(.down)
+        // When discovery is available, New picks precedes Movies.
+        if expect("Home page ", atTop: true) == "Home page home-online" {
+            press(.right)
+        }
+        expect("Home page Movies", atTop: true)
+        capture("Home shortcuts below the feature")
+        press(.select)
+        expect("Movies page ", atTop: true)
+    }
+
     func testSidebarFromDeepHomeAndFullReturnToTop() {
         launch()
         press(.right)
