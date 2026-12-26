@@ -192,6 +192,28 @@ import XCTest
         expect("Home page menu-0")
     }
 
+    func testBeaconSprintWithRemote() {
+        launch()
+        press(.down, 6)
+        expect("Home page menu-6")
+        press(.select)
+        expect("Games page game-0")
+        press(.down)
+        expect("Games page game-1")
+        press(.select)
+        expect("Games page game-cell-0")
+        press(.right)
+        press(.select)
+        press(.down)
+        press(.menu)
+        expect("Games page game-paused-0")
+        press(.select)
+        expect("Games page game-cell-0")
+        press(.menu)
+        press(.menu)
+        expect("Games page game-1")
+    }
+
     func testGamesRemoteAndBack() {
         launch()
         press(.down, 6)
