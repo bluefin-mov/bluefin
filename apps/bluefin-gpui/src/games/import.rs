@@ -6,6 +6,8 @@ use moonlight::Moonlight;
 
 pub enum Personal {
     Chip(Vec<u8>),
+    #[cfg(target_family = "wasm")]
+    WebSteam(u32),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     Steam(u32),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -123,6 +125,8 @@ impl Games {
                 .iter()
                 .enumerate()
                 .any(|(i, existing)| match (existing, &game) {
+                    #[cfg(target_family = "wasm")]
+                    (Personal::WebSteam(a), Personal::WebSteam(b)) => a == b,
                     (Personal::Chip(a), Personal::Chip(b)) => {
                         self.rows[BUILTINS + i].title == title && a == b
                     }
@@ -139,6 +143,8 @@ impl Games {
             return;
         }
         let hint = match &game {
+            #[cfg(target_family = "wasm")]
+            Personal::WebSteam(_) => "Opens the Steam client installed on this computer",
             Personal::Chip(_) if CONNECT => "CHIP-8  ·  Hex keypad  ·  Optional phone control",
             Personal::Chip(_) => "CHIP-8  ·  Hex keypad",
             #[cfg(not(target_family = "wasm"))]
@@ -170,6 +176,20 @@ impl Games {
     }
 }
 
+#[cfg(target_family = "wasm")]
+fn browser_game(pair: wasm_bindgen::JsValue) -> Option<(String, Personal)> {
+    let pair = js_sys::Array::from(&pair);
+    let name = pair.get(0).as_string()?;
+    let data = pair.get(1);
+    if let Some(id) = data.as_f64() {
+        return (shelf::browser_desktop() && id >= 1. && id <= u32::MAX as f64 && id.fract() == 0.)
+            .then(|| (name, Personal::WebSteam(id as u32)));
+    }
+    let bytes = js_sys::Uint8Array::new(&data);
+    (2..=chip::LIMIT as u32)
+        .contains(&bytes.length())
+        .then(|| (name, Personal::Chip(bytes.to_vec())))
+}
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/game-controls.js")]
 extern "C" {
@@ -365,14 +385,7 @@ impl Bluefin {
             let games: Vec<_> = source
                 .iter()
                 .take(PERSONAL_LIMIT)
-                .filter_map(|pair| {
-                    let pair = js_sys::Array::from(&pair);
-                    let name = pair.get(0).as_string()?;
-                    let bytes = js_sys::Uint8Array::new(&pair.get(1));
-                    (2..=chip::LIMIT as u32)
-                        .contains(&bytes.length())
-                        .then(|| (name, Personal::Chip(bytes.to_vec())))
-                })
+                .filter_map(browser_game)
                 .collect();
             let _ = this.update(cx, |app, cx| {
                 let g = &mut app.games;
@@ -382,9 +395,9 @@ impl Bluefin {
                 }
                 let count = g.personal.len() - before;
                 g.notice = if count > 0 {
-                    format!("Added {count} CHIP-8 games from this folder for this session")
+                    format!("Added {count} games from this folder for this session")
                 } else {
-                    "No new CHIP-8 files found in this folder".into()
+                    "No new supported games found in this folder".into()
                 };
                 if capped || g.personal.len() >= PERSONAL_LIMIT {
                     g.notice
@@ -431,14 +444,7 @@ impl Bluefin {
                 js_sys::Array::from(&value)
                     .iter()
                     .take(PERSONAL_LIMIT)
-                    .filter_map(|pair| {
-                        let pair = js_sys::Array::from(&pair);
-                        let name = pair.get(0).as_string()?;
-                        let data = js_sys::Uint8Array::new(&pair.get(1));
-                        (2..=chip::LIMIT as u32)
-                            .contains(&data.length())
-                            .then(|| (name, Personal::Chip(data.to_vec())))
-                    })
+                    .filter_map(browser_game)
                     .collect::<Vec<_>>()
             };
             let _ = this.update(cx, |app, cx| {

@@ -1,3 +1,21 @@
+// Device capabilities determine which external client a person can open.
+// WKWebView uses the native scheme. The NAS and public site both use HTTP(S).
+export function gamePlatform() {
+  const ua = navigator.userAgent || ''
+  if (window.bluefinNativeButtons || /Android/i.test(ua)) return 2
+  if (/iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 1
+  if (/^https?:$/.test(window.location?.protocol)) return 3
+  return 0
+}
+
+function steamGame(fileName, manifest) {
+  const id = /^appmanifest_([1-9][0-9]{0,9})\.acf$/i.exec(fileName)?.[1]
+  if (!id || Number(id)>4294967295 || manifest.length>65536) return
+  const app = /^\s*"appid"\s+"([0-9]+)"\s*$/im.exec(manifest)?.[1]
+  const title = /^\s*"name"\s+"([^"\r\n]{1,256})"\s*$/im.exec(manifest)?.[1]
+  if (app===id && title?.trim()) return [title,Number(id)]
+}
+
 // Chosen files stay on this device. Folder access lasts for this selection.
 export function pickChips() { return chooseChips(false) }
 export function pickChipFolder() { return chooseChips(true) }
@@ -6,7 +24,8 @@ function chooseChips(folder) {
     const input = document.createElement('input')
     input.type = 'file'
     input.multiple = true
-    input.accept = '.ch8'
+    const desktop = gamePlatform() === 3
+    input.accept = desktop ? '.ch8,.acf' : '.ch8'
     if (folder) input.webkitdirectory = true
     input.oncancel = () => reject(new Error('Cancelled'))
     input.onchange = async () => {
@@ -14,11 +33,17 @@ function chooseChips(folder) {
       const files = input.files ?? []
       for (let i = 0; i < Math.min(files.length, 200000) && games.length < 5000; i++) {
         const file = files[i]
-        if (!/\.ch8$/i.test(file.name) || /[\/\\]/.test(file.name) || file.size < 2 || file.size > 3584) continue
+        const steam = desktop && /^appmanifest_[0-9]+\.acf$/i.test(file.name)
+        if ((!steam && !/\.ch8$/i.test(file.name)) || /[\/\\]/.test(file.name) || file.size < 2 || file.size > (steam ? 65536 : 3584)) continue
         const relative = folder ? file.webkitRelativePath || file.name : file.name
         const parts = relative.split('/')
         if (parts.length > 14 || parts.some(p => p === '..' || p === '.' || !p) || relative.includes('\\') || relative.length > 4096) continue
         try {
+          if (steam) {
+            const game = steamGame(file.name, await file.text())
+            if (game) games.push(game)
+            continue
+          }
           const bytes = new Uint8Array(await file.arrayBuffer())
           if (bytes.length < 2 || bytes.length > 3584) continue
           games.push([file.name.slice(0, -4), bytes])

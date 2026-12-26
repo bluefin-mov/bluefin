@@ -54,7 +54,7 @@ The invitation is private. Anyone with it can take an open seat. Scores belong t
 
 Use **My games → Add game files** or **Add a folder** where offered. Desktop scans nested game and Steam libraries up to 12 levels deep, 200,000 inspected entries and 5,000 games. It skips symbolic links and imports no executables. Select a Steam library or steamapps folder to find manifests. You can also select a mounted NAS share or the output folder of your own library manager. Configure acquisition and verify rights at the source. Bluefin has no built-in archive scraper, indexer or automatic download queue.
 
-The web folder picker imports local CHIP-8 files where the browser supports directory selection. Files stay on the device. The library shows up to 48 games per page. On native desktop **Remember this folder** stores one path locally and reloads the folder when you next open Games. **Forget remembered folder** stops future scans. Other imports last for the session.
+Desktop browsers can import local CHIP-8 files and matching Steam appmanifest files. In a browser with directory selection, choose a folder containing these files. A game launch requires confirming the displayed title and Steam ID. Files stay on the device. The library shows up to 48 games per page. On native desktop **Remember this folder** stores one path locally and reloads the folder when you next open Games. **Forget remembered folder** stops future scans. Other imports last for the session.
 
 - Classic CHIP-8 programs use the .ch8 extension, with 2 to 3,584 bytes. The interpreter runs locally, with a hex keypad, 60 Hz timers, a bounded instruction budget, clipped sprites and a visual sound indicator. Unsupported instructions or invalid memory access stop the game. No SCHIP or XO-CHIP extensions or BIOS are included.
 - On desktop, supported iNES files (.nes) can play directly in Bluefin. The core accepts a bounded subset of standard headers for mappers 0, 1, 2, 3, 4 and 7. Other .nes files can still be opened by the system emulator. Individual titles may need special accessories, timing or hardware.
@@ -77,7 +77,7 @@ The seven selected CHIP-8 games come from the [CHIP-8 Community Archive](https:/
 
 **Steam Big Picture** requests the controller interface of the installed desktop Steam client, including SteamOS. Steam manages licenses, accounts and controls. For streaming, enable Remote Play on the gaming PC or Steam Deck and pair it in [Steam Link](https://store.steampowered.com/remoteplay/). On Apple devices, open the app listing from PC play. A compatible controller may be needed for the selected game.
 
-On the public website, **Moonlight Web** accepts the HTTPS address of a separate [Moonlight Web server](https://github.com/MrCreativ3001/moonlight-web-stream) you operate and opens its client after confirmation. It needs its own pairing with Sunshine. Use a trusted server. Credentials, query strings and invitation fragments are rejected. The address is not saved.
+On the public website and in desktop NAS browsers, **Moonlight Web** accepts the HTTPS address of a separate [Moonlight Web server](https://github.com/MrCreativ3001/moonlight-web-stream) you operate and opens its client after confirmation. It needs its own pairing with Sunshine. Use a trusted server. Credentials, query strings and invitation fragments are rejected. The address is not saved.
 
 
 
