@@ -110,7 +110,14 @@ class RemoteActivity : ComponentActivity() {
                         session.cancel(review)
                         if (dialog === it) dialog = null
                     }
-                    .show()
+                    .create().also { prompt ->
+                        prompt.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        // A second press of the TV remote's Select button must not grant access.
+                        prompt.setOnShowListener {
+                            prompt.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
+                        }
+                        prompt.show()
+                    }
             }
         })
         form.addView(Button(this).apply { text = "Done"; setOnClickListener { if (isAttachedToWindow) leave() } })

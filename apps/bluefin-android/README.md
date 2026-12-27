@@ -6,6 +6,23 @@ The Gradle application can run the original synthetic demo without JNI. Live ope
 
 Generated output belongs in bounded build storage. Pass `-PbluefinBuildDir` and `-PbluefinJniDir`, and keep Gradle user/project caches outside the checkout. Do not put credentials or deployment settings into this tree.
 
+## Review a Remote connection
+
+Open **More → Remote** or **Settings → Remote**. In the shared view, select
+**Open Remote**. Use a trusted HTTPS viewer or the full Desktop stream link
+from a Moonlight Web gateway paired with your computer. Verify the address,
+host ID and app ID before connecting. Only share material you may transmit.
+**Disconnect** closes the local viewer. Sign out on the gateway and lock the
+computer separately.
+
+For a phone or TV regression check, enter the reserved example address
+`https://desk.home.example.org/stream.html?hostId=1&appId=2`. Review must show
+the host and both IDs before any viewer opens. On TV, press Select a second
+time without moving focus. The initial choice must be **Cancel** and the form
+must return. Review again, move focus to **Connect** and press Back to cancel.
+On a phone, background the app during review. Returning must require a fresh
+review. These checks need no sign-in or live gateway.
+
 ## Run the shared GPUI view on Android and Android TV
 
 Build [the GPUI web target](../bluefin-gpui/README.md#build-for-the-web) in a trusted output directory.
