@@ -80,10 +80,11 @@ const styles = [
  */
 export function openRemote(start, hosted, review) {
   if (!remoteAvailable() || active || document.hidden || document.querySelector('dialog[open]')) return false
-  const pinned = hosted && gatewayUrl()
+  const receiver = location.pathname === '/remote.html' || location.pathname === '/remote'
+  const pinned = !receiver && hosted && gatewayUrl()
   // Only manual entry on the static site. Never read a target from a URL,
   // a message, a saved preference or the operator meta tag on this path.
-  const manual = !hosted && typeof review === 'function'
+  const manual = !receiver && !hosted && typeof review === 'function'
   if (manual) review('', 0)
   const dialog = document.createElement('dialog')
   dialog.id = 'bf-remote'
@@ -472,12 +473,14 @@ export function openRemote(start, hosted, review) {
     }).className = 'primary'
     input.focus()
   }
-  if (pinned) button('Open my computer with Moonlight', () => gatewayPrompt(pinned.origin)).className = 'primary'
-  if (manual) button('Control my computer', desktopEntry)
-  element('p', 'For view-only sharing, open Bluefin on both devices on the same network. The computers will exchange network addresses.', body)
-  button('View a screen', () => connect('')).className = pinned ? '' : 'primary'
-  if (typeof navigator.mediaDevices?.getDisplayMedia === 'function') button('Share this screen', senderPrompt)
-  else element('p', 'This browser can only receive a screen.', body)
+  if (!receiver) {
+    if (pinned) button('Open my computer with Moonlight', () => gatewayPrompt(pinned.origin)).className = 'primary'
+    if (manual) button('Control my computer', desktopEntry)
+    element('p', 'For view-only sharing, open Bluefin on both devices on the same network. The computers will exchange network addresses.', body)
+    button('View a screen', () => connect('')).className = pinned ? '' : 'primary'
+    if (typeof navigator.mediaDevices?.getDisplayMedia === 'function') button('Share this screen', senderPrompt)
+    else element('p', 'This browser can only receive a screen.', body)
+  }
 
   dialog.oncancel = e => { e.preventDefault(); dismiss() }
   dialog.onclose = () => { if (dialog.isConnected) dismiss() }
@@ -490,6 +493,6 @@ export function openRemote(start, hosted, review) {
   for (const name of stops) window.addEventListener(name, dismiss)
   document.addEventListener('visibilitychange', visibility)
   document.addEventListener('play', playback, true)
-  if (hosted && location.pathname === '/remote.html') connect('')
+  if (receiver) connect('')
   return true
 }

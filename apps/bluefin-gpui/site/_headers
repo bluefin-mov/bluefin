@@ -11,6 +11,10 @@
   Cache-Control: public, no-cache
 /index.html
   Cache-Control: public, no-cache
+/remote.html
+  Cache-Control: public, no-cache
+/remote
+  Cache-Control: public, no-cache
 /manifest.webmanifest
   Content-Type: application/manifest+json
   Cache-Control: public, no-cache

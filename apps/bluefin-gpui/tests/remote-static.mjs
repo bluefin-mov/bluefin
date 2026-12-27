@@ -1,5 +1,6 @@
 // Opt-in integration. Run with a built static site directory or --live.
 // Add --desktop after a staged directory for the isolated gateway check.
+// Add --receiver instead for the standalone native-viewer page and a GPUI sender.
 // Every desktop request is intercepted. No gateway or real account is used.
 // The two-profile test uses Bluefin's public Connect relays for real signaling. Only the OS screen
 // picker and WebAuthn devices are synthetic. Never log codes, SDP, pixels,
@@ -15,6 +16,7 @@ const { chromium } = createRequire(import.meta.url)('playwright')
 const live = process.argv[2] === '--live'
 assert(process.argv[2], 'Expected a static site directory or --live')
 const root = live ? null : resolve(process.argv[2])
+const receiver = process.argv[3] === '--receiver'
 const desktop = process.argv[3] === '--desktop'
 assert(!desktop || !live, 'Desktop checks require a staged package')
 const desk = 'https://desk.example:8443'
@@ -48,7 +50,7 @@ function button(page, name) {
   return page.getByRole('button', {name, exact: true})
 }
 
-async function fresh() {
+async function fresh(standalone = false) {
   const context = await browser.newContext({
     serviceWorkers: 'block', viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, reducedMotion: 'reduce', colorScheme: 'dark'
   })
@@ -126,6 +128,16 @@ async function fresh() {
     const file = new URL(response.url()).pathname.split('/').pop()
     if (['bluefin.wasm.br.bin', 'remote.js', 'bluefin_gpui.js'].includes(file)) assets.set(file, response)
   })
+  if (standalone) {
+    stage = 'standalone consent'
+    await page.goto(origin + '/remote.html')
+    await page.evaluate(() => document.querySelector('button').click())
+    assert.equal(assets.size, 0)
+    assert.equal(connections, 0)
+    assert.equal(await page.locator('#bf-remote, iframe, canvas, #unlock').count(), 0)
+    assert(await button(page, 'View a screen').isEnabled())
+    return page
+  }
   await page.goto(origin)
   const build = await page.evaluate(() => new URL([...document.scripts].find(s => s.src.endsWith('/boot.js')).src).pathname.split('/')[2])
   assert.match(build, /^[a-f0-9]{24}$/)
@@ -307,10 +319,10 @@ async function control() {
 
 async function run() {
   stage = 'viewer boot and navigation'
-  const viewer = await fresh()
+  const viewer = await fresh(receiver)
   stage = 'sender boot and navigation'
   const sender = await fresh()
-  passed('two fresh passkeys and GPUI navigation')
+  passed(receiver ? 'standalone consent and fresh GPUI sender' : 'two fresh passkeys and GPUI navigation')
   await pair(viewer, sender)
   passed('Connect invitation, wrong-code rejection and capture consent')
   stage = 'receive video'
@@ -334,6 +346,19 @@ async function run() {
   await button(sender, 'Return to Bluefin').waitFor()
   await Promise.all([clean(viewer), clean(sender)])
   passed('viewer disconnect stops capture and closes both peers')
+  if (receiver) {
+    assert.equal(await viewer.locator('iframe, canvas, #unlock').count(), 0)
+    assert.equal(await button(viewer, 'Control my computer').count(), 0)
+    assert.equal(await button(viewer, 'Share this screen').count(), 0)
+    assert.equal(await viewer.evaluate(() => screenTest.picks), 0)
+    const before = connections
+    await viewer.reload()
+    await button(viewer, 'View a screen').waitFor()
+    assert.equal(await viewer.locator('#bf-remote').count(), 0)
+    assert.equal(connections, before)
+    passed('standalone receiver never opens a library, requests capture or resumes on reload')
+    return
+  }
   stage = 'reopen after disconnect'
   await Promise.all([reopen(viewer), reopen(sender)])
   await sender.evaluate(() => {screenTest.mode = 'defer'})

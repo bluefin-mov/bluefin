@@ -233,6 +233,11 @@ def verify_package(site, extra=()):
         require((site / name).read_bytes() == (APP / "site/legal" / name).read_bytes(), f"Stale {name}")
     count = verify_source(site / source.lstrip("/"), extra)
     wasm = (assets / "bluefin.wasm.bin").read_bytes()
+    page = (APP / "remote.html").read_text().replace(
+        'src="remote-entry.js"', f'src="/assets/{build}/remote-entry.js"')
+    require((site / "remote.html").read_text() == page, "Stale standalone Remote page")
+    entry = (APP / "site/remote-entry.js").read_text().replace("MODULE_DIGEST", sri(wasm))
+    require((assets / "remote-entry.js").read_text() == entry, "Wrong Remote player binding")
     module = gzip.decompress(wasm)
     require(module.startswith(b"\0asm\x01\0\0\0"), "Missing Wasm module")
     boot = (assets / "boot.js").read_text()

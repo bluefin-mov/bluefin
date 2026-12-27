@@ -5,7 +5,7 @@ mod discovery;
 mod desktop;
 #[cfg(target_family = "wasm")]
 mod remote;
-#[cfg(all(target_family = "wasm", not(feature = "static-site")))]
+#[cfg(target_family = "wasm")]
 pub(super) fn open_receiver() {
     remote::open();
 }
