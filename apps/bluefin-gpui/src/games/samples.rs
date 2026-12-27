@@ -286,7 +286,8 @@ mod tests {
             }
             let mut player = cartridge::Player::new(kind, rom).unwrap();
             let mut audio = 0;
-            for _ in 0..12 {
+            // The Sega boot program clears VRAM before drawing the first catcher.
+            for _ in 0..24 {
                 player.frame(0).unwrap();
                 audio += player.sound.0.len();
             }
@@ -296,7 +297,7 @@ mod tests {
                 "{kind:?}"
             );
             assert!((15.0..18.0).contains(&player.video.step_ms));
-            assert!((7500..11_000).contains(&audio), "{kind:?} {audio}");
+            assert!((17_000..21_000).contains(&audio), "{kind:?} {audio}");
             let before = player.video.pixels.clone();
             for _ in 0..8 {
                 player
