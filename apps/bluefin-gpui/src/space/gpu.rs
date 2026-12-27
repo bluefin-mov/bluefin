@@ -8,10 +8,8 @@ use g::util::DeviceExt;
 #[cfg(target_family = "wasm")]
 use gpui_wgpu::{WgpuContext, overlay, wgpu as g};
 
-#[cfg(not(target_family = "wasm"))]
 #[path = "native_picture.rs"]
 mod native_picture;
-#[cfg(not(target_family = "wasm"))]
 #[path = "native_raster.rs"]
 mod native_raster;
 
@@ -21,7 +19,6 @@ pub struct Pass {
     surface: Option<g::Surface<'static>>,
     config: g::SurfaceConfiguration,
     pipeline: g::RenderPipeline,
-    #[cfg(not(target_family = "wasm"))]
     raster: native_raster::Raster,
     #[cfg(not(target_family = "wasm"))]
     room_extent: Option<[u32; 2]>,
@@ -151,12 +148,8 @@ impl Pass {
             label: Some("Listening room"),
             source: g::ShaderSource::Wgsl(include_str!("interior.wgsl").into()),
         });
-        #[cfg(not(target_family = "wasm"))]
         let native_layout = native_raster::layout(d);
-        #[cfg(not(target_family = "wasm"))]
         let material_layout = Some(&native_layout);
-        #[cfg(target_family = "wasm")]
-        let material_layout = None;
         let pipeline=d.create_render_pipeline(&g::RenderPipelineDescriptor{
             label:Some("Listening room"),layout:material_layout,
             vertex:g::VertexState{module:&shader,entry_point:Some("vs"),compilation_options:Default::default(),
@@ -168,7 +161,6 @@ impl Pass {
             depth_stencil:Some(g::DepthStencilState{format:g::TextureFormat::Depth24Plus,depth_write_enabled:Some(true),
                 depth_compare:Some(g::CompareFunction::LessEqual),stencil:Default::default(),bias:Default::default()}),
         });
-        #[cfg(not(target_family = "wasm"))]
         let raster = native_raster::Raster::new(d, &ctx.queue, &shader, &native_layout, format, config.format);
         let integrator = d.create_shader_module(g::ShaderModuleDescriptor {
             label: Some("Video light sources"),
@@ -279,7 +271,6 @@ impl Pass {
             surface: Some(surface),
             config,
             pipeline,
-            #[cfg(not(target_family = "wasm"))]
             raster,
             #[cfg(not(target_family = "wasm"))]
             room_extent: None,
@@ -311,10 +302,7 @@ impl Pass {
         })
     }
     pub fn geometry(&mut self, m: &geometry::Mesh) {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            self.raster.view = None;
-        }
+        self.raster.view = None;
         self.bank = m.bank.clone();
         self.mesh = Some(
             self.ctx
@@ -509,10 +497,7 @@ impl Pass {
         let q = &self.ctx.queue;
         if self.depth.is_none() || self.config.width != w || self.config.height != h {
             s.controls_changed.set(true);
-            #[cfg(not(target_family = "wasm"))]
-            {
-                self.raster.view = None;
-            }
+            self.raster.view = None;
             self.config.width = w;
             self.config.height = h;
             // Metal mutates the backing UIView's layer on configuration.
@@ -553,9 +538,34 @@ impl Pass {
             self.raster
                 .prepare(d, &self.sampler, extent, &self.maps[11], bake);
         }
+        // A seated Den has the same fixed surfaces as the native player.
+        // Reuse its two lighting references instead of running every room
+        // material for every decoded frame. Keep the movie and its aperture
+        // at the drawable's complete resolution. Moving or animated scenes
+        // continue through the ordinary renderer.
+        #[cfg(target_family = "wasm")]
+        let bake = s.room_id() == 0
+            && !moving
+            && picture
+            && w as u64 * h as u64 <= 4_200_000
+            && s.shutdown() == 0.
+            && s.presentation.borrow().is_none()
+            && !s.remote.browse.get()
+            && !s.root.has_attribute("data-composite")
+            && !s.root.has_attribute("data-display-only")
+            && people.iter().all(Option::is_none)
+            && s.rendered_bulbs.get() == s.bulbs.borrow()[0]
+            && (s.faded.get() == 0. || s.faded.get() == s.lamp.get()[3]);
+        #[cfg(target_family = "wasm")]
+        let separate_movie = bake;
+        #[cfg(target_family = "wasm")]
+        if bake {
+            self.raster.prepare(d, &self.sampler, [w, h], &self.maps[11], true);
+        } else if self.raster.color.is_some() {
+            self.raster.clear();
+        }
         let room_color = &color;
         let room_depth = &*depth;
-        #[cfg(not(target_family = "wasm"))]
         let (room_color, room_depth) = if separate_movie {
             (
                 self.raster.color.as_ref().unwrap(),
@@ -803,9 +813,6 @@ impl Pass {
                 }
             }
         };
-        #[cfg(target_family = "wasm")]
-        draw_room(&mut encoder, room_color, group);
-        #[cfg(not(target_family = "wasm"))]
         let refresh_aperture = if bake {
             // A pair of room-light references is enough for every video frame
             // from the same seat. A lighting change only invalidates those
@@ -815,8 +822,14 @@ impl Pass {
                 controls: values[36..52].try_into().unwrap(),
                 // The requested setting stays constant throughout a fade.
                 lamps: s.rendered_bulbs.get(),
+                #[cfg(not(target_family = "wasm"))]
                 flags: s.frame.flags,
+                #[cfg(target_family = "wasm")]
+                flags: 0,
+                #[cfg(not(target_family = "wasm"))]
                 minute: (s.frame.utc / 60.) as i64,
+                #[cfg(target_family = "wasm")]
+                minute: (js_sys::Date::now() / 60_000.) as i64,
             };
             if self.raster.view.as_ref() == Some(&view) {
                 false
@@ -844,7 +857,6 @@ impl Pass {
             draw_room(&mut encoder, room_color, group);
             true
         };
-        #[cfg(not(target_family = "wasm"))]
         if separate_movie {
             self.raster.resolve(&mut encoder, &color);
             let size = frame.texture.size();

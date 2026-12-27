@@ -106,7 +106,10 @@ export async function startStream(video, source) {
     if (!Hls?.isSupported()) return failed()
     const hls = owner.hls = new Hls({
       renderTextTracksNatively: true, enableWebVTT: true, enableCEA708Captions: true,
-      enableWorker: false, maxBufferLength: 18, maxMaxBufferLength: 32, backBufferLength: 8,
+      // Demux and transmux on the decoder worker so room rendering and touch
+      // controls do not compete with media packets on the main thread. The
+      // bundled decoder falls back when the browser cannot start its worker.
+      enableWorker: true, maxBufferLength: 18, maxMaxBufferLength: 32, backBufferLength: 8,
       maxBufferSize: 24 * 1024 * 1024, ...streamOptions(video),
       xhrSetup(xhr, url) {
         const target = new URL(url)

@@ -1,6 +1,6 @@
 // Opt-in decoding integration with generated local HLS, no account or library.
 // Usage: node tests/browser-hls-recovery.mjs <directory containing media.m3u8> [chromium|webkit]
-// Or: node tests/browser-hls-recovery.mjs --synthetic [chromium|webkit]
+// Or: node tests/browser-hls-recovery.mjs --synthetic [chromium|webkit] [--without-worker]
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {readFileSync,mkdtempSync,writeFileSync,rmSync,mkdirSync} from 'node:fs'
@@ -10,6 +10,7 @@ import {execFileSync} from 'node:child_process'
 const engines=createRequire(import.meta.url)('playwright')
 const synthetic=process.argv[2]==='--synthetic'
 const engine=process.argv[3]||'chromium'
+const withoutWorker=process.argv.includes('--without-worker')
 assert(['chromium','webkit'].includes(engine),'Choose chromium or webkit')
 const temporary=synthetic?mkdtempSync(join(tmpdir(),'bluefin-hls-regression-')):null
 const fixture=temporary||resolve(process.argv[2])
@@ -33,14 +34,16 @@ const origin='https://playback.example'
 const browser=await engines[engine].launch(engine==='chromium'?{args:['--autoplay-policy=document-user-activation-required']}:undefined)
 try {
   const page=await browser.newPage()
-  const errors=[],segments=[]
+  const errors=[],segments=[],workers=[]
+  page.on('worker',worker=>workers.push(worker.url()))
   let stallResolve,stalled=false
   const gate=new Promise(done=>{stallResolve=done})
   page.on('pageerror',error=>errors.push(error.message))
   await page.route('**/*',async route=>{
     const url=new URL(route.request().url())
     assert.equal(url.origin,origin)
-    if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<button>Resume</button><video id="media" playsinline></video><span id="media-status"></span>'})
+    if(url.pathname==='/')return route.fulfill({headers:{'Content-Security-Policy':readFileSync(new URL('../../bluefin-gpui/site/_headers',import.meta.url),'utf8').match(/Content-Security-Policy: (.+)/)[1]},contentType:'text/html',body:'<button>Resume</button><video id="media" playsinline></video><span id="media-status"></span>'})
+    if(url.pathname==='/hls.min.js')return route.fulfill({contentType:'text/javascript',body:readFileSync(new URL('../../bluefin-gpui/vendor/hls/hls.min.js',import.meta.url),'utf8')})
     if(url.pathname==='/binding.js')return route.fulfill({contentType:'text/javascript',body:readFileSync(new URL('../web-player.js',import.meta.url),'utf8')})
     if(url.pathname==='/stream-options.js')return route.fulfill({contentType:'text/javascript',body:readFileSync(new URL('../../bluefin-gpui/site/streams.js',import.meta.url),'utf8')})
     const file=resolve(fixture,'.'+url.pathname)
@@ -54,14 +57,15 @@ try {
     const type=suffix==='.m3u8'?'application/vnd.apple.mpegurl':suffix==='.ts'?'video/mp2t':'video/mp4'
     return route.fulfill({contentType:type,body:readFileSync(file)})
   })
-  await page.addInitScript(()=>{
+  await page.addInitScript(withoutWorker=>{
+    if(withoutWorker)globalThis.Worker=class {constructor(){throw Error('Worker unavailable in this test')}}
     let generation=0
     Object.defineProperty(navigator,'serviceWorker',{value:{controller:{scriptURL:location.origin+'/media-worker.js',postMessage(message,[port]){
       port.postMessage({ok:true,generation:++generation,route:'/media.m3u8',cleared:true})
     }}}})
-  })
+  },withoutWorker)
   await page.goto(origin)
-  await page.addScriptTag({path:new URL('../../bluefin-gpui/vendor/hls/hls.min.js',import.meta.url).pathname})
+  await page.addScriptTag({url:origin+'/hls.min.js'})
   const capability=await page.evaluate(()=>({hls:Hls.isSupported(),mediaSource:typeof MediaSource!=='undefined',managedMediaSource:typeof ManagedMediaSource!=='undefined',h264:document.querySelector('video').canPlayType('video/mp4; codecs="avc1.42E01E,mp4a.40.2"')}))
   assert(capability.hls,JSON.stringify({engine,capability,error:'Runtime lacks HLS MediaSource decoding'}))
   const bookmark=synthetic?233.4:3
@@ -109,6 +113,8 @@ try {
     assert.match(segments[0],/^\/low\/part-11[67]\.ts$/,'Resume fetched the wrong variant or fragment')
     stallResolve()
     await page.waitForFunction(position=>document.querySelector('video').currentTime>position+.5,bookmark,{timeout:20000})
+    assert.equal(workers.some(url=>url.startsWith('blob:'+origin+'/')),!withoutWorker,
+      'HLS must use its bundled worker when available and decode inline when worker startup fails')
     const initial=await page.evaluate(()=>({position:document.querySelector('video').currentTime,levels:[...bufferedLevels]}))
     assert(initial.position<bookmark+8,'Resume started at the wrong playhead')
     assert.equal(initial.levels[0],0,'First decoded fragment must use the low variant')
@@ -143,5 +149,5 @@ try {
   assert(result.frames>100)
   assert.deepEqual(errors,[])
   await page.evaluate(()=>binding.stopMedia(owner))
-  console.log(JSON.stringify({engine,first,second,result,errors}))
+  console.log(JSON.stringify({engine,first,second,result,errors,withoutWorker,workers:workers.length}))
 }finally {await browser.close();if(temporary)rmSync(temporary,{recursive:true,force:true})}

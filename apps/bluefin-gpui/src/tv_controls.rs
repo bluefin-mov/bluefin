@@ -417,22 +417,30 @@ fn playback_state(root: &HtmlElement, video: &HtmlVideoElement) {
     flag(root, "data-paused", paused);
     if let Ok(Some(button)) = root.query_selector("[data-action=play]") {
         let label = if paused { "Play" } else { "Pause" };
-        let _ = button.set_attribute("aria-label", label);
-        let _ = button.set_attribute("title", label);
+        if button.get_attribute("aria-label").as_deref() != Some(label) {
+            let _ = button.set_attribute("aria-label", label);
+            let _ = button.set_attribute("title", label);
+        }
     }
 }
 
 pub(crate) fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
-    if root.hidden() || root.has_attribute("data-away") || root.has_attribute("data-seek") {
+    if root.hidden()
+        || root.has_attribute("data-away")
+        || root.has_attribute("data-idle")
+        || root.has_attribute("data-seek")
+    {
         return;
     }
-    if let (Ok(Some(title)), Ok(Some(name))) = (
-        root.query_selector(".media-title"),
-        root.query_selector(".head .name"),
-    ) {
-        if title.text_content().is_none_or(|s| s.is_empty()) {
-            title.set_text_content(name.text_content().as_deref());
-        }
+    // A room's header names the interior. For local playback reuse the
+    // decoder title until library artwork and the episode guide arrive.
+    if !root.has_attribute("data-guide-model")
+        && let Ok(Some(title)) = root.query_selector(".media-title")
+        && title.text_content().is_none_or(|s| s.is_empty())
+        && let Some(name) = panel(v).and_then(|p| p.query_selector(".head .name").ok().flatten())
+        && let Some(text) = name.text_content().filter(|s| !s.is_empty())
+    {
+        title.set_text_content(Some(&text));
     }
     let total = v.duration();
     let current = v.current_time();
@@ -446,20 +454,24 @@ pub(crate) fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
     }
     if let Ok(Some(label)) = root.query_selector(".ends-at") {
         if finite && total > current {
-            let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(
-                js_sys::Date::now() + (total - current) * 1000. / v.playback_rate().max(0.25),
-            ));
-            let options = js_sys::Object::new();
-            let _ = js_sys::Reflect::set(&options, &"hour".into(), &"numeric".into());
-            let _ = js_sys::Reflect::set(&options, &"minute".into(), &"2-digit".into());
-            if let Ok(f) = js_sys::Reflect::get(&date, &"toLocaleTimeString".into())
-                && let Some(f) = f.dyn_ref::<js_sys::Function>()
-                && let Ok(time) = f.call2(&date, &wasm_bindgen::JsValue::UNDEFINED, &options)
-                && let Some(time) = time.as_string()
-            {
-                label.set_text_content(Some(&format!("Ends at {time}")));
+            let end = js_sys::Date::now() + (total - current) * 1000. / v.playback_rate().max(0.25);
+            let minute = ((end / 60_000.).floor() as u64).to_string();
+            if label.get_attribute("data-minute").as_deref() != Some(&minute) {
+                let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(end));
+                let options = js_sys::Object::new();
+                let _ = js_sys::Reflect::set(&options, &"hour".into(), &"numeric".into());
+                let _ = js_sys::Reflect::set(&options, &"minute".into(), &"2-digit".into());
+                if let Ok(f) = js_sys::Reflect::get(&date, &"toLocaleTimeString".into())
+                    && let Some(f) = f.dyn_ref::<js_sys::Function>()
+                    && let Ok(time) = f.call2(&date, &wasm_bindgen::JsValue::UNDEFINED, &options)
+                    && let Some(time) = time.as_string()
+                {
+                    label.set_text_content(Some(&format!("Ends at {time}")));
+                    let _ = label.set_attribute("data-minute", &minute);
+                }
             }
-        } else {
+        } else if label.has_attribute("data-minute") {
+            let _ = label.remove_attribute("data-minute");
             label.set_text_content(None);
         }
     }
@@ -1097,7 +1109,9 @@ pub(crate) fn place_direct(video: &HtmlVideoElement) {
     }
     let first = !root.has_attribute("data-flat") || root.hidden();
     flag(&root, "data-flat", true);
-    video.set_controls(false);
+    if video.controls() {
+        video.set_controls(false);
+    }
     playback_state(&root, video);
     update_time(&root, video);
     // Anchor controls to the player viewport, not the letterboxed image.
@@ -1289,6 +1303,13 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
     let Some(deck) = root.query_selector(".deck").ok().flatten() else {
         return false;
     };
+    // The guide is offered on every redraw. Return before touching text,
+    // resetting the logo image or invalidating the button layout.
+    let json = model.to_string();
+    if root.get_attribute("data-guide-model").as_deref() == Some(json.as_str()) {
+        return true;
+    }
+    let _ = root.set_attribute("data-guide-model", &json);
     if let Ok(Some(identity)) = root.query_selector(".player-identity") {
         for (selector, value) in [
             (".media-title", model["title"].as_str()),
@@ -1355,11 +1376,6 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
         error.set_text_content(Some(message));
         let _ = deck.append_child(&error);
     }
-    let json = model.to_string();
-    if root.get_attribute("data-guide-model").as_deref() == Some(json.as_str()) {
-        return true;
-    }
-    let _ = root.set_attribute("data-guide-model", &json);
     let element = |tag: &str| doc.create_element(tag).ok();
     if let Some(old) = root.query_selector(".guide-actions").ok().flatten() {
         old.remove();
@@ -1378,9 +1394,8 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
     if let Some(skip) = model["skip"].as_str() {
         add(&actions, skip, "skip");
     }
-    if model["next"] == true {
-        add(&actions, "Next episode", "next");
-    }
+    // The dedicated next-episode transport button is always available
+    // when a successor exists. Reserve floating actions for timed skips.
 
     let _ = deck.append_child(&actions);
     if let Some(old) = root.query_selector("#bf-guide").ok().flatten() {

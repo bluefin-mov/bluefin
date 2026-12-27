@@ -295,6 +295,20 @@ impl Raster {
         }
     }
     pub fn clear(&mut self) {
+        // WebGPU wrappers otherwise wait for JavaScript GC. This runs
+        // before this frame's encoder is created. Earlier submissions
+        // retain their resources until the GPU completes those commands.
+        #[cfg(target_family = "wasm")]
+        {
+            for view in [&self.color, &self.white, &self.depth].into_iter().flatten() {
+                view.texture().destroy();
+            }
+            if let Some(aperture) = &self.aperture {
+                for view in [&aperture.samples, &aperture.depth, &aperture.resolved] {
+                    view.texture().destroy();
+                }
+            }
+        }
         self.view = None;
         self.white = None;
         self.color = None;
@@ -314,6 +328,8 @@ impl Raster {
         if self.extent == extent && self.color.is_some() && self.white.is_some() == bake {
             return;
         }
+        #[cfg(target_family = "wasm")]
+        self.clear();
         self.view = None;
         self.extent = extent;
         self.white = bake.then(|| {

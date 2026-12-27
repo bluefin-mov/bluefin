@@ -81,7 +81,10 @@ impl Optics {
         for selector in [
             ".head .group:first-child",
             ".head .outputs",
-            ".deck",
+            // The playback deck is a transparent layout grid. Only sheet
+            // mode has a single backdrop. Sampling the grid blurs the movie
+            // behind the logo, as well as the gaps between control groups.
+            ".deck:not(:has(#room-playback:not([hidden])))",
             ".dialog-frame aside",
         ] {
             let Ok(Some(element)) = s.root.query_selector(selector) else {

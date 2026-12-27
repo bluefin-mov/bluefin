@@ -62,7 +62,7 @@ fn web_and_native_controls_share_the_room_templates() {
     let value: serde_json::Value = serde_json::from_str(layout()).unwrap();
     for (group, expected) in [
         ("outputs", "pip airplay party mic"),
-        ("transport", "cc rewind play forward expand"),
+        ("transport", "restart rewind play forward guide:next tracks cc guide:audio guide:subtitles guide:favorite speed expand more-local guide:more"),
         ("toolbar", "picture lighting collapse remote view"),
         (
             "view",

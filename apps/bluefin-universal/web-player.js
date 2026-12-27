@@ -223,7 +223,9 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
           options.startLevel = 0;
           options.abrEwmaDefaultEstimate = 200000;
         }
-        state.hls=new Hls({...options,startPosition,enableWorker:false,maxBufferLength:plan.live?20:30,maxMaxBufferLength:plan.live?40:60,backBufferLength:plan.live?10:60,maxBufferSize:(plan.live?32:64)*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:20000,fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1});
+        // The bundled hls.js worker owns packet demux/transmux. Keeping that
+        // work off the page leaves room rendering and touch input responsive.
+        state.hls=new Hls({...options,startPosition,enableWorker:true,maxBufferLength:plan.live?20:30,maxMaxBufferLength:plan.live?40:60,backBufferLength:plan.live?10:60,maxBufferSize:(plan.live?32:64)*1024*1024,liveSyncDurationCount:3,liveMaxLatencyDurationCount:8,manifestLoadingTimeOut:10000,fragLoadingTimeOut:20000,fragLoadingMaxRetry:2,manifestLoadingMaxRetry:1});
         globalThis.bluefinWatchDecoder?.(video,state.hls,Hls.Events);
         // The playing fragment can lag several downloads behind the ABR
         // decision. Use its bytes and media duration, never network speed.

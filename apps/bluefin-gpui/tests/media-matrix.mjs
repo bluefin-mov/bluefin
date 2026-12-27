@@ -371,7 +371,7 @@ async function exercise(page, name, shot) {
           await control('rewind')
           assert(Math.abs(await position() - t) < 0.25)
         }
-        const dock = await room.locator('.deck').boundingBox()
+        const dock = await room.locator('#room-playback').boundingBox()
         assert(dock.y > 575 && dock.y + dock.height <= 844, 'Playback controls should clear the picture')
         assert(!await button('lines').isVisible())
         await choose(0,0)

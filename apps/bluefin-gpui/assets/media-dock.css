@@ -90,7 +90,6 @@
 }
 :is(#bf-tv,#bf-room) [hidden],:is(#bf-tv,#bf-room):not([data-seekable]) .skip,:is(#bf-tv,#bf-room):not([data-paused]) .play,:is(#bf-tv,#bf-room)[data-paused] .pause,:is(#bf-tv,#bf-room):not([data-expanded]) .shrink,:is(#bf-tv,#bf-room)[data-expanded] .grow {display:none!important}
 :is(#bf-tv[data-away],#bf-room[data-idle]) .bar {opacity:0;transform:translateY(4px)}
-:is(#bf-tv[data-away],#bf-room[data-idle]) .bar * {pointer-events:none}
 @media(hover:hover){
  :is(#bf-tv,#bf-room) .bar button:not(:disabled,.primary):hover {box-shadow:inset 0 0 0 1px var(--bf-player-edge)}
  :is(#bf-tv,#bf-room) .primary:hover {transform:scale(1.06)}
@@ -100,7 +99,7 @@
    opens. Its contents grow up from their own toolbar control. */
 :is(#bf-tv,#bf-room)[data-glass] .bar {transform:none;transition:opacity .22s ease-out}
 @media (prefers-reduced-motion:no-preference) {
-  #bf-room[data-glass] .deck .tray:not([hidden]) {
+  #bf-room[data-glass] .deck .tray:not(#room-playback):not([hidden]) {
     transform-origin:var(--source,50%) 100%;
     animation:bf-open-tray .29s cubic-bezier(.17,.92,.31,1.17) both;
   }
@@ -182,7 +181,7 @@ body:not([data-player-docked]):has(#bf-tv[data-flat]:not([hidden])) > video[data
 #bf-tv[data-flat] [data-action=lighting] {display:none!important}
 #bf-tv[data-flat] .deck {bottom:calc(12px + env(safe-area-inset-bottom,0px));max-height:calc(100% - 88px);width:calc(100% - 24px);max-width:620px}
 #bf-tv[data-flat] .head {top:calc(8px + env(safe-area-inset-top,0px))}
-#bf-tv[data-flat] .tray:not([hidden]) {min-height:0;flex:1 1 auto;overflow-y:auto;justify-content:flex-start}
+#bf-tv[data-flat] .tray:not(#bf-playback):not([hidden]) {min-height:0;flex:1 1 auto;overflow-y:auto;justify-content:flex-start}
 #bf-tv[data-flat] .toolbar button {min-height:44px}
 :is(#bf-tv,#bf-room) .guide-actions {gap:8px;justify-content:flex-end}
 :is(#bf-tv,#bf-room) #bf-guide {max-height:min(58vh,480px);overflow-y:auto;display:flex;flex-direction:column;gap:8px;touch-action:pan-y;padding:12px;box-sizing:border-box}
@@ -212,63 +211,141 @@ body[data-opaque] :is(#bf-tv,#bf-room) :is(.head .group,.deck,aside,.guide butto
   #bf-tv[data-flat] .deck:not(:has(#bf-guide)) {max-width:860px}
   :is(#bf-tv,#bf-room) .guide-actions {grid-row:3}
 }
-/* Match the native cinema player with separate floating optical surfaces. */
-:is(#bf-tv,#bf-room) .deck:not(:has(#bf-guide)):not(:has(.tray:not([hidden]):not([id$=playback]))) {
- display:grid;grid-template-columns:minmax(0,1fr);gap:10px;align-items:end;
- left:max(16px,env(safe-area-inset-left));right:max(16px,env(safe-area-inset-right));
- bottom:max(16px,env(safe-area-inset-bottom));width:auto;max-width:1280px;
- background:none!important;border:0;box-shadow:none!important;
- backdrop-filter:none!important;-webkit-backdrop-filter:none!important;padding:0;overflow:visible;
+/* A transparent layout grid, separate from the scrollable menu sheet.
+   The room and flat player share the same transport and hit targets. */
+:is(#bf-tv,#bf-room) .head .name,
+:is(#bf-tv,#bf-room) .guide-actions:empty,
+:is(#bf-tv,#bf-room) .deck:has(.tray:not([hidden]):not([id$=playback]),#bf-guide) :is(.player-identity,.guide-actions,.rate-choices),
+#bf-room:not([data-tv]) .player-identity {display:none}
+:is(#bf-tv,#bf-room) .player-identity {
+ display:flex;flex-direction:column;align-items:flex-start;justify-content:flex-end;
+ gap:4px;min-width:0;width:auto;pointer-events:none;text-align:left;
+ color:white;text-shadow:0 1px 3px #000,0 2px 12px #000;
 }
-:is(#bf-tv,#bf-room) .deck:not(:has(#bf-guide)) :is(#bf-playback,#room-playback) {display:contents}
-:is(#bf-tv,#bf-room) .player-identity {display:flex;flex-direction:column;gap:5px;align-items:flex-start;text-align:left;color:white;min-width:0;padding:4px 2px;pointer-events:none;text-shadow:0 1px 3px #000,0 2px 10px #000c}
-:is(#bf-tv,#bf-room) .player-identity .media-title {font:700 clamp(19px,2.7vw,34px)/1.15 system-ui;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-:is(#bf-tv,#bf-room) .player-identity :is(.media-subtitle,.ends-at) {font:500 14px/1.3 system-ui;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-:is(#bf-tv,#bf-room) .player-identity .title-logo {object-fit:contain;object-position:left bottom;max-width:min(280px,55vw);max-height:70px;filter:drop-shadow(0 1px 2px #000) drop-shadow(0 2px 6px #000b)}
-:is(#bf-tv,#bf-room) .deck:not(:has(#bf-guide)) :is(.seek,.transport,.playback-tools,.toolbar,.rate-choices) {
- box-sizing:border-box;background:var(--bf-player-glass)!important;border:1px solid #ffffff35;
- box-shadow:inset 0 1px 1px #ffffff21,0 3px 16px #0004!important;border-radius:32px;
- backdrop-filter:var(--bf-glass-filter)!important;-webkit-backdrop-filter:var(--bf-glass-filter)!important;
- pointer-events:auto;min-height:50px;margin:0;padding:3px 6px;width:auto;
+:is(#bf-tv,#bf-room) .player-identity :is(.media-title,.media-subtitle,.ends-at) {
+ min-width:0;max-width:100%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;
+ font:500 14px/1.28 system-ui;
 }
-:is(#bf-tv,#bf-room) .deck .transport {justify-content:center;gap:8px;justify-self:center}
-:is(#bf-tv,#bf-room) .deck .transport .primary {background:transparent!important;box-shadow:none!important}
-:is(#bf-tv,#bf-room) .deck .playback-tools {justify-self:center;gap:2px;flex-wrap:wrap}
-:is(#bf-tv,#bf-room) .deck .playback-tools button {width:42px;min-height:44px;padding:0}
-:is(#bf-tv,#bf-room) .deck .toolbar {display:flex;border-top:1px solid #ffffff35;justify-self:center;max-width:100%;gap:4px}
+:is(#bf-tv,#bf-room) .player-identity .media-title {font-weight:700;font-size:clamp(18px,2.4vw,32px)}
+:is(#bf-tv,#bf-room) .player-identity .title-logo {
+ object-fit:contain;object-position:left center;max-width:min(220px,32vw);max-height:58px;
+ filter:drop-shadow(0 1px 3px #000b)
+}
+:is(#bf-tv,#bf-room) .live-badge {font-size:12px;letter-spacing:.07em;border-left:3px solid var(--bf-player-brand);padding-left:8px}
+:is(#bf-tv,#bf-room) .deck :is(.playback-tools,.transport) {gap:0;justify-content:space-evenly;flex-wrap:nowrap}
+:is(#bf-tv,#bf-room) .deck :is(.playback-tools,.transport) button {
+ padding:0;min-width:44px;width:44px;min-height:44px
+}
+:is(#bf-tv,#bf-room) .deck .seek {width:100%;min-height:44px;padding-inline:14px;font-size:13px}
+:is(#bf-tv,#bf-room) .deck .seek input {height:44px;accent-color:#b3bbdf}
+:is(#bf-tv,#bf-room) .deck .transport .primary:not(:focus-visible) {background:none!important;box-shadow:none!important}
+:is(#bf-tv,#bf-room) .deck .transport .primary svg {width:25px;height:25px}
 :is(#bf-tv,#bf-room) .deck .toolbar .group {display:contents}
-:is(#bf-tv,#bf-room) .deck .toolbar button {min-width:44px;padding:3px 9px;font-size:12px;flex-direction:row}
-:is(#bf-tv,#bf-room) .deck .seek {grid-row:2;width:100%;font-size:13px;min-height:48px;padding-inline:16px}
-:is(#bf-tv,#bf-room) .deck .transport {grid-row:3}
-:is(#bf-tv,#bf-room) .deck .playback-tools {grid-row:4}
-:is(#bf-tv,#bf-room) .deck .toolbar {grid-row:5}
-:is(#bf-tv,#bf-room) .deck .guide-actions {grid-row:1;justify-self:end;align-self:start;width:auto;border:0;min-height:0}
-:is(#bf-tv,#bf-room) .guide-actions:empty {display:none}
-:is(#bf-tv,#bf-room) .guide-actions button {background:var(--bf-player-glass);border:1px solid #ffffff35;backdrop-filter:var(--bf-glass-filter);-webkit-backdrop-filter:var(--bf-glass-filter);padding:8px 16px;border-radius:28px}
-:is(#bf-tv,#bf-room) .deck .rate-choices {display:flex;justify-content:center;gap:3px;grid-column:1/-1;grid-row:6;justify-self:center}
-:is(#bf-tv,#bf-room) .live-badge {font-size:12px;letter-spacing:.07em;color:#fff;border-left:3px solid var(--bf-player-brand);padding-left:8px}
-:is(#bf-tv,#bf-room) .head .name {display:none}
-:is(#bf-tv,#bf-room)[data-guide-open] .player-identity {display:none}
-:is(#bf-tv,#bf-room)[data-guide-open] .playback-tools {display:none}
-@media(min-width:611px) and (orientation:landscape) {
- :is(#bf-tv,#bf-room) .deck:not(:has(#bf-guide)):not(:has(.tray:not([hidden]):not([id$=playback]))) {grid-template-columns:auto minmax(0,1fr) auto;gap:12px}
- :is(#bf-tv,#bf-room) .deck .player-identity {grid-row:1;grid-column:1/3;max-width:65%}
- :is(#bf-tv,#bf-room) .deck .transport {grid-column:1;grid-row:2;justify-self:start}
- :is(#bf-tv,#bf-room) .deck .seek {grid-column:2/4;grid-row:2}
- :is(#bf-tv,#bf-room) .deck .playback-tools {grid-column:3;grid-row:1;justify-self:end}
- :is(#bf-tv,#bf-room) .deck .toolbar {grid-column:1/4;grid-row:3;justify-self:end}
- :is(#bf-tv,#bf-room) .deck .guide-actions {grid-column:1/4;grid-row:1;transform:translateY(-65px)}
+:is(#bf-tv,#bf-room) .deck .toolbar button {min-width:44px;min-height:44px;padding:0 6px;gap:5px}
+#bf-room[data-tv] .toolbar .collapse {display:none}
+:is(#bf-tv,#bf-room) .deck .guide-actions {width:auto;min-height:0;border:0;justify-self:end;gap:6px}
+:is(#bf-tv,#bf-room) .deck .guide-actions button {min-height:44px;pointer-events:auto}
+:is(#bf-tv,#bf-room) .deck .rate-choices {display:flex;flex-wrap:wrap;justify-content:center;max-width:100%}
+:is(#bf-tv,#bf-room) .deck :is(.favorite-error,.local-information) {line-height:1.6;padding:14px 18px}
+:is(#bf-tv,#bf-room) .deck .local-information {max-height:min(48dvh,360px);overflow-y:auto;touch-action:pan-y;display:flex;flex-direction:column;gap:4px}
+:is(#bf-tv,#bf-room) .local-information button {min-height:44px;justify-content:flex-start}
+
+/* The grid never captures a tap or a camera drag in the picture. An open
+   sheet returns to the original bounded, scrollable layout. */
+:is(#bf-tv,#bf-room[data-tv]) .deck:has(> :is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide)) {
+ display:grid;grid-template-columns:minmax(0,1fr) auto;align-content:end;align-items:center;
+ column-gap:10px;row-gap:8px;max-height:none;max-width:1280px;width:auto;
+ inset:max(8px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left));
+ background:none!important;border:0;box-shadow:none!important;overflow:visible;pointer-events:none;
+ backdrop-filter:none!important;-webkit-backdrop-filter:none!important;padding:0;
 }
-@media(max-height:510px) and (orientation:landscape) {
- :is(#bf-tv,#bf-room) .deck:not(:has(#bf-guide)) {gap:6px;bottom:max(8px,env(safe-area-inset-bottom));left:max(12px,env(safe-area-inset-left));right:max(12px,env(safe-area-inset-right))}
- :is(#bf-tv,#bf-room) .player-identity .title-logo {max-height:38px}
- :is(#bf-tv,#bf-room) .player-identity .media-title {font-size:18px}
+:is(#bf-tv,#bf-room[data-tv]) .bar:has(:is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide))::before {
+ content:"";position:absolute;inset:auto 0 0;height:min(46%,340px);pointer-events:none;
+ background:linear-gradient(transparent,#0008 54%,#0009)
+}
+:is(#bf-tv,#bf-room[data-tv]) .deck:has(> :is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide))
+ :is(.toolbar,.guide-actions button,.rate-choices,.favorite-error,.local-information) {
+ box-sizing:border-box;background:var(--bf-player-glass);border:1px solid #ffffff38;
+ border-radius:26px;box-shadow:inset 0 1px 1px #ffffff1a,0 3px 14px #0003;
+ -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);pointer-events:auto;
+}
+:is(#bf-tv,#bf-room[data-tv]) .deck .player-identity {grid-area:2/1/3/-1;justify-self:start;max-width:100%;padding-inline:4px;box-sizing:border-box}
+:is(#bf-tv,#bf-room[data-tv]) .deck:has(.guide-actions:not(:empty)) .player-identity {grid-column-end:2}
+:is(#bf-tv,#bf-room[data-tv]) .deck .guide-actions {grid-area:2/2}
+:is(#bf-tv,#bf-room[data-tv]) .deck :is(.notice,.rate-choices,.favorite-error,.local-information) {grid-area:1/1/2/-1;justify-self:center;width:fit-content;max-width:100%}
+:is(#bf-tv,#bf-room[data-tv]) .deck:has(> :is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide)) .toolbar {
+ position:absolute;inset:56px 0 auto;justify-self:center;display:flex;
+ width:fit-content;max-width:100%;padding:2px 6px;gap:0;
+}
+:is(#bf-tv,#bf-room[data-tv]) .deck .toolbar button {flex:1 1 auto;font-size:12px;flex-direction:row;white-space:nowrap;padding:0 10px}
+:is(#bf-tv,#bf-room[data-tv]) .deck :is(#room-playback,#bf-playback) {
+ grid-area:3/1/4/-1;justify-self:stretch;width:auto;min-width:0;box-sizing:border-box;
+ /* Keep the frequently changing scrubber off a filtered video layer.
+    Some compositors replace its entire contents with the backdrop on wake. */
+ padding:2px 6px 4px;gap:0;pointer-events:auto;
+ border-radius:26px;border:1px solid #ffffff38;
+ background:linear-gradient(160deg,#a6b7de14,transparent 60%),var(--bf-player-glass);
+ box-shadow:inset 0 1px 1px #ffffff1a,0 3px 14px #0003;
+}
+:is(#bf-tv,#bf-room[data-tv]) .deck .playback-tools {width:100%;border-top:1px solid #ffffff26;padding-top:2px}
+#bf-room[data-tv] .guide {top:max(8px,env(safe-area-inset-top));left:calc(max(8px,env(safe-area-inset-left)) + 56px);transform:none}
+#bf-room[data-tv] .guide button {font-size:0;gap:0;width:46px;height:46px;min-width:46px;padding:0}
+#bf-room[data-tv] .guide span {position:fixed;top:calc(max(8px,env(safe-area-inset-top)) + 116px);left:50%;transform:translateX(-50%)}
+@media (max-width:519px), (orientation:portrait) {
+ :is(#bf-tv,#bf-room[data-tv]) .deck:has(> :is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide)) {max-width:520px}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .player-identity {display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:2px 0}
+ :is(#bf-tv,#bf-room) .player-identity .title-logo {grid-row:1/4;max-width:min(25vw,110px);max-height:44px;margin-right:12px}
+ :is(#bf-tv,#bf-room) .player-identity :is(.media-title,.media-subtitle,.ends-at,.live-badge) {grid-column:2}
+ :is(#bf-tv,#bf-room) .player-identity .media-subtitle {font-weight:600;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+ :is(#bf-tv,#bf-room) .player-identity .ends-at {font-size:12px;color:#eef0fa}
+ :is(#bf-tv,#bf-room) .deck :is(.transport,.playback-tools) {max-width:400px}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .toolbar button {flex-direction:column;gap:2px;font-size:11px;padding:3px 7px;min-width:58px}
+ :is(#bf-tv,#bf-room) .deck .toolbar .collapse {min-width:44px}
+ :is(#bf-tv,#bf-room) .deck .rate-choices button {min-width:44px;min-height:44px;padding:0 4px}
+}
+@media(min-width:520px) and (orientation:landscape) {
+ :is(#bf-tv,#bf-room[data-tv]) .deck:has(> :is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide)) {
+  grid-template-columns:auto minmax(0,1fr) auto;gap:8px 12px;
+ }
+ :is(#bf-tv,#bf-room[data-tv]) .deck :is(#room-playback,#bf-playback) {display:contents}
+ :is(#bf-tv,#bf-room[data-tv]) .deck :is(.transport,.seek,.playback-tools) {
+  box-sizing:border-box;border:1px solid #ffffff38;
+  background:linear-gradient(160deg,#a6b7de14,transparent 60%),var(--bf-player-glass);
+  border-radius:32px;box-shadow:inset 0 1px 1px #ffffff1a,0 3px 14px #0003;pointer-events:auto;
+  margin:0;padding:3px 8px;width:auto;min-height:54px;gap:2px;
+ }
+ :is(#bf-tv,#bf-room[data-tv]) .deck .transport {grid-area:3/1}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .seek {grid-area:3/2/4/-1;gap:10px;padding-inline:15px}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .playback-tools {grid-area:2/3;justify-self:end;align-self:end}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .player-identity {grid-area:2/1/3/3}
+ :is(#bf-tv,#bf-room[data-tv]) .deck:has(.guide-actions:not(:empty)) .player-identity {grid-column-end:3}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .guide-actions {grid-area:1/3}
+ :is(#bf-tv,#bf-room) .deck:has(.rate-choices,.local-information,.favorite-error,.notice:not([hidden])) .guide-actions {display:none}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .toolbar button {padding-inline:7px}
+}
+@media(min-width:980px) and (orientation:landscape) {
+ :is(#bf-tv,#bf-room[data-tv]) .deck:has(> :is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide)) .toolbar {top:0}
+ :is(#bf-tv,#bf-room[data-tv]) .deck :is(.transport,.playback-tools) {gap:8px}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .toolbar button {padding-inline:14px}
+}
+@media(max-height:510px) {
+ :is(#bf-tv,#bf-room) .player-identity .title-logo {max-height:34px}
  :is(#bf-tv,#bf-room) .player-identity :is(.media-subtitle,.ends-at) {font-size:12px}
- :is(#bf-tv,#bf-room) .deck :is(.seek,.transport,.playback-tools,.toolbar) {min-height:44px}
- :is(#bf-tv,#bf-room) .deck .toolbar button {min-height:38px}
+ #bf-room[data-tv] .guide span {display:none}
 }
+:is(#bf-tv[data-away],#bf-room[data-idle]) .bar * {pointer-events:none!important}
 body:not([data-player-docked]):has(#bf-tv[data-flat]:not([hidden])) > video[data-bluefin-direct][data-picture-fit=cover]:not([data-native-player]) {object-fit:cover!important}
 body:not([data-player-docked]):has(#bf-tv[data-flat]:not([hidden])) > video[data-bluefin-direct][data-picture-fit=fill]:not([data-native-player]) {object-fit:fill!important}
-:is(#bf-tv,#bf-room) .deck :is(.favorite-error,.local-information) {grid-column:1/-1;grid-row:6;box-sizing:border-box;max-width:100%;border-radius:24px;padding:14px 18px;background:var(--bf-player-glass);border:1px solid #ffffff35;backdrop-filter:var(--bf-glass-filter);-webkit-backdrop-filter:var(--bf-glass-filter);pointer-events:auto;line-height:1.8}
-:is(#bf-tv,#bf-room) .local-information {max-height:min(50vh,360px);overflow-y:auto;touch-action:pan-y;display:flex;flex-direction:column;gap:4px}
-:is(#bf-tv,#bf-room) .local-information button {min-height:44px;justify-content:flex-start}
+@media(min-width:520px) and (orientation:landscape) and (max-width:979px) {
+ #bf-room .outputs button[data-key=party] span {display:none}
+ :is(#bf-tv,#bf-room[data-tv]) .deck:has(> :is(#room-playback,#bf-playback):not([hidden])):not(:has(#bf-guide)) .toolbar {top:0}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .toolbar button {font-size:11px;flex-direction:column;gap:2px;min-width:52px;padding-inline:5px}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .toolbar .collapse {min-width:44px}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .transport {padding:0 4px;gap:0}
+ :is(#bf-tv,#bf-room[data-tv]) .deck .playback-tools {padding:0 4px;gap:0}
+}
+@media (prefers-reduced-transparency:reduce),(prefers-contrast:more) {
+ :is(#bf-tv,#bf-room[data-tv]) .deck :is(#room-playback,#bf-playback,.toolbar,.guide-actions button,.rate-choices,.local-information,.transport,.seek,.playback-tools) {
+   background:#111825!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
+ }
+}

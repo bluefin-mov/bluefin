@@ -476,10 +476,50 @@ navigator.serviceWorker?.addEventListener('message', async event => {
   if (measured) meter.measured=true;
   const batched=message.transferChunkLimit===65536;
   let stream,reading=false,closed=false,idle,first=true,ended=false;
+  // A decoder pull crosses two browser contexts. Keep a bounded window of
+  // authenticated video frames ready while that round trip is in progress.
+  // This also lets a slow consumer exert backpressure before a whole response
+  // is buffered. Live/audio and older workers retain their original behavior.
+  const ready=[];const readAheadLimit=262144;
+  let buffered=0,filling=false,wake,readError;
+  const release = () => {
+    if (closed && !reading && !filling && stream) {stream.free();stream=undefined;}
+  };
+  const notify = () => {const waiting=wake;wake=undefined;waiting?.();};
   const finish = () => {
     clearTimeout(idle);closed=true;stream?.cancel();
-    if (!reading && stream) {stream.free();stream=undefined;}
+    ready.length=0;buffered=0;notify();release();
     mediaStreams.delete(operation);port.close();
+  };
+  const validate = bytes => {
+    if (!(bytes instanceof Uint8Array)||bytes.byteLength===0||bytes.byteLength>8192)
+      throw Error('Invalid media frame');
+    return bytes;
+  };
+  const fill = async () => {
+    if (!batched || filling || closed || ended || readError) return;
+    filling=true;
+    try {
+      while (!closed && !ended && buffered+8192<=readAheadLimit) {
+        const bytes=await stream.next();
+        if (closed) return;
+        if (bytes===null) ended=true;
+        else {validate(bytes);ready.push(bytes);buffered+=bytes.byteLength;}
+        notify();
+      }
+    } catch (error) {readError=error;notify();}
+    finally {filling=false;release();}
+  };
+  const nextReady = async () => {
+    while (!closed && !ready.length && !ended && !readError) {
+      const available=new Promise(resolve=>{wake=resolve;});
+      fill();await available;
+    }
+    if (closed) return null;
+    if (readError) throw readError;
+    if (!ready.length) return null;
+    const bytes=ready.shift();buffered-=bytes.byteLength;
+    fill();return bytes;
   };
   const arm = () => {clearTimeout(idle);idle=setTimeout(finish,30000);};
   port.onmessage = async input => {
@@ -489,20 +529,21 @@ navigator.serviceWorker?.addEventListener('message', async event => {
     }
     reading=true;clearTimeout(idle);
     try {
-      if (ended) {port.postMessage({type:'end'});finish();return;}
-      // The wire remains bounded to 8 KiB authenticated frames. Coalesce
-      // subsequent frames before crossing the page/worker boundary so the
-      // renderer does not schedule a message round trip for every frame.
-      // First bytes are delivered immediately for decoder startup.
+      if (ended && (!batched || !ready.length)) {port.postMessage({type:'end'});finish();return;}
+      // Deliver the first frame immediately. Afterwards transfer frames
+      // that have arrived, up to 64 KiB, without waiting for eight more frames
+      // on a slow connection or at a segment boundary.
       const chunks=[];let size=0;
-      const count=first||!batched?1:8;
-      for(let n=0;n<count;n++) {
-        const bytes=await stream.next();
-        if(closed)return;
-        if(bytes===null){ended=true;break;}
-        if(!(bytes instanceof Uint8Array)||bytes.byteLength===0||bytes.byteLength>8192)
-          throw Error('Invalid media frame');
-        chunks.push(bytes);size+=bytes.byteLength;
+      const frame=batched?await nextReady():await stream.next();
+      if(closed)return;
+      if(frame===null)ended=true;
+      else {validate(frame);chunks.push(frame);size+=frame.byteLength;}
+      if (batched && !first) {
+        while (ready.length && size+ready[0].byteLength<=65536) {
+          const bytes=ready.shift();buffered-=bytes.byteLength;
+          chunks.push(bytes);size+=bytes.byteLength;
+        }
+        fill();
       }
       first=false;
       if(!size){port.postMessage({type:'end'});finish();return;}
@@ -513,7 +554,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
     } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
     finally {
       reading=false;
-      if (closed && stream) {stream.free();stream=undefined;}
+      release();
     }
   };
   arm();
@@ -522,6 +563,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
     if (closed) {stream.cancel();stream.free();stream=undefined;return;}
     const head=JSON.parse(stream.head());
     port.postMessage({type:'head',status:head.status,headers:head.headers,...(batched?{transferChunkLimit:65536}:{})});arm();
+    if (message.method==='GET' && head.status>=200 && head.status<300 && ![204,205].includes(head.status)) fill();
   } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
 });
 

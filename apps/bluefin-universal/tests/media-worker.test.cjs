@@ -169,7 +169,7 @@ test('paired page batches wire frames without delaying the first frame or changi
  const page=pairedPage(s,async()=>source),ack=await pairedStart(s);
  const response=await s.get('a',ack.route),reader=response.body.getReader();
  const first=await reader.read();assert.equal(first.value.byteLength,8192);
- assert.equal(source.state().reads,1,'First frame must not await a full batch');
+ assert(source.state().reads<=33,'Read-ahead plus the consumed first frame stays bounded');
  const chunks=[first.value];for(;;){const r=await reader.read();if(r.done)break;chunks.push(r.value);}
  assert.equal(chunks.reduce((n,c)=>n+c.length,0),lengths.reduce((n,v)=>n+v,0));
  assert.deepEqual(chunks.map(c=>c.length),[8192,65536,65536,65536,65536,319]);
@@ -181,7 +181,7 @@ test('paired page batches wire frames without delaying the first frame or changi
  assert.equal(source.state().free,1);
  await s.message('a',{op:'clear'});
 });
-test('cancel while assembling a batch releases the reader without sending buffered media',async()=>{
+test('cancel during read-ahead releases the reader without sending buffered media',async()=>{
  const s=setup();let unblock;
  const source=frames([8192]);const next=source.next;
  source.next=async()=>source.state().reads?new Promise(resolve=>{unblock=resolve;}):next();
@@ -230,4 +230,55 @@ test('new worker still accepts an older paired page without batch negotiation',a
  const ack=await pairedStart(s),response=await s.get('a',ack.route);
  assert.deepEqual([...new Uint8Array(await response.arrayBuffer())],[1,2,3]);
  await s.message('a',{op:'clear'});
+});
+
+test('paired video delivers available bytes while later wire frames are stalled',async()=>{
+ const s=setup();let unblock,reads=0,freed=0,canceled=0;
+ const source={head:()=>JSON.stringify({status:200,headers:[['Content-Type','video/mp4']]}),
+  next:async()=>++reads<=2?new Uint8Array(8192).fill(reads):new Promise(resolve=>{unblock=resolve;}),
+  cancel:()=>{canceled++;unblock?.(null);},free:()=>{freed++;}};
+ pairedPage(s,async()=>source);
+ const ack=await pairedStart(s),response=await s.get('a',ack.route),reader=response.body.getReader();
+ let deadline;
+ try {
+   assert.equal((await reader.read()).value[0],1);
+   const second=await Promise.race([reader.read(),new Promise((_,reject)=>{
+     deadline=setTimeout(()=>reject(Error('Available frame waited for future network data')),100);
+   })]);
+   assert.equal(second.value.length,8192);assert.equal(second.value[0],2);
+   assert.equal(reads,3,'Only one wire read may be pending');
+ } finally {
+   clearTimeout(deadline);await reader.cancel();
+   await new Promise(resolve=>setTimeout(resolve,5));await s.message('a',{op:'clear'});
+ }
+ assert.equal(freed,1);assert(canceled>0);
+});
+
+test('paired video read-ahead stops at 256 KiB until the decoder consumes bytes',async()=>{
+ const s=setup(),source=frames(Array(256).fill(8192));
+ const bridge=pairedPage(s,async()=>source),ack=await pairedStart(s);
+ const response=await s.get('a',ack.route),reader=response.body.getReader();
+ try {
+   await new Promise(resolve=>setTimeout(resolve,5));
+   assert.equal(source.state().reads,32,'A paused decoder can buffer at most 256 KiB');
+   assert.equal(bridge.pulls(),0,'Read-ahead does not request extra decoder pulls');
+   const first=await reader.read();assert.equal(first.value.length,8192);
+   await new Promise(resolve=>setTimeout(resolve,5));
+   assert.equal(source.state().reads,33,'Read-ahead replenishes only consumed bytes');
+   const second=await reader.read();assert.equal(second.value.length,65536);
+   await new Promise(resolve=>setTimeout(resolve,5));
+   assert.equal(source.state().reads,41,'One decoder pull can transfer eight buffered frames');
+ } finally {
+   await reader.cancel();await new Promise(resolve=>setTimeout(resolve,5));
+   await s.message('a',{op:'clear'});
+ }
+ assert.equal(source.state().free,1);
+});
+
+test('paired HEAD requests do not read or buffer a response body',async()=>{
+ const s=setup(),source=frames([8192]);pairedPage(s,async()=>source);
+ const ack=await pairedStart(s),response=await s.get('a',ack.route,{method:'HEAD'});
+ assert.equal(response.status,200);assert.equal(response.body,null);
+ await new Promise(resolve=>setTimeout(resolve,5));assert.equal(source.state().reads,0);
+ assert.equal(source.state().free,1);await s.message('a',{op:'clear'});
 });
