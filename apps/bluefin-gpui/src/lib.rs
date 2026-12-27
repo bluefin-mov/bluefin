@@ -4278,7 +4278,12 @@ impl Bluefin {
                 })
                 .when(!home, |d| {
                     d.child(div().flex_1().min_w_0().truncate().opacity(mark)
-                        .text_size(px(if music_chrome { if size.width < px(365.) { 24. } else if size.height < px(540.) { 30. } else { 34. } } else if compact { 24. } else { 30. }))
+                        .text_size(px(if music_chrome {
+                            // Keep the three 44pt controls and the back button at their
+                            // normal size. Fit the Library label to the space between.
+                            let available = f32::from(size.width) - 248.;
+                            (available / 4.).clamp(17., if size.height < px(540.) { 30. } else { 34. })
+                        } else if compact { 24. } else { 30. }))
                         .font_weight(FontWeight::BOLD).child(if music_chrome {
                             self.detail.as_ref().map(|t|t.title.clone()).unwrap_or_else(||self.browse_title().to_owned())
                         } else { self.browse_title().to_owned() }))
