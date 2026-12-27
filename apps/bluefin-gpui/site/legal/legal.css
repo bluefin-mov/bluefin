@@ -1,0 +1,17 @@
+:root { color-scheme: dark; background: #071828; color: #deebf5; font: 1rem/1.65 system-ui,sans-serif }
+* { box-sizing: border-box }
+body { margin: auto; max-width: 65rem; padding: 0 clamp(1.15rem,5vw,3.5rem) }
+header,nav,footer,.brand { display:flex; align-items:center; gap:.8rem 1.4rem; flex-wrap:wrap }
+header { padding:1.25rem 0; justify-content:space-between; border-bottom:1px solid #305067 }
+.brand { font-size:1.6rem; font-weight:750; gap:.5rem; letter-spacing:-.04em; text-decoration:none }
+nav,footer,.date { font-size:.925rem }
+main { max-width:44rem; margin:clamp(2rem,6vw,5rem) auto }
+h1,h2 { color:white; letter-spacing:-.035em; line-height:1.15 }
+h1 { margin:.45rem 0 1.5rem; font-size:clamp(2rem,6vw,3.8rem); text-wrap:balance }
+h2 { margin-top:2.2rem; font-size:1.45rem }
+.intro { color:#f1f6ff; font-size:1.18rem }
+a { color:#8ee3f8; text-underline-offset:.22em }
+a:hover, a[aria-current] { color:white }
+a:focus-visible { outline:3px solid #ffd976; outline-offset:4px }
+.date { color:#a9c4dc }
+footer { border-top:1px solid #305067; padding:1.5rem 0 3rem }

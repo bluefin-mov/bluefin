@@ -65,7 +65,7 @@ function playlist(item,accountId){
  if(!item||!validId(item.id))return null;
  const items=item.items||item.tracks;
  return {id:item.id,title:clean(item.name)||'Untitled playlist',owner:clean(item.owner?.id,200),snapshot:clean(item.snapshot_id,200),
-  readable:item.owner?.id===accountId||item.collaborative===true||!!items,
+  readable:!!accountId&&item.owner?.id===accountId,
   count:Number.isSafeInteger(items?.total)?items.total:null,url:'https://open.spotify.com/playlist/'+item.id};
 }
 function arrayEqual(a,b){return a.length===b.length&&a.every((id,index)=>id===b[index]);}
@@ -215,7 +215,7 @@ class Controller {
   if(this.tokens.expiresAt<Date.now()+30000)await this.refresh(generation);
   this.assert(generation);
   const url=path.startsWith('https://')?path:API+path;
-  if(url!=='https://api.spotify.com/v1/me'&&!spotifyPage(url))throw problem('Spotify returned an unexpected page address.','response');
+  if(url!=='https://api.spotify.com/v1/me'&&!/^\/playlists\/[A-Za-z0-9]{1,100}\?fields=owner\(id\)$/.test(path)&&!spotifyPage(url))throw problem('Spotify returned an unexpected page address.','response');
   const response=await this.request(url,{headers:{Authorization:'Bearer '+this.tokens.accessToken}},generation);
   if(response.status===401&&retry){await this.refresh(generation);return this.spotify(path,generation,false);}
   if(response.status===401){this.tokens=null;this.connected=false;throw problem('Spotify access expired. Connect again.','authorization');}
@@ -245,7 +245,7 @@ class Controller {
    const verifier=random(this.crypto),state='bluefin-browser-'+random(this.crypto);
    const hash=await challenge(verifier,this.crypto);this.assert(generation);
    const url=new URL('https://accounts.spotify.com/authorize');
-   for(const [key,value]of Object.entries({client_id:this.config.clientId,response_type:'code',redirect_uri:this.config.redirectUri,scope:'playlist-read-private playlist-read-collaborative user-library-read',code_challenge_method:'S256',code_challenge:hash,state}))url.searchParams.set(key,value);
+   for(const [key,value]of Object.entries({client_id:this.config.clientId,response_type:'code',redirect_uri:this.config.redirectUri,scope:'playlist-read-private user-library-read',code_challenge_method:'S256',code_challenge:hash,state}))url.searchParams.set(key,value);
    return new Promise((resolve,reject)=>{
     const pending={popup,verifier,state,generation,resolve,reject,used:false};
     pending.timer=setTimeout(()=>{if(this.oauth!==pending)return;this.oauth=null;clearInterval(pending.poll);try{popup.close();}catch(_){}reject(problem('Spotify sign-in timed out. Connect again.','authorization'));},300000);
@@ -291,7 +291,17 @@ class Controller {
   this.lastRead=Date.now();this.notify();
  }
  loadPlaylists(append=false){return this.run(generation=>this.loadPlaylistsPage(append,generation));}
+ async requireOwnedPlaylist(source,generation){
+  if(source.id==='saved')return; // /me/tracks is scoped to the signed-in listener.
+  const account=this.account?.id;
+  if(!account||typeof source.id!=='string'||!/^[a-zA-Z0-9]{1,100}$/.test(source.id))throw problem('Review your Spotify playlist again.','ownership');
+  const metadata=await this.spotify('/playlists/'+source.id+'?fields=owner(id)',generation);
+  this.assert(generation);
+  if(this.account?.id!==account||metadata?.owner?.id!==account)throw problem('Only playlists you own can be copied from Spotify.','ownership');
+ }
  async sourceTracks(source,generation,quiet=false){
+  // Also check saved transfer records, which may outlive the account's access.
+  await this.requireOwnedPlaylist(source,generation);
   let path=source.id==='saved'?'/me/tracks?limit=50':'/playlists/'+encodeURIComponent(source.id)+'/items?limit=50';
   const expected=new URL(API+path).pathname,seen=new Set(),rows=[];
   while(path){
@@ -411,6 +421,8 @@ class Controller {
    const preview=this.preview,selected=preview.rows.filter(row=>row.selectedId);
    if(!selected.length)throw problem('Select at least one matching song to copy.','review');
    for(const row of selected)if(!row.candidates.some(item=>item.id===row.selectedId&&item.playable))throw problem('Review the selected song matches again.','review');
+   if(preview.source.provider!=='file')await this.requireOwnedPlaylist(preview.source,generation);
+   if(this.preview!==preview||preview.appleGeneration!==this.options.apple?.()?.generation)throw problem('Review the playlist again before copying.','review');
    const destinationIds=selected.map(row=>row.selectedId),sourceIds=selected.map(row=>row.source.id),accountId=preview.source.provider==='file'?'device':this.account.id;
    return this.journal.exclusive(async()=>{
     this.assert(generation);
@@ -588,7 +600,7 @@ class Controller {
   const saved=element('div',undefined,'music-service-row');saved.append(element('strong','Liked songs','grow'),this.button('Review songs',()=>this.previewPlaylist({id:'saved',title:'Liked songs',readable:true})));list.append(saved);
   for(const item of this.rows){
    const row=element('div',undefined,'music-service-row'),copy=element('div',undefined,'grow');
-   copy.append(element('strong',item.title),element('small',item.readable?(item.count===null?'Spotify playlist':item.count+' songs'):'Spotify has not granted access to this playlist','secondary'),link('View on Spotify',item.url));
+   copy.append(element('strong',item.title),element('small',item.readable?(item.count===null?'Spotify playlist':item.count+' songs'):'Only playlists you own can be copied','secondary'),link('View on Spotify',item.url));
    const choose=this.button('Review',()=>this.previewPlaylist(item));choose.dataset.focusKey='music-playlist:'+item.id;choose.disabled=this.busy||!item.readable;row.append(copy,choose);list.append(row);
   }
   panel.append(list);

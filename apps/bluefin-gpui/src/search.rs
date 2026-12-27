@@ -136,7 +136,7 @@ enum Control {
 }
 impl Bluefin {
     pub(super) fn library_term(&self) -> String {
-        if self.shelf == Shelf::Settings {
+        if matches!(self.shelf, Shelf::Settings | Shelf::Remote) {
             return String::new();
         }
         if self.shelf == Shelf::Search

@@ -20,6 +20,7 @@ const base64 = bytes => {
 const decode = value => Uint8Array.from(atob(value), char => char.charCodeAt(0))
 const url64 = bytes => base64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')
 const preference = key => key.startsWith('bluefin.gpui.') ||
+  key === 'bluefin.playback.jump-back-seconds' || key === 'bluefin.playback.jump-forward-seconds' ||
   ['bluefin.freeLibraries.v1', 'bluefin.freeTV.enabled', 'bluefin.publicLiveDirectory.v1'].includes(key)
 
 // An authenticator can store the credential even if it only evaluates

@@ -41,6 +41,7 @@ zeno = "0.3.3"
 
 [target.'cfg(any(target_os="macos",target_os="windows",target_os="linux"))'.dependencies]
 tetanes-core = "=1.0.0"
+bluefin-universal = { path = "../bluefin-universal", default-features = false, features = ["desktop-remote"] }
 bluefin-catalog = { path = "../../crates/bluefin-catalog", features = ["http"] }
 tokio = { version = "1", features = ["rt", "time"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }

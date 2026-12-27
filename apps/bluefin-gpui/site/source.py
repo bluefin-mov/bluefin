@@ -38,7 +38,19 @@ LIST = "bluefin-source-files.txt"
 def inputs():
     if (ROOT / ".git").exists():
         data = subprocess.check_output(["git", "ls-files", "-z", "--", *INPUTS], cwd=ROOT)
-        return sorted(p for p in data.decode().split("\0") if p and not p.startswith(SKIP))
+        names = sorted(p for p in data.decode().split("\0") if p and not p.startswith(SKIP))
+        if any("target" in Path(p).parts for p in names):
+            raise ValueError("Build products in the source list")
+        others = subprocess.check_output(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z", "--", *INPUTS], cwd=ROOT
+        )
+        # An untracked module can compile successfully without entering the
+        # corresponding source. Refuse the release rather than adding it silently.
+        for p in others.decode().split("\0"):
+            if p and not p.startswith(SKIP) and "target" not in Path(p).parts:
+                if Path(p).suffix in {".rs", ".toml", ".js", ".mjs", ".sh", ".py", ".wgsl", ".lock"}:
+                    raise ValueError("Untracked build input. Review the release checkout before packaging.")
+        return names
     # A downloaded source release has no checkout or local author identity.
     return [p for p in (ROOT / LIST).read_text().splitlines() if not p.startswith(SKIP)]
 

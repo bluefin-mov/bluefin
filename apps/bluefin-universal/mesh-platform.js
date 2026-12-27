@@ -476,6 +476,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
   if (measured) meter.measured=true;
   const chunkLimit=[65536,262144].includes(message.transferChunkLimit)?message.transferChunkLimit:8192;
   const batched=chunkLimit>8192;
+  const vectors=chunkLimit===262144 && message.transferFrames===true;
   let stream,reading=false,closed=false,idle,first=true,ended=false;
   // A decoder pull crosses two browser contexts. Keep a bounded window of
   // authenticated video frames ready while that round trip is in progress.
@@ -501,7 +502,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
     if (!batched || filling || closed || ended || readError) return;
     filling=true;
     try {
-      while (!closed && !ended && buffered+8192<=readAheadLimit) {
+      while (!closed && !ended && ready.length<32 && buffered+8192<=readAheadLimit) {
         const bytes=await stream.next();
         if (closed) return;
         if (bytes===null) ended=true;
@@ -540,7 +541,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
       if(frame===null)ended=true;
       else {validate(frame);chunks.push(frame);size+=frame.byteLength;}
       if (batched && !first) {
-        while (ready.length && size+ready[0].byteLength<=chunkLimit) {
+        while (ready.length && chunks.length<32 && size+ready[0].byteLength<=chunkLimit) {
           const bytes=ready.shift();buffered-=bytes.byteLength;
           chunks.push(bytes);size+=bytes.byteLength;
         }
@@ -548,10 +549,25 @@ navigator.serviceWorker?.addEventListener('message', async event => {
       }
       first=false;
       if(!size){port.postMessage({type:'end'});finish();return;}
-      const bytes=chunks.length===1?chunks[0]:new Uint8Array(size);
-      if(chunks.length>1){let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}}
-      if (measured && meter.generation===message.generation) meter.bytes+=size;
-      port.postMessage({type:'chunk',bytes},[bytes.buffer]);arm();
+      // Each current Wasm frame owns a whole buffer. Transfer up to 32
+      // buffers in one message without allocating a second media payload.
+      // Never transfer bytes adjacent to a partial view.
+      const whole=chunks.every(c=>c.byteOffset===0 && c.byteLength===c.buffer.byteLength);
+      const transfer=vectors && whole && chunks.length>1;
+      const copying=!whole || (!transfer && chunks.length>1);
+      if (measured && meter.generation===message.generation) {
+        meter.bytes+=size;
+        meter.wasmCopyBytes=(meter.wasmCopyBytes||0)+size;
+        if (copying) meter.batchCopyBytes=(meter.batchCopyBytes||0)+size;
+      }
+      if (transfer) {
+        port.postMessage({type:'frames',chunks},chunks.map(c=>c.buffer));
+      } else {
+        const bytes=copying?new Uint8Array(size):chunks[0];
+        if(copying){let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}}
+        port.postMessage({type:'chunk',bytes},[bytes.buffer]);
+      }
+      arm();
     } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
     finally {
       reading=false;

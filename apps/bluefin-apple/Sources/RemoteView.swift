@@ -1,0 +1,592 @@
+import SwiftUI
+import Foundation
+#if !os(tvOS)
+import WebKit
+#endif
+
+struct RemoteDestination: Identifiable {
+    let url: URL
+    let hostID: UInt32?
+    let appID: UInt32?
+    var id: String { url.absoluteString }
+    var authority: String { (url.host ?? "") + (url.port.map { ":\($0)" } ?? "") }
+
+    init?(_ address: String) {
+        guard address.utf8.count <= 512,
+              address.range(of: #"^https://[a-zA-Z0-9.-]+(?::[1-9][0-9]{0,4})?/(remote\.html|stream\.html\?hostId=(0|[1-9][0-9]{0,9})&appId=(0|[1-9][0-9]{0,9}))\z"#, options: .regularExpression) != nil,
+              let parts = URLComponents(string: address), let host = parts.host,
+              !host.hasSuffix("."), !host.contains(".."), (parts.port ?? 443) <= 65535,
+              let url = parts.url, url.absoluteString == address else { return nil }
+        self.url = url
+        if let fields = parts.queryItems {
+            guard fields.count == 2, let host = UInt32(fields[0].value ?? ""),
+                  let app = UInt32(fields[1].value ?? "") else { return nil }
+            hostID = host
+            appID = app
+        } else {
+            #if os(tvOS)
+            return nil
+            #else
+            hostID = nil
+            appID = nil
+            #endif
+        }
+    }
+}
+
+/// Local callback ownership. A completed or cancelled operation cannot affect
+/// a new connection, even when the platform delivers its callback late.
+struct RemoteSessionOwnership {
+    final class Ticket { fileprivate init() {} }
+    private var current: Ticket?
+    mutating func begin() -> Ticket { let ticket = Ticket(); current = ticket; return ticket }
+    mutating func stop() { current = nil }
+    func owns(_ ticket: Ticket) -> Bool { current === ticket }
+}
+
+struct RemoteView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
+    @State private var address = ""
+    @State private var destination: RemoteDestination?
+    @State private var issue = ""
+    @State private var review = false
+    #if os(tvOS)
+    @State private var username = ""
+    @State private var password = ""
+    #endif
+
+    var body: some View {
+        VStack {
+            if let target = destination {
+                HStack {
+                    Text(verbatim: target.authority).lineLimit(1)
+                    Spacer()
+                    Button("Disconnect") { destination = nil }
+                        .accessibilityIdentifier("disconnectRemote")
+                }.padding(.horizontal)
+                #if os(tvOS)
+                TVDesktop(target: target, username: username, password: $password)
+                #else
+                RemoteSurface(target: target) { issue = $0; destination = nil }
+                #endif
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        Text("Remote").font(.largeTitle.bold())
+                        Text("Use your own computer. Only transmit content you have permission to share. Respect service terms and capture restrictions.")
+                        #if os(tvOS)
+                        Text("Paste your paired Moonlight Web Desktop link. Enable WebSocket transport and stereo audio on your private gateway.")
+                        #else
+                        Text("Enter the HTTPS link for your Bluefin viewer (/remote.html) or your paired Moonlight Web Desktop (/stream.html?hostId=1&appId=2).")
+                        #endif
+                        TextField("Desktop link", text: $address)
+                            .disableAutocorrection(true)
+                            .onChange(of: address) { _ in
+                                issue = ""
+                                #if os(tvOS)
+                                password = ""
+                                #endif
+                            }
+                            #if os(iOS) || os(visionOS)
+                            .textInputAutocapitalization(.never).keyboardType(.URL)
+                            #endif
+                        #if os(tvOS)
+                        TextField("Gateway username", text: $username)
+                        SecureField("Gateway password", text: $password)
+                        #endif
+                        if !issue.isEmpty { Text(issue).foregroundStyle(.secondary) }
+                        Button("Review connection") {
+                            guard RemoteDestination(address) != nil else {
+                                issue = "Use a valid HTTPS desktop link without credentials or extra parameters."
+                                return
+                            }
+                            review = true
+                        }.accessibilityIdentifier("reviewRemote")
+                        Button("Done") { dismiss() }
+                    }.padding().frame(maxWidth: 860)
+                }
+            }
+        }
+        .alert("Connect to \(RemoteDestination(address)?.authority ?? "")?", isPresented: $review) {
+            Button("Cancel", role: .cancel) {}
+            Button("Connect") {
+                guard phase == .active else { return }
+                issue = ""
+                destination = RemoteDestination(address)
+            }
+        } message: {
+            Text("Verify the address and Desktop mapping. Use a dedicated gateway account. The gateway receives your input and disconnecting leaves the host signed in.")
+        }
+        .onChange(of: phase) { value in
+            if value != .active {
+                destination = nil
+                review = false
+                #if os(tvOS)
+                password = ""
+                #endif
+            }
+        }
+        #if os(tvOS)
+        .onExitCommand {
+            if destination != nil { destination = nil }
+            else { dismiss() }
+        }
+        #endif
+        .onDisappear { destination = nil }
+    }
+}
+
+#if !os(tvOS)
+// A disposable WebKit surface, independent of GPUI and all native library bridges.
+#if os(macOS)
+private typealias RemoteRepresentable = NSViewRepresentable
+#else
+private typealias RemoteRepresentable = UIViewRepresentable
+#endif
+private struct RemoteSurface: RemoteRepresentable {
+    let target: RemoteDestination
+    let failed: (String) -> Void
+    func makeCoordinator() -> Delegate { Delegate(target.url, failed) }
+    @MainActor final class Delegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+        let url: URL
+        let fail: (String) -> Void
+        init(_ url: URL, _ fail: @escaping (String) -> Void) { self.url = url; self.fail = fail }
+        func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == url ? .allow : .cancel)
+        }
+        func webView(_ view: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            decisionHandler(response.isForMainFrame && response.response.url == url && response.canShowMIMEType ? .allow : .cancel)
+        }
+        func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            fail("The desktop could not open. Check the gateway address, network and TLS certificate.")
+        }
+        func webViewWebContentProcessDidTerminate(_ view: WKWebView) { fail("The desktop closed.") }
+        @available(macOS 12, iOS 15, *)
+        func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                     initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                     decisionHandler: @escaping (WKPermissionDecision) -> Void) { decisionHandler(.deny) }
+    }
+    private func make(_ context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.mediaTypesRequiringUserActionForPlayback = []
+        #if !os(macOS)
+        config.allowsInlineMediaPlayback = true
+        #endif
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
+        view.load(URLRequest(url: target.url, cachePolicy: .reloadIgnoringLocalCacheData))
+        return view
+    }
+    private static func stop(_ view: WKWebView) {
+        view.navigationDelegate = nil
+        view.uiDelegate = nil
+        view.stopLoading()
+        view.pauseAllMediaPlayback()
+        view.loadHTMLString("", baseURL: nil)
+    }
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { make(context) }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+    static func dismantleNSView(_ view: WKWebView, coordinator: Delegate) { stop(view) }
+    #else
+    func makeUIView(context: Context) -> WKWebView { make(context) }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+    static func dismantleUIView(_ view: WKWebView, coordinator: Delegate) { stop(view) }
+    #endif
+}
+#endif
+
+#if os(tvOS)
+import AVFoundation
+import UIKit
+
+// Decode one negotiated stereo Opus packet at a time. The converter must
+// see each packet exactly once, including when it requests more input.
+final class RemoteOpus {
+    let output: AVAudioFormat
+    let frames: AVAudioFrameCount
+    private let input: AVAudioCompressedBuffer
+    private let converter: AVAudioConverter
+
+    init?(frames: Int) {
+        guard [120,240,480,960,1920,2880].contains(frames) else { return nil }
+        self.frames = AVAudioFrameCount(frames)
+        var format = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatOpus,
+            mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: self.frames,
+            mBytesPerFrame: 0, mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
+        guard let source = AVAudioFormat(streamDescription: &format),
+              let output = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2),
+              let converter = AVAudioConverter(from: source, to: output) else { return nil }
+        self.output = output
+        self.converter = converter
+        converter.primeMethod = .none
+        input = AVAudioCompressedBuffer(format: source, packetCapacity: 1, maximumPacketSize: 8192)
+    }
+
+    func decode(_ packet: Data) -> AVAudioPCMBuffer? {
+        guard packet.first == 2, (2...8193).contains(packet.count),
+              let pcm = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: frames),
+              let description = input.packetDescriptions else { return nil }
+        let count = packet.count - 1
+        packet.copyBytes(to: input.data.assumingMemoryBound(to: UInt8.self), from: 1..<packet.count)
+        input.packetCount = 1
+        input.byteLength = UInt32(count)
+        description.pointee = AudioStreamPacketDescription(mStartOffset: 0,
+            mVariableFramesInPacket: frames, mDataByteSize: UInt32(count))
+        var sent = false
+        var error: NSError?
+        let result = converter.convert(to: pcm, error: &error) { [input] _, status in
+            if sent { status.pointee = .noDataNow; return nil }
+            sent = true
+            status.pointee = .haveData
+            return input
+        }
+        return result != .error && pcm.frameLength == frames ? pcm : nil
+    }
+}
+
+@MainActor private final class TVRemoteAudio {
+    private let decoder: RemoteOpus
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private var queued: AVAudioFrameCount = 0
+
+    init?(frames: Int) {
+        guard let decoder = RemoteOpus(frames: frames) else { return nil }
+        self.decoder = decoder
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: decoder.output)
+        do {
+            try engine.start()
+        } catch {
+            return nil
+        }
+    }
+
+    func submit(_ packet: Data) {
+        // Bound scheduled sound to 80 ms. Drop excess packets during a
+        // network burst instead of letting audio lag behind the desktop.
+        guard engine.isRunning, queued + decoder.frames <= 3840,
+              let pcm = decoder.decode(packet) else { return }
+        let count = pcm.frameLength
+        queued += count
+        player.scheduleBuffer(pcm, completionCallbackType: .dataRendered) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.queued -= count
+            }
+        }
+        if !player.isPlaying { player.play() }
+    }
+
+    func stop() {
+        player.stop()
+        engine.stop()
+    }
+}
+
+// tvOS has no WKWebView. Consume the same gateway's bounded WebSocket
+// packet format directly, submitting compressed frames to AVFoundation.
+private struct TVDesktop: View {
+    let target: RemoteDestination
+    let username: String
+    @Binding var password: String
+    @StateObject private var session = TVRemoteSession()
+    var body: some View {
+        VStack {
+            Button { session.tap(13) } label: {
+                TVSurface(layer: session.layer)
+                    .overlay(Text(session.status).foregroundStyle(.white))
+            }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remote desktop")
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .left: session.tap(37)
+                    case .up: session.tap(38)
+                    case .right: session.tap(39)
+                    case .down: session.tap(40)
+                    default: break
+                    }
+                }
+                .onPlayPauseCommand { session.tap(32) }
+            Text("Arrows move  ·  Select confirms  ·  Play/Pause sends Space  ·  Back disconnects")
+                .font(.caption)
+        }
+        .task {
+            let secret = password
+            password = ""
+            await session.run(target, username, secret)
+        }
+        .onDisappear { session.stop() }
+    }
+}
+
+private struct TVSurface: UIViewRepresentable {
+    let layer: AVSampleBufferDisplayLayer
+    final class Surface: UIView {
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            layer.sublayers?.first?.frame = bounds
+        }
+    }
+    func makeUIView(context: Context) -> Surface {
+        let view = Surface()
+        view.backgroundColor = .black
+        layer.videoGravity = .resizeAspect
+        view.layer.addSublayer(layer)
+        return view
+    }
+    func updateUIView(_ view: Surface, context: Context) {}
+}
+
+private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+@MainActor private final class TVRemoteSession: ObservableObject {
+    @Published var status = "Connecting…"
+    let layer = AVSampleBufferDisplayLayer()
+    private var audio: TVRemoteAudio?
+    private var format: CMVideoFormatDescription?
+    private var socket: URLSessionWebSocketTask?
+    private var network: URLSession?
+    private var logout: URLRequest?
+    private var inputBusy = false
+    private var accepted = false
+    private var ownership = RemoteSessionOwnership()
+    private var lastVideo = Date()
+    private var watchdog: Task<Void,Never>?
+
+    func stop() {
+        ownership.stop()
+        inputBusy = false
+        watchdog?.cancel()
+        watchdog = nil
+        socket?.cancel(with: .goingAway, reason: nil)
+        socket = nil
+        if let request = logout, let session = network {
+            // End only this viewer's gateway session. Never cancel a host app.
+            // A new task can finish even when SwiftUI cancels the viewer task.
+            Task {
+                defer { session.invalidateAndCancel() }
+                _ = try? await session.bytes(for: request)
+            }
+        } else {
+            network?.invalidateAndCancel()
+        }
+        logout = nil
+        network = nil
+        accepted = false
+        audio?.stop()
+        audio = nil
+        if #available(tvOS 17, *) {
+            layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
+        } else {
+            layer.flushAndRemoveImage()
+        }
+        format = nil
+    }
+
+    func run(_ target: RemoteDestination, _ name: String, _ password: String) async {
+        guard let host = target.hostID, let app = target.appID,
+              let login = URL(string:"https://\(target.authority)/api/login"),
+              let url = URL(string:"wss://\(target.authority)/api/host/stream/web_socket"),
+              !name.isEmpty, !password.isEmpty else { status = "Enter a gateway account and Desktop link."; return }
+        stop()
+        let ticket = ownership.begin()
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        let session = URLSession(configuration:config, delegate:NoRemoteRedirects(), delegateQueue:nil)
+        network = session
+        defer { if network === session { stop() } }
+        do {
+            var request = URLRequest(url:login)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField:"Content-Type")
+            request.httpBody = try JSONEncoder().encode(["name":name, "password":password])
+            let (_, response) = try await session.bytes(for:request)
+            try Task.checkCancellation()
+            guard ownership.owns(ticket) else { return }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let cookie = http.value(forHTTPHeaderField:"Set-Cookie")?.split(separator:";").first,
+                  cookie.range(of:#"^mlSession=[0-9a-fA-F]{64}\z"#, options:.regularExpression) != nil,
+                  network === session else { status = "Gateway sign-in failed."; return }
+            var revoke = URLRequest(url: login.deletingLastPathComponent().appendingPathComponent("logout"))
+            revoke.httpMethod = "POST"
+            revoke.timeoutInterval = 2
+            revoke.setValue(String(cookie), forHTTPHeaderField: "Cookie")
+            logout = revoke
+            var upgrade = URLRequest(url:url)
+            upgrade.setValue(String(cookie), forHTTPHeaderField:"Cookie")
+            let ws = session.webSocketTask(with:upgrade)
+            socket = ws
+            ws.maximumMessageSize = 4_194_310
+            ws.resume()
+            let options: [String: Any] = ["host_id":host, "app_id":app, "width":1280, "height":720,
+                "fps":60, "bitrate":10000, "hdr":false, "local_audio_play_mode":false,
+                "supported_codecs":1, "preferred_codecs":1]
+            let payload = try JSONSerialization.data(withJSONObject:["Request":options])
+            try await ws.send(.string(String(decoding:payload, as:UTF8.self)))
+            lastVideo = Date()
+            watchdog = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled, let self, self.ownership.owns(ticket) else { return }
+                    if Date().timeIntervalSince(self.lastVideo) > 20 {
+                        self.stop()
+                        return
+                    }
+                }
+            }
+            while !Task.isCancelled && ownership.owns(ticket) && socket === ws {
+                let message = try await ws.receive()
+                guard ownership.owns(ticket), socket === ws, !Task.isCancelled else { return }
+                switch message {
+                case let .string(json):
+                    guard json.utf8.count <= 8192,
+                          let object = try JSONSerialization.jsonObject(with:Data(json.utf8)) as? [String:Any],
+                          object["HostError"] == nil else { throw URLError(.badServerResponse) }
+                    if let setup = object["Response"] as? [String:Any] {
+                        guard !accepted, setup["video_codec"] as? Int == 1,
+                              setup["audio_sample_rate"] as? Int == 48000,
+                              setup["audio_channel_count"] as? Int == 2,
+                              let samples = setup["audio_samples_per_frame"] as? Int else {
+                            throw URLError(.cannotDecodeContentData)
+                        }
+                        audio = TVRemoteAudio(frames: samples)
+                        accepted = true
+                    }
+                case let .data(packet):
+                    guard accepted, packet.count > 0 else { throw URLError(.badServerResponse) }
+                    if packet.first == 1 {
+                        try await render(packet, ticket: ticket)
+                        lastVideo = Date()
+                    } else if packet.first == 2 && format != nil {
+                        audio?.submit(packet)
+                    }
+                @unknown default: throw URLError(.badServerResponse)
+                }
+            }
+        } catch {
+            guard ownership.owns(ticket) else { return }
+            status = "Disconnected. Check the gateway, Sunshine pairing and H.264 support."
+        }
+    }
+    func tap(_ code: UInt8) {
+        guard let ws = socket, format != nil, !inputBusy else { return }
+        inputBusy = true
+        Task {
+            defer { if socket === ws { inputBusy = false } }
+            do {
+                for action: UInt8 in [3,4] {
+                    guard socket === ws, !Task.isCancelled else { return }
+                    try await ws.send(.data(Data([0,6,2,14,0,0,0,0,10,action,0,0,0,0,code,0,0,0,0])))
+                }
+            } catch { if socket === ws { stop() } }
+        }
+    }
+
+    private func render(_ packet: Data, ticket: RemoteSessionOwnership.Ticket) async throws {
+        let invalid = URLError(.cannotDecodeContentData)
+        guard packet.count >= 11, packet[1] <= 1 else { throw invalid }
+        if format == nil && packet[1] != 1 { return }
+        let prefix = Data([0,0,1])
+        var next = packet.range(of:prefix, in:6..<packet.endIndex)
+        var frame = Data(), sps = Data(), pps = Data()
+        frame.reserveCapacity(packet.count)
+        var count = 0
+        while let marker = next {
+            count += 1
+            guard count <= 1024 else { throw invalid }
+            let start = marker.upperBound
+            next = packet.range(of:prefix, in:start..<packet.endIndex)
+            var end = next?.lowerBound ?? packet.endIndex
+            while end > start && packet[end-1] == 0 { end -= 1 }
+            guard end > start else { throw invalid }
+            switch packet[start] & 31 {
+            case 7: sps = packet.subdata(in:start..<end)
+            case 8: pps = packet.subdata(in:start..<end)
+            default:
+                var length = UInt32(end-start).bigEndian
+                withUnsafeBytes(of:&length) { frame.append(contentsOf:$0) }
+                frame.append(packet[start..<end])
+            }
+        }
+        if !sps.isEmpty && !pps.isEmpty {
+            var nextFormat: CMVideoFormatDescription?
+            let result = sps.withUnsafeBytes { (s:UnsafeRawBufferPointer) in
+                pps.withUnsafeBytes { (p:UnsafeRawBufferPointer) in
+                    CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        allocator:kCFAllocatorDefault, parameterSetCount:2,
+                        parameterSetPointers:[s.bindMemory(to:UInt8.self).baseAddress!,p.bindMemory(to:UInt8.self).baseAddress!],
+                        parameterSetSizes:[s.count,p.count], nalUnitHeaderLength:4, formatDescriptionOut:&nextFormat)
+                }
+            }
+            guard result == noErr else { throw invalid }
+            format = nextFormat
+        }
+        guard let format, !frame.isEmpty else { throw invalid }
+        let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+        guard dimensions.width > 0, dimensions.width <= 3840, dimensions.height > 0, dimensions.height <= 2160 else { throw invalid }
+        // Preserve encoded-frame order and let AVFoundation apply backpressure.
+        // Only this packet is held while waiting, with no polling on the main
+        // thread and no stale connection allowed to enqueue after a reconnect.
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        while true {
+            try Task.checkCancellation()
+            guard ownership.owns(ticket) else { throw CancellationError() }
+            let ready: Bool
+            if #available(tvOS 17, *) {
+                let renderer = layer.sampleBufferRenderer
+                guard renderer.status != .failed else { throw invalid }
+                ready = renderer.isReadyForMoreMediaData
+            } else {
+                guard layer.status != .failed else { throw invalid }
+                ready = layer.isReadyForMoreMediaData
+            }
+            if ready { break }
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(nanoseconds: 4_000_000)
+        }
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator:nil, memoryBlock:nil, blockLength:frame.count,
+                blockAllocator:kCFAllocatorDefault, customBlockSource:nil, offsetToData:0, dataLength:frame.count,
+                flags:0, blockBufferOut:&block) == noErr, let block else { throw invalid }
+        let copied = frame.withUnsafeBytes {
+            CMBlockBufferReplaceDataBytes(with:$0.baseAddress!, blockBuffer:block, offsetIntoDestination:0, dataLength:$0.count)
+        }
+        var sample: CMSampleBuffer?
+        var size = frame.count
+        var timing = CMSampleTimingInfo(duration:.invalid,
+            presentationTimeStamp:CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp:.invalid)
+        guard copied == noErr, CMSampleBufferCreateReady(allocator:nil, dataBuffer:block,
+            formatDescription:format, sampleCount:1, sampleTimingEntryCount:1, sampleTimingArray:&timing,
+            sampleSizeEntryCount:1, sampleSizeArray:&size, sampleBufferOut:&sample) == noErr,
+            let sample else { throw invalid }
+        if let entries = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary:true) as? [NSMutableDictionary] {
+            entries.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
+        }
+        if #available(tvOS 17, *) {
+            layer.sampleBufferRenderer.enqueue(sample)
+        } else {
+            layer.enqueue(sample)
+        }
+        if !status.isEmpty && status != "Audio unavailable" {
+            status = audio == nil ? "Audio unavailable" : ""
+        }
+    }
+}
+#endif

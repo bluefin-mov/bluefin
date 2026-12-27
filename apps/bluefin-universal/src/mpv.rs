@@ -1,5 +1,6 @@
 //! Narrow libmpv client/render ABI adapter. GL tickets lease a live core to the
 //! current-context UI owner; software fallback uses one bounded latest frame.
+mod screen;
 use crate::{playback::Quality, protocol::Result};
 use libloading::Library;
 use std::{
@@ -299,6 +300,28 @@ pub struct Frame {
     pub rgba: Vec<u8>,
     pub size: [usize; 2],
 }
+
+// libmpv writes rgb0 into aligned words. Set alpha while copying out of
+// the reusable render buffer. Flattening the byte arrays reuses their storage.
+fn opaque_rgba(buffer: &[u32]) -> Vec<u8> {
+    const ALPHA: u32 = u32::from_ne_bytes([0, 0, 0, 255]);
+    buffer
+        .iter()
+        .map(|pixel| (pixel | ALPHA).to_ne_bytes())
+        .collect::<Vec<_>>()
+        .into_flattened()
+}
+
+#[test]
+fn software_frame_preserves_rgb_and_replaces_padding() {
+    let pixels = [
+        u32::from_ne_bytes([7, 32, 11, 0]),
+        u32::from_ne_bytes([21, 40, 19, 98]),
+    ];
+    assert_eq!(opaque_rgba(&pixels), [7, 32, 11, 255, 21, 40, 19, 255]);
+    assert!(opaque_rgba(&[]).is_empty());
+}
+
 pub enum Command {
     Pause(bool),
     Seek(f64),
@@ -346,16 +369,58 @@ impl Decoder {
         start_paused: bool,
         stop: Arc<AtomicBool>,
     ) -> std::result::Result<Self, StartupError> {
+        Self::start_source(url, position, headless_audio, hls, start_paused, stop, None)
+    }
+    /// Decode the fixed 720p SDR screen negotiated by the desktop client.
+    /// Each packet contains an in-memory Matroska header or live cluster.
+    pub fn screen(input: mpsc::Receiver<Vec<u8>>) -> Result<Self> {
+        Self::start_source(
+            "bluefindesk://screen".into(),
+            0.,
+            false,
+            false,
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Some(screen::Source::new(input)),
+        )
+        .map_err(|e| e.message)
+    }
+    fn start_source(
+        url: String,
+        position: f64,
+        headless_audio: bool,
+        hls: bool,
+        start_paused: bool,
+        stop: Arc<AtomicBool>,
+        screen: Option<Box<screen::Source>>,
+    ) -> std::result::Result<Self, StartupError> {
+        let realtime = screen.is_some();
+        // GPUI Remote consumes CPU-readable frames. Never submit a GL lease
+        // to an unrelated player even if it enabled the shared GL renderer.
+        let gpu_renderer = !realtime && GL_ENABLED.load(Ordering::Acquire);
         if stop.load(Ordering::Acquire) {
             return Err(StartupError {
                 message: "Playback preparation canceled".into(),
                 retired: true,
             });
         }
-        let api = Api::load().map_err(|message| StartupError {
-            message,
-            retired: true,
-        })?;
+        // The system codec stack may register process-wide finalizers. Keep
+        // one library reference alive across Remote disconnects so dlclose
+        // cannot race with process exit after mpv has retired the stream.
+        static SCREEN_API: std::sync::OnceLock<Arc<Api>> = std::sync::OnceLock::new();
+        let api = if realtime && let Some(api) = SCREEN_API.get() {
+            api.clone()
+        } else {
+            let api = Api::load().map_err(|message| StartupError {
+                message,
+                retired: true,
+            })?;
+            if realtime {
+                SCREEN_API.get_or_init(|| api.clone()).clone()
+            } else {
+                api
+            }
+        };
         let state = Arc::new(Mutex::new(Snapshot {
             paused: start_paused,
             ..Snapshot::default()
@@ -393,7 +458,7 @@ impl Decoder {
                     ("audio-channels", "auto-safe"),
                     (
                         "hwdec",
-                        if GL_ENABLED.load(Ordering::Acquire) {
+                        if gpu_renderer {
                             "auto-safe"
                         } else {
                             // The software renderer needs CPU-readable frames.
@@ -422,10 +487,27 @@ impl Decoder {
                 if position.is_finite() && position > 0.0 {
                     api.option(handle, "start", &format!("{position:.6}"))?;
                 }
+                if realtime {
+                    for (key, value) in [
+                        ("cache", "no"),
+                        ("stream-buffer-size", "65536"),
+                        ("demuxer", "+mkv"),
+                        ("demuxer-readahead-secs", "0.1"),
+                        ("demuxer-max-bytes", "2MiB"),
+                        ("demuxer-max-back-bytes", "0"),
+                        ("vd-lavc-threads", "1"),
+                        ("audio-buffer", "0.04"),
+                        ("untimed", "yes"),
+                        ("interpolation", "no"),
+                        ("keep-open", "no"),
+                    ] {
+                        api.option(handle, key, value)?;
+                    }
+                }
                 if hls {
                     api.option(handle, "demuxer-lavf-format", "hls")?;
                 }
-                if GL_ENABLED.load(Ordering::Acquire) {
+                if gpu_renderer {
                     api.option(handle, "target-prim", "bt.709")?;
                     api.option(handle, "target-trc", "srgb")?;
                     api.option(handle, "tone-mapping", "bt.2390")?;
@@ -446,7 +528,10 @@ impl Decoder {
                 if unsafe { (api.initialize)(handle) } < 0 {
                     return Err("libmpv initialization failed".into());
                 }
-                if GL_ENABLED.load(Ordering::Acquire) {
+                if let Some(source) = &screen {
+                    source.register(&api, handle)?;
+                }
+                if gpu_renderer {
                     let ticket = Arc::new(GlTicket {
                         address: handle as usize,
                         api: api.clone(),
@@ -525,7 +610,11 @@ impl Decoder {
                         // SAFETY: exclusive render API thread, context remains live
                         // until this thread has joined; destination has exact capacity.
                         unsafe {
-                            let source = render_state.lock().unwrap().display_size;
+                            let source = if realtime {
+                                [1280, 720]
+                            } else {
+                                render_state.lock().unwrap().display_size
+                            };
                             if let Some(dimensions) =
                                 render_size(source[0] as f64, source[1] as f64)
                             {
@@ -565,14 +654,10 @@ impl Decoder {
                                     },
                                 ];
                                 if (renderer_api.render)(render, params.as_mut_ptr()) >= 0 {
-                                    let bytes = std::slice::from_raw_parts(
-                                        buffer.as_ptr().cast::<u8>(),
-                                        buffer.len() * 4,
-                                    );
-                                    let mut rgba = bytes.to_vec();
-                                    for pixel in rgba.as_chunks_mut::<4>().0 {
-                                        pixel[3] = 255;
+                                    if realtime {
+                                        render_state.lock().unwrap().video_decoded = true;
                                     }
+                                    let rgba = opaque_rgba(&buffer);
                                     *pixels.lock().unwrap() = Some(Frame {
                                         rgba,
                                         size: [size[0] as usize, size[1] as usize],
@@ -580,7 +665,7 @@ impl Decoder {
                                 }
                             }
                         }
-                        std::thread::sleep(Duration::from_millis(16));
+                        std::thread::sleep(Duration::from_millis(if realtime { 4 } else { 16 }));
                     }
                     // SAFETY: no render call remains; free before destroying mpv core.
                     unsafe { (renderer_api.render_free)(render) };
@@ -669,6 +754,10 @@ impl Decoder {
                             );
                         }
                     }
+                    if realtime && event.id == 21 { // MPV_EVENT_PLAYBACK_RESTART
+                        let method = api.text(handle, "hwdec-current");
+                        shared.lock().unwrap().hwdec = method;
+                    }
                     if event.id == 8 {
                         shared.lock().unwrap().loaded = true;
                     }
@@ -685,6 +774,12 @@ impl Decoder {
                             ));
                         }
                     }
+                }
+                // Live sessions have a fixed SDR surface, with no item, track
+                // selection, quality or timeline to poll on the control thread.
+                if realtime {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
                 // Synchronous client operations may stall. Never hold a mutex
                 // read by the UI/render owner across any of these calls.

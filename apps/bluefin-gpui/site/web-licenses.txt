@@ -1,0 +1,491 @@
+Bluefin static player (GPL-3.0-only)
+Modified by Bluefin contributors. This fork builds on work by Ferrofin and Jellyfin contributors.
+No affiliation or endorsement is implied. See LICENSE and the corresponding source for details.
+
+Rust runtime candidates | declared license | Cargo checksum or local source
+accesskit v0.24.1 | MIT OR Apache-2.0 | d3b7f7f85a7e5f68090000ed7622545829afd484d210358702ae4cb97dd0c320
+addr2line v0.27.1 | Apache-2.0 OR MIT | e567177890eb1617b1f774005b66b26b2377afd138a2ca37aae7d8f0c81429d4
+adler2 v2.0.1 | 0BSD OR MIT OR Apache-2.0 | 320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa
+aead v0.6.1 | MIT OR Apache-2.0 | 1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99
+aes v0.9.4 | MIT OR Apache-2.0 | fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1
+aes-gcm v0.11.1 | Apache-2.0 OR MIT | 7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f
+aho-corasick v1.1.5 | Unlicense OR MIT | c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba
+anyhow v1.0.105 | MIT OR Apache-2.0 | 2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902
+arc-swap v1.9.5 | MIT OR Apache-2.0 | 84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5
+arrayref v0.3.9 | BSD-2-Clause | 76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb
+arrayvec v0.7.9 | MIT OR Apache-2.0 | 47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d
+asn1-rs v0.7.2 | MIT OR Apache-2.0 | b7f43a50ac4fdca5df8e885c21b835997f0a1cdee65494a6847694a98652d9d8
+async-channel v2.5.0 | Apache-2.0 OR MIT | 924ed96dd52d1b75e9c1a3e6275715fd320f5f9439fb5a4a11fa51f4221158d2
+async-compression v0.4.54 | MIT OR Apache-2.0 | 0c31224bd2c09447484a1143f2fc1d871eb405789859c8e5470a3e7f95f40a18
+async-task v4.8.0 | Apache-2.0 OR MIT | ba73fde82d895a41b0f864a3657264424d9804474e343edc5ca2a4a804218736
+async_io_stream v0.3.3 | Unlicense | b6d7b9decdf35d8908a7e3ef02f64c5e9b1695e230154c0e8de3969142d9b94c
+atomic v0.5.3 | Apache-2.0/MIT | c59bdb34bc650a32731b31bd8f0829cc15d24a708ee31559e0bb34f2bc320cba
+atomic-waker v1.1.2 | Apache-2.0 OR MIT | 1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0
+backon v1.7.0 | Apache-2.0 | aa51bf3329e243b4ceebb25fddaa797b3e2d225c733b215548ffd1fa99294d5d
+backtrace v0.3.77 | MIT OR Apache-2.0 | 42f4220217f3288537b83684130f42fad43320b1c3b805f1910d683d52ded24f
+bao-tree v0.17.0 | MIT OR Apache-2.0 | 50d0e17303b78c9bb240014f3f401ecae5c0460438ace49a171e5f97e3ae57ba
+base16ct v1.0.0 | Apache-2.0 OR MIT | fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6
+base64 v0.22.1 | MIT OR Apache-2.0 | 72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6
+base64 v0.23.1 | MIT OR Apache-2.0 | ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5
+base64ct v1.8.3 | Apache-2.0 OR MIT | 2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06
+binary-merge v0.1.2 | MIT OR Apache-2.0 | 597bb81c80a54b6a4381b23faba8d7774b144c94cbd1d6fe3f1329bd776554ab
+bit-set v0.8.0 | Apache-2.0 OR MIT | 08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3
+bit-set v0.9.1 | Apache-2.0 OR MIT | 34ddef2995421ab6a5c779542c81ee77c115206f4ad9d5a8e05f4ff49716a3dd
+bit-vec v0.8.0 | Apache-2.0 OR MIT | 5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7
+bit-vec v0.9.1 | Apache-2.0 OR MIT | b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51
+bit_field v0.10.4 | MIT OR Apache-2.0 | cb2907cc03d08cdb1c6724ad0670ce67c4a71e1c45a6d7635224011714cfc4b1
+bitflags v1.3.2 | MIT/Apache-2.0 | bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a
+bitflags v2.13.2 | MIT OR Apache-2.0 | 3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06
+blake3 v1.8.9 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | 68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6
+block-buffer v0.10.4 | MIT OR Apache-2.0 | 3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71
+block-buffer v0.12.2 | MIT OR Apache-2.0 | b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7
+bluefin-catalog v0.4.1 | GPL-3.0-only | crates/bluefin-catalog
+bluefin-contract v1.0.0 | GPL-3.0-only | crates/bluefin-contract
+bluefin-gpui v0.1.0 | GPL-3.0-only | apps/bluefin-gpui
+bluefin-sync-play v0.1.0 | GPL-3.0-only | crates/bluefin-sync-play
+bluefin-universal v0.1.0 | GPL-3.0-only | apps/bluefin-universal
+bytemuck v1.25.2 | Zlib OR Apache-2.0 OR MIT | 95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797
+byteorder v1.5.1 | Unlicense OR MIT | 34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816
+byteorder-lite v0.1.0 | Unlicense OR MIT | 8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495
+bytes v1.12.2 | MIT | 776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c
+bzip2 v0.6.1 | MIT OR Apache-2.0 | f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c
+cfg-if v1.0.5 | MIT OR Apache-2.0 | 4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600
+chacha20 v0.10.2 | MIT OR Apache-2.0 | 65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06
+chacha20poly1305 v0.11.0 | Apache-2.0 OR MIT | 9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb
+chrono v0.4.46 | MIT OR Apache-2.0 | 5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb
+cipher v0.5.2 | MIT OR Apache-2.0 | e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c
+cmov v0.5.4 | Apache-2.0 OR MIT | 0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a
+cobs v0.3.0 | MIT OR Apache-2.0 | 0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1
+codespan-reporting v0.12.0 | Apache-2.0 | fe6d2e5af09e8c8ad56c969f2157a3d4238cebc7c55f0a517728c38f7b200f81
+codespan-reporting v0.13.1 | Apache-2.0 | af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681
+color_quant v1.1.0 | MIT | 3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b
+compression-codecs v0.4.49 | MIT OR Apache-2.0 | f938fc0d88fbe2c8d6f0e1ba96ba1165d89ff698e98468cd019d92cff2ecd367
+compression-core v0.4.34 | MIT OR Apache-2.0 | 2ebdda89edc534bf8d5dd2857562633b6495557e5846552ade994b99ed13c36a
+concurrent-queue v2.5.0 | Apache-2.0 OR MIT | 4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973
+console_error_panic_hook v0.1.7 | Apache-2.0/MIT | a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc
+const-oid v0.10.3 | Apache-2.0 OR MIT | be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a
+constant_time_eq v0.5.0 | CC0-1.0 OR MIT-0 OR Apache-2.0 | 1a1ec0cfec728a79a5109075543131387f911cb4d07716436d7ae20533657a96
+constant_time_eq v0.6.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | 144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7
+cordyceps v0.3.5 | MIT | 5b9ab7e0ca1d179628fa0172b2b97203c7fa0cd81be2448bd446fb9559ca9261
+core_maths v0.1.1 | MIT | 77745e017f5edba1a9c1d854f6f3a52dac8a12dd5af5d2f54aecf61e43d80d30
+cosmic-text v0.19.0 | MIT OR Apache-2.0 | be17b688510d934ce13f48a2beba700e11583e281e0fda99c22bb256a14eda73
+cozy-chess v0.3.4 | MIT | 27029a361056fc4f85ee27c02c8b3d219be061cb5ee95392541d4d5fc8aaff68
+cozy-chess-types v0.2.2 | MIT | 276b4804775347af35852c80665ad23d62a9ee742a14656e7da6a7b1cee74ee9
+cpubits v0.1.1 | MIT OR Apache-2.0 | 15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae
+crc32fast v1.5.6 | MIT OR Apache-2.0 | fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945
+crossbeam-deque v0.8.8 | MIT OR Apache-2.0 | 622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a
+crossbeam-epoch v0.9.21 | MIT OR Apache-2.0 | dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d
+crossbeam-queue v0.3.14 | MIT OR Apache-2.0 | 03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae
+crossbeam-utils v0.8.23 | MIT OR Apache-2.0 | a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6
+crypto-bigint v0.7.12 | Apache-2.0 OR MIT | c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd
+crypto-common v0.1.7 | MIT OR Apache-2.0 | 78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a
+crypto-common v0.2.2 | MIT OR Apache-2.0 | ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453
+crypto-primes v0.7.2 | Apache-2.0 OR MIT | 3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f
+ctor v1.0.14 | Apache-2.0 OR MIT | ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4
+ctr v0.10.1 | MIT OR Apache-2.0 | baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21
+ctutils v0.4.9 | Apache-2.0 OR MIT | 46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13
+curve25519-dalek v5.1.0 | BSD-3-Clause | 94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f
+data-encoding v2.11.1 | MIT | 4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06
+data-encoding-macro v0.1.21 | MIT | c6a127ecbb3c4632e1525380e04c0c3fcf8dcb44d32a79ea290d8a36906edcd8
+data-url v0.3.2 | MIT OR Apache-2.0 | be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376
+der v0.8.3 | Apache-2.0 OR MIT | 6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004
+der-parser v10.0.0 | MIT OR Apache-2.0 | 07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6
+deranged v0.5.9 | MIT OR Apache-2.0 | 9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e
+derive_more v2.1.1 | MIT | d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134
+diatomic-waker v0.2.3 | MIT OR Apache-2.0 | ab03c107fafeb3ee9f5925686dbb7a73bc76e3932abb0d2b365cb64b169cf04c
+digest v0.10.7 | MIT OR Apache-2.0 | 9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292
+digest v0.11.3 | MIT OR Apache-2.0 | f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2
+dyn-clone v1.0.20 | MIT OR Apache-2.0 | d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555
+ecdsa v0.17.1 | Apache-2.0 OR MIT | b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53
+ed25519 v3.0.0 | Apache-2.0 OR MIT | 29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a
+ed25519-dalek v3.0.0 | BSD-3-Clause | 6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de
+either v1.19.0 | MIT OR Apache-2.0 | 0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be
+elliptic-curve v0.14.3 | Apache-2.0 OR MIT | 900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c
+epaint_default_fonts v0.33.3 | (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0 | 5c4fbe202b6578d3d56428fa185cdf114a05e49da05f477b3c7f0fbb221f1862
+equivalent v1.0.3 | Apache-2.0 OR MIT | 00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826
+erased-serde v0.4.11 | MIT OR Apache-2.0 | 1e59b668157f32d3459d4bd634861a06ffa2503a461ca5f0916b9f0252605e66
+etagere v0.2.15 | MIT/Apache-2.0 | fc89bf99e5dc15954a60f707c1e09d7540e5cd9af85fa75caa0b510bc08c5342
+euclid v0.22.14 | MIT OR Apache-2.0 | f1a05365e3b1c6d1650318537c7460c6923f1abdd272ad6842baa2b509957a06
+event-listener v5.4.2 | Apache-2.0 OR MIT | 5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2
+event-listener-strategy v0.5.4 | Apache-2.0 OR MIT | 8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93
+exr v1.74.3 | BSD-3-Clause | cb29d0be702adf92c645d9b2f93472906ba83d400e59f98adb3770ce5c18c2f6
+fastrand v2.5.0 | Apache-2.0 OR MIT | da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223
+fax v0.2.7 | MIT | caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a
+fdeflate v0.3.7 | MIT OR Apache-2.0 | 1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c
+ff v0.14.0 | MIT/Apache-2.0 | a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f
+fixedbitset v0.5.9 | MIT OR Apache-2.0 | 5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175
+flate2 v1.1.11 | MIT OR Apache-2.0 | 626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4
+float-cmp v0.9.0 | MIT | 98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4
+float_next_after v1.0.0 | MIT | 8bf7cc16383c4b8d58b9905a8509f02926ce3058053c056376248d958c9df1e8
+flume v0.12.0 | Apache-2.0/MIT | 5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be
+foldhash v0.2.0 | Zlib | 77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb
+font-types v0.11.3 | MIT OR Apache-2.0 | 5b38ad915f6dadd993ced50848a8291a543bd41ca62bc10740d5e64e2ab4cfd7
+font-types v0.12.7 | MIT OR Apache-2.0 | 835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d
+fontdb v0.23.0 | MIT | 457e789b3d1202543297a350643cf459f836cade38934e7a4cf6a39e7cde2905
+form_urlencoded v1.2.3 | MIT OR Apache-2.0 | afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e
+futures v0.3.34 | MIT OR Apache-2.0 | 9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3
+futures-buffered v0.2.14 | MIT | 1bf9d35e4228d3bef48dfd0ceb615166ee3eb869a5bfc1923d7d47340a1e5684
+futures-channel v0.3.34 | MIT OR Apache-2.0 | b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4
+futures-concurrency v7.7.1 | MIT OR Apache-2.0 | 175cd8cca9e1d45b87f18ffa75088f2099e3c4fe5e2f83e42de112560bea8ea6
+futures-core v0.3.34 | MIT OR Apache-2.0 | 92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e
+futures-executor v0.3.34 | MIT OR Apache-2.0 | 031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432
+futures-io v0.3.34 | MIT OR Apache-2.0 | 53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed
+futures-lite v2.7.0 | Apache-2.0 OR MIT | 28aadd44bf60a243dd4f49b467a5ff30fee9e4dbaed326795d433ffa8a561730
+futures-sink v0.3.34 | MIT OR Apache-2.0 | 1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d
+futures-task v0.3.34 | MIT OR Apache-2.0 | cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd
+futures-util v0.3.34 | MIT OR Apache-2.0 | 0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc
+g2p v1.2.2 | MIT/Apache-2.0 | 539e2644c030d3bf4cd208cb842d2ce2f80e82e6e8472390bcef83ceba0d80ad
+g2poly v1.2.2 | MIT/Apache-2.0 | 312d2295c7302019c395cfb90dacd00a82a2eabd700429bba9c7a3f38dbbe11b
+genawaiter v0.99.1 | MIT | c86bd0361bcbde39b13475e6e36cb24c329964aa2611be285289d1e4b751c1a0
+genawaiter-macro v0.99.1 | MIT/Apache-2.0 | 0b32dfe1fdfc0bbde1f22a5da25355514b5e450c33a6af6770884c8750aedfbc
+generic-array v0.14.7 | MIT | 85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a
+getrandom v0.2.17 | MIT OR Apache-2.0 | ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0
+getrandom v0.3.4 | MIT OR Apache-2.0 | 899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd
+getrandom v0.4.4 | MIT OR Apache-2.0 | 5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f
+ghash v0.6.0 | Apache-2.0 OR MIT | 2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5
+gif v0.14.2 | MIT OR Apache-2.0 | ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159
+gimli v0.34.1 | MIT OR Apache-2.0 | 2b83c778dfa203a4d6e56e6669997027f9ff599f84068cb77b1384f4f2a6628b
+gloo-timers v0.4.1 | MIT OR Apache-2.0 | a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7
+glow v0.16.0 | MIT OR Apache-2.0 OR Zlib | c5e5ea60d70410161c8bf5da3fdfeaa1c72ed2c15f8bbb9d19fe3a4fad085f08
+glow v0.17.0 | MIT OR Apache-2.0 OR Zlib | 29038e1c483364cc6bb3cf78feee1816002e127c331a1eec55a4d202b9e1adb5
+group v0.14.0 | MIT/Apache-2.0 | 7fd1a1c7a5206c5b7a3f5a0d7ccd3ff85d0c8f5133d62a02680255b0004af5f4
+half v2.7.1 | MIT OR Apache-2.0 | 6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b
+harfrust v0.5.2 | MIT | 9da2e5ae821f6e96664977bf974d6d6a2d6682f9ccee23e62ec1d134246845f9
+hash32 v0.2.1 | MIT OR Apache-2.0 | b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67
+hash32 v0.3.1 | MIT OR Apache-2.0 | 47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606
+hashbrown v0.16.1 | MIT OR Apache-2.0 | 841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100
+hashbrown v0.17.2 | MIT OR Apache-2.0 | 735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc
+heapless v0.7.17 | MIT OR Apache-2.0 | cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f
+heapless v0.9.4 | MIT OR Apache-2.0 | 411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2
+hex v0.4.3 | MIT OR Apache-2.0 | 7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70
+hexf-parse v0.2.1 | CC0-1.0 | dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df
+hkdf v0.13.0 | MIT OR Apache-2.0 | 4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018
+hmac v0.13.0 | MIT OR Apache-2.0 | 6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f
+http v1.6.0 | MIT OR Apache-2.0 | a07dc2d082802d1782faa5b3c8ac252f3a4fc89f51e76c3f37dc2d1a5b857c05
+http-body v1.1.0 | MIT | ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c
+http-body-util v0.1.5 | MIT | 23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c
+httparse v1.10.1 | MIT OR Apache-2.0 | 6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87
+httpdate v1.0.3 | MIT OR Apache-2.0 | df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9
+hybrid-array v0.4.16 | MIT OR Apache-2.0 | bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89
+hyper v1.13.1 | MIT | 0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c
+hyper-util v0.1.22 | MIT | 94af64f0498600fb68aac31ebe9a148489f3f12b989fc22072be2b82368e268a
+icu_collections v2.4.0 | Unicode-3.0 | fe090a42a0d3140fed8c63263ed1fecc02422cb2f4bfe55cd8de2de1b8e105dd
+icu_locale_core v2.4.0 | Unicode-3.0 | 25d29b57c17c6528d0dc4c2141cfa2d08200465acb537a3909c8b9b8a4a984c0
+icu_normalizer v2.4.0 | Unicode-3.0 | 404a3b8c486f205c87fe7f23ab6894d84a4ad76d6e4671ae1981ba7def87c599
+icu_normalizer_data v2.4.0 | Unicode-3.0 | 20f0088bfb7441f7a37fa0c9e20cb1e9cba1cac6b9ce8cd2a6dc44294f8e8cbc
+icu_properties v2.4.0 | Unicode-3.0 | 2ea83d991c56158f7cf898bf86436c1dfe7c07ee82fe88951f2695c9f37a379f
+icu_properties_data v2.4.0 | Unicode-3.0 | b98f29af82d02b163fe50161388350e743bb3107cc8e8c2f7314cb505faddfcf
+icu_provider v2.4.0 | Unicode-3.0 | 413099315636c588ee8f011190b329b971a09a8fae9d157e01dcae8379468514
+identity-hash v0.1.0 | Apache-2.0 OR MIT | dfdd7caa900436d8f13b2346fe10257e0c05c1f1f9e351f4f5d57c03bd5f45da
+idna v1.1.0 | MIT OR Apache-2.0 | 3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de
+idna_adapter v1.2.2 | Apache-2.0 OR MIT | cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714
+image v0.25.10 | MIT OR Apache-2.0 | 85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104
+image-webp v0.2.5 | MIT OR Apache-2.0 | 7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f
+imagesize v0.14.0 | MIT | 09e54e57b4c48b40f7aec75635392b12b3421fa26fe8b4332e63138ed278459c
+indexmap v2.15.0 | Apache-2.0 OR MIT | 79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78
+inout v0.2.6 | MIT OR Apache-2.0 | 3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9
+inplace-vec-builder v0.1.1 | MIT OR Apache-2.0 | cf64c2edc8226891a71f127587a2861b132d2b942310843814d5001d99a1d307
+inventory v0.3.25 | MIT OR Apache-2.0 | 6928282826c822ad91bf1c9a1cb90a30ba1c26770749929b4656cd6be829cd7c
+ipnet v2.12.3 | MIT OR Apache-2.0 | 007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433
+iroh v1.7.0 | MIT OR Apache-2.0 | vendor/iroh-server-1.7.0
+iroh-base v1.7.0 | MIT OR Apache-2.0 | ab0fb09314c5b9f360363d7442fd8c0369e77f47bd47e8db9351e2cfd81a079e
+iroh-blobs v0.105.0 | MIT OR Apache-2.0 | b9ef502f80b48a0d87bc6b4212a9140ecc2915e2683cb3f2606b9241fec4349a
+iroh-dns v1.7.0 | MIT OR Apache-2.0 | 1659d8230cca099eab268c83c681249f7c7d982574c4c8dbc8745ef02c9f858a
+iroh-gossip v0.103.0 | MIT/Apache-2.0 | 74c4170847b5603f489c4d7771f1e7b263fa63a2521dbbb747601931987aa777
+iroh-io v0.6.2 | Apache-2.0 OR MIT | e0a5feb781017b983ff1b155cd1faf8174da2acafd807aa482876da2d7e6577a
+iroh-metrics v1.0.3 | MIT OR Apache-2.0 | e136dab0f56d67ae1e8e4de75f84e271b6b2ccf0cdbed1be79936783247c1590
+iroh-relay v1.7.0 | MIT OR Apache-2.0 | 36c6094088fb626a7019c419a4fff6ee53d99aeab06146d3df173ec2c5e962aa
+iroh-tickets v1.0.0 | MIT OR Apache-2.0 | da53233419ca36bf521ed45683b7748366f9b233032891eefc2d70567a84ac54
+iroh-util v0.7.0 | MIT OR Apache-2.0 | 889d5cc9da2eaac9f63657237c491db17d1fe9fffdc7c0f2f0e04c49d5d45053
+irpc v1.0.0 | Apache-2.0/MIT | fecfcc2a6db86a2a0c1d8138fd58cd83e882e9923cb9e4faf5962ffa2b5a6f7e
+itertools v0.14.0 | MIT OR Apache-2.0 | 2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285
+itoa v1.0.19 | MIT OR Apache-2.0 | 3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4
+js-sys v0.3.107 | MIT OR Apache-2.0 | 8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a
+keccak v0.2.3 | Apache-2.0 OR MIT | 6e02f1e37c90b7e3bbc99980de74d43c7e4c926069ab6265c66237d9b1e90fa8
+kem v0.3.0 | Apache-2.0 OR MIT | 01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd
+kurbo v0.13.1 | Apache-2.0 OR MIT | 4b60dfc32f652b926df6192e55525b16d186c69d47876c3ead4da5cc9f8450e2
+lazy_static v1.5.1 | MIT OR Apache-2.0 | 20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb
+lebe v0.5.3 | BSD-3-Clause | 7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8
+libbz2-rs-sys v0.2.7 | bzip2-1.0.6 | a5314d1d545fce0307c770d791adf20d997e0b63b64e1ffeed8a920e290eabe4
+libc v0.2.191 | MIT OR Apache-2.0 | 65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a
+libm v0.2.16 | MIT | b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981
+linebender_resource_handle v0.1.1 | Apache-2.0 OR MIT | d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4
+link-section v0.19.4 | Apache-2.0 OR MIT | 4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c
+litemap v0.8.3 | Unicode-3.0 | 47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae
+lock_api v0.4.14 | MIT OR Apache-2.0 | 224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965
+log v0.4.35 | MIT OR Apache-2.0 | 5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c
+lru v0.18.5 | MIT | ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5
+lru v0.19.2 | MIT | d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba
+lru-slab v0.1.3 | MIT OR Apache-2.0 OR Zlib | 4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f
+lyon v1.0.19 | MIT OR Apache-2.0 | bd0578bdecb7d6d88987b8b2b1e3a4e2f81df9d0ece1078623324a567904e7b7
+lyon_algorithms v1.0.22 | MIT OR Apache-2.0 | f3a6b9d4e8b48acd531fbf1241ad9b270df6e60b6b92bdea1469f4f40899d805
+lyon_geom v1.0.20 | MIT OR Apache-2.0 | d82dd26aa4dc0b5b70b9115de59824842bcb43cf4a28e1b1e6d0ad148c93f93e
+lyon_path v1.0.19 | MIT OR Apache-2.0 | 5c463f9c428b7fc5ec885dcd39ce4aa61e29111d0e33483f6f98c74e89d8621e
+lyon_tessellation v1.0.23 | MIT OR Apache-2.0 | fd4872650e70dc907dd4f7ebc449d7d657a0d2658e423b2e724970870bbbf75b
+memchr v2.8.4 | Unlicense OR MIT | 4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36
+memmap2 v0.9.12 | MIT OR Apache-2.0 | 6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157
+mesh-connect v0.1.0 | GPL-3.0-only | crates/mesh-connect
+mhr-collections v0.1.0 | Apache-2.0 | 635b7c7317ffca591dc6ceaddeff85e8f6c825da31fd35899097074ff19269d4
+mhr-gpui v0.2.1 | Apache-2.0 | apps/bluefin-gpui/vendor/mhr-gpui-0.2.1
+mhr-gpui-platform v0.2.1 | Apache-2.0 | b38db80c7e5efba1d491b2b39bda81a992eef54b1d45ed7d0f94a2041bd305b8
+mhr-gpui-shared-string v0.1.0 | Apache-2.0 | fe2baf2b7918ddb223433bbce34269f8b206b0252b6efa96b73ab37b556d6959
+mhr-gpui-util v0.1.0 | Apache-2.0 | 297f6aa44f24444cd08ec4c8585900fc45664f9461096af8e644cd1c98e25fda
+mhr-gpui-web v0.2.1 | Apache-2.0 | apps/bluefin-gpui/vendor/mhr-gpui-web-0.2.1
+mhr-gpui-wgpu v0.2.1 | Apache-2.0 | apps/bluefin-gpui/vendor/mhr-gpui-wgpu-0.2.1
+mhr-http-client v0.1.0 | Apache-2.0 | 3575c6f08ea5d4159831b372449e26efec258c61a7a44d0ce7aa525fc1e28328
+mhr-refineable v0.1.0 | Apache-2.0 | 871261d149dc697ebd73fe596721df2e437afcb137e5513c157fe37b646d7fa9
+mhr-scheduler v0.1.0 | Apache-2.0 | 97d70a910ec7c7e9088e8c36b1a8d1172dd80820a799369d58d11e61d10309a8
+mhr-sum-tree v0.1.0 | Apache-2.0 | 918f783b98e5cbf3e5f306ead213ee623ebeb8e59b82958d8cea6914b255ed46
+mhr-zlog v0.1.0 | Apache-2.0 | 3e0dc51ec53a486203b8b58cb718b8c81f006cebe1d1e4de95d0fc5b8176a95b
+mhr-ztracing v0.1.0 | Apache-2.0 | ff78833cd23b5ede2399314d92cabf0197f8da28290bc7657be713c07cd7fefa
+minimal-lexical v0.2.1 | MIT/Apache-2.0 | 68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a
+miniz_oxide v0.8.9 | MIT OR Zlib OR Apache-2.0 | 1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316
+miniz_oxide v0.9.1 | MIT OR Zlib OR Apache-2.0 | b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c
+ml-dsa v0.1.3 | Apache-2.0 OR MIT | 38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f
+ml-kem v0.3.8 | Apache-2.0 OR MIT | 9925a4d0a6f32ee14147ecbc92a268e7caf4d763225c7c71241d2bae0ac61d4c
+module-lattice v0.2.7 | Apache-2.0 OR MIT | c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4
+moxcms v0.8.2 | BSD-3-Clause OR Apache-2.0 | c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191
+n0-error v1.0.3 | MIT OR Apache-2.0 | 96c2215d16de3a55894583a539e6b151fb45236c3a6da45a18a40af73dc00636
+n0-future v0.3.2 | MIT OR Apache-2.0 | e2ab99dfb861450e68853d34ae665243a88b8c493d01ba957321a1e9b2312bbe
+n0-watcher v1.0.1 | MIT OR Apache-2.0 | 64bf1ecb076a87e0e3f5edcf726e7d29e788c273bb0161ba30666b53f085906c
+naga v27.0.3 | MIT OR Apache-2.0 | 066cf25f0e8b11ee0df221219010f213ad429855f57c494f995590c861a9a7d8
+naga v29.0.4 | MIT OR Apache-2.0 | b2bf919621e7975acb27d881bae2fb993e0d45c8e0446e85e6272971e00dc8df
+netwatch v0.20.3 | MIT OR Apache-2.0 | apps/bluefin-apple/iroh-modern/vendor/netwatch-0.20.3
+nom v7.1.3 | MIT | d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a
+noq v1.7.0 | MIT OR Apache-2.0 | 89e91d0e85b20fd0d66cada5764e57c072812060005b731d4aa9513a11027753
+noq-proto v1.7.0 | MIT OR Apache-2.0 | apps/bluefin-apple/iroh-modern/vendor/noq-proto-1.7.0
+noq-udp v1.7.0 | MIT OR Apache-2.0 | 644078bb3d5ba45fcc5319a86bef2edcfbfd513affa0ac0a4d81a0d7a9079684
+nu-ansi-term v0.50.3 | MIT | 7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5
+num-bigint v0.4.8 | MIT OR Apache-2.0 | c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367
+num-conv v0.2.2 | MIT OR Apache-2.0 | 521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441
+num-integer v0.1.47 | MIT OR Apache-2.0 | 7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b
+num-traits v0.2.19 | MIT OR Apache-2.0 | 071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841
+num_cpus v1.17.0 | MIT OR Apache-2.0 | 91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b
+num_enum v0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 | 5d0bca838442ec211fa11de3a8b0e0e8f3a4522575b5c4c06ed722e005036f26
+object v0.40.0 | Apache-2.0 OR MIT | dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c
+oid-registry v0.8.1 | MIT OR Apache-2.0 | 12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7
+once_cell v1.21.4 | MIT OR Apache-2.0 | 9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50
+p256 v0.14.0 | Apache-2.0 OR MIT | d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a
+p384 v0.14.0 | Apache-2.0 OR MIT | d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f
+papaya v0.2.5 | MIT | da2442474a9404698c42509b8967f437249dbc7b50493e83020333d3943ec0ae
+parking v2.2.1 | Apache-2.0 OR MIT | f38d5652c16fde515bb1ecef450ab0f6a219d619a7274976324d5e377f7dceba
+parking_lot v0.12.5 | MIT OR Apache-2.0 | 93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a
+parking_lot_core v0.9.12 | MIT OR Apache-2.0 | 2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1
+pem-rfc7468 v1.0.0 | Apache-2.0 OR MIT | a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9
+percent-encoding v2.3.2 | MIT OR Apache-2.0 | 9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220
+pharos v0.5.3 | Unlicense | e9567389417feee6ce15dd6527a8a1ecac205ef62c2932bcf3d9f6fc5b78b414
+pico-args v0.5.0 | MIT | 5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315
+pin-project v1.2.0 | Apache-2.0 OR MIT | a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9
+pin-project-lite v0.2.19 | Apache-2.0 OR MIT | f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe
+pkcs1 v0.8.0 | Apache-2.0 OR MIT | 6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650
+pkcs8 v0.11.0 | Apache-2.0 OR MIT | 451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7
+png v0.17.16 | MIT OR Apache-2.0 | 82151a2fc869e011c153adc57cf2789ccb8d9906ce52c0b39a6b5697749d7526
+png v0.18.1 | MIT OR Apache-2.0 | 60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61
+pollster v0.2.5 | Apache-2.0/MIT | 5da3b0203fd7ee5720aa0b5e790b591aa5d3f41c3ed2c34a3a393382198af2f7
+pollster v0.4.0 | Apache-2.0/MIT | 2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3
+poly1305 v0.9.1 | Apache-2.0 OR MIT | 6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c
+polycool v0.4.0 | MIT OR Apache-2.0 | 50596ddc09eb5ad5f75cacd40209568e66df71baf86e1499a0e99c4cff12a5a6
+polyval v0.7.3 | Apache-2.0 OR MIT | f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd
+portable-atomic v1.15.0 | Apache-2.0 OR MIT | 05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85
+positioned-io v0.3.5 | MIT | d4ec4b80060f033312b99b6874025d9503d2af87aef2dd4c516e253fbfcdada7
+postage v0.5.0 | MIT | af3fb618632874fb76937c2361a7f22afd393c982a2165595407edc75b06d3c1
+postcard v1.2.0 | MIT OR Apache-2.0 | 5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca
+potential_utf v0.1.6 | Unicode-3.0 | d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661
+powerfmt v0.2.1 | MIT OR Apache-2.0 | 4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958
+ppv-lite86 v0.2.21 | MIT OR Apache-2.0 | 85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9
+primefield v0.14.0 | Apache-2.0 OR MIT | c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4
+primeorder v0.14.0 | Apache-2.0 OR MIT | 5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06
+profiling v1.0.18 | MIT OR Apache-2.0 | 3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5
+pxfm v0.2.2 | BSD-3-Clause OR Apache-2.0 | 9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f
+qoi v0.4.1 | MIT/Apache-2.0 | 7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001
+qrcode v0.15.0 | MIT OR Apache-2.0 | ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d
+quick-error v2.0.1 | MIT/Apache-2.0 | a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3
+quick-xml v0.42.0 | MIT | 41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b
+rand v0.10.5 | MIT OR Apache-2.0 | c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7
+rand v0.9.5 | MIT OR Apache-2.0 | b9ef1d0d795eb7d84685bca4f72f3649f064e6641543d3a8c415898726a57b41
+rand_chacha v0.9.0 | MIT OR Apache-2.0 | d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb
+rand_core v0.10.1 | MIT OR Apache-2.0 | 63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69
+rand_core v0.9.5 | MIT OR Apache-2.0 | 76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c
+rand_pcg v0.10.3 | MIT OR Apache-2.0 | eb95882a1e14462c69aea9984bb261293ccfe6022ef8de0eda18bd5afb0052df
+range-collections v0.4.6 | MIT OR Apache-2.0 | 861706ea9c4aded7584c5cd1d241cec2ea7f5f50999f236c22b65409a1f1a0d0
+rangemap v1.9.0 | MIT/Apache-2.0 | f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08
+raw-window-handle v0.6.2 | MIT OR Apache-2.0 OR Zlib | 20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539
+rayon v1.12.0 | MIT OR Apache-2.0 | fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d
+rayon-core v1.13.0 | MIT OR Apache-2.0 | 22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91
+read-fonts v0.37.0 | MIT OR Apache-2.0 | 7b634fabf032fab15307ffd272149b622260f55974d9fad689292a5d33df02e5
+read-fonts v0.41.0 | MIT OR Apache-2.0 | 046a7d674daf459825b32f5062056d6882db0d2f5a479fbd76ccfc870ac18709
+ref-cast v1.0.27 | MIT OR Apache-2.0 | 7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3
+regex v1.13.2 | MIT OR Apache-2.0 | 9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857
+regex-automata v0.4.19 | MIT OR Apache-2.0 | 41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158
+regex-syntax v0.8.12 | MIT OR Apache-2.0 | d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6
+reqwest v0.13.5 | MIT OR Apache-2.0 | 16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029
+resvg v0.46.0 | Apache-2.0 OR MIT | b563218631706d614e23059436526d005b50ab5f2d506b55a17eb65c5eb83419
+rfc6979 v0.6.0 | Apache-2.0 OR MIT | b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b
+rgb v0.8.53 | MIT | 47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4
+ring v0.17.14 | Apache-2.0 AND ISC | a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7
+roxmltree v0.21.3 | MIT OR Apache-2.0 | 4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a
+rqrr v0.11.0 | (MIT OR Apache-2.0) AND ISC | 8d084c50c5cfa397a081850da329566c8667b0b6c4e81da16abff1fef27de93b
+rsa v0.10.0 | MIT OR Apache-2.0 | 23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699
+rustc-demangle v0.1.28 | MIT/Apache-2.0 | b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb
+rustc-hash v1.1.0 | Apache-2.0/MIT | 08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2
+rustc-hash v2.1.4 | Apache-2.0 OR MIT | ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336
+rusticata-macros v4.1.0 | MIT/Apache-2.0 | faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632
+rustls v0.23.49 | Apache-2.0 OR ISC OR MIT | 4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f
+rustls-pki-types v1.16.0 | MIT OR Apache-2.0 | 102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb
+rustls-provider-rustcrypto-pq v0.1.1 | MIT OR Apache-2.0 | vendor/rustls-provider-rustcrypto-pq
+rustls-webpki v0.103.17 | ISC | e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5
+rustybuzz v0.20.1 | MIT | fd3c7c96f8a08ee34eff8857b11b49b07d71d1c3f4e88f8a88d4c9e9f90b1702
+ryu v1.0.23 | Apache-2.0 OR BSL-1.0 | 9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f
+schemars v1.2.3 | MIT | ab508826f74a77ca9d5aba6ff19b522583ee3eaf28a19384ff3d0e5835fadf6e
+scopeguard v1.2.0 | MIT OR Apache-2.0 | 94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49
+seahash v4.1.0 | MIT | 1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b
+sec1 v0.8.1 | Apache-2.0 OR MIT | d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d
+seize v0.5.1 | MIT | 5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521
+self_cell v1.3.0 | Apache-2.0 OR GPL-2.0-only | 2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813
+send_wrapper v0.6.0 | MIT/Apache-2.0 | cd0b0ec5f1c1ca621c432a25813d8d60c88abe6d3e08a3eb9cf37d97a0fe3d73
+serde v1.0.230 | MIT OR Apache-2.0 | 8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9
+serde_bytes v0.11.19 | MIT OR Apache-2.0 | a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8
+serde_core v1.0.230 | MIT OR Apache-2.0 | 10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28
+serde_fmt v1.1.0 | Apache-2.0 OR MIT | 6e497af288b3b95d067a23a4f749f2861121ffcb2f6d8379310dcda040c345ed
+serde_json v1.0.157 | MIT OR Apache-2.0 | debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc
+serde_urlencoded v0.7.1 | MIT/Apache-2.0 | d3491c14715ca2294c4d6a88f15e84739788c1d030eed8c110436aafdaa2f3fd
+serdect v0.4.3 | Apache-2.0 OR MIT | 66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e
+sha1_smol v1.0.1 | BSD-3-Clause | bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d
+sha2 v0.10.9 | MIT OR Apache-2.0 | a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283
+sha2 v0.11.3 | MIT OR Apache-2.0 | 820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c
+sha3 v0.12.0 | MIT OR Apache-2.0 | bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759
+shake v0.1.0 | MIT OR Apache-2.0 | 09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a
+sharded-slab v0.1.7 | MIT | f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6
+signature v3.0.0 | Apache-2.0 OR MIT | 28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5
+simd-adler32 v0.3.10 | MIT | 3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea
+simdutf8 v0.1.5 | MIT OR Apache-2.0 | e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e
+simple-dns v0.13.1 | MIT | 8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7
+simplecss v0.2.2 | Apache-2.0 OR MIT | 7a9c6883ca9c3c7c90e888de77b7a5c849c779d25d74a1269b0218b14e8b136c
+siphasher v1.0.5 | MIT OR Apache-2.0 | 54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e
+skrifa v0.40.0 | MIT OR Apache-2.0 | 7fbdfe3d2475fbd7ddd1f3e5cf8288a30eb3e5f95832829570cd88115a7434ac
+skrifa v0.44.0 | MIT OR Apache-2.0 | 819ab7d62b1d3e72d9d9dea5650bac30424f9111364bb94928dbf5ecad1baa68
+slab v0.4.12 | MIT | 0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5
+slotmap v1.1.1 | Zlib | bdd58c3c93c3d278ca835519292445cb4b0d4dc59ccfdf7ceadaab3f8aeb4038
+smallvec v1.16.6 | MIT OR Apache-2.0 | 3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59
+smol_str v0.3.7 | MIT OR Apache-2.0 | eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10
+spin v0.10.1 | MIT | 023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3
+spin v0.9.9 | MIT | 3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e
+spki v0.8.1 | Apache-2.0 OR MIT | 7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9
+sponge-cursor v0.1.0 | MIT OR Apache-2.0 | 3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620
+stable_deref_trait v1.2.1 | MIT OR Apache-2.0 | 6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596
+static_assertions v1.1.0 | MIT OR Apache-2.0 | a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f
+strict-num v0.1.1 | MIT | 6637bab7722d379c8b41ba849228d680cc12d0a45ba1fa2b48f2a30577a06731
+strum v0.28.0 | MIT | 9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd
+subtle v2.6.1 | BSD-3-Clause | 13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292
+svg_fmt v0.4.5 | MIT/Apache-2.0 | 0193cc4331cfd2f3d2011ef287590868599a2f33c3e69bc22c1a3d3acf9e02fb
+svgtypes v0.16.2 | Apache-2.0 OR MIT | 9f12b12995e3638c70618c1facb1ce65302f6a6f706b675f07c58a5d7391120e
+swash v0.2.10 | Apache-2.0 OR MIT | 6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e
+sync_wrapper v1.0.3 | Apache-2.0 | 38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb
+sys-locale v0.3.2 | MIT OR Apache-2.0 | 8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4
+taffy v0.13.0 | MIT | c034e05f6ee85a12daa63863c2245797715075c70649947aa0da54f3f2ab1d0f
+thiserror v1.0.69 | MIT OR Apache-2.0 | b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52
+thiserror v2.0.21 | MIT OR Apache-2.0 | 09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e
+thread_local v1.1.10 | MIT OR Apache-2.0 | 1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070
+tiff v0.11.3 | MIT | b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52
+time v0.3.55 | MIT OR Apache-2.0 | cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134
+time-core v0.1.9 | MIT OR Apache-2.0 | 9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109
+tiny-skia v0.11.4 | BSD-3-Clause | 83d13394d44dae3207b52a326c0c85a8bf87f1541f23b0d143811088497b09ab
+tiny-skia-path v0.11.4 | BSD-3-Clause | 9c9e7fc0c2e86a30b117d0462aa261b72b7a99b7ebd7deb3a14ceda95c5bdc93
+tinystr v0.8.5 | Unicode-3.0 | abc840c238154d58f9e86b2792261edfde565a17696e1cda1a449de27979801a
+tinyvec v1.13.3 | Zlib OR Apache-2.0 OR MIT | fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee
+tokio v1.54.2 | MIT | f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312
+tokio-rustls v0.26.6 | MIT OR Apache-2.0 | c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db
+tokio-stream v0.1.19 | MIT | a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b
+tokio-util v0.7.20 | MIT | e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b
+tokio-websockets v0.13.4 | MIT | 9c0b2bf81da5942ea4a3754b29770ad29a37c37b87de363977814d1c8773cee8
+tracing v0.1.44 | MIT | 63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100
+tracing-core v0.1.37 | MIT | 35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f
+tracing-log v0.2.0 | MIT | ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3
+tracing-subscriber v0.3.23 | MIT | cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319
+try-lock v0.2.5 | MIT | e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b
+ttf-parser v0.25.1 | MIT OR Apache-2.0 | d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31
+typeid v1.0.3 | MIT OR Apache-2.0 | bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c
+typenum v1.20.1 | MIT OR Apache-2.0 | b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20
+unicode-bidi v0.3.18 | MIT OR Apache-2.0 | 5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5
+unicode-bidi-mirroring v0.4.0 | MIT/Apache-2.0 | 5dfa6e8c60bb66d49db113e0125ee8711b7647b5579dc7f5f19c42357ed039fe
+unicode-ccc v0.4.0 | MIT/Apache-2.0 | ce61d488bcdc9bc8b5d1772c404828b17fc481c0a582b5581e95fb233aef503e
+unicode-ident v1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563
+unicode-linebreak v0.1.5 | Apache-2.0 | 3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f
+unicode-properties v0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | 993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833
+unicode-script v0.5.9 | MIT OR Apache-2.0 | aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf
+unicode-segmentation v1.14.0 | MIT OR Apache-2.0 | 8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc
+unicode-vo v0.1.0 | MIT/Apache-2.0 | b1d386ff53b415b7fe27b50bb44679e2cc4660272694b7b6f3326d8480823a94
+unicode-width v0.2.3 | MIT OR Apache-2.0 | ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557
+universal-hash v0.6.1 | MIT OR Apache-2.0 | f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96
+untrusted v0.9.0 | ISC | 8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1
+url v2.5.9 | MIT OR Apache-2.0 | f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a
+usvg v0.46.0 | Apache-2.0 OR MIT | e419dff010bb12512b0ae9e3d2f318dfbdf0167fde7eb05465134d4e8756076f
+utf8_iter v1.1.0 | Apache-2.0 OR MIT | af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0
+utf_types v1.0.0 | Apache-2.0 OR MIT | 3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6
+uuid v1.29.3 | Apache-2.0 OR MIT | 3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64
+value-bag v1.14.1 | Apache-2.0 OR MIT | 2799ffb329a792ecfd902b71306c8a815a6ef1c0470fa9953a6aa4d4cecbe511
+value-bag-serde1 v1.14.1 | Apache-2.0 OR MIT | 0941feceafbe7a8f59ea1096d45b97002884a41306315ad797b3684b63a81d8c
+waker-fn v1.2.0 | Apache-2.0 OR MIT | 317211a0dc0ceedd78fb2ca9a44aed3d7b9b26f81870d485c07122b4350673b7
+want v0.3.2 | MIT | ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b
+wasm-bindgen v0.2.130 | MIT OR Apache-2.0 | a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c
+wasm-bindgen-futures v0.4.80 | MIT OR Apache-2.0 | 5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501
+wasm-bindgen-shared v0.2.130 | MIT OR Apache-2.0 | 3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e
+wasm-streams v0.5.0 | MIT OR Apache-2.0 | 9d1ec4f6517c9e11ae630e200b2b65d193279042e28edd4a2cda233e46670bbb
+wasm_thread v0.3.3 | Apache-2.0 OR MIT | b7516db7f32decdadb1c3b8deb1b7d78b9df7606c5cc2f6241737c2ab3a0258e
+web-sys v0.3.107 | MIT OR Apache-2.0 | d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88
+web-time v1.1.0 | MIT OR Apache-2.0 | 5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb
+webpki-roots v1.0.12 | CDLA-Permissive-2.0 | 7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297
+weezl v0.1.12 | MIT OR Apache-2.0 | a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88
+wgpu v27.0.1 | MIT OR Apache-2.0 | bfe68bac7cde125de7a731c3400723cadaaf1703795ad3f4805f187459cd7a77
+wgpu v29.0.4 | MIT OR Apache-2.0 | 76e8840e1ba2881d4cbb18d2147627a56af426ff064c0401eb0c8410c6325d07
+wgpu-core v27.0.3 | MIT OR Apache-2.0 | 27a75de515543b1897b26119f93731b385a19aea165a1ec5f0e3acecc229cae7
+wgpu-core v29.0.4 | MIT OR Apache-2.0 | 2f519832254e56965a9940c4af57dcb75f702b6f6fa4a0b172f685395843a4d7
+wgpu-core-deps-wasm v27.0.0 | MIT OR Apache-2.0 | 9b1027dcf3b027a877e44819df7ceb0e2e98578830f8cd34cd6c3c7c2a7a50b7
+wgpu-core-deps-wasm v29.0.4 | MIT OR Apache-2.0 | af1fb1798be2a912497d4c224f72d39bb0cb34af50e8bcc29865bc339c943059
+wgpu-hal v27.0.4 | MIT OR Apache-2.0 | 5b21cb61c57ee198bc4aff71aeadff4cbb80b927beb912506af9c780d64313ce
+wgpu-hal v29.0.4 | MIT OR Apache-2.0 | 97ace1c17727311c22a46e4e3faf56ea6de81af99dcc839bdfb54857b94d448d
+wgpu-naga-bridge v29.0.4 | MIT OR Apache-2.0 | 95226013f547544b223281cd16a4fb549aa9dcb562adbda0faae4c73ffbbc161
+wgpu-types v27.0.1 | MIT OR Apache-2.0 | afdcf84c395990db737f2dd91628706cb31e86d72e53482320d368e52b5da5eb
+wgpu-types v29.0.4 | MIT OR Apache-2.0 | 84bf84cd9ca8ca45e2b223a3868f1adf9bfc0c66aeac212e76ee7e40fdadf8f5
+wnaf v0.14.1 | Apache-2.0 OR MIT | 795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa
+writeable v0.6.4 | Unicode-3.0 | 3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc
+ws_stream_wasm v0.7.5 | Unlicense | 6c173014acad22e83f16403ee360115b38846fe754e735c5d9d3803fe70c6abc
+x25519-dalek v3.0.0 | BSD-3-Clause | e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6
+x509-parser v0.18.1 | MIT OR Apache-2.0 | d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202
+xmlwriter v0.1.0 | MIT | ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9
+yasna v0.6.0 | MIT OR Apache-2.0 | b5f6765e852b9b4dc8e2a76843e4d64d1cea8e79bcde0b6901aea8e7c7f08282
+yazi v0.2.2 | Apache-2.0 OR MIT | ac366ea532fa8ee6a992cec9dea525b1dc284e69702f36c2ab5fbebadc81ec86
+yoke v0.8.4 | Unicode-3.0 | 417ef3fcf6c300b7dbd25c85531a746931c02ad536f3cf4786ed1e88223340b3
+zeno v0.3.3 | Apache-2.0 OR MIT | 6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524
+zerocopy v0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a
+zerofrom v0.1.8 | Unicode-3.0 | 0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272
+zeroize v1.9.2 | Apache-2.0 OR MIT | 85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa
+zerotrie v0.2.5 | Unicode-3.0 | 4ea269c3bd32f0a32c321907a2ae912ba6f4649bb0fc764a15627e99a7095a3f
+zerovec v0.11.9 | Unicode-3.0 | f58a2799cfe9a1670c7ea8edbd52ef8edb93cb37a7f83bf31ba9e35d9dae6a40
+zmij v1.0.23 | MIT | 29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b
+zune-core v0.5.4 | MIT OR Apache-2.0 OR Zlib | c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18
+zune-inflate v0.2.54 | MIT OR Apache-2.0 OR Zlib | 73ab332fe2f6680068f3582b16a24f90ad7096d5d39b974d1c0aff0125116f02
+zune-jpeg v0.5.15 | MIT OR Apache-2.0 OR Zlib | 27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296
+
+Site inputs and notices | SHA-256
+Room attribution | 0502e12c5da8625da0bb3d91c2288e37f0aa731064c5a23f7032984a856b7bf9
+LICENSE | 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
+apps/bluefin-gpui/assets/inter/OFL.txt | 5dd548d31a85f756e01d63e00d7faf1e324103ed3e9102fcbbabf2cc2db6dd39
+apps/bluefin-gpui/assets/inter/Web-OFL.txt | 3b0a5fca3d17942cde889069889dedbbbd075e9b599968c82a95f4d944e9b345
+apps/bluefin-gpui/assets/lora/OFL.txt | 6d6bc7bbb828514925dabcaf89e4771398d12c60dd1cb2bbb90eea129535d0f4
+apps/bluefin-gpui/assets/wada/LICENSE.txt | 7ff04ef1614fff31617dd89cf575949ec55652719b518b70f96e04cefe9b998e
+apps/bluefin-gpui/src/games/collection/ARCHIVE-LICENSE.md | 173ba52660a2140d8787ad0638308d0ca486eae08013523ea8c15e75b0dd791e
+apps/bluefin-gpui/src/games/collection/PROVENANCE.json | 5c0d3e5b6283244f15ca2ccc5b07ae902ea2b1e476973883c81523237ca47745
+apps/bluefin-gpui/src/games/collection/roms.rs | fa3a833059cc617465003bda338e4c90aec7dcada1a6b0bf371e7ace026637b0
+apps/bluefin-gpui/src/games/collection/source/caveexplorer/caveexplorer.8o | 069b158184ff2deb76362a013274499801a4eeb253363a14ab67baa3ca6d2c33
+apps/bluefin-gpui/src/games/collection/source/danm8ku/danm8ku.8o | 13b389cd734aae3866193911f59dda10063068cd9dd2df1a768da05a6f3c79aa
+apps/bluefin-gpui/src/games/collection/source/flightrunner/flightrunner.8o | 2ef536c02807d1d50c35f4e51dfec41da8de331a5c6bb806f6c2cf5cbf7d8691
+apps/bluefin-gpui/src/games/collection/source/glitchGhost/glitchGhost.8o | 844b4b631b302765f1c928b84045595e42049d387850b78a4ec51be1a88346b9
+apps/bluefin-gpui/src/games/collection/source/knumberknower/knumber_knower.8o | 585d758c7340f182e655b4605b06bb23843dde5386571c7a3ce53330c995fb67
+apps/bluefin-gpui/src/games/collection/source/masquer8/masquer8.8o | ad2884c5f1d5e48ac0f91e6879c7be104169f4534a312469d906c3b0ae469bfa
+apps/bluefin-gpui/src/games/collection/source/tank/tank.8o | 42d4e3572372a969b23ca841a241d99b442493b8f37ce1c06644f3d6be2de709
+apps/bluefin-gpui/vendor/hls/hls.min.js | cfc70cc9e9fc63d071919e087670abc760c8fd1bc889b88588026e4d22193bbe
+apps/bluefin-universal/assets/legal/font-notices.txt | a79823e4e39b330d2c83eea2e8ce16dc1527e5ab483b86bb07b68d7fc9587ac4
+apps/bluefin-universal/vendor/hls.LICENSE | ca8773cf798c7ed997d4dd7c8e23c348699f8d5b7462636694cc14de6cda12db
+apps/bluefin-universal/vendor/mediabunny.LICENSE | 3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04
+apps/bluefin-universal/vendor/mediabunny.min.mjs | e3792bdb58f6ea8de3d74a30b380057661a7621447a54df21090a0b3c8da8d8b

@@ -400,7 +400,7 @@ impl PeerAudioStream {
             let bytes = reader
                 .as_mut()
                 .ok_or("Shared song stopped.")?
-                .read(offset, count)
+                .read_payload(offset, count)
                 .await
                 .map_err(|_| "The song owner stopped sharing or disconnected.")?;
             if stream.closed.get() || stream.session.closed.get() {

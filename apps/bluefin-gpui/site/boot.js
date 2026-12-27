@@ -5,9 +5,10 @@ import { openProfile, profileState, profileChanged, readBackup } from './vault.j
 import { startStream, stopStream, streamOptions, watchDecoder } from './streams.js'
 
 import { controls } from './playback.js'
-import { videoSettings, watchVideo, preferredStreams } from './video-settings.js'
+import { videoSettings, watchVideo, preferredStreams, trackPreferences } from './video-settings.js'
 globalThis.bluefinVideoSettings = videoSettings
 globalThis.bluefinPreferredStreams = preferredStreams
+globalThis.bluefinTrackPreferences = trackPreferences
 globalThis.bluefinWatchVideo = watchVideo
 import { libraryCards } from './library-cards.js'
 import { libraryPlayer, libraryText } from './library-player.js'
@@ -128,7 +129,7 @@ function ready() {
 const meter = document.querySelector('#load-progress')
 const restart = document.querySelector('#restart')
 const gate = document.querySelector('#gate')
-const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DIGEST', raw:'MODULE_RAW', parts:MODULE_PARTS, patches:MODULE_PATCHES}
+const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DIGEST', raw:'MODULE_RAW', parts:MODULE_PARTS, patches:MODULE_PATCHES, encoded:MODULE_ENCODED}
 let reload = false
 let closing = false
 
@@ -171,7 +172,7 @@ async function start(retry) {
     const library = waitingAt === undefined ? undefined : homeProgress
     const text = library?.total ? 'Loading your library' : waitingAt !== undefined ? 'Connecting to your library' :
       transfer ? transfer.attempt && !transfer.bytes ? 'Reconnecting…' :
-      transfer.total === manifest.size ? 'Downloading the player' : 'Updating the player' :
+      transfer.decoded ? 'Preparing the player' : transfer.total === manifest.size ? 'Downloading the player' : 'Updating the player' :
       phase === 'graphics' ? 'Opening your library' :
       phase === 'compile' ? 'Preparing the player' : 'Checking this device'
     if (hint.textContent !== text) hint.textContent = text

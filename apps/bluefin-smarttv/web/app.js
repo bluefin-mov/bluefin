@@ -642,6 +642,7 @@
       // Paused video owns the same idle surface. Reading a track list gets
       // a longer deadline, then returns focus to the player in one step.
       var tracks = node('tracklist');
+      if (tracks.firstChild && tracks.querySelector('input[data-jump-editor]')) return;
       if (tracks.contains(document.activeElement)) node('now').focus();
       tracks.textContent = '';
       setControlsVisible(false);
@@ -1138,7 +1139,73 @@
   node('resumeAccount').onclick=function(){guard(async function(){await acceptAccount(await accountClient.resume());});};
   node('discardAccount').onclick=function(){guard(async function(){await accountClient.discard();challenge=null;node('deviceChallenge').hidden=true;message('Saved connection retired.');});};
   document.querySelectorAll('[data-view]').forEach(function(node){node.onclick=function(){guard(function(){return show(node.dataset.view);});};});
-  document.getElementById('pause').onclick=function(){stopVoice(singView);guard(function(){return output().pause();});};document.getElementById('stop').onclick=function(){guard(stop);};document.getElementById('rewind').onclick=function(){guard(function(){seek(-10);});};document.getElementById('forward').onclick=function(){guard(function(){seek(10);});};document.getElementById('next').onclick=function(){guard(function(){return step('next');});};document.getElementById('previous').onclick=function(){guard(function(){return step('previous');});};document.getElementById('tracks').onclick=function(){guard(tracks);};node('upNext').onclick=function(){showPublicQueue();};
+  document.getElementById('pause').onclick=function(){stopVoice(singView);guard(function(){return output().pause();});};document.getElementById('stop').onclick=function(){guard(stop);};
+  // Long presses consume their release. Keep the timer and the active
+  // editor bound to the playback that accepted the original input.
+  var jumpSeconds={back:10,forward:10};
+  function jumpKey(side){return 'bluefin.playback.jump-'+side+'-seconds';}
+  function seconds(text){
+    var n=Number(text);
+    return /^\d+$/.test(text)&&Number.isSafeInteger(n)&&n>0&&n<=4294967295?n:null;
+  }
+  function bindJump(id,side){
+    var control=node(id),label=side==='back'?'Back':'Forward',hold=null,suppress=false;
+    function update(){control.textContent=label+' '+jumpSeconds[side]+'s';}
+    try{jumpSeconds[side]=seconds(localStorage.getItem(jumpKey(side)))||10;}catch(_){}
+    update();
+    control.title='Hold to change jump duration';
+    function cancel(){clearTimeout(hold);hold=null;}
+    function edit(){
+      var host=node('tracklist'),input=el('input'),notice=el('p','');
+      closeSing();host.textContent='';
+      input.type='text';input.inputMode='numeric';input.maxLength=10;
+      input.value=String(jumpSeconds[side]);
+      input.setAttribute('aria-label',label+' in seconds');
+      input.dataset.jumpEditor=side;
+      function close(){host.textContent='';control.focus();showPlaybackControls();}
+      function save(){
+        var n=seconds(input.value);
+        if(!n){notice.textContent='Enter a positive whole number of seconds.';input.focus();return;}
+        try{localStorage.setItem(jumpKey(side),String(n));}
+        catch(_){notice.textContent='Could not save this preference.';return;}
+        jumpSeconds[side]=n;update();close();
+      }
+      input.onkeydown=function(event){
+        if(event.key==='Enter'||event.keyCode===13){event.preventDefault();event.stopPropagation();if(!event.repeat)save();}
+      };
+      host.appendChild(el('h2','Jump '+side+' (seconds)'));host.appendChild(input);
+      host.appendChild(button('Save',save,true));host.appendChild(button('Cancel',close));host.appendChild(notice);
+      showPlaybackControls();input.focus();input.select();
+    }
+    function begin(){
+      if(!controlsVisible||control.disabled)return;
+      var generation=playbackGeneration;
+      cancel();suppress=false;
+      hold=setTimeout(function(){
+        hold=null;suppress=true;
+        if(generation===playbackGeneration&&controlsVisible&&(lease||publicPlaying))edit();
+      },550);
+    }
+    control.onpointerdown=function(e){if(e.button===0)begin();};
+    control.onpointercancel=control.onpointerup=control.onpointerleave=control.onblur=cancel;
+    control.oncontextmenu=function(e){e.preventDefault();};
+    control.onkeydown=function(e){
+      if(!controlsVisible||!(e.key==='Enter'||e.keyCode===13||e.key===' '))return;
+      e.preventDefault();if(!e.repeat)begin();
+    };
+    control.onkeyup=function(e){
+      if(hold!==null&&(e.key==='Enter'||e.keyCode===13||e.key===' ')){
+        e.preventDefault();cancel();control.click();
+      }
+    };
+    control.onclick=function(){
+      if(suppress){suppress=false;return;}
+      guard(function(){return seek(side==='back'?-jumpSeconds.back:jumpSeconds.forward);});
+    };
+  }
+  bindJump('rewind','back');
+  bindJump('forward','forward');
+  document.getElementById('next').onclick=function(){guard(function(){return step('next');});};document.getElementById('previous').onclick=function(){guard(function(){return step('previous');});};document.getElementById('tracks').onclick=function(){guard(tracks);};node('upNext').onclick=function(){showPublicQueue();};
   async function signOut(){
     stopGuideClock();const cleanup=stop(),retirement=accountClient.logout();
     if(catalogController)catalogController.abort();epoch++;token='';user='';leaseAvailable=false;searchState=null;searchFacets=null;homeHistory=null;
@@ -1186,7 +1253,7 @@
       if(event.target.tagName==='INPUT'&&(key==='ArrowLeft'||key==='ArrowRight'))return;
       event.preventDefault();
       move(key);
-    }else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();if(key!=='MediaPlay')stopVoice(singView);guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-10);}else if(key==='MediaFastForward'){seek(10);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
+    }else if(key==='MediaPlayPause'||key==='MediaPlay'||key==='MediaPause'){event.preventDefault();if(key!=='MediaPlay')stopVoice(singView);guard(function(){return output().pause(key==='MediaPlay'?false:key==='MediaPause'?true:undefined);});}else if(key==='MediaStop'){guard(stop);}else if(key==='MediaRewind'){seek(-jumpSeconds.back);}else if(key==='MediaFastForward'){seek(jumpSeconds.forward);}else if(key==='MediaTrackNext'){guard(function(){return step('next');});}else if(key==='MediaTrackPrevious'){guard(function(){return step('previous');});}});
   document.addEventListener('visibilitychange',function(){if(document.hidden){if(deviceLinks)deviceLinks.suspend().catch(showError);if(publicSurface)publicSurface.cancel();resetPlaybackControls();guard(stop);guard(suspendAccount);token='';user='';requestControllers.forEach(function(c){c.abort();});}else if(!pageExited){accountLifecycle++;if(deviceLinks)deviceLinks.resume().catch(showError);guard(function(){return resumeAccount();});if(publicSurface&&publicView)guard(function(){return publicSurface.render();});if(token){if(guideClock)guideClock.update();message('Playback stopped while Bluefin was in the background. Select Play to resume.');}}});
   window.addEventListener('bluefin-library-progress',function(event){
     if(!pageExited)connectionProgress(event.detail?.message);

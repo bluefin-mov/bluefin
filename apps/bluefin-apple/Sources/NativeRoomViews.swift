@@ -100,6 +100,26 @@ import UIKit
     @ObservedObject var playback: PlaybackController
     @ObservedObject private var rooms = NativeIntegrations.shared.rooms
     @State private var options = false
+    @AppStorage(PlayerJumpDirection.backwardKey) private var jumpBackward = "10"
+    @AppStorage(PlayerJumpDirection.forwardKey) private var jumpForward = "10"
+    @State private var editingJump: PlayerJumpDirection?
+    @State private var jumpDraft = ""
+
+    private var jumpUnit: CGFloat {
+        #if os(tvOS)
+        78
+        #else
+        44
+        #endif
+    }
+    private var jumpDuration: Double {
+        let seconds = playback.item.RunTimeTicks.map { Double($0) / 1e7 } ?? playback.player.currentItem?.duration.seconds ?? 0
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+    private func editJump(_ direction: PlayerJumpDirection) {
+        jumpDraft = PlayerJumpDuration.normalized(direction == .backward ? jumpBackward : jumpForward) ?? "10"
+        editingJump = direction
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -112,25 +132,36 @@ import UIKit
                 Button("Leave room") { Task { await rooms.leave() } }
                     .accessibilityHint("Stops this player and returns to bluefin.")
             }
-            HStack(spacing: 18) {
-                Button { playback.seek(seconds: max(0, playback.lyricPositionSeconds - 15)) } label: {
-                    Label("Back 15 seconds", systemImage: "gobackward.15")
-                }
+            HStack(spacing: 0) {
+                Button { playback.previousTrack() } label: {
+                    Label("Skip back", systemImage: "backward.end.fill").frame(width: jumpUnit, height: jumpUnit)
+                }.disabled(playback.onPrevious == nil)
+                PlayerJumpButton(tap: {
+                    playback.seek(seconds: min(jumpDuration, max(0, playback.lyricPositionSeconds - PlayerJumpDuration.seconds(jumpBackward))))
+                }, edit: { editJump(.backward) }) {
+                    Image(systemName: "gobackward").overlay(Text(jumpBackward).font(.system(size: 9, weight: .bold)))
+                        .frame(width: jumpUnit, height: jumpUnit).accessibilityLabel("Jump back " + jumpBackward + " seconds")
+                }.disabled(jumpDuration <= 0)
                 Button {
                     Task { await rooms.control(rooms.timeline?.state == .playing ? .pause : .resume) }
                 } label: {
                     Label(rooms.timeline?.state == .playing ? "Pause" : "Play",
-                          systemImage: rooms.timeline?.state == .playing ? "pause.fill" : "play.fill")
+                          systemImage: rooms.timeline?.state == .playing ? "pause.fill" : "play.fill").frame(width: jumpUnit, height: jumpUnit)
                 }
-                Button { playback.seek(seconds: playback.lyricPositionSeconds + 15) } label: {
-                    Label("Forward 15 seconds", systemImage: "goforward.15")
-                }
-                Button { options = true } label: { Label("Video options", systemImage: "slider.horizontal.3") }
+                PlayerJumpButton(tap: {
+                    playback.seek(seconds: min(jumpDuration, max(0, playback.lyricPositionSeconds + PlayerJumpDuration.seconds(jumpForward))))
+                }, edit: { editJump(.forward) }) {
+                    Image(systemName: "goforward").overlay(Text(jumpForward).font(.system(size: 9, weight: .bold)))
+                        .frame(width: jumpUnit, height: jumpUnit).accessibilityLabel("Jump forward " + jumpForward + " seconds")
+                }.disabled(jumpDuration <= 0)
+                Button { playback.nextTrack() } label: {
+                    Label("Skip forward", systemImage: "forward.end.fill").frame(width: jumpUnit, height: jumpUnit)
+                }.disabled(playback.onNext == nil)
             }
-            .disabled(rooms.working || !rooms.joined)
-            #if !os(tvOS)
+            .buttonStyle(.plain)
             .labelStyle(.iconOnly)
-            #endif
+            .disabled(rooms.working || !rooms.joined)
+            Button { options = true } label: { Label("Video options", systemImage: "slider.horizontal.3") }
             if let segment = playback.activeSkipSegment, let kind = segment.kind {
                 Button(kind.title) { playback.skip(segment) }.disabled(rooms.working)
             }
@@ -141,6 +172,7 @@ import UIKit
         .buttonStyle(.bordered).tint(BluefinStyle.brand)
         .padding(16).modifier(BluefinPlayerGlass(cornerRadius: 16))
         .padding()
+        .modifier(PlayerJumpEditor(direction: $editingJump, draft: $jumpDraft, backward: $jumpBackward, forward: $jumpForward))
         .sheet(isPresented: $options) {
             BluefinNavigation {
                 if let store = rooms.assistanceStore(for: playback) {

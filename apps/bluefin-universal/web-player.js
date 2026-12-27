@@ -1,9 +1,11 @@
 // Platform binding only. PlaybackInfo, reporting and queue policy live in Rust.
+export function videoTrackPreferences() { return globalThis.bluefinTrackPreferences?.() || '' }
 export function preferredVideoStreams(descriptor) {
   return globalThis.bluefinPreferredStreams?.(descriptor) || ''
 }
 // Runtime probes only. A decoder accepting an E-AC-3 file is not evidence
 // of an Atmos receiver. Keep the original mix on the native audio element.
+const decoderProbes = new WeakMap()
 export async function browserPlaybackCapabilities() {
   const video = media()
   const connection = navigator.connection
@@ -19,6 +21,18 @@ export async function browserPlaybackCapabilities() {
   const direct = !globalThis.bluefinStreamOptions || video.hasAttribute('data-bluefin-direct')
   const hdr = direct && (globalThis.matchMedia?.('(video-dynamic-range: high)')?.matches ||
     globalThis.matchMedia?.('(dynamic-range: high)')?.matches)
+  // Reuse capability work across track switches. Read connection cost and
+  // the current display again for each negotiation, even on a warm decoder.
+  const cached = decoderProbes.get(video)
+  const api = navigator.mediaCapabilities.decodingInfo
+  if (cached && cached.api === api && cached.hdr === hdr && Date.now() < cached.expires)
+    return JSON.stringify({...capabilities, ...await cached.result})
+  const result = probeDecoder(video,hdr)
+  decoderProbes.set(video,{api,hdr,result,expires:Date.now()+30000})
+  return JSON.stringify({...capabilities, ...await result})
+}
+async function probeDecoder(video,hdr) {
+  const capabilities = {}
   const probes = []
   function probe(key, codec, transferFunction) {
     const contentType = 'video/mp4; codecs="' + codec + '"'
@@ -48,7 +62,7 @@ export async function browserPlaybackCapabilities() {
   let timeout
   await Promise.race([Promise.all(probes), new Promise(done => { timeout = setTimeout(done, 250) })])
   clearTimeout(timeout)
-  return JSON.stringify(capabilities)
+  return Object.freeze({...capabilities})
 }
 let current = null;
 let revision = 0, transition = Promise.resolve();
@@ -150,7 +164,7 @@ export function stopMedia(owner) {
   if(old)retirements.set(old.owner,result);
   return result;
 }
-export function startMedia(base,authorization,serialized,fixture,meshHandle) {
+export function startMedia(base,authorization,serialized,fixture,meshHandle,routeBudget) {
   const retirement=stopMedia(),mine=revision,expectedOwner=media().__bluefinOutputOwner;
   return sequential(async()=>{
     let registration=false,retired=false,state=null;
@@ -222,11 +236,15 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
         const startPosition = plan.live ? -1 : bookmark;
         const options = {...globalThis.bluefinStreamOptions?.(video)};
         if (meshHandle && !plan.live) {
-          // navigator.connection measures the LAN, not the path to this
-          // library. Start on a small segment, then use hls.js throughput
-          // samples to choose subsequent levels. Never pin manual quality.
-          options.startLevel = 0;
-          options.abrEwmaDefaultEstimate = 200000;
+          // The route budget comes only from recent payload on this peer.
+          // A cold route or data-saver still starts on the smallest fragment.
+          if (Number.isSafeInteger(routeBudget) && routeBudget >= 135000 && routeBudget <= 40000000) {
+            const device = options.abrEwmaDefaultEstimate;
+            options.abrEwmaDefaultEstimate = device > 0 ? Math.min(routeBudget, device) : routeBudget;
+          } else {
+            options.startLevel = 0;
+            options.abrEwmaDefaultEstimate = 200000;
+          }
         }
         // The bundled hls.js worker owns packet demux/transmux. Keeping that
         // work off the page leaves room rendering and touch input responsive.

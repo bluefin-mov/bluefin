@@ -41,7 +41,7 @@ impl EntityInputHandler for Bluefin {
             self.query[..r.start].encode_utf16().count()
                 ..self.query[..r.end].encode_utf16().count(),
         );
-        if self.shelf == super::Shelf::Settings && self.settings.secret() {
+        if matches!(self.shelf, super::Shelf::Settings | super::Shelf::Remote) && self.settings.secret() {
             Some("•".repeat(self.query[r].encode_utf16().count()))
         } else {
             Some(self.query[r].into())
@@ -78,7 +78,7 @@ impl EntityInputHandler for Bluefin {
             .or(self.marked.take())
             .unwrap_or_else(|| self.text_selection.clone());
         let r = bytes(&self.query, range.clone());
-        let limit = if self.shelf == super::Shelf::Settings && self.settings.entering_code() {
+        let limit = if matches!(self.shelf, super::Shelf::Settings | super::Shelf::Remote) && self.settings.entering_code() {
             3072
         } else if self.shelf == super::Shelf::Guide {
             256
@@ -96,7 +96,7 @@ impl EntityInputHandler for Bluefin {
         self.query.replace_range(r, &text);
         let cursor = range.start + text.encode_utf16().count();
         self.text_selection = cursor..cursor;
-        if self.shelf != super::Shelf::Settings {
+        if !matches!(self.shelf, super::Shelf::Settings | super::Shelf::Remote) {
             self.selected = 0;
             if self.shelf == super::Shelf::Guide {
                 self.guide.scroll = gpui::ScrollHandle::new();

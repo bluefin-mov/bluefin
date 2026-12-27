@@ -12,6 +12,9 @@ pub(crate) mod artwork;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "desktop_sing.rs"]
 mod desktop_sing;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "desktop_remote.rs"]
+mod desktop_remote;
 #[path = "font_licenses.rs"]
 mod font_licenses;
 #[path = "desktop_navigation.rs"]
@@ -134,6 +137,16 @@ enum PendingPublic {
     Library(Item, Selection, Option<usize>, u64),
 }
 pub struct Bluefin {
+    #[cfg(not(target_arch = "wasm32"))]
+    jump_seconds: [u64; 2],
+    #[cfg(not(target_arch = "wasm32"))]
+    jump_hold: Option<(usize, std::time::Instant)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    jump_edit: Option<(usize, String)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    jump_suppress: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    jump_error: String,
     styled: bool,
     #[cfg(not(target_arch = "wasm32"))]
     native_restore: bool,
@@ -154,6 +167,8 @@ pub struct Bluefin {
     brand_texture: Option<egui::TextureHandle>,
     #[cfg(not(target_arch = "wasm32"))]
     sing: desktop_sing::Panel,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote: Option<desktop_remote::View>,
     #[cfg(not(target_arch = "wasm32"))]
     device_links: crate::desktop_device_links_view::View,
     #[cfg(not(target_arch = "wasm32"))]
@@ -217,6 +232,16 @@ impl Default for Bluefin {
         Self {
             styled: false,
             #[cfg(not(target_arch = "wasm32"))]
+            jump_seconds: [preferences.as_ref().ok().and_then(|p|p.jump_back_seconds).filter(|n|*n>0).unwrap_or(10), preferences.as_ref().ok().and_then(|p|p.jump_forward_seconds).filter(|n|*n>0).unwrap_or(10)],
+            #[cfg(not(target_arch = "wasm32"))]
+            jump_hold: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            jump_edit: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            jump_suppress: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            jump_error: String::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             native_restore: false,
             #[cfg(not(target_arch = "wasm32"))]
             native_focused: false,
@@ -238,6 +263,8 @@ impl Default for Bluefin {
             brand_texture: None,
             #[cfg(not(target_arch = "wasm32"))]
             sing: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            remote: None,
             #[cfg(not(target_arch = "wasm32"))]
             device_links: crate::desktop_device_links_view::View::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -537,6 +564,11 @@ impl Bluefin {
                         self.open_section(menu.ctx(), dest);
                         menu.close();
                     }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if menu.button("Remote").clicked() {
+                    self.remote = Some(Default::default());
+                    menu.close();
                 }
                 if menu.button("Edit navigation").clicked() {
                     self.tab_draft = Some(order.clone());
@@ -1159,7 +1191,7 @@ impl Bluefin {
             && self
                 .retired
                 .iter()
-                .all(|service| service.snapshot().finished)
+                .all(|service| service.finished())
     }
     fn mesh_image_entry_ready(&self) -> bool {
         self.model.session.is_none()
@@ -1621,7 +1653,7 @@ impl Bluefin {
         self.public_audio.stop();
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(public) = &self.public_playback {
-            if !public.snapshot().finished {
+            if !public.finished() {
                 public.send(PlaybackCommand::Stop);
                 self.pending_public = Some(PendingPublic::Library(
                     item,
@@ -1757,7 +1789,7 @@ impl Bluefin {
         if self
             .public_playback
             .as_ref()
-            .is_some_and(|public| public.snapshot().finished)
+            .is_some_and(|public| public.finished())
         {
             if let Some(next) = self.pending_public.take() {
                 self.public_playback = None;
@@ -2044,7 +2076,7 @@ impl Bluefin {
         self.public_libraries.cancel();
         self.public_audio.stop();
         if let Some(public) = &self.public_playback {
-            if !public.snapshot().finished {
+            if !public.finished() {
                 public.send(PlaybackCommand::Stop);
                 self.pending_public = Some(PendingPublic::Peer(output, epoch));
                 return;
@@ -2108,7 +2140,7 @@ impl Bluefin {
         self.public_audio.stop();
         self.public_libraries.cancel();
         if let Some(public) = &self.public_playback {
-            if !public.snapshot().finished {
+            if !public.finished() {
                 public.send(PlaybackCommand::Stop);
                 self.pending_public = Some(PendingPublic::Directory(selected));
                 return;
@@ -2155,7 +2187,7 @@ impl Bluefin {
             self.directory_selection = None;
         }
         if let Some(public) = &self.public_playback {
-            if !public.snapshot().finished {
+            if !public.finished() {
                 public.send(PlaybackCommand::Stop);
                 self.pending_public = Some(PendingPublic::Channel(id.into()));
                 return;
@@ -2213,7 +2245,7 @@ impl Bluefin {
             self.directory_selection = None;
         }
         if let Some(public) = &self.public_playback {
-            if !public.snapshot().finished {
+            if !public.finished() {
                 public.send(PlaybackCommand::Stop);
                 self.pending_public = Some(PendingPublic::FreeLibrary(resolved));
                 return;
@@ -2371,7 +2403,7 @@ impl Bluefin {
                 ui.label(if plan.live {
                     "Live channel"
                 } else {
-                    &plan.method
+                    plan.method.label()
                 });
             });
             #[cfg(not(target_arch = "wasm32"))]
@@ -2429,14 +2461,72 @@ impl Bluefin {
                     );
                 }
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button(if status.paused { "Resume" } else { "Pause" })
-                    .clicked()
-                {
-                    service.send(PlaybackCommand::Pause(!status.paused));
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let mut held = false;
+                ui.horizontal(|ui| {
+                    ui.add_enabled(false, egui::Button::new("⏮").min_size(egui::vec2(64.,44.))).on_disabled_hover_text("No previous target available");
+                    for slot in 0..3 {
+                        if slot==1 {
+                            if ui.add(egui::Button::new(if status.paused {"▶"}else{"Ⅱ"}).min_size(egui::vec2(64.,44.))).clicked() {service.send(PlaybackCommand::Pause(!status.paused));}
+                            continue;
+                        }
+                        let index=usize::from(slot==2);
+                        let timed=!plan.live && status.duration.is_finite() && status.duration>0.;
+                        let response=ui.add_enabled(timed,egui::Button::new(format!("{}{s}",if index==0{"−"}else{"+"},s=self.jump_seconds[index])).min_size(egui::vec2(64.,44.))).on_hover_text("Hold to edit jump seconds");
+                        if response.is_pointer_button_down_on() {
+                            held=true;
+                            let started=self.jump_hold.get_or_insert((index,std::time::Instant::now()));
+                            if started.0!=index {*started=(index,std::time::Instant::now());}
+                            if started.1.elapsed().as_millis()>=600 && self.jump_edit.is_none() {
+                                self.jump_edit=Some((index,self.jump_seconds[index].to_string()));
+                                self.jump_suppress=Some(index);self.jump_error.clear();
+                            }
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(20));
+                        }
+                        if response.clicked() {
+                            if self.jump_suppress==Some(index) {self.jump_suppress=None;} else {
+                                let delta=self.jump_seconds[index] as f64 * if index==0{-1.}else{1.};
+                                service.send(PlaybackCommand::Seek((status.position+delta).clamp(0.,status.duration)));
+                            }
+                        }
+                    }
+                    ui.add_enabled(false,egui::Button::new("⏭").min_size(egui::vec2(64.,44.))).on_disabled_hover_text("No next target available");
+                });
+                if !held {self.jump_hold=None;}
+                if let Some((index,text))=&mut self.jump_edit {
+                    let mut save=false;let mut cancel=false;
+                    egui::Window::new(if *index==0{"Jump Back seconds"}else{"Jump Forward seconds"}).collapsible(false).show(ui.ctx(),|ui| {
+                        ui.label("Enter a positive whole number of seconds.");
+                        ui.text_edit_singleline(text);
+                        ui.label(&self.jump_error);
+                        ui.horizontal(|ui|{save=ui.button("Save").clicked();cancel=ui.button("Cancel").clicked();});
+                    });
+                    if save {
+                        match text.parse::<u64>().ok().filter(|n|*n>0 && text.bytes().all(|c|c.is_ascii_digit())) {
+                            Some(seconds)=>{
+                                let index=*index;
+                                let result=crate::public_preferences::Preferences::load().and_then(|mut p|{
+                                    if index==0{p.jump_back_seconds=Some(seconds)}else{p.jump_forward_seconds=Some(seconds)}
+                                    p.save()
+                                });
+                                match result {Ok(())=>{
+                                    self.jump_seconds[index]=seconds;
+                                    if index==0 {self.public_preferences.jump_back_seconds=Some(seconds);} else {self.public_preferences.jump_forward_seconds=Some(seconds);}
+                                    self.jump_edit=None;self.jump_suppress=None;
+                                },Err(e)=>self.jump_error=e}
+                            },
+                            None=>self.jump_error="Enter a positive whole number of seconds.".into()
+                        }
+                    } else if cancel {self.jump_edit=None;self.jump_suppress=None;}
                 }
+            }
+            ui.horizontal_wrapped(|ui| {
+                #[cfg(target_arch = "wasm32")]
+                if ui.button(if status.paused {"Resume"}else{"Pause"}).clicked() {service.send(PlaybackCommand::Pause(!status.paused));}
                 if ui.button("Stop playback").clicked() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {self.jump_edit=None;self.jump_hold=None;self.jump_suppress=None;}
                     service.send(PlaybackCommand::Stop);
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -2528,7 +2618,7 @@ impl Bluefin {
                         });
                 });
                 if changed {
-                    service.send(PlaybackCommand::Play(Box::new(plan.item), selection, None));
+                    service.send(PlaybackCommand::Play(Box::new(plan.item.clone()), selection, None));
                 }
             }
         }
@@ -2545,6 +2635,16 @@ impl eframe::App for Bluefin {
             self.styled = true;
         }
         self.poll(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(remote) = &mut self.remote {
+            let playing = self.playback.as_ref().is_some_and(|s| s.has_plan())
+                || self.public_playback.as_ref().is_some_and(|s| s.has_plan());
+            if !remote.show(ctx, playing) {
+                self.remote = None;
+                ctx.request_repaint();
+            }
+            return;
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         #[cfg(not(target_arch = "wasm32"))]
         self.device_links.window(ctx);
@@ -2704,6 +2804,10 @@ impl eframe::App for Bluefin {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
             }
             egui::ScrollArea::vertical().id_salt("main-page").show(ui,|ui|{
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.model.section == Section::Account && ui.button("Remote").clicked() {
+                self.remote = Some(Default::default());
+            }
             if self.model.section == Section::Account { font_licenses::show(ui); }
             #[cfg(not(target_arch="wasm32"))]
             let personal_home_first = self.model.section == Section::Home
@@ -2777,7 +2881,7 @@ impl eframe::App for Bluefin {
                     }
                     ui.separator();
                 }
-                if ui.add_enabled(self.auth_drains.load(Ordering::Acquire)==0&&self.retired.iter().all(|s|s.snapshot().finished),egui::Button::new("Explore original fixtures")).clicked(){
+                if ui.add_enabled(self.auth_drains.load(Ordering::Acquire)==0&&self.retired.iter().all(|s|s.finished()),egui::Button::new("Explore original fixtures")).clicked(){
                     self.reset();self.model.fixture=true;
                     match protocol::fixture_base(){Ok(base)=>self.launch_sign_in(ctx,async move{protocol::login(base,"fixture".into(),String::new()).await.map(Outcome::Login)}),Err(e)=>self.error=e}
                 }
@@ -3276,6 +3380,33 @@ mod layout_tests {
                     "keyboard did not reveal Settings through More");
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn remote_opens_from_more_and_settings_without_library_access() {
+        for from_more in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = Bluefin::default();
+            if !from_more { app.model.section = Section::Account; }
+            let mut frame = |events| frame_at(&mut app, &ctx, 1200., 840., events);
+            let mut show = |label: &str| {
+                let _ = frame(vec![]);
+                let output = frame(vec![]);
+                let pos = labels(&output).into_iter().find(|(text, _)| text == label)
+                    .unwrap_or_else(|| panic!("{label} missing")).1.center();
+                for pressed in [true, false] {
+                    let _ = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+            };
+            if from_more { show("More"); }
+            show("Remote");
+            show("Done");
+            assert!(app.remote.is_none());
+            assert!(app.model.session.is_none());
+        }
+    }
+
     #[test]
     fn short_desktop_sidebar_scroll_exposes_and_activates_account() {
         for (width, height) in [

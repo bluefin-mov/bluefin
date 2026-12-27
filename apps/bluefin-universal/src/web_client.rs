@@ -567,7 +567,7 @@ pub fn playback(handle: String) -> Result<String, JsValue> {
         if current != &handle {return Err(JsValue::from_str("Playback account mismatch."));}
         let state=service.snapshot();
         let media_source_id = state.plan.as_ref().map(|plan| plan.media_source.clone());
-        Ok(serialize(json!({"plan":state.plan,"mediaSourceId":media_source_id,"position":state.position,"duration":state.duration,
+        Ok(serialize(json!({"plan":state.plan.as_deref(),"mediaSourceId":media_source_id,"position":state.position,"duration":state.duration,
             "paused":state.paused,"busy":state.busy,"finished":state.finished,"message":state.message,
             "cleanupAcknowledged":state.cleanup_acknowledged,"revoked":state.revoked})))
     })
@@ -668,7 +668,7 @@ pub async fn logout(handle: String) -> Result<(), JsValue> {
             let mut player = player.borrow_mut();
             if player
                 .as_ref()
-                .is_some_and(|(current, service)| current == &handle && service.snapshot().finished)
+                .is_some_and(|(current, service)| current == &handle && service.finished())
             {
                 player.take();
             }

@@ -108,4 +108,7 @@ Path(sys.argv[1]).write_bytes(zlib.compress(records, 9))
 PYTHON
     node site/package.mjs "$stage"
 fi
+if [[ ${2:-} != --static-site ]]; then
+    cp remote.html remote-entry.js "$stage/"
+fi
 mv "$stage" "$dest"

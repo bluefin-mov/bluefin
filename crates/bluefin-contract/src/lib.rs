@@ -7,6 +7,8 @@ pub mod discovery;
 pub mod library_identity;
 pub mod music_services;
 pub mod owned_library;
+pub mod playback_method;
+pub mod playback_preferences;
 pub mod public_catalog;
 pub mod search;
 pub mod sports;

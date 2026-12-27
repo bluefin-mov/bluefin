@@ -11,6 +11,14 @@ final class MusicServicesTests: XCTestCase {
         redirectURI: "https://music.example/spotify/return")
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testTransferRequiresPlaylistOwnership() {
+        let shared: [String: Any] = ["owner": ["id": "creator"], "collaborative": true]
+        XCTAssertFalse(SpotifyPlaylistReference.owned(shared, by: "listener"))
+        XCTAssertFalse(SpotifyPlaylistReference.owned([:], by: nil))
+        XCTAssertFalse(SpotifyPlaylistReference.owned([:], by: "listener"))
+        XCTAssertTrue(SpotifyPlaylistReference.owned(shared, by: "creator"))
+    }
+
     private func attempt() -> SpotifyAuthorizationAttempt {
         SpotifyAuthorizationAttempt(state: "bluefin-native-test-state",
             verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
@@ -31,7 +39,7 @@ final class MusicServicesTests: XCTestCase {
         XCTAssertEqual(value("response_type"), "code")
         XCTAssertEqual(value("redirect_uri"), configuration.redirectURI)
         XCTAssertEqual(Set((value("scope") ?? "").split(separator: " ")),
-                       Set(["playlist-read-private", "playlist-read-collaborative", "user-library-read"]))
+                       Set(["playlist-read-private", "user-library-read"]))
         XCTAssertNil(value("client_secret"))
         XCTAssertNil(value("access_token"))
     }

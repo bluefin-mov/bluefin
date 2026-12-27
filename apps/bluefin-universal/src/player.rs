@@ -54,7 +54,7 @@ impl Player {
     }
     pub fn start_with_cancellation(
         session: Session,
-        plan: Plan,
+        plan: impl Into<Arc<Plan>>,
         peer: Option<(String, std::net::SocketAddr)>,
         canceled: Arc<AtomicBool>,
     ) -> std::result::Result<Self, StartupError> {
@@ -64,6 +64,7 @@ impl Player {
                 retired: true,
             });
         }
+        let plan = plan.into();
         let bridge =
             Bridge::start(session, plan.clone(), peer).map_err(|message| StartupError {
                 message,
@@ -95,7 +96,7 @@ impl Player {
     }
     fn with_bridge(
         bridge: OutputBridge,
-        plan: Plan,
+        plan: Arc<Plan>,
         canceled: Arc<AtomicBool>,
     ) -> std::result::Result<Self, StartupError> {
         let decoder = Decoder::start_configured(

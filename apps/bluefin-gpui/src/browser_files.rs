@@ -339,14 +339,14 @@ impl Bluefin {
         let mut descriptor = String::new();
         if let Some(instance::Player::Library(service, _)) = &self.player
             && let Some(plan) = service.snapshot().plan
-            && !plan.live && !matches!(plan.method.as_str(), "LocalPlayback" | "ReadOnly")
+            && !plan.live && plan.method.reports_to_server()
         {
             // Only the titles and indices belong in the menu. Never pass the plan URL.
             let audio = plan.selection.audio.or_else(|| plan.tracks.iter()
                 .find(|t| t.kind == "Audio" && t.is_default == Some(true)).map(|t| t.index));
             descriptor = serde_json::json!({"tracks":plan.tracks, "audio":audio,
                 "subtitle":plan.selection.subtitle.unwrap_or(-1)}).to_string();
-            session = Some((plan.item.id, plan.play_session));
+            session = Some((plan.item.id, plan.play_session.clone()));
         }
         let Ok(dialog) = video_settings(Some(video.clone()), &descriptor) else { return };
         cx.spawn(async move |owner, cx| {
@@ -364,7 +364,7 @@ impl Bluefin {
                     || (subtitle != -1 && !valid("Subtitle", subtitle)) {return}
                 let selection = Selection { audio, subtitle:Some(subtitle),
                     position:current.position, start_paused:current.paused };
-                service.send(Command::Play(Box::new(plan.item), selection, None));
+                service.send(Command::Play(Box::new(plan.item.clone()), selection, None));
                 cx.notify();
             });
         }).detach();

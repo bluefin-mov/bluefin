@@ -1,3 +1,11 @@
+Bluefin native dependency notice supplement — 2026-12-26
+
+The target indexes include additional Rust package versions selected by the
+locked client manifests. See third-party/native-runtime-20261226.json for
+each source and its notice file hashes. Open the package in Software
+Licenses to read the original documents, also retained in third-party/texts.
+The earlier collections below refer to their respective historical builds.
+
 Bluefin Apple current notice supplement — 2026-11-30
 
 All eight current Apple target indexes now contain 303 normal-dependency

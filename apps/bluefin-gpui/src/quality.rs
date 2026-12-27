@@ -63,7 +63,7 @@ fn web_rate(bps: Option<f64>, bytes: Option<f64>, src: &str, duration: f64) -> O
 }
 
 pub(super) fn status_label(tile: &Tile, status: &Status) -> Option<String> {
-    describe(&status.quality, status.plan.as_ref(), &tile.plan)
+    describe(&status.quality, status.plan.as_deref(), &tile.plan)
 }
 
 fn track<'a>(plan: &'a Plan, kind: &str, index: Option<i32>) -> Option<&'a Track> {
@@ -81,7 +81,7 @@ fn track<'a>(plan: &'a Plan, kind: &str, index: Option<i32>) -> Option<&'a Track
 }
 
 fn describe(q: &Quality, plan: Option<&Plan>, public: &Value) -> Option<String> {
-    let direct = plan.filter(|p| p.method == "DirectPlay" && p.sing.is_none() && !p.hls);
+    let direct = plan.filter(|p| p.method == bluefin_universal::playback::PlaybackMethod::DirectPlay && p.sing.is_none() && !p.hls);
     let active = !q.audio_codec.is_empty() || !q.video_codec.is_empty();
     let stream = |kind, raw: &str, rate: Option<u64>, index| {
         let mut name = codec(raw);
@@ -114,7 +114,7 @@ fn describe(q: &Quality, plan: Option<&Plan>, public: &Value) -> Option<String> 
         parts.push(audio);
     }
     if parts.is_empty()
-        && plan.is_none_or(|p| p.method == "Public library" && !p.hls && p.sing.is_none())
+        && plan.is_none_or(|p| p.method == bluefin_universal::playback::PlaybackMethod::PublicLibrary && !p.hls && p.sing.is_none())
         && let Some(mime) = public["mimeType"].as_str()
         && let Some(format) = media_format(mime)
     {
@@ -218,6 +218,31 @@ mod tests {
     }
 
     #[test]
+    fn status_reads_share_plan_and_keep_previous_generation_immutable() {
+        use std::sync::{Arc, Mutex};
+        let original = Arc::new(movie());
+        let state = Mutex::new(Status::default());
+        state.lock().unwrap().plan = Some(original.clone());
+        // Service::snapshot returns this actual Status clone. Progress reads
+        // retain one immutable source and track description per generation.
+        let first = state.lock().unwrap().clone();
+        state.lock().unwrap().position = 42.;
+        let next = state.lock().unwrap().clone();
+        assert!(Arc::ptr_eq(first.plan.as_ref().unwrap(), next.plan.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&original, next.plan.as_ref().unwrap()));
+        assert_eq!(first.position, 0.);
+        assert_eq!(next.position, 42.);
+        let old_label = describe(&first.quality, first.plan.as_deref(), &Value::Null);
+        let mut replacement = movie();
+        replacement.selection.audio = Some(1);
+        state.lock().unwrap().plan = Some(Arc::new(replacement));
+        let after_switch = state.lock().unwrap().clone();
+        assert!(!Arc::ptr_eq(first.plan.as_ref().unwrap(), after_switch.plan.as_ref().unwrap()));
+        assert_eq!(old_label, describe(&first.quality, first.plan.as_deref(), &Value::Null));
+        assert_ne!(old_label, describe(&after_switch.quality, after_switch.plan.as_deref(), &Value::Null));
+    }
+
+    #[test]
     fn direct_play_uses_only_the_selected_or_unambiguous_streams() {
         let mut p = movie();
         let direct = |p: &Plan| describe(&Quality::default(), Some(p), &Value::Null).unwrap();
@@ -260,7 +285,7 @@ mod tests {
     #[test]
     fn transcodes_and_karaoke_never_inherit_source_rates_or_codecs() {
         let mut p = movie();
-        p.method = "Transcode".into();
+        p.method = bluefin_universal::playback::PlaybackMethod::Transcode;
         p.selection.audio = Some(1);
         let public = json!({"mimeType":"audio/aac"});
         assert_eq!(describe(&Quality::default(), Some(&p), &public), None);

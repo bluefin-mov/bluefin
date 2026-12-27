@@ -43,6 +43,19 @@ The static player uses passkeys exclusively and has no dependency on Apple
 signing or an Apple account. Packaging drops WebAssembly debug names and
 producer metadata and verifies the compressed player. Compare the byte
 counts of `bluefin.wasm.bin` and its decompressed module separately.
+The static release also offers a smaller HTTP Brotli representation. Its exact
+asset path carries the Content-Encoding header, and the client verifies the
+expanded size and raw module digest before compilation. A missing asset, missing
+header or rejected digest falls back to the gzip player. A matching incremental
+update or verified gzip recovery checkpoint takes priority. Expanded bytes are
+shown as preparation progress and do not inflate the reported download speed.
+The supplemental representation stays outside the portable desktop download.
+
+A returning visitor can transfer ownership of the cached module into the warm
+compiler worker. If the worker fails after taking that buffer, startup reopens
+and verifies the cache before falling back to ordinary compilation. No profile
+or library credentials enter this worker.
+
 The source archive is only transferred when requested.
 Set `BLUEFIN_GZIP` to an optional build-time executable that reads the
 module on standard input and writes gzip to standard output. For example,
@@ -568,14 +581,29 @@ chooses a different presentation mode.
 Upload the **contents** of the generated directory as Cloudflare Workers Static
 Assets. Use the custom domain `bluefin.mov`. The domain and scheme are part of
 the passkey identity. Local development is also allowed on localhost. Leave
-the admin feature disabled. The static files can run alone. Keep `run_worker_first` false.
+the admin feature disabled. The static files can run alone if the host serves
+the compressed player with exactly one Brotli encoding.
+
+For Workers Static Assets, deploy `scripts/bluefin-edge/player.mjs` as the
+entry module with `site/availability.mjs` under the module name
+`availability.mjs`. Keep the existing `SCORES` binding and bind assets as
+`ASSETS`. Set `run_worker_first` to the single path
+`["/assets/<build-id>/bluefin.wasm.br.bin"]` using the current build ID.
+Omit the static Content-Encoding rule for that backing object. The worker
+streams the precompressed bytes with manual encoding. Applying both rules
+can cause a second compression pass. Check that a browser fetch decodes
+to the expected Wasm hash after deployment.
 Versioned assets are immutable for a year. The root document and update
 manifest revalidate. Preserve player verification and partial updates.
 
 Use `site/availability.mjs` for the coarse country suggestion, approved
 book editions and score rounds. The suggestion stays in the tab for 30 minutes.
-Never cache location at the edge. A public edition can be reused for a day
-by the reading browser, with a separate cache for the fixed upstream file.
+Never cache location at the edge. The book handler checks Cloudflare's
+request.cf.country before every delivery, including on portable clients.
+Only US requests for allowlisted editions proceed. Missing or unknown
+location fails closed. A tab preference, request header or saved desktop
+link cannot override the server decision. Browser responses use no-store.
+Only the fixed upstream resource can be cached separately.
 No media proxy, profile, credential or user query belongs in these caches.
 
 Deploy `site/league-cache.mjs` once as a private Worker without a route.
@@ -603,6 +631,47 @@ the binary hash against the staged file. A static asset host must serve the
 binary as opaque bytes, with no implicit gzip decoding. The client checks its
 integrity and decompresses it locally before streaming it to WebAssembly.
 The build rejects any file above the 25 MiB asset limit.
+
+## Release review
+
+Before publishing, build in a clean checkout using Python 3.11 or newer.
+The static packager checks the normal WebAssembly dependency graph with
+locked Cargo metadata, original license files, room credits, game provenance, the two vendor bundles,
+the policy links, decoded module digest, portable download when present
+and every entry of the source archive. The release check aborts if an
+input changes during packaging or an untracked build module would be lost.
+Use these checks on the resulting directory.
+
+```sh
+node --test tests/availability.test.mjs tests/league-cache.test.mjs tests/site-policies.test.mjs
+node tests/site-policies-browser.mjs /tmp/bluefin-static chromium
+node tests/site-policies-browser.mjs /tmp/bluefin-static webkit
+python3 site/check-release.py /tmp/bluefin-static
+python3 tests/release-integrity.py /tmp/bluefin-static
+```
+
+When dependencies change, run `python3 site/check-release.py --inventory`
+to a temporary file and compare it with [web-licenses.txt](web-licenses.txt).
+Review new upstream licenses, notices and assets before updating the
+inventory. It lists candidate package versions, declared licenses and
+checksums. It cannot prove all notices are sufficient or identify exactly
+which code the linker retained. Extract the source into a fresh directory,
+build again with the matching toolchain and compare the decoded player.
+Run `python3 scripts/check-client-notices.py` at the repository root for
+Apple and Android releases. See [web operations](../../../docs/legal/bluefin-web.md)
+in the full repository for distribution and report handling.
+
+Publish the static bundle together with the matching availability Worker.
+Run the opt-in live check from the US and a non-US network when available.
+
+```sh
+node tests/published-policies.mjs /tmp/bluefin-static
+```
+
+Check all three policy links from Privacy before sign-in. Check the HTML,
+stylesheet, source and player against the release hashes. Confirm Web
+Analytics remains disabled and that unauthorized book requests stop before
+a mirror fetch. Do not enable a catch-all asset fallback for catalog routes.
 
 ## Privacy and limits
 

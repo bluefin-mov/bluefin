@@ -186,6 +186,8 @@ struct PlaybackRequest {
     auto_open_live_stream: bool,
     /// The stream picks and limits handed to the [`StreamBuilder`].
     selection: StreamSelection,
+    /// Optional per-source language policy resolved before allocating playback.
+    track_preferences: Option<bluefin_contract::playback_preferences::TrackPreferences>,
     /// The client's capability vetoes.
     flags: PlaybackFlags,
 }
@@ -665,6 +667,7 @@ async fn set_device_specific_data(
                 ..request.selection
             }
         };
+        let (selection, flags) = preferred_track_selection(source, request, is_audio, selection);
         let decision = apply_stream_decision(
             source,
             profile,
@@ -674,7 +677,7 @@ async fn set_device_specific_data(
             auth.device_id.as_deref(),
             selection,
             play_session_id,
-            request.flags,
+            flags,
             &policy,
             is_audio,
             &support,
@@ -875,6 +878,66 @@ fn remote_bitrate_limit(
     } else {
         Some(client.unwrap_or(limit).min(limit))
     }
+}
+
+/// Apply the optional language policy to one edition before any stream is
+/// prepared. Explicit manual indexes always take precedence.
+fn preferred_track_selection(
+    source: &MediaSourceInfo,
+    request: &PlaybackRequest,
+    is_audio: bool,
+    mut selection: StreamSelection,
+) -> (StreamSelection, PlaybackFlags) {
+    let mut flags = request.flags;
+    if !is_audio
+        && !source.requires_opening
+        && source.live_stream_id.is_none()
+        && request.selection.audio_stream_index.is_none()
+        && request.selection.subtitle_stream_index.is_none()
+        && let Some(preferences) = &request.track_preferences
+    {
+        use bluefin_contract::playback_preferences::{Track, TrackKind};
+        use ferrofin_model::entities::MediaStreamType;
+        let tracks: Vec<_> = source
+            .media_streams
+            .iter()
+            .take(257)
+            .map(|t| Track {
+                index: t.index,
+                kind: match t.stream_type {
+                    MediaStreamType::Audio => TrackKind::Audio,
+                    MediaStreamType::Subtitle => TrackKind::Subtitle,
+                    _ => TrackKind::Other,
+                },
+                language: t.language.as_deref().unwrap_or_default(),
+                title: t.display_title.as_deref().or(t.title.as_deref()).unwrap_or_default(),
+                default: t.is_default,
+                original: t.is_original,
+                forced: t.is_forced,
+            })
+            .collect();
+        if let Some(choice) = preferences.choose(&tracks, source.default_subtitle_stream_index) {
+            let current = source
+                .media_streams
+                .iter()
+                .find(|t| t.stream_type == MediaStreamType::Audio && t.is_default)
+                .or_else(|| {
+                    source
+                        .media_streams
+                        .iter()
+                        .find(|t| t.stream_type == MediaStreamType::Audio)
+                })
+                .map(|t| t.index);
+            // Static playback cannot promise a different embedded track.
+            // Keep the existing conversion path for an actual track change.
+            if choice.audio.is_some_and(|i| Some(i) != current) || choice.subtitle >= 0 {
+                flags.enable_direct_play = false;
+            }
+            selection.audio_stream_index = choice.audio;
+            selection.subtitle_stream_index = Some(choice.subtitle);
+        }
+    }
+    (selection, flags)
 }
 
 /// The client's stream picks and limits, threaded from the PlaybackInfo
@@ -1290,6 +1353,8 @@ struct PlaybackInfoBody {
     user_id: Option<Uuid>,
     #[serde(default)]
     device_profile: Option<DeviceProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bluefin_track_preferences: Option<bluefin_contract::playback_preferences::TrackPreferences>,
     // Track pickers post quoted indexes; the shared body binder reads them.
     // The marker additionally recognizes an exact empty nullable value.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -1378,6 +1443,9 @@ async fn post_playback_info(
     body: Option<JsonBody<PlaybackInfoBody>>,
 ) -> Result<Json<PlaybackInfoResponse>, ApiError> {
     let mut body = body.map_or_default(|JsonBody(b)| b);
+    if body.bluefin_track_preferences.as_ref().is_some_and(|p| !p.valid()) {
+        return Err(ApiError::BadRequest("Invalid language preferences".into()));
+    }
     // A client that posts no profile negotiates with the one its device last
     // reported through `/Sessions/Capabilities`.
     let profile = match body.device_profile.take() {
@@ -1416,6 +1484,7 @@ async fn post_playback_info(
                 .always_burn_in_subtitle_when_transcoding
                 .unwrap_or(false),
         },
+        track_preferences: body.bluefin_track_preferences.clone(),
         flags: flags_from(&query, Some(&body)),
     };
     let client = super::system::context_from_parts(&state, &parts);
@@ -1896,6 +1965,37 @@ mod tests {
     use ferrofin_model::dto::MediaSourceInfo;
     use ferrofin_model::entities::MediaStreamType;
     use ferrofin_model::entities_media::MediaStream;
+
+    #[test]
+    fn language_policy_selects_per_edition_before_preparing_and_respects_manual() {
+        use bluefin_contract::playback_preferences::{TrackPreferences, SubtitleMode};
+        let audio = |index, language: &str, original| MediaStream { index, stream_type:MediaStreamType::Audio,
+            language:Some(language.into()),is_default:original,is_original:original,..Default::default() };
+        let mut source=MediaSourceInfo{media_streams:vec![audio(1,"jpn",true),audio(2,"eng",false),
+            MediaStream{index:3,stream_type:MediaStreamType::Subtitle,language:Some("eng".into()),..Default::default()}],..Default::default()};
+        let mut request=super::PlaybackRequest{track_preferences:Some(TrackPreferences{audio:"en".into(),text:"en".into(),mode:SubtitleMode::Auto}),..Default::default()};
+        let (selected,flags)=super::preferred_track_selection(&source,&request,false,Default::default());
+        assert_eq!(selected.audio_stream_index,Some(2));
+        assert_eq!(selected.subtitle_stream_index,Some(-1));
+        assert!(!flags.enable_direct_play);
+        source.media_streams.remove(1);
+        let (selected,_)=super::preferred_track_selection(&source,&request,false,Default::default());
+        assert_eq!(selected.audio_stream_index,Some(1));assert_eq!(selected.subtitle_stream_index,Some(3));
+        // A second edition has independent indices.
+        source.media_streams[0].index=10;source.media_streams[1].index=20;
+        let (selected,_)=super::preferred_track_selection(&source,&request,false,Default::default());
+        assert_eq!(selected.audio_stream_index,Some(10));assert_eq!(selected.subtitle_stream_index,Some(20));
+        request.selection.audio_stream_index=Some(10);request.selection.subtitle_stream_index=Some(-1);
+        let (selected,_)=super::preferred_track_selection(&source,&request,false,request.selection);
+        assert_eq!(selected.audio_stream_index,Some(10));assert_eq!(selected.subtitle_stream_index,Some(-1));
+        request.selection=Default::default();
+        source.requires_opening=true;
+        assert!(super::preferred_track_selection(&source,&request,false,Default::default()).0.audio_stream_index.is_none());
+        source.requires_opening=false;
+        assert!(super::preferred_track_selection(&source,&request,true,Default::default()).0.audio_stream_index.is_none());
+        request.track_preferences=None;
+        assert!(super::preferred_track_selection(&source,&request,false,Default::default()).0.audio_stream_index.is_none());
+    }
 
     /// `MediaInfoHelperTests.CreateSource`.
     fn sort_source(

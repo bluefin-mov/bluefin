@@ -31,7 +31,7 @@ impl Route {
             player: app.player.is_some(),
             game: app.games.active(),
             room: app.room_separate(),
-            settings: if app.shelf == Shelf::Settings {
+            settings: if matches!(app.shelf, Shelf::Settings | Shelf::Remote) {
                 app.settings.title()
             } else {
                 ""
@@ -220,7 +220,7 @@ impl Bluefin {
                     self.activate(tile, cx);
                 }
             }
-            if self.shelf == Shelf::Settings && target.settings != self.settings.title() {
+            if matches!(self.shelf, Shelf::Settings | Shelf::Remote) && target.settings != self.settings.title() {
                 self.settings_key("escape");
             }
         }

@@ -64,7 +64,7 @@ struct SpotifyAuthorizationAttempt: Codable {
             URLQueryItem(name: "state", value: state),
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "code_challenge", value: Data(SHA256.hash(data: Data(verifier.utf8))).base64URLEncoded),
-            URLQueryItem(name: "scope", value: "playlist-read-private playlist-read-collaborative user-library-read"),
+            URLQueryItem(name: "scope", value: "playlist-read-private user-library-read"),
             URLQueryItem(name: "show_dialog", value: "true")
         ]
         return url.url!
@@ -154,6 +154,10 @@ struct SpotifyPlaylistReference: Identifiable, Equatable {
     let title: String
     let count: Int?
     let readable: Bool
+    static func owned(_ row: [String: Any], by account: String?) -> Bool {
+        guard let account, !account.isEmpty else { return false }
+        return (row["owner"] as? [String: Any])?["id"] as? String == account
+    }
     let snapshot: String?
     var isLikedSongs: Bool { id == "liked-songs" }
     static let likedSongs = Self(id: "liked-songs", title: "Liked Songs", count: nil, readable: true, snapshot: nil)
@@ -304,7 +308,7 @@ private final class SpotifyNoRedirects: NSObject, URLSessionTaskDelegate {
             }
             if let scope = reply["scope"] as? String {
                 let scopes = Set(scope.split(separator: " ").map(String.init))
-                guard Set(["playlist-read-private", "playlist-read-collaborative", "user-library-read"]).isSubset(of: scopes) else {
+                guard Set(["playlist-read-private", "user-library-read"]).isSubset(of: scopes) else {
                     throw MusicServicesFailure.message("Spotify did not grant the requested library permissions. Connect again to choose them.")
                 }
             }
@@ -374,10 +378,9 @@ private final class SpotifyNoRedirects: NSObject, URLSessionTaskDelegate {
             guard let items = response["items"] as? [[String: Any]] else { throw MusicServicesFailure.message("Spotify returned an unreadable playlist list.") }
             let rows = items.compactMap { row -> SpotifyPlaylistReference? in
                 guard let id = row["id"] as? String, Self.validID(id), let name = row["name"] as? String else { return nil }
-                let owner = (row["owner"] as? [String: Any])?["id"] as? String
                 let count = ((row["items"] ?? row["tracks"]) as? [String: Any])?["total"] as? Int
                 return SpotifyPlaylistReference(id: id, title: String(name.prefix(300)), count: count,
-                    readable: owner == accountID || row["collaborative"] as? Bool == true, snapshot: row["snapshot_id"] as? String)
+                    readable: SpotifyPlaylistReference.owned(row, by: accountID), snapshot: row["snapshot_id"] as? String)
             }
             let existing = Set(playlists.map(\.id))
             playlists += rows.filter { !existing.contains($0.id) }
@@ -389,13 +392,16 @@ private final class SpotifyNoRedirects: NSObject, URLSessionTaskDelegate {
 
     func snapshot(_ playlist: SpotifyPlaylistReference) async throws -> SpotifySourceSnapshot {
         guard connected, let accountID, playlist.readable else {
-            throw MusicServicesFailure.message("Spotify allows this connection to read your own and collaborative playlists.")
+            throw MusicServicesFailure.message("Only playlists you own can be copied from Spotify.")
         }
         let epoch = generation
         var revision = ""
         if !playlist.isLikedSongs {
             guard Self.validID(playlist.id) else { throw MusicServicesFailure.message("This playlist is unavailable.") }
             let before = try await get("/v1/playlists/" + playlist.id, epoch: epoch)
+            guard SpotifyPlaylistReference.owned(before, by: accountID) else {
+                throw MusicServicesFailure.message("Only playlists you own can be copied from Spotify.")
+            }
             guard let snapshot = before["snapshot_id"] as? String, !snapshot.isEmpty else {
                 throw MusicServicesFailure.message("Spotify could not verify this playlist's version.")
             }
@@ -439,7 +445,7 @@ private final class SpotifyNoRedirects: NSObject, URLSessionTaskDelegate {
             revision = Self.digest(tracks.map(\.id).joined(separator: "\u{0}"))
         } else {
             let after = try await get("/v1/playlists/" + playlist.id, epoch: epoch)
-            guard after["snapshot_id"] as? String == revision else {
+            guard SpotifyPlaylistReference.owned(after, by: accountID), after["snapshot_id"] as? String == revision else {
                 throw MusicServicesFailure.message("This playlist changed while it loaded. Review it again before copying.")
             }
         }

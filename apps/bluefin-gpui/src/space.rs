@@ -32,7 +32,6 @@ pub(super) use catalog::TELEVISIONS;
 pub(super) use geometry::PictureFit;
 enum Command {
     Remote,
-    Ready,
     Restore,
     Close,
     Failed,
@@ -873,6 +872,7 @@ impl Scene {
             && !self.root.has_attribute("data-party")
             && self.root.query_selector("#bulb-editor:not([hidden])").ok().flatten().is_none()
             && !self.root.has_attribute("data-seek")
+            && !self.root.has_attribute("data-jump-edit")
             && !self.root.has_attribute("data-idle")
         {
             let _ = self.root.set_attribute("data-idle", "");
@@ -1017,10 +1017,14 @@ impl Scene {
                         self.status("");
                         self.entered.set(motion::now());
                         self.activity.set(motion::now());
+                        // Publish one control surface in this paint. Waiting for
+                        // another UI turn exposed both the flat and room bars.
+                        if self.root.is_connected() {
+                            television::hide(&self.video);
+                        }
                         flag(&self.root, "data-loading", false);
                         flag(&self.root, "data-ready", true);
                         self.wake();
-                        let _ = self.tx.unbounded_send(Command::Ready);
                     }
                 }
             }
@@ -1690,7 +1694,7 @@ impl Scene {
                 "pip" => television::pip(&self.video, &self.root),
                 "rewind" | "forward" if !self.follower() && self.video.duration().is_finite() => {
                     self.video.set_current_time(
-                        (self.video.current_time() + if k == "forward" { 10. } else { -10. })
+                        (self.video.current_time() + television::jump_seconds(&self.root, k))
                             .clamp(0., self.video.duration()),
                     );
                 }
@@ -2295,7 +2299,6 @@ impl Bluefin {
                         match action {
                             Command::Rooms(mode) => ui.choose_room_mode(mode, cx),
                             Command::Remote => (),
-                            Command::Ready => host::television::hide(&scene.video),
                             Command::Close | Command::Failed => {
                                 if screen || scene.station {
                                     flag(&scene.video, "data-plain-player", true);

@@ -42,6 +42,8 @@ try {
       unexpected++
       return route.abort()
     }
+    // This suite also qualifies hosts without the optional HTTP representation.
+    if (path.endsWith('/bluefin.wasm.br.bin')) return route.fulfill({status:404,body:''})
     if (path.endsWith('.wasm.bin')) downloads++
     const part = path.match(/\/player\.(\d+)\.bin$/)
     if (part) resumed.push(Number(part[1]))

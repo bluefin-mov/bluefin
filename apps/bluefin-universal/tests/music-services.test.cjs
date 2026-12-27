@@ -24,7 +24,7 @@ function fixture(t,overrides={}){
  const model=new Controller({
   origin:'https://bluefin.test',context:()=>context,crypto:webcrypto,storage:persisted,locks:locks(),changed:()=>{},apple:()=>apple,
   spotifyConfig:async()=>({spotify:{configured:true,clientId:'a'.repeat(32),redirectUri:'https://bluefin.test/web/spotify-callback.html'}}),
-  fetch:async()=>new Response(JSON.stringify({items:[],next:null})),
+  fetch:async url=>new Response(JSON.stringify(url.includes('?fields=owner(id)')?{owner:{id:'listener'}}:{items:[],next:null})),
   match:async request=>({kind:request.candidates.length===1?'matched':'unavailable',selectedId:request.candidates[0]?.id||null,candidateIds:request.candidates.map(row=>row.id),reason:'fixture'}),
   additions:async()=>({indices:[]}),
   ...overrides
@@ -182,4 +182,42 @@ test('missing Spotify availability remains unknown for explicit review',()=>{
  assert.equal(spotifyTrack({item:{...raw,is_playable:true}}).playable,true);
  assert.equal(spotifyTrack({item:{...raw,is_playable:false}}).playable,false);
  assert(!Object.hasOwn(JSON.parse(JSON.stringify(spotifyTrack({item:raw}))),'playable'));
+});
+
+test('collaborative access or item counts do not authorize Spotify transfers',async t=>{
+ const f=fixture(t),calls=[];
+ f.model.fetch=async url=>{
+  calls.push(url);
+  return new Response(JSON.stringify(url.includes('/me/playlists')?{items:[
+   {id:'shared',owner:{id:'other'},collaborative:true,items:{total:12}},
+   {id:'missing',tracks:{total:3}},
+   {id:'own',owner:{id:'listener'}}
+  ]}:{owner:{id:'other'}}));
+ };
+ await f.model.loadPlaylists();
+ assert.deepEqual(f.model.rows.map(item=>item.readable),[false,false,true]);
+ await assert.rejects(f.model.previewPlaylist({id:'shared',readable:true}),{code:'ownership'});
+ assert(!calls.some(url=>url.includes('/items')));
+ f.preview();
+ await assert.rejects(f.model.copyReviewed(),{code:'ownership'});
+ assert.equal(f.model.journal.read().records.length,0);
+});
+
+test('an old transfer record cannot read a playlist with missing ownership',async t=>{
+ const f=fixture(t),requests=[];
+ f.model.fetch=async url=>{requests.push(url);return new Response('{}');};
+ await assert.rejects(f.model.checkAdditions({source:{playlistId:'shared',name:'List',accountId:'listener'},status:'current'}),{code:'ownership'});
+ assert.equal(requests.length,1);
+ assert(requests[0].endsWith('/playlists/shared?fields=owner(id)'));
+});
+
+test('an owned playlist is checked before its items and saved songs stay user-scoped',async t=>{
+ const f=fixture(t),paths=[];
+ f.model.fetch=async url=>{
+  paths.push(new URL(url).pathname);
+  return new Response(JSON.stringify(url.includes('?fields=owner(id)')?{owner:{id:'listener'}}:{items:[],next:null}));
+ };
+ await f.model.sourceTracks({id:'mine'},f.model.generation);
+ await f.model.sourceTracks({id:'saved'},f.model.generation);
+ assert.deepEqual(paths,['/v1/playlists/mine','/v1/playlists/mine/items','/v1/me/tracks']);
 });

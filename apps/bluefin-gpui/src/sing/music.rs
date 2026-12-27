@@ -504,7 +504,7 @@ impl Bluefin {
         }
         if self.music.repeat || self.music.shuffled {
             let ended = match self.player.as_ref() {
-                Some(instance::Player::Library(p, _)) => p.snapshot().natural_completion,
+                Some(instance::Player::Library(p, _)) => p.natural_completion(),
                 #[cfg(target_family = "wasm")]
                 Some(instance::Player::Public(p)) => p.0.ended(),
                 #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]

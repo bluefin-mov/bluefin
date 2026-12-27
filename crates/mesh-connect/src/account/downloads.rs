@@ -14,6 +14,9 @@ use std::{io::Write, time::Duration};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+#[path = "download_capacity.rs"]
+mod capacity;
+
 const BLOCK: usize = 1 << 20;
 const OVERHEAD: usize = 28;
 const INDEX: usize = 8192;
@@ -28,9 +31,7 @@ fn unavailable() -> String {
 // exercise the same capacity and three-person examples in the contract tests.
 fn score(view: &Value, local: Option<u64>, bytes: u64) -> Option<u64> {
     let size = if bytes == 0 { BLOCK as u64 } else { bytes };
-    let need = size
-        .checked_add(size.div_ceil(BLOCK as u64) * OVERHEAD as u64)?
-        .checked_add(INDEX as u64)?;
+    let need = capacity_bytes(size)?;
     let free = view["available"].as_u64()?;
     let library = view["populated"] == true;
     let substantial = free >= 1 << 30;
@@ -44,6 +45,12 @@ fn score(view: &Value, local: Option<u64>, bytes: u64) -> Option<u64> {
         return None;
     }
     Some(if library { 2 * free } else { free })
+}
+
+fn capacity_bytes(bytes: u64) -> Option<u64> {
+    bytes
+        .checked_add(bytes.div_ceil(BLOCK as u64).checked_mul(OVERHEAD as u64)?)?
+        .checked_add(INDEX as u64)
 }
 
 impl SessionConnection {
@@ -231,6 +238,7 @@ pub struct Upload {
     part: u32,
     pending: Vec<u8>,
     committed: bool,
+    capacity: Option<capacity::Capacity>,
 }
 
 pub fn automatic(
@@ -242,7 +250,10 @@ pub fn automatic(
     if hosts.is_empty() || bytes == 0 {
         return None;
     }
-    let host = runtime().ok()?.block_on(async {
+    for host in hosts {
+        capacity::reconcile(host).ok()?;
+    }
+    let (host, available) = runtime().ok()?.block_on(async {
         let deadline = tokio::time::Instant::now() + PROBE;
         let mut probes = tokio::task::JoinSet::new();
         for (index, host) in hosts.iter().cloned().enumerate() {
@@ -253,7 +264,11 @@ pub fn automatic(
                         .ok()?
                         .ok()?
                         .0;
-                Some((score(&view, local, bytes)?, std::cmp::Reverse(index)))
+                Some((
+                    score(&view, local, bytes)?,
+                    std::cmp::Reverse(index),
+                    view["available"].as_u64()?,
+                ))
             });
         }
         let mut best = None;
@@ -262,14 +277,19 @@ pub fn automatic(
                 best = best.max(Some(candidate));
             }
         }
-        best.map(|(_, index)| hosts[index.0].clone())
+        best.map(|(_, index, available)| (hosts[index.0].clone(), available))
     })?;
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).ok()?;
     let id = Uuid::from_bytes(random).to_string();
     let key = host.key(item, &id).ok()?;
-    host.operation(json!({"op":"start","id":id}), &[]).ok()?;
-    Some(Upload {
+    let capacity = capacity::Capacity::reserve(
+        host.download_scope(),
+        id.clone(),
+        capacity_bytes(bytes)?,
+        available,
+    )?;
+    let upload = Upload {
         host,
         key,
         id,
@@ -277,7 +297,13 @@ pub fn automatic(
         part: 0,
         pending: Vec::with_capacity(BLOCK),
         committed: false,
-    })
+        capacity: Some(capacity),
+    };
+    upload
+        .host
+        .operation(json!({"op":"start","id":upload.id}), &[])
+        .ok()?;
+    Some(upload)
 }
 impl Upload {
     fn append(&mut self) -> Result<()> {
@@ -330,9 +356,15 @@ impl Write for Upload {
 impl Drop for Upload {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self
+            if self
                 .host
-                .operation(json!({"op":"delete","id":self.id}), &[]);
+                .operation(json!({"op":"delete","id":self.id}), &[])
+                .is_err()
+            {
+                if let Some(capacity) = self.capacity.take() {
+                    capacity.retain(self.host.clone());
+                }
+            }
         }
     }
 }

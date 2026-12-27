@@ -86,7 +86,18 @@ pub struct Admission<S> {
     /// Server-produced route, including a fixed negotiated query. No credentials.
     pub root_uri: String,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Retirement {
+    Active,
+    Releasing,
+    Released,
+}
+
 struct Lease<S> {
+    // Charged before backend admission. Active readers and the retirement
+    // task retain the same permit even after the grant stops accepting work.
+    _slot: OwnedSemaphorePermit,
+    retirement: watch::Sender<Retirement>,
     session: S,
     viewer: String,
     device: String,
@@ -104,19 +115,20 @@ struct Lease<S> {
     connections: Arc<Semaphore>,
 }
 struct Book {
-    uris: Vec<String>,
-    index: HashMap<String, usize>,
+    uris: Vec<Arc<str>>,
+    index: HashMap<Arc<str>, usize>,
     bytes: usize,
 }
 impl Book {
     fn add(&mut self, uri: String) -> Result<usize, Failure> {
-        if let Some(n) = self.index.get(&uri) {
+        if let Some(n) = self.index.get(uri.as_str()) {
             return Ok(*n);
         }
-        if self.uris.len() >= MAX_RESOURCES || self.bytes + uri.len() > MAX_RESOURCE_BYTES {
+        if self.uris.len() >= MAX_RESOURCES || uri.len() > MAX_RESOURCE_BYTES - self.bytes {
             return Err(StatusCode::INSUFFICIENT_STORAGE);
         }
         self.bytes += uri.len();
+        let uri: Arc<str> = uri.into();
         self.index.insert(uri.clone(), self.uris.len());
         self.uris.push(uri);
         Ok(self.uris.len() - 1)
@@ -128,6 +140,7 @@ struct Engine<B: PlaybackBackend> {
     leases: Mutex<HashMap<String, Arc<Lease<B::Session>>>>,
     connections: Arc<Semaphore>,
     admissions: Arc<Semaphore>,
+    slots: Arc<Semaphore>,
 }
 impl<B: PlaybackBackend> Drop for Engine<B> {
     fn drop(&mut self) {
@@ -137,6 +150,7 @@ impl<B: PlaybackBackend> Drop for Engine<B> {
             .unwrap()
             .drain()
             .map(|(_, lease)| lease)
+            .filter(|lease| *lease.retirement.borrow() == Retirement::Active)
             .collect();
         for lease in &leases {
             lease.cancelled.send_replace(true);
@@ -200,13 +214,42 @@ impl<S> Lease<S> {
     }
 }
 impl<B: PlaybackBackend> Engine<B> {
-    async fn retire(&self, grant: &str) {
-        let lease = self.leases.lock().unwrap().remove(grant);
-        if let Some(lease) = lease {
+    async fn retire(self: &Arc<Self>, grant: &str) -> Result<(), Failure> {
+        let Some(lease) = self.leases.lock().unwrap().get(grant).cloned() else {
+            return Ok(());
+        };
+        let mut receipt = lease.retirement.subscribe();
+        if lease.retirement.send_if_modified(|phase| {
+            if *phase != Retirement::Active {
+                return false;
+            }
+            *phase = Retirement::Releasing;
+            true
+        }) {
             lease.cancelled.send_replace(true);
-            let _dispatch = lease.dispatch.write().await;
-            let _ = timeout(OP_TIMEOUT, self.backend.release(&lease.session)).await;
+            let owner = Arc::downgrade(self);
+            let backend = self.backend.clone();
+            let key = grant.to_owned();
+            // Dropping or timing out an HTTP request must not cancel cleanup.
+            // A concurrent DELETE waits on this same operation and cannot
+            // prematurely acknowledge a grant missing from the routing table.
+            tokio::spawn(async move {
+                let _dispatch = lease.dispatch.write().await;
+                backend.release(&lease.session).await;
+                if let Some(engine) = owner.upgrade() {
+                    engine.leases.lock().unwrap().remove(&key);
+                }
+                lease.retirement.send_replace(Retirement::Released);
+            });
         }
+        timeout(
+            OP_TIMEOUT,
+            receipt.wait_for(|phase| *phase == Retirement::Released),
+        )
+        .await
+        .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        .map(|_| ())
+        .map_err(|_| StatusCode::BAD_GATEWAY)
     }
     fn get(&self, grant: &str) -> Result<Arc<Lease<B::Session>>, Failure> {
         if grant.len() != 64 || !grant.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -256,6 +299,7 @@ fn build_routes<S: Clone + Send + Sync + 'static, B: PlaybackBackend>(
         leases: Mutex::new(HashMap::new()),
         connections: Arc::new(Semaphore::new(64)),
         admissions: Arc::new(Semaphore::new(4)),
+        slots: Arc::new(Semaphore::new(MAX_LEASES)),
     });
     let weak: Weak<Engine<B>> = Arc::downgrade(&engine);
     tokio::spawn(async move {
@@ -267,11 +311,11 @@ fn build_routes<S: Clone + Send + Sync + 'static, B: PlaybackBackend>(
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|(_, l)| l.expired())
+                .filter(|(_, l)| l.expired() && *l.retirement.borrow() == Retirement::Active)
                 .map(|(k, _)| k.clone())
                 .collect();
             for grant in expired {
-                engine.retire(&grant).await;
+                let _ = engine.retire(&grant).await;
             }
         }
     });
@@ -471,9 +515,6 @@ async fn create<B: PlaybackBackend>(
     let Ok(_permit) = engine.admissions.clone().try_acquire_owned() else {
         return fail(StatusCode::TOO_MANY_REQUESTS);
     };
-    if engine.leases.lock().unwrap().len() >= MAX_LEASES {
-        return fail(StatusCode::TOO_MANY_REQUESTS);
-    }
     let Ok(Ok(bytes)) = timeout(OP_TIMEOUT, to_bytes(req.into_body(), 4096)).await else {
         return fail(StatusCode::PAYLOAD_TOO_LARGE);
     };
@@ -488,6 +529,9 @@ async fn create<B: PlaybackBackend>(
         .media_source_id
         .as_deref()
         .and_then(|source| uuid::Uuid::parse_str(source).ok());
+    let Ok(slot) = engine.slots.clone().try_acquire_owned() else {
+        return fail(StatusCode::TOO_MANY_REQUESTS);
+    };
     let admitted = match timeout(OP_TIMEOUT, engine.backend.admit(&context, request)).await {
         Ok(Ok(a)) => a,
         Ok(Err(e)) => return fail(e),
@@ -552,6 +596,8 @@ async fn create<B: PlaybackBackend>(
         return fail(StatusCode::CONFLICT);
     }
     let lease = Arc::new(Lease {
+        _slot: slot,
+        retirement: watch::channel(Retirement::Active).0,
         session: admitted.session,
         media_source_id,
         viewer: admitted.viewer,
@@ -576,10 +622,10 @@ async fn create<B: PlaybackBackend>(
         cancelled: watch::channel(false).0,
         connections: Arc::new(Semaphore::new(8)),
     });
-    // Admission concurrency is bounded; recheck under insertion lock.
-    {
+    // Per-viewer limits must be checked atomically with publication.
+    let published = {
         let mut leases = engine.leases.lock().unwrap();
-        if leases.len() < MAX_LEASES
+        if !leases.contains_key(&grant)
             && leases.values().filter(|l| l.viewer == lease.viewer).count() < 4
             && leases
                 .values()
@@ -588,9 +634,12 @@ async fn create<B: PlaybackBackend>(
                 < 2
         {
             leases.insert(grant.clone(), lease.clone());
+            true
+        } else {
+            false
         }
-    }
-    if !engine.leases.lock().unwrap().contains_key(&grant) {
+    };
+    if !published {
         let _ = timeout(OP_TIMEOUT, engine.backend.release(&lease.session)).await;
         return fail(StatusCode::TOO_MANY_REQUESTS);
     }
@@ -634,7 +683,9 @@ async fn release<B: PlaybackBackend>(
     }
     // TV keeps its existing capability-only release. Browser handles are public
     // and never authorize releasing another parent session.
-    engine.retire(&grant).await;
+    if let Err(status) = engine.retire(&grant).await {
+        return fail(status);
+    }
     let mut response = protected(StatusCode::NO_CONTENT.into_response());
     if engine.browser_origin.is_some() && canonical_grant(&grant) {
         set_cookie(&mut response, &grant, "", 0);
@@ -673,7 +724,7 @@ async fn media<B: PlaybackBackend>(
     {
         Ok(Ok(())) => (),
         Ok(Err(e)) => {
-            engine.retire(&grant).await;
+            let _ = engine.retire(&grant).await;
             return fail(e);
         }
         Err(_) => return fail(StatusCode::GATEWAY_TIMEOUT),

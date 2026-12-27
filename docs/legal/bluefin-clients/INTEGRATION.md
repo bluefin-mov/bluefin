@@ -143,3 +143,22 @@ the retained metadata record. That record remains bound to its named source;
 it does not establish an exact metadata run on this combined source. The other
 62 input pins match. A final locked dependency check must cover the combined
 source before reusing this record as its qualification.
+
+## Native dependency supplement — 2026-12-26
+
+The eleven Android and Apple indexes retain their historical entries and
+add missing name/version pairs from the locked default-feature Rust graphs.
+The [supplement](third-party/native-runtime-20261226.json) records the client
+lock hashes, target counts, 78 package versions and the original text hashes.
+Archive hashes were verified against the selected locks. Four packages use
+the selected local vendor files. The iroh-base and iroh-dns crates omit the
+license files, so the supplement uses the repository-root grants at their
+[exact source revision](https://github.com/n0-computer/iroh/tree/21eba9a79aacee3542db5ca2e820c8414e36f26f).
+
+To repeat the check, run `cargo metadata --format-version 1 --locked --filter-platform TARGET`
+from each native Rust client directory for each corresponding index target.
+Walk normal dependencies from the root, skip proc-macro branches and compare
+each package name and version with the index. Verify each text's SHA-256
+against its file name. Do not drop other entries based on this comparison.
+Gradle dependencies, nondefault features, static libraries, build tools and
+final link membership require separate qualification.

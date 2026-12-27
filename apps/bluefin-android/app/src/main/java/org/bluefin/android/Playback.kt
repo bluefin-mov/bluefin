@@ -79,6 +79,10 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
     val guide = remember(item.id,owner) { PlayerGuide() }
     val player = remember(item.id) { nativeVideoPlayer(context, item.audio) }
     var controls by remember(player) { mutableStateOf<PlayerView?>(null) }
+    var transport by remember(player) { mutableStateOf<VideoTransport?>(null) }
+    val surfaceOwner = remember(player) {
+        VideoSurfaceOwner<Player, PlayerView>(player, { it.player }, { view, owner -> view.player = owner })
+    }
     var firstFrame by remember(player) { mutableStateOf(false) }
     val session = remember(player) { MediaSession.Builder(context, player).build() }
     var position by remember(player) { mutableStateOf(0L) }
@@ -136,6 +140,8 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             lifecycle.removeObserver(observer); player.removeListener(listener)
             requestExit()
             disposed = true
+            surfaceOwner.close()
+            controls = null
             session.release(); player.release()
             // If the coroutine never started, there can be no captured plan.
             if (!readerStarted) foregroundVideoReaders.finished(lease)
@@ -148,6 +154,9 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
         if (item.type == "Episode" && item.seriesId != null) runCatching {
             val query = JSONObject().put("seriesId",item.seriesId).put("playerPage",true).put("limit",2).put("startItemId",item.id)
             guide.next = following(item,model.core.callOwned(owner,"seriesEpisodes",query).items())
+            val seasonPage = JSONObject().put("seriesId",item.seriesId).put("seasonId",item.seasonId)
+                .put("playerPage",true).put("limit",200).put("startIndex",0)
+            guide.previous = preceding(item,model.core.callOwned(owner,"seriesEpisodes",seasonPage).items())
         }
     }
     LaunchedEffect(item.id) {
@@ -384,7 +393,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
     val marker = guide.cues.firstOrNull { position + offset in it.start until it.end &&
         (player.duration <= 0 || it.end <= player.duration + offset) }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        AndroidView(
+        key(player) { AndroidView(
             factory = { context ->
                 object : PlayerView(context) {
                     override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
@@ -398,8 +407,9 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                     }
                 }.apply {
                     controls = this
+                    transport = VideoTransport(this, player)
                     applyBluefinPlayerColors()
-                    this.player = player
+                    surfaceOwner.attach(this)
                     useController = true
                     // One timer also owns the title, actions and open menus, even while paused.
                     controllerShowTimeoutMs = 0
@@ -417,14 +427,23 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
                 }
             },
             modifier = Modifier.fillMaxSize(),
+            onReset = null,
+            onRelease = {
+                transport?.close(); transport = null
+                surfaceOwner.detach(it)
+                if (controls === it) controls = null
+            },
             update = {
-                it.player = player
+                surfaceOwner.attach(it)
+                controls = it
+                transport?.update(guide.previous?.let { target -> { guide.pending=target;requestExit() } },
+                    guide.next?.let { target -> { guide.pending=target;requestExit() } }) { held -> guide.interact(held) }
                 it.resizeMode = if (guide.zoom) androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                     else androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
                 it.setShowSubtitleButton(true)
                 it.applyBluefinPlayerColors()
             }
-        )
+        ) }
         if (!firstFrame && !closing && !exit && !failed.isCompleted && (library || freeLibrary != null)) {
             ItemArtwork(item, model, Modifier.fillMaxSize())
             CircularProgressIndicator(Modifier.align(Alignment.Center))
@@ -454,7 +473,7 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
             horizontalArrangement=Arrangement.spacedBy(10.dp)) {
             if (marker != null) PlayerMenuButton(onClick={ player.seekTo((marker.end-offset).coerceAtLeast(0)) }) { Text(marker.title) }
             guide.next?.let { next ->
-                if (guide.showing || (player.duration > 0 && player.duration-position <= 30_000))
+                if (!guide.showing && player.duration > 0 && player.duration-position <= 30_000)
                     PlayerMenuButton(onClick={guide.pending=next;requestExit()}) { Text("Next episode") }
             }
         }

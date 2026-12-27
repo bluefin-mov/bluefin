@@ -17,6 +17,32 @@ test('region replies are never shared or derived from client headers',async()=>{
   assert.equal(reply.headers.get('cache-control'),'no-store')
   assert.equal(await reply.text(),'CA')
 })
+function usBook(id) {
+  const req = request('books/' + id)
+  req.cf = { country: 'US' }
+  return req
+}
+
+test('book delivery requires an edge US decision even for portable and repeated requests', async () => {
+  let reads = 0
+  const read = () => { reads++; return new Response('text') }
+  assert.equal((await lookup(usBook('65238'), read)).status, 200)
+  for (const country of [undefined, null, '', 'XX', 'T1', 'GB', 'CA', 'us', 'US ']) {
+    for (const origin of ['https://bluefin.mov', 'http://127.0.0.1:48327']) {
+      const req = request('books/65238')
+      req.headers.set('Origin', origin)
+      req.headers.set('CF-IPCountry', 'US')
+      req.headers.set('X-Country', 'US')
+      if (country !== undefined) req.cf = {country}
+      const response = await lookup(req, read)
+      assert.equal(response.status, 403)
+      assert.equal(response.headers.get('Cache-Control'), 'no-store')
+      assert.equal(await response.text(), '')
+    }
+  }
+  assert.equal(reads, 1)
+})
+
 test('the book transport accepts only catalog editions and keeps the profile private', async () => {
   const calls = []
   const read = (url, init) => {
@@ -28,15 +54,15 @@ test('the book transport accepts only catalog editions and keeps the profile pri
   for (const path of ['books/011', 'books/11?x=1', 'books/11%2F42', 'books/11/other', 'books/100', 'books/12345']) {
     assert.equal((await lookup(request(path), read)).status, 404)
   }
-  const req = request('books/1342')
+  const req = usBook('1342')
   req.headers.set('Sec-Fetch-Site', 'cross-site')
   assert.equal((await lookup(req, read)).status, 403)
   assert.deepEqual(calls, [])
-  const r = await lookup(request('books/11'), read)
+  const r = await lookup(usBook('11'), read)
   assert.equal(await r.text(), 'Chapter I')
   assert.equal(r.headers.get('Set-Cookie'), null)
   assert.equal(r.headers.get('Access-Control-Allow-Origin'), null)
-  assert.equal(r.headers.get('Cache-Control'), 'private, max-age=86400')
+  assert.equal(r.headers.get('Cache-Control'), 'no-store')
   req.headers.set('Origin', 'http://127.0.0.1:48327')
   const desktop = await lookup(req, read)
   assert.equal(desktop.headers.get('Access-Control-Allow-Origin'), 'http://127.0.0.1:48327')
@@ -45,7 +71,7 @@ test('the book transport accepts only catalog editions and keeps the profile pri
     'https://mirrors.xmission.com/gutenberg/1/3/4/1342/1342-0.txt'])
 })
 test('the book transport rejects redirects, partial responses, HTML and oversized text', async () => {
-  const load = (status, headers, body = 'abc') => lookup(request('books/11'), () =>
+  const load = (status, headers, body = 'abc') => lookup(usBook('11'), () =>
     new Response(body, { status, headers: { 'Content-Type': 'text/plain', ...headers } }))
   for (const args of [[206], [302], [200, {'Content-Range': 'bytes 0-2/4'}],
     [200, {'Content-Type':'text/html'}], [200, {'Content-Length':'4194305'}]]) {

@@ -69,3 +69,42 @@ test('TV key dispatcher wakes on navigation but never reopens the bar on Back',(
   assert.equal(focused,2);
   key('Unidentified',461);assert.equal(stops,1);
 });
+
+test('TV remote hold edits one saved jump and consumes its release',()=>{
+  const start=app.indexOf('  var jumpSeconds='),end=app.indexOf("  document.getElementById('next')",start);
+  assert(start>0&&end>start);
+  const saved=new Map(),seeks=[];
+  function open(){
+    const nodes={},timers=new Map();
+    let clock=0;
+    const el=(tag,text)=>({textContent:text,dataset:{},children:[],setAttribute(){},select(){},focus(){},click(){this.onclick();},
+      appendChild(child){this.children.push(child);}});
+    const node=id=>nodes[id]??=el('div');
+    const context=vm.createContext({node,el,controlsVisible:true,lease:{},playbackGeneration:1,
+      guard:fn=>fn(),seek:s=>seeks.push(s),closeSing(){},showPlaybackControls(){},
+      button:(label,handler)=>Object.assign(el('button',label),{onclick:handler}),
+      localStorage:{setItem:(k,v)=>saved.set(k,v),getItem:k=>saved.get(k)},
+      clearTimeout:id=>timers.delete(id),setTimeout:fn=>{timers.set(++clock,fn);return clock;}});
+    vm.runInContext(app.slice(start,end),context);
+    return {node,timers,context};
+  }
+  const first=open(),control=first.node('forward'),key={key:'Enter',preventDefault(){}};
+  control.onkeydown(key);control.onkeyup(key);
+  assert.deepEqual(seeks,[10]);assert.equal(first.timers.size,0);
+  control.onkeydown(key);
+  control.onkeydown({...key,repeat:true});
+  assert.equal(first.timers.size,1);
+  [...first.timers.values()][0]();control.onkeyup(key);
+  const [,input,save]=first.node('tracklist').children;
+  assert.equal(input.value,'10');
+  input.value='0';save.click();assert.equal(saved.size,0);
+  input.value='11';save.click();
+  assert.deepEqual(seeks,[10]);assert.equal(saved.get('bluefin.playback.jump-forward-seconds'),'11');
+  const second=open();
+  second.node('forward').click();second.node('rewind').click();
+  assert.deepEqual(seeks,[10,11,-10]);
+  second.node('forward').onkeydown(key);
+  second.context.playbackGeneration++;
+  [...second.timers.values()][0]();
+  assert.equal(second.node('tracklist').children.length,0);
+});

@@ -171,6 +171,7 @@ fn nav_icon(shelf: Shelf) -> gpui::Svg {
         Shelf::Series => {
             "M4.8 4h14.4A2.8 2.8 0 0 1 22 6.8v8.4a2.8 2.8 0 0 1-2.8 2.8H4.8A2.8 2.8 0 0 1 2 15.2V6.8A2.8 2.8 0 0 1 4.8 4ZM8 21h8"
         }
+        Shelf::Remote => "M3 4h18v13H3zM12 17v4m-4 0h8M8 12l3-3 2 2 3-3",
         Shelf::Games => "M8 6h8q3 0 4 4l2 8q-1 4-5 0l-2-2H9l-2 2q-4 4-5 0l2-8q1-4 4-4zM6 11h4M8 9v4M15 12h.1M18 10h.1",
         Shelf::Sports => "M3 5h18v14H3zM12 5v14M15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
         Shelf::Collections => "M3 8h18v12H3zM5 5h14M8 2h8",
@@ -226,6 +227,8 @@ struct Bluefin {
     #[cfg(not(target_family = "wasm"))]
     tuning: Option<instance::Job<Tile>>,
     video_guide: video_guide::Guide,
+    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    jump_controls: video::JumpControls,
     downloads: availability::Downloads,
     rail_focus: Option<surface::Target>,
     feature_choice: usize,
@@ -386,6 +389,8 @@ impl Bluefin {
             #[cfg(not(target_family = "wasm"))]
             tuning: None,
             video_guide: Default::default(),
+            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            jump_controls: Default::default(),
             downloads: Default::default(),
             rail_focus: None,
             preferred_column: 0,
@@ -491,7 +496,7 @@ impl Bluefin {
         if let Some(i) = editions::index(self.shelf) {
             self.editions[i].leave();
         }
-        if self.shelf == Shelf::Settings {
+        if matches!(self.shelf, Shelf::Settings | Shelf::Remote) {
             self.finish_field(false);
             self.settings.leave();
         }
@@ -511,6 +516,9 @@ impl Bluefin {
         self.settings.public_from_settings = false;
         self.settings.market_page = None;
         self.shelf = shelf;
+        if shelf == Shelf::Remote {
+            self.settings.show_remote(true);
+        }
         self.editing_menu = false;
         self.selected = 0;
         self.parent = None;
@@ -713,6 +721,8 @@ impl Bluefin {
     }
     fn stop(&mut self, w: &mut Window) {
         self.video_guide.clear(w);
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        self.jump_controls.clear();
         self.slide = Default::default();
         self.pull = Default::default();
         #[cfg(target_family = "wasm")]
@@ -775,6 +785,16 @@ impl Bluefin {
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        if self.video_jump_key(e, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if self.remote_input(e, w, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // A held remote Select must not activate a newly opened confirmation.
         if e.is_held && matches!(key, "enter" | "space") {
             cx.stop_propagation();
@@ -833,7 +853,7 @@ impl Bluefin {
                     self.recording_seek(|at, _| at + if key == "left" { -15. } else { 30. })
                 }
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                "left" | "right" => p.jump(if key == "left" { -10. } else { 10. }),
+                "left" | "right" => p.jump(self.jump_controls.seconds(key == "right") as f64 * if key == "left" { -1. } else { 1. }),
                 _ => return,
             }
         } else if self
@@ -884,7 +904,7 @@ impl Bluefin {
             self.searching = true;
         } else if self.searching {
             match key {
-                "escape" | "back" | "down" | "tab" | "enter" if self.shelf == Shelf::Settings => {
+                "escape" | "back" | "down" | "tab" | "enter" if matches!(self.shelf, Shelf::Settings | Shelf::Remote) => {
                     self.finish_field(!matches!(key, "escape" | "back"));
                     if matches!(key, "tab" | "enter" | "down") {
                         self.settings_key("down");
@@ -994,7 +1014,7 @@ impl Bluefin {
             return;
         } else if self.shelf == Shelf::Sports {
             self.sports_key(key, cx);
-        } else if self.shelf == Shelf::Settings {
+        } else if matches!(self.shelf, Shelf::Settings | Shelf::Remote) {
             self.settings_key(key);
         } else if self.shelf == Shelf::More {
             match key {
@@ -2490,7 +2510,7 @@ impl Bluefin {
             .gap_3()
             .when(!stage.full_screen, |d| d.px(px(stage.bleed.max(8.))));
         let mut header = div().flex().flex_col().flex_none().gap_3().pb_2();
-        let title = if self.shelf == Shelf::Settings {
+        let title = if matches!(self.shelf, Shelf::Settings | Shelf::Remote) {
             self.settings.title()
         } else if self.shelf == Shelf::Sources && self.settings.public_from_settings {
             "Public libraries"
@@ -2514,7 +2534,7 @@ impl Bluefin {
         let short_search = self.shelf == Shelf::Search && self.searching && stage.height < 540.;
         if (!top && !short_search)
             || self.parent.is_some()
-            || matches!(self.shelf, Shelf::Settings | Shelf::Sources | Shelf::More)
+            || matches!(self.shelf, Shelf::Settings | Shelf::Remote | Shelf::Sources | Shelf::More)
         {
             if home && !top {
                 if pinned_home {
@@ -2546,6 +2566,7 @@ impl Bluefin {
                             | Shelf::Audiobooks
                             | Shelf::More
                             | Shelf::Settings
+                            | Shelf::Remote
                             | Shelf::Sources
                             | Shelf::Guide
                     );
@@ -2576,7 +2597,7 @@ impl Bluefin {
                 } else {
                     title_row
                 };
-                if !self.browse_header() || matches!(self.shelf, Shelf::More | Shelf::Settings | Shelf::Sources) {
+                if !self.browse_header() || matches!(self.shelf, Shelf::More | Shelf::Settings | Shelf::Remote | Shelf::Sources) {
                 header = header.child(
                     title_row
                         .when(
@@ -2611,10 +2632,10 @@ impl Bluefin {
                 }
             }
         }
-        if matches!(self.shelf, Shelf::Settings | Shelf::Sources) {
+        if matches!(self.shelf, Shelf::Settings | Shelf::Remote | Shelf::Sources) {
             header = header.children(self.page_progress(ink, cx));
         }
-        if self.shelf == Shelf::Settings {
+        if matches!(self.shelf, Shelf::Settings | Shelf::Remote) {
             if self.settings.overview() {
                 header = div()
                     .flex()
@@ -3667,6 +3688,10 @@ impl Bluefin {
 }
 impl Render for Bluefin {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(remote) = self.remote_surface(w, cx) {
+            return remote;
+        }
         if !self.games.active() { self.games.sync_image(w); }
         #[cfg(target_family = "wasm")]
         if std::mem::take(&mut self.dismiss_video) {
@@ -3993,7 +4018,7 @@ impl Bluefin {
             let title = match self.shelf {
                 Shelf::Guide => "Live TV",
                 Shelf::Live => "Explore",
-                Shelf::More | Shelf::Settings | Shelf::Sources => "",
+                Shelf::More | Shelf::Settings | Shelf::Remote | Shelf::Sources => "",
                 _ => self.shelf.title(),
             };
             div().flex().flex_col().flex_1().min_h_0().min_w_0()
@@ -4201,6 +4226,11 @@ pub fn run() {
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub fn start() {
+    #[cfg(not(feature = "static-site"))]
+    if web_sys::window().and_then(|w| w.location().pathname().ok()).as_deref() == Some("/remote.html") {
+        settings::open_receiver();
+        return;
+    }
     #[cfg(feature = "static-site")]
     if web_sys::window().and_then(|w|w.location().pathname().ok()).is_some_and(|p| matches!(p.as_str(), "/play.html" | "/play")) {
         return;

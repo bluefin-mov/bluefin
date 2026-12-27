@@ -195,6 +195,7 @@ if $DRY_RUN; then
   # shellcheck disable=SC2016  # printed as written: the session is named when it starts
   S='$FERROFIN_GATES_DIR/runs/<session>'
   echo "preflight: passed; image $IMAGE ($IMAGE_ID), commit $COMMIT${PREVIOUS:+, previous $PREVIOUS}"
+  if [ -n "$PREVIOUS" ]; then echo "proofs: python3 gates/playback/verify.py --out $S/playback-proofs.json"; fi
   for gate in "${GATES[@]}"; do set_command "$gate"; echo "$gate: ${CMD[*]}"; done
   exit 0
 fi
@@ -236,6 +237,18 @@ for gate in "${GATES[@]}"; do
     python3 gates/session.py gate "$S" "$gate" failed --note "$moved"
     echo "== $gate: not started: $moved" >&2
     failed=1; continue
+  fi
+  if [ "$gate" = bench ] && [ -n "$PREVIOUS" ]; then
+    # A release comparison requires fresh receipts from the checkout being validated.
+    if [ "$DIRTY" != false ] || ! test "$(git rev-parse HEAD)" = "$COMMIT" ||
+       ! git status --porcelain >"$S/proof-tree" || [ -s "$S/proof-tree" ] ||
+       ! python3 gates/playback/verify.py --out "$S/playback-proofs.json" >"$S/proofs.log" 2>&1 ||
+       ! test "$(git rev-parse HEAD)" = "$COMMIT" ||
+       ! git status --porcelain >"$S/proof-tree" || [ -s "$S/proof-tree" ]; then
+      python3 gates/session.py gate "$S" "$gate" failed --note "Release needs a clean, unchanged commit and passing playback proofs"
+      echo "== $gate: release proof gate failed (see $S/proofs.log)" >&2
+      failed=1; continue
+    fi
   fi
   echo "== $gate: ${CMD[*]}"
   CURRENT=$gate

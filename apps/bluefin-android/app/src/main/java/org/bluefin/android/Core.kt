@@ -21,6 +21,11 @@ import java.security.MessageDigest
 class BluefinApplication : android.app.Application() {
     override fun onCreate() {
         super.onCreate()
+        if (android.os.Build.VERSION.SDK_INT >= 28 &&
+            android.app.Application.getProcessName() == "$packageName:remote") {
+            android.webkit.WebView.setDataDirectorySuffix("remote")
+            return
+        }
         NativeCore.initialize(this)
     }
 }

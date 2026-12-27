@@ -173,7 +173,7 @@ test('paired page batches wire frames without delaying the first frame or changi
  assert(source.state().reads<=33,'Read-ahead plus the consumed first frame stays bounded');
  const chunks=[first.value];for(;;){const r=await reader.read();if(r.done)break;chunks.push(r.value);}
  assert.equal(chunks.reduce((n,c)=>n+c.length,0),lengths.reduce((n,v)=>n+v,0));
- assert.deepEqual(chunks.map(c=>c.length),[8192,262144,319]);
+ assert.deepEqual(chunks.map(c=>c.length),lengths);
  const all=Buffer.concat(chunks.map(c=>Buffer.from(c)));
  let offset=0;for(let i=0;i<lengths.length;i++){
    assert(all.subarray(offset,offset+lengths[i]).every(x=>x===(i+1)%251));offset+=lengths[i];
@@ -266,7 +266,7 @@ test('paired video read-ahead stops at 256 KiB until the decoder consumes bytes'
    const first=await reader.read();assert.equal(first.value.length,8192);
    await new Promise(resolve=>setTimeout(resolve,5));
    assert.equal(source.state().reads,33,'Read-ahead replenishes only consumed bytes');
-   const second=await reader.read();assert.equal(second.value.length,262144);
+   const second=await reader.read();assert.equal(second.value.length,8192);
    await new Promise(resolve=>setTimeout(resolve,5));
    assert.equal(source.state().reads,65,'One decoder pull can transfer 32 buffered frames');
  } finally {
@@ -302,4 +302,51 @@ test('updated page honors the previous worker 64 KiB batch limit',async()=>{
  for(;;){const {done,value}=await reader.read();if(done)break;sizes.push(value.length);}
  assert.deepEqual(sizes,[8192,65536,65536,65536,65536]);
  assert.equal(source.state().free,1);await s.message('a',{op:'clear'});
+});
+
+test('tiny frames cannot exhaust the batch descriptor budget',async()=>{
+ const s=setup(),source=frames(Array(1024).fill(1));
+ pairedPage(s,async()=>source);
+ const ack=await pairedStart(s),response=await s.get('a',ack.route);
+ await new Promise(resolve=>setTimeout(resolve,10));
+ assert.equal(source.state().reads,32);
+ await response.body.cancel();
+ await s.message('a',{op:'clear'});
+});
+test('a frame view never transfers adjacent payload bytes',async()=>{
+ const s=setup(),source=frames([]),slab=new Uint8Array([22,33,44]);
+ let done=false;
+ source.next=async()=>done?null:(done=true,slab.subarray(1,2));
+ pairedPage(s,async()=>source);
+ const ack=await pairedStart(s),response=await s.get('a',ack.route);
+ const reader=response.body.getReader(),chunk=(await reader.read()).value;
+ assert.deepEqual([...chunk],[33]);assert.equal(chunk.buffer.byteLength,1);
+ assert.deepEqual([...slab],[22,33,44]);assert((await reader.read()).done);
+ await s.message('a',{op:'clear'});
+});
+
+test('a paired progressive seek can outlive the ordinary header timeout, and cancellation still wins',async()=>{
+ const s=setup(),ack=await pairedStart(s),timers=[];
+ const setTimer=s.context.setTimeout;
+ s.context.setTimeout=(fn,ms)=>{timers.push(ms);return setTimer(fn,ms);};
+ pairedPage(s,async()=>frames([8]));
+ for(const [range,budget] of [['bytes=0-',10000],['bytes=32768-',25000]]){
+   timers.length=0;
+   const response=await s.get('a',ack.route,{headers:{Range:range}});
+   assert.equal(timers[0],budget);
+   await response.arrayBuffer();
+ }
+ const cancel=new AbortController();
+ let opened;
+ const entered=new Promise(resolve=>{opened=resolve;});
+ let finish;
+ const stream=frames([16]);
+ pairedPage(s,async()=>{opened();await new Promise(resolve=>{finish=resolve;});return stream;});
+ const response=s.get('a',ack.route,{headers:{Range:'bytes=999-'},signal:cancel.signal});
+ await entered;cancel.abort();
+ assert.equal((await response).status,502);
+ finish();
+ for(let i=0;i<100&&!stream.state().free;i++)await new Promise(resolve=>setTimeout(resolve,2));
+ assert.equal(stream.state().free,1);
+ await s.message('a',{op:'clear'});
 });

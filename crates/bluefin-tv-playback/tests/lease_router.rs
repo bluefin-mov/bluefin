@@ -1006,3 +1006,38 @@ async fn web_hls_children_keep_cookie_scope_and_recheck_parent() {
         StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn dropped_delete_does_not_cancel_release_or_acknowledge_a_duplicate_early() {
+    let inner = Backend::new();
+    let stops = inner.stops.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let finish = Arc::new(tokio::sync::Notify::new());
+    let app: axum::Router = routes(RacingBackend {
+        inner,
+        started: started.clone(),
+        finish: finish.clone(),
+    });
+    let lease = create(&app).await;
+    let url = lease["mediaUrl"].as_str().unwrap();
+    let stop = lease["releaseUrl"].as_str().unwrap();
+    let media = tokio::spawn(app.clone().oneshot(req("GET", url, Body::empty())));
+    started.notified().await;
+    let first = tokio::spawn(app.clone().oneshot(req("DELETE", stop, Body::empty())));
+    tokio::task::yield_now().await;
+    first.abort();
+    let second = tokio::spawn(app.clone().oneshot(req("DELETE", stop, Body::empty())));
+    tokio::task::yield_now().await;
+    assert!(!second.is_finished());
+    assert_eq!(stops.load(Ordering::SeqCst), 0);
+    finish.notify_one();
+    assert_eq!(
+        media.await.unwrap().unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        second.await.unwrap().unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+}

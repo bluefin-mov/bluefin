@@ -1,0 +1,176 @@
+#[kani::proof]
+#[kani::unwind(35)]
+fn media_read_needs_current_owner_approval() {
+    use resource_grant::*;
+    let subject = || Subject {
+        account: kani::any(),
+        endpoint: kani::any(),
+    };
+    let owner = subject();
+    let viewer = subject();
+    let resource: [u8; 32] = kani::any();
+    let scope = match kani::any::<u8>() {
+        0 => Scope::StorageCapacity,
+        1 => Scope::CatalogRead,
+        _ => Scope::MediaRead,
+    };
+    let lease = Grant {
+        id: kani::any(),
+        issuer: subject(),
+        subject: subject(),
+        resource: kani::any(),
+        scope,
+        generation: kani::any(),
+        not_before_ms: kani::any(),
+        expires_ms: kani::any(),
+    };
+    let epoch: u64 = kani::any();
+    let status = match kani::any::<u8>() {
+        0 => Liveness::Unknown,
+        1 => Liveness::Revoked,
+        _ => Liveness::Active { generation: epoch },
+    };
+    let now: u64 = kani::any();
+    let present = kani::any();
+    let allowed = authorize(
+        if present { Some(&lease) } else { None },
+        owner,
+        viewer,
+        resource,
+        Scope::MediaRead,
+        now,
+        status,
+    );
+    if allowed {
+        assert!(
+            present
+                && matches!(status, Liveness::Active { .. })
+                && lease.generation == epoch
+                && epoch > 0
+        );
+        assert!(
+            now >= lease.not_before_ms && now < lease.expires_ms && lease.scope == Scope::MediaRead
+        );
+        assert!(
+            lease.subject.account == viewer.account && lease.subject.endpoint == viewer.endpoint
+        );
+        assert!(lease.issuer.account == owner.account && lease.issuer.endpoint == owner.endpoint);
+        assert!(resource == lease.resource && resource != [0; 32] && lease.id != [0; 32]);
+        assert!(
+            viewer.account != [0; 32]
+                && viewer.endpoint != [0; 32]
+                && owner.account != [0; 32]
+                && owner.endpoint != [0; 32]
+        );
+    }
+    kani::cover!(allowed);
+    kani::cover!(!allowed && present && matches!(status, Liveness::Revoked));
+}
+#[kani::proof]
+fn relay_ceiling() {
+    let rate: u64 = kani::any();
+    let limit = relay_budget(Some(rate));
+    let reference = (rate as u128 * 3 / 5).clamp(135000, 40000000);
+    assert!(limit as u128 == reference);
+    assert!(relay_budget(None) == 4000000);
+    kani::cover!(limit == 135000);
+    kani::cover!(limit > 135000 && limit < 40000000);
+    kani::cover!(limit == 40000000);
+}
+
+#[kani::proof]
+fn ticks_fit_server() {
+    let v = f64::from_bits(kani::any());
+    let t = ticks(v);
+    assert!(t <= i64::MAX as u64);
+    kani::cover!(t == i64::MAX as u64);
+    kani::cover!(t == 1);
+    kani::cover!(t == 0);
+}
+
+#[kani::proof]
+fn exact_admission() {
+    let pending: Option<u64> = kani::any();
+    let (request, available): (u64, u64) = kani::any();
+    let ok = fits_capacity(pending, request, available);
+    assert_eq!(
+        ok,
+        request > 0 && pending.is_some_and(|n| n as u128 + request as u128 <= available as u128)
+    );
+    kani::cover!(ok && request == available);
+    kani::cover!(!ok && pending == Some(u64::MAX) && request == 1);
+}
+
+#[kani::proof]
+fn no_stale_completion() {
+    use decision::{Retirement::*, retire};
+    let (eof, failed, current, ack, next) = kani::any::<(bool, bool, bool, bool, bool)>();
+    let result = retire(eof, failed, current, ack, next);
+    let eligible = eof && !failed && current && ack;
+    assert_eq!(result == Advance, eligible && next);
+    assert_eq!(result == Complete, eligible && !next);
+    kani::cover!(result == Advance);
+    kani::cover!(result == Complete);
+    kani::cover!(result == Failed && eof);
+    kani::cover!(result == CleanupPending);
+    kani::cover!(result == Superseded);
+}
+
+#[kani::proof]
+fn disk_and_alias_limits() {
+    use storage_capacity::*;
+    let quota = Quota {
+        bytes: kani::any(),
+        entries: kani::any(),
+    };
+    let used = Usage {
+        bytes: kani::any(),
+        entries: kani::any(),
+    };
+    let disk = DiskSpace {
+        free_bytes: kani::any(),
+        reserve_bytes: kani::any(),
+    };
+    let size: u64 = kani::any();
+    let available = quota.remaining_after(used, size, disk);
+    let next = used.bytes as u128 + size as u128;
+    let physical = disk.reserve_bytes as u128 + size as u128;
+    let valid = size != 0
+        && next <= quota.bytes as u128
+        && used.entries < quota.entries
+        && physical <= disk.free_bytes as u128;
+    assert!(available.is_some() == valid);
+    if let Some(remaining) = available {
+        assert_eq!(
+            remaining as u128,
+            (quota.bytes as u128 - next).min(disk.free_bytes as u128 - physical)
+        );
+    }
+    kani::cover!(available == Some(0));
+    kani::cover!(available.is_none() && used.entries == u32::MAX);
+    kani::cover!(available.is_some_and(|n| n > 0));
+}
+
+#[kani::proof]
+fn reserve_for_all_grants() {
+    use storage_capacity::*;
+    let quota = || Quota {
+        bytes: kani::any(),
+        entries: kani::any(),
+    };
+    let (limit, used, request) = (quota(), quota(), quota());
+    let (free, physical, floor): (u64, u64, u64) = kani::any();
+    let reserved = limit.can_reserve(used, request, free, physical, floor);
+    let total = used.bytes as u128 + request.bytes as u128;
+    let safe = (physical as u128) + (free as u128).saturating_sub(floor as u128);
+    assert_eq!(
+        reserved,
+        request.bytes != 0
+            && request.entries != 0
+            && total <= safe
+            && total <= limit.bytes as u128
+            && used.entries as u64 + request.entries as u64 <= limit.entries as u64
+    );
+    kani::cover!(reserved);
+    kani::cover!(!reserved && total > u64::MAX as u128);
+}

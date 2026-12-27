@@ -4,7 +4,7 @@
 
 Music Services is available from Music and account settings. Connected services appear first. Add Service opens a compact provider picker, and each provider states which actions are available. Platform controls use Bluefin's existing colors and accessibility preferences. Provider branding remains the provider's own.
 
-Spotify is a user-directed playlist-metadata source. Users connect their own account, choose an owned or collaborative playlist or their saved songs, connect Apple Music, review destination matches, then explicitly create a destination playlist. Connecting, reading, matching, and reviewing do not write to a music library.
+Spotify is a user-directed playlist-metadata source. Users connect their own account, choose a playlist they own or their saved songs, connect Apple Music, review destination matches, then explicitly create a destination playlist. Connecting, reading, matching, and reviewing do not write to a music library.
 
 Playlist-file import uses the same review flow. It reads only the selected metadata file and never follows file paths or downloads audio. Accepted files are UTF-8 JSON or CSV, bounded to 1 MiB and 5,000 rows. CSV has `Title` or `Track name` and `Artist` or `Artist name` columns, with optional `Album`, `ISRC`, and `DurationMs`. JSON has an optional `name` and a `tracks` array. A track contains `title`, `artists`, and optional `id`, `isrc`, `durationMs`, and `explicit`. The parser preserves row order and repeated songs.
 
@@ -14,7 +14,7 @@ Apple Music is the initial destination. Copies create a new playlist. Subsequent
 
 | Service | Available integration boundary |
 | --- | --- |
-| Spotify | PKCE authorization, current-user identity verification, readable playlists and saved songs, user-directed metadata transfer. No Spotify stream enters Bluefin's player, offline storage, audio processing, AI features, or mesh. |
+| Spotify | PKCE authorization, current-user identity verification, playlists the signed-in user owns and their saved songs, user-directed metadata transfer. No Spotify stream enters Bluefin's player, offline storage, audio processing, AI features, or mesh. |
 | Apple Music | Existing MusicKit playback and library UI, official catalog lookup, reviewed creation and append of library playlists. Native MusicKit manages authorization; the browser uses the existing MusicKit JS connection. |
 | YouTube | Existing official provider opening/playback remains separate. Full YouTube Music library access is not implied by YouTube playlist support. |
 | YouTube Music | Open the official service or import a supported user-selected playlist export. A live Google Data Portability adapter is not claimed. |
@@ -40,7 +40,7 @@ A timed-out create or append is an unknown outcome. It is not retried as a fresh
 
 ## Spotify application setup
 
-A registered Spotify app and its exact registered HTTPS callback are required. Client IDs are public application identifiers; client secrets must never be placed in browser assets or native app bundles. The client uses authorization code with PKCE and requests only `playlist-read-private`, `playlist-read-collaborative`, and `user-library-read`. This transfer flow does not request Spotify playback, email, or playlist-write access.
+A registered Spotify app and its exact registered HTTPS callback are required. Client IDs are public application identifiers; client secrets must never be placed in browser assets or native app bundles. The client uses authorization code with PKCE and requests only `playlist-read-private` and `user-library-read`. This transfer flow does not request Spotify playback, email, or playlist-write access.
 
 An instance can expose its validated public registration through `GET /Bluefin/MusicServices/Configuration`. The configuration uses `BLUEFIN_SPOTIFY_CLIENT_ID`, `BLUEFIN_SPOTIFY_REDIRECT_URI`, and optional `BLUEFIN_SPOTIFY_NATIVE_REDIRECT_URI`. Missing or invalid registration produces a configuration-needed state. The browser callback must be served at its registered, stable HTTPS address. Native automatic return additionally requires an actually configured associated domain; unsupported native return paths use an explicit, state-checked return-address flow.
 

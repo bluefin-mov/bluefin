@@ -494,6 +494,17 @@ pub mod web_match {
     }
 }
 
+/// Only exchange session descriptions. The browser owns capture and media.
+#[cfg(target_arch = "wasm32")]
+pub async fn screen_link(code: Option<&str>) -> std::result::Result<watch::Meeting, &'static str> {
+    let relays = crate::web_device_links::relays()
+        .await
+        .map_err(|_| "Connect relays unavailable.")?;
+    watch::Meeting::screen(relays, code)
+        .await
+        .map_err(|_| "Could not open the screen invitation.")
+}
+
 /// Watch invitations have separate keys and cannot authorize device links.
 #[cfg(target_arch = "wasm32")]
 pub mod watch {

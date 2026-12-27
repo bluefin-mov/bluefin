@@ -153,6 +153,12 @@ struct RoomPlayer: View {
     let streamTitle: String
     @StateObject private var guide = PlaybackGuide()
     @AppStorage(PlayerEpisodes.autoplayKey) private var nextAutomatically = true
+    @AppStorage(PlayerJumpDirection.backwardKey) private var jumpBackward = "10"
+    @AppStorage(PlayerJumpDirection.forwardKey) private var jumpForward = "10"
+    @State private var editingJump: PlayerJumpDirection?
+    @State private var jumpDraft = ""
+    @State private var jumpPress = PlayerJumpPress()
+    @State private var jumpHold: Task<Void, Never>?
     @State private var docked = false
     let close: () -> Void
     var minimize: (() -> Void)?
@@ -485,8 +491,8 @@ struct RoomPlayer: View {
         activity += 1
         switch key {
         case "play": toggle()
-        case "rewind": seek(position - 10)
-        case "forward": seek(position + 10)
+        case "rewind": seek(position - PlayerJumpDuration.seconds(jumpBackward))
+        case "forward": seek(position + PlayerJumpDuration.seconds(jumpForward))
         case "cc": captions.toggle()
         case "expand":
             expanded.toggle()
@@ -533,8 +539,8 @@ struct RoomPlayer: View {
             }
         case "tv-back": open()
         case "tv-select", "tv-play": if !options.powerOff { toggle() }
-        case "tv-left": if !options.powerOff { seek(position - 10) }
-        case "tv-right": if !options.powerOff { seek(position + 10) }
+        case "tv-left": if !options.powerOff { seek(position - PlayerJumpDuration.seconds(jumpBackward)) }
+        case "tv-right": if !options.powerOff { seek(position + PlayerJumpDuration.seconds(jumpForward)) }
         case "tv-up", "louder": player.volume = min(1, player.volume + 0.1)
         case "tv-down", "quieter": player.volume = max(0, player.volume - 0.1)
         case "group-edit": editGroup(true)
@@ -659,6 +665,7 @@ struct RoomPlayer: View {
         #if os(tvOS)
         if key == .select {
             selectHeld = down && !cancelled
+            if handleJumpPress(down, cancelled: cancelled) { return }
             if handleSkipPress(down, cancelled: cancelled) { return }
             if visible {
                 if !down && !cancelled {
@@ -695,7 +702,7 @@ struct RoomPlayer: View {
             } else { moveDeck(key) }
             activity += 1
         } else if flat {
-            if key == .leftArrow || key == .rightArrow { seek(position + (key == .leftArrow ? -10 : 10)) }
+            if key == .leftArrow || key == .rightArrow { seek(position + (key == .leftArrow ? -PlayerJumpDuration.seconds(jumpBackward) : PlayerJumpDuration.seconds(jumpForward))) }
             open()
         } else {
             options.camera.pan(key == .leftArrow ? -40 : key == .rightArrow ? 40 : 0,
@@ -710,8 +717,8 @@ struct RoomPlayer: View {
         switch key {
         case "play": return playing ? "Pause" : "Play"
         case "cc": return "Closed captions"
-        case "rewind": return "Back 10 seconds"
-        case "forward": return "Forward 10 seconds"
+        case "rewind": return "Jump back " + (PlayerJumpDuration.normalized(jumpBackward) ?? "10") + " seconds"
+        case "forward": return "Jump forward " + (PlayerJumpDuration.normalized(jumpForward) ?? "10") + " seconds"
         case "expand": return expanded ? "Exit full screen room" : "Full screen room"
         case "minimize": return "Minimize TV"
         case "collapse": return "Minimize to mini player"
@@ -735,8 +742,8 @@ struct RoomPlayer: View {
         case "tv-down", "quieter": return "Volume −"
         case "tv-select": return playing ? "Pause" : "Play"
         case "tv-back": return "Back"
-        case "tv-left": return "−10s"
-        case "tv-right": return "+10s"
+        case "tv-left": return "−" + (PlayerJumpDuration.normalized(jumpBackward) ?? "10") + "s"
+        case "tv-right": return "+" + (PlayerJumpDuration.normalized(jumpForward) ?? "10") + "s"
         case "raster": return "Aspect ratio · " + ["Original", "Zoom to fill", "Stretch to fill"][options.fit]
         case "spin": return options.rear ? "Face the TV" : "Look behind"
         case "lines": return "Scan lines"
@@ -777,16 +784,16 @@ struct RoomPlayer: View {
         case "panel-back": return "chevron.left"
         case "light-options": return "slider.horizontal.3"
         case "tv-select": return playing ? "pause.fill" : "play.fill"
-        case "tv-left": return "gobackward.10"
-        case "tv-right": return "goforward.10"
+        case "tv-left": return "gobackward"
+        case "tv-right": return "goforward"
         case "quieter": return "speaker.wave.1"
         case "louder": return "speaker.wave.3"
         case "tv-up": return "chevron.up"
         case "tv-down": return "chevron.down"
         case "tv-back": return "arrow.uturn.backward"
         case "play": return playing ? "pause.fill" : "play.fill"
-        case "rewind": return "gobackward.10"
-        case "forward": return "goforward.10"
+        case "rewind": return "gobackward"
+        case "forward": return "goforward"
         case "expand": return expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
         case "picture": return "cube"
         case "lighting": return "lightbulb"
@@ -1390,6 +1397,9 @@ struct RoomPlayer: View {
                 }
             }
         }
+        .modifier(PlayerJumpEditor(direction: $editingJump, draft: $jumpDraft, backward: $jumpBackward, forward: $jumpForward))
+        .onChange(of: editingJump) { value in if value == nil { selectHeld = false; activity += 1 } }
+        .onDisappear { jumpHold?.cancel(); _ = jumpPress.end(cancelled: true) }
         .fullScreenCover(isPresented: $native, onDismiss: {
             if resumeNative && player.rate == 0 {
                 if let playback { playback.resume() } else { player.play() }
@@ -1409,6 +1419,12 @@ struct RoomPlayer: View {
     let close: () -> Void
     @StateObject private var guide = PlaybackGuide()
     @AppStorage(PlayerEpisodes.autoplayKey) private var nextAutomatically = true
+    @AppStorage(PlayerJumpDirection.backwardKey) private var jumpBackward = "10"
+    @AppStorage(PlayerJumpDirection.forwardKey) private var jumpForward = "10"
+    @State private var editingJump: PlayerJumpDirection?
+    @State private var jumpDraft = ""
+    @State private var jumpPress = PlayerJumpPress()
+    @State private var jumpHold: Task<Void, Never>?
     @State private var flatZoom = false
     @State private var focus = "play"
     @State private var visible = true
@@ -1436,8 +1452,8 @@ struct RoomPlayer: View {
     private func label(_ key: String) -> String {
         switch key {
         case "play": return playing ? "Pause" : "Play"
-        case "rewind": return "Back 10 seconds"
-        case "forward": return "Forward 10 seconds"
+        case "rewind": return "Jump back " + (PlayerJumpDuration.normalized(jumpBackward) ?? "10") + " seconds"
+        case "forward": return "Jump forward " + (PlayerJumpDuration.normalized(jumpForward) ?? "10") + " seconds"
         default: return key
         }
     }
@@ -1446,8 +1462,8 @@ struct RoomPlayer: View {
     private func run(_ key: String) {
         switch key {
         case "play": playback?.toggle()
-        case "rewind": seek(position - 10)
-        case "forward": seek(position + 10)
+        case "rewind": seek(position - PlayerJumpDuration.seconds(jumpBackward))
+        case "forward": seek(position + PlayerJumpDuration.seconds(jumpForward))
         case "zoom-tv": flatZoom.toggle()
         case "system": resumeNative = playing; native = true
         default: break
@@ -1455,6 +1471,7 @@ struct RoomPlayer: View {
     }
     private func press(_ key: UIPress.PressType, _ down: Bool, _ cancelled: Bool) {
         if key == .select { selectHeld = down && !cancelled }
+        if key == .select && handleJumpPress(down, cancelled: cancelled) { return }
         if key == .select && handleSkipPress(down, cancelled: cancelled) { return }
         guard !cancelled else { return }
         activity += 1
@@ -1467,7 +1484,7 @@ struct RoomPlayer: View {
             if key == .playPause { run("play") }
             else if visible { moveDeck(key) }
             else {
-                if key == .leftArrow || key == .rightArrow { seek(position + (key == .leftArrow ? -10 : 10)) }
+                if key == .leftArrow || key == .rightArrow { seek(position + (key == .leftArrow ? -PlayerJumpDuration.seconds(jumpBackward) : PlayerJumpDuration.seconds(jumpForward))) }
                 focus = "play"; visible = true
             }
         }
@@ -1529,6 +1546,9 @@ struct RoomPlayer: View {
             else { close() }
         }
         #endif
+        .modifier(PlayerJumpEditor(direction: $editingJump, draft: $jumpDraft, backward: $jumpBackward, forward: $jumpForward))
+        .onChange(of: editingJump) { value in if value == nil { selectHeld = false; activity += 1 } }
+        .onDisappear { jumpHold?.cancel(); _ = jumpPress.end(cancelled: true) }
         .fullScreenCover(isPresented: $native) { NativeRoomVideo(player: player, resume: $resumeNative).ignoresSafeArea() }
     }
 }
@@ -1538,7 +1558,7 @@ private extension RoomPlayer {
     var preventIdleDismissal: Bool {
         // On TV the scrubber stays selected between button presses. On a
         // touchscreen the slider owns a continuous drag until finger-up.
-        native || status != nil || selectHeld || (!television && scrubbing)
+        native || status != nil || editingJump != nil || selectHeld || (!television && scrubbing)
     }
 
     func dismissControls() {
@@ -1600,10 +1620,42 @@ private extension RoomPlayer {
         if !cancelled { playback?.skip(pressedMarker); focus = "play"; activity += 1 }
         return true
     }
-    var deckTransport: [String] {
-        var keys = duration > 0 ? ["restart", "rewind", "play", "forward"] : ["play"]
-        if episodeControls && playback?.followingEpisode != nil { keys.append("next") }
-        return keys
+    var deckTransport: [String] { ["previous", "rewind", "play", "forward", "next"] }
+    func transportEnabled(_ key: String) -> Bool {
+        switch key {
+        case "previous": return playback?.onPrevious != nil
+        case "next": return playback?.onNext != nil
+        case "rewind", "forward": return duration > 0
+        default: return true
+        }
+    }
+    func editJump(_ direction: PlayerJumpDirection) {
+        activity += 1
+        jumpDraft = PlayerJumpDuration.normalized(direction == .backward ? jumpBackward : jumpForward) ?? "10"
+        editingJump = direction
+    }
+    func handleJumpPress(_ down: Bool, cancelled: Bool) -> Bool {
+        if down {
+            #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
+            guard panel == "playback" else { return false }
+            #endif
+            guard visible, guide.menu.isEmpty, let direction = PlayerJumpDirection(control: focus), transportEnabled(focus) else { return false }
+            activity += 1
+            let id = jumpPress.begin(direction)
+            jumpHold?.cancel()
+            jumpHold = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 550_000_000)
+                guard !Task.isCancelled, let direction = jumpPress.hold(id) else { return }
+                editJump(direction)
+            }
+            return true
+        }
+        guard jumpPress.pending else { return false }
+        jumpHold?.cancel(); jumpHold = nil
+        if let direction = jumpPress.end(cancelled: cancelled) {
+            run(direction == .backward ? "rewind" : "forward")
+        }
+        return true
     }
     var deckTools: [String] {
         var keys = ["subtitles", "audio"]
@@ -1621,6 +1673,7 @@ private extension RoomPlayer {
     }
     var moreKeys: [String] {
         var keys = [String]()
+        if duration > 0 { keys.append("restart") }
         if episodeControls { keys.append("episodes") }
         if playback?.videoAccount != nil { keys.append("cast") }
         if localVideo && playback?.onVideoOptions != nil { keys.append("quality") }
@@ -1670,7 +1723,7 @@ private extension RoomPlayer {
         case "cast": return [guide.credits.indices.map { "person-\($0)" }].filter { !$0.isEmpty }
         case "":
             let header = outputs + (explored && !flat ? ["center"] : [])
-            let transport = deckTransport + (duration > 0 ? ["scrub"] : [])
+            let transport = deckTransport.filter { transportEnabled($0) } + (duration > 0 ? ["scrub"] : [])
             return [header, quickKeys, roomTools + deckTools, transport].filter { !$0.isEmpty }
         default: return optionKeys.map { [$0] }
         }
@@ -1710,8 +1763,8 @@ private extension RoomPlayer {
         let horizontal = key == .leftArrow || key == .rightArrow
         let delta = key == .upArrow || key == .leftArrow ? -1 : 1
         if current == "scrub" && horizontal {
-            if key == .leftArrow && !scrubbing { focus = deckTransport.last ?? "play"; return }
-            position = min(duration, max(0, position + 10 * Double(delta)))
+            if key == .leftArrow && !scrubbing { focus = deckTransport.last(where: { transportEnabled($0) }) ?? "play"; return }
+            position = min(duration, max(0, position + (delta < 0 ? -PlayerJumpDuration.seconds(jumpBackward) : PlayerJumpDuration.seconds(jumpForward))))
             seek(position)
             return
         }
@@ -1728,9 +1781,11 @@ private extension RoomPlayer {
         if guide.menu.isEmpty { focus = target } else { guide.cursor = target }
     }
     func pick(_ key: String) {
+        guard transportEnabled(key) else { return }
         activity += 1
         switch key {
         case "extras", "audio", "subtitles", "speed", "episodes", "cast", "quality", "information": openDeck(key)
+        case "previous": playback?.previousTrack()
         case "restart": seek(0)
         case "scrub": scrubbing.toggle()
         case "favorite": playback?.onFavorite?()
@@ -1788,6 +1843,9 @@ private extension RoomPlayer {
         case "favorite": return playback?.isFavorite == true ? "Remove favorite" : "Add favorite"
         case "speed": return "Playback speed"
         case "extras": return "More"
+        case "previous": return "Skip back"
+        case "rewind": return "Jump back " + (PlayerJumpDuration.normalized(jumpBackward) ?? "10") + " seconds"
+        case "forward": return "Jump forward " + (PlayerJumpDuration.normalized(jumpForward) ?? "10") + " seconds"
         case "restart": return "Restart"
         case "next": return "Next episode"
         case "upnext": return "Next episode · " + (playback?.followingEpisode?.title ?? "")
@@ -1822,10 +1880,10 @@ private extension RoomPlayer {
     }
     func deckIcon(_ key: String) -> String {
         switch key {
-        case "restart": return "backward.end.fill"
+        case "previous", "restart": return "backward.end.fill"
         case "next": return "forward.end.fill"
-        case "rewind": return "backward.fill"
-        case "forward": return "forward.fill"
+        case "rewind": return "gobackward"
+        case "forward": return "goforward"
         case "subtitles": return "captions.bubble"
         case "audio": return "speaker.wave.2"
         case "favorite": return playback?.isFavorite == true ? "heart.fill" : "heart"
@@ -1865,12 +1923,19 @@ private extension RoomPlayer {
     var toolSize: CGFloat { television ? 31 : 19 }
     var playerControlFont: Font { .system(size: 26, weight: .semibold) }
     var accent: Color { BluefinStyle.brand }
-    @ViewBuilder func tapTarget<Content: View>(_ key: String, @ViewBuilder content: () -> Content) -> some View {
+    @ViewBuilder func tapTarget<Content: View>(_ key: String, @ViewBuilder content: @escaping () -> Content) -> some View {
         #if os(tvOS)
         content().accessibilityElement(children: .combine).accessibilityIdentifier("player-" + key)
         #else
-        Button { pick(key) } label: { content().contentShape(Rectangle()) }.buttonStyle(PlayerButtonStyle())
-            .accessibilityIdentifier("player-" + key)
+        if let direction = PlayerJumpDirection(control: key) {
+            PlayerJumpButton(tap: { pick(key) }, edit: { editJump(direction) }) {
+                content().contentShape(Rectangle())
+            }.buttonStyle(PlayerButtonStyle())
+                .accessibilityIdentifier("player-" + key)
+        } else {
+            Button { pick(key) } label: { content().contentShape(Rectangle()) }.buttonStyle(PlayerButtonStyle())
+                .accessibilityIdentifier("player-" + key)
+        }
         #endif
     }
     func toolStrip(_ keys: [String], titled: Bool = false) -> some View {
@@ -1880,6 +1945,13 @@ private extension RoomPlayer {
                 tapTarget(key) {
                     HStack(spacing: 10) {
                         Image(systemName: deckIcon(key)).font(.system(size: toolSize, weight: .semibold))
+                            .overlay {
+                                if let direction = PlayerJumpDirection(control: key) {
+                                    Text(PlayerJumpDuration.normalized(direction == .backward ? jumpBackward : jumpForward) ?? "10")
+                                        .font(.system(size: television ? 12 : 8, weight: .bold)).lineLimit(1).minimumScaleFactor(0.4)
+                                        .frame(width: television ? 24 : 17)
+                                }
+                            }
                         if titled {
                             Text(deckTitle(key)).font(playerControlFont).lineLimit(1)
                         }
@@ -1889,6 +1961,8 @@ private extension RoomPlayer {
                     .playerFocus(active, quiet: true)
                     .accessibilityLabel(deckTitle(key))
                 }
+                .disabled(!transportEnabled(key))
+                .opacity(transportEnabled(key) ? 1 : 0.35)
                 .overlay(alignment: .top) {
                     if !titled && active && guide.menu.isEmpty && deckTools.contains(key) {
                         Text(deckTitle(key)).font(playerControlFont).fixedSize()

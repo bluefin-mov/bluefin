@@ -17,6 +17,7 @@ struct GPUIHost: View {
     @State private var publisher: URL?
     private struct Destination: Identifiable { let url: URL; var id: URL { url } }
     @State private var youtube: Destination?
+    @State private var showingRemote = false
     @State private var showingConnect = false
 
     private func leave() {
@@ -40,11 +41,12 @@ struct GPUIHost: View {
                 Button("Try Again") { failed = false }.buttonStyle(.borderedProminent)
                 Spacer()
             } else {
-                GPUIWebView(active: scenePhase == .active && !showingConnect && !showingSettings && !showingMusic && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
+                GPUIWebView(active: scenePhase == .active && !showingRemote && !showingConnect && !showingSettings && !showingMusic && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
                             onYouTube: { youtube = Destination(url:$0) },
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
-                            onConnect: { if publisher == nil { showingConnect = true } })
+                            onConnect: { if publisher == nil { showingConnect = true } },
+                            onRemote: { if publisher == nil { showingRemote = true } })
                     // Let WKWebView report its safe insets to GPUI. Keep
                     // SwiftUI responsible for the keyboard and the Done row.
                     .ignoresSafeArea(.container, edges: primary ? .all : [.horizontal, .bottom])
@@ -81,6 +83,9 @@ struct GPUIHost: View {
         .sheet(item: $youtube) { choice in
             GPUIYouTubeView(url: choice.url).environmentObject(store)
         }
+        .fullScreenCover(isPresented: $showingRemote) {
+            BluefinNavigation { RemoteView() }
+        }
         .sheet(isPresented: $showingConnect) {
             BluefinNavigation { MeshConnectionsView() }
                 .environmentObject(store)
@@ -106,9 +111,10 @@ private struct GPUIWebView: UIViewRepresentable {
     let onFailure: () -> Void
     let onPublisher: (URL) -> Void
     let onConnect: () -> Void
+    let onRemote: () -> Void
 
     func makeCoordinator() -> GPUIWebSession {
-        GPUIWebSession(onFailure: onFailure, onPublisher: onPublisher, onConnect: onConnect, library: GPUILibrary(store), onYouTube: onYouTube, onNative: onNative)
+        GPUIWebSession(onFailure: onFailure, onPublisher: onPublisher, onConnect: onConnect, library: GPUILibrary(store), onYouTube: onYouTube, onNative: onNative, onRemote: onRemote)
     }
 
     func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
@@ -141,6 +147,11 @@ private struct GPUIWebView: UIViewRepresentable {
                 }
             }
             window.bluefinHasInput = () => navigator.userActivation?.isActive ?? (performance.now() - lastInput < 1000)
+            window.addEventListener('bluefin-remote', event => {
+                if (event.target !== window || event.constructor !== Event || 'detail' in event || !window.bluefinHasInput()) return
+                lastInput = -Infinity
+                window.webkit.messageHandlers.\(connectHandler).postMessage("remote")
+            })
             window.addEventListener('bluefin-connect', event => {
                 if (event.target !== window || event.constructor !== Event) return
                 if (!(navigator.userActivation?.isActive ?? (performance.now() - lastInput < 1000))) return
@@ -210,6 +221,7 @@ private struct GPUIWebView: UIViewRepresentable {
     var active = true
     private let onFailure: () -> Void
     private let onPublisher: (URL) -> Void
+    private let onRemote: () -> Void
     private let onConnect: () -> Void
     private let library: GPUILibrary?
     private let onYouTube: (URL) -> Void
@@ -222,7 +234,9 @@ private struct GPUIWebView: UIViewRepresentable {
 
     init(onFailure: @escaping () -> Void, onPublisher: @escaping (URL) -> Void,
          onConnect: @escaping () -> Void, library: GPUILibrary? = nil,
-         onYouTube: @escaping (URL) -> Void = { _ in }, onNative: @escaping () -> Void = {}) {
+         onYouTube: @escaping (URL) -> Void = { _ in }, onNative: @escaping () -> Void = {},
+         onRemote: @escaping () -> Void = {}) {
+        self.onRemote = onRemote
         self.onNative = onNative
         self.library = library
         self.onYouTube = onYouTube
@@ -380,10 +394,11 @@ private struct GPUIWebView: UIViewRepresentable {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         let frame = message.frameInfo
         let origin = frame.securityOrigin
-        guard message.name == Self.connectHandler, message.body is NSNull, message.world == .defaultClient,
+        guard message.name == Self.connectHandler, message.world == .defaultClient,
               permitsConnect(isMainFrame: frame.isMainFrame, frameURL: frame.request.url, documentURL: message.webView?.url),
               origin.protocol == Self.scheme, origin.host == root.host, origin.port == 0 else { return }
-        onConnect()
+        if message.body is NSNull { onConnect() }
+        else if message.body as? String == "remote" { onRemote() }
     }
 
     static func hasTrustedInput(in view: WKWebView) async throws -> Bool {

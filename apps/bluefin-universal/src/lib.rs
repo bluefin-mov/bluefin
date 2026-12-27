@@ -50,6 +50,8 @@ mod mesh_response;
 mod mesh_retry;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mpv;
+#[cfg(all(not(target_arch = "wasm32"), feature = "desktop-remote"))]
+pub mod remote;
 pub mod peer_audio;
 pub mod playback;
 #[cfg(not(target_arch = "wasm32"))]
@@ -150,3 +152,6 @@ pub async fn start() -> Result<(), wasm_bindgen::JsValue> {
     std::mem::forget(runner);
     Ok(())
 }
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod transfer_rate;

@@ -50,6 +50,7 @@ export function chooseTracks(tracks,pref=preferences()) {
 }
 // Pass only stream descriptors across this boundary. Playback leases, URLs
 // and account credentials stay in the library transport.
+export function trackPreferences() { return JSON.stringify(preferences()) }
 export function preferredStreams(raw) {
   const {tracks,audio,subtitle,direct} = JSON.parse(raw)
   const pref = preferences()

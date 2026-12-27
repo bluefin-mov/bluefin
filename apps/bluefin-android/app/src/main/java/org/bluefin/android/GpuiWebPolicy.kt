@@ -275,6 +275,10 @@ private fun connectHandler(policy: GpuiWebPolicy) = """
             return loading
           }
         }
+        window.addEventListener('bluefin-remote', event => {
+          if (event.target === window && event.constructor === Event && !('detail' in event) &&
+              location.href === '${policy.entry}' && navigator.userActivation?.isActive) port.postMessage('remote')
+        })
         window.addEventListener('bluefin-connect', event => {
           if (event.target !== window || event.constructor !== Event || 'detail' in event ||
               location.href !== '${policy.entry}' || !navigator.userActivation?.isActive) return

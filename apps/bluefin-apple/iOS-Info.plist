@@ -64,7 +64,7 @@
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Find nearby Bluefin devices to compare connection codes.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to the media server you choose on your home network.</string>
+	<string>Connect to media servers and personal computers you choose on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Dictate search words on this device or monitor your voice while singing. Bluefin does not save or transmit microphone audio.</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>

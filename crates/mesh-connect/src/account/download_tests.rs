@@ -165,6 +165,35 @@ fn signed_encrypted_round_trip_cancellation_and_revocation() {
             assert!(s.data.is_empty());
         }
     }
+
+    // A failed delete keeps its original reservation. Later admission retries
+    // cleanup on that exact connection before any fresh capacity probe.
+    store.lock().unwrap().reject = Some("delete");
+    let mut cancelled = automatic(hosts, "cleanup/item", Some(0), BLOCK as u64).unwrap();
+    cancelled.write_all(&vec![0; BLOCK]).unwrap();
+    drop(cancelled);
+    assert_eq!(
+        capacity::pending(&host.download_scope()),
+        capacity_bytes(BLOCK as u64).unwrap()
+    );
+    assert_eq!(store.lock().unwrap().data.len(), 1);
+    {
+        let mut s = store.lock().unwrap();
+        s.reject = None;
+        s.operations.clear();
+    }
+    let retry = automatic(hosts, "cleanup/item", Some(0), 12).unwrap();
+    assert_eq!(
+        store.lock().unwrap().operations,
+        &["delete", "capacity", "start"]
+    );
+    assert!(store.lock().unwrap().data.is_empty());
+    assert_eq!(
+        capacity::pending(&host.download_scope()),
+        capacity_bytes(12).unwrap()
+    );
+    drop(retry);
+    assert_eq!(capacity::pending(&host.download_scope()), 0);
     service.abort();
     rt.block_on(server.close());
     rt.block_on(mesh_connection::pool::close_all()).unwrap();

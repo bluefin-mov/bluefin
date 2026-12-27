@@ -770,7 +770,16 @@ try {
     viewer.on('response', res => {
       if (new URL(res.url()).pathname.startsWith('/bluefin-media/')) responses.push(res.status())
     })
-    if (roomEnd) await viewer.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.rooms','on'))
+    if (roomEnd) await viewer.evaluate(() => {
+      bluefinPreferences.setItem('bluefin.gpui.rooms','on')
+      window.duplicateSurfaces = false
+      window.controlObserver = new MutationObserver(() => {
+        if (document.querySelector('#bf-room[data-ready]') && document.querySelector('#bf-tv[data-flat]:not([hidden])'))
+          window.duplicateSurfaces = true
+      })
+      controlObserver.observe(document.body, {subtree:true, childList:true, attributes:true,
+        attributeFilter:['data-flat','hidden','data-ready']})
+    })
     // In this 390 x 844 fixture the only library title is the Home hero.
     await viewer.touchscreen.tap(95, 340)
     await viewer.waitForFunction(() => {
@@ -786,6 +795,10 @@ try {
       stage = 'Retire and replay a connected movie without replacing the seated Den'
       const room = viewer.locator('#bf-room[data-ready]')
       await room.waitFor({timeout:45000})
+      assert.equal(await viewer.evaluate(() => {
+        controlObserver.disconnect()
+        return duplicateSurfaces
+      }), false, 'Only one transport can own the picture')
       await room.locator('[data-key=room-0]').evaluate(button => button.click())
       await viewer.waitForSelector('#bf-room[data-interior="0"]', {timeout:45000})
       await wait(2000)

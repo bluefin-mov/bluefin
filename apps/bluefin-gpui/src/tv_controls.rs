@@ -342,6 +342,25 @@ pub(crate) fn shell_lenses(body: &HtmlElement) {
     }
 }
 
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/jump-controls.js")]
+extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(js_name = bindJumpControls)]
+    fn bind_jumps(root: &HtmlElement, store: Option<web_sys::Storage>);
+}
+
+/// Each button owns its effective duration, updated when either dock saves.
+pub(crate) fn jump_seconds(root: &HtmlElement, action: &str) -> f64 {
+    let (selector, sign) = if action == "forward" {
+        ("[data-jump=forward]", 1.)
+    } else {
+        ("[data-jump=back]", -1.)
+    };
+    let seconds = root.query_selector(selector).ok().flatten()
+        .and_then(|b| b.get_attribute("data-seconds"))
+        .and_then(|s| s.parse::<std::num::NonZeroU32>().ok());
+    sign * seconds.map_or(10., |s| f64::from(s.get()))
+}
+
 pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
     let glass = super::store()
         .ok()
@@ -371,6 +390,7 @@ pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
         "<style>{}</style>{content}{lenses}",
         include_str!("../assets/media-dock.css")
     ));
+    bind_jumps(root, super::store().ok());
 }
 
 fn tray(root: &HtmlElement, selected: &str) {
@@ -517,7 +537,7 @@ impl Idle {
         Self {
             timer: Cell::new(None),
             fade: Closure::wrap(Box::new(move || {
-                if !root.has_attribute("data-seek") && !root.has_attribute("data-grip") {
+                if !root.has_attribute("data-seek") && !root.has_attribute("data-grip") && !root.has_attribute("data-jump-edit") {
                     flag(&root, "data-away", true);
                     if root
                         .query_selector("#bf-guide:not([hidden])")
@@ -879,7 +899,7 @@ impl Controls {
                     "rewind" | "forward" => {
                         let end = v.duration();
                         if end.is_finite() && end > 0. {
-                            let step = if action == "forward" { 10. } else { -10. };
+                            let step = jump_seconds(&panel, &action);
                             v.set_current_time((v.current_time() + step).clamp(0., end));
                             update_time(&panel, &v);
                         }
@@ -1336,15 +1356,32 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
             }
         }
     }
-    for key in ["audio", "subtitles", "favorite", "next", "more"] {
+    for key in ["audio", "subtitles", "favorite", "previous", "next", "more"] {
         if let Ok(Some(button)) = root.query_selector(&format!("[data-guide={key}]")) {
             let enabled = match key {
                 "favorite" => model["canFavorite"] == true,
-                "next" => model["next"] == true,
+                "previous" | "next" => model[key] == true,
                 "audio" | "subtitles" => model["tracks"] == true,
                 _ => true,
             };
-            flag(&button, "hidden", !enabled);
+            // Keep the five transport slots stable while the guide resolves,
+            // including for a movie or the last episode in a season.
+            if key == "previous" {
+                // For standalone media the first slot restarts the current item.
+                let (action, label) = if enabled {
+                    ("guide:previous", "Previous episode")
+                } else {
+                    ("restart", "Restart")
+                };
+                let _ = button.remove_attribute("data-key");
+                let _ = button.remove_attribute("data-action");
+                let key = if !enabled && root.id() == "bf-room" { "data-key" } else { "data-action" };
+                let _ = button.set_attribute(key, action);
+                let _ = button.set_attribute("aria-label", label);
+                let _ = button.set_attribute("title", label);
+            } else {
+                flag(&button, if key == "next" { "disabled" } else { "hidden" }, !enabled);
+            }
             if key == "favorite" {
                 let _ = button.set_attribute(
                     "aria-pressed",

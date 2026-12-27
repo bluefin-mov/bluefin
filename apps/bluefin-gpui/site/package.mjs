@@ -1,11 +1,11 @@
 // Assemble a static-only upload. Precompress the module once. A .bin extension
 // avoids implicit Content-Encoding and allows the client to stream the decode.
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { gzipSync, gunzipSync } from 'node:zlib'
+import { gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync, constants } from 'node:zlib'
 
 import { favicon, signature } from './identity.mjs'
 
@@ -67,6 +67,13 @@ function blocks(file, bytes) {
   return {file, blockSize, hashes}
 }
 const parts = blocks('player',compressed)
+// HTTP content decoding avoids adding another decompressor to the application.
+// Supplemental assets stay outside the portable player. A missing representation
+// or a host without its encoding header uses the verified gzip download.
+const brotli = brotliCompressSync(wasm, {params:{[constants.BROTLI_PARAM_QUALITY]:11}})
+if (!brotliDecompressSync(brotli).equals(wasm)) throw Error('Brotli module mismatch')
+const encoded = brotli.length < compressed.length ? {file:'bluefin.wasm.br.bin',size:brotli.length,digest:sha(brotli)} : null
+if (encoded) recovery.set(encoded.file,brotli)
 const bases = [process.env.BLUEFIN_PREVIOUS_WASM,
   ...(process.env.BLUEFIN_EARLIER_WASM || '').split(delimiter)].filter(Boolean)
 if (bases.length) {
@@ -103,7 +110,7 @@ if (!mesh || !statSync(join(build,'snippets',mesh,'mesh-platform.js')).isFile())
 writeFileSync(join(build, 'play.js'), readFileSync('site/play.js','utf8').replace('MODULE_DIGEST',digest))
 writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8').replace('MODULE_DIGEST', digest)
   .replace('MODULE_RAW', sha(wasm)).replace('MODULE_PATCHES', JSON.stringify(patches))
-  .replace('MODULE_PARTS', JSON.stringify(parts))
+  .replace('MODULE_PARTS', JSON.stringify(parts)).replace('MODULE_ENCODED', JSON.stringify(encoded))
   .replace('ROOM_HASHES', JSON.stringify(resources)).replace('MODULE_BYTES', String(compressed.length)).replace('MODULE_UNPACKED', String(wasm.length)))
 execFileSync('python3', ['site/source.py', join(build, 'source.tar.gz')])
 const hash = createHash('sha256')
@@ -127,9 +134,13 @@ let index = readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id)
   .replace('ARRIVAL_SCRIPT', () => arrival).replace('ARRIVAL_MARK', mark).replace('GATE_MARK', signature('fin signature'))
 if (!desktop) index = index.replace('download="Bluefin-Desktop.zip" href="/assets/' + id + '/desktop.bin"', 'href="https://bluefin.mov/#desktop"')
 writeFileSync(join(stage, 'index.html'), index)
+for (const page of ['privacy.html', 'terms.html', 'copyright.html', 'legal.css']) {
+  copyFileSync(join('site', 'legal', page), join(stage, page))
+}
 writeFileSync(join(stage, 'play.html'), readFileSync('site/play.html','utf8').replaceAll('BUILD_ID',id))
 writeFileSync(join(stage, '_headers'),readFileSync('site/_headers','utf8')
-  .replace("style-src ", "script-src-elem 'self' '" + sha(arrival) + "'; style-src "))
+  .replace("style-src ", "script-src-elem 'self' '" + sha(arrival) + "'; style-src ") +
+  (encoded ? '\n/assets/' + id + '/' + encoded.file + '\n  Content-Encoding: br\n  Content-Type: application/wasm\n' : ''))
 writeFileSync(join(stage, 'manifest.webmanifest'), JSON.stringify({
   bluefin: {id, resources},
   id: '/', name: 'bluefin', short_name: 'bluefin', start_url: '/', scope: '/',
@@ -148,9 +159,11 @@ writeFileSync(join(stage, '404.html'), `<!doctype html>
 <title>Bluefin</title>${shellStyle}</head>
 <body><main id="arrival">${mark}
 <a href="/">Open Bluefin</a></main></body></html>`)
+appendFileSync(join(stage, 'font-notices.txt'), '\n' + readFileSync('site/web-licenses.txt', 'utf8'))
 if (desktop) execFileSync('python3', ['desktop/package.py', stage, desktop, join(stage, 'assets', id, 'desktop.bin')], {stdio:'inherit'})
 for (const [name,bytes] of recovery) writeFileSync(join(stage,'assets',id,name),bytes)
 for (const file of readdirSync(stage, { recursive: true })) {
   if (statSync(join(stage, file)).size > 25 * 1024 * 1024) throw Error('Cloudflare file limit exceeded by ' + file)
 }
+execFileSync('python3', ['site/check-release.py', stage], {stdio:'inherit'})
 console.log('bluefin static build', id, wasm.length, 'bytes compressed to', compressed.length)

@@ -47,7 +47,7 @@ impl Page {
         let identity = |t: &Tile| (t.source.clone(), t.id.clone());
         Self {
             shelf: ui.shelf,
-            settings: if ui.shelf == Shelf::Settings {
+            settings: if matches!(ui.shelf, Shelf::Remote | Shelf::Settings) {
                 ui.settings.title()
             } else {
                 ""
@@ -213,7 +213,7 @@ impl Map {
                 }
                 Shelf::Games => index(c, "game") == Some(selected),
                 Shelf::More => index(c, "open-section") == Some(selected),
-                Shelf::Settings => index(c, "setting") == Some(selected),
+                Shelf::Settings | Shelf::Remote => index(c, "setting") == Some(selected),
                 Shelf::Search => label(c) == "search-field",
                 Shelf::Guide => {
                     label(c) == "channel" && index(c, "guide-channel") == Some(selected)

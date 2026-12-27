@@ -5,6 +5,7 @@ use crate::{
     protocol::{self, Item, Result, Session},
 };
 use bluefin_contract::QueueState;
+use futures_util::task::AtomicWaker;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -14,9 +15,23 @@ struct Preparation {
     generation: u64,
     cancel: Option<Arc<AtomicBool>>,
 }
+pub(crate) mod decision;
+use decision::{Retirement, retire};
+
+/// Identity only. No decoder, connection or other authority escapes in a snapshot.
+/// Keeping the old identity alive prevents address reuse during asynchronous close.
+#[derive(Clone, Default)]
+pub(crate) struct OutputId(Arc<()>);
+impl OutputId {
+    fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 #[derive(Clone, Default)]
 pub struct Status {
-    pub plan: Option<Plan>,
+    pub(crate) output: OutputId,
+    /// One immutable plan per decoder. Snapshots retain metadata, never an output permit.
+    pub plan: Option<Arc<Plan>>,
     pub quality: playback::Quality,
     pub position: f64,
     pub duration: f64,
@@ -46,7 +61,8 @@ pub enum Command {
 }
 pub struct Service {
     parked: std::sync::atomic::AtomicBool,
-    tx: mpsc::Sender<Command>,
+    tx: mpsc::Sender<(Command, OutputId)>,
+    wake: Arc<AtomicWaker>,
     pub status: Arc<Mutex<Status>>,
     #[cfg(not(target_arch = "wasm32"))]
     kill: Arc<Mutex<Option<Arc<crate::player::Player>>>>,
@@ -73,6 +89,7 @@ impl Service {
         revoke_only: bool,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(AtomicWaker::new());
         let status = Arc::new(Mutex::new(Status::default()));
         #[cfg(not(target_arch = "wasm32"))]
         let kill = Arc::new(Mutex::new(None));
@@ -83,7 +100,7 @@ impl Service {
             fixture,
             peer,
             revoke_only,
-            rx,
+            (rx, wake.clone()),
             status.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             NativeOutputs {
@@ -102,6 +119,7 @@ impl Service {
         Self {
             parked: std::sync::atomic::AtomicBool::new(false),
             tx,
+            wake,
             status,
             #[cfg(not(target_arch = "wasm32"))]
             kill,
@@ -136,22 +154,40 @@ impl Service {
                     player.stop();
                 }
             }
-            #[cfg(target_arch = "wasm32")]
             {
+                let mut status = self.status.lock().unwrap();
+                status.output = OutputId::default();
+                status.natural_completion = false;
                 if matches!(&command, Command::Play(..)) {
-                    let mut status = self.status.lock().unwrap();
-                    status.natural_completion = false;
                     status.busy = true;
                 }
-                web::interrupt_media();
+                let _ = self.tx.send((command, status.output.clone()));
             }
+            self.wake.wake();
+            #[cfg(target_arch = "wasm32")]
+            web::interrupt_media();
+            return;
         }
-        let _ = self.tx.send(command);
+        let output = self.status.lock().unwrap().output.clone();
+        let _ = self.tx.send((command, output));
+        self.wake.wake();
     }
     pub fn park(&self) -> mpsc::Receiver<Result<()>> {
         let (tx, rx) = mpsc::channel();
         self.send(Command::ParkReceipt(tx));
         rx
+    }
+    pub fn natural_completion(&self) -> bool {
+        self.status.lock().unwrap().natural_completion
+    }
+    pub fn finished(&self) -> bool {
+        self.status.lock().unwrap().finished
+    }
+    pub fn paused(&self) -> bool {
+        self.status.lock().unwrap().paused
+    }
+    pub fn has_plan(&self) -> bool {
+        self.status.lock().unwrap().plan.is_some()
     }
     pub fn snapshot(&self) -> Status {
         self.status.lock().unwrap().clone()
@@ -159,7 +195,7 @@ impl Service {
 }
 impl Drop for Service {
     fn drop(&mut self) {
-        if !self.snapshot().finished && !self.parked.load(std::sync::atomic::Ordering::Acquire) {
+        if !self.finished() && !self.parked.load(std::sync::atomic::Ordering::Acquire) {
             self.send(Command::Logout);
         }
     }
@@ -197,7 +233,7 @@ impl StartupFailure {
 impl Backend {
     async fn start(
         session: &Session,
-        plan: &Plan,
+        plan: &Arc<Plan>,
         fixture: bool,
         peer: Option<(String, std::net::SocketAddr)>,
         #[cfg(not(target_arch = "wasm32"))] cancellation: Arc<AtomicBool>,
@@ -232,10 +268,12 @@ impl Backend {
             let owner = web::start_media(
                 session.base.as_str(),
                 &authorization,
-                &serde_json::to_string(plan)
+                &serde_json::to_string(plan.as_ref())
                     .map_err(|_| StartupFailure::unconfirmed("Invalid playback plan"))?,
                 fixture,
                 mesh.then(|| session.token.clone()),
+                crate::mesh::payload_rate(&session.token)
+                    .map(|bps| crate::playback::relay_budget(Some(bps)) as u32),
             )
             .await
             .map_err(|cause| {
@@ -322,7 +360,8 @@ impl Backend {
     }
 }
 struct Active {
-    plan: Plan,
+    output: OutputId,
+    plan: Arc<Plan>,
     backend: Backend,
     started: bool,
     attempted_start: bool,
@@ -348,7 +387,7 @@ async fn run(
     fixture: bool,
     peer: Option<(String, std::net::SocketAddr)>,
     revoke_only: bool,
-    rx: mpsc::Receiver<Command>,
+    (mut rx, wake): (mpsc::Receiver<(Command, OutputId)>, Arc<AtomicWaker>),
     state: Arc<Mutex<Status>>,
     #[cfg(not(target_arch = "wasm32"))] outputs: NativeOutputs,
 ) {
@@ -358,6 +397,7 @@ async fn run(
     let platform = Platform::Native;
     #[cfg(target_arch = "wasm32")]
     let platform = Platform::Browser;
+    let mut incoming = None;
     let mut active: Option<Active> = None;
     let mut queued = None;
     let mut logout = revoke_only;
@@ -367,7 +407,7 @@ async fn run(
     loop {
         let mut stop = false;
         let mut prepared: Option<Plan> = None;
-        while let Ok(command) = rx.try_recv() {
+        while let Some((command, request)) = incoming.take().or_else(|| rx.try_recv().ok()) {
             if matches!(
                 &command,
                 Command::Play(..)
@@ -382,6 +422,7 @@ async fn run(
             match command {
                 Command::Play(item, selection, queue) => {
                     queued = Some((
+                        request,
                         *item,
                         selection,
                         queue.and_then(|(q, i)| {
@@ -478,7 +519,12 @@ async fn run(
                                 let clock = a.backend.sample();
                                 plan.selection.position = clock.position + a.plan.offset;
                                 plan.selection.start_paused = clock.paused;
-                                queued = Some((plan.item.clone(), plan.selection, a.queue.clone()));
+                                queued = Some((
+                                    a.output.clone(),
+                                    plan.item.clone(),
+                                    plan.selection,
+                                    a.queue.clone(),
+                                ));
                                 prepared = Some(plan);
                                 stop = true;
                             }
@@ -496,6 +542,9 @@ async fn run(
                     }
                 }
             }
+        }
+        if stop && active.is_none() && queued.is_none() {
+            state.lock().unwrap().busy = false;
         }
         if stop && let Some(a) = active.take() {
             state.lock().unwrap().busy = true;
@@ -559,10 +608,16 @@ async fn run(
             return;
         }
         if active.is_none()
-            && let Some((item, selection, queue)) = queued.take()
+            && let Some((output, item, selection, queue)) = queued.take()
         {
             #[cfg(not(target_arch = "wasm32"))]
             let generation = preparation.lock().unwrap().generation;
+            if !state.lock().unwrap().output.matches(&output) {
+                if let Some(plan) = prepared {
+                    cleanup_result = playback::release(&session, &plan).await;
+                }
+                continue;
+            }
             {
                 let mut s = state.lock().unwrap();
                 s.busy = true;
@@ -588,12 +643,12 @@ async fn run(
                     // Stop/account replacement arriving during preparation cannot
                     // publish a backend or sequence another item.
                     let commands: Vec<_> = rx.try_iter().collect();
-                    let mut canceled = false;
+                    let mut canceled = !state.lock().unwrap().output.matches(&output);
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         canceled |= cancellation.load(Ordering::Acquire);
                     }
-                    for command in commands {
+                    for (command, request) in commands {
                         match command {
                             Command::Logout => {
                                 logout = true;
@@ -618,6 +673,7 @@ async fn run(
                             Command::Play(i, s, q) => {
                                 canceled = true;
                                 queued = Some((
+                                    request,
                                     *i,
                                     s,
                                     q.and_then(|(q, i)| {
@@ -644,6 +700,7 @@ async fn run(
                             "Canceled preparation cleanup was not acknowledged".into()
                         };
                     } else {
+                        let plan = Arc::new(plan);
                         match Backend::start(
                             &session,
                             &plan,
@@ -659,11 +716,12 @@ async fn run(
                                 let admitted = {
                                     let mut pending = preparation.lock().unwrap();
                                     pending.cancel = None;
-                                    if pending.generation == generation
+                                    let mut status = state.lock().unwrap();
+                                    if status.output.matches(&output)
+                                        && pending.generation == generation
                                         && !cancellation.load(Ordering::Acquire)
                                     {
                                         *kill.lock().unwrap() = Some(backend.player.clone());
-                                        let mut status = state.lock().unwrap();
                                         status.plan = Some(plan.clone());
                                         status.message = "Prepared playback".into();
                                         true
@@ -673,12 +731,18 @@ async fn run(
                                 };
                                 #[cfg(target_arch = "wasm32")]
                                 let admitted = {
-                                    state.lock().unwrap().plan = Some(plan.clone());
-                                    state.lock().unwrap().message = "Prepared playback".into();
-                                    true
+                                    let mut status = state.lock().unwrap();
+                                    if status.output.matches(&output) {
+                                        status.plan = Some(plan.clone());
+                                        status.message = "Prepared playback".into();
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 };
                                 if admitted {
                                     active = Some(Active {
+                                        output,
                                         plan,
                                         backend,
                                         started: false,
@@ -781,7 +845,8 @@ async fn run(
                 {
                     *kill.lock().unwrap() = None;
                 }
-                let next = if sample.eof {
+                let output = a.output.clone();
+                let next = if sample.eof && !sample.failed {
                     a.queue.take().and_then(|mut q| {
                         q.advance(uuid::Uuid::new_v4().as_u128() as u64)
                             .map(|index| (q, index))
@@ -792,13 +857,20 @@ async fn run(
                 let result = close(&session, a).await;
                 cleanup_result = result.clone();
                 let acknowledged = result.is_ok();
+                let outcome;
                 {
                     let mut s = state.lock().unwrap();
                     s.plan = None;
                     s.quality = Default::default();
                     s.cleanup_acknowledged = acknowledged;
-                    s.natural_completion =
-                        sample.eof && !sample.failed && acknowledged && next.is_none();
+                    outcome = retire(
+                        sample.eof,
+                        sample.failed,
+                        s.output.matches(&output),
+                        acknowledged,
+                        next.is_some(),
+                    );
+                    s.natural_completion = outcome == Retirement::Complete;
                     s.message = sample.error.unwrap_or_else(|| {
                         if acknowledged {
                             "Playback ended; cleanup acknowledged".into()
@@ -809,7 +881,9 @@ async fn run(
                 }
                 #[cfg(target_arch = "wasm32")]
                 web::playback_changed();
-                if acknowledged && let Some((q, n)) = next {
+                if outcome == Retirement::Advance
+                    && let Some((q, n)) = next
+                {
                     let item = Item {
                         id: q.state.item_ids[n],
                         name: "Queued track".into(),
@@ -821,7 +895,7 @@ async fn run(
                         channel_id: None,
                         ..Default::default()
                     };
-                    queued = Some((item, Selection::default(), Some(q)));
+                    queued = Some((output, item, Selection::default(), Some(q)));
                 }
             }
         }
@@ -843,9 +917,33 @@ async fn run(
                 let _ = receipt.send(result.clone());
             }
         }
-        delay().await;
+        if active.is_some() {
+            delay().await;
+        } else if queued.is_none() {
+            // No idle timer or 100 ms polling penalty on Play. A queued next
+            // item goes straight to the next turn, after any newer commands.
+            incoming = wait_command(&mut rx, &wake).await;
+            if incoming.is_none() {
+                return;
+            }
+        }
     }
 }
+
+async fn wait_command<T>(rx: &mut mpsc::Receiver<T>, wake: &AtomicWaker) -> Option<T> {
+    use std::task::Poll;
+    std::future::poll_fn(move |cx| {
+        // Register before checking the queue to cover send during registration.
+        wake.register(cx.waker());
+        match rx.try_recv() {
+            Ok(command) => Poll::Ready(Some(command)),
+            Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
+            Err(mpsc::TryRecvError::Empty) => Poll::Pending,
+        }
+    })
+    .await
+}
+
 async fn delay() {
     #[cfg(not(target_arch = "wasm32"))]
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -870,6 +968,7 @@ mod web {
             plan: &str,
             fixture: bool,
             mesh_handle: Option<String>,
+            route_budget: Option<u32>,
         ) -> std::result::Result<JsValue, JsValue>;
         #[wasm_bindgen(catch,js_name=stopMedia)]
         pub async fn stop_media(owner: Option<JsValue>) -> std::result::Result<JsValue, JsValue>;
@@ -898,5 +997,31 @@ impl Service {
     pub fn frame(&self) -> Option<crate::mpv::Frame> {
         let player = self.kill.lock().unwrap().clone();
         player.and_then(|p| p.frame())
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    #[test]
+    fn old_output_does_not_match_successor() {
+        let mut status = Status::default();
+        let previous = status.clone();
+        assert!(previous.output.matches(&status.output));
+        status.output = OutputId::default();
+        assert!(!previous.output.matches(&status.output));
+    }
+
+    #[tokio::test]
+    async fn idle_receiver_handles_commands_before_and_after_registration() {
+        let wake = AtomicWaker::new();
+        let (tx, mut rx) = mpsc::channel();
+        tx.send(1).unwrap();
+        assert_eq!(wait_command(&mut rx, &wake).await, Some(1));
+        let mut waiting = std::pin::pin!(wait_command(&mut rx, &wake));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        tx.send(2).unwrap();
+        wake.wake();
+        assert_eq!(waiting.await, Some(2));
     }
 }

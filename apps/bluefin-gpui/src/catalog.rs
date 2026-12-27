@@ -25,6 +25,7 @@ pub enum Shelf {
     Podcasts,
     Radio,
     Settings,
+    Remote,
     More,
 }
 impl Shelf {
@@ -69,6 +70,7 @@ impl Shelf {
             Self::Sources => "Sources",
             Self::Series => "TV Shows",
             Self::Collections => "Collections",
+            Self::Remote => "Remote",
             Self::Settings => "Settings",
             Self::Sports => "Sports",
             Self::Games => "Games",
@@ -79,7 +81,7 @@ impl Shelf {
         }
     }
 }
-pub const TABS: [Shelf; 16] = [
+pub const TABS: [Shelf; 17] = [
     Shelf::Home,
     Shelf::Movies,
     Shelf::Series,
@@ -95,6 +97,7 @@ pub const TABS: [Shelf; 16] = [
     Shelf::Radio,
     Shelf::Search,
     Shelf::Sources,
+    Shelf::Remote,
     Shelf::Settings,
 ];
 pub fn ordered(saved: &[String]) -> Vec<Shelf> {

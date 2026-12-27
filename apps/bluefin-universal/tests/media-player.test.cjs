@@ -394,3 +394,28 @@ test('paired live HLS retains native playback on devices without MSE support',as
   assert.equal(s.plays.length,1);
   await s.binding.stopMedia(owner);
 });
+
+test('paired HLS uses only a current route estimate and respects device limits',async()=>{
+  const s=setup(),settings=[];s.context.bluefinCanLoadHls=()=>true;
+  s.context.Hls=class {
+    static isSupported(){return true;}
+    static Events={FRAG_CHANGED:'changed',ERROR:'error'};
+    constructor(config){settings.push(config);}
+    on(){} loadSource(){} attachMedia(){} destroy(){}
+  };
+  for(const [budget,device,expected,level] of [
+    [undefined,{},200000,0],[12000000,{},12000000,undefined],
+    [12000000,{abrEwmaDefaultEstimate:360000,startLevel:0},360000,0],
+    [Infinity,{},200000,0]
+  ]){
+    s.context.bluefinStreamOptions=()=>device;
+    const owner=await s.binding.startMedia('https://server.example/','',
+      JSON.stringify({hls:true,live:false,selection:{position:35},offset:0}),false,
+      'bluefin-mesh-v1:'+'a'.repeat(64),budget);
+    const options=settings.at(-1);
+    assert.equal(options.startPosition,35);
+    assert.equal(options.abrEwmaDefaultEstimate,expected);
+    assert.equal(options.startLevel,level);
+    await s.binding.stopMedia(owner);
+  }
+});

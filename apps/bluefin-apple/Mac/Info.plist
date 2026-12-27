@@ -45,7 +45,7 @@
 		<string>_bluefin-mesh._udp.</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to your chosen media server.</string>
+	<string>Connect to media servers and personal computers you choose on your local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Dictate search words on this device or monitor your voice while singing. Bluefin does not save or transmit microphone audio.</string>
 	<key>UIApplicationSceneManifest</key>

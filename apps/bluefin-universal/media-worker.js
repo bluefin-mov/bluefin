@@ -186,6 +186,7 @@ self.addEventListener('message', event => {
       // Available video frames are coalesced without waiting for more data,
       // including live TV. Audio retains its existing low-latency path.
       session.batchMedia = plan.prefix.toLowerCase().includes('/videos/');
+      session.progressive = mesh && session.batchMedia && !plan.hls && !plan.live;
       const ticks = plan.item?.RunTimeTicks;
       if (mesh && plan.hls && !plan.live && plan.prefix.toLowerCase().includes('/videos/') &&
           Number.isSafeInteger(ticks) && ticks > 0) session.vodTicks = ticks;
@@ -263,6 +264,18 @@ async function meshFetch(session, upstream, method, range, signal) {
           cancel(){fail();}
         },{highWaterMark:0});
         resolve(new Response(body,{status:message.status,headers}));
+      } else if (message?.type === 'frames' && head && waiting && session.meshHandle
+                 && session.batchMedia && chunkLimit===262144) {
+        // Validate the entire batch before publishing any bytes. Backpressure
+        // prevents the next page pull until all these frames have drained.
+        const frames=message.chunks;
+        if (!Array.isArray(frames) || !frames.length || frames.length>32) {fail();return;}
+        for (const frame of frames) {
+          if (!(frame instanceof Uint8Array) || !frame.byteLength || frame.byteLength>8192 ||
+              frame.byteOffset!==0 || frame.byteLength!==frame.buffer.byteLength) {fail();return;}
+        }
+        for (const frame of frames) waiting.controller.enqueue(frame);
+        const current=waiting;waiting=undefined;current.resolve();
       } else if (message?.type === 'chunk' && head && waiting) {
         const current=waiting;waiting=undefined;
         if(!(message.bytes instanceof Uint8Array)||!message.bytes.byteLength||message.bytes.byteLength>chunkLimit){current.reject(Error('Media chunk limit'));fail();return;}
@@ -274,7 +287,7 @@ async function meshFetch(session, upstream, method, range, signal) {
     };
     const request=session.peerHandle
       ? {op:'bluefin-peer-read',handle:session.peerHandle,method,range:range||''}
-      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||'',...(session.batchMedia?{transferChunkLimit:262144}:{})};
+      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||'',...(session.batchMedia?{transferChunkLimit:262144,transferFrames:true}:{})};
     client.postMessage(request,[channel.port2]);
   });
 }
@@ -288,7 +301,12 @@ async function media(event, session, upstream) {
   try {
     const headers = new Headers();if(!session.meshHandle&&!session.peerHandle)headers.set('Authorization',session.auth);
     const range=event.request.headers.get('Range');if(range){if(range.length>128)throw Error('Invalid range');headers.set('Range',range);}
-    const deadline=setTimeout(abort,idleMs);
+    // A progressive seek can follow an aborted open-ended range. Connect
+    // allows up to 25s for the preceding reader to release its permit. A
+    // premature 502 here permanently tears down the native video element.
+    // The request abort signal still cancels superseded seeks immediately.
+    const seek=session.progressive && range && /^bytes=[1-9]\d*-\d*$/i.test(range);
+    const deadline=setTimeout(abort,seek ? 25000 : idleMs);
     let response;
     try {response=session.meshHandle||session.peerHandle
       ? await meshFetch(session,upstream,event.request.method,range,controller.signal)

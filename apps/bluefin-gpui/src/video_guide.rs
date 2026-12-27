@@ -68,17 +68,32 @@ fn active(markers: &[Segment], position: f64, duration: f64) -> Option<Segment> 
         .copied()
         .find(|m| m.start <= position && position < m.end && m.end <= duration)
 }
-fn following(page: &Value, id: Uuid, series: Uuid) -> Option<Item> {
-    let rows = page["Items"].as_array()?;
-    let current: Item = serde_json::from_value(rows.first()?.clone()).ok()?;
-    let next: Item = serde_json::from_value(rows.get(1)?.clone()).ok()?;
-    (current.id == id
-        && next.id != id
-        && !next.id.is_nil()
-        && [&current, &next]
-            .iter()
-            .all(|i| i.kind == "Episode" && i.series_id == Some(series)))
-    .then_some(next)
+/// The server returns at most one item on either side, filtered for this
+/// account. A partial response must never select a different show's item.
+#[derive(Default)]
+struct Neighbors {
+    previous: Option<Item>,
+    next: Option<Item>,
+}
+
+fn neighbors(mut page: Value, id: Uuid, series: Uuid) -> Neighbors {
+    let Some(rows) = page["Items"].as_array_mut().filter(|r| r.len() <= 3) else {
+        return Neighbors::default();
+    };
+    let mut items = [None, None, None];
+    for (slot, row) in items.iter_mut().zip(rows) {
+        *slot = serde_json::from_value::<Item>(row.take()).ok().filter(|item| {
+            !item.id.is_nil() && item.kind == "Episode" && item.series_id == Some(series)
+        });
+    }
+    let Some(index) = items.iter().position(|item| item.as_ref().is_some_and(|i| i.id == id)) else {
+        return Neighbors::default();
+    };
+    let mut other = |i: usize| items.get_mut(i).and_then(Option::take).filter(|item| item.id != id);
+    Neighbors {
+        previous: index.checked_sub(1).and_then(&mut other),
+        next: other(index + 1),
+    }
 }
 async fn get(
     session: &Session,
@@ -183,11 +198,12 @@ pub(super) struct Guide {
     owner: Weak<Mutex<Status>>,
     item: Option<Item>,
     markers: Vec<Segment>,
+    previous: Option<Item>,
     next: Option<Item>,
     logo: Option<Arc<RenderImage>>,
     load_logo: Option<Job<image::RgbaImage>>,
     load_markers: Option<Job<Vec<Segment>>>,
-    load_next: Option<Job<Option<Item>>>,
+    load_next: Option<Job<Neighbors>>,
     panel: Panel,
     rows: Vec<Item>,
     people: Vec<String>,
@@ -199,6 +215,21 @@ pub(super) struct Guide {
     manual: bool,
 }
 impl Guide {
+
+    pub(super) fn adjacent(&self, forward: bool) -> Option<&Item> {
+        let current = self.item.as_ref().filter(|i| i.kind == "Episode")?;
+        let series = current.series_id?;
+        let valid = |i: &&Item| {
+            i.kind == "Episode" && i.series_id == Some(series) && !i.id.is_nil() && i.id != current.id
+        };
+        let neighbor = if forward { &self.next } else { &self.previous };
+        neighbor.as_ref().filter(valid).or_else(|| {
+            let index = self.rows.iter().position(|i| i.id == current.id)?;
+            let index = if forward { index.checked_add(1)? } else { index.checked_sub(1)? };
+            self.rows.get(index).filter(valid)
+        })
+    }
+
     pub(super) fn clear(&mut self, w: &mut Window) {
         if let Some(image) = self.logo.take() {
             let _ = w.drop_image(image);
@@ -245,10 +276,10 @@ impl Guide {
                     let response = get(
                         &s,
                         format!("Shows/{series}/Episodes"),
-                        vec![("StartItemId", id.to_string()), ("Limit", "2".into())],
+                        vec![("AdjacentTo", id.to_string()), ("Limit", "3".into())],
                     )
                     .await?;
-                    Ok(following(&response, id, series))
+                    Ok(neighbors(response, id, series))
                 },
                 cx,
             );
@@ -313,7 +344,8 @@ impl Guide {
             self.markers = markers;
         }
         if let Some(Ok(next)) = take(&mut self.load_next) {
-            self.next = next;
+            self.previous = next.previous;
+            self.next = next.next;
         }
         let Some(response) = take(&mut self.page) else {
             return;
@@ -425,7 +457,7 @@ impl Bluefin {
                 if kind=="Audio" { selection.audio=Some(index) } else { selection.subtitle=Some(index) }
                 selection.start_paused=state.paused;
                 selection.position=state.position;
-                service.send(Command::Play(Box::new(plan.item),selection,None));
+                service.send(Command::Play(Box::new(plan.item.clone()),selection,None));
                 self.open_panel(Panel::Closed,None,0,cx);
             }
             "close" => self.open_panel(Panel::Closed, None, 0, cx),
@@ -448,8 +480,13 @@ impl Bluefin {
                 service.send(Command::Play(Box::new(item), selection, None));
                 self.open_panel(Panel::Closed, None, 0, cx);
             }
+            "previous" => {
+                if let Some(previous) = self.video_guide.adjacent(false).cloned() {
+                    self.choose_episode(previous, w, cx);
+                }
+            }
             "next" => {
-                if let Some(next) = self.video_guide.next.clone() {
+                if let Some(next) = self.video_guide.adjacent(true).cloned() {
                     self.choose_episode(next, w, cx);
                 }
             }
@@ -521,7 +558,7 @@ impl Bluefin {
         // Decoder retirement releases its lease, not the title or its guide.
         let plan = state.plan.as_ref().filter(|p| p.item.id == item.id && !state.busy);
         let live = plan.map_or_else(|| self.playing.as_ref().is_some_and(|t| t.shelf == Shelf::Live), |p| p.live);
-        let tracks = plan.filter(|p| !live && !matches!(p.method.as_str(), "LocalPlayback" | "ReadOnly")
+        let tracks = plan.filter(|p| !live && p.method.reports_to_server()
             && p.tracks.iter().any(|t| matches!(t.kind.as_str(), "Audio" | "Subtitle")));
         if let Some(menu)=guide.menu.submenu {
             rows.push(row("Back","more"));
@@ -577,12 +614,7 @@ impl Bluefin {
                 Panel::Information => {
                     rows.push(row("Back", "more"));
                     if let Some(plan) = &state.plan {
-                        let method = match plan.method.as_str() {
-                            "DirectPlay" => "Direct play",
-                            "DirectStream" => "Direct stream",
-                            "Transcode" => "Transcoding",
-                            other => other,
-                        };
+                        let method = plan.method.label();
                         rows.push(row(&format!("Playback · {method}"), ""));
                         if video.video_width() > 0 {
                             rows.push(row(&format!("Resolution · {} × {}", video.video_width(), video.video_height()), ""));
@@ -657,11 +689,11 @@ impl Bluefin {
                 "favorite":item.user_data.as_ref().is_some_and(|d|d.is_favorite),
                 "favoriteError":guide.menu.failed,
                 "skip":plan.and_then(|_| active(&guide.markers,state.position,state.duration)).map(|s|s.label),
-                "next":guide.next.is_some(), "rows":rows
+                "next":guide.adjacent(true).is_some(), "previous":guide.adjacent(false).is_some(), "rows":rows
             }),
         )
     }
-    fn choose_episode(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn choose_episode(&mut self, item: Item, w: &mut Window, cx: &mut Context<Self>) {
         let (Some(instance::Player::Library(_, session)), Some(current)) =
             (&self.player, &self.playing)
         else {
@@ -797,6 +829,8 @@ impl Bluefin {
         1.
     }
     pub(super) fn video_control_surface(&self, controls: gpui::Div, cx: &App) -> gpui::Div {
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        if self.jump_controls.editing() { return controls; }
         let alpha = self.native_control_opacity(cx);
         controls.opacity(alpha).when(alpha <= 0., |d| d.invisible())
     }
@@ -1176,6 +1210,19 @@ mod tests {
         assert_eq!(control_deadline(100., 4110., false), 4126.);
     }
     #[test]
+    fn transport_skips_only_known_adjacent_episodes() {
+        let series=Uuid::from_u128(40);
+        let episode=|n| Item {id:Uuid::from_u128(n),kind:"Episode".into(),series_id:Some(series),..Default::default()};
+        let mut guide=Guide::default();
+        guide.item=Some(episode(2));guide.rows=vec![episode(1),episode(2),episode(3)];
+        assert_eq!(guide.adjacent(false).unwrap().id,Uuid::from_u128(1));
+        assert_eq!(guide.adjacent(true).unwrap().id,Uuid::from_u128(3));
+        guide.rows.clear();assert!(guide.adjacent(false).is_none());assert!(guide.adjacent(true).is_none());
+        guide.next=Some(episode(3));assert_eq!(guide.adjacent(true).unwrap().id,Uuid::from_u128(3));
+        guide.next.as_mut().unwrap().series_id=Some(Uuid::from_u128(99));assert!(guide.adjacent(true).is_none());
+    }
+
+    #[test]
     fn inactive_transport_and_menus_fade_with_reading_time() {
         assert_eq!(control_opacity(3999., false, false), 1.);
         assert_eq!(control_opacity(4110., false, false), 0.5);
@@ -1225,9 +1272,11 @@ mod tests {
     fn following_requires_current_and_successor_in_order_in_one_show() {
         let (id, series, next) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         let mut page = json!({"Items":[{"Id":id,"Type":"Episode","SeriesId":series},{"Id":next,"Type":"Episode","SeriesId":series}]});
-        assert_eq!(following(&page, id, series).unwrap().id, next);
-        assert!(following(&page, next, series).is_none());
+        assert_eq!(neighbors(page.clone(), id, series).next.unwrap().id, next);
+        assert!(neighbors(page.clone(), next, series).next.is_none());
+        assert_eq!(neighbors(page.clone(), next, series).previous.unwrap().id, id);
+        assert!(neighbors(page.clone(), id, series).previous.is_none());
         page["Items"][1]["SeriesId"] = json!(Uuid::nil());
-        assert!(following(&page, id, series).is_none());
+        assert!(neighbors(page.clone(), id, series).next.is_none());
     }
 }

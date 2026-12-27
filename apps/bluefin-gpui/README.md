@@ -168,6 +168,129 @@ requests stay in the session. Opening a Plex title hands off to Plex Web.
 Each Plex listing currently returns up to 100 items. A provider can see
 network requests to its service. Device pairing does not make them anonymous.
 
+### Remote
+
+Open **More → Remote** or **Settings → Remote**. No library sign-in is required.
+The feature is for personal access to authorized computers and material you
+have permission to transmit. Check applicable service terms and local law.
+A subscription or ownership of a computer alone does not establish streaming
+rights. Respect capture restrictions, household limits and blocked output.
+Bluefin adds no provider login, recording, content extraction or DRM fallback.
+Use the provider's app, approved player or website for subscription playback.
+Remote cannot verify a host's content rights or turn a blocked video into an
+authorized stream. See the [engineering and release review](REMOTE.md).
+
+**View only** works in the static and hosted browser builds. Choose **View a
+screen** on the receiving device. On the other computer choose **Share this
+screen**, paste the viewer code, pair and choose a window in the browser.
+Share codes privately between your own devices. A copied code may remain on
+the system clipboard. Audio is optional, subject to browser support, and
+starts muted on the viewer. Review notifications and sensitive windows first.
+
+The two-minute code creates one ephemeral Connect session. It cannot join
+games, control a computer, or pair libraries. The configured Connect relays
+handle encrypted signaling and can see connection metadata. WebRTC sends
+media directly between browsers, which may learn each other's network
+addresses. Use mutually reachable devices, typically on the same LAN.
+There is no STUN or TURN service configured for this mode. Use **Stop
+sharing**, the browser's stop control or **Disconnect** to end the session.
+Switching to a shared application keeps sending. Hiding a connected viewer,
+locking Bluefin or losing the connection ends the session.
+
+**Interactive desktop** requires Sunshine and a separately installed, trusted
+Moonlight Web gateway. The public static site supports view-only sharing.
+Bluefin does not bundle a gateway, host, or provider applications.
+
+**Native clients**
+
+* Android 9 or later (including Android TV), iPhone, iPad, Mac Catalyst and
+  visionOS can open an HTTPS viewer in an isolated browser surface. Paste
+  `https://bluefin.home.example.org/remote.html` for view-only sharing from a
+  regular self-hosted Bluefin build, or a complete Moonlight Web Desktop
+  link such as `https://desk.home.example.org/stream.html?hostId=1&appId=2`.
+  Verify the displayed host before connecting. The desktop page handles
+  login, transport and input. Capabilities depend on the installed WebView,
+  WebKit and device. No native library bridge is installed in this view.
+* The Rust desktop client (Linux, Windows and macOS) and Apple TV use the
+  Desktop link and a dedicated Moonlight Web username and password. Enable
+  WebSocket transport on the gateway role. A trusted TLS certificate is
+  required. These clients target the 3.1.1 protocol, requesting 1280 × 720
+  H.264 SDR at 60 fps and 10 Mbps. Actual throughput depends on the host,
+  decoder, link and device. The Rust client uses the installed libmpv for
+  H.264 and stereo Opus and supports left clicks and discrete keys. Press
+  Escape or disconnect to exit. Losing window focus disconnects.
+* Apple TV sends arrows, Enter and Space from the focused video. Use Back
+  to disconnect. AVFoundation renders H.264 video and decodes stereo
+  Opus with a bounded playback queue. This client requires the interactive
+  gateway. Check sound and remote control on the target device.
+* Disconnect closes the viewer. The Rust desktop and Apple TV clients also
+  request logout for their own Moonlight Web session. A network failure,
+  process exit or interrupted sign-in can leave a session active. Use short
+  gateway expirations, sign out of browser sessions and lock the host
+  separately. Use a private network and only a host and gateway you trust.
+  A valid link cannot prove who operates a server or which program its ID
+  launches. Configure the gateway for the user's own desktop and verify
+  the application mapping there. Never include secrets in the link.
+
+If you receive no picture, check whether the gateway can display the paired
+desktop with an ordinary test window. Check the host display, video encoder,
+WebSocket role and gateway connection to Sunshine. Audio alone does not
+confirm that video is reaching the gateway. Stop if the app blocks capture.
+
+**Gateway setup**
+
+Step 1 applies to all interactive clients. Steps 2–4 configure the optional
+embedded gateway for a regular self-hosted Bluefin browser build.
+
+1. On a private network, set up [Sunshine](https://github.com/SunshineStream/Sunshine)
+   and a trusted [Moonlight Web gateway](https://github.com/MrCreativ3001/moonlight-web-stream/tree/v3.1.1).
+   This third-party gateway handles the desktop stream and input. Protect
+   initial setup before allowing access. In 3.1.1 the first login creates
+   the administrator. Require authentication, create a dedicated non-admin
+   account, restrict its host and application access, and test Desktop
+   directly first. Review gateway logging and ICE settings. Its default
+   STUN servers can disclose IP addresses to Google. Keep both services
+   private and current. Do not expose an unauthenticated desktop.
+2. Serve Bluefin and the gateway over HTTPS from separate trusted sibling
+   hosts in the same site, such as bluefin.home.example.org and
+   desk.home.example.org. Use host-only Secure and HttpOnly session cookies
+   and keep Strict SameSite protection. Use the gateway at its origin root.
+   Permit only the gateway origin for this additional frame in Bluefin's
+   Content-Security-Policy. Set `frame-ancestors 'none'` on Bluefin and
+   `frame-ancestors https://bluefin.home.example.org` on the dedicated stream
+   page. Restrict other gateway pages against framing. Do not relax shared
+   site policies or use wildcard origins. If framing is denied, the
+   integration stays unavailable.
+3. Run `./build-web.sh dist` and enable the commented `bluefin-moonlight`
+   meta element in the deployed index.html. Use the exact Desktop stream
+   URL from your paired gateway. Only /stream.html with numeric hostId and
+   appId in that order is accepted. Keep secrets out of the URL. Verify the
+   IDs again after changing hosts or applications. Bluefin cannot inspect
+   the gateway's application mapping.
+4. Choose **Open my computer with Moonlight**, check the displayed host,
+   sign in on the gateway's own tab and return to select **Connect to
+   desktop**. Keyboard, pointer and gamepad support depend on the client.
+   Bluefin grants no clipboard, microphone, camera, screen capture or
+   top-level navigation permission to this frame. Disconnecting removes
+   the frame. Lock the remote OS and sign out of the gateway separately.
+
+To publish the view-only receiver on a private HTTPS origin, serve the
+regular build at the origin root, including `remote.html`, `remote-entry.js`,
+the JS bindings, Wasm, mesh policy and snippets. Configure compression and
+the Wasm MIME type. The receiver loads the player module only after the user
+asks to view a screen. It does not initialize the library interface.
+
+Run `node tests/remote.mjs chromium` and `node tests/remote.mjs webkit`
+with Playwright installed. Use `node tests/remote-viewer.mjs dist` to verify
+the actual hosted receiver. Both desktop interfaces share the Rust session
+implementation. In `../bluefin-universal`, run
+`cargo test --locked --lib remote::tests -- --include-ignored` to exercise the
+WebSocket transport and live decoder with libmpv and FFmpeg with libx264. The tests use local fixtures. Chromium exchanges
+real WebRTC tracks using a synthetic screen. For a full deployment check,
+use two fresh profiles, share a disposable test window, verify sound opt-in,
+then disconnect from each end and check that capture stops. Verify the
+gateway separately with a paired, non-sensitive test desktop.
+
 ## Run on desktop
 
 For the combined app, use the [desktop packager](../bluefin-runtime/README.md).

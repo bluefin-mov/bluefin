@@ -25,7 +25,7 @@ fn bridge(listener: &TcpListener) -> Bridge {
         play_session: "synthetic".into(),
         media_source: "original".into(),
         live_stream: None,
-        method: "DirectPlay".into(),
+        method: bluefin_universal::playback::PlaybackMethod::DirectPlay,
         hls: false,
         live: false,
         offset: 0.0,

@@ -229,7 +229,7 @@ private struct SpotifyServiceView: View {
                 SpotifyAttribution()
                 if model.spotify.connected {
                     Label("Connected as \(model.spotify.displayName)", systemImage: "checkmark.circle")
-                    Text("Choose your own or collaborative playlists to copy their song references to Apple Music.")
+                    Text("Choose playlists you own to copy their song references to Apple Music.")
                         .foregroundStyle(.secondary)
                     Button("Disconnect Spotify") { disconnecting = true }
                         .disabled(model.busy)

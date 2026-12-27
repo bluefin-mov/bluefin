@@ -33,6 +33,67 @@ pub const MAX_READ: usize = protocol::MAX_FRAME_BYTES - 1;
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
 
+/// A bounded wire read. Construction checks the exclusive end without overflow.
+/// This is a size constraint, not evidence of permission to read the resource.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MediaReadRange {
+    offset: u64,
+    count: usize,
+}
+impl MediaReadRange {
+    pub fn new(offset: u64, count: usize) -> Result<Self> {
+        if count == 0 || count > MAX_READ || offset.checked_add(count as u64).is_none() {
+            return Err(Error::InvalidFields);
+        }
+        Ok(Self { offset, count })
+    }
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    pub fn count(&self) -> usize {
+        self.count
+    }
+    fn payload(self, frame: Vec<u8>) -> Result<MediaPayload> {
+        if frame.first() != Some(&1) || frame.len() <= 1 || frame.len() > self.count + 1 {
+            return Err(Error::Authentication);
+        }
+        Ok(MediaPayload { frame })
+    }
+}
+
+/// An immutable view of one validated response. The wire header stays outside
+/// the view and the payload remains in its original allocation until dropped.
+/// The caller may transfer this owner into a bounded HTTP body or copy it at
+/// the browser boundary. Keeping this value does not extend the remote grant.
+///
+/// ```compile_fail,E0382
+/// use mesh_connect::native::peer_media::MediaPayload;
+/// fn release_twice(payload: MediaPayload) {
+///     drop(payload);
+///     drop(payload);
+/// }
+/// ```
+#[must_use]
+pub struct MediaPayload {
+    frame: Vec<u8>,
+}
+impl MediaPayload {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.frame[1..]
+    }
+    pub fn len(&self) -> usize {
+        self.frame.len() - 1
+    }
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+impl AsRef<[u8]> for MediaPayload {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Recipient {
@@ -314,11 +375,10 @@ async fn serve_reads(
         // reads cannot emit bytes. The deadline cancels a send still in flight.
         let live = authority.live.lock().await;
         let now_ms = authority.started.elapsed().as_millis() as u64;
+        let range = MediaReadRange::new(request.offset, request.count).ok();
         let allowed = !authority.retired()
             && bool::from(request.grant_id.ct_eq(&authority.grant.id))
-            && request.count > 0
-            && request.count <= MAX_READ
-            && request.offset.checked_add(request.count as u64).is_some()
+            && range.is_some()
             && authorize(
                 Some(&authority.grant),
                 authority.owner,
@@ -328,11 +388,11 @@ async fn serve_reads(
                 now_ms,
                 *live,
             );
-        let mut frame = vec![0];
-        if allowed {
-            frame.resize(request.count + 1, 0);
+        let range = range.filter(|_| allowed);
+        let mut frame = vec![0; range.as_ref().map_or(1, |range| range.count() + 1)];
+        if let Some(range) = range {
             #[cfg(not(target_arch = "wasm32"))]
-            match (authority.read)(request.offset, &mut frame[1..]) {
+            match (authority.read)(range.offset(), &mut frame[1..]) {
                 Ok(n) if n > 0 && n <= request.count => {
                     frame[0] = 1;
                     frame.truncate(n + 1);
@@ -342,7 +402,7 @@ async fn serve_reads(
             #[cfg(target_arch = "wasm32")]
             match timeout(
                 SEND_TIMEOUT,
-                (authority.read)(request.offset, request.count),
+                (authority.read)(range.offset(), range.count()),
             )
             .await
             {
@@ -444,28 +504,35 @@ impl PeerMediaReader {
         self.connection.cancel_handle()
     }
 
+    /// Compatibility adapter for callers that need a standalone vector.
+    /// Streaming callers can retain the frame allocation with `read_payload`.
     pub async fn read(&mut self, offset: u64, count: usize) -> Result<Vec<u8>> {
-        if self.address.service != SERVICE
-            || count == 0
-            || count > MAX_READ
-            || offset.checked_add(count as u64).is_none()
-        {
+        Ok(self.read_payload(offset, count).await?.as_slice().to_vec())
+    }
+
+    pub async fn read_payload(&mut self, offset: u64, count: usize) -> Result<MediaPayload> {
+        self.read_range(MediaReadRange::new(offset, count)?).await
+    }
+
+    pub async fn read_range(&mut self, range: MediaReadRange) -> Result<MediaPayload> {
+        if self.address.service != SERVICE {
             return Err(Error::InvalidFields);
         }
         self.connection
             .send(&Read {
                 grant_id: self.grant_id,
-                offset,
-                count,
+                offset: range.offset(),
+                count: range.count(),
             })
             .await?;
-        let mut frame = self.connection.receive_frame().await?;
-        if frame.first() != Some(&1) || frame.len() <= 1 || frame.len() > count + 1 {
-            self.connection.poison();
-            return Err(Error::Authentication);
+        let frame = self.connection.receive_frame().await?;
+        match range.payload(frame) {
+            Ok(payload) => Ok(payload),
+            Err(error) => {
+                self.connection.poison();
+                Err(error)
+            }
         }
-        frame.remove(0);
-        Ok(frame)
     }
 
     pub async fn close(mut self) {
@@ -486,4 +553,45 @@ fn validate_input(approved: Recipient, resource: [u8; 32], lifetime: Duration) -
         return Err(Error::InvalidFields);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    #[test]
+    fn read_range_bounds_are_checked_before_transport() {
+        assert!(MediaReadRange::new(0, 0).is_err());
+        assert!(MediaReadRange::new(0, MAX_READ + 1).is_err());
+        assert!(MediaReadRange::new(u64::MAX, 1).is_err());
+        assert!(MediaReadRange::new(u64::MAX - MAX_READ as u64, MAX_READ).is_ok());
+        assert!(MediaReadRange::new(0, MAX_READ).is_ok());
+    }
+    #[test]
+    fn owned_payload_keeps_the_allocation_and_hides_the_header() {
+        let mut frame = Vec::with_capacity(128);
+        frame.extend_from_slice(&[1, 23, 45, 67]);
+        let address = frame.as_ptr().wrapping_add(1);
+        let payload = MediaReadRange::new(7, 3).unwrap().payload(frame).unwrap();
+        assert_eq!(payload.as_slice().as_ptr(), address);
+        assert_eq!(payload.as_ref(), &[23, 45, 67]);
+        assert_eq!(payload.len(), 3);
+        assert!(!payload.is_empty());
+        // A short read at EOF is legal, but a response cannot exceed its reservation.
+        assert!(
+            MediaReadRange::new(7, 8)
+                .unwrap()
+                .payload(vec![1, 2])
+                .is_ok()
+        );
+        for frame in [
+            vec![],
+            vec![0],
+            vec![1],
+            vec![0, 7],
+            vec![2, 7],
+            vec![1, 2, 3, 4, 5],
+        ] {
+            assert!(MediaReadRange::new(7, 3).unwrap().payload(frame).is_err());
+        }
+    }
 }

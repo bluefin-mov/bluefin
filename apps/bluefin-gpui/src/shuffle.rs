@@ -144,7 +144,7 @@ impl Bluefin {
             return;
         };
         let ended = match player {
-            instance::Player::Library(service, _) => service.snapshot().natural_completion,
+            instance::Player::Library(service, _) => service.natural_completion(),
             #[cfg(target_family = "wasm")]
             instance::Player::Public(player) => player.0.ended(),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]

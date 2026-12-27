@@ -1,5 +1,6 @@
 //! Portable PlaybackInfo planning, reporting and queue policy. No transport credentials in plans.
 use crate::protocol::{self, Item, Result, Session};
+pub use bluefin_contract::playback_method::PlaybackMethod;
 use bluefin_contract::{QueueState, RepeatMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -84,7 +85,7 @@ pub struct Plan {
     pub play_session: String,
     pub media_source: String,
     pub live_stream: Option<String>,
-    pub method: String,
+    pub method: PlaybackMethod,
     pub hls: bool,
     pub live: bool,
     pub offset: f64,
@@ -101,7 +102,8 @@ pub fn ticks(seconds: f64) -> u64 {
     if !seconds.is_finite() || seconds < 0.0 {
         return 0;
     }
-    (seconds * 10_000_000.0).min(i64::MAX as f64) as u64
+    // The signed wire maximum rounds up to 2^63 in f64. Clamp after conversion.
+    ((seconds * 10_000_000.0) as u64).min(i64::MAX as u64)
 }
 fn id(value: &Value, key: &str) -> Result<String> {
     value[key]
@@ -312,7 +314,7 @@ fn browser_profile() -> Value {
 // Payload throughput of this library connection, including relay throttling.
 // Leave room for transport-stream packets, keyframe peaks and library traffic.
 // A browser's Wi-Fi/downlink estimate says nothing about the paired route.
-fn relay_budget(sample_bps: Option<u64>) -> u64 {
+pub(crate) fn relay_budget(sample_bps: Option<u64>) -> u64 {
     // A cold connection has no sample, which is different from a measured
     // slow route. Avoid negotiating an entire movie at the minimum tier.
     match sample_bps {
@@ -371,6 +373,9 @@ fn relay_profile(profile: &mut Value, audio: bool, budget: u64) {
 extern "C" {
     #[wasm_bindgen(catch, js_name = browserPlaybackCapabilities)]
     async fn browser_capabilities() -> std::result::Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+
+    #[wasm_bindgen(catch, js_name = videoTrackPreferences)]
+    fn video_track_preferences() -> std::result::Result<String, wasm_bindgen::JsValue>;
 
     #[wasm_bindgen(catch, js_name = preferredVideoStreams)]
     fn preferred_video_streams(descriptor: &str) -> std::result::Result<String, wasm_bindgen::JsValue>;
@@ -431,6 +436,19 @@ pub async fn negotiate(
         "AudioStreamIndex":selection.audio, "SubtitleStreamIndex":selection.subtitle,
         "StartTimeTicks":ticks(selection.position), "MaxStreamingBitrate":budget, "DeviceProfile":device
     });
+    // New servers resolve the same per-play language policy against each exact
+    // source before negotiating. Older servers ignore this optional field and
+    // retain the descriptor-based fallback below.
+    #[cfg(target_arch = "wasm32")]
+    if matches!(platform, Platform::Browser) && matches!(item.kind.as_str(), "Movie" | "Episode" | "Video")
+        && crate::mesh::is_mesh(&session.token)
+        && selection.audio.is_none() && selection.subtitle.is_none()
+        && let Ok(raw) = video_track_preferences()
+        && let Ok(preferences) = serde_json::from_str::<bluefin_contract::playback_preferences::TrackPreferences>(&raw)
+        && preferences.valid()
+    {
+        request["BluefinTrackPreferences"] = json!(preferences);
+    }
     // The server applies stream indices only for a named media source.
     if selection.audio.is_some() || selection.subtitle.is_some() {
         request["MediaSourceId"] = json!(item.id.simple().to_string());
@@ -469,7 +487,7 @@ pub async fn negotiate(
     #[cfg(target_arch = "wasm32")]
     if matches!(platform, Platform::Browser) && matches!(item.kind.as_str(), "Movie" | "Episode" | "Video")
         && selection.audio.is_none() && selection.subtitle.is_none()
-        && let Some(sources) = info["MediaSources"].as_array()
+        && let Some(sources) = info["MediaSources"].as_array().filter(|s| s.len() <= 32)
         && info["BluefinReadOnly"] != true
         && let Some(source) = preferred_source(sources, &item, selection)
         && source["LiveStreamId"].is_null()
@@ -629,7 +647,7 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
             .append_pair("Static", "true")
             .append_pair("MediaSourceId", &media_source)
             .append_pair("PlaySessionId", &play_session);
-        (url, if local { "LocalPlayback" } else if info["BluefinReadOnly"] == true { "ReadOnly" } else { "DirectPlay" })
+        (url, if local { PlaybackMethod::LocalPlayback } else if info["BluefinReadOnly"] == true { PlaybackMethod::ReadOnly } else { PlaybackMethod::DirectPlay })
     } else {
         let raw = source["TranscodingUrl"]
             .as_str()
@@ -641,21 +659,22 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
             prefix = format!("{}{family}/{}/", session.base.path(), item.id);
             pinned_url(&session.base, &prefix, raw)
         })?;
-        (url, "Transcode")
+        (url, PlaybackMethod::Transcode)
     };
     #[cfg(target_arch = "wasm32")]
-    let selection = if method == "Transcode" && selection.subtitle.is_none() {
+    let selection = if method == PlaybackMethod::Transcode && selection.subtitle.is_none() {
         Selection {subtitle:source["DefaultSubtitleStreamIndex"].as_i64()
             .filter(|i|(-1..=1024).contains(i)).map(|i|i as i32), ..selection}
     } else {selection};
     let hls = url.path().ends_with(".m3u8");
     let offset = timeline_offset(&url, hls, method, item.kind == "Audio")?;
-    let mut tracks: Vec<Track> =
-        serde_json::from_value(source.get("MediaStreams").cloned().unwrap_or(json!([])))
-            .map_err(|_| "Invalid stream list")?;
-    if tracks.len() > 256 {
-        return Err("Too many media streams".into());
-    }
+    // Check before allocating track strings. Deserialize from the borrowed
+    // array rather than cloning the complete, possibly nested response tree.
+    let mut tracks = match source.get("MediaStreams") {
+        None => Vec::new(),
+        Some(Value::Array(list)) if list.len() > 256 => return Err("Too many media streams".into()),
+        Some(raw) => Vec::<Track>::deserialize(raw).map_err(|_| "Invalid stream list")?,
+    };
     if let Some(index) = source["DefaultAudioStreamIndex"]
         .as_i64()
         .filter(|i| *i >= 0)
@@ -680,7 +699,7 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         play_session,
         media_source,
         live_stream,
-        method: method.into(),
+        method,
         hls,
         live,
         offset,
@@ -691,8 +710,8 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
 /// HLS manifests enumerate the complete source timeline even when their
 /// initial encoder job starts at a resume segment. Progressive audio is a
 /// cropped stream and starts its browser clock at zero.
-fn timeline_offset(url: &Url, hls: bool, method: &str, audio: bool) -> Result<f64> {
-    if hls || method != "Transcode" || !audio {
+fn timeline_offset(url: &Url, hls: bool, method: PlaybackMethod, audio: bool) -> Result<f64> {
+    if hls || method != PlaybackMethod::Transcode || !audio {
         return Ok(0.0);
     }
     let mut values = url
@@ -722,7 +741,7 @@ pub async fn report(
     paused: bool,
 ) -> Result<()> {
     // A downstream play must not change the original account's watch history.
-    if matches!(plan.method.as_str(), "LocalPlayback" | "ReadOnly") {
+    if !plan.method.reports_to_server() {
         return Ok(());
     }
     let path = match phase {
@@ -814,7 +833,7 @@ pub async fn vocal_mix(session: &Session, playing: &Plan, level: u8) -> Result<P
         plan.prefix = url.path().to_owned();
     }
     plan.url = url;
-    plan.method = "Transcode".into();
+    plan.method = PlaybackMethod::Transcode;
     plan.offset = 0.;
     plan.hls = false;
     plan.tracks.clear();
@@ -844,7 +863,7 @@ pub async fn release(session: &Session, plan: &Plan) -> Result<()> {
     {
         errors.push(e);
     }
-    if plan.method == "Transcode"
+    if plan.method == PlaybackMethod::Transcode
         && let Err(e) = protocol::request(
             &session.base,
             &session.token,
@@ -966,6 +985,17 @@ impl QueueRun {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn positions_fit_the_signed_server_clock() {
+        assert_eq!(super::ticks(123.25), 1_232_500_000);
+        for invalid in [-1., f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+            assert_eq!(super::ticks(invalid), 0);
+        }
+        for huge in [1e12, f64::MAX] {
+            assert_eq!(super::ticks(huge), i64::MAX as u64);
+        }
+    }
+
     use super::*;
     #[test]
     fn local_playback_requires_a_paired_file_and_prefers_negotiated_sources() {
@@ -1098,21 +1128,21 @@ mod tests {
         let mp3 = Url::parse("https://example.test/Audio/id/stream.mp3?StartTimeTicks=18000000000")
             .unwrap();
         assert_eq!(
-            timeline_offset(&hls, true, "Transcode", false).unwrap(),
+            timeline_offset(&hls, true, PlaybackMethod::Transcode, false).unwrap(),
             0.0
         );
-        assert_eq!(timeline_offset(&hls, true, "Transcode", true).unwrap(), 0.0);
+        assert_eq!(timeline_offset(&hls, true, PlaybackMethod::Transcode, true).unwrap(), 0.0);
         assert_eq!(
-            timeline_offset(&mp3, false, "Transcode", true).unwrap(),
+            timeline_offset(&mp3, false, PlaybackMethod::Transcode, true).unwrap(),
             1800.0
         );
         assert_eq!(
-            timeline_offset(&mp3, false, "DirectPlay", true).unwrap(),
+            timeline_offset(&mp3, false, PlaybackMethod::DirectPlay, true).unwrap(),
             0.0
         );
         let bad =
             Url::parse("https://example.test/Audio/id/stream.mp3?StartTimeTicks=bad").unwrap();
-        assert!(timeline_offset(&bad, false, "Transcode", true).is_err());
+        assert!(timeline_offset(&bad, false, PlaybackMethod::Transcode, true).is_err());
     }
     #[test]
     fn url_pins_and_header_credentials() {

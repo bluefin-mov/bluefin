@@ -1440,7 +1440,7 @@ impl Bluefin {
                         .flex_none()
                         .items_center()
                         .child(self.room.controls(false, self.preferences.glass, cx))
-                        .child(action("tv-pause", if paused { "▶" } else { "Ⅱ" }).on_click(
+                        .when(cfg!(any(target_family = "wasm", target_os = "tvos")), |d| d.child(action("tv-pause", if paused { "▶" } else { "Ⅱ" }).on_click(
                             cx.listener(|ui, _, _, cx| {
                                 #[cfg(target_family = "wasm")]
                                 if let Some(video) = ui.video_element() {
@@ -1453,47 +1453,20 @@ impl Bluefin {
                                 }
                                 cx.notify();
                             }),
-                        )),
+                        ))),
                     cx,
                 ),
             );
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-        let stage = if tile.shelf != Shelf::Live
-            && let Some(p) = &self.player
-        {
+        let stage = if let Some(p) = &self.player {
             let state = p.video_status();
-            let skip = |id, label, offset| {
-                action(id, label)
-                    .text_sm()
-                    .on_click(cx.listener(move |ui, _, _, cx| {
-                        if let Some(p) = &ui.player {
-                            p.jump(offset);
-                        }
-                        ui.changed(cx);
-                    }))
-            };
+            let timed = tile.shelf != Shelf::Live && state.duration.is_finite() && state.duration > 0.;
             let clock = |v: f64| format!("{}:{:02}", v as u64 / 60, v as u64 % 60);
-            stage.when(state.duration.is_finite() && state.duration > 0., |d| {
-                d.child(
-                    self.video_control_surface(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(skip("rewind", "−10", -10.))
-                            .child(format!(
-                                "{} / {}",
-                                clock(state.position),
-                                clock(state.duration)
-                            ))
-                            .child(skip("advance", "+10", 10.)),
-                        cx,
-                    ),
-                )
-            })
-        } else {
-            stage
-        };
+            let transport = div().flex().flex_col().items_center()
+                .when(timed, |d| d.child(format!("{} / {}",clock(state.position),clock(state.duration))))
+                .child(self.native_video_transport(paused, timed, cx));
+            stage.child(self.video_control_surface(transport,cx))
+        } else {stage};
         stage
     }
 }

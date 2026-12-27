@@ -25,7 +25,7 @@ use url::Url;
 const IDLE: Duration = Duration::from_secs(10);
 struct Scope {
     session: Option<Session>,
-    plan: Plan,
+    plan: Arc<Plan>,
     host: String,
     secret: String,
     resources: Mutex<Resources>,
@@ -74,9 +74,10 @@ impl Bridge {
     /// later setup step still retires the tunnel acquired by this call.
     pub fn start(
         session: Session,
-        plan: Plan,
+        plan: impl Into<Arc<Plan>>,
         peer: Option<(String, std::net::SocketAddr)>,
     ) -> Result<Self> {
+        let plan = plan.into();
         if crate::mesh::is_mesh(&session.token) {
             if peer.is_some() {
                 return Err("This account uses its saved PQ mesh route.".into());
@@ -111,7 +112,7 @@ impl Bridge {
     }
     fn make(
         session: Option<Session>,
-        plan: Plan,
+        plan: Arc<Plan>,
         tunnel: Option<(u64, String)>,
         mesh: Option<mesh_connect::account::MediaProxy>,
     ) -> Result<Self> {
@@ -568,7 +569,7 @@ mod tests {
             play_session: "synthetic".into(),
             media_source: "synthetic".into(),
             live_stream: None,
-            method: "DirectPlay".into(),
+            method: crate::playback::PlaybackMethod::DirectPlay,
             hls: false,
             live: false,
             offset: 0.0,
@@ -714,7 +715,7 @@ mod mesh_media_tests {
                 token: "bluefin-mesh-v1:test-owner".into(),
                 user: uuid::Uuid::from_u128(1),
             }),
-            plan: Plan {
+            plan: Arc::new(Plan {
                 sing: None,
                 item: protocol::Item {
                     id: uuid::Uuid::from_u128(1),
@@ -726,13 +727,13 @@ mod mesh_media_tests {
                 play_session: "fixture".into(),
                 media_source: "fixture".into(),
                 live_stream: None,
-                method: "Transcode".into(),
+                method: crate::playback::PlaybackMethod::Transcode,
                 hls: true,
                 live: false,
                 offset: 0.0,
                 selection: Default::default(),
                 tracks: vec![],
-            },
+            }),
             host: "127.0.0.1:12345".into(),
             secret: "decoder-owner".into(),
             resources: Mutex::new(Resources {

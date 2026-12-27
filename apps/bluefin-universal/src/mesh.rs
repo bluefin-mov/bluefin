@@ -1078,24 +1078,11 @@ struct Connected {
     next_waiter: Cell<u64>,
     received: Cell<u64>,
     owner_playback: Cell<bool>,
-    payload_rate: Cell<Option<(u64, u64)>>,
+    payload_rate: RefCell<crate::transfer_rate::RouteRate>,
     last_reply: Cell<Option<(u64, bool)>>,
     installed_at: u64,
 }
 impl Connected {
-    // Ignore small replies dominated by setup and bursts. Keep samples local
-    // to this authenticated connection, never in the saved library record.
-    fn observe_payload(&self, started: Option<u64>, bytes: usize) {
-        if bytes < 48 * 1024 {
-            return;
-        }
-        let (Some(start), Ok(now)) = (started, now_ms()) else {
-            return;
-        };
-        let elapsed = now.saturating_sub(start).max(1);
-        self.payload_rate
-            .set(Some((now, bytes as u64 * 8000 / elapsed)));
-    }
     fn starting(&self) -> bool {
         self.last_reply.get().is_none()
             && !self.closing.get()
@@ -1153,7 +1140,7 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
         next_waiter: Cell::new(0),
         received: Cell::new(0),
         owner_playback: Cell::new(false),
-        payload_rate: Cell::new(None),
+        payload_rate: RefCell::default(),
         last_reply: Cell::new(None),
         installed_at: now_ms().map_err(|_| failure())?,
     });
@@ -1178,8 +1165,7 @@ pub fn is_mesh(handle: &str) -> bool {
     handle.starts_with(HANDLE_PREFIX)
 }
 pub(crate) fn payload_rate(handle: &str) -> Option<u64> {
-    let (at, rate) = connected(handle).ok()?.payload_rate.get()?;
-    (now_ms().ok()?.checked_sub(at)? <= 90_000).then_some(rate)
+    connected(handle).ok()?.payload_rate.borrow().current(now_ms().ok()?)
 }
 pub(crate) fn restored_session(handle: &str) -> Result<Session> {
     ensure_page()?;
@@ -1846,7 +1832,6 @@ async fn fetch_once(
     limit: usize,
 ) -> std::result::Result<(u16, Vec<(String, String)>, Vec<u8>), RequestFailure> {
     use RequestFailure::Transport;
-    let started = now_ms().ok();
     let (mut connection, status, mut headers) =
         open_request_once(session, method, url, headers, body, media).await?;
     let result = n0_future::time::timeout(Duration::from_secs(45), async {
@@ -1875,14 +1860,13 @@ async fn fetch_once(
             if (200..300).contains(&response.0)
                 && url.path().trim_end_matches('/') != "/System/Ping"
             {
-                session.observe_payload(started, response.2.len());
                 session
                     .last_reply
                     .set(now_ms().ok().map(|at| (at, connection.forwarded())));
             } else if matches!(response.0, 401 | 403) {
                 session.last_reply.set(None);
             }
-            // Sample the actual transfer above, before expanding catalog JSON.
+            // Catalog, artwork and command responses do not predict media bitrate.
             let (status, mut headers, mut bytes, mode) = response;
             if mode.as_deref() == Some("zlib-v1") {
                 if media || method != "GET" || response_mime(&headers) != "application/json" {
@@ -1950,6 +1934,7 @@ async fn recover_connection(
         return "blocked";
     }
     if changed {
+        session.payload_rate.replace(Default::default());
         session.idle.borrow_mut().clear();
         session.endpoint.network_change().await;
         if ensure_current(&session).await.is_err() {
@@ -2144,7 +2129,8 @@ struct MediaStream {
     head: String,
     binary: bool,
     started: Option<u64>,
-    bytes: Cell<usize>,
+    bytes: Cell<u64>,
+    rate: crate::transfer_rate::RouteRate,
     closed: Cell<bool>,
 }
 #[wasm_bindgen]
@@ -2193,10 +2179,11 @@ impl MeshMediaStream {
         }
         match result {
             Ok(Some(chunk)) => {
-                let bytes = stream.bytes.get() + chunk.len();
+                let prior = stream.bytes.get();
+                let bytes = prior.saturating_add(chunk.len() as u64);
                 stream.bytes.set(bytes);
-                if bytes / 65536 != (bytes - chunk.len()) / 65536 {
-                    stream.session.observe_payload(stream.started, bytes);
+                if bytes / 65536 != prior / 65536 && stream.started.is_some() {
+                    stream.rate.measure(stream.started, now_ms().ok(), bytes);
                 }
                 *stream.connection.borrow_mut() = Some(connection);
                 Ok(js_sys::Uint8Array::from(chunk.as_slice()).into())
@@ -2343,6 +2330,7 @@ pub(crate) async fn open_media(
     } else {
         vec![("range".into(), range)]
     };
+    let rate = session.payload_rate.borrow().clone();
     let (connection, status, mut headers) =
         open_request(&session, &method, &url, &headers, vec![], true).await?;
     let binary = wire_mode(&mut headers).as_deref() == Some("binary-v1");
@@ -2356,7 +2344,12 @@ pub(crate) async fn open_media(
             cancel: RefCell::new(Some(cancel)),
             head,
             binary,
-            started: now_ms().ok(),
+            rate,
+            started: if method == "GET" && matches!(status, 200 | 206)
+                && (path.starts_with("/videos/") || path.starts_with("/audio/"))
+                && !path.contains("/subtitles/") && !path.ends_with(".m3u8") {
+                now_ms().ok()
+            } else { None },
             bytes: Cell::new(0),
             closed: Cell::new(false),
         }),

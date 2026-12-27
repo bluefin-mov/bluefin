@@ -1,6 +1,10 @@
 //! Shared, safe-area-aware video chrome. WebKit and browser video elements
 //! retain their native timeline, captions, volume and fullscreen controls.
 use super::*;
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+mod transport;
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+pub(super) use transport::JumpControls;
 
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 impl instance::Player {
@@ -180,18 +184,6 @@ impl Bluefin {
         let stage = if !finished && let Some(p) = &self.player {
             let mut stage = stage;
             let s = p.video_status();
-            let seek = |id: &'static str, label: &'static str, offset: f64| {
-                round(id)
-                    .text_sm()
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = &this.player {
-                            p.jump(offset)
-                        }
-                        this.changed(cx);
-                    }))
-            };
-            let mut controls = div().flex().items_center().gap_4().flex_none().h(px(52.));
             let timed = s.duration.is_finite() && s.duration > 0.;
             if timed {
                 let clock =
@@ -225,20 +217,8 @@ impl Bluefin {
                         cx,
                     ),
                 );
-                controls = controls.child(seek("rewind", "−10", -10.));
             }
-            controls = controls.child(round("pause")
-                .child(gpui::svg().text_color(rgb(material::PLAYER_INK)).size(px(24.)).data(if paused {
-                    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 3v18l15-9Z"/></svg>"#.as_slice()
-                } else {
-                    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 4h5v16H5zm9 0h5v16h-5z"/></svg>"#.as_slice()
-                })).on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(p) = &this.player { p.toggle(); }
-                    this.changed(cx);
-                })));
-            if timed {
-                controls = controls.child(seek("advance", "+10", 10.));
-            }
+            let controls = self.native_video_transport(paused, timed, cx);
             stage.child(self.video_control_surface(controls, cx))
         } else {
             stage

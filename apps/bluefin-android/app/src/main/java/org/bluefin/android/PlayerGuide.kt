@@ -39,6 +39,13 @@ internal fun following(item: LibraryItem, rows: List<LibraryItem>): LibraryItem?
         it.type == "Episode" && it.id.isNotBlank() && !sameMedia(item.id,it.id) && sameMedia(item.seriesId,it.seriesId)
     }
 }
+internal fun preceding(item: LibraryItem, rows: List<LibraryItem>): LibraryItem? {
+    val index = rows.indexOfFirst { sameMedia(it.id,item.id) }
+    if (index <= 0 || item.type != "Episode" || rows[index].type != "Episode" || !sameMedia(item.seriesId,rows[index].seriesId)) return null
+    return rows.getOrNull(index - 1)?.takeIf {
+        it.type == "Episode" && it.id.isNotBlank() && !sameMedia(item.id,it.id) && sameMedia(item.seriesId,it.seriesId)
+    }
+}
 internal fun cues(item: LibraryItem, payload: JSONObject): List<Cue> {
     val segments = payload.optJSONArray("Items") ?: return emptyList()
     return (0 until minOf(256,segments.length())).mapNotNull { i ->
@@ -59,6 +66,7 @@ internal fun cues(item: LibraryItem, payload: JSONObject): List<Cue> {
     }.sortedBy { it.end }
 }
 internal class PlayerGuide {
+    var previous by mutableStateOf<LibraryItem?>(null)
     var next by mutableStateOf<LibraryItem?>(null)
     var cues by mutableStateOf(emptyList<Cue>())
     var pending by mutableStateOf<LibraryItem?>(null)

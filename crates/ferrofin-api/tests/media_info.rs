@@ -2552,3 +2552,24 @@ async fn an_opened_live_stream_gives_each_attachment_its_delivery_url() {
         "{json}"
     );
 }
+
+#[tokio::test]
+async fn first_post_resolves_dub_and_caption_policy_for_each_source() {
+    let item_id=Uuid::from_u128(0xABCD);
+    for (dub,mode,expected_audio,expected_sub) in [(true,"auto",2,-1),(false,"auto",1,3),(false,"off",1,-1)] {
+        let mut source=version(&item_id.simple().to_string(),"aac");
+        source.media_streams[1].language=Some("jpn".into());
+        source.media_streams[1].is_default=true;
+        source.media_streams[1].is_original=true;
+        source.media_streams[2].language=Some(if dub {"eng"}else{"fra"}.into());
+        source.media_streams[3].language=Some("eng".into());
+        let sources=versioned(vec![source]);
+        let json=post_versions(item_id,sources.clone(),&serde_json::json!({
+            "DeviceProfile":web_profile(),
+            "BluefinTrackPreferences":{"audio":"en","text":"en","mode":mode}
+        })).await;
+        assert_eq!(json["MediaSources"][0]["DefaultAudioStreamIndex"],expected_audio,"{json}");
+        assert_eq!(json["MediaSources"][0]["DefaultSubtitleStreamIndex"],expected_sub,"{json}");
+        assert!(sources.opened.lock().unwrap().is_none());
+    }
+}

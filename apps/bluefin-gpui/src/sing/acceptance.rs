@@ -179,7 +179,7 @@ fn local_round_trip() {
                 .status
                 .plan
                 .unwrap()
-                .play_session;
+                .play_session.clone();
             assert!(view.music_key("escape", w, cx));
             assert!(view.music.docked() && view.player.is_none());
             view.browse(Shelf::Music);
@@ -259,7 +259,7 @@ fn local_round_trip() {
                 .status
                 .plan
                 .unwrap()
-                .media_source
+                .media_source.clone()
         })
         .unwrap();
     runtime

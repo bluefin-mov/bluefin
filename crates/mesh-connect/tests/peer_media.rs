@@ -3,7 +3,7 @@
 use mesh_connect::Error;
 use mesh_connect::native::{
     DeviceIdentity, RelayPolicy,
-    peer_media::{MAX_READ, PeerMediaHost, PeerMediaReader, Recipient},
+    peer_media::{MAX_READ, MediaReadRange, PeerMediaHost, PeerMediaReader, Recipient},
 };
 use std::{
     sync::{
@@ -48,8 +48,14 @@ async fn peer_media_direct_reads_are_pairwise_and_revocable() {
     let mut known = PeerMediaReader::connect(&tv, RelayPolicy::direct_only(), &share)
         .await
         .unwrap();
-    assert_eq!(known.read(0, 10).await.unwrap(), AUDIO[..10]);
-    assert_eq!(known.read(10, MAX_READ).await.unwrap(), AUDIO[10..]);
+    let first = known
+        .read_range(MediaReadRange::new(0, 10).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(first.as_slice(), &AUDIO[..10]);
+    let final_bytes = known.read_payload(10, MAX_READ).await.unwrap();
+    assert_eq!(final_bytes.as_slice(), &AUDIO[10..]);
+    assert_eq!(first.as_ref(), &AUDIO[..10]);
     assert!(matches!(
         known.read(0, MAX_READ + 1).await,
         Err(Error::InvalidFields)
@@ -138,7 +144,7 @@ async fn peer_media_still_serves_directly_without_relay_registration() {
     let host = PeerMediaHost::start(
         &DeviceIdentity::from_seed([7; 32]).unwrap(),
         "127.0.0.1:0".parse().unwrap(),
-        vec![relay],
+        vec![relay.clone()],
         Recipient::from_device(&tv).unwrap(),
         [10; 32],
         Duration::from_secs(90),
@@ -149,7 +155,10 @@ async fn peer_media_still_serves_directly_without_relay_registration() {
     )
     .await
     .unwrap();
-    assert!(host.share().address.relay_urls.is_empty());
+    assert_eq!(host.share().address.relay_urls, vec![relay]);
+    assert!(!host.share().address.direct_addresses.is_empty());
+    // The saved hint remains available for later recovery. This receiver's
+    // independent policy permits no relay, so the successful read is direct.
     let mut receiver = PeerMediaReader::connect(&tv, RelayPolicy::direct_only(), host.share())
         .await
         .unwrap();

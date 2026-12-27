@@ -153,7 +153,7 @@ impl Player {
     pub fn toggle(&self) {
         match self {
             Self::Public(p) => p.toggle(),
-            Self::Library(p, _) => p.send(Command::Pause(!p.snapshot().paused)),
+            Self::Library(p, _) => p.send(Command::Pause(!p.paused())),
         }
     }
     pub fn state(&self) -> (bool, bool, String) {

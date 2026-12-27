@@ -1805,7 +1805,7 @@ enum BluefinCategory: Int, CaseIterable, Identifiable {
 }
 
 private enum BluefinUtility: String, Identifiable {
-    case search, collections, rooms, account, connect, addToLibrary
+    case search, collections, rooms, account, connect, remote, addToLibrary
     var id: String { rawValue }
 }
 
@@ -2209,6 +2209,9 @@ struct LibraryTabs: View {
                         Label("Collections", systemImage: "square.stack")
                     }.accessibilityIdentifier("openCollections")
                     Spacer()
+                    Button { utility = .remote } label: {
+                        Label("Remote", systemImage: "desktopcomputer")
+                    }.accessibilityIdentifier("more-remote")
                     Button { selectedTab = Self.settingsTab } label: {
                         Label("Settings", systemImage: "gearshape")
                     }.accessibilityIdentifier("more-settings")
@@ -2402,6 +2405,9 @@ struct LibraryTabs: View {
                         .listRowBackground(BluefinStyle.listSurface)
                     }
                     addToLibraryButton
+                    Button { utility = .remote } label: {
+                        Label("Remote", systemImage: "desktopcomputer")
+                    }.accessibilityIdentifier("more-remote")
                     Button { utility = .account } label: {
                         Label("Settings", systemImage: "gearshape")
                     }.accessibilityIdentifier("more-settings")
@@ -2539,6 +2545,7 @@ struct LibraryTabs: View {
                     message: "Connect a library to join a watch room with people who have access to the same media.")
             }
         case .account: SettingsView()
+        case .remote: RemoteView()
         case .connect: MeshConnectionsView()
         }
     }
@@ -3817,6 +3824,9 @@ struct SettingsView: View {
                     NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
                         tile("Libraries & sources", "Media, feeds and providers", "rectangle.stack.badge.plus")
                     }.accessibilityIdentifier("settingsLibrariesAndSources")
+                    NavigationLink(destination: RemoteView().bluefinBackNavigation()) {
+                        tile("Remote", "Your computer", "desktopcomputer")
+                    }.accessibilityIdentifier("settings-remote")
                 }.focusSection()
                 HStack(spacing: 32) {
                     Button {
@@ -3886,6 +3896,11 @@ struct SettingsView: View {
     private var preferences: some View {
         BluefinForm {
             #if !os(tvOS)
+            Section {
+                NavigationLink(destination: RemoteView()) {
+                    Label("Remote", systemImage: "desktopcomputer")
+                }.accessibilityIdentifier("settings-remote")
+            }
             Section("Your library") {
                 NavigationLink(destination: LibrarySourcePicker().bluefinBackNavigation()) {
                     Label("Libraries & sources", systemImage: "rectangle.stack.badge.plus")

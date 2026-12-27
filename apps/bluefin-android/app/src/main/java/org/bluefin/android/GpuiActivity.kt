@@ -222,6 +222,11 @@ class GpuiActivity : ComponentActivity() {
                     showYouTube(view, url, route)
                     return
                 }
+                if (payload == "remote") {
+                    connecting = true
+                    connect.launch(Intent(this@GpuiActivity, RemoteActivity::class.java))
+                    return
+                }
                 if (!policy.acceptsConnect(view.url, payload, false)) return
                 connecting = true
                 connect.launch(Intent(this@GpuiActivity, GpuiConnectActivity::class.java))

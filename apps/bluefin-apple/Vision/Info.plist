@@ -45,7 +45,7 @@
 		<string>_bluefin-mesh._udp.</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect to your chosen media server.</string>
+	<string>Connect to media servers and personal computers you choose on your local network.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationPreferredDefaultSceneSessionRole</key>

@@ -97,7 +97,7 @@ targets:
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
         NSBluetoothAlwaysUsageDescription: Find nearby Bluefin devices to compare connection codes.
-        NSLocalNetworkUsageDescription: Connect to the media server you choose on your home network.
+        NSLocalNetworkUsageDescription: Connect to media servers and personal computers you choose on your local network.
         NSBonjourServices: ["_bluefin-mesh._udp."]
         BluefinMeshRelayAllowlist:
           - "https://use1-1.relay.n0.iroh.link./"
@@ -198,7 +198,7 @@ targets:
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
         NSBluetoothAlwaysUsageDescription: Find nearby Bluefin devices to compare connection codes.
-        NSLocalNetworkUsageDescription: Connect to the media server you choose on your home network.
+        NSLocalNetworkUsageDescription: Connect to media servers and personal computers you choose on your local network.
         NSBonjourServices: ["_bluefin-mesh._udp."]
         BluefinMeshRelayAllowlist:
           - "https://use1-1.relay.n0.iroh.link./"
@@ -302,7 +302,7 @@ targets:
         BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
-        NSLocalNetworkUsageDescription: Connect to your chosen media server.
+        NSLocalNetworkUsageDescription: Connect to media servers and personal computers you choose on your local network.
         NSBonjourServices: ["_bluefin-mesh._udp."]
         BluefinMeshRelayAllowlist:
           - "https://use1-1.relay.n0.iroh.link./"
@@ -358,7 +358,7 @@ targets:
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
         NSMicrophoneUsageDescription: Dictate search words on this device or monitor your voice while singing. Bluefin does not save or transmit microphone audio.
         NSSpeechRecognitionUsageDescription: Turn your spoken search words into text on this device. Bluefin requires on-device recognition and does not send audio to a speech service.
-        NSLocalNetworkUsageDescription: Connect to your chosen media server.
+        NSLocalNetworkUsageDescription: Connect to media servers and personal computers you choose on your local network.
         NSBonjourServices: ["_bluefin-mesh._udp."]
         BluefinMeshRelayAllowlist:
           - "https://use1-1.relay.n0.iroh.link./"

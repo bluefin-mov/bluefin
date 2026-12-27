@@ -351,6 +351,7 @@ open class MainActivity : ComponentActivity() {
         onUtility = { name ->
             deviceLinkScreen = false; accountScreen = false; downloadsScreen = false; queueScreen = false; librariesScreen = false
             when (name) {
+                "Remote" -> fileContext.startActivity(Intent(fileContext, RemoteActivity::class.java))
                 "Bluefin GPUI" -> launchGpui()
                 "Libraries & sources" -> openLibraries()
                 "Search" -> model.openSection("Search")
@@ -851,6 +852,8 @@ open class MainActivity : ComponentActivity() {
             TextButton(onClick = done) { Text("Done") }
             Action("Libraries & sources") { libraries() }
             Action("Bluefin Connect") { connect() }
+            val remoteContext = LocalContext.current
+            Action("Remote") { remoteContext.startActivity(Intent(remoteContext, RemoteActivity::class.java)) }
             Action("Software licenses") { licenses = true }
             if (model.demo) {
                 Text("You are exploring a sample library.")

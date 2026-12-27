@@ -25,6 +25,10 @@ pub struct Preferences {
     pub gpui_tv_tools: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpui_top_bar: Option<bool>,
+    #[serde(rename = "bluefin.playback.jump-back-seconds", skip_serializing_if = "Option::is_none")]
+    pub jump_back_seconds: Option<u64>,
+    #[serde(rename = "bluefin.playback.jump-forward-seconds", skip_serializing_if = "Option::is_none")]
+    pub jump_forward_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpui_glass: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -57,6 +61,8 @@ impl Default for Preferences {
             gpui_shelves: vec![],
             gpui_tv_tools: vec![],
             gpui_top_bar: None,
+            jump_back_seconds: None,
+            jump_forward_seconds: None,
             gpui_glass: None,
             gpui_rooms: None,
             gpui_skip_holidays: None,

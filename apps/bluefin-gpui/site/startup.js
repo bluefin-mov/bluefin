@@ -271,6 +271,44 @@ async function binary(manifest, signal, progress, retry, local) {
       return updated
     } catch {} // Missing, interrupted or invalid delta. Fetch a verified full copy.
   }
+  // Preserve recovery of an interrupted gzip download before choosing a new
+  // representation. A saved block still has to match the current release.
+  let resume = false
+  if (manifest.encoded) {
+    try {
+      const cache = await timed(caches.open(transferCache),600)
+      const entry = await timed(cache.match(new URL('/.bluefin/download/0',file).href),750)
+      if (entry?.headers.get('X-Bluefin-Digest') === manifest.parts.hashes[0]) {
+        const size = Math.min(manifest.parts.blockSize,manifest.size)
+        resume = await trusted(await receive(entry,size),{size,digest:manifest.parts.hashes[0]})
+      }
+    } catch {} // Optional storage cannot prevent a full download.
+  }
+  if (!retry && !resume && manifest.encoded?.file === 'bluefin.wasm.br.bin' &&
+      manifest.encoded.size > 0 && manifest.encoded.size < manifest.size) {
+    const request = new AbortController()
+    const abort = () => request.abort()
+    signal.addEventListener('abort',abort,{once:true})
+    try {
+      const response = await timed(fetch(new URL(manifest.encoded.file,file), {
+        credentials:'omit', mode:'same-origin', redirect:'error', signal:request.signal
+      }),18000)
+      // Fetch decodes Content-Encoding before exposing bytes. Verify the raw
+      // module, and do not count expanded bytes as network throughput.
+      if (response.headers.get('Content-Encoding') !== 'br') throw Error('Missing encoding')
+      const bytes = await receive(response,manifest.unpacked,
+        (used,total) => progress(used,total,undefined,0,true))
+      if (!await trusted(bytes,{size:manifest.unpacked,digest:manifest.raw})) throw Error('Invalid module')
+      signal.throwIfAborted()
+      void remember(bytes,manifest.raw).catch(() => {})
+      return {bytes,raw:true}
+    } catch (error) {
+      if (signal.aborted) throw error
+    } finally {
+      request.abort()
+      signal.removeEventListener('abort',abort)
+    }
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     signal.throwIfAborted()
     const request = new AbortController()
@@ -334,14 +372,15 @@ export async function warmPlayer(manifest) {
       worker.onmessage = event => resolve(event.data)
       worker.onmessageerror = () => resolve(null)
       worker.onerror = event => { event.preventDefault(); resolve(null) }
-      // Keep the verified copy for browsers without module cloning support.
-      worker.postMessage({bytes:hit.bytes, raw:hit.raw, size:manifest.unpacked})
+      // Transfer ownership to avoid copying the full verified module.
+      // A failed worker reopens and verifies the durable cache below.
+      worker.postMessage({bytes:hit.bytes, raw:hit.raw, size:manifest.unpacked},[hit.bytes.buffer])
     }), 1500)
     if (module instanceof WebAssembly.Module) return {source:manifest, module}
   } catch {
     // Missing workers, timeouts and policy restrictions use the usual compiler.
   } finally { worker?.terminate() }
-  return hit
+  return hit.bytes.byteLength ? hit : (await readPlayer(manifest)) ?? null
 }
 
 // Like GPUIWebHost on Apple, wait for the input bridge and drawing surface.
@@ -379,12 +418,12 @@ export function prepare(manifest, retry = false, local) {
     }
     return last ?? -1
   }
-  const update = (bytes, total, attempt, delta = 0) => {
+  const update = (bytes, total, attempt, delta = 0, decoded = false) => {
     at ??= performance.now()
     received += delta
     const percent = Math.floor(100 * bytes / total)
     if (transfer?.percent === percent && transfer.total === total && bytes) return
-    transfer = {bytes, total, percent, attempt, rate}
+    transfer = {bytes, total, percent, attempt, decoded, rate:decoded ? () => -1 : rate}
     report?.(stage, transfer)
   }
   const bindings = timed(import('./bluefin_gpui.js'), 60000).catch(error => {

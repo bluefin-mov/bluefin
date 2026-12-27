@@ -88,3 +88,21 @@ test('decoder backoff recovers after healthy playback and respects manual choice
   assert.equal(hls.audioTrack,3)
   assert.equal(hls.subtitleTrack,1)
 })
+
+test('overlapping decoder probes share work but route and display limits stay live', async () => {
+  const {host, video} = fixture()
+  let calls = 0
+  host.navigator.mediaCapabilities.decodingInfo = async () => {
+    ++calls
+    return {supported:true, smooth:true}
+  }
+  const [a,b] = await Promise.all([host.probe(),host.probe()])
+  assert.equal(a,b)
+  assert.equal(calls,10)
+  host.navigator.connection = {saveData:true, downlink:0.6}
+  assert.equal(JSON.parse(await host.probe()).budget,390000)
+  assert.equal(calls,10)
+  video.hasAttribute = () => false
+  assert.equal(JSON.parse(await host.probe()).hevcPq,undefined)
+  assert.equal(calls,13)
+})

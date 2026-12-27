@@ -6,7 +6,7 @@ use crate::{
 };
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::State,
     http::{Request, Response, StatusCode},
     routing::any,
@@ -478,7 +478,7 @@ async fn media(State(scope): State<Arc<Scope>>, request: Request<Body>) -> Respo
     let Ok(permit) = scope.slots.clone().try_acquire_owned() else {
         return empty(StatusCode::TOO_MANY_REQUESTS);
     };
-    let (mut_tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(1);
+    let (mut_tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
     scope.active.fetch_add(1, Ordering::Acquire);
     let current = scope.clone();
     tokio::spawn(async move {
@@ -523,11 +523,12 @@ async fn media(State(scope): State<Arc<Scope>>, request: Request<Body>) -> Respo
                         if n != count {
                             return Err(std::io::Error::other("Imported audio changed"));
                         }
-                        Ok(bytes)
+                        Ok(Bytes::from(bytes))
                     }
                     (Input::Peer(_), Some(reader)) => reader
-                        .read(offset, count)
+                        .read_payload(offset, count)
                         .await
+                        .map(Bytes::from_owner)
                         .map_err(|_| std::io::Error::other("Peer grant closed")),
                     _ => Err(std::io::Error::other("Peer audio stopped")),
                 }

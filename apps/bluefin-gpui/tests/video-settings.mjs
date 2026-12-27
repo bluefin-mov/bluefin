@@ -21,6 +21,8 @@ try {
   const results=await page.evaluate(async()=>{
     window.bluefinPreferences=localStorage
     const ui=window.ui=await import('/video-settings.js')
+    const typedPolicy=JSON.parse(ui.trackPreferences())
+    if(typedPolicy.audio!=='en' || typedPolicy.text!=='en' || typedPolicy.mode!=='auto' || Object.keys(typedPolicy).length!==3) throw Error('Invalid first-play language policy')
     const audio=(Index,Language,DisplayTitle)=>({Index,Type:'Audio',Language,DisplayTitle})
     const sub=(Index,Language,DisplayTitle)=>({Index,Type:'Subtitle',Language,DisplayTitle})
     const list=window.list=[{...audio(1,'jpn'),IsDefault:true},audio(2,'eng','Commentary'),audio(3,'en-US','5.1'),sub(4,'eng','Signs & Songs'),sub(5,'eng','Full subtitles'), sub(6,'es','Spanish CC')]

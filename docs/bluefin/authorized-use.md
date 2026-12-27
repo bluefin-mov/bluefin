@@ -42,6 +42,12 @@ unauthorized media or unlock paid catalogs.
 
 ## Separate applications and third-party rights
 
+Remote provides a connection to a personal computer. Only share a screen
+and its audio with permission from the people and rights holders involved.
+Keep paid playback in the service's permitted player. Respect blocked output,
+device and household restrictions, ads and location checks. Review the
+[Remote release assessment](../../apps/bluefin-gpui/REMOTE.md) before distribution.
+
 Custom connections are optional and user-managed. They remain separate from
 built-in provider integrations and do not install external applications.
 Every action retains the connected service's authorization requirements.

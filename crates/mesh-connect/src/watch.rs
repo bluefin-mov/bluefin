@@ -30,6 +30,19 @@ pub struct Meeting {
 pub struct Channel(PqcConnection);
 
 impl Meeting {
+    /// A single-use screen signaling invite grants no library or input access.
+    pub async fn screen(relays: Vec<String>, code: Option<&str>) -> Result<Self> {
+        Self::new(
+            relays,
+            code,
+            "display",
+            "bfs1-",
+            "bluefin/screen/1",
+            b"bluefin/screen/signal/1",
+        )
+        .await
+    }
+
     pub async fn game(relays: Vec<String>, code: Option<&str>) -> Result<Self> {
         Self::new(
             relays,
@@ -261,6 +274,67 @@ impl Channel {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn screen_invites_are_isolated_and_exchange_signals() {
+        let viewer = Meeting::screen(vec![], None).await.unwrap();
+        let code = viewer.invitation().unwrap();
+        assert!(code.starts_with("bfs1-"));
+        assert!(matches!(
+            Meeting::game(vec![], Some(&code)).await,
+            Err(Error::InvalidCode)
+        ));
+        for prefix in ["bfg1-", "bfw1-"] {
+            let other = code.replace("bfs1-", prefix);
+            assert!(matches!(
+                Meeting::screen(vec![], Some(&other)).await,
+                Err(Error::InvalidCode)
+            ));
+        }
+        // Supply a loopback route in place of the browser relay.
+        let sender = Meeting {
+            endpoint: PqcEndpoint::client(&DeviceIdentity::generate().unwrap())
+                .await
+                .unwrap(),
+            remote: Some(viewer.endpoint.server_address().unwrap()),
+            key: viewer.key.clone(),
+            media: viewer.media,
+            prefix: viewer.prefix,
+        };
+        let exchange = async {
+            let (viewer, sender) = tokio::join!(viewer.channel(), sender.channel());
+            let offered = std::cell::Cell::new(false);
+            let mut answered = false;
+            let receive = viewer.unwrap().run(
+                || {
+                    Some((
+                        if offered.get() {
+                            b"answer".to_vec()
+                        } else {
+                            vec![0]
+                        },
+                        50,
+                    ))
+                },
+                |frame| {
+                    offered.set(frame == b"offer");
+                    true
+                },
+            );
+            let share = sender.unwrap().run(
+                || Some((b"offer".to_vec(), 50)),
+                |frame| {
+                    answered = frame == b"answer";
+                    !answered
+                },
+            );
+            tokio::select! { _ = receive => {}, _ = share => {} }
+            assert!(offered.get() && answered);
+        };
+        timeout(Duration::from_secs(15), exchange).await.unwrap();
+        viewer.close().await;
+        sender.close().await;
+    }
+
     /// Compares only direct-channel input-to-frame acknowledgement timing.
     /// Excludes pairing, device input, rendering, relay transit and display latency.
     #[tokio::test]

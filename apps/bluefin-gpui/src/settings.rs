@@ -1,6 +1,15 @@
 //! One set of controls for desktop, touch and remote. Server permissions are
 //! authoritative. Login details never enter the navigation preferences.
 mod discovery;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod desktop;
+#[cfg(target_family = "wasm")]
+mod remote;
+#[cfg(all(target_family = "wasm", not(feature = "static-site")))]
+pub(super) fn open_receiver() {
+    remote::open();
+}
+
 mod server;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
 mod web_pair;
@@ -43,6 +52,7 @@ const INVENTORY: [(&str, &str); 5] = [
 pub(super) enum Page {
     #[default]
     Overview,
+    Remote,
     Rooms,
     Pair,
     Sources,
@@ -58,6 +68,8 @@ pub(super) enum Page {
 #[derive(Clone, PartialEq, Eq)]
 enum Field {
     Code,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    Desktop(desktop::Input),
     Address,
     Name,
     Password,
@@ -151,6 +163,8 @@ enum Op {
     #[cfg(target_family="wasm")]
     TvHome,
     ToggleGlass,
+    Remote,
+    OpenRemote,
     #[cfg(target_family = "wasm")]
     NativeView,
 }
@@ -159,6 +173,7 @@ fn setting_icon(op: Option<&Op>) -> gpui::Svg {
     let path = match op {
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         Some(Op::ConnectSettings) => return connect_icon(),
+        Some(Op::Remote | Op::OpenRemote) => return nav_icon(Shelf::Remote),
         Some(Op::Pair) => return connect_icon(),
         Some(Op::Sources | Op::PublicSources) => return nav_icon(Shelf::Sources),
         Some(Op::Discovery) => return nav_icon(Shelf::Search),
@@ -231,9 +246,12 @@ pub(super) enum Change {
 }
 #[derive(Default)]
 pub struct Settings {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    desktop: desktop::Panel,
     pub(super) market_page: Option<usize>,
     pub(super) public_from_settings: bool,
     page: Page,
+    remote_from_more: bool,
     pin: Option<plex::Pin>,
     servers: Vec<plex::Server>,
     plex_label: String,
@@ -490,11 +508,19 @@ impl Settings {
             }));
         }
     }
+    pub fn show_remote(&mut self, from_more: bool) {
+        self.remote_from_more = from_more;
+        self.reset_editor();
+        self.page = Page::Remote;
+    }
+
     pub fn leave(&mut self) {
         // Drop a pending settings read so it cannot reopen a dismissed page.
         if self.server.loading {
             self.job = None;
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        { self.desktop = desktop::Panel::default(); }
         self.reset_editor();
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         self.web_pair.close();
@@ -567,6 +593,7 @@ impl Settings {
             Page::Inventory(i) => INVENTORY[i].0,
             Page::Config(i) => GROUPS[i].0,
             Page::Overview => "Settings",
+            Page::Remote => "Remote",
             Page::Rooms => "3D Rooms",
         }
     }
@@ -586,10 +613,14 @@ impl Settings {
         if matches!(self.field, Some(Field::Connection(discovery::Input::Key))) {
             return true;
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if matches!(self.field, Some(Field::Desktop(desktop::Input::Password))) { return true; }
         matches!(self.field, Some(Field::Password | Field::Code))
     }
     fn value(&self, field: &Field) -> String {
         match field {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            Field::Desktop(input) => self.desktop.value(*input),
             Field::Code => self.pairing.code.to_string(),
             Field::Address => self.address.clone(),
             Field::Name => self.login_name.clone(),
@@ -614,7 +645,9 @@ impl Settings {
         let mut rows = Vec::new();
         if self.page != Page::Overview {
             rows.push(Row::action(
-                if self.page == Page::Discovery {
+                if self.page == Page::Remote && self.remote_from_more {
+                    "‹ More"
+                } else if self.page == Page::Discovery {
                     self.discovery.back_label()
                 } else if matches!(self.page, Page::Login | Page::Plex) {
                     "‹ Sources"
@@ -668,6 +701,11 @@ impl Settings {
                     "Sources",
                     "Libraries, search and live TV",
                     Op::Sources,
+                ));
+                rows.push(Row::action(
+                    "Remote",
+                    "Personal computers and screen sharing",
+                    Op::Remote,
                 ));
                 rows.push(Row::action(
                     "Server settings",
@@ -813,6 +851,17 @@ impl Settings {
                         ));
                     }
                 }
+            }
+            Page::Remote => {
+                #[cfg(any(target_family = "wasm", target_os = "tvos"))]
+                rows.push(Row::action(
+                    "Open Remote",
+                    "Connect to a computer you control",
+                    Op::OpenRemote,
+                ));
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                self.desktop.rows(&mut rows);
+                rows.push(Row::text("Personal use", "Only transmit content you may share. Respect service terms and capture restrictions."));
             }
             Page::Discovery => self.discovery.rows(&mut rows),
             Page::Plex => {
@@ -1127,6 +1176,8 @@ impl Bluefin {
         {
             let v = std::mem::take(&mut text);
             match field {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                Field::Desktop(input) => self.settings.desktop.edit(input, v),
                 Field::Code => self.settings.pairing.code = Zeroizing::new(v.trim().to_owned()),
                 Field::Name => self.settings.login_name = v,
                 Field::Password => self.settings.password = Zeroizing::new(v),
@@ -1872,6 +1923,11 @@ impl Bluefin {
                     self.settings_op(Op::Probe);
                 }
             }
+            Op::Back if self.shelf == Shelf::Remote => {
+                self.browse(Shelf::More);
+                self.selected = self.order.iter().position(|s| *s == Shelf::Remote).unwrap_or(0);
+                self.scroll.scroll_to_item(self.selected + 1);
+            }
             Op::Back => {
                 if model.page == Page::Discovery && model.discovery.back() {
                     self.selected = 0;
@@ -1934,6 +1990,36 @@ impl Bluefin {
             Op::PublicSources => {
                 self.browse(Shelf::Sources);
                 self.settings.public_from_settings = true;
+            }
+            Op::Remote => {
+                model.show_remote(false);
+                self.selected = 1;
+                self.reset_scroll();
+            }
+            Op::OpenRemote => {
+                if self.player.is_some() {
+                    model.note = "Close playback before opening Remote.".into();
+                    return;
+                }
+                #[cfg(target_family = "wasm")]
+                if pairing::native_handoff() {
+                    if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new("bluefin-remote")) {
+                        let _ = window.dispatch_event(&event);
+                    }
+                } else if !remote::available() || !remote::open() {
+                    model.note = "Remote needs a secure browser window.".into();
+                }
+                #[cfg(target_os = "tvos")]
+                {
+                    unsafe extern "C" { fn bluefin_tv_remote() -> bool; }
+                    if !unsafe { bluefin_tv_remote() } {
+                        model.note = "Close the current presentation first.".into();
+                    }
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                if let Err(message) = model.desktop.connect() {
+                    model.note = message.to_owned();
+                }
             }
             #[cfg(target_family = "wasm")]
             Op::NativeView => host::notify_host("bluefin-native"),
@@ -2109,6 +2195,9 @@ impl Bluefin {
         );
         let last = rows.len().saturating_sub(1);
         match key {
+            // Like every other top-level shelf, Escape returns focus to the
+            // navigation bar. The explicit More row reopens the list.
+            "escape" | "back" | "left" if self.shelf == Shelf::Remote => self.in_menu = true,
             "escape" | "back" | "left" if self.settings.page != Page::Overview => {
                 self.settings_op(Op::Back)
             }
@@ -2603,6 +2692,23 @@ impl Settings {
 mod tests {
     use super::*;
     #[test]
+    fn remote_is_independent_of_sources_and_returns_to_its_entry_point() {
+        let mut settings = Settings::default();
+        let rows = |s: &Settings| s.rows(false, false, false, RoomMode::Auto);
+        assert!(rows(&settings).iter().any(|r| r.label == "Remote" && matches!(r.op, Some(Op::Remote))));
+        settings.page = Page::Sources;
+        assert!(rows(&settings).iter().all(|r| !matches!(r.op, Some(Op::Remote | Op::OpenRemote))));
+        for (from_more, back) in [(true, "‹ More"), (false, "‹ Settings")] {
+            settings.show_remote(from_more);
+            assert_eq!(settings.title(), "Remote");
+            assert_eq!(rows(&settings)[0].label, back);
+            assert!(rows(&settings).iter().any(|r| matches!(r.op, Some(Op::OpenRemote))));
+            settings.leave();
+            assert!(settings.overview());
+        }
+    }
+
+    #[test]
     fn pairing_preparation_can_be_cancelled_without_a_second_issue_or_claim() {
         let mut s = Settings::default();
         s.page = Page::Pair;
@@ -2654,6 +2760,7 @@ mod tests {
             let overview = s.rows(signed_in, false, false, RoomMode::Auto);
             assert!(matches!(overview[0].op, Some(Op::Pair)));
             assert!(matches!(overview[1].op, Some(Op::Sources)));
+            assert!(overview.iter().any(|row| row.label == "Remote" && matches!(row.op, Some(Op::Remote))));
             assert!(
                 !overview
                     .iter()

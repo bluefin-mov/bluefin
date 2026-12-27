@@ -92,3 +92,13 @@ Apple and Android use their native OS discovery adapters. Their target indexes
 retain other selected versions when a dependency has more than one version;
 the new mappings are conservative source candidates, not proof of target link
 membership. Historical source and build receipts retain their original scope.
+
+## Native dependency review — 2026-12-26
+
+Of the 65 graph inputs in the November 30 record, 38 had different bytes
+and seven were absent from this checkout. The [new supplement](third-party/native-runtime-20261226.json)
+covers additional default-feature Rust candidate versions. It leaves the
+historical evidence intact. It cannot establish exact binary contents, the
+completeness of license grants or NOTICE requirements, compliance of other
+build configurations, corresponding source delivery or store acceptance.
+See [the integration procedure](INTEGRATION.md#native-dependency-supplement--2026-12-26).

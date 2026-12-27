@@ -541,7 +541,7 @@ mod tests {
                 ..Settings::default()
             };
             let overview = settings.rows(connected, false, false, Default::default());
-            assert!(matches!(overview[2].op, Some(Op::Server)));
+            assert!(overview.iter().any(|row| matches!(row.op, Some(Op::Server))));
             settings.page = Page::Server;
             let rows = settings.rows(connected, false, false, Default::default());
             assert!(rows.iter().any(|r| matches!(r.op, Some(Op::Pair))));

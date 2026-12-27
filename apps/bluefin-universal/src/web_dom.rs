@@ -29,7 +29,7 @@ fn field(id: &str, label: &str, kind: &str, value: &str) -> String {
 fn ready(app: &Bluefin) -> bool {
     app.pending.is_none()
         && app.auth_drains.load(Ordering::Acquire) == 0
-        && app.retired.iter().all(|s| s.snapshot().finished)
+        && app.retired.iter().all(|s| s.finished())
 }
 // Reconcile the bounded, Rust-generated tree in place. Native editors and
 // activation targets survive unrelated changes; listeners remain delegated.
@@ -970,16 +970,18 @@ pub(crate) fn start() -> Result<(), JsValue> {
                 if matches!(id.as_str(), "audio" | "subtitle")
                     && let Some(select) = target.dyn_ref::<HtmlSelectElement>()
                     && let Some(service) = &app.playback
-                    && let Some(plan) = service.snapshot().plan
                 {
+                    let status = service.snapshot();
+                    let Some(plan) = status.plan else { return };
                     let mut selection = plan.selection;
-                    selection.position = service.snapshot().position;
+                    selection.position = status.position;
+                    selection.start_paused = status.paused;
                     if id == "audio" {
                         selection.audio = select.value().parse().ok();
                     } else {
                         selection.subtitle = select.value().parse().ok();
                     }
-                    service.send(PlaybackCommand::Play(Box::new(plan.item), selection, None));
+                    service.send(PlaybackCommand::Play(Box::new(plan.item.clone()), selection, None));
                 }
                 // Text editing stays entirely native; do not replace focused fields.
                 if event.type_() == "input" || id == "query" {

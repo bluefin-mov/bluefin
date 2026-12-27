@@ -18,7 +18,7 @@ use std::{
 
 #[derive(Clone)]
 pub struct Source {
-    pub(crate) plan: Plan,
+    pub(crate) plan: Arc<Plan>,
     pub credit: String,
     pub(crate) peer: Option<Arc<crate::desktop_peer_audio::Output>>,
 }
@@ -35,7 +35,7 @@ impl Source {
             ..Item::default()
         };
         Ok(Self {
-            plan: Plan {
+            plan: Arc::new(Plan {
                 sing: None,
                 item,
                 url: url::Url::parse(channel.stream_url).map_err(|_| "Invalid public stream")?,
@@ -43,13 +43,13 @@ impl Source {
                 play_session: uuid::Uuid::new_v4().to_string(),
                 media_source: channel.id.into(),
                 live_stream: None,
-                method: "Public broadcaster".into(),
+                method: crate::playback::PlaybackMethod::PublicBroadcaster,
                 hls: channel.stream_url.ends_with(".m3u8"),
                 live: true,
                 offset: 0.0,
                 selection: Selection::default(),
                 tracks: vec![],
-            },
+            }),
             credit: channel.credit.into(),
             peer: None,
         })
@@ -101,7 +101,7 @@ impl Source {
         let description = field("description", 4096)?;
         let credit = field("credit", 4096)?;
         Ok(Self {
-            plan: Plan {
+            plan: Arc::new(Plan {
                 sing: None,
                 item: Item {
                     id: uuid::Uuid::new_v4(),
@@ -115,13 +115,13 @@ impl Source {
                 play_session: uuid::Uuid::new_v4().to_string(),
                 media_source: id.into(),
                 live_stream: None,
-                method: "Public broadcaster".into(),
+                method: crate::playback::PlaybackMethod::PublicBroadcaster,
                 hls: true,
                 live: true,
                 offset: 0.0,
                 selection: Selection::default(),
                 tracks: vec![],
-            },
+            }),
             credit: format!(
                 "{credit}\n{source_url}\n{}",
                 bluefin_catalog::public_live_directory::RIGHTS_URL
@@ -170,7 +170,7 @@ impl Source {
             ..Item::default()
         };
         Ok(Self {
-            plan: Plan {
+            plan: Arc::new(Plan {
                 sing: None,
                 item: native_item,
                 url,
@@ -178,13 +178,13 @@ impl Source {
                 play_session: uuid::Uuid::new_v4().to_string(),
                 media_source: format!("{}|{}", field("sourceId"), field("id")),
                 live_stream: None,
-                method: "Public library".into(),
+                method: crate::playback::PlaybackMethod::PublicLibrary,
                 hls,
                 live: field("kind") == "tvChannel" || field("sourceId") == "radio-browser",
                 offset: 0.0,
                 selection: Selection::default(),
                 tracks: vec![],
-            },
+            }),
             peer: None,
             credit: format!(
                 "{}\n{}\n{}\n{}",
@@ -206,7 +206,7 @@ impl Source {
             ..Item::default()
         };
         Ok(Self {
-            plan: Plan {
+            plan: Arc::new(Plan {
                 sing: None,
                 item,
                 url: url::Url::parse(&output.url).map_err(|_| "Invalid local peer output.")?,
@@ -214,13 +214,13 @@ impl Source {
                 play_session: uuid::Uuid::new_v4().to_string(),
                 media_source: output.id().into(),
                 live_stream: None,
-                method: "Shared song".into(),
+                method: crate::playback::PlaybackMethod::SharedSong,
                 hls: false,
                 live: false,
                 offset: 0.0,
                 selection: Selection::default(),
                 tracks: vec![],
-            },
+            }),
             credit: format!(
                 "Shared by {}",
                 crate::desktop_device_links::label(&output.issuer.ok_or("Missing song owner.")?)
@@ -356,10 +356,14 @@ impl Service {
                             });
                             *output.lock().unwrap() = None;
                             failed(message, result.is_ok());
-                            if natural_end
-                                && !sample.failed
-                                && result.is_ok()
-                                && !requested_stop.load(Ordering::Acquire)
+                            use crate::service::decision::{Retirement, retire};
+                            if retire(
+                                natural_end,
+                                sample.failed,
+                                !requested_stop.load(Ordering::Acquire),
+                                result.is_ok(),
+                                false,
+                            ) == Retirement::Complete
                             {
                                 completed.store(true, Ordering::Release);
                             }
@@ -398,7 +402,14 @@ impl Service {
     pub fn take_natural_completion(&self) -> bool {
         self.natural_completion.swap(false, Ordering::AcqRel)
             && !self.explicit_stop.load(Ordering::Acquire)
-            && self.snapshot().cleanup_acknowledged
+            && !self.explicit_stop.load(Ordering::Acquire)
+            && self.state.lock().unwrap().cleanup_acknowledged
+    }
+    pub fn has_plan(&self) -> bool {
+        self.state.lock().unwrap().plan.is_some()
+    }
+    pub fn finished(&self) -> bool {
+        self.state.lock().unwrap().finished
     }
     pub fn snapshot(&self) -> Status {
         self.state.lock().unwrap().clone()

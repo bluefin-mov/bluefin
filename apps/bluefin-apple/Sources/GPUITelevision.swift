@@ -226,6 +226,11 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
     GPUITelevision.shared.edit(String(cString: raw), secure: secure, search: search)
 }
 
+@_cdecl("bluefin_tv_remote")
+@MainActor func showTVRemote() -> Bool {
+    GPUITelevision.shared.present { BluefinNavigation { RemoteView() } }
+}
+
 @_cdecl("bluefin_tv_connect")
 @MainActor func showTVConnect() -> Bool {
     GPUITelevision.shared.present { BluefinNavigation { MeshConnectionsView() } }

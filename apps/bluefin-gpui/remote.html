@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' wss: https:; media-src 'self' blob:; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Bluefin Remote</title>
+<style>body{margin:10vh auto;padding:1em;text-align:center;color:#f2f6ff;background:#071828;font:16px system-ui}button{background:#d6ebff;border:0;border-radius:1.5em;padding:.8em 1.4em;color:#071828;font:inherit;font-weight:600}button:disabled{opacity:.7}a{color:#bacdff}</style>
+<h1>Remote</h1>
+<p>View a computer you control on the same network. Only share content you have permission to transmit. Both devices can learn each other’s network address.</p>
+<button type="button">View a screen</button>
+<p role="status"></p>
+<a hidden href="/remote.html">Reopen Remote</a>
+<script type="module" src="remote-entry.js"></script>
+</html>

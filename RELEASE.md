@@ -79,6 +79,11 @@ from.
    head moves anyway, start again from step 1: the workflow tags the head at the time it
    runs.
 
+   **Playback proofs.** Run the [Forge checks](gates/playback/README.md) on the clean release
+   commit. Archive the fresh receipt alongside the benchmark report. The combined runner
+   enforces this before a release comparison. When using the standalone commands below,
+   run the proof command first. For web releases, also match the candidate source archive.
+
    **Benchmark gate.** Compare the release commit against the previous Ferrofin release with
    the interleaved A/B gate in [`gates/bench/gate.py`](gates/bench/gate.py). The gate measures Ferrofin
    only; Jellyfin is not part of it.
@@ -95,6 +100,7 @@ from.
 
    ```bash
    export FERROFIN_GATES_DIR=/srv/gates                    # the gates' output root: the corpus and every session (gates/lib.sh)
+   python3 gates/playback/verify.py --out "$FERROFIN_GATES_DIR/playback-$(git rev-parse HEAD).json"
    docker build -t ferrofin:vX.Y.Z-rc .                    # the frozen release commit
    docker pull ghcr.io/mangoleaf/ferrofin:vPREV            # the previous release
    python3 gates/bench/gate.py ab ghcr.io/mangoleaf/ferrofin:vPREV ferrofin:vX.Y.Z-rc

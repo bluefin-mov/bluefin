@@ -13,11 +13,14 @@
     "https://dl.google.com/dl/android/maven2/androidx/vectordrawable/vectordrawable/1.1.0/ : AndroidManifest.xml"
   ],
   "00fcc7a934ddbc9ece2a7cc063ac788e284b703b1d705ccbba72d462aa97921e": [
-    "https://crates.io/crates/blake3/1.8.7 : LICENSE_A2"
+    "https://crates.io/crates/blake3/1.8.7 : LICENSE_A2",
+    "https://crates.io/crates/blake3/1.8.9 : LICENSE_A2"
   ],
   "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f": [
     "https://crates.io/crates/memchr/2.8.3 : COPYING",
-    "https://static.crates.io/crates/byteorder/byteorder-1.5.0.crate : COPYING"
+    "https://static.crates.io/crates/byteorder/byteorder-1.5.0.crate : COPYING",
+    "https://crates.io/crates/byteorder/1.5.1 : COPYING",
+    "https://crates.io/crates/memchr/2.8.4 : COPYING"
   ],
   "02168781a5b59970e3da1784d2eb69f432598a3757f283dbffdafd9d483a9113": [
     "https://crates.io/crates/p384/0.14.0 : LICENSE-MIT"
@@ -39,7 +42,8 @@
     "https://github.com/rust-lang/rust/tree/1.99.1/LICENSES : GPL-3.0-or-later.txt"
   ],
   "061dc50af2cd9340703daf61978af3200cf681b12ea67a323c33ba109a23a45e": [
-    "https://crates.io/crates/lru/0.18.5 : LICENSE"
+    "https://crates.io/crates/lru/0.18.5 : LICENSE",
+    "https://crates.io/crates/lru/0.19.2 : LICENSE"
   ],
   "070dbc7dda03a29296f2d58bdb9b7331af90f2abc9f31df22875d1eabaf29852": [
     "https://crates.io/crates/powerfmt/0.2.1 : LICENSE-MIT"
@@ -49,7 +53,8 @@
     "https://github.com/rust-lang/rust/tree/1.99.1/LICENSES : Apache-2.0.txt"
   ],
   "07919255c7e04793d8ea760d6c2ce32d19f9ff02bdbdde3ce90b1e1880929a9b": [
-    "https://crates.io/crates/mio/1.2.4 : LICENSE"
+    "https://crates.io/crates/mio/1.2.4 : LICENSE",
+    "https://crates.io/crates/mio/1.2.6 : LICENSE"
   ],
   "083cb05a34eb9c78faf69aa49674ec30d1eadbdc2042473644992786e6c8249b": [
     "https://crates.io/crates/shake/0.1.0 : LICENSE-MIT",
@@ -78,7 +83,8 @@
     "https://dl.google.com/dl/android/maven2/androidx/compose/animation/animation-core-android/1.8.0/animation-core-android-1.8.0-sources.jar"
   ],
   "0b28172679e0009b655da42797c03fd163a3379d5cfa67ba1f1655e974a2a1a9": [
-    "https://crates.io/crates/smallvec/1.16.5 : LICENSE-MIT"
+    "https://crates.io/crates/smallvec/1.16.5 : LICENSE-MIT",
+    "https://crates.io/crates/smallvec/1.16.6 : LICENSE-MIT"
   ],
   "0b2d13c0ad3d5142085c3a455f239419dffd4867cb41fce313d5c2c0de5cc475": [
     "https://dl.google.com/dl/android/maven2/com/google/android/gms/play-services-auth-blockstore/16.4.0/ : play-services-auth-blockstore-16.4.0.pom"
@@ -112,7 +118,10 @@
     "https://crates.io/crates/image/0.25.10 : LICENSE-APACHE",
     "https://crates.io/crates/miniz_oxide/0.8.9 : LICENSE-APACHE.md",
     "https://crates.io/crates/miniz_oxide/0.9.1 : LICENSE-APACHE.md",
-    "https://static.crates.io/crates/syn-mid/syn-mid-0.5.4.crate : LICENSE-APACHE"
+    "https://static.crates.io/crates/syn-mid/syn-mid-0.5.4.crate : LICENSE-APACHE",
+    "https://crates.io/crates/pin-project/1.2.0 : LICENSE-APACHE",
+    "https://crates.io/crates/pin-project-lite/0.2.19 : LICENSE-APACHE",
+    "https://crates.io/crates/sync_wrapper/1.0.3 : LICENSE"
   ],
   "0daa83d0654183df012aed4e7d7adf02bcbdc99db59a2e318c983167c920a5a1": [
     "https://dl.google.com/dl/android/maven2/androidx/emoji2/emoji2/1.4.0/emoji2-1.4.0-sources.jar"
@@ -123,7 +132,9 @@
   "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f": [
     "https://crates.io/crates/memchr/2.8.3 : LICENSE-MIT",
     "https://crates.io/crates/byteorder-lite/0.1.0 : LICENSE-MIT",
-    "https://static.crates.io/crates/byteorder/byteorder-1.5.0.crate : LICENSE-MIT"
+    "https://static.crates.io/crates/byteorder/byteorder-1.5.0.crate : LICENSE-MIT",
+    "https://crates.io/crates/byteorder/1.5.1 : LICENSE-MIT",
+    "https://crates.io/crates/memchr/2.8.4 : LICENSE-MIT"
   ],
   "0fdb487b29956e2175afe27bd38f555d69c0b05e859627912abe1dadb2adc9a8": [
     "https://dl.google.com/dl/android/maven2/androidx/cursoradapter/cursoradapter/1.0.0/ : AndroidManifest.xml"
@@ -161,7 +172,8 @@
   ],
   "177540cad091a40e8071db310bc3b6115c4e329a92a234609b60c154b008a888": [
     "https://crates.io/crates/postcard-derive/0.2.2 : LICENSE-MIT",
-    "https://crates.io/crates/postcard/1.1.3 : LICENSE-MIT"
+    "https://crates.io/crates/postcard/1.1.3 : LICENSE-MIT",
+    "https://crates.io/crates/postcard/1.2.0 : LICENSE-MIT"
   ],
   "1847e0e0698142ed4347c1441a9fa81c8fbddd44b1d8bbcd5e3647f991759d7f": [
     "https://crates.io/crates/simdutf8/0.1.5 : LICENSE-MIT"
@@ -171,7 +183,8 @@
   ],
   "1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df": [
     "https://crates.io/crates/zerocopy-derive/0.8.63 : LICENSE-MIT",
-    "https://crates.io/crates/zerocopy/0.8.63 : LICENSE-MIT"
+    "https://crates.io/crates/zerocopy/0.8.63 : LICENSE-MIT",
+    "https://crates.io/crates/zerocopy/0.8.66 : LICENSE-MIT"
   ],
   "1a67f735c821efc817a896dc32de7bb72d60359fbdcab0ffe6f6eb88d833c2bb": [
     "https://static.crates.io/crates/proc-macro-error/proc-macro-error-0.4.12.crate : LICENSE-MIT"
@@ -219,7 +232,8 @@
     "https://crates.io/crates/rand/0.10.3 : LICENSE-MIT",
     "https://crates.io/crates/rand/0.9.5 : LICENSE-MIT",
     "https://crates.io/crates/rand_chacha/0.9.0 : LICENSE-MIT",
-    "https://crates.io/crates/rand_core/0.9.5 : LICENSE-MIT"
+    "https://crates.io/crates/rand_core/0.9.5 : LICENSE-MIT",
+    "https://crates.io/crates/rand/0.10.5 : LICENSE-MIT"
   ],
   "20c7855c364d57ea4c97889a5e8d98470a9952dade37bd9248b9a54431670e5e": [
     "https://crates.io/crates/form_urlencoded/1.2.2 : LICENSE-MIT",
@@ -228,11 +242,15 @@
   "2126ca7426b8ff28ba0fdfb763eec1ad54ed08cd6a709155a7cce2fb4db2385a": [
     "https://dl.google.com/dl/android/maven2/androidx/customview/customview-poolingcontainer/1.0.0/customview-poolingcontainer-1.0.0-sources.jar"
   ],
+  "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06": [
+    "https://crates.io/crates/android_system_properties/0.1.7 : LICENSE-APACHE"
+  ],
   "219920e865eee70b7dcfc948a86b099e7f4fe2de01bcca2ca9a20c0a033f2b59": [
     "https://crates.io/crates/synstructure/0.14.0 : LICENSE"
   ],
   "2234e3cefee876aeb686ad89e978bdb07bf118a1186ab1cf161bcdf69d4b4f57": [
-    "https://crates.io/crates/rand_pcg/0.10.2 : LICENSE-MIT"
+    "https://crates.io/crates/rand_pcg/0.10.2 : LICENSE-MIT",
+    "https://crates.io/crates/rand_pcg/0.10.3 : LICENSE-MIT"
   ],
   "223878957c0af11c138d4f6a741ea5352cbdbbefbccb946d607af00fcc752f74": [
     "vendor/iroh-server-1.4.2/BLUEFIN-SECURITY-UPDATE.txt"
@@ -300,7 +318,15 @@
     "https://static.crates.io/crates/ref-cast/ref-cast-1.0.27.crate : LICENSE-MIT",
     "https://static.crates.io/crates/ref-cast-impl/ref-cast-impl-1.0.27.crate : LICENSE-MIT",
     "https://static.crates.io/crates/syn/syn-1.0.109.crate : LICENSE-MIT",
-    "https://static.crates.io/crates/syn-mid/syn-mid-0.5.4.crate : LICENSE-MIT"
+    "https://static.crates.io/crates/syn-mid/syn-mid-0.5.4.crate : LICENSE-MIT",
+    "https://crates.io/crates/anyhow/1.0.105 : LICENSE-MIT",
+    "https://crates.io/crates/futures-lite/2.7.0 : LICENSE-MIT",
+    "https://crates.io/crates/pin-project/1.2.0 : LICENSE-MIT",
+    "https://crates.io/crates/pin-project-lite/0.2.19 : LICENSE-MIT",
+    "https://crates.io/crates/serde/1.0.230 : LICENSE-MIT",
+    "https://crates.io/crates/serde_core/1.0.230 : LICENSE-MIT",
+    "https://crates.io/crates/serde_json/1.0.157 : LICENSE-MIT",
+    "https://crates.io/crates/simd_cesu8/1.2.1 : LICENSE-MIT"
   ],
   "248378d0a3383c173fb925f17141b88e71580b3ba17ddc6ac3d2a344683232ab": [
     "https://crates.io/crates/http-body-util/0.1.5 : LICENSE",
@@ -318,7 +344,8 @@
   "253cd04c6714889df2d32f3f64d669179a1c95c76ac43c40882c52eb06bc3552": [
     "https://crates.io/crates/tokio-stream/0.1.19 : LICENSE",
     "https://crates.io/crates/tokio-util/0.7.20 : LICENSE",
-    "https://crates.io/crates/tokio/1.54.1 : LICENSE"
+    "https://crates.io/crates/tokio/1.54.1 : LICENSE",
+    "https://crates.io/crates/tokio/1.54.2 : LICENSE"
   ],
   "25434ba16a39c598c568c2ac608b1aa292c4029d0d62ddbbca5987904eafc41c": [
     "https://crates.io/crates/rqrr/0.11.0 : LICENSE-APACHE"
@@ -367,7 +394,9 @@
   ],
   "2aa92cada6431e75615e3fe6cb1a9082c98f777d48ae1c087c0da0e37f7b8bff": [
     "https://crates.io/crates/moxcms/0.8.1 : LICENSE.md",
-    "https://crates.io/crates/pxfm/0.1.30 : LICENSE.md"
+    "https://crates.io/crates/pxfm/0.1.30 : LICENSE.md",
+    "https://crates.io/crates/moxcms/0.8.2 : LICENSE.md",
+    "https://crates.io/crates/pxfm/0.2.2 : LICENSE.md"
   ],
   "2bb6c7551b97c7ba029f9866582e7aa19d63abfd4cd53da3fc0c462f3ab5fc26": [
     "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk8/1.8.0/ : kotlin-stdlib-jdk8-1.8.0.pom"
@@ -379,7 +408,8 @@
     "https://crates.io/crates/serdect/0.4.3 : LICENSE-MIT"
   ],
   "2d01890414494742ba4a509fcec8efa40f6d8be22cbd72be7cff08d6fda4ec89": [
-    "https://crates.io/crates/hyper/1.12.0 : LICENSE"
+    "https://crates.io/crates/hyper/1.12.0 : LICENSE",
+    "https://crates.io/crates/hyper/1.13.1 : LICENSE"
   ],
   "2d1c57bff28344b9e698f51063bc8509799cc4c99a4e0cf2aa3f7e7c3e1f9a9d": [
     "https://crates.io/crates/base64ct/1.8.3 : LICENSE-MIT"
@@ -400,7 +430,8 @@
     "https://crates.io/crates/rustc-hash/2.1.3 : LICENSE-MIT",
     "https://crates.io/crates/rsa/0.10.0-rc.19 : LICENSE-MIT",
     "https://crates.io/crates/rsa/0.10.0 : LICENSE-MIT",
-    "https://static.crates.io/crates/flume/flume-0.12.0.crate : LICENSE-MIT"
+    "https://static.crates.io/crates/flume/flume-0.12.0.crate : LICENSE-MIT",
+    "https://crates.io/crates/rustc-hash/2.1.4 : LICENSE-MIT"
   ],
   "314ca5ae5d9828b560f485d67eecede957ff9234a340aaa2647946f64245be97": [
     "vendor/iroh-server-1.4.2/BLUEFIN-SERVER-PATCH.txt"
@@ -420,7 +451,9 @@
     "https://static.crates.io/crates/iroh-blobs/iroh-blobs-0.105.0.crate : LICENSE-MIT",
     "https://static.crates.io/crates/iroh-gossip/iroh-gossip-0.102.0.crate : LICENSE-MIT",
     "https://static.crates.io/crates/nested_enum_utils/nested_enum_utils-0.2.3.crate : LICENSE-MIT",
-    "https://raw.githubusercontent.com/n0-computer/net-tools/334793cfdaf3487db0c721b9312179a8ae3b0dcb/LICENSE-MIT"
+    "https://raw.githubusercontent.com/n0-computer/net-tools/334793cfdaf3487db0c721b9312179a8ae3b0dcb/LICENSE-MIT",
+    "https://crates.io/crates/iroh-gossip/0.103.0 : LICENSE-MIT",
+    "https://github.com/n0-computer/net-tools : LICENSE-MIT"
   ],
   "339060c99d5c80c2742cae417f765980afe6b0149a78f959bbf2a79f19ab3af5": [
     "https://crates.io/crates/iroh-metrics/1.0.2 : LICENSE-MIT",
@@ -452,14 +485,16 @@
   "35242e7a83f69875e6edeff02291e688c97caafe2f8902e4e19b49d3e78b4cab": [
     "https://crates.io/crates/rand/0.10.3 : LICENSE-APACHE",
     "https://crates.io/crates/rand/0.9.5 : LICENSE-APACHE",
-    "https://crates.io/crates/rand_chacha/0.9.0 : LICENSE-APACHE"
+    "https://crates.io/crates/rand_chacha/0.9.0 : LICENSE-APACHE",
+    "https://crates.io/crates/rand/0.10.5 : LICENSE-APACHE"
   ],
   "3708458dee7f359ac6c9c5558023ed481be87e5372c43ebd7f2ca7ad23c12026": [
     "https://crates.io/crates/ff/0.14.0 : LICENSE-APACHE"
   ],
   "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397": [
     "https://crates.io/crates/cfg-if/1.0.5 : LICENSE-MIT",
-    "https://crates.io/crates/socket2/0.6.5 : LICENSE-MIT"
+    "https://crates.io/crates/socket2/0.6.5 : LICENSE-MIT",
+    "https://crates.io/crates/socket2/0.6.7 : LICENSE-MIT"
   ],
   "37dea3b2dde56a28f855d8cbf0c7c16d6e1adaef5aed18268a687b8991654355": [
     "https://dl.google.com/dl/android/maven2/com/google/android/gms/play-services-tasks/18.2.0/ : AndroidManifest.xml"
@@ -468,7 +503,8 @@
     "https://crates.io/crates/httparse/1.10.1 : LICENSE-MIT"
   ],
   "391a7404ef6f0ad2b21e5270dd0b95c69ed09dc03be45252442542c010c9a9f6": [
-    "https://crates.io/crates/ml-dsa/0.1.1 : LICENSE-APACHE"
+    "https://crates.io/crates/ml-dsa/0.1.1 : LICENSE-APACHE",
+    "https://crates.io/crates/ml-dsa/0.1.3 : LICENSE-APACHE"
   ],
   "39589ea12c6f7e87cb94d1daf1c144e42f79551aea025719ee322a03bc789449": [
     "https://dl.google.com/dl/android/maven2/androidx/biometric/biometric/1.1.0/ : original-source-legal-comments"
@@ -493,7 +529,8 @@
     "https://crates.io/crates/identity-hash/0.1.0 : LICENSE-MIT"
   ],
   "3e16583bb85121134f781623f64f72481a617f3c295182e60728804b05f0aeda": [
-    "https://crates.io/crates/backon/1.6.0 : LICENSE"
+    "https://crates.io/crates/backon/1.6.0 : LICENSE",
+    "https://crates.io/crates/backon/1.7.0 : LICENSE"
   ],
   "3e4f1cb02ddc1290807e3dad2e14f33950d757bb3799cd4edb5221a9e7a4ebae": [
     "https://dl.google.com/dl/android/maven2/androidx/activity/activity-compose/1.10.1/activity-compose-1.10.1-sources.jar"
@@ -546,16 +583,19 @@
   ],
   "436bc5a105d8e57dcd8778730f3754f7bf39c14d2f530e4cde4bd2d17a83ec3d": [
     "https://crates.io/crates/uuid/1.29.1 : LICENSE-MIT",
-    "https://crates.io/crates/uuid/1.29.2 : LICENSE-MIT"
+    "https://crates.io/crates/uuid/1.29.2 : LICENSE-MIT",
+    "https://crates.io/crates/uuid/1.29.3 : LICENSE-MIT"
   ],
   "43e358d7b6eb109d0f51f7b3a090fd82607965767c25fadee39e922475de2061": [
-    "https://crates.io/crates/aws-lc-sys/0.47.0 : aws-lc/third_party/fiat/LICENSE"
+    "https://crates.io/crates/aws-lc-sys/0.47.0 : aws-lc/third_party/fiat/LICENSE",
+    "https://crates.io/crates/aws-lc-sys/0.48.0 : aws-lc/third_party/fiat/LICENSE"
   ],
   "44f6700ea5d1ca5ff5cc910caa6b720fbb2b5031933e538fe3fabc1d5a2f46c6": [
     "https://dl.google.com/dl/android/maven2/androidx/profileinstaller/profileinstaller/1.4.0/profileinstaller-1.4.0-sources.jar"
   ],
   "45f522cacecb1023856e46df79ca625dfc550c94910078bd8aec6e02880b3d42": [
-    "https://crates.io/crates/bytes/1.12.1 : LICENSE"
+    "https://crates.io/crates/bytes/1.12.1 : LICENSE",
+    "https://crates.io/crates/bytes/1.12.2 : LICENSE"
   ],
   "45fd05c4865e7c350b98ad7ac50e1b15462d49af4a91e9b0c9dd933dc9a69742": [
     "https://crates.io/crates/rustls-pki-types/1.15.1 : LICENSE-APACHE",
@@ -563,7 +603,8 @@
   ],
   "4621bda86773a67b5645bbd25cf1bf8b6820d4fcec3885b23b9ceec612007f63": [
     "https://crates.io/crates/ml-dsa/0.1.1 : LICENSE-MIT",
-    "https://crates.io/crates/primefield/0.14.0 : LICENSE-MIT"
+    "https://crates.io/crates/primefield/0.14.0 : LICENSE-MIT",
+    "https://crates.io/crates/ml-dsa/0.1.3 : LICENSE-MIT"
   ],
   "47674f8b7d98c232c6f81346c4cfe48933d913a9e257d7a522ad9f42e3dd61e1": [
     "https://crates.io/crates/embedded-io/0.6.1 : LICENSE-MIT"
@@ -572,7 +613,8 @@
     "https://crates.io/crates/reqwest/0.12.28 : LICENSE-MIT"
   ],
   "47dc9ff29128ddfb4d6a0435383c9f89120bc374dbcc1dd00b933a0b28aa7865": [
-    "https://crates.io/crates/ipnet/2.12.2 : LICENSE-MIT"
+    "https://crates.io/crates/ipnet/2.12.2 : LICENSE-MIT",
+    "https://crates.io/crates/ipnet/2.12.3 : LICENSE-MIT"
   ],
   "4a17e592043c0d15f07aabe5a9eb7c2564a3cc2f43581151fe740e6f24ac3f84": [
     "https://dl.google.com/dl/android/maven2/androidx/tracing/tracing/1.2.0/ : AndroidManifest.xml"
@@ -595,7 +637,8 @@
     "https://crates.io/crates/httpdate/1.0.3 : LICENSE-APACHE"
   ],
   "4da95ec4ecb65b738d470b7d762894ad9c97da93e6cbfb18b570fc2c96f4b871": [
-    "https://crates.io/crates/arrayvec/0.7.8 : LICENSE-MIT"
+    "https://crates.io/crates/arrayvec/0.7.8 : LICENSE-MIT",
+    "https://crates.io/crates/arrayvec/0.7.9 : LICENSE-MIT"
   ],
   "4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0": [
     "https://crates.io/crates/nom/7.1.3 : LICENSE"
@@ -607,7 +650,8 @@
     "https://dl.google.com/dl/android/maven2/androidx/core/core/1.15.0/ : AndroidManifest.xml"
   ],
   "503558bfefe66ca15e4e3f7955b3cb0ec87fd52f29bf24b336af7bd00e946d5c": [
-    "https://crates.io/crates/signal-hook-registry/1.4.8 : LICENSE-MIT"
+    "https://crates.io/crates/signal-hook-registry/1.4.8 : LICENSE-MIT",
+    "https://crates.io/crates/signal-hook-registry/1.4.9 : LICENSE-MIT"
   ],
   "5049cf464977eff4b4fcfa7988d84e74116956a3eb9d5f1d451b3f828f945233": [
     "https://crates.io/crates/tower-http/0.6.11 : LICENSE"
@@ -626,7 +670,8 @@
     "https://dl.google.com/dl/android/maven2/androidx/appcompat/appcompat-resources/1.2.0/ : AndroidManifest.xml"
   ],
   "523a42c25d245dde9c015f882cec7f4555aad883382a6cf19b4b7d9b2cd5419b": [
-    "https://crates.io/crates/getrandom/0.4.3 : LICENSE-MIT"
+    "https://crates.io/crates/getrandom/0.4.3 : LICENSE-MIT",
+    "https://crates.io/crates/getrandom/0.4.4 : LICENSE-MIT"
   ],
   "52f7ebb9c0e2669f06e8279ed975741d3dd7912d741dd35d802e05e879980ca9": [
     "https://dl.google.com/dl/android/maven2/androidx/vectordrawable/vectordrawable/1.1.0/ : original-source-legal-comments"
@@ -648,13 +693,15 @@
     "https://crates.io/crates/spki/0.8.1 : LICENSE-MIT",
     "https://crates.io/crates/crypto-bigint/0.7.11 : LICENSE-MIT",
     "https://crates.io/crates/pkcs1/0.8.0 : LICENSE-MIT",
-    "https://crates.io/crates/sec1/0.8.1 : LICENSE-MIT"
+    "https://crates.io/crates/sec1/0.8.1 : LICENSE-MIT",
+    "https://crates.io/crates/crypto-bigint/0.7.12 : LICENSE-MIT"
   ],
   "58278235c3b43b7c3675e704aab82b9d52281266eb7823ce693afdf9e26d452e": [
     "https://dl.google.com/dl/android/maven2/com/google/android/gms/play-services-base/18.5.0/ : AndroidManifest.xml"
   ],
   "58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79": [
-    "https://crates.io/crates/tracing-core/0.1.36 : src/spin/LICENSE"
+    "https://crates.io/crates/tracing-core/0.1.36 : src/spin/LICENSE",
+    "https://crates.io/crates/tracing-core/0.1.37 : src/spin/LICENSE"
   ],
   "588713c78138d7d6985b87275724f7047949a71a007b16b352d7745499976f7f": [
     "https://static.crates.io/crates/if-addrs/if-addrs-0.15.0.crate : LICENSE-BSD"
@@ -672,7 +719,8 @@
     "https://dl.google.com/dl/android/maven2/androidx/vectordrawable/vectordrawable/1.1.0/ : vectordrawable-1.1.0.pom"
   ],
   "5b698ca13897be3afdb7174256fa1574f8c6892b8bea1a66dd6469d3fe27885a": [
-    "https://crates.io/crates/rustls-webpki/0.103.16 : LICENSE"
+    "https://crates.io/crates/rustls-webpki/0.103.16 : LICENSE",
+    "https://crates.io/crates/rustls-webpki/0.103.17 : LICENSE"
   ],
   "5c7bd92d1f096f12203dc1b601e3cb17484fa1b023e30b6b8edcc80e416237ec": [
     "https://crates.io/crates/cipher/0.4.4 : LICENSE-MIT"
@@ -699,7 +747,8 @@
     "https://dl.google.com/dl/android/maven2/androidx/fragment/fragment/1.5.7/ : fragment-1.5.7.pom"
   ],
   "61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf": [
-    "https://crates.io/crates/crc32fast/1.5.5 : LICENSE-MIT"
+    "https://crates.io/crates/crc32fast/1.5.5 : LICENSE-MIT",
+    "https://crates.io/crates/crc32fast/1.5.6 : LICENSE-MIT"
   ],
   "62065228e42caebca7e7d7db1204cbb867033de5982ca4009928915e4095f3a3": [
     "https://crates.io/crates/core-foundation-sys/0.8.7 : LICENSE-MIT",
@@ -707,7 +756,8 @@
   ],
   "6226d0632e2e1a80c23597e964da9812ae193c535fe058154afb034e94167aa5": [
     "https://crates.io/crates/atomic-waker/1.1.2 : LICENSE-THIRD-PARTY",
-    "https://crates.io/crates/futures-lite/2.6.1 : LICENSE-THIRD-PARTY"
+    "https://crates.io/crates/futures-lite/2.6.1 : LICENSE-THIRD-PARTY",
+    "https://crates.io/crates/futures-lite/2.7.0 : LICENSE-THIRD-PARTY"
   ],
   "626c918305f522e3d25bb520cdf36bf5a51fde4aedca38dd8522e7137f424716": [
     "https://dl.google.com/dl/android/maven2/androidx/lifecycle/lifecycle-livedata-core/2.9.0/lifecycle-livedata-core-2.9.0-sources.jar"
@@ -739,7 +789,13 @@
     "https://crates.io/crates/thiserror/2.0.21 : LICENSE-APACHE",
     "https://crates.io/crates/unicode-ident/1.0.27 : LICENSE-APACHE",
     "https://static.crates.io/crates/ref-cast/ref-cast-1.0.27.crate : LICENSE-APACHE",
-    "https://static.crates.io/crates/ref-cast-impl/ref-cast-impl-1.0.27.crate : LICENSE-APACHE"
+    "https://static.crates.io/crates/ref-cast-impl/ref-cast-impl-1.0.27.crate : LICENSE-APACHE",
+    "https://crates.io/crates/anyhow/1.0.105 : LICENSE-APACHE",
+    "https://crates.io/crates/constant_time_eq/0.5.0 : LICENSE-APACHE",
+    "https://crates.io/crates/constant_time_eq/0.6.2 : LICENSE-APACHE",
+    "https://crates.io/crates/serde/1.0.230 : LICENSE-APACHE",
+    "https://crates.io/crates/serde_core/1.0.230 : LICENSE-APACHE",
+    "https://crates.io/crates/serde_json/1.0.157 : LICENSE-APACHE"
   ],
   "62d95c89850af21030b19f14d5f7ecd6d8bcc9a3014c59002ec99624caac8100": [
     "https://dl.google.com/dl/android/maven2/androidx/cursoradapter/cursoradapter/1.0.0/ : cursoradapter-1.0.0.pom"
@@ -761,6 +817,9 @@
     "https://crates.io/crates/num-integer/0.1.47 : LICENSE-MIT",
     "https://crates.io/crates/num-traits/0.2.19 : LICENSE-MIT"
   ],
+  "65fdb6c76cd61612070c066eec9ecdb30ee74fb27859d0d9af58b9f499fd0c3e": [
+    "https://crates.io/crates/fnv/1.0.7 : LICENSE-MIT"
+  ],
   "66252288416c642adc6015d5b94424f8c169398abd78cfff8d9e199fd223de45": [
     "https://android.googlesource.com/platform/frameworks/support/+/8a05a22af450d589ef911d772a001a49dcb05b71/graphics/graphics-path/src/main/cpp/"
   ],
@@ -775,6 +834,9 @@
   ],
   "68b3368456819e060f37ee5263deef78e2b093c45b92254b69d52d018575209f": [
     "https://dl.google.com/dl/android/maven2/androidx/media3/media3-container/1.11.2/media3-container-1.11.2-sources.jar"
+  ],
+  "696759d65dfe558ff7d9f031c76db19ec5c0767470fb67c4e8d990820d1e99c9": [
+    "https://crates.io/crates/iana-time-zone/0.1.65 : LICENSE-APACHE"
   ],
   "69b9835ecea2653e9009b4183bb76ef2fddbeff7d01e7d53202f6451e88cf88e": [
     "https://dl.google.com/dl/android/maven2/androidx/core/core/1.13.1/core-1.13.1-sources.jar"
@@ -795,7 +857,8 @@
   "6df43f6f4b5d4587f3d8d71e45532c688fd168afa5fe89d571cb32fa09c4ef51": [
     "https://crates.io/crates/rand_core/0.10.1 : LICENSE-APACHE",
     "https://crates.io/crates/rand_core/0.9.5 : LICENSE-APACHE",
-    "https://crates.io/crates/rand_pcg/0.10.2 : LICENSE-APACHE"
+    "https://crates.io/crates/rand_pcg/0.10.2 : LICENSE-APACHE",
+    "https://crates.io/crates/rand_pcg/0.10.3 : LICENSE-APACHE"
   ],
   "6e1ba08a9018ab4c9d1c2b7e4b638204170232246b0cbbe1809a553d12cc318f": [
     "https://dl.google.com/dl/android/maven2/androidx/media/media/1.7.0/media-1.7.0-sources.jar"
@@ -813,17 +876,20 @@
   ],
   "709e3175b4212f7b13aa93971c9f62ff8c69ec45ad8c6532a7e0c41d7a7d6f8c": [
     "https://crates.io/crates/hyper-rustls/0.27.10 : LICENSE-MIT",
-    "https://crates.io/crates/rustls/0.23.46 : LICENSE-MIT"
+    "https://crates.io/crates/rustls/0.23.46 : LICENSE-MIT",
+    "https://crates.io/crates/rustls/0.23.49 : LICENSE-MIT"
   ],
   "70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9": [
     "https://crates.io/crates/cmov/0.5.4 : LICENSE-MIT",
-    "https://crates.io/crates/hybrid-array/0.4.15 : LICENSE-MIT"
+    "https://crates.io/crates/hybrid-array/0.4.15 : LICENSE-MIT",
+    "https://crates.io/crates/hybrid-array/0.4.16 : LICENSE-MIT"
   ],
   "71816786abc64b68c7287bf35764780017e44346567739d5f9d3db87c3acdd9f": [
     "https://crates.io/crates/rqrr/0.11.0 : LICENSE-MIT"
   ],
   "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e": [
-    "https://crates.io/crates/aws-lc-sys/0.47.0 : LICENSE"
+    "https://crates.io/crates/aws-lc-sys/0.47.0 : LICENSE",
+    "https://crates.io/crates/aws-lc-sys/0.48.0 : LICENSE"
   ],
   "7365cc8878a1d7ce155a58c4ca09c3d7a6be413efa5334a80ea842912b669349": [
     "https://crates.io/crates/equivalent/1.0.3 : LICENSE-MIT"
@@ -833,7 +899,8 @@
     "https://crates.io/crates/cpufeatures/0.3.1 : LICENSE-MIT",
     "https://crates.io/crates/der/0.8.3 : LICENSE-MIT",
     "https://crates.io/crates/pkcs8/0.11.0 : LICENSE-MIT",
-    "https://crates.io/crates/const-oid/0.10.3 : LICENSE-MIT"
+    "https://crates.io/crates/const-oid/0.10.3 : LICENSE-MIT",
+    "https://crates.io/crates/cpufeatures/0.3.2 : LICENSE-MIT"
   ],
   "7429802d3e67e3308471b91fbea341e484c4e0a23d0fb230a8636c38184cec79": [
     "https://crates.io/crates/group/0.14.0 : COPYRIGHT"
@@ -848,7 +915,8 @@
   "766312a83b497b8b83b68df0dc3a99e87480ad9019f54d5a53a5deeb9150d635": [
     "https://crates.io/crates/bluefin-iroh-modern/0.1.0 : vendor/netdev-0.46.3/LICENSE",
     "https://crates.io/crates/netdev/0.46.3 : LICENSE",
-    "https://static.crates.io/crates/netdev/netdev-0.47.0.crate : LICENSE"
+    "https://static.crates.io/crates/netdev/netdev-0.47.0.crate : LICENSE",
+    "https://github.com/shellrow/netdev : LICENSE"
   ],
   "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb": [
     "https://crates.io/crates/rsa/0.10.0-rc.19 : LICENSE-APACHE",
@@ -857,7 +925,8 @@
   "78779d420019e6b4630376af8e86b6b335ee8a2f89ede6e0411e0469a326aaa4": [
     "https://crates.io/crates/ed25519/3.0.0 : LICENSE-APACHE",
     "https://crates.io/crates/ecdsa/0.17.0 : LICENSE-APACHE",
-    "https://crates.io/crates/rfc6979/0.6.0 : LICENSE-APACHE"
+    "https://crates.io/crates/rfc6979/0.6.0 : LICENSE-APACHE",
+    "https://crates.io/crates/ecdsa/0.17.1 : LICENSE-APACHE"
   ],
   "7886f12d270750806e473a28d2f6f9ea69ab3a704ca8779c524ff14cb5148502": [
     "https://dl.google.com/dl/android/maven2/androidx/biometric/biometric/1.1.0/ : AndroidManifest.xml"
@@ -880,7 +949,9 @@
     "https://static.crates.io/crates/iroh-blobs/iroh-blobs-0.105.0.crate : LICENSE-APACHE",
     "https://static.crates.io/crates/iroh-gossip/iroh-gossip-0.102.0.crate : LICENSE-APACHE",
     "https://static.crates.io/crates/nested_enum_utils/nested_enum_utils-0.2.3.crate : LICENSE-APACHE",
-    "https://raw.githubusercontent.com/n0-computer/net-tools/334793cfdaf3487db0c721b9312179a8ae3b0dcb/LICENSE-APACHE"
+    "https://raw.githubusercontent.com/n0-computer/net-tools/334793cfdaf3487db0c721b9312179a8ae3b0dcb/LICENSE-APACHE",
+    "https://crates.io/crates/iroh-gossip/0.103.0 : LICENSE-APACHE",
+    "https://github.com/n0-computer/net-tools : LICENSE-APACHE"
   ],
   "799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d": [
     "https://crates.io/crates/miniz_oxide/0.8.9 : LICENSE-MIT.md",
@@ -905,17 +976,24 @@
   ],
   "7c6c032bf8c84fb4cd99784965a39be9e836fb7f244b3cf40c42faf4b211c10a": [
     "https://crates.io/crates/iroh/1.4.1 : LICENSE-BSD3",
-    "https://static.crates.io/crates/iroh/iroh-1.4.2.crate : LICENSE-BSD3"
+    "https://static.crates.io/crates/iroh/iroh-1.4.2.crate : LICENSE-BSD3",
+    "https://github.com/n0-computer/iroh : LICENSE-BSD3"
   ],
   "7c7f69d400bfe147ef4ef2bca8a6a642ee08da971d52caf53a2bb5df4eb76931": [
     "https://dl.google.com/dl/android/maven2/androidx/media3/media3-ui/1.11.2/media3-ui-1.11.2-sources.jar"
   ],
   "7cfafc877eccc46c0e346ccbaa5c51bb6b894d2b818e617d970211e232785ad4": [
     "https://crates.io/crates/hyper-rustls/0.27.10 : LICENSE-ISC",
-    "https://crates.io/crates/rustls/0.23.46 : LICENSE-ISC"
+    "https://crates.io/crates/rustls/0.23.46 : LICENSE-ISC",
+    "https://crates.io/crates/rustls/0.23.49 : LICENSE-ISC"
+  ],
+  "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c": [
+    "https://crates.io/crates/byteorder/1.5.1 : UNLICENSE",
+    "https://crates.io/crates/memchr/2.8.4 : UNLICENSE"
   ],
   "7f865e72ab3644ea5887aa1f352aa435b36d139c35a964f47091e7dc02722e9a": [
-    "https://crates.io/crates/qrcode/0.14.1 : LICENSE-MIT.txt"
+    "https://crates.io/crates/qrcode/0.14.1 : LICENSE-MIT.txt",
+    "https://crates.io/crates/qrcode/0.15.0 : LICENSE-MIT.txt"
   ],
   "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54": [
     "https://raw.githubusercontent.com/madsmtm/objc2/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
@@ -1012,6 +1090,9 @@
   "80d05481f0a590aef382e211713fe0ff6dcd849bc61579467cf264303583d0a4": [
     "https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer/1.6.1/media3-exoplayer-1.6.1-sources.jar"
   ],
+  "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e": [
+    "https://crates.io/crates/android_system_properties/0.1.7 : LICENSE-MIT"
+  ],
   "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90": [
     "https://crates.io/crates/bit-vec/0.9.1 : LICENSE-APACHE",
     "https://crates.io/crates/minimal-lexical/0.2.1 : LICENSE-APACHE"
@@ -1020,11 +1101,13 @@
     "https://dl.google.com/dl/android/maven2/androidx/compose/ui/ui-geometry-android/1.8.0/ui-geometry-android-1.8.0-sources.jar"
   ],
   "831e0f43ad0bf014c1c4fec5767aae470434c1d66d6e671be2d823e729063e25": [
-    "https://crates.io/crates/sha2/0.11.1 : LICENSE-MIT"
+    "https://crates.io/crates/sha2/0.11.1 : LICENSE-MIT",
+    "https://crates.io/crates/sha2/0.11.3 : LICENSE-MIT"
   ],
   "83c1763356e822adde0a2cae748d938a73fdc263849ccff6b27776dff213bd32": [
     "https://crates.io/crates/zerocopy-derive/0.8.63 : LICENSE-BSD",
-    "https://crates.io/crates/zerocopy/0.8.63 : LICENSE-BSD"
+    "https://crates.io/crates/zerocopy/0.8.63 : LICENSE-BSD",
+    "https://crates.io/crates/zerocopy/0.8.66 : LICENSE-BSD"
   ],
   "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151": [
     "https://crates.io/crates/tinyvec/1.13.3 : LICENSE-ZLIB.md",
@@ -1040,13 +1123,16 @@
     "https://dl.google.com/dl/android/maven2/androidx/tracing/tracing/1.0.0/tracing-1.0.0-sources.jar"
   ],
   "86b056a8bec91d091d37990ffd767b3df48a5060374c52eda159045c245479b7": [
-    "https://crates.io/crates/tokio-websockets/0.13.3 : LICENSE"
+    "https://crates.io/crates/tokio-websockets/0.13.3 : LICENSE",
+    "https://crates.io/crates/tokio-websockets/0.13.4 : LICENSE"
   ],
   "8764a597675778ddfd4e25f81b08a05dbcf089ac05662df7613fe67f150e3aa2": [
-    "https://crates.io/crates/errno/0.3.14 : LICENSE-MIT"
+    "https://crates.io/crates/errno/0.3.14 : LICENSE-MIT",
+    "https://crates.io/crates/errno/0.3.15 : LICENSE-MIT"
   ],
   "87d9feb9238c6bd8e0024fc4733b06cff036f89f36d93b7df1c8a0549bbb7a5b": [
-    "https://crates.io/crates/ipnet/2.12.2 : LICENSE-APACHE"
+    "https://crates.io/crates/ipnet/2.12.2 : LICENSE-APACHE",
+    "https://crates.io/crates/ipnet/2.12.3 : LICENSE-APACHE"
   ],
   "8924c88b998da95624f60eeb8705eaa581586e65b686e6d3367ffb14067b8451": [
     "https://static.crates.io/crates/atomic-polyfill/atomic-polyfill-1.0.3.crate : LICENSE-MIT"
@@ -1054,7 +1140,8 @@
   "898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1": [
     "https://crates.io/crates/tracing-attributes/0.1.31 : LICENSE",
     "https://crates.io/crates/tracing-core/0.1.36 : LICENSE",
-    "https://crates.io/crates/tracing/0.1.44 : LICENSE"
+    "https://crates.io/crates/tracing/0.1.44 : LICENSE",
+    "https://crates.io/crates/tracing-core/0.1.37 : LICENSE"
   ],
   "8a01dc8f3de942394c50b30145d4ad98f00bc19c1a9bcd08e1199b167d29ce81": [
     "https://dl.google.com/dl/android/maven2/com/google/android/gms/play-services-basement/18.5.0/ : play-services-basement-18.5.0.pom"
@@ -1080,7 +1167,8 @@
     "https://crates.io/crates/rand_core/0.10.1 : LICENSE-MIT"
   ],
   "8bb1b50b0e5c9399ae33bd35fab2769010fa6c14e8860c729a52295d84896b7a": [
-    "https://crates.io/crates/http/1.5.0 : LICENSE-APACHE"
+    "https://crates.io/crates/http/1.5.0 : LICENSE-APACHE",
+    "https://crates.io/crates/http/1.6.0 : LICENSE-APACHE"
   ],
   "8bce3b45e49ecd1461f223b46de133d8f62cd39f745cfdaf81bee554b908bd42": [
     "https://crates.io/crates/strum/0.28.0 : LICENSE",
@@ -1094,7 +1182,9 @@
   ],
   "8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b": [
     "https://crates.io/crates/zeroize/1.9.1 : LICENSE-MIT",
-    "https://crates.io/crates/keccak/0.2.2 : LICENSE-MIT"
+    "https://crates.io/crates/keccak/0.2.2 : LICENSE-MIT",
+    "https://crates.io/crates/keccak/0.2.3 : LICENSE-MIT",
+    "https://crates.io/crates/zeroize/1.9.2 : LICENSE-MIT"
   ],
   "8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18": [
     "https://crates.io/crates/slab/0.4.12 : LICENSE"
@@ -1119,25 +1209,32 @@
     "https://static.crates.io/crates/bao-tree/bao-tree-0.17.0.crate : LICENSE-APACHE",
     "https://static.crates.io/crates/iroh-util/iroh-util-0.7.0.crate : LICENSE-APACHE",
     "https://raw.githubusercontent.com/n0-computer/iroh/2131f266da11d37700e7afb6b6b59925cdaa7037/LICENSE-APACHE",
-    "https://static.crates.io/crates/n0-dns-resolver/n0-dns-resolver-0.1.1.crate : LICENSE-APACHE"
+    "https://static.crates.io/crates/n0-dns-resolver/n0-dns-resolver-0.1.1.crate : LICENSE-APACHE",
+    "https://github.com/n0-computer/iroh : LICENSE-APACHE",
+    "https://github.com/n0-computer/iroh/tree/21eba9a79aacee3542db5ca2e820c8414e36f26f : LICENSE-APACHE",
+    "https://crates.io/crates/n0-dns-resolver/0.1.2 : LICENSE-APACHE"
   ],
   "90bf2d659c43045111b65c733ab2a6d4cbcb422a098368c8c58a9ba3db4ed0c5": [
     "https://crates.io/crates/moxcms/0.8.1 : LICENSE-APACHE.md",
-    "https://crates.io/crates/pxfm/0.1.30 : LICENSE-APACHE.md"
+    "https://crates.io/crates/pxfm/0.1.30 : LICENSE-APACHE.md",
+    "https://crates.io/crates/moxcms/0.8.2 : LICENSE-APACHE.md",
+    "https://crates.io/crates/pxfm/0.2.2 : LICENSE-APACHE.md"
   ],
   "90eb64f0279b0d9432accfa6023ff803bc4965212383697eee27a0f426d5f8d5": [
     "https://crates.io/crates/rand/0.10.3 : COPYRIGHT",
     "https://crates.io/crates/rand/0.9.5 : COPYRIGHT",
     "https://crates.io/crates/rand_chacha/0.9.0 : COPYRIGHT",
     "https://crates.io/crates/rand_core/0.9.5 : COPYRIGHT",
-    "https://crates.io/crates/rand_pcg/0.10.2 : COPYRIGHT"
+    "https://crates.io/crates/rand_pcg/0.10.2 : COPYRIGHT",
+    "https://crates.io/crates/rand_pcg/0.10.3 : COPYRIGHT"
   ],
   "9117d922e667125508dde62b02c1f57ed22f5ad21eb536aa2e2d99e1c796e639": [
     "https://crates.io/crates/rustls-pki-types/1.15.1 : LICENSE-MIT",
     "https://crates.io/crates/rustls-pki-types/1.16.0 : LICENSE-MIT"
   ],
   "91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae": [
-    "https://crates.io/crates/ctutils/0.4.8 : LICENSE-MIT"
+    "https://crates.io/crates/ctutils/0.4.8 : LICENSE-MIT",
+    "https://crates.io/crates/ctutils/0.4.9 : LICENSE-MIT"
   ],
   "91e934255ba3b2f21103d68c5581c23ef34aa95c4628e4405b8c901935e11c69": [
     "https://crates.io/crates/security-framework-sys/2.17.0 : LICENSE-MIT",
@@ -1155,6 +1252,9 @@
   "9402692c74f89b04ce902cd171656d5c8a29ef5b8b5643130c820c9bac4808f1": [
     "https://dl.google.com/dl/android/maven2/androidx/savedstate/savedstate-android/1.3.0/savedstate-android-1.3.0-sources.jar"
   ],
+  "946c9835d8034d24404f8cfec5f4654cee5dad17e944afc3d06d742cf2882831": [
+    "https://crates.io/crates/chrono/0.4.46 : LICENSE.txt"
+  ],
   "949ab7b3e7140fee216f06fe3a2bd67d68dd511f8ea73c1e01c98cb348e9c8ae": [
     "https://crates.io/crates/aead/0.5.2 : LICENSE-MIT"
   ],
@@ -1162,7 +1262,8 @@
     "https://crates.io/crates/cipher/0.5.2 : LICENSE-MIT"
   ],
   "95bd3988beee069fa2848f648dab43cc6e0b2add2ad6bcb17360caf749802bcc": [
-    "https://crates.io/crates/rustc-hash/2.1.3 : LICENSE-APACHE"
+    "https://crates.io/crates/rustc-hash/2.1.3 : LICENSE-APACHE",
+    "https://crates.io/crates/rustc-hash/2.1.4 : LICENSE-APACHE"
   ],
   "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767": [
     "https://crates.io/crates/netlink-packet-core/0.8.2 : LICENSE-MIT",
@@ -1179,16 +1280,20 @@
     "https://static.crates.io/crates/genawaiter/genawaiter-0.99.1.crate : Cargo.toml.orig"
   ],
   "977c541bd25ffe36975dde25c028c0cd15ddf3d08243983b58e8a6a3d9447523": [
-    "https://crates.io/crates/aws-lc-sys/0.47.0 : aws-lc/LICENSE"
+    "https://crates.io/crates/aws-lc-sys/0.47.0 : aws-lc/LICENSE",
+    "https://crates.io/crates/aws-lc-sys/0.48.0 : aws-lc/LICENSE"
   ],
   "978a72801c10cfb72ff356593b44e61cd91b3fae7310a9835c1c24c91ac522b0": [
     "https://dl.google.com/dl/android/maven2/com/google/android/libraries/identity/googleid/googleid/1.1.0/ : AndroidManifest.xml"
   ],
   "98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01": [
-    "https://crates.io/crates/block-buffer/0.12.1 : LICENSE-MIT"
+    "https://crates.io/crates/block-buffer/0.12.1 : LICENSE-MIT",
+    "https://crates.io/crates/block-buffer/0.12.2 : LICENSE-MIT"
   ],
   "9a3aeb3f63659c4c6302d315e1d98784d1e8559858a47ff9562e091bb922d28d": [
-    "https://crates.io/crates/constant_time_eq/0.4.2 : LICENSE-MIT0"
+    "https://crates.io/crates/constant_time_eq/0.4.2 : LICENSE-MIT0",
+    "https://crates.io/crates/constant_time_eq/0.5.0 : LICENSE-MIT0",
+    "https://crates.io/crates/constant_time_eq/0.6.2 : LICENSE-MIT0"
   ],
   "9a4eec2812a40c48df5d728f1829c7ca081178ff4baad9ba2c5ff424bf656077": [
     "https://crates.io/crates/curve25519-dalek/5.1.0 : LICENSE"
@@ -1200,14 +1305,16 @@
     "https://crates.io/crates/ed25519/3.0.0 : LICENSE-MIT",
     "https://crates.io/crates/signature/3.0.0 : LICENSE-MIT",
     "https://crates.io/crates/ecdsa/0.17.0 : LICENSE-MIT",
-    "https://crates.io/crates/rfc6979/0.6.0 : LICENSE-MIT"
+    "https://crates.io/crates/rfc6979/0.6.0 : LICENSE-MIT",
+    "https://crates.io/crates/ecdsa/0.17.1 : LICENSE-MIT"
   ],
   "9b7c8198d989e8f94fb137366d26696f2934bebbcac9b3594ee2e6ec5c47c4d1": [
     "https://crates.io/crates/diatomic-waker/0.2.3 : LICENSE-MIT"
   ],
   "9bbc1b3dc4674a9ebb12c2a62f54fe3c08672539717f8d05828f684b6cc419a3": [
     "https://crates.io/crates/combine/4.6.8 : LICENSE",
-    "https://crates.io/crates/combine/4.6.9 : LICENSE"
+    "https://crates.io/crates/combine/4.6.9 : LICENSE",
+    "https://crates.io/crates/combine/4.6.10 : LICENSE"
   ],
   "9cd18ebe3dd0ef7dd60b56f70933399d0fd1d0029f0e88c8e8e8b333d1dd15c2": [
     "https://crates.io/crates/netlink-packet-core/0.8.2 : .github/workflows/license.yml",
@@ -1218,7 +1325,8 @@
   ],
   "9d185ac6703c4b0453974c0d85e9eee43e6941009296bb1f5eb0b54e2329e9f3": [
     "https://crates.io/crates/zerocopy-derive/0.8.63 : LICENSE-APACHE",
-    "https://crates.io/crates/zerocopy/0.8.63 : LICENSE-APACHE"
+    "https://crates.io/crates/zerocopy/0.8.63 : LICENSE-APACHE",
+    "https://crates.io/crates/zerocopy/0.8.66 : LICENSE-APACHE"
   ],
   "9d1dfe4ec3c8d709185469eab88d59285b1806f5308dcef26da4e872c7b44f87": [
     "https://dl.google.com/dl/android/maven2/androidx/core/core/1.15.0/ : original-source-legal-comments"
@@ -1227,7 +1335,8 @@
     "https://crates.io/crates/bytemuck/1.25.2 : LICENSE-MIT"
   ],
   "9e0a97848ea543aef745c98e84fde696a9a3e0735538f6daefdd3cb1942effc1": [
-    "https://crates.io/crates/hyper-util/0.1.21 : LICENSE"
+    "https://crates.io/crates/hyper-util/0.1.21 : LICENSE",
+    "https://crates.io/crates/hyper-util/0.1.22 : LICENSE"
   ],
   "9e0b47a568a8deb9cb0b82f3c176d69c14d603bca78bb367bb37010b4a64b184": [
     "https://dl.google.com/dl/android/maven2/com/google/android/gms/play-services-auth-api-phone/18.0.2/ : play-services-auth-api-phone-18.0.2.pom"
@@ -1240,7 +1349,10 @@
     "https://crates.io/crates/bluefin-iroh-modern/0.1.0 : vendor/noq-proto-1.4.0/LICENSE-MIT",
     "https://crates.io/crates/noq-proto/1.4.0 : LICENSE-MIT",
     "https://crates.io/crates/noq-udp/1.4.0 : LICENSE-MIT",
-    "https://crates.io/crates/noq/1.4.0 : LICENSE-MIT"
+    "https://crates.io/crates/noq/1.4.0 : LICENSE-MIT",
+    "https://crates.io/crates/noq/1.7.0 : LICENSE-MIT",
+    "https://github.com/n0-computer/noq : LICENSE-MIT",
+    "https://crates.io/crates/noq-udp/1.7.0 : LICENSE-MIT"
   ],
   "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f": [
     "https://crates.io/crates/ring/0.17.14 : third_party/fiat/LICENSE"
@@ -1256,13 +1368,19 @@
   ],
   "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499": [
     "https://crates.io/crates/blake3/1.8.7 : LICENSE_CC0",
-    "https://crates.io/crates/constant_time_eq/0.4.2 : LICENSE-CC0"
+    "https://crates.io/crates/constant_time_eq/0.4.2 : LICENSE-CC0",
+    "https://crates.io/crates/blake3/1.8.9 : LICENSE_CC0",
+    "https://crates.io/crates/constant_time_eq/0.5.0 : LICENSE-CC0",
+    "https://crates.io/crates/constant_time_eq/0.6.2 : LICENSE-CC0"
   ],
   "a237a9d796dd30eebc8def7ee282c691be4c884454444510d702644f20669c15": [
     "https://crates.io/crates/bluefin-iroh-modern/0.1.0 : vendor/noq-proto-1.4.0/LICENSE-APACHE",
     "https://crates.io/crates/noq-proto/1.4.0 : LICENSE-APACHE",
     "https://crates.io/crates/noq-udp/1.4.0 : LICENSE-APACHE",
-    "https://crates.io/crates/noq/1.4.0 : LICENSE-APACHE"
+    "https://crates.io/crates/noq/1.4.0 : LICENSE-APACHE",
+    "https://crates.io/crates/noq/1.7.0 : LICENSE-APACHE",
+    "https://github.com/n0-computer/noq : LICENSE-APACHE",
+    "https://crates.io/crates/noq-udp/1.7.0 : LICENSE-APACHE"
   ],
   "a291b6910744d262a9e953c3b5868d74510e20161359f649a11e1791fde84fcd": [
     "https://crates.io/crates/polyval/0.6.2 : LICENSE-MIT"
@@ -1275,7 +1393,8 @@
     "https://github.com/rust-lang/rust/tree/1.99.1/LICENSES : GCC-exception-3.1.txt"
   ],
   "a5695f57ea0c221e0e8b7d784ff774c35e88c3d3270353646a925880bb3492cc": [
-    "https://crates.io/crates/blake3/1.8.7 : LICENSE_A2LLVM"
+    "https://crates.io/crates/blake3/1.8.7 : LICENSE_A2LLVM",
+    "https://crates.io/crates/blake3/1.8.9 : LICENSE_A2LLVM"
   ],
   "a5c61b93b6ee1d104af9920cf020ff3c7efe818e31fe562c72261847a728f513": [
     "https://crates.io/crates/asn1-rs/0.7.2 : LICENSE-MIT",
@@ -1364,7 +1483,20 @@
     "https://static.crates.io/crates/heapless/heapless-0.7.17.crate : LICENSE-APACHE",
     "https://static.crates.io/crates/iroh-io/iroh-io-0.6.2.crate : LICENSE-APACHE",
     "https://static.crates.io/crates/proc-macro-hack/proc-macro-hack-0.5.20+deprecated.crate : LICENSE-APACHE",
-    "https://static.crates.io/crates/syn/syn-1.0.109.crate : LICENSE-APACHE"
+    "https://static.crates.io/crates/syn/syn-1.0.109.crate : LICENSE-APACHE",
+    "https://crates.io/crates/arrayvec/0.7.9 : LICENSE-APACHE",
+    "https://crates.io/crates/errno/0.3.15 : LICENSE-APACHE",
+    "https://crates.io/crates/fnv/1.0.7 : LICENSE-APACHE",
+    "https://crates.io/crates/futures-lite/2.7.0 : LICENSE-APACHE",
+    "https://crates.io/crates/hashbrown/0.17.2 : LICENSE-APACHE",
+    "https://crates.io/crates/indexmap/2.15.0 : LICENSE-APACHE",
+    "https://crates.io/crates/postcard/1.2.0 : LICENSE-APACHE",
+    "https://crates.io/crates/rustls/0.23.49 : LICENSE-APACHE",
+    "https://crates.io/crates/signal-hook-registry/1.4.9 : LICENSE-APACHE",
+    "https://crates.io/crates/simd_cesu8/1.2.1 : LICENSE-APACHE",
+    "https://crates.io/crates/smallvec/1.16.6 : LICENSE-APACHE",
+    "https://crates.io/crates/socket2/0.6.7 : LICENSE-APACHE",
+    "https://crates.io/crates/uuid/1.29.3 : LICENSE-APACHE"
   ],
   "a65f5d0a945d267751344c95665945b90c030ea107faf5c85d518929886187da": [
     "https://crates.io/crates/want/0.3.2 : LICENSE"
@@ -1438,7 +1570,15 @@
     "https://crates.io/crates/shake/0.1.0 : LICENSE-APACHE",
     "https://crates.io/crates/sponge-cursor/0.1.0 : LICENSE-APACHE",
     "https://crates.io/crates/universal-hash/0.6.1 : LICENSE-APACHE",
-    "https://crates.io/crates/wnaf/0.14.1 : LICENSE-APACHE"
+    "https://crates.io/crates/wnaf/0.14.1 : LICENSE-APACHE",
+    "https://crates.io/crates/block-buffer/0.12.2 : LICENSE-APACHE",
+    "https://crates.io/crates/cpufeatures/0.3.2 : LICENSE-APACHE",
+    "https://crates.io/crates/crypto-bigint/0.7.12 : LICENSE-APACHE",
+    "https://crates.io/crates/hybrid-array/0.4.16 : LICENSE-APACHE",
+    "https://crates.io/crates/keccak/0.2.3 : LICENSE-APACHE",
+    "https://crates.io/crates/ml-kem/0.3.8 : LICENSE-APACHE",
+    "https://crates.io/crates/module-lattice/0.2.7 : LICENSE-APACHE",
+    "https://crates.io/crates/sha2/0.11.3 : LICENSE-APACHE"
   ],
   "a9a12566c3632ce20e07956ff1f1739fb614500fa4e4c6ee71fc6b940b202bc9": [
     "https://dl.google.com/dl/android/maven2/androidx/media3/media3-extractor/1.6.1/media3-extractor-1.6.1-sources.jar"
@@ -1452,7 +1592,8 @@
   "aaff376532ea30a0cd5330b9502ad4a4c8bf769c539c87ffe78819d188a18ebf": [
     "https://crates.io/crates/getrandom/0.2.17 : LICENSE-APACHE",
     "https://crates.io/crates/getrandom/0.3.4 : LICENSE-APACHE",
-    "https://crates.io/crates/getrandom/0.4.3 : LICENSE-APACHE"
+    "https://crates.io/crates/getrandom/0.4.3 : LICENSE-APACHE",
+    "https://crates.io/crates/getrandom/0.4.4 : LICENSE-APACHE"
   ],
   "ab499c75a0f0da8e0fe83bf9ba3a27e5c39705310f07107c6c66b69958d2401c": [
     "https://crates.io/crates/base64/0.23.1 : LICENSE-MIT"
@@ -1485,6 +1626,9 @@
   "b1febe6399dffb10d19d35e7663ab16300c93cb0476a94115df1cc0097a8ffd8": [
     "https://raw.githubusercontent.com/Kotlin/kotlinx.coroutines/1.10.2/LICENSE.txt"
   ],
+  "b21623012e6c453d944b0342c515b631cfcbf30704c2621b291526b69c10724d": [
+    "https://crates.io/crates/h2/0.4.21 : LICENSE"
+  ],
   "b24b66ee3051ba2b1e546bd7ccba30ff2583186f109f4bd4bd5be38ce42c5b94": [
     "https://dl.google.com/dl/android/maven2/androidx/compose/foundation/foundation-layout-android/1.8.0/foundation-layout-android-1.8.0-sources.jar"
   ],
@@ -1504,11 +1648,15 @@
     "Bluefin source 2cbbc8bcf9bd41ec19a08bd8fd3498013ae1d6dc : vendor/iroh-server-1.4.1/BLUEFIN-RELAY-RECOVERY.txt (retained original modification notice)",
     "vendor/iroh-server-1.4.2/BLUEFIN-RELAY-RECOVERY.txt"
   ],
+  "b45e2cf53cd85e1c44330bdaf8dea7102f3703a113c849009b058bb43d6e2d86": [
+    "https://crates.io/crates/rand/0.10.5 : COPYRIGHT"
+  ],
   "b4eb00df6e2a4d22518fcaa6a2b4646f249b3a3c9814509b22bd2091f1392ff1": [
     "https://crates.io/crates/sha2/0.10.9 : LICENSE-MIT"
   ],
   "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7": [
-    "https://crates.io/crates/aws-lc-rs/1.19.0 : LICENSE"
+    "https://crates.io/crates/aws-lc-rs/1.19.0 : LICENSE",
+    "https://crates.io/crates/aws-lc-rs/1.20.0 : LICENSE"
   ],
   "b546b16bc00f31df6f3258a4e099a807125866ac15bae9271fa7c8ce6bdb9f33": [
     "https://dl.google.com/dl/android/maven2/androidx/credentials/credentials-play-services-auth/1.6.0/ : AndroidManifest.xml"
@@ -1559,7 +1707,8 @@
   ],
   "bcaa9acadee6c20991d4b5eb56e226191411a3f6ceb92587b272f2ef0221ed71": [
     "https://crates.io/crates/iroh-relay/1.4.1 : LICENSE-BSD3",
-    "https://static.crates.io/crates/iroh-relay/iroh-relay-1.4.2.crate : LICENSE-BSD3"
+    "https://static.crates.io/crates/iroh-relay/iroh-relay-1.4.2.crate : LICENSE-BSD3",
+    "https://crates.io/crates/iroh-relay/1.7.0 : LICENSE-BSD3"
   ],
   "bebc725b8cb1ba1ed1798cb505cf31bf9bce4cbe942baf358b642666ba8186bd": [
     "https://crates.io/crates/x25519-dalek/3.0.0 : LICENSE"
@@ -1604,7 +1753,8 @@
     "https://crates.io/crates/jni-sys/0.4.1 : LICENSE-APACHE",
     "https://raw.githubusercontent.com/jni-rs/jni-sys/64d77b7a5f119d7b55b4e2c169a4668067ff59e6/LICENSE-APACHE",
     "https://crates.io/crates/crc32fast/1.5.5 : LICENSE-APACHE",
-    "https://static.crates.io/crates/hex/hex-0.4.3.crate : LICENSE-APACHE"
+    "https://static.crates.io/crates/hex/hex-0.4.3.crate : LICENSE-APACHE",
+    "https://crates.io/crates/crc32fast/1.5.6 : LICENSE-APACHE"
   ],
   "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4": [
     "https://crates.io/crates/rustls-platform-verifier/0.7.1 : LICENSE-APACHE",
@@ -1617,7 +1767,8 @@
     "https://crates.io/crates/zune-core/0.5.3 : LICENSE-APACHE",
     "https://crates.io/crates/zune-jpeg/0.5.15 : LICENSE-APACHE",
     "https://static.crates.io/crates/range-collections/range-collections-0.4.6.crate : LICENSE-APACHE2.md",
-    "https://static.crates.io/crates/self_cell/self_cell-1.3.0.crate : LICENSE-APACHE"
+    "https://static.crates.io/crates/self_cell/self_cell-1.3.0.crate : LICENSE-APACHE",
+    "https://crates.io/crates/zune-core/0.5.4 : LICENSE-APACHE"
   ],
   "c77a4cf9da729987d0fe7ccd811e3bd27393914ddf3d23467c18cc22954513b3": [
     "https://crates.io/crates/fdeflate/0.3.7 : LICENSE-MIT",
@@ -1698,11 +1849,16 @@
     "https://dl.google.com/dl/android/maven2/androidx/vectordrawable/vectordrawable/1.1.0/ : Apache-2.0",
     "https://dl.google.com/dl/android/maven2/androidx/viewpager/viewpager/1.0.0/ : Apache-2.0",
     "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk7/1.9.0/ : Apache-2.0",
-    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk8/1.8.0/ : Apache-2.0"
+    "https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-stdlib-jdk8/1.8.0/ : Apache-2.0",
+    "https://crates.io/crates/ctutils/0.4.9 : LICENSE-APACHE",
+    "https://crates.io/crates/qrcode/0.15.0 : LICENSE-APACHE.txt",
+    "https://crates.io/crates/zeroize/1.9.2 : LICENSE-APACHE"
   ],
   "d0fb27c23e807f1fc6f506d161984b294a1f05c9888ae31f056d1712685948ad": [
     "https://crates.io/crates/ml-kem/0.3.4 : LICENSE-MIT",
-    "https://crates.io/crates/module-lattice/0.2.4 : LICENSE-MIT"
+    "https://crates.io/crates/module-lattice/0.2.4 : LICENSE-MIT",
+    "https://crates.io/crates/ml-kem/0.3.8 : LICENSE-MIT",
+    "https://crates.io/crates/module-lattice/0.2.7 : LICENSE-MIT"
   ],
   "d1a664187bf61b2e9711448db9656f7be12a5b6944e36ffaa94a3f215dbcabb3": [
     "https://crates.io/crates/netlink-packet-route/0.31.0 : LICENSE-MIT",
@@ -1713,7 +1869,8 @@
   ],
   "d201d14804d3bcd3b944147173175e4abfbd838b7c8069b6bd3452496bf13e6c": [
     "https://crates.io/crates/zune-core/0.5.3 : LICENSE-ZLIB",
-    "https://crates.io/crates/zune-jpeg/0.5.15 : LICENSE-ZLIB"
+    "https://crates.io/crates/zune-jpeg/0.5.15 : LICENSE-ZLIB",
+    "https://crates.io/crates/zune-core/0.5.4 : LICENSE-ZLIB"
   ],
   "d2221839c7b9bb4b7b66f0db0a2c5021013740630f13449e3732c3606949d3fc": [
     "apps/bluefin-apple/iroh-modern/vendor/netdev-0.47.0/BLUEFIN-PATCHES.md"
@@ -1727,7 +1884,8 @@
   ],
   "d30047bca3b516639339a3c279bb84c3483124fb5a9dafe3c75056a85090e745": [
     "https://crates.io/crates/zune-core/0.5.3 : LICENSE-MIT",
-    "https://crates.io/crates/zune-jpeg/0.5.15 : LICENSE-MIT"
+    "https://crates.io/crates/zune-jpeg/0.5.15 : LICENSE-MIT",
+    "https://crates.io/crates/zune-core/0.5.4 : LICENSE-MIT"
   ],
   "d35f1d27734ebad4bd592c04709bb1fd666a0aeb65af5799fb911a55393bf362": [
     "https://crates.io/crates/cordyceps/0.3.5 : LICENSE"
@@ -1755,6 +1913,9 @@
     "https://crates.io/crates/elliptic-curve/0.14.3 : LICENSE-MIT",
     "https://crates.io/crates/p256/0.14.0 : LICENSE-MIT"
   ],
+  "da28ccc6b158fc2d8cccc74e99794b1cff1d29bd7bbeb019442fcf0c04c6cad9": [
+    "https://crates.io/crates/iana-time-zone/0.1.65 : LICENSE-MIT"
+  ],
   "da2a33bf5210fe0f4fe600349709ba67a99effa45a4da5826904e477b3f31d64": [
     "https://dl.google.com/dl/android/maven2/com/google/android/gms/play-services-basement/18.5.0/ : AndroidManifest.xml"
   ],
@@ -1771,7 +1932,8 @@
     "https://crates.io/crates/minimal-lexical/0.2.1 : LICENSE.md"
   ],
   "dc91f8200e4b2a1f9261035d4c18c33c246911a6c0f7b543d75347e61b249cff": [
-    "https://crates.io/crates/http/1.5.0 : LICENSE-MIT"
+    "https://crates.io/crates/http/1.5.0 : LICENSE-MIT",
+    "https://crates.io/crates/http/1.6.0 : LICENSE-MIT"
   ],
   "dd36422306cd0c6e499f153996c655e3be88a575447cf2382c9625ef0d9cca53": [
     "https://crates.io/crates/futures-buffered/0.2.14 : LICENSE"
@@ -1834,7 +1996,8 @@
     "https://dl.google.com/dl/android/maven2/com/google/android/gms/play-services-fido/21.0.0/ : AndroidManifest.xml"
   ],
   "e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba": [
-    "https://crates.io/crates/zlib-rs/0.6.8 : LICENSE"
+    "https://crates.io/crates/zlib-rs/0.6.8 : LICENSE",
+    "https://crates.io/crates/zlib-rs/0.6.9 : LICENSE"
   ],
   "e8fea2f57cf14ee39d89feccc138c06cbf39939837a1af8408312beaafe324db": [
     "https://dl.google.com/dl/android/maven2/androidx/compose/ui/ui-unit-android/1.8.0/ui-unit-android-1.8.0-sources.jar"
@@ -1852,7 +2015,8 @@
     "https://dl.google.com/dl/android/maven2/androidx/lifecycle/lifecycle-common-jvm/2.9.0/lifecycle-common-jvm-2.9.0-sources.jar"
   ],
   "ecc269ef87fd38a1d98e30bfac9ba964a9dbd9315c3770fed98d4d7cb5882055": [
-    "https://crates.io/crates/indexmap/2.14.2 : LICENSE-MIT"
+    "https://crates.io/crates/indexmap/2.14.2 : LICENSE-MIT",
+    "https://crates.io/crates/indexmap/2.15.0 : LICENSE-MIT"
   ],
   "ed6689539c7f988c0b2d73721b81419452a6e98713e931a70e2138ea4a93afe4": [
     "https://dl.google.com/dl/android/maven2/androidx/credentials/credentials/1.6.0/ : original-source-legal-comments"
@@ -1879,7 +2043,10 @@
     "https://static.crates.io/crates/bao-tree/bao-tree-0.17.0.crate : LICENSE-MIT",
     "https://static.crates.io/crates/iroh-util/iroh-util-0.7.0.crate : LICENSE-MIT",
     "https://raw.githubusercontent.com/n0-computer/iroh/2131f266da11d37700e7afb6b6b59925cdaa7037/LICENSE-MIT",
-    "https://static.crates.io/crates/n0-dns-resolver/n0-dns-resolver-0.1.1.crate : LICENSE-MIT"
+    "https://static.crates.io/crates/n0-dns-resolver/n0-dns-resolver-0.1.1.crate : LICENSE-MIT",
+    "https://github.com/n0-computer/iroh : LICENSE-MIT",
+    "https://github.com/n0-computer/iroh/tree/21eba9a79aacee3542db5ca2e820c8414e36f26f : LICENSE-MIT",
+    "https://crates.io/crates/n0-dns-resolver/0.1.2 : LICENSE-MIT"
   ],
   "f25e815326bb6e7efb7baf7eeca7f096cd05bc1af9bb7c408984db61bd69e304": [
     "https://crates.io/crates/kem/0.3.0 : LICENSE-APACHE"
@@ -1968,7 +2135,8 @@
     "https://crates.io/crates/arc-swap/1.9.5 : LICENSE-MIT"
   ],
   "ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2": [
-    "https://crates.io/crates/hashbrown/0.17.1 : LICENSE-MIT"
+    "https://crates.io/crates/hashbrown/0.17.1 : LICENSE-MIT",
+    "https://crates.io/crates/hashbrown/0.17.2 : LICENSE-MIT"
   ],
   "ffbd1859873add30b3008191510323ba425b4d0684d488b3aeaede1f9c5972a3": [
     "https://static.crates.io/crates/iroh-io/iroh-io-0.6.2.crate : LICENSE-MIT"
