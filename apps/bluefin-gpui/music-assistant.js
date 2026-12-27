@@ -1,9 +1,11 @@
 // Music Assistant sends command results over an authenticated WSS channel. The only
-// value passed back to Bluefin is one user-selected playlist's metadata.
+// value passed back to Bluefin is a user-selected collection's song metadata.
 const pageSize = 25
 const maxBytes = 8 * 1024 * 1024
 const bytes = value => new TextEncoder().encode(value).length
 const sections = {track:'Tracks', artist:'Artists', album:'Albums', playlist:'Playlists'}
+const favoritesLabel = 'Favorite songs'
+const changed = 'Your Music Assistant library changed during the import. Wait for syncing to finish and try again.'
 const transport = {previous:'Previous', play:'Resume', pause:'Pause', next:'Next', stop:'Stop'}
 const invalid = 'Music Assistant returned an unexpected response. Check the server version.'
 const network = 'Check the HTTPS certificate, local network access and WSS support at /ws. Allow this site’s origin for /info (CORS) or open Full Music Assistant.'
@@ -107,6 +109,9 @@ function capabilities(schema, scopes) {
     if (kind !== 'track') offer(kind + 'Tracks', 'music/' + kind + 's/' + kind + '_tracks',
       kind === 'album' ? [...detail, 'in_library_only'] : detail)
   }
+  // Supported by the 2.10 and 2.11 library API. Do not pass a user override:
+  // favorites and provider visibility belong to the authenticated profile.
+  offer('favorites', 'music/tracks/library_items', ['favorite', ...page, 'order_by'])
   offer('search', 'music/search', ['search_query','media_types','limit','providers'])
   offer('players', 'players/all', ['return_unavailable','return_disabled'], 'players.read')
   offer('active', 'player_queues/get_active_queue', ['player_id'], 'queues.read')
@@ -163,6 +168,7 @@ class Connection {
     this.controller = new AbortController()
     this.sequence = 0
     this.received = 0
+    this.libraryRevision = 0
   }
 
   close(reason) {
@@ -196,7 +202,12 @@ class Connection {
       const message = JSON.parse(data)
       check(message && typeof message === 'object' && !Array.isArray(message))
       const pending = this.pending
-      if (!pending || typeof message.event === 'string') return
+      if (typeof message.event === 'string') {
+        if (/^(media_item_(added|updated|deleted)|favorite_updated|music_sync_completed|providers_updated)$/.test(message.event))
+          this.libraryRevision++
+        return
+      }
+      if (!pending) return
       if (!pending.command) {
         check(!('message_id' in message))
         this.complete(serverInfo(message))
@@ -300,6 +311,7 @@ class Connection {
   async browse(kind, offset, parent, query) {
     check(Number.isSafeInteger(offset) && offset >= 0 && offset <= 100000)
     const page = {limit:pageSize, offset}
+    if (kind === 'favorites') return this.favoritePage(page)
     if (parent) return this.details(parent, page)
     if (!query) return this.call(kind, page)
     check(metadata(query, 512), 'Enter a library search up to 512 bytes without links.')
@@ -307,20 +319,38 @@ class Connection {
     return list(result?.[kind + 's'], 200).slice(0, pageSize)
   }
 
+  favoritePage(page) {
+    return this.call('favorites', {favorite:true, ...page, order_by:'sort_name'})
+  }
+
   async importRows(parent) {
-    check(parent.kind === 'playlist' && !parent.dynamic)
+    const favorites = parent.kind === 'favorites'
+    check(favorites || (parent.kind === 'playlist' && !parent.dynamic))
     // 2.10 streams one result, ending with partial:false even when the last
     // chunk is empty. A short 2.11 page may reflect a server-side cap.
-    if (this.schema === 65) return this.details(parent, {limit:3000, offset:0})
     const start = this.received, rows = []
-    const timer = setTimeout(() => this.close(new Reconnect('Playlist read timed out. Reconnect.')), 45000)
+    const revision = this.libraryRevision, seen = new Set()
+    const timer = setTimeout(() => this.close(new Reconnect('Collection read timed out. Reconnect.')), 45000)
     try {
+      if (!favorites && this.schema === 65) {
+        const result = await this.details(parent, {limit:3000, offset:0})
+        check(revision === this.libraryRevision, changed)
+        return result
+      }
       while (true) {
         const limit = Math.min(500, 3001 - rows.length)
-        const page = list(await this.details(parent, {limit, offset:rows.length}), limit)
-        check(this.received - start <= maxBytes, 'Playlist metadata exceeds 8 MiB. Choose a smaller list.')
+        const params = {limit, offset:rows.length}
+        const page = list(await (favorites ? this.favoritePage(params) : this.details(parent, params)), limit)
+        check(revision === this.libraryRevision, changed)
+        check(this.received - start <= maxBytes, 'Collection metadata exceeds 8 MiB. Choose a smaller list.')
         if (!page.length) return rows
-        check(rows.length + page.length <= 3000, 'Choose a playlist with up to 3,000 entries.')
+        check(rows.length + page.length <= 3000, 'Choose a collection with up to 3,000 entries.')
+        if (favorites) for (const item of page) {
+          const source = libraryItem(item, 'track')
+          check(source && item.favorite === true, invalid)
+          check(!seen.has(source.itemId), changed)
+          seen.add(source.itemId)
+        }
         rows.push(...page)
       }
     } finally { clearTimeout(timer) }
@@ -371,6 +401,9 @@ const template = `<style>
 #bf-ma [hidden]{display:none!important}
 #bf-ma *{box-sizing:border-box;min-width:0}
 #bf-ma.wide{width:min(96vw,1050px)}
+#bf-ma.import-mode{width:min(95vw,700px)}
+#bf-ma.import-mode .columns{grid-template-columns:1fr}
+#bf-ma.import-mode :is(.playback,.enqueue){display:none}
 #bf-ma.full{width:98vw;max-height:98dvh;padding:12px}
 #bf-ma :is(h2,h3,p,fieldset){margin:0;padding:0;border:0}
 #bf-ma h2{font-size:clamp(20px,4vw,26px);letter-spacing:-.035em}
@@ -404,6 +437,8 @@ const template = `<style>
 #bf-ma .signal:empty{display:none}
 #bf-ma .signal.warn{color:#ffd5b7}
 #bf-ma .links{margin-top:12px;font-size:14px;justify-content:space-between}
+#bf-ma summary{cursor:pointer;font-size:14px;min-height:44px;display:flex;align-items:center}
+#bf-ma details p{margin-top:8px}
 #bf-ma iframe{display:block;border:0;border-radius:12px;background:#fff;width:100%;height:calc(98dvh - 175px);min-height:260px}
 @media(max-width:780px){
   #bf-ma .columns{grid-template-columns:1fr}
@@ -420,18 +455,24 @@ const template = `<style>
 <p class="signal" role="status" aria-live="polite"></p>
 <fieldset>
   <div class="stack" id="ma-start">
-    <p>Use your own Music Assistant server to browse music, control a player or match a playlist in Bluefin.</p>
+    <p id="ma-intro">Use your Music Assistant server to browse music, control a player or import playlists and favorite songs into Bluefin.</p>
     <label>Server address<input type="url" placeholder="https://music.example.org" maxlength="2048" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus></label>
     <div class="pane stack">
       <label>Profile token<input type="password" autocomplete="off" spellcheck="false" autocapitalize="off"></label>
-      <p>In Music Assistant, open Settings → Profile and create a long-lived access token. Bluefin forgets it when you close this panel.</p>
+      <p>In Music Assistant, open Settings → Profile and create a long-lived access token. It stays in this panel and is cleared after sign-in.</p>
       <button id="ma-connect" class="primary">Connect</button>
     </div>
+    <details class="pane">
+      <summary>Connect TIDAL, Deezer or another service</summary>
+      <p>Open your Music Assistant server separately, then Settings → Music → Add a music source. Choose your service, finish its sign-in and let library syncing finish. Return here to connect and choose Playlists or Favorite songs.</p>
+      <p>TIDAL uses an approval code. Deezer requires a paid account and its ARL sign-in token. Enter service credentials only in Music Assistant.</p>
+      <p><a href="https://www.music-assistant.io/music-providers/tidal/" target="_blank" rel="noopener noreferrer">TIDAL setup ↗</a> · <a href="https://www.music-assistant.io/music-providers/deezer/" target="_blank" rel="noopener noreferrer">Deezer setup ↗</a></p>
+    </details>
   </div>
   <div id="ma-direct" hidden>
     <div class="line"><p class="grow" id="ma-user"></p><button id="ma-disconnect">Disconnect</button></div>
     <div class="columns">
-      <section class="stack pane" aria-label="Playback">
+      <section class="stack pane playback" aria-label="Playback">
         <div class="line"><h3 class="grow">Player</h3><button id="ma-reload">Refresh players</button></div>
         <select aria-label="Player"></select>
         <p id="ma-playing"></p>
@@ -445,10 +486,11 @@ const template = `<style>
           <input type="search" class="grow" aria-label="Search library" placeholder="Search library" maxlength="512">
           <button type="submit">Search</button>
         </form>
-        <div class="line"><h3 class="grow" id="ma-list" tabindex="-1"></h3><button id="ma-back">Back to library</button></div>
+        <div class="line"><h3 class="grow" id="ma-list" tabindex="-1"></h3><button id="ma-back">Back to library</button><button id="ma-refresh-library">Refresh</button></div>
+        <p id="ma-collection-hint" hidden>Favorites from services synced to this Music Assistant profile become a Bluefin playlist. Up to 3,000 songs; review matches before saving.</p>
         <div id="ma-import" class="stack" hidden>
           <label>Save as<input type="text" maxlength="200" autocomplete="off"></label>
-          <p>Import only playlists you may copy. Bluefin searches your library by title. Review matches before saving. No audio is copied.</p>
+          <p>Bluefin matches song titles and artists to your own library. Review matches before saving a playlist. Only song metadata is imported; no audio is copied.</p>
           <button class="primary">Match in Bluefin</button>
         </div>
         <div class="rows library" aria-labelledby="ma-list" role="list"></div>
@@ -499,8 +541,9 @@ function row(title, detail) {
 let dismiss
 export function closeMusicAssistant() { dismiss?.() }
 
-export async function openMusicAssistant() {
+export async function openMusicAssistant(mode = 'browse') {
   if (dismiss) return
+  const importing = mode === 'import'
   const box = element('dialog')
   box.id = 'bf-ma'
   box.setAttribute('aria-labelledby', 'bf-ma-title')
@@ -511,6 +554,12 @@ export async function openMusicAssistant() {
   const queue = get('.queue'), controls = get('#ma-controls'), link = get('#ma-link')
   const app = get('#ma-app'), direct = get('#ma-direct'), start = get('#ma-start')
   const fieldset = get('fieldset'), saveAs = get('[type=text]')
+  const panelClass = connected => importing ? 'import-mode' : connected ? 'wide' : ''
+  box.className = panelClass(false)
+  if (importing) {
+    get('#bf-ma-title').textContent = 'Import from Music Assistant'
+    get('#ma-intro').textContent = 'Bring playlists and favorite songs from your connected services into Bluefin. Connect your Music Assistant profile, choose a collection and review the matches.'
+  }
   let client, player, active, view, busy = false, done = false
   let finish
   const result = new Promise(resolve => { finish = resolve })
@@ -524,7 +573,7 @@ export async function openMusicAssistant() {
       get('#ma-list'), get('#ma-user'), get('#ma-playing')]) node.replaceChildren()
     direct.hidden = app.hidden = get('#ma-import').hidden = true
     start.hidden = get('#ma-full').hidden = false
-    box.className = ''
+    box.className = panelClass(false)
   }
   function close(text) {
     if (done) return
@@ -569,7 +618,7 @@ export async function openMusicAssistant() {
       fieldset.removeAttribute('aria-busy')
       if (!done && document.activeElement !== get('#ma-close')) {
         if (!app.hidden) get('#ma-app button').focus()
-        else if (!direct.hidden && !previous) get('#ma-reload').focus()
+        else if (!direct.hidden && !previous) get(importing ? '#ma-list' : '#ma-reload').focus()
         else if (!direct.hidden && view !== previous) get('#ma-list').focus()
         else if (!start.hidden && previous) password.focus()
         else focused?.focus({preventScroll:true})
@@ -613,7 +662,7 @@ export async function openMusicAssistant() {
     get('#ma-full').hidden = false
     direct.hidden = !client
     start.hidden = !!client
-    box.className = client ? 'wide' : ''
+    box.className = panelClass(!!client)
     get('#ma-full button').focus()
   }
   get('#ma-disconnect').onclick = () => { clear(); message('Disconnected.'); address.focus() }
@@ -731,7 +780,7 @@ export async function openMusicAssistant() {
     if (client.has(kind + 'Tracks')) {
       entry.append(button('View tracks', () => show({kind, offset:0, parent:source, previous:view}), title))
     }
-    if (source.playable && client.has('enqueue') && ['players','active','items'].every(k => client.has(k))) {
+    if (!importing && source.playable && client.has('enqueue') && ['players','active','items'].every(k => client.has(k))) {
       for (const [label, mode] of [['Play','play'], ['Add','add']]) {
         const action = button(label, () => mutate('enqueue', source.uri, mode), title)
         action.disabled = !active
@@ -746,19 +795,24 @@ export async function openMusicAssistant() {
     const {kind, offset, parent, query} = next
     const rows = list(await client.browse(kind, offset, parent, query), pageSize)
     if (done) return
-    const entries = rows.map(item => renderEntry(item, parent ? 'track' : kind, !!parent)).filter(Boolean)
+    const favorites = kind === 'favorites'
+    const entries = rows.map(item => renderEntry(item, parent || favorites ? 'track' : kind, !!parent)).filter(Boolean)
     view = next
     const heading = get('#ma-list')
-    heading.textContent = parent?.title || (query ? 'Results for “' + query + '”' : sections[kind])
-    for (const tab of get('.tabs').children) tab.setAttribute('aria-pressed', String(tab.textContent === sections[kind]))
+    heading.textContent = parent?.title || (query ? 'Results for “' + query + '”' : favorites ? favoritesLabel : sections[kind])
+    for (const tab of get('.tabs').children) tab.setAttribute('aria-pressed', String(tab.dataset.kind === kind))
+    get('form').hidden = favorites || !client.has('search')
+    get('#ma-collection-hint').hidden = !favorites
     get('#ma-back').hidden = !(parent || query)
     get('#ma-prev').hidden = !offset
     get('#ma-next').hidden = !!query || rows.length < pageSize || offset >= 100000
-    get('#ma-import').hidden = parent?.kind !== 'playlist' || parent.dynamic
-    if (!get('#ma-import').hidden && offset === 0) saveAs.value = parent.title
+    get('#ma-import').hidden = !favorites && (parent?.kind !== 'playlist' || parent.dynamic)
+    if (!get('#ma-import').hidden && offset === 0) saveAs.value = favorites ? favoritesLabel : parent.title
     search.value = query || ''
     library.replaceChildren(...entries)
-    if (!entries.length) library.append(row('No matching library items.'))
+    if (!entries.length) library.append(row(favorites ? 'No favorite songs yet.' : 'No matching library items.',
+      favorites ? 'Finish syncing your music sources in Music Assistant, then Refresh.' : ''))
+    get('#ma-import button').disabled = favorites && !rows.length && !offset
     library.scrollTop = 0
     if (parent?.dynamic) return 'Dynamic playlists change continuously. Choose a fixed playlist to import.'
   }
@@ -768,17 +822,22 @@ export async function openMusicAssistant() {
   get('#ma-prev').onclick = () => show({...view, offset:view.offset - pageSize})
   get('#ma-next').onclick = () => show({...view, offset:view.offset + pageSize})
   get('#ma-back').onclick = () => show(view.previous || {kind:view.kind, offset:0})
+  get('#ma-refresh-library').onclick = () => show({...view, offset:0})
   get('form').onsubmit = event => {
     event.preventDefault()
     show({kind:view.kind, offset:0, query:search.value.trim()})
   }
-  get('#ma-import button').onclick = () => run('Preparing playlist…', async () => {
-    const {parent} = view
-    check(parent?.kind === 'playlist' && !parent.dynamic)
+  get('#ma-import button').onclick = () => run('Reading complete collection…', async () => {
+    const parent = view.kind === 'favorites' ? {kind:'favorites'} : view.parent
+    check(parent?.kind === 'favorites' || (parent?.kind === 'playlist' && !parent.dynamic))
     const name = saveAs.value.trim()
     await client.verify()
     if (done) return
+    const revision = client.libraryRevision
     const rows = await client.importRows(parent)
+    if (done) return
+    await client.verify()
+    check(revision === client.libraryRevision, changed)
     if (!done && box.open) close(playlistText(name, rows))
   })
 
@@ -793,17 +852,20 @@ export async function openMusicAssistant() {
     if (done) return
     start.hidden = true
     direct.hidden = false
-    box.className = 'wide'
+    box.className = panelClass(true)
     get('#ma-user').textContent = client.label + ' · ' + new URL(client.base).host
-    const kinds = Object.keys(sections).filter(kind => client.has(kind))
-    get('.tabs').replaceChildren(...kinds.map(kind =>
-      button(sections[kind], () => show({kind, offset:0}))))
+    const kinds = (importing ? ['playlist','favorites'] : [...Object.keys(sections),'favorites']).filter(kind => client.has(kind))
+    get('.tabs').replaceChildren(...kinds.map(kind => {
+      const tab = button(kind === 'favorites' ? favoritesLabel : sections[kind], () => show({kind, offset:0}))
+      tab.dataset.kind = kind
+      return tab
+    }))
     get('form').hidden = !client.has('search')
     get('#ma-back').hidden = get('#ma-next').hidden = get('#ma-prev').hidden = true
     view = {kind:kinds[0] || 'track', offset:0}
     get('#ma-list').textContent = kinds.length ? 'Choose a library section' : 'Library unavailable'
     let warning
-    try { await loadPlayers() } catch (error) {
+    try { if (!importing) await loadPlayers() } catch (error) {
       if (error instanceof Reconnect || done) throw error
       warning = error
     }

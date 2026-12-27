@@ -292,6 +292,7 @@ struct Bluefin {
     public_search: public_search::Directory,
     sing: sing::Panel,
     music: sing::Music,
+    music_page: music_library::Page,
     music_lane: music_library::Lane,
     music_import: music_library::ImportState,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -436,6 +437,7 @@ impl Bluefin {
             public_search: Default::default(),
             sing: Default::default(),
             music: Default::default(),
+            music_page: Default::default(),
             music_lane: Default::default(),
             music_import: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -553,13 +555,11 @@ impl Bluefin {
         self.parent = None;
         self.close_detail();
         self.reader = None;
-        self.all_titles = shelf == Shelf::Music && (self.library.session.is_some()
-            || self.on_device.session.is_some() || self.attached.connected || self.plex.server.is_some());
-        #[cfg(all(target_family="wasm", feature="static-site"))]
-        if shelf==Shelf::Music && !self.all_titles && self.files.rows.iter().any(shuffle::song) {
-            self.all_titles=true;
-            self.music_lane=music_library::Lane::Songs;
-        }
+        // A linked library can finish connecting after navigation. Keep Music
+        // on the same page across that transition, even with no album tags.
+        self.all_titles = shelf == Shelf::Music;
+        self.music_page = music_library::Page::Library;
+        self.music_lane = music_library::Lane::Songs;
         self.category.clear();
         self.source.clear();
         self.query.clear();
@@ -1171,6 +1171,11 @@ impl Bluefin {
                 "down" if columns > 1 => return,
                 "escape" | "back" if self.parent.is_some() => {
                     self.up_folder();
+                }
+                "escape" | "back" if self.shelf == Shelf::Music
+                    && self.music_page != music_library::Page::Library => {
+                    self.music_home(cx);
+                    return;
                 }
                 "back" | "escape" | "left" if self.all_titles && self.shelf != Shelf::Music => {
                     self.all_titles = false;
@@ -2500,6 +2505,12 @@ impl Bluefin {
             Shelf::Sources if self.settings.public_from_settings => "Public libraries",
             Shelf::More if !self.television => "All sections",
             Shelf::Live => "Explore",
+            Shelf::Music => match self.music_page {
+                music_library::Page::Library => "Library",
+                music_library::Page::Collection => self.music_lane.name(),
+                music_library::Page::Transfer => "Import Music",
+                music_library::Page::Discover => "Discover",
+            },
             _ => self.shelf.title(),
         }
     }
@@ -2827,7 +2838,16 @@ impl Bluefin {
         }
         let filtered = home_tiles.unwrap_or_else(|| self.results());
         if self.shelf == Shelf::Music && self.parent.is_none() {
-            header = header.child(self.music_library_controls(stage, ink, cx)).child(self.search_field(ink,cx));
+            header = header.child(self.music_library_controls(stage, ink, cx));
+            match self.music_page {
+                music_library::Page::Transfer => return list.child(header),
+                music_library::Page::Library if !self.searching && self.query.is_empty() => {
+                    if !filtered.is_empty() {
+                        header = header.child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).child("Songs"));
+                    }
+                }
+                _ => header = header.child(self.search_field(ink,cx)),
+            }
         }
         if filtered.is_empty()
             && self.needs_library()
@@ -3251,14 +3271,33 @@ impl Bluefin {
             return self.search_shortcuts(list.child(header), stage.width, ink, cx);
         }
         if filtered.is_empty() && self.my_library() {
-            if self.library.busy() || self.on_device.busy() {
+            if self.library.busy() || self.on_device.busy() || self.attached.loading_page() {
                 return list.child(header);
+            }
+            if self.shelf == Shelf::Music {
+                let no_source = !self.attached.connected && self.library.session.is_none()
+                    && self.on_device.session.is_none() && self.plex.server.is_none();
+                let message = if !self.query.trim().is_empty() {
+                    "No matches. Try another search."
+                } else if no_source && self.music_page == music_library::Page::Library {
+                    "Connect a library to see your music here."
+                } else {
+                    self.music_lane.empty_message()
+                };
+                return list.child(header)
+                    .child(div().py_2().text_color(rgba((ink << 8) | 190)).child(message))
+                    .when(no_source, |d| d.child(
+                        self.button("library-sources", "Manage sources", ink)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.browse(Shelf::Sources);
+                                this.changed(cx);
+                            })),
+                    ));
             }
             let message =
                 if !self.source.is_empty() || !self.category.is_empty() || !self.query.is_empty() {
                     "No matches in your library. Try another filter."
-                } else if self.shelf == Shelf::Music {
-                    self.music_lane.empty_message()
+
                 } else if self.shelf == Shelf::Podcasts {
                     "Follow a show in Explore to see it here."
                 } else {
@@ -4410,6 +4449,7 @@ fn capture_layouts() {
         ("connect-tv-dark", 1280., 720., true, Shelf::Settings),
         ("source-options", 390., 844., false, Shelf::Settings),
         ("music", 1180., 760., false, Shelf::Music),
+        ("music-transfer-dark", 390., 844., false, Shelf::Music),
         ("music-phone", 390., 844., false, Shelf::Music),
         ("music-library-phone-dark", 390., 844., false, Shelf::Music),
         ("music-library-glass-dark", 390., 844., false, Shelf::Music),
@@ -4454,8 +4494,12 @@ fn capture_layouts() {
                     if name == "audiobooks-phone-glass" {
                         root.order = catalog::ordered(&["Audiobooks".into()]);
                     }
+                    if name == "music-transfer-dark" {
+                        root.music_page = music_library::Page::Transfer;
+                    }
                     if name.starts_with("music-library-") {
                         root.all_titles = true;
+                        root.music_page = music_library::Page::Collection;
                         root.music_lane = music_library::Lane::Albums;
                         root.library.rows = (1..=12).map(|i| {
                             let item = serde_json::from_value(serde_json::json!({

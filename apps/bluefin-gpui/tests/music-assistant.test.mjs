@@ -235,6 +235,60 @@ test('stalled WS command expires after 15 seconds without replay', async t => {
   assert.equal(sent.filter(f => f.command === 'player_queues/pause').length,1)
 })
 
+for (const server of [info, modern]) test('complete favorite snapshot with short pages on schema ' + server.schema_version, async t => {
+  const favorites = Array.from({length:5}, (_, i) => ({...track, favorite:true,
+    item_id:String(i + 1), uri:'library://track/' + (i + 1), name:'Favorite ' + (i + 1)}))
+  const options = {info:server, respond({command,args},socket,reply) {
+    if (command !== 'music/tracks/library_items') return
+    assert.equal(args.favorite,true)
+    assert.equal(args.order_by,'sort_name')
+    assert(!('user' in args))
+    reply(favorites.slice(args.offset,args.offset + Math.min(args.limit,2)))
+    return true
+  }}
+  const {client,sent} = socketFixture(t,options)
+  await client.connect()
+  assert.deepEqual(await client.importRows({kind:'favorites'}), favorites)
+  assert.deepEqual(sent.filter(f => f.command === 'music/tracks/library_items').map(f => f.args.offset),[0,2,4,5])
+  assert.deepEqual(await client.browse('favorites',0),favorites.slice(0,2))
+  const text = playlistText('Favorites',favorites)
+  assert.doesNotMatch(text,/favorite|provider|uri|item_id|omit|token/)
+  assert.equal(JSON.parse(text).tracks.length,5)
+  client.close()
+})
+
+test('favorites reject incomplete, changed and over-limit snapshots without returning partial data', async t => {
+  let behavior = 'duplicate'
+  const favorite = {...track, favorite:true}
+  const options = {respond({command,args},socket,reply) {
+    if (command !== 'music/tracks/library_items') return
+    if (behavior === 'duplicate') reply([favorite])
+    else if (behavior === 'not-favorite') reply([{...favorite,favorite:false}])
+    else if (behavior === 'not-library') reply([{...favorite,provider:'other'}])
+    else if (behavior === 'changed') {
+      socket.deliver({event:'favorite_updated',object_id:track.uri,data:{token:'omit'}})
+      reply([favorite])
+    } else if (behavior === 'empty') reply([])
+    else if (behavior === 'limit') reply(Array.from({length:args.limit}, (_, i) => ({...favorite,
+      item_id:String(args.offset + i + 1),uri:'library://track/' + (args.offset + i + 1)})))
+    else if (behavior === 'cancel') socket.close()
+    return true
+  }}
+  const {client} = socketFixture(t,options)
+  await client.connect()
+  for (const mode of ['duplicate','not-favorite','not-library','changed','limit']) {
+    behavior = mode
+    await assert.rejects(client.importRows({kind:'favorites'}),mode === 'limit' ? /3,000/ : undefined)
+  }
+  behavior = 'empty'
+  assert.deepEqual(await client.importRows({kind:'favorites'}),[])
+  assert.throws(() => playlistText('Favorites',[]),/no songs/)
+  behavior = 'cancel'
+  const pending = client.importRows({kind:'favorites'})
+  client.close()
+  await assert.rejects(pending)
+})
+
 test('private, grouped child, disabled and broad player targets and untrusted playback locators are excluded', () => {
   assert.deepEqual(players([speaker, ...privatePlayers, {...speaker,enabled:false}, {...speaker,available:false}]),
     [{key:'speaker-one',name:'Studio'}])
@@ -326,7 +380,9 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
       case 'auth/me': return send(user)
       case 'auth/scopes': return send({user:failure === 'library-only' ? ['library.read'] : scopes})
       case 'players/all': return send([speaker,...privatePlayers])
-      case 'music/tracks/library_items': return send([track,{...track,uri:'https://omit.invalid'}])
+      case 'music/tracks/library_items': return send(args.favorite
+        ? args.offset ? [] : [{...track,favorite:true}]
+        : [track,{...track,uri:'https://omit.invalid'}])
       case 'music/artists/library_items': return send([{...track, name:'Test artist', uri:'library://artist/17',media_type:'artist'}])
       case 'music/albums/library_items': return send([{...track, name:'Studio', uri:'library://album/17',media_type:'album'}])
       case 'music/playlists/library_items': return send([playlist])
@@ -359,7 +415,7 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
   await page.goto(origin)
   await page.addStyleTag({content:readFileSync(new URL('../site/style.css',import.meta.url),'utf8')})
   await page.evaluate(async () => { window.adapter = await import('/adapter.js') })
-  const open = () => page.evaluate(() => { window.picked = adapter.openMusicAssistant() })
+  const open = mode => page.evaluate(mode => { window.picked = adapter.openMusicAssistant(mode) },mode)
   const close = () => page.evaluate(() => adapter.closeMusicAssistant())
   const outcome = () => page.evaluate(() => picked)
   const btn = name => page.getByRole('button',{name,exact:true})
@@ -487,7 +543,8 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
   await choose()
   assert.equal(await outcome(),playlistText('Test import',songs))
   assert.equal(await page.locator('dialog').count(),0)
-  assert.deepEqual(commandsSent.at(-1).args, {item_id:'42',provider_instance_id_or_domain:'library'})
+  assert.deepEqual(commandsSent.filter(c => c.command === 'music/playlists/playlist_tracks').at(-1).args,
+    {item_id:'42',provider_instance_id_or_domain:'library'})
   assert(!commandsSent.some(c => 'user' in c.args))
   await open()
   await connect()
@@ -505,8 +562,27 @@ if (engine) test('dialog, library, remote playback, import and isolated server a
   await page.keyboard.press('Escape')
   assert.equal(await outcome(),undefined)
   assert.deepEqual(await page.evaluate(() => [localStorage.length,sessionStorage.length]),[0,0])
+  await page.setViewportSize({width:375,height:748})
+  await open('import')
+  assert(await fit())
+  await page.getByText('Import from Music Assistant',{exact:true}).waitFor()
+  await connect()
+  await idle()
+  assert(await fit())
+  assert.equal(await page.locator('.tabs button').count(),2)
+  assert.equal(await page.locator('section[aria-label=Playback]').isVisible(),false)
+  assert.equal(await page.getByRole('button',{name:'Play · First fixture'}).count(),0)
+  const beforeImportPlayers = commandsSent.filter(c => c.command === 'players/all').length
+  await click('Favorite songs')
+  assert(await fit())
+  assert.equal(await page.getByLabel('Search library').isVisible(),false)
+  await page.getByLabel('Save as').fill('My favorites')
+  await click('Match in Bluefin')
+  assert.equal(await outcome(),playlistText('My favorites',[{...track,favorite:true}]))
+  assert.equal(commandsSent.filter(c => c.command === 'players/all').length,beforeImportPlayers)
+  assert(commandsSent.some(c => c.command === 'music/tracks/library_items' && c.args.favorite && c.args.offset === 1))
+  assert.equal(authCount,6)
   assert.deepEqual(unexpected,[])
   assert.deepEqual(errors,[])
-  assert.equal(authCount,5)
   for (const req of requests) assert.equal(req.headers.authorization,undefined)
 })

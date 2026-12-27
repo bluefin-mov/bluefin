@@ -12,10 +12,22 @@ extern "C" {
     async fn pick_music_playlist(
         parse: &wasm_bindgen::JsValue,
     ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name=pickMusicServicePlaylist)]
+    async fn pick_music_service_playlist(
+        provider: &str,
+        parse: &wasm_bindgen::JsValue,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Source {
+    File,
+    #[cfg(target_family = "wasm")]
+    Spotify,
 }
 
 #[cfg(target_family = "wasm")]
-async fn web_playlist() -> Result<Option<String>, String> {
+async fn web_playlist(source: Source) -> Result<Option<String>, String> {
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::closure::Closure;
     // Keep the tracks in Rust. JS receives only playlist names and counts and
@@ -42,9 +54,11 @@ async fn web_playlist() -> Result<Option<String>, String> {
                 Err(error) => serde_json::json!({"error":error}).to_string(),
             }
         });
-    let picked = pick_music_playlist(parse.as_ref())
-        .await
-        .map_err(|_| "Could not open playlist importer.")?;
+    let picked = match source {
+        Source::File => pick_music_playlist(parse.as_ref()).await,
+        Source::Spotify => pick_music_service_playlist("spotify", parse.as_ref()).await,
+    }
+    .map_err(|_| "Could not open playlist importer.")?;
     let Some(selected) = picked.as_string() else {
         return Ok(None);
     };
@@ -91,7 +105,7 @@ fn export_file(file: std::path::PathBuf) -> Result<Vec<(String, String)>, String
 }
 
 impl Bluefin {
-    pub(super) fn open_music_services(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_music_services(&mut self, _source: Source, cx: &mut Context<Self>) {
         if attached::available() {
             cx.spawn(async move |this, cx| {
                 if attached::request(serde_json::json!({"op":"musicServices"}))
@@ -125,7 +139,7 @@ impl Bluefin {
             });
             cx.spawn(async move |this, cx| {
                 #[cfg(target_family = "wasm")]
-                let result = match web_playlist().await {
+                let result = match web_playlist(_source).await {
                     Ok(Some(text)) => Ok(text),
                     Ok(None) => return,
                     Err(error) => Err(error),

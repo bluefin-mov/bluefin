@@ -226,7 +226,7 @@ enum UnifiedMusicAction {
                 if store.deviceMusic.catalog == nil { self.refreshHadIncompleteSource = true }
                 #endif
                 let complete = !self.capped && !self.refreshHadIncompleteSource
-                if self.capped { self.notices.append("Showing up to 10,000 loaded items. Open the original library to browse items beyond this local index.") }
+                if self.capped { self.notices.append("The combined on-device index includes up to 10,000 items. Library categories also page your full connected catalog.") }
                 try await self.publish(epoch: epoch, complete: complete)
             } catch is CancellationError { if self.generation == epoch { self.snapshotIsComplete = false } }
             catch { if self.generation == epoch { self.snapshotIsComplete = false; self.problem = "Your music index could not refresh. Existing loaded results remain available." } }

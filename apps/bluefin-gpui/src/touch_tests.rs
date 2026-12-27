@@ -675,6 +675,8 @@ fn music_shuffle_does_not_trap_remote_or_override_explicit_selection() {
             r.preferences.top_bar = true;
             r.in_menu = true;
             r.browse(Shelf::Music);
+            r.switch_music(None, cx); // This fixture is a public track in Discover.
+            r.in_menu = true;
             let mut track = r.items.first().unwrap().clone();
             track.shelf = Shelf::Music;
             track.title = "Last Christmas".into();
@@ -1427,7 +1429,8 @@ fn phone_browse_actions_stay_in_home_position_over_scrolled_pages() {
 }
 
 #[test]
-fn music_uses_library_switch_and_keeps_its_lane_across_explore() {
+fn music_opens_in_library_and_returns_from_categories_and_imports() {
+    use music_library::{Page, Lane};
     let mut p = Phone::new();
     p.window
         .update(&mut p.app, |ui, _, cx| {
@@ -1436,12 +1439,42 @@ fn music_uses_library_switch_and_keeps_its_lane_across_explore() {
         })
         .unwrap();
     p.draw();
-    p.tap(283., 96.);
-    assert!(p.read(|ui| ui.my_library()));
-    p.tap(75., 247.);
-    assert!(p.read(|ui| ui.music_lane == music_library::Lane::Songs));
-    p.tap(105., 96.);
-    assert!(p.read(|ui| !ui.my_library()));
-    p.tap(283., 96.);
-    assert!(p.read(|ui| ui.my_library() && ui.music_lane == music_library::Lane::Songs));
+    assert!(p.read(|ui| ui.my_library() && ui.music_page == Page::Library));
+    assert_eq!(p.read(|ui| ui.music_lane), Lane::Songs);
+    for (i,lane) in [Lane::Playlists, Lane::Artists, Lane::Albums, Lane::Songs,
+        Lane::Favorites, Lane::Recent].into_iter().enumerate() {
+        p.tap(123., 96. + i as f32 * 49.);
+        assert_eq!(p.read(|ui| ui.music_page), Page::Collection);
+        assert_eq!(p.read(|ui| ui.music_lane), lane);
+        p.tap(52., 95.);
+        assert_eq!(p.read(|ui| ui.music_page), Page::Library);
+    }
+    p.tap(123.,390.);
+    assert_eq!(p.read(|ui| ui.music_page), Page::Transfer);
+    dispatch(&mut p, "escape");
+    assert_eq!(p.read(|ui| ui.music_page), Page::Library);
+    p.tap(72.,450.);
+    assert_eq!(p.read(|ui| ui.music_page), Page::Discover);
+    p.tap(52.,95.);
+    assert!(p.read(|ui| ui.my_library() && ui.music_lane == Lane::Songs));
+}
+
+#[test]
+fn music_receives_songs_without_albums_after_navigation() {
+    let mut p=Phone::new();
+    p.window.update(&mut p.app, |ui, _, cx| {
+        ui.browse(Shelf::Music);
+        assert!(ui.results().is_empty());
+        let item = serde_json::from_value(serde_json::json!({
+            "Type": "Audio", "Name": "Unfiled", "Id": uuid::Uuid::from_u128(81)
+        })).unwrap();
+        ui.library.rows = vec![instance::tile(&item, "Music".into(), Shelf::Music, None).unwrap()];
+        assert_eq!(ui.results().len(),1);
+        assert!(shuffle::song(ui.results()[0]));
+        ui.query="Unfiled".into();
+        ui.switch_music(Some(music_library::Lane::Artists),cx);
+        assert!(ui.results().is_empty() && ui.query.is_empty());
+        ui.music_home(cx);
+        assert_eq!(ui.results().len(),1);
+    }).unwrap();
 }

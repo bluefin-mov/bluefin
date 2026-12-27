@@ -323,7 +323,10 @@ pub(crate) fn relay_budget(sample_bps: Option<u64>) -> u64 {
     }
 }
 
-fn relay_profile(profile: &mut Value, audio: bool, budget: u64) {
+fn relay_profile(profile: &mut Value, audio: bool, sample_bps: Option<u64>) {
+    // A new session has no throughput measurement. Give compatible songs
+    // the same direct-play opportunity as video until the route is sampled.
+    let budget = relay_budget(sample_bps);
     let budget = budget.min(profile["MaxStreamingBitrate"].as_u64().unwrap_or(budget));
     profile["MaxStreamingBitrate"] = json!(budget);
     if audio {
@@ -436,8 +439,7 @@ pub(crate) async fn negotiate_edition(
         #[cfg(not(target_arch = "wasm32"))]
         let rate = None;
         let audio = item.kind == "Audio";
-        let budget = if audio && rate.is_none() { 150_000 } else { relay_budget(rate) };
-        relay_profile(&mut device, audio, budget);
+        relay_profile(&mut device, audio, rate);
     }
     let budget = device["MaxStreamingBitrate"].as_u64().unwrap_or(40_000_000);
     let mut request = json!({
@@ -1061,7 +1063,7 @@ mod tests {
     fn video_ranges_require_the_matching_probe_and_keep_relay_limits() {
         let mut device = json!({"MaxStreamingBitrate":750000,
             "CodecProfiles":range_profiles(&json!({"hevcPq":true}), false)});
-        relay_profile(&mut device, false, 10_000_000);
+        relay_profile(&mut device, false, Some(10_000_000));
         assert_eq!(device["MaxStreamingBitrate"], 750000);
         let ranges = &device["CodecProfiles"][0]["Conditions"][0]["Value"];
         assert!(ranges.as_str().unwrap().split('|').any(|v| v == "HDR10"));
@@ -1091,6 +1093,23 @@ mod tests {
         assert_eq!(preferred_source(&sources,&item,chosen).unwrap()["Id"],"first");
         let live = Item {kind:"TvChannel".into(),..Default::default()};
         assert_eq!(preferred_source(&sources,&live,Selection::default()).unwrap()["Id"],"first");
+    }
+
+    #[test]
+    fn paired_music_preserves_native_audio_on_cold_routes_and_respects_measured_limits() {
+        for (rate, limit, expected) in [
+            (None, 40_000_000, 4_000_000),
+            (None, 192_000, 192_000),
+            (Some(250_000), 40_000_000, 150_000),
+            (Some(20_000_000), 40_000_000, 12_000_000),
+        ] {
+            let direct = json!([{"Container":"flac","Type":"Audio","AudioCodec":"flac"}]);
+            let mut device = json!({"DirectPlayProfiles":direct,"MaxStreamingBitrate":limit});
+            relay_profile(&mut device, true, rate);
+            assert_eq!(device["MaxStreamingBitrate"], expected);
+            assert_eq!(device["DirectPlayProfiles"], direct);
+            assert_eq!(device["TranscodingProfiles"][0]["AudioCodec"], "mp3");
+        }
     }
 
     #[test]

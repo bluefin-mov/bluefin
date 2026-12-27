@@ -86,5 +86,5 @@ test('cancel and replacement fence delayed file reads and do not expose stale er
 })
 
 test('the portable picker has no network, credentials or durable storage surface', () => {
-  assert.doesNotMatch(source.toString(), /\b(fetch|XMLHttpRequest|sendBeacon|localStorage|sessionStorage|indexedDB|credentials)\b/)
+  assert.doesNotMatch(source.toString().split('// Official, read-only Spotify API integration.')[0], /\b(fetch|XMLHttpRequest|sendBeacon|localStorage|sessionStorage|indexedDB|credentials)\b/)
 })

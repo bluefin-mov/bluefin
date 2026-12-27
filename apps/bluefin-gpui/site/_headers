@@ -38,3 +38,18 @@
   Cache-Control: public, max-age=86400
 /apple-touch-icon-precomposed.png
   Cache-Control: public, max-age=86400
+/music-auth
+  ! Cache-Control
+  Cache-Control: no-store
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'
+  Referrer-Policy: no-referrer
+/music-auth.html
+  ! Cache-Control
+  Cache-Control: no-store
+  ! Content-Security-Policy
+  Content-Security-Policy: default-src 'none'; script-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'
+  Referrer-Policy: no-referrer
+/music-auth.js
+  ! Cache-Control
+  Cache-Control: no-store

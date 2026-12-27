@@ -31,6 +31,23 @@ pub(super) fn logo(t: &Tile) -> Option<String> {
     .then(|| format!("{LOGO}{}", t.id))
 }
 
+/// Only an attached iOS host that implements the full Music tab accepts
+/// this event. Older hosts continue through the portable Library page.
+#[cfg(target_family = "wasm")]
+pub(super) fn open_music_library() -> bool {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen(inline_js = r#"
+        export function openNativeMusicLibrary() {
+            return !window.dispatchEvent(new Event('bluefin-music-library', {cancelable:true}))
+        }
+    "#)]
+    extern "C" {
+        #[wasm_bindgen(js_name = openNativeMusicLibrary)]
+        fn open() -> bool;
+    }
+    available() && open()
+}
+
 pub fn available() -> bool {
     #[cfg(target_family = "wasm")]
     {

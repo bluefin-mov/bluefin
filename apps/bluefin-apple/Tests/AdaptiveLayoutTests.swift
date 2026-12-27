@@ -272,7 +272,7 @@ import SwiftUI
         XCTAssertLessThan(field.convert(field.bounds, to: window).midY, window.bounds.midY)
     }
 
-    func testMusicHeaderStaysFixedWhenSwitchingDestinations() async throws {
+    func testMusicTabBarStaysFixedWhenSwitchingDestinations() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let oldWindow = scene.windows.first(where: \.isKeyWindow)
         let store = LibraryStore()
@@ -303,10 +303,18 @@ import SwiftUI
             host.view.layoutIfNeeded()
         }
 
-        func picker() throws -> UISegmentedControl {
-            try XCTUnwrap(find(UISegmentedControl.self, in: window) {
-                $0.numberOfSegments == 4 && $0.titleForSegment(at: 0) == "Listen"
+        func tabBar() throws -> UITabBar {
+            try XCTUnwrap(find(UITabBar.self, in: window) {
+                $0.items?.map(\.title) == MusicDestination.allCases.map { Optional($0.rawValue) }
             })
+        }
+
+        func select(_ destination: MusicDestination) throws {
+            let bar = try tabBar()
+            let index = try XCTUnwrap(MusicDestination.allCases.firstIndex(of: destination))
+            let item = try XCTUnwrap(bar.items?[index])
+            bar.selectedItem = item
+            bar.delegate?.tabBar?(bar, didSelect: item)
         }
 
         func searchField() -> UITextField? {
@@ -314,7 +322,7 @@ import SwiftUI
         }
 
         try await settle()
-        let listen = try picker()
+        let listen = try tabBar()
         let baseline = listen.convert(listen.bounds, to: window)
         XCTAssertGreaterThan(baseline.height, 0)
         XCTAssertNil(searchField(), "The field must be absent on entry")
@@ -324,26 +332,23 @@ import SwiftUI
             list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top - 70), animated: false)
             try await settle()
             let field = try XCTUnwrap(searchField(), "Pulling past the top must reveal the field")
-            XCTAssertGreaterThanOrEqual(field.convert(field.bounds, to: window).minY, baseline.maxY)
+            XCTAssertLessThan(field.convert(field.bounds, to: window).maxY, baseline.minY)
         }
 
-        for section in [1, 2, 0] {
-            let control = try picker()
-            control.selectedSegmentIndex = section
-            control.sendActions(for: .valueChanged)
+        for destination in [MusicDestination.discover, .library, .listen] {
+            try select(destination)
             try await settle()
-            let current = try picker()
-            XCTAssertEqual(current.selectedSegmentIndex, section)
+            let current = try tabBar()
+            XCTAssertEqual(current.selectedItem?.title, destination.rawValue)
             XCTAssertEqual(current.convert(current.bounds, to: window).minY, baseline.minY, accuracy: 1)
             XCTAssertNil(searchField(), "Switching sections must hide the field")
         }
 
-        let control = try picker()
-        control.selectedSegmentIndex = 3
-        control.sendActions(for: .valueChanged)
+        try select(.search)
         try await settle()
+        XCTAssertEqual(try tabBar().selectedItem?.title, MusicDestination.search.rawValue)
         let field = try XCTUnwrap(searchField(), "Selecting Search must reopen the same field")
-        XCTAssertGreaterThanOrEqual(field.convert(field.bounds, to: window).minY, baseline.maxY)
+        XCTAssertLessThan(field.convert(field.bounds, to: window).maxY, baseline.minY)
     }
 
     func testLandscapeFeatureAndNowPlayingKeepArtworkInsideShortWindows() {

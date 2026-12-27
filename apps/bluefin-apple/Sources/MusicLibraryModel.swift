@@ -3,10 +3,10 @@ import SwiftUI
 enum MusicRepeatMode { case off, all, one }
 
 enum MusicSort: String, CaseIterable, Identifiable {
-    case name = "Name", added = "Recently added", year = "Year"
+    case name = "Name", added = "Recently added", played = "Recently played", year = "Year"
     var id: String { rawValue }
     var key: String {
-        switch self { case .name: return "SortName"; case .added: return "DateCreated"; case .year: return "ProductionYear" }
+        switch self { case .name: return "SortName"; case .added: return "DateCreated"; case .played: return "DatePlayed,SortName"; case .year: return "ProductionYear" }
     }
 }
 

@@ -134,6 +134,7 @@ let index = readFileSync('site/index.html', 'utf8').replaceAll('BUILD_ID', id)
   .replace('ARRIVAL_SCRIPT', () => arrival).replace('ARRIVAL_MARK', mark).replace('GATE_MARK', signature('fin signature'))
 if (!desktop) index = index.replace('download="Bluefin-Desktop.zip" href="/assets/' + id + '/desktop.bin"', 'href="https://bluefin.mov/#desktop"')
 writeFileSync(join(stage, 'index.html'), index)
+for (const name of ['music-auth.html', 'music-auth.js']) copyFileSync(join('site',name),join(stage,name))
 for (const page of ['privacy.html', 'terms.html', 'copyright.html', 'legal.css']) {
   copyFileSync(join('site', 'legal', page), join(stage, page))
 }

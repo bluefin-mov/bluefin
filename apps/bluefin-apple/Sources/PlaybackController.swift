@@ -516,11 +516,19 @@ import Network
         return "This stream could not be played. \(guidance)"
     }
 
+    private func ownsObservedItem(_ native: AVPlayerItem) -> Bool {
+        guard currentNativeItem === native else { return false }
+        // AVQueuePlayer can eject a failed song before its KVO callback reaches
+        // the main actor. Keep the owned failure visible after that removal.
+        return player.currentItem === native ||
+            (item.Type == "Audio" && native.status == .failed && player.currentItem == nil)
+    }
+
     private func observeCurrentStatus() {
         statusObserver?.invalidate()
         statusObserver = currentNativeItem?.observe(\.status, options: [.initial, .new]) { [weak self] playerItem, _ in
             Task { @MainActor [weak self] in
-                guard let self, !self.stopped, self.currentNativeItem === playerItem, self.player.currentItem === playerItem else { return }
+                guard let self, !self.stopped, self.ownsObservedItem(playerItem) else { return }
                 self.isPlaying = self.item.Type == "Audio" ? self.player.rate > 0 : self.player.timeControlStatus == .playing
                 if playerItem.status == .failed {
                     if self.recoverVideo() { return }
@@ -531,8 +539,9 @@ import Network
                             "playbackProxyFailure", fields: ["proxyId": proxyId])
                         if let failure = reply?.failure { message += "\n" + failure.description }
                     }
-                    guard !self.stopped, self.currentNativeItem === playerItem,
-                          self.player.currentItem === playerItem else { return }
+                    guard !self.stopped, self.ownsObservedItem(playerItem) else { return }
+                    self.isPlaying = false
+                    self.isBuffering = false
                     self.failure = message
                     return
                 }
@@ -952,7 +961,9 @@ import Network
     }
     func resume() {
         if roomControlID != nil { roomCommand?(.resume); return }
-        if stopped { onReplay?() }
+        // AVPlayer cannot resume a failed audio item. Request a fresh plan
+        // through its owner, just as replaying a completed song does.
+        if stopped || (item.Type == "Audio" && failure != nil) { onReplay?() }
         else if item.Type != "Audio" && (!initialSeekDone || !videoPresentationReady) {
             videoAutoplayPending = true
         } else if initialSeekDone || initialTicks == 0 && !seekingInitialPosition {

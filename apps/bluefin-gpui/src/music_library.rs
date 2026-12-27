@@ -2,12 +2,21 @@
 use crate::*;
 use bluefin_universal::catalog::Request;
 use uuid::Uuid;
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) enum Page {
+    #[default]
+    Library,
+    Collection,
+    Transfer,
+    Discover,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) enum Lane {
     Recent,
-    #[default]
     Albums,
     Artists,
+    #[default]
     Songs,
     Playlists,
     Favorites,
@@ -445,7 +454,8 @@ impl Bluefin {
             .and_then(instance::Job::poll)
         {
             self.music_import.saving = None;
-            if result.is_ok() {
+            if result.is_ok() && self.shelf == Shelf::Music && self.parent.is_none() {
+                self.music_page = Page::Collection;
                 self.music_lane = Lane::Playlists;
                 self.all_titles = true;
                 self.source.clear();

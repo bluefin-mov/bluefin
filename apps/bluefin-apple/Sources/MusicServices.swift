@@ -609,6 +609,10 @@ enum AppleMusicTransferAPI {
         records[index].keepAdditions = previewProvider == "spotify" && keepAdditions
         try persist()
         completion = "\(completed) \(completed == 1 ? "song was" : "songs were") copied to \(records[index].destinationName)."
+        // Read the destination through MusicKit so only Apple Music observations
+        // enter the personal index; Spotify metadata stays in this transfer flow.
+        store?.appleMusic.reload()
+        UnifiedMusicLibraryModel.shared.refresh()
         rows = []; snapshot = nil; previewName = nil; existingRecordID = nil
     }
 

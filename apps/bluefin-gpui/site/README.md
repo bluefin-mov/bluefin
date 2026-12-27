@@ -893,3 +893,61 @@ server, use the candidate environment documented at the top of
 ```sh
 BLUEFIN_TEST_AUTOMATIC_STORAGE=1 node tests/static-mesh-handoff.mjs /tmp/bluefin-static
 ```
+
+## Personal music imports
+
+The browser importer reads Spotify's official Web API with Authorization Code
+and PKCE. It requests only `playlist-read-private` and `user-library-read`.
+The selection contains the signed-in user's own playlists and Liked Songs;
+followed and editorial playlists are excluded. Collections exceeding 3,000
+entries are rejected without partial import. Matching and saving use the same
+Rust parser and confirmation flow as local playlist files. There is no service
+playback or modification of the Spotify library.
+
+A Spotify developer app is required. The user can enter their own public Client
+ID in the dialog, or a deployment can set
+`globalThis.bluefinMusicSources = {spotifyClientId: 'PUBLIC_CLIENT_ID'}` before
+opening the importer. Register the exact same-origin `/music-auth` URL shown in
+the dialog in Spotify's dashboard. An optional `spotifyRedirectUri` may select
+another same-origin registered callback. App tier and account allowlisting can
+restrict access; no shared credentials are included in Bluefin. Never supply a
+client secret. Access tokens remain in dialog memory, refresh tokens are
+discarded, and provider tokens never enter Rust, persistent browser storage, or
+the Bluefin server. As required by Spotify's flow, a one-time authorization code
+arrives in the callback query, which the callback immediately removes.
+
+The callback uses BroadcastChannel with random state so that the site's
+`Cross-Origin-Opener-Policy: same-origin` can stay enabled. A postMessage fallback
+checks the callback origin, popup source and state. Callback documents and script
+are served with `Cache-Control: no-store`; the callback document permits only
+same-origin scripts and has no API connection permission. The main site's
+existing HTTPS connection policy permits Spotify's token and API endpoints.
+No third-party scripts are added.
+
+Direct Apple Music authorization is unavailable in the browser build. The native
+app and a user's own Music Assistant connection provide the available account
+paths. XML or text exported from Music on a Mac or PC continues to work through
+**Use a file**. No MusicKit private keys or Apple user tokens are requested by the
+browser importer.
+
+Provider references checked for this implementation:
+[Spotify developer policy](https://developer.spotify.com/policy),
+[Spotify PKCE](https://developer.spotify.com/personal/documentation/web-api/concepts/authorization-code-pkce-flow),
+[Spotify scopes](https://developer.spotify.com/personal/documentation/web-api/concepts/scopes),
+[Apple MusicKit](https://developer.apple.com/musickit/), and
+[Apple user authorization](https://developer.apple.com/documentation/applemusicapi/user-authentication-for-musickit).
+Spotify's policy permits the transfer of personal data and the metadata of the
+user's own playlists. This integration does not import other users' playlists.
+
+Run the disposable provider checks without real accounts:
+
+```sh
+node --test tests/music-panel.test.mjs tests/music-sources.test.mjs
+node tests/music-sources-browser.mjs
+```
+
+The browser check requires Playwright and Chromium. It exercises sign-in across
+an isolated popup, callback state and token exchange, playlist ownership, metadata
+handoff, Apple fallback, empty provider storage and reload. Network destinations
+and provider responses are intercepted locally. Live provider authorization still
+requires valid app registration and an eligible user account.

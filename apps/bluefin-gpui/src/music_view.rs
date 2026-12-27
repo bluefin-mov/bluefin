@@ -1,5 +1,6 @@
 //! Library navigation, artwork and track rows. Listeners capture a target,
 //! never an account credential or a potentially superseded playback grant.
+use super::music_library::Page;
 use super::*;
 
 fn glyph(path: &str, filled: bool) -> gpui::Svg {
@@ -30,13 +31,31 @@ impl Bluefin {
         }
         ((music_width(stage) + 14.) / 167.).floor().clamp(2., 8.) as usize
     }
+    pub(crate) fn music_home(&mut self, cx: &mut Context<Self>) {
+        self.music_destination(Page::Library, Lane::Songs, cx);
+    }
+
     pub(crate) fn switch_music(&mut self, lane: Option<Lane>, cx: &mut Context<Self>) {
-        if let Some(value) = lane {
-            self.music_lane = value;
-        }
-        self.all_titles = lane.is_some();
+        self.music_destination(
+            if lane.is_some() {
+                Page::Collection
+            } else {
+                Page::Discover
+            },
+            lane.unwrap_or(Lane::Songs),
+            cx,
+        );
+    }
+
+    fn music_destination(&mut self, page: Page, lane: Lane, cx: &mut Context<Self>) {
+        self.music_page = page;
+        self.music_lane = lane;
+        self.all_titles = page != Page::Discover;
         self.category.clear();
         self.source.clear();
+        self.query.clear();
+        self.text_selection = 0..0;
+        self.marked = None;
         self.searching = false;
         self.in_menu = false;
         self.shuffle.focus = None;
@@ -45,6 +64,15 @@ impl Bluefin {
         self.reset_scroll();
         self.changed(cx);
     }
+
+    fn transfer_music(&mut self, cx: &mut Context<Self>) {
+        if attached::available() {
+            self.open_music_services(music_services::Source::File, cx);
+        } else {
+            self.music_destination(Page::Transfer, Lane::Songs, cx);
+        }
+    }
+
     pub(crate) fn music_library_controls(
         &self,
         stage: cinema::Stage,
@@ -52,107 +80,155 @@ impl Bluefin {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let width = music_width(stage);
-        let library = self.my_library();
-        let columns = if width < 720. { 3 } else { 6 };
-        let utility = |id| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .relative()
-                .rounded_full()
-                .gap_1()
-                .px_3()
-                .h(px(44.))
-                .cursor_pointer()
-                .text_size(px(if width < 340. { 13. } else { 14. }))
-                .font_weight(FontWeight::SEMIBOLD)
-                .when(self.preferences.glass, |d| d.child(material::navigation(1000., ink)))
-                .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 16)))
-                .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 54)))
-        };
-        let services = div()
-            .flex()
-            .gap_2()
-            .child(
-                utility("music-assistant-open")
-                    .flex_1()
-                    .min_w_0()
-                    .child(glyph("M3 9v6M7 5v14M11 2v20M15 7v10M19 5v14M23 10v4", false)
-                        .size(px(19.)).text_color(rgb(ink)))
-                    .child(div().relative().truncate().child("Music Assistant"))
-                    .on_click(cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx))),
-            )
-            .child(
-                utility("music-services-import")
+        let link =
+            |id: &'static str, symbol: gpui::Svg, title: &'static str, hint: &'static str| {
+                div()
+                    .id(id)
+                    .flex()
                     .flex_none()
-                    .child(glyph("M12 3v18M3 12h18", false).size(px(17.)).text_color(rgb(ink)))
-                    .child(div().relative().child(if width < 340. {
-                        "Import"
-                    } else if attached::available() && width > 460. {
-                        "Apple Music & imports"
-                    } else {
-                        "Import playlist"
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_music_services(cx))),
+                    .items_center()
+                    .gap_3()
+                    .min_h(px(if hint.is_empty() { 49. } else { 66. }))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 24)))
+                    .child(symbol.size(px(24.)).flex_none().text_color(rgb(PERIWINKLE)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(rgba((ink << 8) | 32))
+                            .py_2()
+                            .min_h(px(if hint.is_empty() { 49. } else { 66. }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(div().text_size(px(18.)).child(title))
+                                    .when(!hint.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgba((ink << 8) | 186))
+                                                .child(hint),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                glyph("M9 5l7 7-7 7", false)
+                                    .flex_none()
+                                    .size(px(16.))
+                                    .text_color(rgba((ink << 8) | 138)),
+                            ),
+                    )
+            };
+        let services = || {
+            link(
+                "music-services-import",
+                glyph("M12 2v13m-5-5 5 5 5-5M4 15v5h16v-5", false),
+                "Import Music",
+                "",
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.transfer_music(cx)))
+        };
+        let mut panel = div().flex().flex_col().flex_none().gap_2();
+        if self.music_page != Page::Library {
+            panel = panel.child(
+                div().flex().child(
+                    self.button("music-library", "‹ Library", ink)
+                        .on_click(cx.listener(|this, _, _, cx| this.music_home(cx))),
+                ),
             );
-        let mut panel = div().flex().flex_col().gap_2().child(
-            div().flex().gap_2()
-                .when(width < 720., |d| d.flex_col())
-                .child(self.library_modes(ink, cx))
-                .child(services.when(width >= 720., |d| d.flex_1().min_w(px(370.)))),
-        );
-        if library {
-            let mut tabs = div()
-                .flex()
-                .flex_col()
-                .p_1()
-                .gap_1()
-                .relative()
-                .rounded(px(18.))
-                .when(self.preferences.glass, |d| d.child(material::navigation(18., ink)))
-                .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 13)));
-            for group in Lane::ALL.chunks(columns) {
-                let mut row = div().flex().gap_1();
-                for &lane in group {
-                    let active = self.music_lane == lane;
-                    let label = if lane == Lane::Recent {
-                        "Recent"
-                    } else {
-                        lane.name()
-                    };
-                    row =
-                        row.child(
-                            div()
-                                .id(("music-lane", lane as usize))
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .h(px(44.))
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(14.))
-                                .cursor_pointer()
-                                .text_size(px(if width < 390. { 13. } else { 14. }))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .relative()
-                                .when(active, |d| d.bg(rgba((PERIWINKLE << 8) | 86))
-                                    .child(material::rim(14., ink, true)))
-                                .when(!active, |d| d.hover(|d| d.bg(rgba((ink << 8) | 19))))
-                                .when(width / (columns as f32) > 111., |d| {
-                                    d.child(icon(lane).size(px(18.)).text_color(rgb(ink)))
-                                })
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.switch_music(Some(lane), cx)
-                                })),
-                        );
+        }
+        if self.music_page == Page::Library && !self.searching && self.query.is_empty() {
+            let mut links = div().flex().flex_col();
+            let lanes = [
+                ("music-playlists", Lane::Playlists),
+                ("music-artists", Lane::Artists),
+                ("music-albums", Lane::Albums),
+                ("music-songs", Lane::Songs),
+                ("music-favorites", Lane::Favorites),
+                ("music-recent", Lane::Recent),
+            ];
+            for group in lanes.chunks(if width >= 700. { 3 } else { 1 }) {
+                let mut row = div().flex().gap_4();
+                for &(id, lane) in group {
+                    row = row.child(div().flex_1().min_w_0().child(
+                        link(id, icon(lane), lane.name(), "").on_click(
+                            cx.listener(move |this, _, _, cx| this.switch_music(Some(lane), cx)),
+                        ),
+                    ));
                 }
-                tabs = tabs.child(row);
+                links = links.child(row);
             }
-            panel = panel.child(tabs);
+            let utility = |id, label| self.button(id, label, ink).flex_1().min_w_0();
+            panel = panel.child(links.child(services())).child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        utility("music-explore", "Discover")
+                            .on_click(cx.listener(|this, _, _, cx| this.switch_music(None, cx))),
+                    )
+                    .child(utility("music-radio", "Radio").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.browse(Shelf::Radio);
+                            this.changed(cx);
+                        },
+                    )))
+                    .child(
+                        utility("music-assistant-open", "Speakers").on_click(
+                            cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx)),
+                        ),
+                    ),
+            );
+        } else if self.music_page == Page::Transfer {
+            let mut sources = div().flex().flex_col().gap_1();
+            #[cfg(target_family = "wasm")]
+            {
+                sources = sources.child(
+                    link(
+                        "music-spotify",
+                        nav_icon(Shelf::Music),
+                        "Spotify",
+                        "Your playlists and Liked Songs",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_music_services(music_services::Source::Spotify, cx)
+                    })),
+                );
+            }
+            sources = sources
+                .child(
+                    link(
+                        "music-assistant-open",
+                        glyph("M3 9v6M7 5v14M11 2v20M15 7v10M19 5v14M23 10v4", false),
+                        "Music Assistant",
+                        "Connect your server for Apple Music, TIDAL, Deezer and more",
+                    )
+                    .on_click(cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx))),
+                )
+                .child(
+                    link(
+                        "music-file",
+                        glyph("M5 2h9l5 5v15H5ZM14 2v6h5M9 13h6M9 17h6", false),
+                        "Playlist file",
+                        "Choose a saved playlist or library export",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_music_services(music_services::Source::File, cx)
+                    })),
+                );
+            panel = panel.child(sources);
+        } else if self.music_page == Page::Collection && self.music_lane == Lane::Playlists {
+            panel = panel.child(services());
         }
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
         if !self.music_import.choices.is_empty() {

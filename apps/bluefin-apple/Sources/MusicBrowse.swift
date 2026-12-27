@@ -1,13 +1,26 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 enum MusicDestination: String, CaseIterable, Identifiable {
     case listen = "Listen", discover = "Discover", library = "Library", search = "Search"
     var id: String { rawValue }
 
+    var symbol: String {
+        switch self {
+        case .listen: return "house"
+        case .discover: return "square.grid.2x2"
+        case .library: return "music.note.list"
+        case .search: return "magnifyingglass"
+        }
+    }
+
     static let initial: Self = .listen
 }
 
 struct MusicHubView: View {
+    static let tabBarHeight = 52
     @Environment(\.bluefinConnect) private var connect
     @Environment(\.bluefinCategoryIsActive) private var active
     @EnvironmentObject private var store: LibraryStore
@@ -20,23 +33,26 @@ struct MusicHubView: View {
     #endif
     var openSearch: (() -> Void)? = nil
     var openSettings: (() -> Void)? = nil
+    var bottomAccessoryHeight: CGFloat
 
-    init(openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false) {
+    init(openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false, startInServices: Bool = false, bottomAccessoryHeight: CGFloat = 0) {
         self.openSearch = openSearch
         self.openSettings = openSettings
+        self.bottomAccessoryHeight = max(0, bottomAccessoryHeight)
         _destination = State(initialValue: startInLibrary ? .library : .initial)
+        _showingServices = State(initialValue: startInServices)
     }
 
     var body: some View {
         pageContent
-        .modifier(MusicSearchPull(enabled: !searching, reveal: { searching = true }))
+        .modifier(MusicSearchPull(enabled: !searching && !showingServices, reveal: { searching = true }))
         .safeAreaInset(edge: .top, spacing: 0) {
             #if os(tvOS)
             HStack(spacing: BluefinTVLayout.controlSpacing) {
                 musicSectionPicker
                 Spacer()
-                Button { showingServices = true } label: {
-                    Label("Music services", systemImage: "person.crop.circle")
+                Button { showingServices.toggle() } label: {
+                    Label(showingServices ? "Back to Music" : "Music services", systemImage: showingServices ? "chevron.left" : "person.crop.circle")
                 }
                 .bluefinActionStyle()
                 .accessibilityIdentifier("musicServices")
@@ -47,7 +63,9 @@ struct MusicHubView: View {
             .focusSection()
             #else
             VStack(spacing: 8) {
+                #if !os(iOS)
                 musicSectionPicker
+                #endif
                 #if os(iOS)
                 if searching {
                     HStack(spacing: 10) {
@@ -73,15 +91,29 @@ struct MusicHubView: View {
             .background(BluefinStyle.background)
             #endif
         }
-        #if !os(tvOS)
+        #if os(iOS)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                // The host overlays the actual player in this reserved space.
+                // Keep the native tabs at the bottom, beneath that player.
+                Color.clear.frame(height: bottomAccessoryHeight).allowsHitTesting(false)
+                MusicSectionBar(selection: Binding(get: { destination }, set: select))
+                    .frame(height: CGFloat(Self.tabBarHeight))
+                    .background(.regularMaterial)
+                    .overlay(alignment: .top) { Divider() }
+                    .accessibilityIdentifier("musicSource")
+            }
+        }
+        .navigationTitle(showingServices ? "Music Services" : destination.rawValue)
+        #elseif !os(tvOS)
         .navigationTitle("Music")
         #endif
-        .modifier(MusicNavigationTitle(large: false))
+        .modifier(MusicNavigationTitle(large: true))
         #if !os(tvOS)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button { showingServices = true } label: {
-                    Label("Music services", systemImage: "person.crop.circle")
+                Button { showingServices.toggle() } label: {
+                    Label(showingServices ? "Back to Music" : "Music services", systemImage: showingServices ? "chevron.left" : "person.crop.circle")
                 }.accessibilityIdentifier("musicServices")
             }
             if connect != nil || openSearch != nil || openSettings != nil {
@@ -102,9 +134,6 @@ struct MusicHubView: View {
             }
         }
         #endif
-        .sheet(isPresented: $showingServices) {
-            BluefinNavigation { MusicServicesView() }
-        }
         .onChange(of: active) { if !$0 { showingServices = false } }
         .onChange(of: store.accountContext) { _ in
             query = ""
@@ -149,22 +178,34 @@ struct MusicHubView: View {
     }
 
     @ViewBuilder private var content: some View {
-        switch destination {
-        case .listen:
-            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                MusicHomeView(showLibrary: { select(.library) },
-                              showSearch: { select(.search) })
-                    .id(store.accountContext)
-            } else {
-                MusicSearchView(query: query)
+        if showingServices {
+            MusicServicesView()
+        } else {
+            switch destination {
+            case .listen:
+                if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    MusicHomeView(showLibrary: { select(.library) },
+                                  showSearch: { select(.search) })
+                        .id(store.accountContext)
+                } else {
+                    MusicSearchView(query: query)
+                }
+            case .discover: AppleMusicView(preferredSource: .catalog, hubQuery: query)
+            case .library:
+                #if os(iOS)
+                if query.isEmpty { UnifiedMusicLibraryHomeView() }
+                else { UnifiedMusicLibraryView(query: $query) }
+                #else
+                UnifiedMusicLibraryView(query: $query)
+                #endif
+            case .search: MusicSearchView(query: query)
             }
-        case .discover: AppleMusicView(preferredSource: .catalog, hubQuery: query)
-        case .library: UnifiedMusicLibraryView(query: $query)
-        case .search: MusicSearchView(query: query)
         }
     }
 
+
     private func select(_ selection: MusicDestination) {
+        showingServices = false
         if destination != selection { query = "" }
         destination = selection
         searching = selection == .search
@@ -181,6 +222,43 @@ struct MusicHubView: View {
     }
     #endif
 }
+
+#if os(iOS)
+/// A native tab bar keeps familiar Music navigation, selection semantics and
+/// accessibility behavior while the existing navigation stack owns playback.
+private struct MusicSectionBar: UIViewRepresentable {
+    @Binding var selection: MusicDestination
+
+    func makeUIView(context: Context) -> UITabBar {
+        let bar = UITabBar()
+        bar.items = MusicDestination.allCases.enumerated().map { index, destination in
+            let item = UITabBarItem(title: destination.rawValue, image: UIImage(systemName: destination.symbol), tag: index)
+            item.accessibilityIdentifier = "musicTab_" + destination.id
+            return item
+        }
+        bar.delegate = context.coordinator
+        bar.tintColor = UIColor(BluefinStyle.accent)
+        return bar
+    }
+
+    func updateUIView(_ bar: UITabBar, context: Context) {
+        context.coordinator.selection = $selection
+        let index = MusicDestination.allCases.firstIndex(of: selection) ?? 0
+        bar.selectedItem = bar.items?[index]
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    final class Coordinator: NSObject, UITabBarDelegate {
+        var selection: Binding<MusicDestination>
+        init(selection: Binding<MusicDestination>) { self.selection = selection }
+        func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+            guard MusicDestination.allCases.indices.contains(item.tag) else { return }
+            selection.wrappedValue = MusicDestination.allCases[item.tag]
+        }
+    }
+}
+#endif
 
 private struct MusicSearchPull: ViewModifier {
     let enabled: Bool

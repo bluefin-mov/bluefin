@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
-/// One compact entry point. Provider lists are revealed only when adding a connection.
+/// Official account connections come first; imported files remain a fallback.
 struct MusicServicesView: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.scenePhase) private var scenePhase
@@ -17,22 +17,24 @@ struct MusicServicesView: View {
 
     var body: some View {
         List {
-            Section("Your music") {
-                NavigationLink(destination: AppleMusicView()) {
-                    MusicServiceLabel(title: "Apple Music", subtitle: model.appleConnected ? "Library and playback" : "Connect your library", symbol: "music.note")
+            Section {
+                NavigationLink(destination: AppleMusicView(preferredSource: .library)) {
+                    MusicServiceLabel(title: "Apple Music", subtitle: model.appleConnected ? "Connected · Library and playback" : "Songs, albums, artists and playlists", symbol: "music.note")
                 }
-                if model.spotify.connected || model.spotify.authorizationURL != nil {
-                    NavigationLink(destination: SpotifyServiceView(model: model)) {
-                        MusicServiceLabel(title: "Spotify", subtitle: model.spotify.connected ? model.spotify.displayName : "Finish connecting", symbol: "person.crop.circle")
-                    }
+                .accessibilityIdentifier("musicServicesAppleMusic")
+                if !model.appleConnected {
+                    Button(model.appleConnecting ? "Connecting Apple Music…" : "Connect Apple Music") { model.connectApple() }
+                        .disabled(model.busy || model.appleConnecting || store.preview || store.signingOut)
+                        .accessibilityIdentifier("musicServicesConnectApple")
                 }
-                Button { addingService = true } label: { Label("Add music service", systemImage: "plus.circle") }
+                NavigationLink(destination: SpotifyServiceView(model: model)) {
+                    MusicServiceLabel(title: "Spotify", subtitle: model.spotify.connected ? "Connected · " + model.spotify.displayName : model.spotify.authorizationURL != nil ? "Finish signing in" : "Import your playlists and Liked Songs", symbol: "music.note.list")
+                }
+                .accessibilityIdentifier("musicServicesSpotify")
+                Button { addingService = true } label: { Label("Other music services", systemImage: "plus.circle") }
                     .accessibilityIdentifier("musicServicesAdd")
-                #if !os(tvOS)
-                Button { importing = true } label: { Label("Import playlist file", systemImage: "square.and.arrow.down") }
-                    .disabled(model.busy)
-                    .accessibilityIdentifier("musicServicesImport")
-                #endif
+            } header: { Text("Connect your music") } footer: {
+                Text("Sign in to a service first. Apple Music appears in your unified library. Spotify imports create an Apple Music playlist after you review the matches; Spotify playback stays in Spotify.")
             }
             Section("Your libraries") {
                 NavigationLink(destination: MusicAssistantHostView()) {
@@ -51,6 +53,20 @@ struct MusicServicesView: View {
                     }
                 }
             }
+            #if !os(tvOS)
+            Section {
+                Button { importing = true } label: { Label("Import playlist file", systemImage: "square.and.arrow.down") }
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("musicServicesImport")
+                if store.signedIn, !store.preview {
+                    NavigationLink(destination: PersonalMusicLists().id(store.accountContext)) {
+                        Label("Personal library playlists", systemImage: "music.note.list")
+                    }
+                }
+            } header: { Text("From a file") } footer: {
+                Text("If your service cannot connect, choose a CSV or JSON playlist you already have. Connect Apple Music before reviewing the imported songs.")
+            }
+            #endif
             if !model.records.isEmpty {
                 Section {
                     ForEach(model.records) { record in
@@ -233,7 +249,7 @@ private struct SpotifyServiceView: View {
                 SpotifyAttribution()
                 if model.spotify.connected {
                     Label("Connected as \(model.spotify.displayName)", systemImage: "checkmark.circle")
-                    Text("Choose playlists you own to copy their song references to Apple Music.")
+                    Text("Choose your Liked Songs or a playlist you own. Review the Apple Music matches before copying them into your library.")
                         .foregroundStyle(.secondary)
                     Button("Disconnect Spotify") { disconnecting = true }
                         .disabled(model.busy)

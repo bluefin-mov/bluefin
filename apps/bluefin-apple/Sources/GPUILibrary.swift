@@ -569,7 +569,7 @@ import UIKit
             NotificationCenter.default.post(name: Notification.Name("BluefinOpenMusicLibrary"), object: store)
             #elseif os(tvOS) && BLUEFIN_GPUI_TV
             guard GPUITelevision.shared.present(fullScreen: true, {
-                BluefinNavigation { MusicHubView(startInLibrary: true) }
+                BluefinNavigation { MusicHubView(startInLibrary: true, startInServices: true) }
             }) else { throw CancellationError() }
             #endif
             response = try JSONSerialization.data(withJSONObject: ["opened":true])

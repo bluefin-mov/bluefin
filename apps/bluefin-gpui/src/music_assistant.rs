@@ -9,7 +9,7 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(module = "/music-assistant.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = openMusicAssistant)]
-    async fn picker() -> Result<JsValue, JsValue>;
+    async fn picker(mode: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = closeMusicAssistant)]
     fn dismiss();
 }
@@ -111,8 +111,13 @@ impl Bluefin {
                 .cloned();
             self.music_assistant.owner = Some((self.shelf, owner));
             let revision = self.music_assistant.generation;
+            let mode = if self.shelf == Shelf::Music && self.music_page == music_library::Page::Transfer {
+                "import"
+            } else {
+                "browse"
+            };
             cx.spawn(async move |this, cx| {
-                let reply = picker().await;
+                let reply = picker(mode).await;
                 let _ = this.update(cx, |app, cx| {
                     app.check_music_owner();
                     if app.music_assistant.generation != revision

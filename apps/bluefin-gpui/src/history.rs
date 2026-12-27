@@ -8,6 +8,7 @@ use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 struct Route {
     shelf: Shelf,
     library: bool,
+    music: (music_library::Page, music_library::Lane),
     scope: search::Scope,
     guide: bool,
     folder: Option<String>,
@@ -23,6 +24,7 @@ impl Route {
         Self {
             shelf: app.shelf,
             library: app.all_titles,
+            music: (app.music_page, app.music_lane),
             scope: app.finder.scope,
             guide: app.shelf == Shelf::Guide && app.guide.expanded,
             folder: app.parent.as_ref().map(|t| t.id.clone()),
@@ -228,6 +230,16 @@ impl Bluefin {
             self.source.clear();
             self.category.clear();
             self.reset_scroll();
+        }
+        if self.shelf == Shelf::Music && (self.music_page, self.music_lane) != target.music {
+            (self.music_page, self.music_lane) = target.music;
+            self.query.clear();
+            self.text_selection = 0..0;
+            self.marked = None;
+            self.searching = false;
+            self.selected = 0;
+            self.source.clear();
+            self.category.clear();
         }
         self.all_titles = target.library;
         self.finder.scope = target.scope;

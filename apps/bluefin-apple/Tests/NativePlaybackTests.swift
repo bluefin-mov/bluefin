@@ -363,6 +363,149 @@ import CryptoKit
         XCTAssertEqual(result.map(\.PlaylistItemId), ["first", "second"])
     }
 
+    func testMusicCategoryNetworkPagesPreserveLargeCatalogTotalsAndTailItems() async throws {
+        let server = try NativePlaybackHTTP(files: files)
+        let totals = ["Audio": 17_568, "MusicAlbum": 8_691, "MusicArtist": 5_502]
+        server.intercept = { request, respond in
+            guard let components = URLComponents(string: "http://localhost" + request.path),
+                  ["/Users/native-user/Items", "/Artists"].contains(components.path) else { return false }
+            func value(_ name: String) -> String? {
+                components.queryItems?.first { $0.name.lowercased() == name.lowercased() }?.value
+            }
+            let type = components.path == "/Artists" ? "MusicArtist" : value("includeItemTypes") ?? ""
+            guard let total = totals[type], let start = Int(value("startIndex") ?? ""),
+                  let limit = Int(value("limit") ?? "") else { return false }
+            let end = min(total, start + limit)
+            let rows = (start..<end).map { ["Id": "\(type)-\($0)", "Name": "Fixture \($0)", "Type": type] }
+            guard let data = try? JSONSerialization.data(withJSONObject: ["Items": rows, "TotalRecordCount": total]) else { return false }
+            respond(.init(bytes: data))
+            return true
+        }
+        try await server.start()
+        let store = LibraryStore(loadSession: { nil })
+        var account = try XCTUnwrap(session)
+        account.server = server.origin
+        store.session = account
+        do {
+            for (category, total) in [(UnifiedMusicSection.songs, 17_568), (.albums, 8_691), (.artists, 5_502)] {
+                let first = try await store.musicItems(type: category.mediaType, start: 0)
+                XCTAssertEqual(first.Items.count, 60)
+                XCTAssertEqual(first.TotalRecordCount, total)
+                let tailStart = (total / 60) * 60
+                let tail = try await store.musicItems(type: category.mediaType, start: tailStart)
+                XCTAssertEqual(tail.TotalRecordCount, total)
+                XCTAssertEqual(tail.Items.count, total - tailStart)
+                XCTAssertEqual(tail.Items.last?.Id, "\(category.mediaType)-\(total - 1)")
+            }
+            let requests = await server.requests()
+            XCTAssertEqual(requests.count, 6, "Browsing must fetch only requested pages, without an index scan or playback")
+            XCTAssertFalse(requests.contains { $0.path.contains("/PlaybackInfo") || $0.path.hasPrefix("/Audio/") })
+        } catch {
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+    }
+
+    func testFailedNetworkAudioRequestsFreshPlaybackWhenRetried() async throws {
+        let server = try NativePlaybackHTTP(files: files)
+        server.publicPaths = ["/missing-audio.m4a"]
+        try await server.start()
+        let url = try XCTUnwrap(URL(string: server.origin + "/missing-audio.m4a"))
+        let playback = try PlaybackController(item: MediaItem(Id: "unavailable", Name: "Unavailable fixture", Type: "Audio"),
+                                              url: url, plan: nil, session: nil)
+        let retried = expectation(description: "Failed audio requests a fresh preparation")
+        playback.onReplay = { retried.fulfill() }
+        playback.resume()
+        do {
+            let deadline = ProcessInfo.processInfo.systemUptime + 10
+            while playback.failure == nil && ProcessInfo.processInfo.systemUptime < deadline {
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertNotNil(playback.failure, "The loopback missing asset must fail in AVPlayer")
+            XCTAssertTrue(playback.player.currentItem == nil || playback.player.currentItem?.status == .failed,
+                          "AVQueuePlayer may eject the failed item before error presentation")
+            playback.resume()
+            await fulfillment(of: [retried], timeout: 2)
+            try await playback.stop().value
+        } catch {
+            try? await playback.stop().value
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+    }
+
+    func testGPUIMusicBrowsePlaysNetworkAudioAndKeepsWorkingWhenMinimized() async throws {
+        let server = try NativePlaybackHTTP(files: files)
+        let songs = try JSONSerialization.data(withJSONObject: ["Items": [
+            ["Id": "audio", "Name": "Original loopback tone", "Type": "Audio",
+             "MediaType": "Audio", "Artists": ["Synthetic fixture"], "RunTimeTicks": 40_000_000]
+        ], "TotalRecordCount": 1])
+        server.intercept = { request, respond in
+            let path = request.path.components(separatedBy: "?")[0]
+            guard path == "/Users/native-user/Items" else { return false }
+            respond(.init(bytes: songs))
+            return true
+        }
+        try await server.start()
+        let store = LibraryStore(loadSession: { nil })
+        var account = try XCTUnwrap(session)
+        account.server = server.origin
+        store.session = account
+        let queueKey = "bluefin.queue." + SHA256.hash(data: Data((account.server + "\u{0}" + account.userId).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let previousSavedQueue = UserDefaults.standard.data(forKey: queueKey)
+        defer {
+            if let previousSavedQueue { UserDefaults.standard.set(previousSavedQueue, forKey: queueKey) }
+            else { UserDefaults.standard.removeObject(forKey: queueKey) }
+        }
+        let library = GPUILibrary(store)
+        defer { library.close() }
+        do {
+            let page = try await library.respond(Data(#"{"op":"page","shelf":"Music","start":0,"query":"music:Songs|"}"#.utf8))
+            let values = try XCTUnwrap(try JSONSerialization.jsonObject(with: page.data) as? [String: Any])
+            let track = try XCTUnwrap((values["items"] as? [[String: String]])?.first)
+            XCTAssertEqual(track["kind"], "Audio")
+            XCTAssertEqual(track["source"], "personalLibrary")
+            let beforePlay = await server.requests()
+            XCTAssertFalse(beforePlay.contains { $0.path.contains("/PlaybackInfo") || $0.path.hasPrefix("/Audio/") })
+            let key = try XCTUnwrap(track["key"])
+            let reply = try await library.respond(JSONSerialization.data(withJSONObject: ["op": "play", "key": key]))
+            let result = try XCTUnwrap(try JSONSerialization.jsonObject(with: reply.data) as? [String: Any])
+            XCTAssertEqual(result["playing"] as? Bool, true)
+            let playback = try XCTUnwrap(store.playback, store.error ?? "Music handoff did not create a player")
+            XCTAssertTrue(playback.player is AVQueuePlayer)
+            try await waitForPlayback(playback) { playback.isPlaying && playback.positionSeconds > 0.1 }
+            XCTAssertEqual(store.musicQueue.map(\.Id), ["audio"])
+            store.musicExpanded = false
+            let dock = UIHostingController(rootView: NativeMusicDock(bottom: 84, height: .constant(0)).environmentObject(store))
+            let fitted = dock.sizeThatFits(in: CGSize(width: 320, height: 640))
+            XCTAssertGreaterThan(fitted.height, 84 + 44)
+            XCTAssertLessThanOrEqual(fitted.width, 320.5)
+            XCTAssertTrue(store.playback === playback)
+            playback.toggle()
+            try await waitForPlayback(playback) { !playback.isPlaying && playback.player.rate == 0 }
+            let pausedAt = playback.player.currentTime().seconds
+            try await Task.sleep(nanoseconds: 100_000_000)
+            XCTAssertEqual(playback.player.currentTime().seconds, pausedAt, accuracy: 0.1)
+            playback.toggle()
+            try await waitForPlayback(playback) { playback.isPlaying && playback.player.currentTime().seconds > pausedAt + 0.1 }
+            let requests = await server.requests()
+            XCTAssertTrue(requests.contains { $0.path.hasPrefix("/Items/audio/PlaybackInfo") })
+            XCTAssertTrue(requests.contains { $0.path.hasPrefix("/Audio/audio/") })
+            XCTAssertTrue(requests.contains { $0.path == "/Sessions/Playing" })
+            store.dismissPlayback()
+            try await store.drainRoomPlayback()
+        } catch {
+            store.dismissPlayback()
+            try? await store.drainRoomPlayback()
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+    }
+
     func testGPUIPrivateVideoStartup() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let original = scene.windows.first(where: \.isKeyWindow)

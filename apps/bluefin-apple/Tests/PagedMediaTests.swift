@@ -39,6 +39,43 @@ import XCTest
         XCTAssertLessThanOrEqual(window.cachedItemCount, 300)
     }
 
+    func testFullMusicCatalogsPagePastTenThousandWithoutRetainingTheWholeCatalog() async throws {
+        for (type, total) in [("Audio", 17_568), ("MusicAlbum", 8_691), ("MusicArtist", 5_502)] {
+            let model = PagedMediaModel()
+            var offsets: [Int] = []
+            await model.start(identity: type) { start, limit in
+                offsets.append(start)
+                let end = min(total, start + limit)
+                return .init(Items: (start..<end).map { MediaItem(Id: "\(type)-\($0)", Type: type) },
+                             TotalRecordCount: total)
+            }
+            XCTAssertEqual(offsets, [0], "First display must request only one page")
+            XCTAssertEqual(model.window.nextIndex, 60)
+            XCTAssertEqual(model.window.total, total)
+            while model.window.hasMore {
+                let before = model.window.nextIndex
+                model.appear(before - 1)
+                model.disappear(before - 1)
+                try await waitUntil { model.window.nextIndex > before }
+                XCTAssertLessThanOrEqual(model.window.cachedPageCount, 5)
+                XCTAssertLessThanOrEqual(model.window.cachedItemCount, 300)
+            }
+            XCTAssertEqual(model.window.nextIndex, total)
+            XCTAssertEqual(model.window.pages.reduce(0) { $0 + $1.count }, total)
+            XCTAssertEqual(offsets, Array(stride(from: 0, to: total, by: 60)))
+            let tail = total - 1
+            model.appear(tail)
+            try await waitUntil { model.window.item(at: tail) != nil }
+            XCTAssertEqual(model.window.item(at: tail)?.Id, "\(type)-\(tail)")
+            model.disappear(tail)
+            model.appear(0)
+            try await waitUntil { model.window.item(at: 0) != nil }
+            XCTAssertEqual(model.window.item(at: 0)?.Id, "\(type)-0")
+            XCTAssertLessThanOrEqual(model.window.cachedItemCount, 300)
+            model.cancel()
+        }
+    }
+
     func testDistinctPlaylistEntriesKeepRepeatedSongs() {
         var first = MediaItem(Id: "same-song")
         first.PlaylistItemId = "entry-one"

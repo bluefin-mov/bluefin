@@ -414,6 +414,11 @@ impl Bluefin {
         self.in_menu = false;
         self.menu_slot = None;
         match entry {
+            // Preserve the previous page and scroll position underneath the
+            // native Music tab. A portable decoder still owns its own dock.
+            #[cfg(target_family = "wasm")]
+            Entry::Page(Shelf::Music) if self.player.is_none() && !self.music.docked()
+                && super::attached::open_music_library() => {}
             Entry::Page(page) => self.browse(page),
             Entry::Connect => self.open_instance(),
         }

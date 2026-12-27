@@ -442,6 +442,7 @@ impl Bluefin {
             } else {
                 self.music_assistant = State::default();
                 self.browse(Shelf::Music);
+                self.music_page = music_library::Page::Collection;
                 self.music_lane = music_library::Lane::Playlists;
                 self.in_menu = false;
                 self.import_music_playlist(raw, cx);

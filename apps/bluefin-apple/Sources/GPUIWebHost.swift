@@ -10,6 +10,7 @@ struct GPUIHost: View {
     var primary = false
     @State private var showingSettings = false
     @State private var showingMusic = false
+    @State private var startAtMusicServices = false
     @State private var dockHeight = 0
     @State private var dockBottom = NativeMusicDock.defaultBottom
     @State private var showingAssistant = false
@@ -45,7 +46,10 @@ struct GPUIHost: View {
                 Button("Try Again") { failed = false }.buttonStyle(.borderedProminent)
                 Spacer()
             } else {
-                GPUIWebView(dockHeight: dockHeight, onDockPlacement: { dockBottom = $0 }, active: scenePhase == .active && !showingRemote && !showingConnect && !showingSettings && !showingMusic && !showingAssistant && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
+                GPUIWebView(dockHeight: dockHeight, onMusicLibrary: {
+                    startAtMusicServices = false
+                    showingMusic = true
+                }, onDockPlacement: { dockBottom = $0 }, active: scenePhase == .active && !showingRemote && !showingConnect && !showingSettings && !showingMusic && !showingAssistant && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
                             onYouTube: { youtube = Destination(url:$0) },
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
@@ -62,6 +66,7 @@ struct GPUIHost: View {
             Color(red: 238.0 / 255, green: 243.0 / 255, blue: 250.0 / 255)).ignoresSafeArea())
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("BluefinOpenMusicLibrary"))) { message in
             guard let owner = message.object as? LibraryStore, owner === store, scenePhase == .active else { return }
+            startAtMusicServices = true
             showingMusic = true
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("BluefinOpenMusicAssistant"))) { message in
@@ -90,15 +95,14 @@ struct GPUIHost: View {
         .overlay {
             if showingMusic {
                 BluefinNavigation {
-                    MusicHubView(startInLibrary: true)
+                    MusicHubView(openSettings: { showingSettings = true }, startInLibrary: true,
+                                 startInServices: startAtMusicServices, bottomAccessoryHeight: CGFloat(dockHeight))
+                        .environment(\.bluefinConnect, { showingConnect = true })
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button("Done") { showingMusic = false }
                             }
                         }
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    Color.clear.frame(height: CGFloat(dockHeight)).allowsHitTesting(false)
                 }
                 .background(BluefinStyle.background.ignoresSafeArea())
                 .tint(BluefinStyle.accent)
@@ -106,7 +110,7 @@ struct GPUIHost: View {
         }
         .overlay(alignment: .bottom) {
             if primary {
-                NativeMusicDock(bottom: showingMusic ? 0 : dockBottom, height: $dockHeight)
+                NativeMusicDock(bottom: showingMusic ? MusicHubView.tabBarHeight : dockBottom, height: $dockHeight)
             }
         }
         .sheet(isPresented: $showingSettings) {
@@ -169,6 +173,7 @@ struct NativeMusicDock: View {
 
 private struct GPUIWebView: UIViewRepresentable {
     let dockHeight: Int
+    let onMusicLibrary: () -> Void
     let onDockPlacement: (Int) -> Void
     let active: Bool
     let store: LibraryStore
@@ -180,7 +185,7 @@ private struct GPUIWebView: UIViewRepresentable {
     let onRemote: () -> Void
 
     func makeCoordinator() -> GPUIWebSession {
-        GPUIWebSession(onFailure: onFailure, onPublisher: onPublisher, onConnect: onConnect, library: GPUILibrary(store), onYouTube: onYouTube, onNative: onNative, onRemote: onRemote, onDockPlacement: onDockPlacement)
+        GPUIWebSession(onFailure: onFailure, onPublisher: onPublisher, onConnect: onConnect, library: GPUILibrary(store), onYouTube: onYouTube, onNative: onNative, onRemote: onRemote, onMusicLibrary: onMusicLibrary, onDockPlacement: onDockPlacement)
     }
 
     func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
@@ -292,6 +297,7 @@ private struct GPUIWebView: UIViewRepresentable {
     private let onRemote: () -> Void
     private let onConnect: () -> Void
     private let library: GPUILibrary?
+    private let onMusicLibrary: () -> Void
     private let onDockPlacement: (Int) -> Void
     private var dockHeight = 0
 
@@ -313,7 +319,8 @@ private struct GPUIWebView: UIViewRepresentable {
     init(onFailure: @escaping () -> Void, onPublisher: @escaping (URL) -> Void,
          onConnect: @escaping () -> Void, library: GPUILibrary? = nil,
          onYouTube: @escaping (URL) -> Void = { _ in }, onNative: @escaping () -> Void = {},
-         onRemote: @escaping () -> Void = {}, onDockPlacement: @escaping (Int) -> Void = { _ in }) {
+         onRemote: @escaping () -> Void = {}, onMusicLibrary: @escaping () -> Void = {}, onDockPlacement: @escaping (Int) -> Void = { _ in }) {
+        self.onMusicLibrary = onMusicLibrary
         self.onDockPlacement = onDockPlacement
         self.onRemote = onRemote
         self.onNative = onNative
@@ -429,6 +436,10 @@ private struct GPUIWebView: UIViewRepresentable {
             controller.addUserScript(WKUserScript(source: Self.preferenceScript(.standard),
                                                   injectionTime: .atDocumentStart, forMainFrameOnly: true))
             let endpoints = """
+            window.addEventListener('bluefin-music-library', event => {
+                event.preventDefault()
+                window.webkit.messageHandlers.bluefinPage.postMessage('{"op":"musicLibrary"}').catch(() => {})
+            })
             window.addEventListener('bluefin-dock-placement', () => {
                 const bottom = window.__bluefinNativeDockBottom
                 if (Number.isInteger(bottom)) window.webkit.messageHandlers.bluefinDock.postMessage(bottom)
@@ -541,7 +552,11 @@ private struct GPUIWebView: UIViewRepresentable {
                     }
                 }
                 let value: String
-                if operation == "native" {
+                if operation == "musicLibrary" {
+                    guard input.count == 1 else { throw CancellationError() }
+                    self.onMusicLibrary()
+                    value = "{}"
+                } else if operation == "native" {
                     self.onNative()
                     value = "{}"
                 } else if operation == "preference" {

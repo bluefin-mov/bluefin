@@ -112,6 +112,7 @@ def verify_source(archive, expected):
     required.update(CLIENT + "/" + s for s in (
         "Cargo.lock", "Cargo.toml", "build-web.sh", "src/lib.rs", "site/source.py",
         "site/package.mjs", "site/index.html", "site/availability.mjs",
+        "site/music-auth.html", "site/music-auth.js", "music-panel.js",
         "desktop/launcher.rs", "desktop/package.py", "GAMES.md",
     ))
     required.update(CLIENT + "/site/legal/" + s for s in POLICIES)
@@ -231,6 +232,11 @@ def verify_package(site, extra=()):
         require((assets / name).read_bytes() == file.read_bytes(), f"Unexpected vendor file {name}")
     for name in POLICIES:
         require((site / name).read_bytes() == (APP / "site/legal" / name).read_bytes(), f"Stale {name}")
+    for name in ("music-auth.html", "music-auth.js"):
+        require((site / name).read_bytes() == (APP / "site" / name).read_bytes(), f"Stale OAuth callback {name}")
+    callback_headers = (site / "_headers").read_text()
+    for route in ("/music-auth", "/music-auth.html", "/music-auth.js"):
+        require(route + "\n  ! Cache-Control\n  Cache-Control: no-store" in callback_headers, f"Cacheable OAuth callback {route}")
     count = verify_source(site / source.lstrip("/"), extra)
     wasm = (assets / "bluefin.wasm.bin").read_bytes()
     page = (APP / "remote.html").read_text().replace(

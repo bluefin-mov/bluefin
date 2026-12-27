@@ -347,6 +347,25 @@ import WebKit
 #if os(iOS)
 extension GPUIWebHostTests {
     #if DEBUG
+    func testBundledMusicOpensNativeLibraryOnceWithoutImport() async throws {
+        try XCTSkipUnless(GPUIWebSession.isBundled, "Stage GPUI before integration testing")
+        let store = LibraryStore(loadSession: { nil }, clearSession: {})
+        store.preview = true
+        var opened = 0
+        let host = GPUIWebSession(onFailure: { XCTFail("GPUI startup failed") },
+                                  onPublisher: { _ in XCTFail("Unexpected navigation") },
+                                  onConnect: { XCTFail("Unexpected pairing") },
+                                  library: GPUILibrary(store), onMusicLibrary: { opened += 1 })
+        try await withBundledApp(host) { view in
+            let handled = try await view.evaluateJavaScript("""
+                !window.dispatchEvent(new Event('bluefin-music-library', {cancelable: true}))
+                """)
+            XCTAssertEqual(handled as? Bool, true)
+            for _ in 0..<40 where opened == 0 { try await Task.sleep(nanoseconds: 50_000_000) }
+            XCTAssertEqual(opened, 1)
+        }
+    }
+
     func testBundledAppRequestsHostLibraryAndDoesNotExposeLogin() async throws {
         try XCTSkipUnless(GPUIWebSession.isBundled, "Stage GPUI before integration testing")
         let store = LibraryStore(loadSession:{ nil },clearSession:{})

@@ -398,7 +398,8 @@ struct MusicMiniPlayer: View {
                     }.frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 7))
                     VStack(alignment: .leading, spacing: 3) {
                         Text(playback.item.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                        Text(playback.item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(playback.failure != nil ? "Unable to play. Open player for details." : playback.isBuffering ? "Loading music…" : playback.item.subtitle)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }.contentShape(Rectangle())
@@ -691,7 +692,14 @@ struct MusicPlayer: View {
                 if let failure = rooms.failure { Text(failure).font(.footnote).foregroundStyle(.secondary) }
             }
             #endif
-            if let failure = playback.failure { Text(failure).font(.callout).foregroundStyle(BluefinStyle.text) }
+            if let failure = playback.failure {
+                Text(failure).font(.callout).foregroundStyle(BluefinStyle.text)
+                if playback.onReplay != nil {
+                    Button("Try Again") { playback.resume() }
+                        .disabled(store.startingPlayback)
+                        .accessibilityIdentifier("musicRetryPlayback")
+                }
+            }
             if let failure = playback.reportingFailure { Text(failure).font(.footnote).foregroundStyle(BluefinStyle.secondaryText) }
             #if os(tvOS)
             assistance
