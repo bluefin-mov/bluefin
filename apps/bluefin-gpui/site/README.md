@@ -587,8 +587,11 @@ the compressed player with exactly one Brotli encoding.
 For Workers Static Assets, deploy `scripts/bluefin-edge/player.mjs` as the
 entry module with `site/availability.mjs` under the module name
 `availability.mjs`. Keep the existing `SCORES` binding and bind assets as
-`ASSETS`. Set `run_worker_first` to the single path
-`["/assets/<build-id>/bluefin.wasm.br.bin"]` using the current build ID.
+`ASSETS`. Set `run_worker_first` to
+`["/assets/<build-id>/bluefin.wasm.br.bin", "/remote.html"]` using the current build ID.
+The second route returns the standalone receiver at its exact approved path.
+Check that a GET returns 200 without redirecting and run
+`node tests/remote-static.mjs --live --receiver` on the published build.
 Omit the static Content-Encoding rule for that backing object. The worker
 streams the precompressed bytes with manual encoding. Applying both rules
 can cause a second compression pass. Check that a browser fetch decodes

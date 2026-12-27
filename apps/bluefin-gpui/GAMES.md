@@ -42,7 +42,7 @@ TV, native desktop and public web include 24 games and Game Maker. After loading
 
 ## Controllers and mirroring
 
-All included titles accept directions and Select on the Siri Remote. No included title requires a Bluetooth controller. For the party games, guests use their phones. Pair gamepads in system settings. TV navigation uses UIKit, desktop looks for SDL2 and the browser supports standard mapped gamepads after interaction. Keyboard controls include the arrow keys, Enter or Space, and Escape.
+The Siri Remote works for the regular catalog, including Retro, and for Super-CHIP. On Apple TV, NES, Game Boy and Game Boy Color cartridges require a paired controller, including the sample games. For the party games, guests use their phones. Pair gamepads in system settings. TV navigation uses UIKit, desktop looks for SDL2 and the browser supports standard mapped gamepads after interaction. Keyboard controls include the arrow keys, Enter or Space, and Escape.
 
 Screen mirroring is a device setting. Bluefin does not start AirPlay or receive a cast. On iOS, capture detection covers both mirroring and recording. A short message appears when capture is detected, and Reef Run slows down. Input stays on the device running the game.
 
@@ -69,6 +69,19 @@ A .bluefin-level file is a UTF-8 JSON document up to 4,096 bytes. This example i
 
 For a programmable game on a computer, **My games → Make a CHIP-8 game** opens [Octo](https://johnearnest.github.io/Octo/) in a separate browser. Target classic CHIP-8, select **Save .ch8**, then import the file. Share only games and assets you have the right to distribute.
 
+## Play without installing anything
+
+Open **Games → Emulators**. Pick a system and choose the first game. The system card tells you which controls work on your device. Open Help during play or choose **Menu → How to play**.
+
+| System | First game | What to do |
+| --- | --- | --- |
+| NES | Signal Lane | Press A when the white marker is under the gold bar. Green means a hit. Press Start to retry. |
+| Game Boy and Game Boy Color | Harbor Catch | Move under the gem with Left or Right, then press A. Catch five. Press A to play again. |
+| CHIP-8 | Cave Explorer | Follow the in-game guide. Scroll down on the system page for six more games. |
+| Super-CHIP | Gate Dash | Press 5 to start. Press it again when the square enters the frame. Catch five to win. On the remote, highlight 5 and press Select. |
+
+On a keyboard, X sends A and Enter sends Start for cartridges. Choose **All emulators** to switch systems or **My games** to manage the whole library. **Get Harbor Lights** offers eight more games from Bluefin after you confirm the download.
+
 ## My games
 
 Use **My games → Add game files** or **Add a folder** where offered. Desktop scans nested game and Steam libraries up to 12 levels deep, 200,000 inspected entries and 5,000 games. It skips symbolic links and imports no executables. Select a Steam library or steamapps folder to find manifests. You can also select a mounted NAS share or the output folder of your own library manager. Configure acquisition and verify rights at the source. Bluefin has no built-in archive scraper, indexer or automatic download queue.
@@ -79,7 +92,7 @@ Open **Sources → Game files and sources** or **Games → My games**. Choose **
 
 Use [the source generator](tools/game-source.py) with a folder you have permission to share. See [format, checksum and deduplication rules](src/games/import/SOURCES.md). Sources can serve homebrew programs, supported cartridges and shared mazes. Host the files yourself or use a compatible provider. Bluefin does not grant distribution rights, share your library publicly, or verify a provider’s license.
 
-- Classic CHIP-8 programs use the .ch8 extension, with 2 to 3,584 bytes. The interpreter runs locally, with a hex keypad, 60 Hz timers, a bounded instruction budget, clipped sprites and a visual sound indicator. Unsupported instructions or invalid memory access stop the game. No SCHIP or XO-CHIP extensions or BIOS are included.
+- Classic CHIP-8 programs use the .ch8 extension, with 2 to 3,584 bytes. The interpreter runs locally, with a hex keypad, 60 Hz timers, a bounded instruction budget, clipped sprites and a visual sound indicator. Unsupported instructions or invalid memory access stop the game. Rename a Super-CHIP file to .sc8 or .sch8 to select the separate Super-CHIP interpreter profile. No system BIOS is bundled.
 - Supported iNES files (.nes) can play directly in Bluefin. The core accepts a bounded subset of standard headers for mappers 0, 1, 2, 3, 4, 7, 9, 10, 11, 34, 66, 71, 79, 87, 94, 180 and 206. Board sizes are checked separately. NES 2.0 and submappers are outside this list. Other .nes files can still be opened through the system association on native desktop. Individual titles may need special accessories, timing or hardware.
 - On desktop, choose Steam appmanifest files (.acf) or Steam game shortcuts (.url). Bluefin parses only a numeric application ID for launch. Confirm **Open** to hand off to the Steam client. Steam handles accounts, installation, entitlement and game-specific controls.
 - Bluefin also plays .gb and .gbc cartridges from 32 KiB to 8 MiB with conventional header sizes and supported ROM-only, MBC1, MBC2, MBC3 and MBC5 variants. Session progress ends when you replace the suspended console or close Bluefin. Use an external emulator for battery saves.
@@ -115,6 +128,10 @@ Bluefin uses [TetaNES core 1.0.0](https://docs.rs/tetanes-core/1.0.0/tetanes_cor
 Handheld support uses [vibe-emu-core 0.1.0](https://github.com/vulcandth/vibeEmu/tree/bfc97d9c36a8dff017ac1f71a12100d0c59c312f/crates/vibe-emu-core) without its filesystem state store. [MIT](src/games/VIBE-LICENSE-MIT) and [SameBoy Expat](src/games/SAMEBOY-LICENSE) notices are included in the pause screen. Bluefin passes only cartridge bytes and uses no external boot firmware.
 
 ## Distribution and source
+
+The license for a core does not grant rights to its games, firmware or artwork. The system list is limited to working players with the notices described here. External desktop associations point to applications chosen by the user. The application never installs or downloads a native core from a game manifest.
+
+For additional systems, review the exact distribution and store terms for each candidate. [mGBA](https://github.com/mgba-emu/mgba/blob/master/LICENSE) uses MPL 2.0. [Mesen](https://github.com/SourMesen/Mesen2) and [jgenesis](https://github.com/jsgroth/jgenesis/blob/master/LICENSE) use GPL terms. [Snes9x](https://github.com/snes9xgit/snes9x/blob/master/LICENSE) includes noncommercial restrictions. [Libretro lists different terms per core](https://docs.libretro.com/development/licenses/). None of those projects is shipped as a Bluefin core. Apple distribution also requires review under [App Review Guideline 4.7](https://developer.apple.com/app-store/review/guidelines/#mini-apps-mini-games-streaming-games-chatbots-plug-ins-and-game-emulators).
 
 The original Bluefin games use in-house rules, prompts and generated graphics. Chess uses the MIT-licensed [cozy-chess 0.3.4](https://github.com/analog-hors/cozy-chess) rules engine. The [MIT notice](src/games/table/COZY-CHESS-LICENSE-MIT) is also available in its pause screen. The NES player uses the separately credited MIT core above.
 
