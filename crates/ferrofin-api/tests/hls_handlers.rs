@@ -32,6 +32,135 @@ use rstest::rstest;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod playback_users {
+    use async_trait::async_trait;
+    use ferrofin_db::entities::users::UserEntity;
+    use ferrofin_model::configuration::UserConfiguration;
+    use ferrofin_model::dto::{NameIdPair, UserDto};
+    use ferrofin_model::users::UserPolicy;
+    use ferrofin_traits::error::ServiceError;
+    use ferrofin_traits::library::UserManager;
+    use uuid::Uuid;
+    // Signed-in HLS fixtures must specify both the request policy and the
+    // current account policy. The generic route-only FakeUsers denies playback.
+    pub(super) struct HlsUsers(pub(super) bool);
+    #[async_trait]
+    impl UserManager for HlsUsers {
+        async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn initialize(&self) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn get_user_by_id(&self, _id: Uuid) -> Result<Option<UserEntity>, ServiceError> {
+            // Benign default: no user. Callers that reload a user for enrichment
+            // (e.g. the auth-result User DTO) fall back gracefully on `None`.
+            Ok(None)
+        }
+        async fn get_first_user(&self) -> Result<Option<UserEntity>, ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn get_user_by_name(&self, _name: &str) -> Result<Option<UserEntity>, ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn rename_user(
+            &self,
+            _user_id: Uuid,
+            _old_name: &str,
+            _new_name: &str,
+        ) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn update_user(&self, _user: &UserEntity) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn create_user(&self, _name: &str) -> Result<UserEntity, ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn delete_user(&self, _user_id: Uuid) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn reset_password(&self, _user_id: Uuid) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn change_password(
+            &self,
+            _user_id: Uuid,
+            _new_password: &str,
+        ) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn authenticate_user(
+            &self,
+            _username: &str,
+            _password: &str,
+            _remote_endpoint: &str,
+            _is_user_session: bool,
+        ) -> Result<Option<UserEntity>, ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn ensure_sign_in_allowed(
+            &self,
+            _user: &UserEntity,
+            _remote_endpoint: &str,
+        ) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn get_authentication_providers(&self) -> Result<Vec<NameIdPair>, ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn get_password_reset_providers(&self) -> Result<Vec<NameIdPair>, ServiceError> {
+            unimplemented!("fake")
+        }
+        /// An ordinary, non-administrator account.
+        ///
+        /// This one is implemented rather than `unimplemented!()` because
+        /// `RequireAdmin` resolves the caller's role through it, so a panic here
+        /// means no test can exercise the *denied* side of an elevated route
+        /// without hand-rolling a whole `UserManager`. A default [`UserPolicy`] has
+        /// `is_administrator: false`, which is what makes `FakeUsers` a usable
+        /// stand-in for "some logged-in user who is not an admin". Tests wanting
+        /// the allowed side use an API-key caller, which `RequireAdmin`
+        /// short-circuits.
+        async fn get_user_dto(
+            &self,
+            _user: &UserEntity,
+            _server_id: Option<String>,
+        ) -> Result<UserDto, ServiceError> {
+            // Carry the caller's identity through: a fake that returns a nil id and
+            // an empty name for a real `UserEntity` lets a test assert `200` on a
+            // body describing a user that does not exist.
+            Ok(UserDto {
+                id: Uuid::parse_str(&_user.id).unwrap_or_default(),
+                name: Some(_user.username.clone()),
+                policy: Some(ferrofin_model::users::UserPolicy {
+                    enable_media_playback: self.0,
+                    ..ferrofin_model::users::UserPolicy::default()
+                }),
+                ..UserDto::default()
+            })
+        }
+        async fn update_configuration(
+            &self,
+            _user_id: Uuid,
+            _config: &UserConfiguration,
+        ) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn update_policy(
+            &self,
+            _user_id: Uuid,
+            _policy: &UserPolicy,
+        ) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn clear_profile_image(&self, _user: &UserEntity) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+    }
+}
+use playback_users::HlsUsers;
+
 const ITEM_ID: Uuid = Uuid::from_u128(0x00B1_0001);
 
 /// The last request the fake HLS manager was asked to serve (for assertions).
@@ -282,6 +411,7 @@ fn ok_auth_info() -> AuthorizationInfo {
     AuthorizationInfo {
         token: Some(ferrofin_model::secret::Secret::new("token")),
         user_policy: Some(Arc::new(ferrofin_model::users::UserPolicy {
+            enable_media_playback: true,
             enable_video_playback_transcoding: false,
             enable_audio_playback_transcoding: false,
             enable_playback_remuxing: false,
@@ -530,7 +660,7 @@ fn router_with_sources(
     use ferrofin_api::test_support as t;
     let app = AppState::new(
         Arc::new(ItemLibrary { present: true }),
-        Arc::new(t::FakeUsers),
+        Arc::new(HlsUsers(true)),
         Arc::new(t::FakeUserViews),
         Arc::new(t::FakeUserData),
         Arc::new(StaticSources(sources)),
@@ -579,10 +709,19 @@ fn build_state(
     attachments: Arc<dyn AttachmentExtractor>,
     library: Arc<dyn LibraryManager>,
 ) -> AppState {
+    build_state_with_policy(hls, attachments, library, true)
+}
+
+fn build_state_with_policy(
+    hls: Arc<dyn HlsStreamManager>,
+    attachments: Arc<dyn AttachmentExtractor>,
+    library: Arc<dyn LibraryManager>,
+    current_playback: bool,
+) -> AppState {
     use ferrofin_api::test_support as t;
     AppState::new(
         library,
-        Arc::new(t::FakeUsers),
+        Arc::new(HlsUsers(current_playback)),
         Arc::new(t::FakeUserViews),
         Arc::new(t::FakeUserData),
         Arc::new(t::FakeMediaSources),
@@ -682,7 +821,7 @@ fn router_denying_auth(hls: Arc<dyn HlsStreamManager>) -> axum::Router {
     use ferrofin_api::test_support as t;
     let app = AppState::new(
         Arc::new(ItemLibrary { present: true }),
-        Arc::new(t::FakeUsers),
+        Arc::new(HlsUsers(true)),
         Arc::new(t::FakeUserViews),
         Arc::new(t::FakeUserData),
         Arc::new(t::FakeMediaSources),
@@ -2781,4 +2920,31 @@ async fn progressive_context_matches_actual_nullable_enum_converter() {
             );
         }
     }
+}
+
+#[rstest]
+#[case(true, StatusCode::OK)]
+#[case(false, StatusCode::FORBIDDEN)]
+#[tokio::test]
+async fn current_playback_policy_can_revoke_an_authenticated_hls_request(
+    #[case] allowed: bool,
+    #[case] expected: StatusCode,
+) {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let rec = Arc::new(Recorded::default());
+    let state = build_state_with_policy(
+        ok_hls(file.path().to_str().unwrap(), rec.clone()),
+        Arc::new(FakeAttachments {
+            mime: None,
+            data: vec![],
+        }),
+        Arc::new(ItemLibrary { present: true }),
+        allowed,
+    );
+    let response = create_router(state)
+        .oneshot(authed("GET", &format!("/Videos/{ITEM_ID}/live.m3u8?x=1")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), expected);
+    assert_eq!(rec.last.lock().unwrap().is_some(), allowed);
 }
