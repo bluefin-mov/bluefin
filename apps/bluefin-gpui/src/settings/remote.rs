@@ -1,8 +1,11 @@
-//! Keep browser permissions, SDP and video in the browser. Connect authenticates
-//! one peer and carries a single offer/answer exchange plus liveness frames.
+//! Keep browser permissions, SDP and video in the browser. Connect routes to
+//! the selected pin. The personal passkey authenticates this channel before SDP.
 mod gateway;
 
-use bluefin_universal::connect::screen_link;
+use bluefin_universal::{
+    connect::{RemoteTarget, ScreenRoute},
+    linked_screen::Role,
+};
 use futures_util::future::{AbortHandle, Abortable};
 use js_sys::Function;
 use wasm_bindgen::prelude::*;
@@ -11,8 +14,22 @@ use wasm_bindgen::prelude::*;
 extern "C" {
     #[wasm_bindgen(js_name = remoteAvailable)]
     pub fn available() -> bool;
+    #[wasm_bindgen(js_name = gatewayAvailable)]
+    pub fn gateway_available() -> bool;
+    #[wasm_bindgen(js_name = canShareScreen)]
+    pub fn can_share() -> bool;
+    #[wasm_bindgen(js_name = personalRemoteAvailable)]
+    pub fn personal() -> bool;
+    #[wasm_bindgen(catch, js_name = remoteProof)]
+    async fn remote_proof(context: &[u8]) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = openRemote)]
-    fn open_remote(start: &Function, hosted: bool, review: &Function) -> Result<bool, JsValue>;
+    fn open_remote(
+        start: &JsValue,
+        hosted: bool,
+        review: &JsValue,
+        mode: &str,
+        label: &str,
+    ) -> Result<bool, JsValue>;
 }
 
 pub fn open() -> bool {
@@ -35,39 +52,73 @@ pub fn open() -> bool {
                 }
             })
         };
-        static START: Closure<dyn Fn(String, Function) -> JsValue> = Closure::new(start);
     }
-    START.with(|start| {
-        REVIEW.with(|review| {
-            open_remote(
-                start.as_ref().unchecked_ref(),
-                !cfg!(feature = "static-site"),
-                review.as_ref().unchecked_ref(),
-            )
-            .unwrap_or(false)
-        })
+    REVIEW.with(|review| {
+        open_remote(
+            &JsValue::NULL,
+            !cfg!(feature = "static-site"),
+            review.as_ref(),
+            "gateway",
+            "",
+        )
+        .unwrap_or(false)
     })
 }
 
-fn start(code: String, callback: Function) -> JsValue {
+pub fn linked(target: RemoteTarget, role: Role) -> bool {
+    if !available() || !personal() || (role == Role::Share && !can_share()) {
+        return false;
+    }
+    let label = target.label();
+    let Some(route) = target.select(role) else {
+        return false;
+    };
+    let mode = match role {
+        Role::View => "view",
+        Role::Share => "share",
+    };
+    // The JS media surface must consume this one-use start synchronously.
+    // The target and local identity stay in Rust for the entire operation.
+    let begin = Closure::once(move |callback: Function| start(route, callback));
+    open_remote(begin.as_ref(), false, &JsValue::NULL, mode, &label).unwrap_or(false)
+}
+
+async fn prove(context: Vec<u8>) -> Option<[u8; 32]> {
+    let proof = remote_proof(&context)
+        .await
+        .ok()?
+        .dyn_into::<js_sys::Uint8Array>()
+        .ok()?;
+    if proof.length() != 32 {
+        return None;
+    }
+    let mut result = [0; 32];
+    proof.copy_to(&mut result);
+    proof.fill(0, 0, 32);
+    Some(result)
+}
+
+fn start(route: ScreenRoute, callback: Function) -> JsValue {
     let (stop, cancel) = AbortHandle::new_pair();
     wasm_bindgen_futures::spawn_local(async move {
         let event =
             |name: &str, data: &str| callback.call2(&JsValue::NULL, &name.into(), &data.into());
         let mut meeting = None;
         let task = async {
-            let Ok(link) = screen_link((!code.is_empty()).then_some(code.as_str())).await else {
+            let Some(link) = route.open().await else {
                 return;
             };
             let link = meeting.insert(link);
-            if let Some(invite) = link.invitation() {
-                if event("invite", &invite).is_err() {
-                    return;
-                }
+            if !route.current() {
+                return;
             }
-            let Ok(channel) = link.channel().await else {
+            let Ok(channel) = link.channel(prove).await else {
+                let _ = event("denied", "");
                 return;
             };
+            if !route.current() {
+                return;
+            }
             // Keep the closure alive only for this channel. A permit also
             // covers a description published while a heartbeat is in flight.
             let wake = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -83,6 +134,9 @@ fn start(code: String, callback: Function) -> JsValue {
             channel
                 .run_screen(
                     || {
+                        if !route.current() {
+                            return None;
+                        }
                         let message = event("poll", "").ok()?.as_string()?;
                         if message.is_empty() {
                             Some(vec![0])
@@ -91,6 +145,9 @@ fn start(code: String, callback: Function) -> JsValue {
                         }
                     },
                     |frame| {
+                        if !route.current() {
+                            return false;
+                        }
                         if frame == [0] {
                             return true;
                         }
@@ -104,7 +161,12 @@ fn start(code: String, callback: Function) -> JsValue {
                 )
                 .await;
         };
-        if Abortable::new(task, cancel).await.is_ok() {
+        let session = async {
+            let retired = route.revoked();
+            futures_util::pin_mut!(task, retired);
+            futures_util::future::select(task, retired).await;
+        };
+        if Abortable::new(session, cancel).await.is_ok() {
             let _ = event("ended", "");
         }
         if let Some(link) = meeting {

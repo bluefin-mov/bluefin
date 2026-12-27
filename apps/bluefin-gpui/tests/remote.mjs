@@ -11,7 +11,6 @@ const module = readFileSync(process.argv[3] ? resolve(process.argv[3]) : new URL
 const origin = 'https://bluefin.home.example.org'
 const desk = 'https://desk.home.example.org'
 const stream = desk + '/stream.html?hostId=3000000001&appId=42'
-const invite = 'bfs1-' + 'Z'.repeat(128)
 const errors = [], requests = []
 
 async function fixture() {
@@ -28,23 +27,23 @@ async function fixture() {
     return route.fulfill({ contentType:'text/html', body:'<button>Desktop</button>' })
   })
   await page.goto(origin)
-  await page.evaluate(async code => {
+  await page.evaluate(async () => {
     const { openRemote } = await import('/remote.js')
     const meta = document.createElement('meta')
     meta.name = 'bluefin-moonlight'
     document.head.append(meta)
     window.calls = []
     window.stopped = 0
-    window.openPanel = (hosted = false, url = '', review) => {
+    window.bluefinRemote = {active:true}
+    window.openPanel = (hosted = false, url = '', review = null, mode = url || review ? 'gateway' : 'view') => {
       meta.content = url
-      return openRemote((input, event) => {
+      return openRemote(mode === 'gateway' ? null : event => {
         window.eventLink = event
         window.wakes = 0
         window.readyLink = () => event('ready', '', () => { window.wakes++ })
-        calls.push(input)
-        if (!input) event('invite', code)
+        calls.push(mode)
         return () => { window.stopped++ }
-      }, hosted, review)
+      }, hosted, review, mode, 'Bluefin a1b2c3d4')
     }
     window.RTCPeerConnection = class extends RTCPeerConnection {
       constructor(options) {
@@ -74,24 +73,16 @@ async function fixture() {
       if (window.defer) await new Promise(resolve => { window.release = resolve })
       return window.surface
     }})
-  }, invite)
+  })
   return page
 }
 function click(page, name) {
   return page.getByRole('button', { name, exact:true }).click()
 }
 async function pair(page) {
-  assert(await page.evaluate(() => openPanel()))
-  await click(page, 'Share this screen')
-  const input = page.getByLabel('Paste viewer code')
-  for (const kind of ['bfg1-', 'bfw1-', 'bfs1-invalid']) {
-    await input.fill(kind + invite.slice(5))
-    await click(page, 'Pair with viewer')
-  }
-  assert.deepEqual(await page.evaluate(() => calls), [])
-  await input.fill(invite)
-  await click(page, 'Pair with viewer')
-  assert.deepEqual(await page.evaluate(() => calls), [invite])
+  assert(await page.evaluate(() => openPanel(false, '', null, 'share')))
+  assert.deepEqual(await page.evaluate(() => calls), ['share'])
+  assert.equal(await page.locator('input, video').count(), 0)
   await page.evaluate(() => readyLink())
   assert.equal(await page.evaluate(() => picks), 0)
 }
@@ -113,6 +104,19 @@ async function exchange(from, to) {
   await to.evaluate(sdp => eventLink('signal', sdp), packet)
 }
 try {
+  const denied = await fixture()
+  assert.deepEqual(await denied.evaluate(() => {
+    bluefinRemote.active = false
+    return [openPanel(), openPanel(false, '', null, 'share'), calls]
+  }), [false, false, []])
+  assert(await denied.evaluate(() => {
+    bluefinRemote.active = true
+    return openPanel(false, '', null, 'share')
+  }))
+  await denied.evaluate(() => eventLink('denied', ''))
+  assert(await denied.getByText(/same personal passkey/).isVisible())
+  assert.deepEqual(await denied.evaluate(() => [picks, stopped, !!window.peer]), [0, 1, false])
+  await denied.close()
   const viewer = await fixture()
   for (const [hosted, url] of [
     [false, stream], [true, stream + '&token=test'], [true, stream + '#x'],
@@ -120,13 +124,11 @@ try {
     [true, stream.replace('desk.', 'login@desk.')], [true, stream.replace('example.org', 'other.org')],
     [true, stream.replace('42', '4294967296')], [true, stream.replace('stream.html', 'login.html')],
   ]) {
-    assert(await viewer.evaluate(([hosted, url]) => openPanel(hosted, url), [hosted,url]))
+    assert.equal(await viewer.evaluate(([hosted, url]) => openPanel(hosted, url), [hosted,url]), false)
     assert.equal(await viewer.getByText(/Moonlight/).count(), 0)
-    await click(viewer, 'Close')
   }
   assert(await viewer.evaluate(url => openPanel(true, url), stream))
   assert.equal(await viewer.evaluate(() => openPanel()), false)
-  await click(viewer, 'Open my computer with Moonlight')
   assert.deepEqual(requests, [])
   await click(viewer, 'Connect to desktop')
   await viewer.frameLocator('iframe').getByRole('button', {name:'Desktop'}).waitFor()
@@ -152,7 +154,6 @@ try {
     }
   }, {stream, desk})
   assert(await viewer.evaluate(() => openPanel(false, '', manualReview)))
-  await click(viewer, 'Control my computer')
   const link = viewer.getByLabel('HTTPS Desktop stream link')
   await link.fill(stream + '&token=secret')
   await click(viewer, 'Review connection')
@@ -177,7 +178,6 @@ try {
   // The tab and embedded viewer share one grant. A scripted click cannot
   // consume it and the external window gets neither an opener nor a referrer.
   assert(await viewer.evaluate(() => openPanel(false, '', manualReview)))
-  await click(viewer, 'Control my computer')
   await link.fill(stream)
   await click(viewer, 'Review connection')
   assert(await viewer.getByText('Host 3000000001 · App 42').isVisible())
@@ -201,8 +201,6 @@ try {
       const sender = await fixture()
       await pair(sender)
       assert(await viewer.evaluate(() => openPanel()))
-      await click(viewer, 'View a screen')
-      assert.equal(await viewer.getByLabel('Viewer code').inputValue(), invite)
       await viewer.evaluate(withSound => {
         // Also exercise the fallback on browsers without frame callbacks.
         if (withSound) delete HTMLVideoElement.prototype.requestVideoFrameCallback
@@ -242,7 +240,6 @@ try {
     const noPicture = await fixture()
     await pair(audioOnly)
     assert(await noPicture.evaluate(() => openPanel()))
-    await click(noPicture, 'View a screen')
     await noPicture.evaluate(() => readyLink())
     await audioOnly.getByRole('checkbox').check()
     await click(audioOnly, 'Choose a screen')
@@ -287,7 +284,6 @@ try {
       await host.close()
     }
     assert(await viewer.evaluate(() => openPanel()))
-    await click(viewer, 'View a screen')
     await viewer.evaluate(() => {
       readyLink()
       eventLink('signal', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel')
@@ -296,7 +292,6 @@ try {
   }
   const expired = await fixture()
   assert(await expired.evaluate(() => openPanel()))
-  await click(expired, 'View a screen')
   await expired.evaluate(() => {
     const future = Date.now() + 121000
     Date.now = () => future

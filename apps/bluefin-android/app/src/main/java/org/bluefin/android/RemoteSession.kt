@@ -9,9 +9,7 @@ import java.net.URI
  */
 internal class RemoteSession {
     class Review(val url: URI) {
-        val publicViewer = url.toASCIIString() == "https://bluefin.mov/remote.html"
-        val mapping = url.query?.let { "Desktop " + it.replace("&", ", ") }
-            ?: "Bluefin screen viewer"
+        val mapping = "Desktop " + url.query.orEmpty().replace("&", ", ")
     }
 
     interface Viewer {
@@ -76,17 +74,11 @@ internal class RemoteSession {
         if (next.canLoad) next.viewer.load(next.review.url)
     }
 
-    fun allowsRequest(review: Review, url: String, mainFrame: Boolean, method: String = "GET"): Boolean {
+    fun allowsRequest(review: Review, url: String, mainFrame: Boolean): Boolean {
         val current = state as? Approved ?: return false
         if (current.review !== review || !current.canLoad) return false
         if (mainFrame) return url == review.url.toString()
-        if (url.startsWith("https://${review.url.rawAuthority}/")) return true
-        // Only the reviewed public receiver uses the fixed Connect policy.
-        // A desktop gateway or another hosted page cannot inherit these checks.
-        return review.publicViewer && method == "GET" && (
-            url == "https://use1-1.relay.n0.iroh.link/ping" ||
-                url == "https://usw1-1.relay.n0.iroh.link/ping"
-            )
+        return url.startsWith("https://${review.url.rawAuthority}/")
     }
 
     // Revoke ownership before invoking platform methods. They can synchronously

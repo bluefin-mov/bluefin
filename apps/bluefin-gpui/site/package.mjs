@@ -108,7 +108,6 @@ rmSync(raw)
 const mesh = readdirSync(join(build,'snippets')).find(name => name.startsWith('bluefin-universal-'))
 if (!mesh || !statSync(join(build,'snippets',mesh,'mesh-platform.js')).isFile()) throw Error('Missing Connect bindings')
 writeFileSync(join(build, 'play.js'), readFileSync('site/play.js','utf8').replace('MODULE_DIGEST',digest))
-writeFileSync(join(build, 'remote-entry.js'), readFileSync('site/remote-entry.js','utf8').replace('MODULE_DIGEST',digest))
 const manifest = {size:compressed.length, unpacked:wasm.length, digest, raw:sha(wasm), parts, patches, encoded}
 writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8')
   .replace('MODULE_MANIFEST', JSON.stringify(manifest)).replace('ROOM_HASHES', JSON.stringify(resources)))
@@ -138,9 +137,8 @@ for (const name of ['music-auth.html', 'music-auth.js']) copyFileSync(join('site
 for (const page of ['privacy.html', 'terms.html', 'copyright.html', 'legal.css']) {
   copyFileSync(join('site', 'legal', page), join(stage, page))
 }
+copyFileSync('remote.html', join(stage, 'remote.html'))
 writeFileSync(join(stage, 'play.html'), readFileSync('site/play.html','utf8').replaceAll('BUILD_ID',id))
-writeFileSync(join(stage, 'remote.html'), readFileSync('remote.html','utf8')
-  .replace('src="remote-entry.js"', 'src="/assets/' + id + '/remote-entry.js"'))
 writeFileSync(join(stage, '_headers'),readFileSync('site/_headers','utf8')
   .replace("style-src ", "script-src-elem 'self' '" + sha(arrival) + "'; style-src ") +
   (encoded ? '\n/assets/' + id + '/' + encoded.file + '\n  Content-Encoding: br\n  Content-Type: application/wasm\n' : ''))

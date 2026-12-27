@@ -2,14 +2,16 @@
 // This file is type-checked only. No generated JavaScript enters the player.
 import type { openRemote } from '../../remote.js'
 
-type Start = Parameters<typeof openRemote>[0]
-type EventArgs = Parameters<Parameters<Start>[1]>
+type Start = NonNullable<Parameters<typeof openRemote>[0]>
+type EventArgs = Parameters<Parameters<Start>[0]>
 type Review = NonNullable<Parameters<typeof openRemote>[2]>
 type Accept<T extends true> = T
 type Reject<T extends false> = T
 
 export type BridgeContract = [
-  Accept<['invite', string] extends EventArgs ? true : false>,
+  Accept<['denied', ''] extends EventArgs ? true : false>,
+  Reject<'invite' extends Parameters<typeof openRemote>[3] ? true : false>,
+  Reject<['invite', string] extends EventArgs ? true : false>,
   Accept<['signal', string] extends EventArgs ? true : false>,
   Accept<['poll', ''] extends EventArgs ? true : false>,
   Accept<['ended', ''] extends EventArgs ? true : false>,

@@ -3,12 +3,29 @@
 // Keep these tuples in sync with the calls from src/settings/remote.rs.
 // Only ready supplies a wake callback. The Wasm task polls for SDP.
 /**
- * @typedef {['invite' | 'signal', string] | ['ready', '', () => void] | ['poll' | 'ended', '']} RemoteEvent
+ * @typedef {['signal', string] | ['ready', '', () => void] | ['poll' | 'ended' | 'denied', '']} RemoteEvent
  * @typedef {(...event: RemoteEvent) => string | null | void} RemoteCallback
- * @typedef {(code: string, event: RemoteCallback) => () => void} RemoteStart
+ * @typedef {(event: RemoteCallback) => () => void} RemoteStart
  * @typedef {(value: string, ticket: number) => [number, string] | string | null} GatewayReview
  */
-const invitePattern = /^bfs1-[A-Za-z0-9_-]{128}$/
+/** @typedef {{active:boolean, prove:(context:Uint8Array)=>Promise<Uint8Array|undefined>}} PersonalRemote */
+function authority() {
+  return /** @type {typeof globalThis & {bluefinRemote?: PersonalRemote}} */ (globalThis).bluefinRemote
+}
+export function personalRemoteAvailable() {
+  return remoteAvailable() && authority()?.active === true
+}
+export function canShareScreen() {
+  return typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+}
+export function gatewayAvailable() { return !!gatewayUrl() }
+/** @param {Uint8Array} context */
+export async function remoteProof(context) {
+  if (!active || !personalRemoteAvailable()) return
+  const proof = await authority()?.prove(context)
+  if (active && personalRemoteAvailable()) return proof
+  proof?.fill(0)
+}
 const stops = ['pagehide', 'bluefin-retire-media', 'bluefin-lock']
 let active = false
 
@@ -73,18 +90,22 @@ const styles = [
 ].join('\n')
 
 /**
- * @param {RemoteStart} start
+ * @param {RemoteStart | null} start
  * @param {boolean} hosted
- * @param {GatewayReview} [review]
+ * @param {GatewayReview | null} review
+ * @param {'view' | 'share' | 'gateway'} mode
+ * @param {string} label
  * @returns {boolean}
  */
-export function openRemote(start, hosted, review) {
+export function openRemote(start, hosted, review, mode, label) {
   if (!remoteAvailable() || active || document.hidden || document.querySelector('dialog[open]')) return false
-  const receiver = location.pathname === '/remote.html' || location.pathname === '/remote'
-  const pinned = !receiver && hosted && gatewayUrl()
-  // Only manual entry on the static site. Never read a target from a URL,
-  // a message, a saved preference or the operator meta tag on this path.
-  const manual = !receiver && !hosted && typeof review === 'function'
+  const gateway = mode === 'gateway'
+  const pinned = gateway && hosted && gatewayUrl()
+  const manual = gateway && !hosted && typeof review === 'function'
+  if (gateway) {
+    if (!pinned && !manual) return false
+  } else if (!personalRemoteAvailable() || !start || !/^Bluefin [a-f0-9]{8}$/.test(label) ||
+             !(mode === 'view' || (mode === 'share' && canShareScreen()))) return false
   if (manual) review('', 0)
   const dialog = document.createElement('dialog')
   dialog.id = 'bf-remote'
@@ -155,7 +176,7 @@ export function openRemote(start, hosted, review) {
   function finish(message) {
     if (done) return
     done = true
-    if (manual) review('', 0)
+    if (manual && review) review('', 0)
     clearTimeout(timer)
     capture?.getTracks().forEach(track => track.stop())
     pc?.close()
@@ -185,14 +206,14 @@ export function openRemote(start, hosted, review) {
   }
   function visibility() {
     // A sender normally switches to the window they just selected.
-    if (document.hidden && viewing && (linked || dialog.querySelector('iframe'))) dismiss()
+    if (document.hidden && viewing) dismiss()
   }
   /** @param {Event} event */
   function playback(event) {
     if (event.target instanceof HTMLMediaElement && event.target !== video) dismiss()
   }
   function desktopEntry() {
-    if (!manual) return
+    if (!manual || !review) return
     reset('Use the Desktop stream link from a Moonlight Web gateway you trust. Leave out passwords and tokens.')
     const input = field('HTTPS Desktop stream link')
     input.maxLength = 512
@@ -418,70 +439,26 @@ export function openRemote(start, hosted, review) {
       pending = ''
       return message
     }
-    if (type === 'invite' && viewing) {
-      reset('Enter this single-use code on your computer within two minutes. Keep this tab visible when pairing.')
-      const input = field('Viewer code')
-      input.readOnly = true
-      input.value = data
-      button('Copy code', async () => {
-        try {
-          await navigator.clipboard.writeText(data)
-          if (!linked && !done) status.textContent = 'Copied. Waiting for your other computer…'
-        } catch { input.select() }
-      }).className = 'primary'
-    } else if (type === 'ready') {
+    if (type === 'ready') {
       if (viewing && document.hidden) return dismiss()
       linked = true
       wake = notify
       deadline(120000, 'Screen selection expired.')
       reset('Waiting for the other computer to choose a screen…')
       if (sending) {
-        status.textContent = 'Only share with a viewer you trust. Never use a code from unsolicited support.'
-        element('p', 'The selected screen may include private information. Only share material you have permission to transmit.', body)
-        const label = element('label', '', body)
-        const audio = element('input', '', label)
+        status.textContent = 'Personal passkey verified. Share only content you have permission to transmit.'
+        element('p', 'Share with ' + label + '? The selected screen may include private information.', body)
+        const audioLabel = element('label', '', body)
+        const audio = element('input', '', audioLabel)
         audio.type = 'checkbox'
-        label.append(' Include audio if available')
-        button('Choose a screen', () => share(audio.checked)).className = 'primary'
+        audioLabel.append(' Include audio if available')
+        button('Choose a screen', e => { if (e.isTrusted && !document.hidden && personalRemoteAvailable()) void share(audio.checked) }).className = 'primary'
       }
     } else if (type === 'signal' && linked) signal(data).catch(unavailable)
-    else if (type === 'ended') finish(linked ? 'Screen connection ended.' : 'Could not pair. Check Connect and try a fresh viewer code.')
+    else if (type === 'denied') finish('Remote requires the same personal passkey on both devices.')
+    else if (type === 'ended') finish(linked ? 'Screen connection ended.' : 'Could not reach this device. Check Bluefin Connect and try again.')
     else unavailable()
   }
-  /** @param {string} code */
-  function connect(code) {
-    sending = !!code
-    viewing = !sending
-    reset('Opening a private Bluefin Connect session…')
-    title.textContent = sending ? 'Share this screen' : 'View a screen'
-    close.textContent = 'Disconnect'
-    deadline(120000, 'Viewer code expired. Create a new one to try again.')
-    try { cancel = start(code, event) } catch { unavailable() }
-  }
-  function senderPrompt() {
-    reset('Create a viewer code on your other device. You will choose what to share after pairing.')
-    const input = field('Paste viewer code')
-    input.maxLength = 160
-    button('Pair with viewer', () => {
-      const code = input.value.trim()
-      if (!invitePattern.test(code)) {
-        status.textContent = 'Enter a screen code beginning with bfs1-. Game, watch and device codes cannot be used.'
-        return
-      }
-      input.value = ''
-      connect(code)
-    }).className = 'primary'
-    input.focus()
-  }
-  if (!receiver) {
-    if (pinned) button('Open my computer with Moonlight', () => gatewayPrompt(pinned.origin)).className = 'primary'
-    if (manual) button('Control my computer', desktopEntry)
-    element('p', 'For view-only sharing, open Bluefin on both devices on the same network. The computers will exchange network addresses.', body)
-    button('View a screen', () => connect('')).className = pinned ? '' : 'primary'
-    if (typeof navigator.mediaDevices?.getDisplayMedia === 'function') button('Share this screen', senderPrompt)
-    else element('p', 'This browser can only receive a screen.', body)
-  }
-
   dialog.oncancel = e => { e.preventDefault(); dismiss() }
   dialog.onclose = () => { if (dialog.isConnected) dismiss() }
   for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'input', 'wheel']) {
@@ -493,6 +470,20 @@ export function openRemote(start, hosted, review) {
   for (const name of stops) window.addEventListener(name, dismiss)
   document.addEventListener('visibilitychange', visibility)
   document.addEventListener('play', playback, true)
-  if (receiver) connect('')
+  if (pinned) gatewayPrompt(pinned.origin)
+  else if (manual) desktopEntry()
+  else if (start) {
+    sending = mode === 'share'
+    viewing = !sending
+    reset('Checking your personal passkey over Bluefin Connect…')
+    title.textContent = (sending ? 'Share with ' : 'View ') + label
+    close.textContent = 'Disconnect'
+    element('p', sending
+      ? 'On your other device, open Remote and select View for this computer.'
+      : 'On your other computer, open Remote and select Share for this device.', body)
+    element('p', 'Keep both devices on the same network. They will exchange network addresses.', body)
+    deadline(120000, 'The other device did not connect in time.')
+    try { cancel = start(event) } catch { unavailable() }
+  }
   return true
 }

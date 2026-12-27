@@ -136,11 +136,7 @@ final class RemoteDestinationTests: XCTestCase {
         XCTAssertEqual(target.authority, "desk.example.org:8443")
         XCTAssertEqual(target.hostID, 0)
         XCTAssertEqual(target.appID, UInt32.max)
-        #if os(tvOS)
         XCTAssertNil(RemoteDestination(origin + "/remote.html"))
-        #else
-        XCTAssertNotNil(RemoteDestination(origin + "/remote.html"))
-        #endif
         for badOrigin in ["http://desk.example.org", "https://user@desk.example.org",
                           "https://desk.example.org:0", "https://desk.example.org:65536"] {
             XCTAssertNil(RemoteDestination(badOrigin + stream))

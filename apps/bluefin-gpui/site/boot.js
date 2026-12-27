@@ -245,6 +245,7 @@ async function start(retry) {
 async function lock() {
   if (closing) return
   closing = true
+  vault?.remote?.close()
   window.dispatchEvent(new Event("bluefin-retire-media"))
   finishHome?.()
   document.documentElement.setAttribute('data-arriving', '')
@@ -260,6 +261,7 @@ window.addEventListener('storage', event => {
   else if (!vault && !button.disabled && profileChanged(event.key)) location.reload()
 })
 window.addEventListener('pagehide', () => {
+  vault?.remote?.close()
   finishHome?.()
   document.documentElement.setAttribute('data-arriving', '')
 })
@@ -309,6 +311,7 @@ async function enter(discover) {
     backup = null
     vault = profile
     Object.defineProperties(globalThis, {
+      bluefinRemote: { value: vault.remote },
       bluefinSaveProfile: { value: vault.saveProfile },
       bluefinPreferences: { value: vault.preferences },
       bluefinConnectStorage: { value: vault.connect }

@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
+pub use crate::web_device_links::remote::{RemoteTarget, ScreenRoute};
+#[cfg(target_arch = "wasm32")]
 pub use crate::web_device_links::{ConnectScreen, check_connection, completed_checks, wake};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -494,23 +496,10 @@ pub mod web_match {
     }
 }
 
-/// Only exchange session descriptions. The browser owns capture and media.
-#[cfg(target_arch = "wasm32")]
-pub async fn screen_link(
-    code: Option<&str>,
-) -> std::result::Result<watch::Meeting<watch::Screen>, &'static str> {
-    let relays = crate::web_device_links::relays()
-        .await
-        .map_err(|_| "Connect relays unavailable.")?;
-    watch::Meeting::screen(relays, code)
-        .await
-        .map_err(|_| "Could not open the screen invitation.")
-}
-
 /// Watch invitations have separate keys and cannot authorize device links.
 #[cfg(target_arch = "wasm32")]
 pub mod watch {
-    pub use mesh_connect::browser::watch::{Channel, Meeting, Screen};
+    pub use mesh_connect::browser::watch::{Channel, Meeting};
     pub async fn open(code: Option<&str>, media: &str) -> Result<Meeting, &'static str> {
         let relays = crate::web_device_links::relays()
             .await

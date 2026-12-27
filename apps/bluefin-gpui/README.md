@@ -180,20 +180,27 @@ Use the provider's app, approved player or website for subscription playback.
 Remote cannot verify a host's content rights or turn a blocked video into an
 authorized stream. See the [engineering and release review](REMOTE.md).
 
-**View only** works in the static and hosted browser builds. Choose **View a
-screen** on the receiving device. On the other computer choose **Share this
-screen**, paste the viewer code, pair and choose a window in the browser.
-Share codes privately between your own devices. A copied code may remain on
-the system clipboard. Audio is optional, subject to browser support, and
-starts muted on the viewer. Review notifications and sensitive windows first.
+**Your devices** uses your existing Bluefin sign-in on the passkey-enabled
+website. On both devices, use the same synced personal passkey and the same
+site origin. Your passkey provider must support the WebAuthn PRF extension.
+A second credential for the same account cannot authorize this session.
 
-The two-minute code creates one ephemeral Connect session. It cannot join
-games, control a computer, or pair libraries. The configured Connect relays
-handle encrypted signaling and can see connection metadata. WebRTC sends
-media directly between browsers, which may learn each other's network
-addresses. Use mutually reachable devices, typically on the same LAN.
-There is no STUN or TURN service configured for this mode. Use **Stop
-sharing**, the browser's stop control or **Disconnect** to end the session.
+1. Open **Remote**. If the device is missing, choose **Link a device** once
+   and approve it in Bluefin Connect. A device-only link is sufficient.
+2. Choose **View** for the sending computer. There, select **Share with**
+   for the viewer, then **Choose a screen** and confirm the window or
+   display in your browser. Check private windows and notifications first.
+3. Audio is optional, subject to browser support, and starts muted. Use
+   **Disconnect** or your browser’s stop control to finish.
+
+Connect routes the session to the saved peer. Both ends need the same
+passkey-derived proof before exchanging WebRTC descriptions. A library grant,
+a device link alone or an invitation to a room cannot authorize viewing.
+The direct stream is view-only. It has no keyboard or pointer channel.
+The configured Connect relays handle encrypted signaling and can see
+connection metadata. Media travels directly between browsers, which may learn
+each other's network addresses. Use mutually reachable devices, typically on
+the same LAN. There is no STUN or TURN server configured for this mode.
 Switching to a shared application keeps sending. Hiding a connected viewer,
 locking Bluefin or losing the connection ends the session.
 
@@ -216,15 +223,13 @@ session data. **Disconnect** removes the frame. Sign out of the gateway and
 lock the computer separately. Browser cookie partitioning, framing policies,
 device permissions or gateway settings can prevent streaming. Keep protections
 enabled. In that case, use the native client or self-hosted setup below.
-The screen code is always view-only and cannot authorize desktop control.
+A Bluefin Connect session cannot grant access to a Moonlight desktop.
 
 **Native clients**
 
 * Android 9 or later (including Android TV), iPhone, iPad, Mac Catalyst and
-  visionOS can open an HTTPS viewer in an isolated browser surface. Paste
-  `https://bluefin.home.example.org/remote.html` for view-only sharing from a
-  regular self-hosted Bluefin build, or a complete Moonlight Web Desktop
-  link such as `https://desk.home.example.org/stream.html?hostId=1&appId=2`.
+  visionOS can open a Moonlight Web Desktop link in an isolated browser
+  surface. Use a link such as `https://desk.home.example.org/stream.html?hostId=1&appId=2`.
   Verify the displayed host before connecting. The desktop page handles
   login, transport and input. Capabilities depend on the installed WebView,
   WebKit and device. No native library bridge is installed in this view.
@@ -291,15 +296,13 @@ embedded gateway for a regular self-hosted Bluefin browser build.
    top-level navigation permission to this frame. Disconnecting removes
    the frame. Lock the remote OS and sign out of the gateway separately.
 
-To publish the view-only receiver on a private HTTPS origin, serve the
-regular build at the origin root, including `remote.html`, `remote-entry.js`,
-the JS bindings, Wasm, mesh policy and snippets. Configure compression and
-the Wasm MIME type. The receiver loads the player module only after the user
-asks to view a screen. It does not initialize the library interface.
+The old standalone viewer URL offers only a link back to Bluefin. It cannot
+start capture, accept a pairing code or launch the player.
 
 Run `node tests/remote.mjs chromium` and `node tests/remote.mjs webkit`
 with Playwright installed. Use `node tests/remote-viewer.mjs dist` to verify
-the actual hosted receiver. Both desktop interfaces share the Rust session
+retirement of the standalone viewer. Run `node tests/remote-static.mjs SITE`
+to exercise Connect, sign-in, streaming and rejection of a different passkey. Both desktop interfaces share the Rust session
 implementation. In `../bluefin-universal`, run
 `cargo test --locked --lib remote::tests -- --include-ignored` to exercise the
 WebSocket transport and live decoder with libmpv and FFmpeg with libx264. The tests use local fixtures. Chromium exchanges

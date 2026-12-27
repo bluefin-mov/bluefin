@@ -1,0 +1,57 @@
+mod linked_screen;
+use linked_screen::{Grant, Role, Selection};
+
+fn role(shared: bool) -> Role {
+    if shared { Role::Share } else { Role::View }
+}
+
+#[kani::proof]
+#[kani::unwind(33)]
+fn linked_selection_is_exact() {
+    let (id, pin, candidate, observed): ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) = kani::any();
+    let (shared, active): (bool, bool) = kani::any();
+    let selected = Selection::new(id, pin, role(shared));
+    let valid = id.iter().any(|b| *b != 0) && pin.iter().any(|b| *b != 0);
+    assert!(selected.is_some() == valid, "a linked selection needs nonzero identity and certificate");
+    kani::cover!(!valid && id == [0; 32]);
+    kani::cover!(!valid && id != [0; 32] && pin == [0; 32]);
+    if let Some(selected) = selected {
+        assert!(selected.role() == role(shared));
+        let grant = selected.admit(candidate, observed, active);
+        let expected = active && id == candidate && pin == observed;
+        assert!(grant.is_some() == expected, "admission needs the reviewed identity certificate and active relationship");
+        if let Some(grant) = &grant {
+            assert!(grant.role() == role(shared), "admission preserves the reviewed role");
+            assert!(grant.current(id, pin, true), "new authority belongs to its reviewed device");
+        }
+        kani::cover!(grant.is_some() && shared);
+        kani::cover!(grant.is_some() && !shared);
+        kani::cover!(!expected && active && id != candidate && pin == observed);
+        kani::cover!(!expected && active && id == candidate && pin != observed);
+        kani::cover!(!expected && !active && id == candidate && pin == observed);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(33)]
+fn linked_grant_stays_exact_and_revoked() {
+    let (id, pin, candidate, observed): ([u8; 32], [u8; 32], [u8; 32], [u8; 32]) = kani::any();
+    kani::assume(id != [0; 32] && pin != [0; 32]);
+    let (shared, active, revoked, again): (bool, bool, bool, bool) = kani::any();
+    let mut grant = Selection::new(id, pin, role(shared)).unwrap().admit(id, pin, true).unwrap();
+    if revoked { grant.revoke(); }
+    let expected = !revoked && active && id == candidate && pin == observed;
+    assert!(grant.current(candidate, observed, active) == expected,
+        "authority always checks exact live identity certificate and revocation");
+    if again { grant.revoke(); }
+    let current = grant.current(candidate, observed, active);
+    assert!(current == (expected && !again), "revocation is terminal and idempotent");
+    assert!(grant.role() == role(shared), "revocation cannot change the reviewed role");
+    kani::cover!(current && shared);
+    kani::cover!(current && !shared);
+    kani::cover!(revoked && !again && active && id == candidate && pin == observed && !current);
+    kani::cover!(!revoked && again && active && id == candidate && pin == observed && !current);
+    kani::cover!(!current && !revoked && !again && active && id != candidate && pin == observed);
+    kani::cover!(!current && !revoked && !again && active && id == candidate && pin != observed);
+    kani::cover!(!current && !revoked && !again && !active && id == candidate && pin == observed);
+}

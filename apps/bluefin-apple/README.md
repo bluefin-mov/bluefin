@@ -449,3 +449,12 @@ target directories. After checking source and artifacts, delete owned compiler
 intermediates and scratch outputs. Keep small logs, hashes, first failures,
 and actual available-space observations. Preserve shared caches, held work,
 user data, keys and installed services.
+
+## Remote on linked devices
+
+Open bluefin.mov in a passkey-enabled browser and unlock the same personal
+passkey on both devices. Choose the linked device in Connect, then Remote.
+The separate native gateway viewer accepts only a paired Moonlight Web Desktop
+HTTPS link with the exact path `/stream.html?hostId=1&appId=2` and your own IDs.
+The old `/remote.html` receiver has been retired. Native gateway credentials do
+not authorize integrated Connect screen sharing.

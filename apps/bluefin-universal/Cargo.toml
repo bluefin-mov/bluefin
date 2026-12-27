@@ -65,6 +65,7 @@ libc = "=0.2.191"
 zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", features = ["sync"] }
 mesh-connect = { path = "../../crates/mesh-connect", default-features = false, features = ["images", "browser"] }
 n0-future = "=0.3.2"
 getrandom = { version = "=0.4.4", features = ["wasm_js"] }

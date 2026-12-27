@@ -80,6 +80,36 @@ export async function readBackup(file) {
 // a stable, origin-scoped return path even in an empty browser. The library
 // only receives an independent listener seed, a verifier and ciphertext.
 const returnContext = encoder.encode('bluefin/library-return/1 ' + location.origin)
+// One user-verified sign-in supplies an origin-stable PRF output. Derive
+// independent keys before clearing that buffer. A library can receive its
+// return capability without ever seeing a Remote key or signing callback.
+const remoteContext = encoder.encode('Bluefin linked screen personal passkey v1\0')
+async function remoteAuthority(secret, id, response) {
+  if (secret?.byteLength !== 32) return
+  const auth = new Uint8Array(response.getAuthenticatorData?.() ?? response.authenticatorData)
+  const rp = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(location.hostname)))
+  if (auth.length < 37 || (auth[32] & 5) !== 5 || !rp.every((v,i) => auth[i] === v)) return
+  const material = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey'])
+  let key = await crypto.subtle.deriveKey({
+    name: 'HKDF', hash: 'SHA-256',
+    salt: encoder.encode(JSON.stringify([location.origin,id,'bluefin/remote/1'])),
+    info: encoder.encode('Bluefin Remote session proof v1')
+  }, material, {name:'HMAC', hash:'SHA-256', length:256}, false, ['sign'])
+  return Object.freeze({
+    close() { key = undefined },
+    get active() { return !!key },
+    async prove(context) {
+      if (!key || !(context instanceof Uint8Array) ||
+          context.length !== remoteContext.length + 1 + 3 * 32 ||
+          !remoteContext.every((v,i) => context[i] === v) ||
+          context[remoteContext.length] > 1) return
+      const proof = new Uint8Array(await crypto.subtle.sign('HMAC', key, context))
+      if (key) return proof
+      proof.fill(0)
+    }
+  })
+}
+
 async function libraryReturn(secret, id) {
   if (secret?.byteLength !== 32) return
   const bytes = new Uint8Array(secret)
@@ -191,7 +221,9 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     if (!/^[A-Za-z0-9_-]{43}$/.test(saved.space)) throw Error('Invalid profile namespace')
     header.space = saved.space
   }
-  const rejoin = await libraryReturn(result.results.second, header.id)
+  const stable = result.results.second
+  const remote = await remoteAuthority(stable, header.id, credential.response).catch(() => undefined)
+  const rejoin = await libraryReturn(stable, header.id)
   const connect = Object.freeze({namespace: header.space ?? url64(salt), deviceKey, libraryKey, rejoin, mediaKey})
   const additionalData = encoder.encode(JSON.stringify([location.origin, header]))
   let last = previous
@@ -271,7 +303,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
       return file
     } finally { data.fill(0) }
   }
-  return { preferences, connect, saveProfile, flush: () => pending }
+  return { preferences, connect, remote, saveProfile, flush: () => pending }
 }
 
 // ES256 assertions carry a DER SEQUENCE of two positive INTEGERs. Web Crypto

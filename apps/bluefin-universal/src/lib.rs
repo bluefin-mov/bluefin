@@ -6,6 +6,7 @@ pub mod bridge;
 pub use mesh_connect::native::prefer_hybrid_https;
 pub mod catalog;
 pub mod connect;
+pub mod linked_screen;
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 pub mod gamepad;
 pub mod relationships;

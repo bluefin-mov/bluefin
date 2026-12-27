@@ -17,7 +17,7 @@ struct RemoteDestination: Identifiable {
 
     init?(_ address: String) {
         guard address.utf8.count <= 512,
-              address.range(of: #"^https://[a-zA-Z0-9.-]+(?::[1-9][0-9]{0,4})?/(remote\.html|stream\.html\?hostId=(0|[1-9][0-9]{0,9})&appId=(0|[1-9][0-9]{0,9}))\z"#, options: .regularExpression) != nil,
+              address.range(of: #"^https://[a-zA-Z0-9.-]+(?::[1-9][0-9]{0,4})?/(stream\.html\?hostId=(0|[1-9][0-9]{0,9})&appId=(0|[1-9][0-9]{0,9}))\z"#, options: .regularExpression) != nil,
               var parts = URLComponents(string: address), let host = parts.host?.lowercased(),
               host.utf8.count <= 253, (parts.port ?? 443) <= 65535,
               parts.url?.absoluteString == address else { return nil }
@@ -40,12 +40,7 @@ struct RemoteDestination: Identifiable {
             hostID = host
             appID = app
         } else {
-            #if os(tvOS)
             return nil
-            #else
-            hostID = nil
-            appID = nil
-            #endif
         }
     }
 }
@@ -191,11 +186,11 @@ struct RemoteView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         Text("Remote").font(.largeTitle.bold())
-                        Text("Use your own computer. Only transmit content you have permission to share. Respect service terms and capture restrictions.")
+                        Text("For linked Bluefin devices, open bluefin.mov in a passkey-enabled browser and unlock the same personal passkey on both devices. Choose your device in Connect, then Remote. This separate gateway option uses your own computer. Respect service terms and capture restrictions.")
                         #if os(tvOS)
                         Text("Paste your paired Moonlight Web Desktop link. Enable WebSocket transport and stereo audio on your private gateway.")
                         #else
-                        Text("Enter the HTTPS link for your Bluefin viewer (/remote.html) or your paired Moonlight Web Desktop (/stream.html?hostId=1&appId=2).")
+                        Text("Enter your paired Moonlight Web Desktop HTTPS link with /stream.html?hostId=1&appId=2.")
                         #endif
                         TextField("Desktop link", text: $address)
                             .disableAutocorrection(true)
@@ -237,7 +232,7 @@ struct RemoteView: View {
             if let host = target.hostID, let app = target.appID {
                 mapping = "Desktop host ID \(host), app ID \(app)"
             } else {
-                mapping = "Bluefin screen viewer"
+                mapping = "Desktop"
             }
             return Alert(title: Text("Connect to this computer?"),
                          message: Text(verbatim: "\(target.authority)\n\(mapping)\n\nVerify the address and mapping. Use a dedicated gateway account. The site receives your input and disconnecting leaves the host signed in."),

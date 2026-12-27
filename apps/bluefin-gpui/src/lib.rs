@@ -4381,13 +4381,6 @@ pub fn run() {
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub fn start() {
-    if web_sys::window()
-        .and_then(|w| w.location().pathname().ok())
-        .is_some_and(|path| matches!(path.as_str(), "/remote.html" | "/remote"))
-    {
-        settings::open_receiver();
-        return;
-    }
     #[cfg(feature = "static-site")]
     if web_sys::window().and_then(|w|w.location().pathname().ok()).is_some_and(|p| matches!(p.as_str(), "/play.html" | "/play")) {
         return;

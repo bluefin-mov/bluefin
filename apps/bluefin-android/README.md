@@ -9,8 +9,8 @@ Generated output belongs in bounded build storage. Pass `-PbluefinBuildDir` and 
 ## Review a Remote connection
 
 Open **More → Remote** or **Settings → Remote**. In the shared view, select
-**Open Remote**. Use a trusted HTTPS viewer or the full Desktop stream link
-from a Moonlight Web gateway paired with your computer. Verify the address,
+**Open Remote** for the separate gateway viewer. Use the full Desktop stream
+link from a Moonlight Web gateway paired with your computer. Verify the address,
 host ID and app ID before connecting. Only share material you may transmit.
 **Disconnect** closes the local viewer. Sign out on the gateway and lock the
 computer separately.
@@ -408,3 +408,12 @@ Media3 retains its native HLS adaptation and decoder fallback. A stalled direct 
 or a recoverable decoder/audio-route failure can request one measured-bandwidth compatibility
 stream, retaining the selected source, tracks and absolute resume position. Authentication,
 permission and DRM errors never trigger this retry. Capability reads run off the UI thread.
+
+## Remote on linked devices
+
+Open bluefin.mov in a passkey-enabled browser and unlock the same personal
+passkey on both devices. Choose the linked device in Connect, then Remote.
+The separate native gateway viewer accepts only a paired Moonlight Web Desktop
+HTTPS link with the exact path `/stream.html?hostId=1&appId=2` and your own IDs.
+The old `/remote.html` receiver has been retired. Native gateway credentials do
+not authorize integrated Connect screen sharing.

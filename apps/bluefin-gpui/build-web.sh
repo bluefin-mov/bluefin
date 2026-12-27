@@ -113,6 +113,6 @@ if [[ ${2:-} != --static-site ]]; then
         printf '\n' >> "$stage/font-notices.txt"
         cat "site/$notice" >> "$stage/font-notices.txt"
     done
-    cp remote.html remote-entry.js "$stage/"
+    cp remote.html "$stage/"
 fi
 mv "$stage" "$dest"

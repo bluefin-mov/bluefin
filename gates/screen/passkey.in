@@ -1,0 +1,81 @@
+// PRODUCTION_LINKED_AUTHORIZATION
+#[kani::proof]
+fn linked_personal_passkeys_both_required() {
+    let (share, local, remote): (bool, bool, bool) = kani::any();
+    let mut gate = LinkedAuthorization::new(if share { ScreenRole::Share } else { ScreenRole::View });
+    assert!(!gate.ready(), "a linked transport alone grants no screen callbacks");
+    let first = if share { gate.local(local) } else { gate.remote(remote) };
+    assert!(!gate.ready(), "one participant proof cannot authorize screen events");
+    let complete = first && if share { gate.remote(remote) } else { gate.local(local) };
+    assert!(complete == (local && remote));
+    assert!(gate.ready() == (local && remote), "both personal passkey proofs are required before a screen channel");
+    kani::cover!(gate.ready() && share);
+    kani::cover!(gate.ready() && !share);
+    kani::cover!(!gate.ready() && !local && remote);
+    kani::cover!(!gate.ready() && local && !remote);
+    kani::cover!(!gate.ready() && !local && !remote);
+}
+#[kani::proof]
+fn linked_passkey_gate_inductive() {
+    let share: bool = kani::any();
+    let role = if share { ScreenRole::Share } else { ScreenRole::View };
+    let phase = match kani::any::<u8>() {
+        0 => LinkedProofPhase::Fresh, 1 => LinkedProofPhase::Local,
+        2 => LinkedProofPhase::Remote, 3 => LinkedProofPhase::Ready,
+        _ => LinkedProofPhase::Closed,
+    };
+    let mut local: bool = kani::any();
+    let mut remote: bool = kani::any();
+    let invariant = |phase, local, remote| match phase {
+        LinkedProofPhase::Fresh => !local && !remote,
+        LinkedProofPhase::Local => share && local && !remote,
+        LinkedProofPhase::Remote => !share && !local && remote,
+        LinkedProofPhase::Ready => local && remote,
+        LinkedProofPhase::Closed => true,
+    };
+    kani::assume(invariant(phase, local, remote));
+    let mut gate = LinkedAuthorization { role, phase };
+    let op: u8 = kani::any();
+    kani::assume(op <= 2);
+    let valid: bool = kani::any();
+    let local_order = (share && phase == LinkedProofPhase::Fresh) || (!share && phase == LinkedProofPhase::Remote);
+    let remote_order = (!share && phase == LinkedProofPhase::Fresh) || (share && phase == LinkedProofPhase::Local);
+    let accepted = match op {
+        0 => { if valid && local_order { local = true; } gate.local(valid) }
+        1 => { if valid && remote_order { remote = true; } gate.remote(valid) }
+        _ => { gate.revoke(); false }
+    };
+    let expected = valid && ((op == 0 && local_order) || (op == 1 && remote_order));
+    assert!(accepted == expected, "a wrong missing or reordered proof terminates admission");
+    assert!(invariant(gate.phase, local, remote), "passkey ownership invariant survives each transition");
+    assert!(!gate.ready() || (local && remote), "ready owns both personal passkey proofs");
+    if phase == LinkedProofPhase::Closed || !expected {
+        assert!(!gate.ready() && gate.phase == LinkedProofPhase::Closed, "revoked stale or locked admission cannot return");
+    }
+    kani::cover!(op == 0 && share && phase == LinkedProofPhase::Fresh && accepted);
+    kani::cover!(op == 1 && !share && phase == LinkedProofPhase::Fresh && accepted);
+    kani::cover!(op == 0 && !share && phase == LinkedProofPhase::Remote && gate.ready());
+    kani::cover!(op == 1 && share && phase == LinkedProofPhase::Local && gate.ready());
+    kani::cover!(phase == LinkedProofPhase::Closed && valid && !accepted);
+    kani::cover!(phase == LinkedProofPhase::Ready && valid && op != 2 && !accepted);
+    kani::cover!(op != 2 && !valid && !accepted);
+    kani::cover!(op == 2 && phase == LinkedProofPhase::Ready && !gate.ready());
+}
+
+#[kani::proof]
+fn linked_callbacks_observe_retirement() {
+    let closed: bool = kani::any();
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(closed));
+    let revoked = Some(flag.clone());
+    let active = || { // PRODUCTION_LINKED_CALLBACK_PREDICATE
+    };
+    assert!(active() == !closed, "linked callbacks require an unretired channel");
+    flag.store(true, std::sync::atomic::Ordering::Release);
+    let repeat: bool = kani::any();
+    if repeat { flag.store(true, std::sync::atomic::Ordering::Release); }
+    assert!(!active(), "retired linked channels cannot invoke another callback");
+    kani::cover!(!closed && !repeat);
+    kani::cover!(!closed && repeat);
+    kani::cover!(closed && !repeat);
+    kani::cover!(closed && repeat);
+}

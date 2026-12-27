@@ -239,11 +239,10 @@ def verify_package(site, extra=()):
         require(route + "\n  ! Cache-Control\n  Cache-Control: no-store" in callback_headers, f"Cacheable OAuth callback {route}")
     count = verify_source(site / source.lstrip("/"), extra)
     wasm = (assets / "bluefin.wasm.bin").read_bytes()
-    page = (APP / "remote.html").read_text().replace(
-        'src="remote-entry.js"', f'src="/assets/{build}/remote-entry.js"')
-    require((site / "remote.html").read_text() == page, "Stale standalone Remote page")
-    entry = (APP / "site/remote-entry.js").read_text().replace("MODULE_DIGEST", sri(wasm))
-    require((assets / "remote-entry.js").read_text() == entry, "Wrong Remote player binding")
+    page = (APP / "remote.html").read_bytes()
+    require((site / "remote.html").read_bytes() == page and b"<script" not in page.lower()
+            and b'<a href="/">Open Bluefin</a>' in page and not (assets / "remote-entry.js").exists(),
+            "Old Remote URL must only direct users back to Bluefin")
     module = gzip.decompress(wasm)
     require(module.startswith(b"\0asm\x01\0\0\0"), "Missing Wasm module")
     boot = (assets / "boot.js").read_text()

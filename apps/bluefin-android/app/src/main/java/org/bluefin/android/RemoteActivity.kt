@@ -36,7 +36,6 @@ internal fun remoteDestination(text: String): URI? {
     }
     val authority = host.lowercase() + if (input.port == -1 || input.port == 443) "" else ":" + input.port
     val url = URI("https://" + authority + input.rawPath + (input.rawQuery?.let { "?$it" } ?: ""))
-    if (url.rawPath == "/remote.html" && url.rawQuery == null) return url
     if (url.rawPath != "/stream.html") return null
     val ids = Regex("""hostId=(0|[1-9]\d{0,9})&appId=(0|[1-9]\d{0,9})""").matchEntire(url.rawQuery ?: "") ?: return null
     return url.takeIf { ids.groupValues.drop(1).all { it.toUIntOrNull() != null } }
@@ -75,9 +74,9 @@ class RemoteActivity : ComponentActivity() {
         form.setPadding(pad, pad, pad, pad)
         form.addView(label("Remote", 25f))
         if (issue != null) form.addView(label(issue))
-        form.addView(label("Use your own computer and a trusted viewer. Only transmit content you have permission to share. Respect service terms and capture restrictions."))
+        form.addView(label("For linked Bluefin devices, open bluefin.mov in a passkey-enabled browser and unlock the same personal passkey on both devices. Choose your device in Connect, then Remote. This separate gateway option uses your own computer. Respect service terms and capture restrictions."))
         val address = EditText(this).apply {
-            hint = "https://desktop.example.org/remote.html"
+            hint = "https://desktop.example.org/stream.html?hostId=1&appId=2"
             setHintTextColor(Color.LTGRAY)
             setTextColor(Color.WHITE)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -93,18 +92,12 @@ class RemoteActivity : ComponentActivity() {
                 if (isFinishing || dialog != null || !isAttachedToWindow) return@setOnClickListener
                 val review = session.review(address.text.toString())
                 if (review == null) {
-                    address.error = "Use HTTPS with /remote.html or /stream.html?hostId=1&appId=2"
+                    address.error = "Use the HTTPS Moonlight Web Desktop link with /stream.html?hostId=1&appId=2"
                     return@setOnClickListener
                 }
                 dialog = AlertDialog.Builder(this@RemoteActivity)
                     .setTitle("Connect to this computer?")
-                    .setMessage(
-                        if (review.publicViewer) {
-                            "bluefin.mov\nBluefin screen viewer\n\nView only. When you request a code, Bluefin checks two Connect relays at iroh.link. They can see your network address. Only share your code with a computer you trust."
-                        } else {
-                            "${review.url.rawAuthority}\n${review.mapping}\n\nVerify the address and mapping before entering credentials. This site can receive your keyboard and pointer input."
-                        }
-                    )
+                    .setMessage("${review.url.rawAuthority}\n${review.mapping}\n\nVerify the address and mapping before entering credentials. This site can receive your keyboard and pointer input.")
                     .setNegativeButton("Cancel") { _, _ -> session.cancel(review) }
                     .setPositiveButton("Connect") { _, _ ->
                         val viewer = Viewer(review)
@@ -181,7 +174,7 @@ class RemoteActivity : ComponentActivity() {
                     !request.isForMainFrame || !session.allowsRequest(review, request.url.toString(), true)
 
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    if (session.allowsRequest(review, request.url.toString(), request.isForMainFrame, request.method)) return null
+                    if (session.allowsRequest(review, request.url.toString(), request.isForMainFrame)) return null
                     return WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(), null)
                 }
 

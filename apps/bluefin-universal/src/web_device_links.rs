@@ -194,7 +194,11 @@ impl ConnectScreen {
     }
 }
 
+pub(crate) mod remote;
+
 struct Owner {
+    remote_directory: Option<std::sync::Arc<remote::Directory>>,
+    remote_epoch: tokio::sync::watch::Sender<()>,
     profile: Profile,
     revision: u64,
     remember: bool,
@@ -231,6 +235,8 @@ impl Owner {
         };
         DeviceIdentity::from_seed(profile.seed).map_err(failure)?;
         let mut owner = Self {
+            remote_directory: None,
+            remote_epoch: tokio::sync::watch::channel(()).0,
             profile,
             revision: record.revision,
             remember,
@@ -251,12 +257,19 @@ impl Owner {
             owner.remember,
             owner.protocols_suspended,
         );
+        owner.publish_remote();
         Ok(owner)
     }
     async fn commit(&mut self, next: Profile) -> Result<()> {
         let encoded = next.encode()?;
         save_vault(self.revision as f64,encoded).await.map_err(|_| "The device journal could not be saved. Keep this page open and resume the same request.")?;
+        if self.profile.peers != next.peers || self.profile.peer_routes != next.peer_routes
+            || self.profile.mesh_paused != next.mesh_paused
+        {
+            self.revoke_remote();
+        }
         self.profile = next;
+        self.publish_remote();
         self.revision += 1;
         wake();
         crate::mesh::library_links::update_profile(
@@ -807,6 +820,7 @@ impl Owner {
             Command::ProtocolsSuspend => {
                 // Actual application backgrounding retires workers while the
                 // protected owner and the user's saved pause choice survive.
+                self.revoke_remote();
                 self.protocols_suspended = true;
                 crate::mesh::library_links::update_profile(
                     self.profile.clone(),
@@ -817,6 +831,7 @@ impl Owner {
             }
             Command::ProtocolsResume => {
                 self.protocols_suspended = false;
+                self.publish_remote();
                 crate::mesh::library_links::update_profile(
                     self.profile.clone(),
                     self.remember,
@@ -867,6 +882,7 @@ impl Owner {
                     crate::mesh::library_links::stop_sharing(peer).await?;
                 }
                 if matches!(command, Command::Forget { .. }) {
+                    self.revoke_remote();
                     next.forget(peer.endpoint_id);
                     self.protocols.forget(peer.endpoint_id).await?;
                     self.resources.forget(id).await?;
@@ -1188,6 +1204,7 @@ pub async fn page_exit() {
         n0_future::time::sleep(Duration::from_millis(25)).await;
     }
     if let Some(mut owner) = OWNER.with(|value| value.borrow_mut().take()) {
+        owner.revoke_remote();
         if let Some(screen) = owner.screen.upgrade() {
             screen.close();
         }

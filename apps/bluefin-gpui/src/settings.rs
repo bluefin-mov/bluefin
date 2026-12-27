@@ -5,10 +5,6 @@ mod discovery;
 mod desktop;
 #[cfg(target_family = "wasm")]
 mod remote;
-#[cfg(target_family = "wasm")]
-pub(super) fn open_receiver() {
-    remote::open();
-}
 
 mod server;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -164,6 +160,10 @@ enum Op {
     TvHome,
     ToggleGlass,
     Remote,
+    #[cfg(target_family = "wasm")]
+    Screen(bluefin_universal::connect::RemoteTarget, bluefin_universal::linked_screen::Role),
+    #[cfg(target_family = "wasm")]
+    LinkRemote,
     OpenRemote,
     #[cfg(target_family = "wasm")]
     NativeView,
@@ -174,6 +174,10 @@ fn setting_icon(op: Option<&Op>) -> gpui::Svg {
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         Some(Op::ConnectSettings) => return connect_icon(),
         Some(Op::Remote | Op::OpenRemote) => return nav_icon(Shelf::Remote),
+        #[cfg(target_family = "wasm")]
+        Some(Op::Screen(..)) => return nav_icon(Shelf::Remote),
+        #[cfg(target_family = "wasm")]
+        Some(Op::LinkRemote) => return connect_icon(),
         Some(Op::Pair) => return connect_icon(),
         Some(Op::Sources | Op::PublicSources) => return nav_icon(Shelf::Sources),
         Some(Op::Discovery) => return nav_icon(Shelf::Search),
@@ -252,6 +256,8 @@ pub struct Settings {
     pub(super) public_from_settings: bool,
     page: Page,
     remote_from_more: bool,
+    #[cfg(target_family = "wasm")]
+    return_to_remote: Option<bool>,
     pin: Option<plex::Pin>,
     servers: Vec<plex::Server>,
     plex_label: String,
@@ -512,6 +518,10 @@ impl Settings {
         self.remote_from_more = from_more;
         self.reset_editor();
         self.page = Page::Remote;
+        #[cfg(all(target_family = "wasm", not(test)))]
+        if !pairing::native_handoff() && remote::personal() {
+            self.pairing.open();
+        }
     }
 
     pub fn leave(&mut self) {
@@ -525,6 +535,8 @@ impl Settings {
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         self.web_pair.close();
         self.pairing.close();
+        #[cfg(target_family = "wasm")]
+        { self.return_to_remote = None; }
         self.pin = None;
         self.servers.clear();
         self.page = Page::Overview;
@@ -853,12 +865,40 @@ impl Settings {
                 }
             }
             Page::Remote => {
-                #[cfg(any(target_family = "wasm", target_os = "tvos"))]
-                rows.push(Row::action(
-                    "Open Remote",
-                    "Connect to a computer you control",
-                    Op::OpenRemote,
-                ));
+                #[cfg(target_family = "wasm")]
+                if pairing::native_handoff() {
+                    rows.push(Row::action("Desktop gateway", "Use a paired Moonlight Web desktop", Op::OpenRemote));
+                } else if remote::personal() {
+                    use bluefin_universal::linked_screen::Role;
+                    let share = remote::can_share();
+                    let targets = bluefin_universal::connect::RemoteTarget::saved();
+                    for device in &targets {
+                        let label = device.label();
+                        rows.push(Row::action(&format!("View {label}"), "View a screen from this device",
+                            Op::Screen(device.clone(), Role::View)));
+                        if share && device.can_share() {
+                            rows.push(Row::action(&format!("Share with {label}"), "Choose a screen or window",
+                                Op::Screen(device.clone(), Role::Share)));
+                        }
+                    }
+                    rows.push(Row::action("Link a device", "Bluefin Connect", Op::LinkRemote));
+                    if cfg!(feature = "static-site") || remote::gateway_available() {
+                        rows.push(Row::action("Control my computer", "Separate Moonlight Web gateway", Op::OpenRemote));
+                    }
+                    if !self.pairing.error.is_empty() {
+                        rows.push(Row::text("Bluefin Connect", &self.pairing.error));
+                    } else if targets.is_empty() {
+                        rows.push(Row::text("Your devices", "Sign in with the same personal passkey on both devices, then link them in Bluefin Connect."));
+                    }
+                    rows.push(Row::text("Private screen sharing", "Only your passkey can authorize a session. Sharing a library does not grant screen access."));
+                } else {
+                    rows.push(Row::text("Personal passkey required", "Open Bluefin with a passkey that supports protected storage to share or view a screen."));
+                    if !cfg!(feature = "static-site") && remote::gateway_available() {
+                        rows.push(Row::action("Control my computer", "Separate Moonlight Web gateway", Op::OpenRemote));
+                    }
+                }
+                #[cfg(target_os = "tvos")]
+                rows.push(Row::action("Desktop gateway", "Use a paired Moonlight Web desktop", Op::OpenRemote));
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 self.desktop.rows(&mut rows);
                 rows.push(Row::text("Personal use", "Only transmit content you may share. Respect service terms and capture restrictions."));
@@ -1380,6 +1420,11 @@ impl Bluefin {
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         if !visible {
             self.settings.web_pair.close();
+        }
+        #[cfg(target_family = "wasm")]
+        if self.settings.page == Page::Remote && !pairing::native_handoff() && remote::personal() {
+            self.settings.pairing.tick(false, cx);
+            return;
         }
         if !visible && !restoring {
             return;
@@ -1925,6 +1970,15 @@ impl Bluefin {
                     self.settings_op(Op::Probe);
                 }
             }
+            #[cfg(target_family = "wasm")]
+            Op::Back if model.page == Page::Pair && model.return_to_remote.is_some() => {
+                let more = model.return_to_remote.take() == Some(true);
+                model.leave();
+                self.shelf = if more { Shelf::Remote } else { Shelf::Settings };
+                model.show_remote(more);
+                self.selected = 1;
+                self.reset_scroll();
+            }
             Op::Back if self.shelf == Shelf::Remote => {
                 self.browse(Shelf::More);
                 self.selected = self.order.iter().position(|s| *s == Shelf::Remote).unwrap_or(0);
@@ -1997,6 +2051,23 @@ impl Bluefin {
                 model.show_remote(false);
                 self.selected = 1;
                 self.reset_scroll();
+            }
+            #[cfg(target_family = "wasm")]
+            Op::LinkRemote => {
+                let more = model.remote_from_more;
+                self.open_instance();
+                if self.settings.page == Page::Pair {
+                    self.settings.return_to_remote = Some(more);
+                    self.settings.pairing.device_only = Some(true);
+                }
+            }
+            #[cfg(target_family = "wasm")]
+            Op::Screen(target, role) => {
+                if self.player.is_some() {
+                    model.note = "Close playback before opening Remote.".into();
+                } else if model.page != Page::Remote || !remote::linked(target, role) {
+                    model.note = "Check your personal passkey and the linked device, then try again.".into();
+                }
             }
             Op::OpenRemote => {
                 if self.player.is_some() {
