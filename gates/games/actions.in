@@ -87,3 +87,62 @@ fn idle_tracks_pending_work() {
     assert!(!gate.idle());
     kani::cover!(true);
 }
+
+// One induction step for any history of a single Gate. A pending ticket
+// must be the latest nonzero serial of an active session. No assumptions
+// on the next event, supplied ticket, or authorization decision.
+#[kani::proof]
+fn every_gate_transition_preserves_ownership() {
+    let initial = Gate::default();
+    assert!(!initial.active && initial.pending.is_none() && initial.serial == 0);
+
+    let serial: u64 = kani::any();
+    let active: bool = kani::any();
+    let pending = if active && serial != 0 && kani::any() { Some(Ticket(serial)) } else { None };
+    let mut gate = Gate { serial, active, pending };
+    let allowed: bool = kani::any();
+    let input = Ticket(kani::any());
+    let event: u8 = kani::any();
+    let expected = match event {
+        0 => {
+            gate.activate();
+            kani::cover!(pending.is_some());
+            (serial, true, None)
+        }
+        1 => {
+            gate.revoke();
+            kani::cover!(pending.is_some());
+            (serial, false, None)
+        }
+        2 => {
+            let granted = gate.begin(allowed);
+            if active && allowed && serial < u64::MAX {
+                let new = Some(Ticket(serial + 1));
+                assert!(granted == new, "successful admission must issue the next serial");
+                kani::cover!(pending.is_some());
+                (serial + 1, true, new)
+            } else {
+                assert!(granted.is_none());
+                kani::cover!(pending.is_some() && !allowed);
+                kani::cover!(pending.is_some() && allowed && serial == u64::MAX);
+                (serial, active, pending)
+            }
+        }
+        _ => {
+            let consumed = gate.complete(input, allowed);
+            let current = pending == Some(input);
+            assert!(consumed == (current && allowed), "only authorized pending ticket may commit");
+            kani::cover!(consumed);
+            kani::cover!(current && !allowed);
+            kani::cover!(pending.is_some() && input.0 < serial && allowed);
+            (serial, active, if consumed { None } else { pending })
+        }
+    };
+    assert!(gate.serial == expected.0, "serial changes only on successful admission");
+    assert!(gate.active == expected.1);
+    assert!(gate.pending == expected.2, "pending ownership follows the transition");
+    assert!(gate.idle() == (expected.1 && expected.2.is_none()));
+    if let Some(owner) = gate.pending {
+        assert!(gate.active && gate.serial != 0 && owner.0 == gate.serial);
+    }
+}

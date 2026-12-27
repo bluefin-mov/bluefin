@@ -6,6 +6,7 @@
   "method": "Kani symbolic verification with Forge receipt and negative mutation checks",
   "claims": [
     "current authority at admission and completion",
+    "inductive preservation of one owner through all gate transitions",
     "single successful completion",
     "superseded completion rejection",
     "revoked session rejection",

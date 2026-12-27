@@ -20,8 +20,10 @@ FILES = PRODUCTION + [HERE / name for name in ('verify.py', 'actions.in', 'budge
 COVERS = {'resources::' + name: count for name, count in sorted(dict(
     authorization_is_current=4, completion_is_consumed=1,
     superseded_action_is_rejected=1, revoked_session_cannot_return=1,
-    counter_exhaustion_cannot_reuse_ticket=1, idle_tracks_pending_work=2).items())}
+    counter_exhaustion_cannot_reuse_ticket=1, idle_tracks_pending_work=2, every_gate_transition_preserves_ownership=8).items())}
 FAULTS = (
+    ('every_gate_transition_preserves_ownership', 'self.pending = None;\n        self.active = true;', 'self.active = true;', 'pending ownership follows the transition'),
+    ('every_gate_transition_preserves_ownership', 'self.serial = serial;', 'self.serial = self.serial;', 'serial changes only on successful admission'),
     ('authorization_is_current', '!self.active || !authorized', '!self.active', 'completion requires current authority'),
     ('completion_is_consumed', 'self.pending = None;\n        true', 'true', 'completion cannot repeat'),
     ('superseded_action_is_rejected', 'self.pending != Some(ticket)', 'false', 'old action cannot complete'),

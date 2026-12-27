@@ -319,7 +319,9 @@ impl Bluefin {
             .px_2()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .when_some(insets, |d, (a, b)| d.pt(a).pb(b))
+            // Keep the visible scroll viewport above floating tabs. Bottom padding only
+            // affects the last item and can leave a newly focused game behind a tab.
+            .when_some(insets, |d, (a, b)| d.mt(a).mb(b))
             .child(header);
         for (i, entry) in g.shelf().into_iter().enumerate() {
             let selected = !cfg!(target_os = "tvos") && !self.in_menu && self.selected == i;

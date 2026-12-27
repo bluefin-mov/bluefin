@@ -1327,3 +1327,69 @@ fn home_shortcuts_remain_visible_after_episode_art_loads_on_tv_and_desktop() {
         assert_eq!(p.read(|ui| ui.shelf), Shelf::Movies);
     }
 }
+
+#[test]
+fn more_keeps_remote_visible_during_navigation_and_on_return() {
+    for (width, height, tv) in [(1280., 720., true), (390., 844., false)] {
+        let mut p = Phone::at(width, height);
+        p.window
+            .update(&mut p.app, |root, _, cx| {
+                root.television = tv;
+                root.browse(Shelf::More);
+                root.in_menu = false;
+                root.error = "Offline".into();
+                root.changed(cx);
+            })
+            .unwrap();
+        p.draw();
+        let remote = p.read(|r| r.order.iter().position(|s| *s == Shelf::Remote).unwrap());
+        let assert_visible = |p: &mut Phone, index| {
+            p.read(|r| {
+                assert_eq!(r.shelf, Shelf::More);
+                assert_eq!(r.selected, index);
+                let viewport = r.scroll.bounds();
+                let row = r.scroll.bounds_for_item(index + 1).expect("destination row");
+                let offset = r.scroll.offset().y;
+                assert!(row.top() + offset >= viewport.top() - px(1.));
+                assert!(row.bottom() + offset <= viewport.bottom() + px(1.));
+            });
+        };
+        for i in 1..=remote {
+            dispatch(&mut p, "down");
+            assert_visible(&mut p, i);
+        }
+        assert!(p.read(|r| r.scroll.offset().y < px(0.)));
+        dispatch(&mut p, "enter");
+        assert_eq!(p.read(|r| r.shelf), Shelf::Remote);
+        dispatch(&mut p, "enter");
+        assert_visible(&mut p, remote);
+        for i in (0..remote).rev() {
+            dispatch(&mut p, "up");
+            assert_visible(&mut p, i);
+        }
+    }
+}
+
+#[test]
+fn selected_games_stay_clear_of_floating_phone_tabs() {
+    for (width, height) in [(320., 568.), (390., 844.)] {
+        let mut p = Phone::at(width, height);
+        p.window
+            .update(&mut p.app, |r, _, _| {
+                r.browse(Shelf::Games);
+                r.in_menu = false;
+            })
+            .unwrap();
+        p.draw();
+        for _ in 0..8 {
+            dispatch(&mut p, "down");
+            p.read(|r| {
+                let row = r.scroll.bounds_for_item(r.selected + 1).unwrap();
+                let bottom = row.bottom() + r.scroll.offset().y;
+                assert!(bottom <= px(height - player_layout::NAV_CLEARANCE + 1.),
+                        "Selected game ends at {bottom:?} behind the floating tabs");
+            });
+        }
+        assert!(p.read(|r| r.scroll.offset().y < px(0.)));
+    }
+}

@@ -227,6 +227,7 @@ struct Bluefin {
     data_passes: usize,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    more_scroll: ScrollHandle,
     rails: surface::Rails,
     shelves: shelves::Layout,
     #[cfg(not(target_family = "wasm"))]
@@ -395,6 +396,7 @@ impl Bluefin {
             in_menu: false,
             menu_slot: None,
             scroll: ScrollHandle::new(),
+            more_scroll: ScrollHandle::new(),
             rails: Default::default(),
             shelves: shelves::Layout::load(),
             #[cfg(not(target_family = "wasm"))]
@@ -476,7 +478,16 @@ impl Bluefin {
     }
     fn reset_scroll(&mut self) {
         self.shuffle.focus = None;
-        self.scroll = ScrollHandle::new();
+        // GPUI uses the previous viewport when revealing a row. Keep the
+        // measured More handle across pages so returning from Remote can
+        // reveal its row on the first frame. Ordinary visits start at the top.
+        self.scroll = if self.shelf == Shelf::More {
+            self.more_scroll.set_offset(Default::default());
+            self.more_scroll.scroll_to_item(0);
+            self.more_scroll.clone()
+        } else {
+            ScrollHandle::new()
+        };
         self.rails.clear();
         self.shelves.reset();
         self.feature_choice = 0;
@@ -1577,9 +1588,24 @@ impl Bluefin {
                 this.changed(cx);
             }))
     }
-    fn more(&self, ink: u32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn more(
+        &self,
+        list: gpui::Stateful<gpui::Div>,
+        header: gpui::Div,
+        ink: u32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let editing = self.editing_menu || self.television && !cfg!(target_os = "tvos");
-        let mut page = div().flex().flex_col().gap_2().child(
+        // ScrollHandle measures direct children. Keep all introductory content
+        // in slot zero so destination i stays at i + 1, even with an error.
+        let intro = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_3()
+            .child(header)
+            .when(!self.error.is_empty(), |d| d.child(self.error.clone()));
+        let mut page = list.gap_2().child(intro.child(
             div()
                 .flex()
                 .items_center()
@@ -1610,7 +1636,7 @@ impl Bluefin {
                             })),
                     )
                 }),
-        );
+        ));
         for (i, shelf) in self.order.iter().copied().enumerate() {
             let selected =
                 self.selected == i && !self.in_menu && (editing || self.menu_slot.is_some());
@@ -2699,10 +2725,7 @@ impl Bluefin {
             return list.child(header).child(self.settings_view(stage, ink, cx));
         }
         if self.shelf == Shelf::More {
-            return list
-                .child(header)
-                .when(!self.error.is_empty(), |d| d.child(self.error.clone()))
-                .child(self.more(ink, cx));
+            return self.more(list, header, ink, cx);
         }
         if self.shelf == Shelf::Live
             && self.preferences.directory

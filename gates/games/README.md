@@ -10,12 +10,21 @@ python3 -B gates/games/verify.py --out "$RUN/game-package-proofs.json" \
 ```
 
 The gate imports the entire production `games/resources.rs` module. Kani checks
-all `u64` serial values and arbitrary authorization flags. The nine harnesses
-have seventeen required cover points. Forge checks the proof-bearing workflow,
+all `u64` serial values and arbitrary authorization flags. The ten harnesses
+have twenty-five required cover points. Forge checks the proof-bearing workflow,
 checker digest, source map, generated verifier input and successful receipt.
 The driver rechecks source and tool hashes before writing the receipt. Optional
 archive verification requires matching copies of the five covered production
 files. The archive and release artifact hashes belong with the receipt.
+
+The induction harness checks the default state and one arbitrary transition
+from every valid gate state. A pending ticket belongs to an active gate and
+equals its latest nonzero serial. The harness compares every field against
+the expected result of activation, revocation, admission or completion.
+Denied operations must preserve the owner, including at counter exhaustion.
+This invariant composes across any finite sequence on the same gate. It
+assumes serialized access through those methods. It does not establish
+caller identity across different gates or the lifetime of external handles.
 
 The proved contract requires an active game library and authorization to admit
 an action. Completion checks current authorization and the current pending
@@ -34,7 +43,7 @@ the retained bytes, the loop calls the checked operations, and each visited row
 appends at most once. They do not prove the allocator, HTTP client, JSON parser,
 JavaScript implementation or loop refinement.
 
-The driver also mutates seven guards in temporary files. Every mutation must
+The driver also mutates nine decisions in temporary files. Every mutation must
 produce its intended counterexample. A compiler failure, missing assertion
 failure or successful mutated proof fails the gate.
 
