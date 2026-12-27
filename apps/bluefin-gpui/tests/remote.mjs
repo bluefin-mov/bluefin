@@ -289,6 +289,9 @@ try {
       eventLink('signal', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel')
     })
     assert.equal(await viewer.evaluate(() => stopped), 3)
+    const recovery = await viewer.locator("#bf-remote [role=status]").textContent()
+    assert.match(recovery, /select the linked device again in Remote/)
+    assert.doesNotMatch(recovery, /code|invitation/i)
   }
   const expired = await fixture()
   assert(await expired.evaluate(() => openPanel()))

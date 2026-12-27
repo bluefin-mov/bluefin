@@ -288,7 +288,7 @@ export function openRemote(start, hosted, review, mode, label) {
     })
   }
   function unavailable() {
-    finish('Could not establish a direct screen connection. Use a fresh code and check that the devices can reach each other on the network.')
+    finish('Could not establish a direct screen connection. Check that both devices are on the same network, then select the linked device again in Remote.')
   }
   function updateConnection() {
     if (done || !pc) return
