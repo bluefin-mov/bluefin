@@ -12,12 +12,33 @@ class GpuiWebPolicyTest {
     private val policy = GpuiWebPolicy("")
     private val local = "https://appassets.androidplatform.net"
 
-    @Test fun gameFileSelectionIsLimitedToSmallPrograms() {
+    @Test fun gameFileSelectionUsesPerFormatLimits() {
         assertTrue(gpuiGameFile("test.CH8", 3584))
         assertFalse(gpuiGameFile("test.ch8.exe", 200))
         assertFalse(gpuiGameFile("test.ch8", 3585))
         assertFalse(gpuiGameFile("test.ch8", -1))
         assertFalse(gpuiGameFile(null, 10))
+        assertTrue(gpuiGameFile("program.NES", 16400))
+        assertTrue(gpuiGameFile("program.nes", 2097168))
+        assertFalse(gpuiGameFile("program.nes", 16399))
+        assertFalse(gpuiGameFile("program.nes", 2097169))
+        assertTrue(gpuiGameFile("maze.Bluefin-Level", 4096))
+        assertFalse(gpuiGameFile("maze.bluefin-level", 4097))
+        for (name in listOf(".nes", "../program.nes", "dir\\file.nes", "test.nes.zip", "test.gb", "test.exe")) {
+            assertFalse(gpuiGameFile(name, 24592))
+        }
+    }
+
+    @Test fun gameLinksRequireAnExactOfficialDestinationAndAnExplicitGesture() {
+        for (link in listOf("https://www.retroarch.com/?page=platforms", "https://www.ppsspp.org/download/",
+            "https://dolphin-emu.org/download/", "https://moonlight-stream.org/",
+            "https://store.steampowered.com/remoteplay/", "https://docs.lizardbyte.dev/projects/sunshine/latest/",
+            "https://bluefin.mov/#games")) {
+            assertTrue(link, policy.publisher(link, true, true))
+            assertFalse(policy.publisher(link, false, true))
+            assertFalse(policy.publisher(link, true, false))
+            assertFalse(policy.publisher(link + "?next=elsewhere", true, true))
+        }
     }
 
     @Test fun sharedPlayerCanReadEveryRoomAndOnlyThePackagedNames() {
@@ -381,6 +402,11 @@ class GpuiWebPolicyTest {
     }
 
     @Test fun remoteSelectionAndMenuUseTheExistingRustKeyboardActions() {
+        assertEquals("x" to "KeyX", gpuiGameShortcut(KeyEvent.KEYCODE_BUTTON_X))
+        assertEquals("z" to "KeyZ", gpuiGameShortcut(KeyEvent.KEYCODE_BUTTON_Y))
+        assertEquals(" " to "Space", gpuiGameShortcut(KeyEvent.KEYCODE_BUTTON_SELECT))
+        for (key in listOf(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_X))
+            assertNull(gpuiGameShortcut(key))
         assertEquals(KeyEvent.KEYCODE_ENTER, gpuiRemoteKey(KeyEvent.KEYCODE_DPAD_CENTER))
         assertEquals(KeyEvent.KEYCODE_ENTER, gpuiRemoteKey(KeyEvent.KEYCODE_BUTTON_A))
         assertEquals(KeyEvent.KEYCODE_ESCAPE, gpuiRemoteKey(KeyEvent.KEYCODE_BUTTON_B))

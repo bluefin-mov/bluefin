@@ -70,6 +70,12 @@ native settings change. There is no JavaScript bridge to account data, private
 files or native settings. Only deliberate publisher links can open an external
 app. Device testing is still required for rendering, IME, TV focus and playback.
 
+## Play a local game
+
+In **Games → My games → Add game files**, choose a CHIP-8 program, a supported iNES cartridge, or a shared Bluefin maze. Use files you have permission to play. The system picker passes up to 64 selections to this session. The shared player checks their contents. **Games → Emulators** also offers links to the official projects for other platforms.
+
+On the Android app, the D-pad steers a cartridge game. Press X for NES A, Y for NES B, Select for NES Select, A for Start, and B for the pause menu. You can also use the labeled buttons on the screen. See the [Games guide](../bluefin-gpui/GAMES.md) for supported cartridges, controls and the level format.
+
 ## Mesh invitation connection
 
 Connect accepts an MC1 code or Bluefin invitation link, a photo, or an imported image/screenshot. Camera and image-picker actions depend on installed platform handlers; manual entry remains available on TV. The shared Rust decoder validates exactly one invitation before any connection starts. Captured photos use a private temporary provider and are removed after import or cancellation. Codes, passkey options and image bytes are excluded from saved-instance state.

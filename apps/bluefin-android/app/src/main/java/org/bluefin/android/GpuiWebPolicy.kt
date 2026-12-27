@@ -25,6 +25,15 @@ private val podcastPage = Regex("""https://podcasts\.apple\.com/us/podcast/[A-Za
 private val storeLink = Regex("""https://(?:books\.apple\.com/[a-z]{2}/(?:audio)?book|podcasts\.apple\.com/[a-z]{2}/podcast)/id[1-9][0-9]{0,15}""")
 // These are explicit handoffs from the trusted page, never fetch targets.
 // A provider search accepts one encoded title and no arbitrary parameters.
+private val gameDestinations = setOf(
+    "https://www.retroarch.com/?page=platforms",
+    "https://www.ppsspp.org/download/",
+    "https://dolphin-emu.org/download/",
+    "https://moonlight-stream.org/",
+    "https://store.steampowered.com/remoteplay/",
+    "https://docs.lizardbyte.dev/projects/sunshine/latest/"
+)
+
 private val sportsDestinations = setOf(
     "https://www.nfl.com/ways-to-watch",
     "https://www.nfl.com/network/watch/how-to-watch",
@@ -158,7 +167,11 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
     }
 
     fun publisher(url: String, mainFrame: Boolean, gesture: Boolean): Boolean {
-        if (!mainFrame || !gesture || !catalogPublicHttps(url)) return false
+        if (!mainFrame || !gesture) return false
+        // The party host is a single approved fragment. Other publisher links reject fragments.
+        if (url == "https://bluefin.mov/#games") return true
+        if (!catalogPublicHttps(url)) return false
+        if (url in gameDestinations) return true
         val uri = URI(url)
         if (url.matches(Regex("""https://en\.wikipedia\.org/\?curid=[1-9][0-9]{0,11}"""))) return true
         if (podcastPage.matches(url) || storeLink.matches(url)) return true

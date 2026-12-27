@@ -421,6 +421,22 @@ class GpuiActivity : ComponentActivity() {
             view.post { updateOutputVolume() }
             return handled
         }
+        // A and B remain Enter and Back. A console also needs two independent
+        // action buttons and Select. Never type these shortcuts into other views.
+        val shortcut = gpuiGameShortcut(event.keyCode)
+        if (shortcut != null && event.action in KeyEvent.ACTION_DOWN..KeyEvent.ACTION_UP) {
+            if (event.repeatCount == 0) {
+                val type = if (event.action == KeyEvent.ACTION_DOWN) "keydown" else "keyup"
+                view.evaluateJavascript("""
+                    if (window.bluefinPlayingGame === true) {
+                      document.querySelector('textarea')?.dispatchEvent(new KeyboardEvent('$type', {
+                        key:'${shortcut.first}',code:'${shortcut.second}',bubbles:true,cancelable:true
+                      }))
+                    }
+                """.trimIndent(), null)
+            }
+            return true
+        }
         val code = gpuiRemoteKey(event.keyCode) ?: return super.dispatchKeyEvent(event)
         if (event.action == KeyEvent.ACTION_DOWN) {
             exitUntil = 0L
@@ -551,8 +567,24 @@ private fun workerScript(assets: AssetManager): WebResourceResponse = try {
     ), assets.open("gpui/media-worker.js"))
 } catch (_: IOException) { denied() }
 
-internal fun gpuiGameFile(name: String?, size: Long) =
-    name != null && name.length in 5..255 && name.endsWith(".ch8", ignoreCase = true) && size in 2L..3584L
+// Match game-controls.js. GPUI validates the selected bytes before running them.
+internal fun gpuiGameFile(name: String?, size: Long): Boolean {
+    if (name == null || name.length !in 5..255 || name.lastIndexOf('.') <= 0 ||
+        name.any { it == '/' || it == '\\' || it.isISOControl() }) return false
+    return when (name.substringAfterLast('.').lowercase()) {
+        "ch8" -> size in 2L..3584L
+        "nes" -> size in 16400L..2097168L
+        "bluefin-level" -> size in 2L..4096L
+        else -> false
+    }
+}
+
+internal fun gpuiGameShortcut(key: Int): Pair<String, String>? = when (key) {
+    KeyEvent.KEYCODE_BUTTON_X -> "x" to "KeyX"
+    KeyEvent.KEYCODE_BUTTON_Y -> "z" to "KeyZ"
+    KeyEvent.KEYCODE_BUTTON_SELECT -> " " to "Space"
+    else -> null
+}
 
 internal fun gpuiRemoteKey(key: Int): Int? = when (key) {
     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A -> KeyEvent.KEYCODE_ENTER
