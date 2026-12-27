@@ -386,7 +386,7 @@ fn settings_subpages_edit_cancel_and_public_source_rows() {
     a.press("down");
     a.press("space");
     a.page(Shelf::Sources);
-    let last = Bluefin::FIRST_TOGGLE + markets::choices("US").len() + 4;
+    let last = Bluefin::FIRST_TOGGLE + markets::choices("US").len() + 5;
     for i in 1..=last {
         a.press("down");
         a.read(|ui| assert_eq!(ui.selected, i));
@@ -404,6 +404,12 @@ fn settings_subpages_edit_cancel_and_public_source_rows() {
     a.page(Shelf::Sources);
     a.press("escape");
     a.read(|ui| assert_eq!(ui.settings.title(), "Sources"));
+    a.press("enter");
+    a.page(Shelf::Sources);
+    for _ in 0..last { a.press("down"); }
+    a.press("enter");
+    a.page(Shelf::Games);
+    a.read(|ui| assert!(!ui.games.active()));
 }
 
 #[test]

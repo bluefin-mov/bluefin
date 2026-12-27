@@ -1,0 +1,126 @@
+// Model only the boundaries of the URL library. Every parsed destination
+// carries an arbitrary origin and resource identity. Both rejected input and
+// clearing the field make parse return None. Review and its method bodies
+// come directly from the gateway module.
+mod gateway {
+    use super::{Input, Origin, Url};
+
+    // PRODUCTION_REVIEW
+
+    impl Desktop {
+        fn parse(value: Input, _local: ()) -> Option<Self> {
+            match value {
+                Input::Parsed(link) => Some(Self { link }),
+                Input::Cleared | Input::Rejected => None,
+            }
+        }
+    }
+
+    pub(super) fn at(ticket: u32) -> Review {
+        Review { ticket, pending: None }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Origin(u64);
+
+impl Origin {
+    fn ascii_serialization(self) -> Self {
+        self
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Url {
+    origin: Origin,
+    resource: u64,
+}
+
+impl Url {
+    fn arbitrary() -> Self {
+        Self { origin: Origin(kani::any()), resource: kani::any() }
+    }
+
+    fn origin(&self) -> Origin {
+        self.origin
+    }
+}
+
+enum Input {
+    Parsed(Url),
+    Cleared,
+    Rejected,
+}
+
+#[kani::proof]
+fn gateway_one_shot() {
+    let mut review = gateway::Review::default();
+    let link = Url::arbitrary();
+    let approved = Origin(kani::any());
+    let attempt: u32 = kani::any();
+    assert!(review.connect(attempt, approved).is_none());
+    let shown = review.begin(Input::Parsed(link), ());
+    assert!(shown == Some((1, link.origin)), "review must display the parsed origin");
+    let result = review.connect(attempt, approved);
+    let authorized = attempt == 1 && approved == link.origin;
+    assert!(result == authorized.then_some(link), "origin and ticket must both match");
+    assert!(review.connect(1, link.origin).is_none(), "every attempt consumes the grant");
+    kani::cover!(result.is_some());
+    kani::cover!(attempt == 1 && approved != link.origin);
+    kani::cover!(attempt != 1 && approved == link.origin);
+}
+
+#[kani::proof]
+fn gateway_replacement() {
+    let first = Url::arbitrary();
+    let next = Url::arbitrary();
+    let initial: u32 = kani::any();
+    kani::assume(initial < u32::MAX - 1);
+    let mut review = gateway::at(initial);
+    let (old, origin) = review.begin(Input::Parsed(first), ()).unwrap();
+    assert!(old == initial + 1 && origin == first.origin);
+    let (current, displayed) = review.begin(Input::Parsed(next), ()).unwrap();
+    assert!(current == old + 1 && displayed == next.origin, "replacement must issue a new ticket");
+    let stale: bool = kani::any();
+    let result = if stale {
+        review.connect(old, origin)
+    } else {
+        review.connect(current, displayed)
+    };
+    assert!(result == (!stale).then_some(next), "stale review cannot launch a replacement");
+    assert!(review.connect(current, displayed).is_none());
+    kani::cover!(stale && first == next);
+    kani::cover!(stale && first.origin == next.origin && first.resource != next.resource);
+    kani::cover!(stale && first.origin != next.origin);
+    kani::cover!(!stale && first != next && result == Some(next));
+}
+
+#[kani::proof]
+fn gateway_failed_review() {
+    let first = Url::arbitrary();
+    let initial: u32 = kani::any();
+    kani::assume(initial < u32::MAX);
+    let mut review = gateway::at(initial);
+    let (last, origin) = review.begin(Input::Parsed(first), ()).unwrap();
+    let cancel: bool = kani::any();
+    let exhausted = last == u32::MAX;
+    let value = if exhausted {
+        Input::Parsed(Url::arbitrary())
+    } else if cancel {
+        Input::Cleared
+    } else {
+        Input::Rejected
+    };
+    assert!(review.begin(value, ()).is_none(), "exhausted tickets must not wrap");
+    assert!(review.connect(last, origin).is_none(), "failed review must clear prior consent");
+    let again = review.begin(Input::Parsed(first), ());
+    if exhausted {
+        assert!(again.is_none());
+    } else {
+        assert!(again == Some((last + 1, origin)), "cancellation cannot recycle a ticket");
+        assert!(review.connect(last, origin).is_none());
+    }
+    kani::cover!(exhausted);
+    kani::cover!(!exhausted && cancel);
+    kani::cover!(!exhausted && !cancel);
+}

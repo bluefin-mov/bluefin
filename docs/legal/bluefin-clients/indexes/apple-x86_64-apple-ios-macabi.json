@@ -94,7 +94,8 @@
       "version": "0.23.1",
       "texts": [
         "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
-        "../third-party/texts/ab499c75a0f0da8e0fe83bf9ba3a27e5c39705310f07107c6c66b69958d2401c.txt"
+        "../third-party/texts/ab499c75a0f0da8e0fe83bf9ba3a27e5c39705310f07107c6c66b69958d2401c.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/base64/0.23.1"
     },
@@ -112,7 +113,8 @@
       "version": "2.13.2",
       "texts": [
         "../third-party/texts/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb.txt",
-        "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt"
+        "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/bitflags/2.13.2"
     },
@@ -192,7 +194,8 @@
       "version": "1.0.5",
       "texts": [
         "../third-party/texts/378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397.txt",
-        "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt"
+        "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/cfg-if/1.0.5"
     },
@@ -201,7 +204,8 @@
       "version": "0.10.2",
       "texts": [
         "../third-party/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
-        "../third-party/texts/b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0.txt"
+        "../third-party/texts/b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/chacha20/0.10.2"
     },
@@ -219,7 +223,8 @@
       "version": "0.5.4",
       "texts": [
         "../third-party/texts/70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9.txt",
-        "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
+        "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/cmov/0.5.4"
     },
@@ -300,7 +305,8 @@
       "version": "0.2.2",
       "texts": [
         "../third-party/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
-        "../third-party/texts/d2e7ec5355c96eeade56b09187ceb48a6a30299da3ce7531a66d3d11405ab963.txt"
+        "../third-party/texts/d2e7ec5355c96eeade56b09187ceb48a6a30299da3ce7531a66d3d11405ab963.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/crypto-common/0.2.2"
     },
@@ -429,7 +435,8 @@
       "version": "1.0.3",
       "texts": [
         "../third-party/texts/7365cc8878a1d7ce155a58c4ca09c3d7a6be413efa5334a80ea842912b669349.txt",
-        "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt"
+        "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/equivalent/1.0.3"
     },
@@ -464,7 +471,8 @@
       "package": "foldhash",
       "version": "0.2.0",
       "texts": [
-        "../third-party/texts/b1181a40b2a7b25cf66fd01481713bc1005df082c53ef73e851e55071b102744.txt"
+        "../third-party/texts/b1181a40b2a7b25cf66fd01481713bc1005df082c53ef73e851e55071b102744.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/foldhash/0.2.0"
     },
@@ -481,7 +489,8 @@
       "version": "0.3.34",
       "texts": [
         "../third-party/texts/275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427.txt",
-        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt"
+        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/futures-channel/0.3.34"
     },
@@ -490,7 +499,8 @@
       "version": "0.3.34",
       "texts": [
         "../third-party/texts/275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427.txt",
-        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt"
+        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/futures-core/0.3.34"
     },
@@ -499,7 +509,8 @@
       "version": "0.3.34",
       "texts": [
         "../third-party/texts/275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427.txt",
-        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt"
+        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/futures-io/0.3.34"
     },
@@ -518,7 +529,8 @@
       "version": "0.3.34",
       "texts": [
         "../third-party/texts/275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427.txt",
-        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt"
+        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/futures-sink/0.3.34"
     },
@@ -527,7 +539,8 @@
       "version": "0.3.34",
       "texts": [
         "../third-party/texts/275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427.txt",
-        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt"
+        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/futures-task/0.3.34"
     },
@@ -536,7 +549,8 @@
       "version": "0.3.34",
       "texts": [
         "../third-party/texts/275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427.txt",
-        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt"
+        "../third-party/texts/6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/futures-util/0.3.34"
     },
@@ -786,7 +800,8 @@
       "version": "0.2.191",
       "texts": [
         "../third-party/texts/123a331b5dbf04c30097fa43b8f858bc85df671fe776de498d01f3d6b7c1f69e.txt",
-        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt"
+        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/libc/0.2.191"
     },
@@ -803,7 +818,8 @@
       "version": "0.4.35",
       "texts": [
         "../third-party/texts/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb.txt",
-        "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt"
+        "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/log/0.4.35"
     },
@@ -1140,7 +1156,8 @@
       "texts": [
         "../third-party/texts/6df43f6f4b5d4587f3d8d71e45532c688fd168afa5fe89d571cb32fa09c4ef51.txt",
         "../third-party/texts/8b6e9feec03e7c9a5facb26855cecd31662bf989b636bcfe79521bdf8ac863f0.txt",
-        "../third-party/texts/92b81db30f7ab6d693e0af5661a40d273ca1947e891123ed823924192c10cbc7.txt"
+        "../third-party/texts/92b81db30f7ab6d693e0af5661a40d273ca1947e891123ed823924192c10cbc7.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/rand_core/0.10.1"
     },
@@ -1237,7 +1254,8 @@
       "version": "1.0.23",
       "texts": [
         "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
-        "../third-party/texts/c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566.txt"
+        "../third-party/texts/c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/ryu/1.0.23"
     },
@@ -1281,7 +1299,8 @@
       "version": "0.11.19",
       "texts": [
         "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
-        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt"
+        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/serde_bytes/0.11.19"
     },
@@ -1387,7 +1406,8 @@
       "package": "slab",
       "version": "0.4.12",
       "texts": [
-        "../third-party/texts/8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18.txt"
+        "../third-party/texts/8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/slab/0.4.12"
     },
@@ -1464,7 +1484,8 @@
       "package": "subtle",
       "version": "2.6.1",
       "texts": [
-        "../third-party/texts/d1fc1bc0d155df60b2e7705b6b2ae02a05c96f948e1cec6e2fb86360b09f346b.txt"
+        "../third-party/texts/d1fc1bc0d155df60b2e7705b6b2ae02a05c96f948e1cec6e2fb86360b09f346b.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/subtle/2.6.1"
     },
@@ -1499,7 +1520,8 @@
       "version": "2.0.21",
       "texts": [
         "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
-        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt"
+        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/thiserror/2.0.21"
     },
@@ -1616,7 +1638,8 @@
       "package": "tracing",
       "version": "0.1.44",
       "texts": [
-        "../third-party/texts/898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1.txt"
+        "../third-party/texts/898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/tracing/0.1.44"
     },
@@ -1643,7 +1666,8 @@
       "texts": [
         "../third-party/texts/516b24e051bf5630880ebbd55c40a25ce9552ebaf8970a53e8976eb70e522406.txt",
         "../third-party/texts/a825bd853ab71619a4923d7b4311221427848070ff44d990da39b0b274c1683f.txt",
-        "../third-party/texts/db11fec9946737df39ca3898d9cd8c10ec6f6c3a884a6802b0ad0b81b4e8f23a.txt"
+        "../third-party/texts/db11fec9946737df39ca3898d9cd8c10ec6f6c3a884a6802b0ad0b81b4e8f23a.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/typenum/1.20.1"
     },
@@ -1755,7 +1779,8 @@
       "package": "zmij",
       "version": "1.0.23",
       "texts": [
-        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/zmij/1.0.23"
     },
@@ -1763,9 +1788,10 @@
       "package": "adler2",
       "version": "2.0.1",
       "texts": [
+        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
         "../third-party/texts/861399f8c21c042b110517e76dc6b63a2b334276c8cf17412fc3c8908ca8dc17.txt",
         "../third-party/texts/8ada45cd9f843acf64e4722ae262c622a2b3b3007c7310ef36ac1061a30f6adb.txt",
-        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/adler2/2.0.1"
     },
@@ -1896,8 +1922,9 @@
       "package": "cipher",
       "version": "0.5.2",
       "texts": [
+        "../third-party/texts/950d712c518a02fcb7cff96950aee304a1cc5283361712c980ea21e8d6d669a5.txt",
         "../third-party/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
-        "../third-party/texts/950d712c518a02fcb7cff96950aee304a1cc5283361712c980ea21e8d6d669a5.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/cipher/0.5.2"
     },
@@ -2022,8 +2049,9 @@
       "package": "flate2",
       "version": "1.1.11",
       "texts": [
+        "../third-party/texts/025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112.txt",
         "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
-        "../third-party/texts/025436edff4cfcdde17a5811fdea78892d8482efd1abdec5a17872d07a4f2112.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/flate2/1.1.11"
     },
@@ -2104,8 +2132,9 @@
       "package": "inout",
       "version": "0.2.6",
       "texts": [
+        "../third-party/texts/a07fcacc3c60de4dc0fab10ac9d6aaba7379974e28451c99da7f7df09c25b28c.txt",
         "../third-party/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
-        "../third-party/texts/a07fcacc3c60de4dc0fab10ac9d6aaba7379974e28451c99da7f7df09c25b28c.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/inout/0.2.6"
     },
@@ -2114,7 +2143,8 @@
       "version": "1.0.19",
       "texts": [
         "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
-        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt"
+        "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/itoa/1.0.19"
     },
@@ -2187,10 +2217,11 @@
       "package": "miniz_oxide",
       "version": "0.9.1",
       "texts": [
-        "../third-party/texts/4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b.txt",
+        "../third-party/texts/0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39.txt",
         "../third-party/texts/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt",
+        "../third-party/texts/4108245a1f2df9d4e94df8abed5b4ba0759bb2f9b40a6b939f1be141077ae50b.txt",
         "../third-party/texts/799e9ca9d179295ef372f25d3769cdda7d25bb2668add6a6a1e22d1e4c678b8d.txt",
-        "../third-party/texts/0a54e647fe54104658b5e563c04c6f9edf251710e47bce692e0bd990a4ddaa39.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/miniz_oxide/0.9.1"
     },
@@ -2269,8 +2300,9 @@
       "package": "num-traits",
       "version": "0.2.19",
       "texts": [
+        "../third-party/texts/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb.txt",
         "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
-        "../third-party/texts/6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/num-traits/0.2.19"
     },
@@ -2513,7 +2545,8 @@
       "package": "simd-adler32",
       "version": "0.3.10",
       "texts": [
-        "../third-party/texts/42a35170233e83e18856792e748de4c1ce4a63b2afce9a370c89ef3fe23f9f2d.txt"
+        "../third-party/texts/42a35170233e83e18856792e748de4c1ce4a63b2afce9a370c89ef3fe23f9f2d.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/simd-adler32/0.3.10"
     },
@@ -3051,8 +3084,9 @@
       "package": "block-buffer",
       "version": "0.12.2",
       "texts": [
+        "../third-party/texts/98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01.txt",
         "../third-party/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
-        "../third-party/texts/98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/block-buffer/0.12.2"
     },
@@ -3106,8 +3140,9 @@
       "package": "cpufeatures",
       "version": "0.3.2",
       "texts": [
+        "../third-party/texts/73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa.txt",
         "../third-party/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
-        "../third-party/texts/73b9dc2e79c7308998dd30296e073aefaefb944a68fb89aa412c23c0edcabcaa.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/cpufeatures/0.3.2"
     },
@@ -3115,8 +3150,9 @@
       "package": "crc32fast",
       "version": "1.5.6",
       "texts": [
+        "../third-party/texts/61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf.txt",
         "../third-party/texts/c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08.txt",
-        "../third-party/texts/61d383b05b87d78f94d2937e2580cce47226d17823c0430fbcad09596537efcf.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/crc32fast/1.5.6"
     },
@@ -3133,8 +3169,9 @@
       "package": "ctutils",
       "version": "0.4.9",
       "texts": [
+        "../third-party/texts/91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt",
-        "../third-party/texts/91585c36e4fb9ab4ca0d3dfac5d66d3c0c62cc51f640a0e1196542daf2267eae.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/ctutils/0.4.9"
     },
@@ -3179,8 +3216,9 @@
       "package": "getrandom",
       "version": "0.4.4",
       "texts": [
+        "../third-party/texts/523a42c25d245dde9c015f882cec7f4555aad883382a6cf19b4b7d9b2cd5419b.txt",
         "../third-party/texts/aaff376532ea30a0cd5330b9502ad4a4c8bf769c539c87ffe78819d188a18ebf.txt",
-        "../third-party/texts/523a42c25d245dde9c015f882cec7f4555aad883382a6cf19b4b7d9b2cd5419b.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/getrandom/0.4.4"
     },
@@ -3197,6 +3235,7 @@
       "version": "0.17.2",
       "texts": [
         "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt",
         "../third-party/texts/ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2.txt"
       ],
       "reference": "https://crates.io/crates/hashbrown/0.17.2"
@@ -3214,8 +3253,9 @@
       "package": "hybrid-array",
       "version": "0.4.16",
       "texts": [
+        "../third-party/texts/70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9.txt",
         "../third-party/texts/a9040321c3712d8fd0b09cf52b17445de04a23a10165049ae187cd39e5c86be5.txt",
-        "../third-party/texts/70c9d40f1f9545c3f133b8a67206e89da850f6468eed072281bb3701514114a9.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/hybrid-array/0.4.16"
     },
@@ -3249,6 +3289,7 @@
       "version": "2.15.0",
       "texts": [
         "../third-party/texts/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt",
         "../third-party/texts/ecc269ef87fd38a1d98e30bfac9ba964a9dbd9315c3770fed98d4d7cb5882055.txt"
       ],
       "reference": "https://crates.io/crates/indexmap/2.15.0"
@@ -3330,7 +3371,8 @@
       "texts": [
         "../third-party/texts/01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f.txt",
         "../third-party/texts/0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f.txt",
-        "../third-party/texts/7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c.txt"
+        "../third-party/texts/7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/memchr/2.8.4"
     },
@@ -3445,7 +3487,8 @@
       "version": "0.2.19",
       "texts": [
         "../third-party/texts/0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594.txt",
-        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/pin-project-lite/0.2.19"
     },
@@ -3480,9 +3523,10 @@
       "package": "rand",
       "version": "0.10.5",
       "texts": [
-        "../third-party/texts/b45e2cf53cd85e1c44330bdaf8dea7102f3703a113c849009b058bb43d6e2d86.txt",
+        "../third-party/texts/209fbbe0ad52d9235e37badf9cadfe4dbdc87203179c0899e738b39ade42177b.txt",
         "../third-party/texts/35242e7a83f69875e6edeff02291e688c97caafe2f8902e4e19b49d3e78b4cab.txt",
-        "../third-party/texts/209fbbe0ad52d9235e37badf9cadfe4dbdc87203179c0899e738b39ade42177b.txt"
+        "../third-party/texts/b45e2cf53cd85e1c44330bdaf8dea7102f3703a113c849009b058bb43d6e2d86.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/rand/0.10.5"
     },
@@ -3527,8 +3571,9 @@
       "package": "serde",
       "version": "1.0.230",
       "texts": [
+        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
         "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
-        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/serde/1.0.230"
     },
@@ -3536,8 +3581,9 @@
       "package": "serde_core",
       "version": "1.0.230",
       "texts": [
+        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
         "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
-        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/serde_core/1.0.230"
     },
@@ -3545,8 +3591,9 @@
       "package": "serde_json",
       "version": "1.0.157",
       "texts": [
+        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt",
         "../third-party/texts/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt",
-        "../third-party/texts/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/serde_json/1.0.157"
     },
@@ -3614,8 +3661,9 @@
       "package": "tracing-core",
       "version": "0.1.37",
       "texts": [
+        "../third-party/texts/58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79.txt",
         "../third-party/texts/898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1.txt",
-        "../third-party/texts/58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/tracing-core/0.1.37"
     },
@@ -3632,9 +3680,10 @@
       "package": "zerocopy",
       "version": "0.8.66",
       "texts": [
-        "../third-party/texts/9d185ac6703c4b0453974c0d85e9eee43e6941009296bb1f5eb0b54e2329e9f3.txt",
+        "../third-party/texts/1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df.txt",
         "../third-party/texts/83c1763356e822adde0a2cae748d938a73fdc263849ccff6b27776dff213bd32.txt",
-        "../third-party/texts/1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df.txt"
+        "../third-party/texts/9d185ac6703c4b0453974c0d85e9eee43e6941009296bb1f5eb0b54e2329e9f3.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/zerocopy/0.8.66"
     },
@@ -3642,8 +3691,9 @@
       "package": "zeroize",
       "version": "1.9.2",
       "texts": [
+        "../third-party/texts/8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b.txt",
         "../third-party/texts/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt",
-        "../third-party/texts/8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b.txt"
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/zeroize/1.9.2"
     },
@@ -3651,7 +3701,8 @@
       "package": "zlib-rs",
       "version": "0.6.9",
       "texts": [
-        "../third-party/texts/e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba.txt"
+        "../third-party/texts/e72111c52b7d96ebe25348dee19f0744f444d3c95ae6b1ecb6ccaecc5bce05ba.txt",
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
       ],
       "reference": "https://crates.io/crates/zlib-rs/0.6.9"
     },
@@ -3664,9 +3715,307 @@
         "../third-party/texts/d201d14804d3bcd3b944147173175e4abfbd838b7c8069b6bd3452496bf13e6c.txt"
       ],
       "reference": "https://crates.io/crates/zune-core/0.5.4"
+    },
+    {
+      "package": "bincode",
+      "version": "2.0.1",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/bincode/2.0.1"
+    },
+    {
+      "package": "dirs",
+      "version": "6.0.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/dirs/6.0.0"
+    },
+    {
+      "package": "dirs-sys",
+      "version": "0.5.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/dirs-sys/0.5.0"
+    },
+    {
+      "package": "erased-serde",
+      "version": "0.4.11",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/erased-serde/0.4.11"
+    },
+    {
+      "package": "js-sys",
+      "version": "0.3.107",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/js-sys/0.3.107"
+    },
+    {
+      "package": "libm",
+      "version": "0.2.16",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/libm/0.2.16"
+    },
+    {
+      "package": "libredox",
+      "version": "0.1.25",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/libredox/0.1.25"
+    },
+    {
+      "package": "option-ext",
+      "version": "0.2.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/option-ext/0.2.0"
+    },
+    {
+      "package": "r-efi",
+      "version": "7.2.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/r-efi/7.2.0"
+    },
+    {
+      "package": "redox_users",
+      "version": "0.5.3",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/redox_users/0.5.3"
+    },
+    {
+      "package": "rmp",
+      "version": "0.8.15",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/rmp/0.8.15"
+    },
+    {
+      "package": "rmp-serde",
+      "version": "1.3.1",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/rmp-serde/1.3.1"
+    },
+    {
+      "package": "serde_fmt",
+      "version": "1.1.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/serde_fmt/1.1.0"
+    },
+    {
+      "package": "sval",
+      "version": "2.22.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/sval/2.22.0"
+    },
+    {
+      "package": "sval_buffer",
+      "version": "2.22.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/sval_buffer/2.22.0"
+    },
+    {
+      "package": "sval_dynamic",
+      "version": "2.22.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/sval_dynamic/2.22.0"
+    },
+    {
+      "package": "sval_fmt",
+      "version": "2.22.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/sval_fmt/2.22.0"
+    },
+    {
+      "package": "sval_json",
+      "version": "2.22.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/sval_json/2.22.0"
+    },
+    {
+      "package": "sval_nested",
+      "version": "2.22.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/sval_nested/2.22.0"
+    },
+    {
+      "package": "sval_ref",
+      "version": "2.22.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/sval_ref/2.22.0"
+    },
+    {
+      "package": "sval_serde",
+      "version": "2.22.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/sval_serde/2.22.0"
+    },
+    {
+      "package": "tetanes-core",
+      "version": "1.0.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/tetanes-core/1.0.0"
+    },
+    {
+      "package": "typeid",
+      "version": "1.0.3",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/typeid/1.0.3"
+    },
+    {
+      "package": "unicode-ident",
+      "version": "1.0.27",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/unicode-ident/1.0.27"
+    },
+    {
+      "package": "unty",
+      "version": "0.0.4",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/unty/0.0.4"
+    },
+    {
+      "package": "valuable",
+      "version": "0.1.1",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/valuable/0.1.1"
+    },
+    {
+      "package": "value-bag",
+      "version": "1.14.1",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/value-bag/1.14.1"
+    },
+    {
+      "package": "value-bag-serde1",
+      "version": "1.14.1",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/value-bag-serde1/1.14.1"
+    },
+    {
+      "package": "value-bag-sval2",
+      "version": "1.14.1",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/value-bag-sval2/1.14.1"
+    },
+    {
+      "package": "vibe-emu-core",
+      "version": "0.1.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/vibe-emu-core/0.1.0"
+    },
+    {
+      "package": "wasm-bindgen",
+      "version": "0.2.130",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/wasm-bindgen/0.2.130"
+    },
+    {
+      "package": "wasm-bindgen-shared",
+      "version": "0.2.130",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/wasm-bindgen-shared/0.2.130"
+    },
+    {
+      "package": "web-sys",
+      "version": "0.3.107",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/web-sys/0.3.107"
+    },
+    {
+      "package": "web-time",
+      "version": "1.1.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/web-time/1.1.0"
+    },
+    {
+      "package": "windows-link",
+      "version": "0.101.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/windows-link/0.101.0"
+    },
+    {
+      "package": "windows-sys",
+      "version": "0.101.0",
+      "texts": [
+        "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt"
+      ],
+      "reference": "https://crates.io/crates/windows-sys/0.101.0"
     }
   ],
   "mesh_source_supplement": "../third-party/mesh-protocol-sources-20261201.json",
   "network_source_supplement": "../third-party/mesh-network-source-update-20261201.json",
-  "native_source_supplement": "../third-party/native-runtime-20261226.json"
+  "native_source_supplement": "../third-party/native-runtime-20261226.json",
+  "game_runtime_supplement": {
+    "scope": "Conservative all-target normal-edge emulator dependency closure, excluding procedural macros and build-only edges. Final linkage and complete client graphs are not certified.",
+    "roots": [
+      "tetanes-core",
+      "vibe-emu-core"
+    ],
+    "notice": "../GAME-RUNTIME-NOTICES.txt",
+    "combined_notice": "../third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt",
+    "evidence": "../third-party/game-runtime-20261227.json"
+  }
 }

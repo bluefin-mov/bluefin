@@ -25,7 +25,7 @@ function chooseChips(folder) {
     input.type = 'file'
     input.multiple = true
     const desktop = gamePlatform() === 3
-    input.accept = '.ch8,.nes,.bluefin-level' + (desktop ? ',.acf' : '')
+    input.accept = '.ch8,.nes,.gb,.gbc,.bluefin-level' + (nativeGames() ? '' : ',.bluefin-games') + (desktop ? ',.acf' : '')
     if (folder) input.webkitdirectory = true
     input.oncancel = () => reject(new Error('Cancelled'))
     input.onchange = async () => {
@@ -35,10 +35,10 @@ function chooseChips(folder) {
       for (let i = 0; i < Math.min(files.length, 200000) && games.length < 5000; i++) {
         const file = files[i]
         const steam = desktop && /^appmanifest_[0-9]+\.acf$/i.test(file.name)
-        const type = /\.bluefin-level$/i.test(file.name) ? 'level' : /\.nes$/i.test(file.name) ? 'nes' : /\.ch8$/i.test(file.name) ? 'chip' : ''
+        const type = /\.bluefin-level$/i.test(file.name) ? 'level' : /\.nes$/i.test(file.name) ? 'nes' : /\.ch8$/i.test(file.name) ? 'chip' : /\.gbc?$/i.test(file.name) ? 'handheld' : /\.bluefin-games$/i.test(file.name) ? 'source' : ''
         if ((!steam && !type) || /[\/\\]/.test(file.name) || file.size < 2) continue
-        const limit = steam ? 65536 : type === 'level' ? 4096 : type === 'nes' ? 2097168 : 3584
-        if (file.size > limit || (type === 'nes' && cartridgeBytes + file.size > 64 * 1024 * 1024)) continue
+        const limit = steam ? 65536 : type === 'level' ? 4096 : type === 'nes' ? 2097168 : type === 'handheld' ? 8388608 : type === 'source' ? 65536 : 3584
+        if (file.size > limit || (['nes','handheld'].includes(type) && cartridgeBytes + file.size > 64 * 1024 * 1024)) continue
         const relative = folder ? file.webkitRelativePath || file.name : file.name
         const parts = relative.split('/')
         if (parts.length > 14 || parts.some(p => p === '..' || p === '.' || !p) || relative.includes('\\') || relative.length > 4096) continue
@@ -48,9 +48,10 @@ function chooseChips(folder) {
             if (game) games.push(game)
             continue
           }
+          if(type==='source'){if(nativeGames())continue;const selected=await importGameSource(await file.text(),64*1024*1024-cartridgeBytes);games.sourceAddress=selected.sourceAddress;cartridgeBytes+=selected.reduce((n,g)=>n+g[1].byteLength,0);games.push(...selected.slice(0,5000-games.length));continue}
           const bytes = new Uint8Array(await file.arrayBuffer())
           if (bytes.length !== file.size) continue
-          if (type === 'nes') cartridgeBytes += bytes.length
+          if (type === 'nes' || type === 'handheld') cartridgeBytes += bytes.length
           const name = file.name.slice(0, file.name.lastIndexOf('.'))
           games.push(type === 'chip' ? [name, bytes] : [name, bytes, type])
         } catch {}
@@ -119,6 +120,11 @@ export function playing(active) {
 export function exportMaze(data) {
   if (typeof data !== 'string' || data.length > 4096) return false
   try {
+    const bridge = nativeGames()
+    if (bridge) {
+      Promise.resolve(bridge.postMessage({op:'export', data})).catch(() => {})
+      return true
+    }
     const file = new File([data], 'maze.bluefin-level', {type:'application/octet-stream'})
     if (navigator.canShare?.({files:[file]})) {
       navigator.share({files:[file]}).catch(() => {})
@@ -162,4 +168,121 @@ export function silenceConsole() {
   for (const voice of voices) voice.stop()
   voices.clear()
   nextSample = 0
+}
+
+// A source supplies data-only games. Every import is an explicit, confirmed read.
+let gameSourceController
+function nativeGames() {
+  const bridge = window.webkit?.messageHandlers?.bluefinGames ?? window.bluefinGames
+  return typeof bridge?.postMessage === 'function' ? bridge : null
+}
+export function cancelGameImports() {
+  gameSourceController?.abort()
+  gameSourceController = undefined
+}
+// The packaged applications prompt and verify files natively. The bridge
+// belongs only to their bundled main frame. Never give it a generic fetch op.
+async function nativeSource(bridge, address) {
+  cancelGameImports()
+  const controller = new AbortController()
+  gameSourceController = controller
+  const cancel = () => {
+    try { Promise.resolve(bridge.postMessage({op:'cancel'})).catch(() => {}) } catch {}
+  }
+  const hidden = () => { if (document.hidden) controller.abort() }
+  controller.signal.addEventListener('abort', cancel, {once:true})
+  document.addEventListener?.('visibilitychange', hidden)
+  try {
+    const request = address ? {op:'source', address:gameSourceURL(address).href} : {op:'source'}
+    const result = await bridge.postMessage(request)
+    if (controller.signal.aborted || !result || result.cancelled) return []
+    if (!Array.isArray(result.games) || result.games.length > 128) throw Error('Invalid game batch')
+    const source = gameSourceURL(result.sourceAddress).href
+    if (address && source !== request.address) throw Error('Source changed')
+    let remaining = 64 * 1024 * 1024
+    const games = result.games.map(([name, encoded, kind]) => {
+      const limit = new Map([['nes',2097168], ['handheld',8388608], ['chip',3584], ['level',4096]]).get(kind)
+      if (!limit || typeof name !== 'string' || !name.trim() || name.length > 144 ||
+          typeof encoded !== 'string' || encoded.length > 4 * Math.ceil(Math.min(limit, remaining) / 3))
+        throw Error('Invalid game')
+      const raw = atob(encoded)
+      if (raw.length < 2 || raw.length > limit || raw.length > remaining) throw Error('Invalid game size')
+      remaining -= raw.length
+      const bytes = new Uint8Array(raw.length)
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i)
+      return kind === 'chip' ? [name, bytes] : [name, bytes, kind]
+    })
+    games.sourceAddress = source
+    return games
+  } finally {
+    controller.signal.removeEventListener('abort', cancel)
+    document.removeEventListener?.('visibilitychange', hidden)
+    if (gameSourceController === controller) gameSourceController = undefined
+  }
+}
+function gameSourceURL(raw, base) {
+  if(typeof raw!=='string'||raw.length>2048||/[\s\\]/.test(raw))throw Error('Invalid source address')
+  const url=new URL(raw,base)
+  if(url.protocol!=='https:'||url.username||url.password||url.hash||url.search)throw Error('Use an HTTPS source without credentials')
+  if(base&&url.origin!==new URL(base).origin)throw Error('Game must use the source host')
+  return url
+}
+async function boundedGameRead(url,limit,signal) {
+  const response=await fetch(url,{credentials:'omit',referrerPolicy:'no-referrer',redirect:'error',cache:'no-store',signal})
+  if(!response.ok||!response.body)throw Error('Source unavailable')
+  if(Number(response.headers.get('content-length')||0)>limit)throw Error('File too large')
+  const reader=response.body.getReader(),parts=[]
+  let length=0
+  try {
+    for(;;){const {done,value}=await reader.read();if(done)break;length+=value.byteLength;if(length>limit)throw Error('File too large');parts.push(value)}
+  } finally {await reader.cancel().catch(()=>{});reader.releaseLock()}
+  const bytes=new Uint8Array(length);let offset=0
+  for(const part of parts){bytes.set(part,offset);offset+=part.length}
+  return bytes
+}
+export function reloadGameSource(address) {
+  const bridge = nativeGames()
+  return bridge ? nativeSource(bridge, address) : loadGameSource(address)
+}
+export function pickGameSource() {
+  const bridge = nativeGames()
+  if (bridge) return nativeSource(bridge)
+  const address=window.prompt('Game source address (HTTPS .bluefin-games file)')
+  if(address===null)return Promise.resolve([])
+  return loadGameSource(address)
+}
+export async function importGameSource(text,budget=64*1024*1024) { return loadGameSource(null,text,budget) }
+async function loadGameSource(address,text,budget=64*1024*1024) {
+  if(!Number.isSafeInteger(budget)||budget<0||budget>64*1024*1024)throw Error('Import size limit')
+  cancelGameImports()
+  const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),45000)
+  gameSourceController=controller
+  const onHidden=()=>{if(document.hidden)controller.abort()}
+  document.addEventListener?.('visibilitychange',onHidden)
+  try {
+    let base
+    if(address){base=gameSourceURL(address).href;if(!window.confirm('Import games from '+new URL(base).host+'? Only add games you have permission to use.'))return [];text=new TextDecoder().decode(await boundedGameRead(base,65536,controller.signal))}
+    if(typeof text!=='string'||text.length>65536)throw Error('Source too large')
+    const source=JSON.parse(text)
+    if(source.version!==1||!Array.isArray(source.games)||source.games.length>128||Object.keys(source).some(k=>!['version','games'].includes(k)))throw Error('Unsupported game source')
+    if(!base){if(!source.games.length)return [];base=gameSourceURL(source.games[0].url).href;if(!window.confirm('Import '+source.games.length+' games from '+new URL(base).host+'? Only add games you have permission to use.'))return []}
+    const plan=source.games.map(game=>{
+      if(!game||typeof game.title!=='string'||!game.title.trim()||game.title.length>72||/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(game.title)||!/^([a-f0-9]{64})$/.test(game.sha256)||Object.keys(game).some(k=>!['title','url','sha256'].includes(k)))throw Error('Invalid game record')
+      const url=gameSourceURL(game.url,base),path=url.pathname.toLowerCase()
+      const kind=path.endsWith('.ch8')?'chip':path.endsWith('.nes')?'nes':/\.gbc?$/.test(path)?'handheld':path.endsWith('.bluefin-level')?'level':null
+      if(!kind)throw Error('Unsupported game format')
+      return {...game,url:url.href,kind,limit:kind==='handheld'?8388608:kind==='nes'?2097168:kind==='level'?4096:3584}
+    })
+    const games=[],seen=new Set();let total=0
+    for(const game of plan){
+      if(seen.has(game.kind+':'+game.sha256))continue
+      const bytes=await boundedGameRead(game.url,Math.min(game.limit,budget-total),controller.signal)
+      if(bytes.length<2)throw Error('Empty game')
+      const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('')
+      if(digest!==game.sha256)throw Error('Game checksum changed')
+      seen.add(game.kind+':'+digest);total+=bytes.length;games.push(game.kind==='chip'?[game.title,bytes]:[game.title,bytes,game.kind])
+    }
+    games.sourceAddress=address?base:undefined
+    return games
+  }finally{clearTimeout(deadline);controller.abort();document.removeEventListener?.('visibilitychange',onHidden);if(gameSourceController===controller)gameSourceController=undefined}
 }

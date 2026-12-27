@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
 
-const source = readFileSync(new URL('../game-controls.js', import.meta.url), 'utf8').replaceAll('export function ', 'function ')
+const source = readFileSync(new URL('../game-controls.js', import.meta.url), 'utf8').replaceAll('export function ', 'function ').replaceAll('export async function ', 'async function ')
 function harness() {
   const context = vm.createContext({window:{}, document:{hidden:false,hasFocus:()=>true}, navigator:{getGamepads:()=>[]}})
   vm.runInContext(source, context)
@@ -149,4 +149,101 @@ test('export never opens links in the level or requires a network request', () =
   assert.equal(vm.runInContext("exportMaze('test')",c),true)
   assert.equal(vm.runInContext("exportMaze('a'.repeat(4097))",c),false)
   assert.deepEqual(clicks,[['maze.bluefin-level','blob:local']])
+})
+
+test('handheld picker has per-file and combined cartridge bounds',async()=>{
+ const {input,result}=picker([file('homebrew.GBC',32768),file('too-large.gb',8388609),file('classic.gb',32768)])
+ assert.match(input.accept,/\.gbc/)
+ assert.deepEqual(Array.from(await result,([title,data,kind])=>[title,data.length,kind]),[['homebrew',32768,'handheld'],['classic',32768,'handheld']])
+})
+async function sourceHarness(manifest, entries={},agree=true){
+ const c=harness(),calls=[]
+ Object.assign(c,{URL,AbortController,TextDecoder,TextEncoder,setTimeout,clearTimeout,Uint8Array,crypto:(await import('node:crypto')).webcrypto})
+ c.window.confirm=()=>agree
+ c.fetch=async (url,options)=>{
+   calls.push([String(url),options])
+   const body=entries[String(url)]??(String(url).endsWith('/list.bluefin-games')?JSON.stringify(manifest):undefined)
+   return new Response(body,{status:body===undefined?404:200})
+ }
+ c.address='https://games.example.org/list.bluefin-games'
+ return {c,calls,run:()=>vm.runInContext('loadGameSource(address)',c)}
+}
+const digest=async bytes=>(await import('node:crypto')).createHash('sha256').update(bytes).digest('hex')
+test('source validates checksums, merges repeated content and sends no credentials',async()=>{
+ const data=new Uint8Array([0x12,0]),sha256=await digest(data)
+ const game={title:'Homebrew',url:'demo.ch8',sha256}
+ const h=await sourceHarness({version:1,games:[game,{...game,title:'Duplicate'}]},{'https://games.example.org/demo.ch8':data})
+ const games=await h.run()
+ assert.equal(games.length,1)
+ assert.equal(games[0][0],'Homebrew')
+ assert.equal(h.calls.length,2)
+ for(const [,opts] of h.calls){assert.equal(opts.credentials,'omit');assert.equal(opts.redirect,'error');assert.equal(opts.referrerPolicy,'no-referrer')}
+})
+test('source refusal performs no network access and invalid destinations fail closed',async()=>{
+ const denied=await sourceHarness({version:1,games:[]},{},false)
+ assert.equal((await denied.run()).length,0);assert.equal(denied.calls.length,0)
+ for(const url of ['http://games.example.org/a.ch8','https://other.example.org/a.ch8','https://games.example.org/a.exe','https://a:b@games.example.org/a.ch8']){
+  const h=await sourceHarness({version:1,games:[{title:'Bad',url,sha256:'a'.repeat(64)}]})
+  await assert.rejects(h.run());assert.equal(h.calls.length,1)
+ }
+ const mismatch=await sourceHarness({version:1,games:[{title:'Bad',url:'demo.ch8',sha256:'a'.repeat(64)}]},{'https://games.example.org/demo.ch8':new Uint8Array([1,2])})
+ await assert.rejects(mismatch.run(),/checksum/)
+})
+
+test('source reads cancel on explicit exit and release the request signal',async()=>{
+ const h=await sourceHarness({version:1,games:[]})
+ let signal
+ h.c.fetch=async(url,opts)=>{signal=opts.signal;return new Promise((resolve,reject)=>opts.signal.addEventListener('abort',()=>reject(Error('cancelled')),{once:true}))}
+ const pending=h.run()
+ assert.equal(signal.aborted,false)
+ vm.runInContext('cancelGameImports()',h.c)
+ await assert.rejects(pending,/cancelled/)
+ assert.equal(signal.aborted,true)
+})
+test('source validates every entry before it downloads any cartridge',async()=>{
+ const bytes=new Uint8Array([0x12,0]),sha256=await digest(bytes)
+ const h=await sourceHarness({version:1,games:[{title:'Good',url:'first.ch8',sha256},{title:'Bad',url:'second.exe',sha256}]})
+ await assert.rejects(h.run(),/format/)
+ assert.equal(h.calls.length,1)
+})
+
+test('source URL bookmarks identify successful imports and refreshing still asks consent',async()=>{
+ const h=await sourceHarness({version:1,games:[]})
+ const result=await h.run()
+ assert.equal(result.sourceAddress,'https://games.example.org/list.bluefin-games')
+ h.c.window.confirm=()=>false
+ const refreshed=await vm.runInContext('reloadGameSource(address)',h.c)
+ assert.equal(refreshed.sourceAddress,undefined)
+ assert.equal(h.calls.length,1)
+})
+
+test('packaged games use the main-frame bridge for source confirmation, export and cancellation',async()=>{
+  for(const apple of [false,true]) {
+    const c=harness(), calls=[]
+    Object.assign(c,{atob,URL,AbortController})
+    const url='https://games.example/library.bluefin-games'
+    const reply={sourceAddress:url,games:[['Chips','AAE=','chip'],['Maze','e30=','level']]}
+    let pending
+    const bridge={postMessage:async request=>{
+      calls.push(request.op)
+      if(request.op==='source' && request.address) return new Promise(resolve=>{ pending=resolve })
+      return reply
+    }}
+    if(apple)c.window.webkit={messageHandlers:{bluefinGames:bridge}}
+    else c.window.bluefinGames=bridge
+    const games=await c.pickGameSource()
+    assert.equal(games.sourceAddress,url)
+    assert.equal(games[0].length,2)
+    assert.deepEqual(Array.from(games[0][1]),[0,1])
+    assert.equal(games[1][2],'level')
+    assert.ok(c.exportMaze('{}'))
+    const delayed=c.reloadGameSource(url)
+    c.cancelGameImports()
+    pending(reply)
+    assert.equal((await delayed).length,0)
+    assert.deepEqual(calls,['source','export','source','cancel'])
+    reply.games=[['Bad','AAE=','exe']]
+    await assert.rejects(c.pickGameSource(),/Invalid game/)
+    await assert.rejects(c.reloadGameSource('http://games.example/'),/HTTPS/)
+  }
 })

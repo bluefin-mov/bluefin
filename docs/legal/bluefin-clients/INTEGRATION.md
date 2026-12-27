@@ -162,3 +162,39 @@ each package name and version with the index. Verify each text's SHA-256
 against its file name. Do not drop other entries based on this comparison.
 Gradle dependencies, nondefault features, static libraries, build tools and
 final link membership require separate qualification.
+
+
+## Game emulator runtime supplement
+
+The 27 December 2026 supplement follows the locked normal dependency closure of
+TetaNES and vibe-emu-core across all target conditions. It excludes procedural
+macros and build-only edges. Each native index retains its existing notices and
+includes these conservative emulator candidates. Original license files and
+copyright blocks come from checksum-verified Cargo archives. Valuable 0.1.1
+omits its workspace license in its crate. Its original MIT notice is pinned to
+the exact Cargo VCS revision and a separate text digest.
+
+Run `python3 -B scripts/game-runtime-notices.py --check` with the locked Cargo
+metadata dependencies cached. Use `--write` after reviewing dependency changes.
+The generator checks the archive checksums, declared licenses and pinned
+upstream text, and writes the native indexes, evidence, combined notice and
+the Universal desktop's embedded legal asset. It reads the shared notice
+collector, while leaving the web inventory and web notice report unchanged.
+`scripts/check-client-notices.py` also invokes this check.
+
+The Universal desktop Account settings expose the combined text under Game
+runtime licenses. Native GPUI console pause menus expose it in their existing
+scrollable license panel. Apple and Android legal indexes reference every
+corresponding original notice. The combined report is also available from
+NOTICE-INDEX.html. This supplement establishes notice correspondence for the
+selected dependency closure. It does not certify final linker membership,
+the rest of each client, platform store acceptance, commercial ROM rights or
+legal clearance.
+
+
+The emulator supplement uses one content-hashed combined report reference per
+native index. It keeps every prior individual notice reference. Original
+package and file attributions and their text digests remain in the evidence
+JSON and combined report. Consolidation keeps the Xcode sandbox permission
+list within its platform size limit. The notice generator verifies the same
+archive bytes and text content before emitting the compact references.

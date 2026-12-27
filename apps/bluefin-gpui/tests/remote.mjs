@@ -35,7 +35,7 @@ async function fixture() {
     document.head.append(meta)
     window.calls = []
     window.stopped = 0
-    window.openPanel = (hosted = false, url = '') => {
+    window.openPanel = (hosted = false, url = '', review) => {
       meta.content = url
       return openRemote((input, event) => {
         window.eventLink = event
@@ -44,7 +44,7 @@ async function fixture() {
         calls.push(input)
         if (!input) event('invite', code)
         return () => { window.stopped++ }
-      }, hosted)
+      }, hosted, review)
     }
     window.RTCPeerConnection = class extends RTCPeerConnection {
       constructor(options) {
@@ -136,6 +136,65 @@ try {
   assert.deepEqual(requests, [stream])
   await viewer.evaluate(() => window.dispatchEvent(new Event('bluefin-retire-media')))
   assert.equal(await frame.count(), 0)
+
+  // The compiled site tests use the Rust validator. This fixture isolates
+  // the DOM lifecycle using the same one-shot approval contract.
+  await viewer.evaluate(({stream, desk}) => {
+    let pending = 0, generation = 0
+    window.manualReview = (value, ticket) => {
+      if (ticket === 0) {
+        pending = value === stream ? ++generation : 0
+        return pending ? [pending, desk] : null
+      }
+      const valid = pending === ticket && value === desk
+      pending = 0
+      return valid ? stream : ''
+    }
+  }, {stream, desk})
+  assert(await viewer.evaluate(() => openPanel(false, '', manualReview)))
+  await click(viewer, 'Control my computer')
+  const link = viewer.getByLabel('HTTPS Desktop stream link')
+  await link.fill(stream + '&token=secret')
+  await click(viewer, 'Review connection')
+  assert(await viewer.getByText(/separate DNS name/).isVisible())
+  await link.fill(stream)
+  await click(viewer, 'Review connection')
+  assert(await viewer.getByText(desk, {exact:true}).isVisible())
+  const old = await viewer.getByRole('button', {name:'Connect to desktop'}).elementHandle()
+  await click(viewer, 'Change address')
+  await link.fill(stream)
+  await click(viewer, 'Review connection')
+  await old.evaluate(element => element.click())
+  assert.equal(await frame.count(), 0)
+  assert.deepEqual(requests, [stream])
+  await click(viewer, 'Connect to desktop')
+  await viewer.frameLocator('iframe').getByRole('button', {name:'Desktop'}).waitFor()
+  assert.deepEqual(requests, [stream, stream])
+  assert.match(await frame.getAttribute('allow'), /publickey-credentials-get 'none'/)
+  await click(viewer, 'Disconnect')
+  assert.equal(await frame.count(), 0)
+
+  // The tab and embedded viewer share one grant. A scripted click cannot
+  // consume it and the external window gets neither an opener nor a referrer.
+  assert(await viewer.evaluate(() => openPanel(false, '', manualReview)))
+  await click(viewer, 'Control my computer')
+  await link.fill(stream)
+  await click(viewer, 'Review connection')
+  assert(await viewer.getByText('Host 3000000001 · App 42').isVisible())
+  await viewer.evaluate(() => {
+    window.opened = []
+    window.realOpen = window.open
+    window.open = (...args) => { opened.push(args); return null }
+  })
+  const tab = viewer.getByRole('button', {name:'Open desktop in a new tab'})
+  await tab.evaluate(element => element.click())
+  assert.deepEqual(await viewer.evaluate(() => opened), [])
+  await tab.click()
+  assert.deepEqual(await viewer.evaluate(() => opened), [[stream, '_blank', 'noopener,noreferrer']])
+  assert.equal(await frame.count(), 0)
+  assert.equal(await viewer.getByRole('button', {name:'Connect to desktop'}).count(), 0)
+  await viewer.evaluate(() => { window.open = window.realOpen })
+  await click(viewer, 'Return to Bluefin')
 
   if (engine === 'chromium') {
     for (const withSound of [false, true]) {
@@ -247,7 +306,7 @@ try {
   await expired.getByText(/timed out/).waitFor()
   await expired.close()
   assert.deepEqual(errors, [])
-  assert.deepEqual(requests, [stream])
+  assert.deepEqual(requests, [stream, stream])
   console.log(engine, 'remote desktop checks passed')
 } finally {
   await browser.close()

@@ -1,0 +1,358 @@
+mod run;
+pub use run::*;
+mod play;
+pub use play::*;
+
+#[cfg(test)]
+use crate::apu::ApuBootSnapshot;
+use crate::{cpu::Cpu, hardware::Model, mmu::Mmu};
+
+use crate::cartridge::Cartridge;
+
+#[cfg(test)]
+/// CPU register snapshot for boot-handoff parity checks.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CpuBootSnapshot {
+    pub a: u8,
+    pub f: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+    pub e: u8,
+    pub h: u8,
+    pub l: u8,
+    pub pc: u16,
+    pub sp: u16,
+    pub ime: bool,
+    pub halted: bool,
+    pub stopped: bool,
+    pub double_speed: bool,
+}
+
+#[cfg(test)]
+/// End-to-end machine snapshot captured at boot-ROM handoff.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BootHandoffSnapshot {
+    pub model: Model,
+    pub cpu: CpuBootSnapshot,
+    pub boot_mapped: bool,
+    pub if_reg: u8,
+    pub ie_reg: u8,
+    pub dot_div: u16,
+    pub timer_div: u16,
+    pub timer_tima: u8,
+    pub timer_tma: u8,
+    pub timer_tac: u8,
+    pub wram_bank: usize,
+    pub wram: [[u8; 0x1000]; 8],
+    pub hram: [u8; 0x7F],
+    pub ppu_vram_bank: usize,
+    pub ppu_vram: [[u8; 0x2000]; 2],
+    pub ppu_oam: [u8; 0xA0],
+    pub ppu_mode: u8,
+    pub ppu_mode_clock: u16,
+    pub io: [u8; 0x80],
+    pub apu: ApuBootSnapshot,
+}
+
+/// One emulated console, including its cartridge and connected devices.
+///
+/// Use [`Self::with_cartridge`] to start a game or [`Self::new`] for an empty
+/// machine. Advance it with [`Self::step`] or [`Self::run_until_frame`]. Each
+/// machine keeps its own clock, input, observers and watchpoints.
+#[derive(Debug)]
+pub struct GameBoy {
+    /// CPU core.
+    pub(crate) cpu: Cpu,
+    /// Keep device storage on the heap so returning the machine through a
+    /// fallible constructor also fits on a Windows main-thread stack.
+    pub(crate) mmu: Box<Mmu>,
+    /// Hardware model and revision of the emulated system.
+    pub(crate) model: Model,
+}
+
+impl GameBoy {
+    #[cfg(test)]
+    /// Captures a machine snapshot used to compare boot-ROM handoff parity.
+    #[doc(hidden)]
+    pub(crate) fn capture_boot_handoff_snapshot(&mut self) -> BootHandoffSnapshot {
+        let io = self.mmu.debug_io_snapshot();
+
+        BootHandoffSnapshot {
+            model: self.model,
+            cpu: CpuBootSnapshot {
+                a: self.cpu.a,
+                f: self.cpu.f,
+                b: self.cpu.b,
+                c: self.cpu.c,
+                d: self.cpu.d,
+                e: self.cpu.e,
+                h: self.cpu.h,
+                l: self.cpu.l,
+                pc: self.cpu.pc,
+                sp: self.cpu.sp,
+                ime: self.cpu.ime,
+                halted: self.cpu.halted,
+                stopped: self.cpu.stopped,
+                double_speed: self.cpu.double_speed,
+            },
+            boot_mapped: self.mmu.boot_mapped,
+            if_reg: self.mmu.if_reg,
+            ie_reg: self.mmu.ie_reg,
+            dot_div: self.mmu.dot_div,
+            timer_div: self.mmu.timer.div,
+            timer_tima: self.mmu.timer.tima,
+            timer_tma: self.mmu.timer.tma,
+            timer_tac: self.mmu.timer.tac,
+            wram_bank: self.mmu.wram_bank,
+            wram: self.mmu.wram,
+            hram: self.mmu.hram,
+            ppu_vram_bank: self.mmu.ppu.vram_bank,
+            ppu_vram: self.mmu.ppu.vram,
+            ppu_oam: self.mmu.ppu.oam,
+            ppu_mode: self.mmu.ppu.mode(),
+            ppu_mode_clock: self.mmu.ppu.mode_clock(),
+            io,
+            apu: self.mmu.apu.debug_boot_snapshot(),
+        }
+    }
+
+    /// Creates a machine in the post-boot state for the given hardware model.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vibe_emu_core::gameboy::GameBoy;
+    /// use vibe_emu_core::hardware::{Model, DmgRevision, CgbRevision};
+    ///
+    /// let dmg = GameBoy::new(Model::Dmg(DmgRevision::default()));
+    /// let cgb = GameBoy::new(Model::Cgb(CgbRevision::default()));
+    /// assert!(dmg.model().is_dmg());
+    /// assert!(cgb.model().is_cgb());
+    /// ```
+    pub fn new(model: Model) -> Self {
+        Self {
+            cpu: Cpu::new(model),
+            mmu: Box::new(Mmu::new(model)),
+            model,
+        }
+    }
+
+    /// Create an empty machine at power-on with the program counter at zero.
+    ///
+    /// Power-on values are approximate. To install a boot image, use
+    /// [`Self::from_boot_rom`] or [`Self::with_cartridge`]. To skip boot,
+    /// prefer [`Self::new`].
+    pub fn new_power_on(model: Model) -> Self {
+        Self {
+            cpu: Cpu::new_power_on(),
+            mmu: Box::new(Mmu::new_power_on(model)),
+            model,
+        }
+    }
+
+    /// Enable the optional SGB command host on the selected hardware.
+    /// On CGB this creates a fictional CGB + SGB hybrid: CGB CPU/PPU timing and
+    /// colors with SGB borders, masks and multiplayer. Reset preserves the mode.
+    pub fn enable_sgb_extensions(&mut self) {
+        self.mmu.ppu.enable_sgb_extensions();
+        if let Some(cart) = &self.mmu.cart {
+            self.mmu
+                .ppu
+                .sgb
+                .as_mut()
+                .unwrap()
+                .set_cartridge_header(&cart.rom);
+        }
+        self.mmu.sync_joypad_player();
+    }
+
+    /// Run an isolated SGB startup and retain only its first completed border.
+    ///
+    /// Requires Color hardware and a cartridge marked for both CGB and SGB.
+    /// The main machine keeps its CPU state, RAM, saves, RTC and boot ROM.
+    /// The donor has no save paths, audio output, input or serial connection.
+    /// Supply an SGB boot image in `boot_rom` or pass `None` to skip it.
+    /// A 600-frame limit matches SameBoy's border-borrowing window. The dot
+    /// budget also bounds broken ROMs that never reach a frame boundary.
+    /// Returns false for an ineligible ROM, timeout or CPU fault.
+    ///
+    /// Adapted from SameBoy v1.0.2, Core/gb.c (GB_borrow_sgb_border).
+    /// Copyright (c) 2015-2025 Lior Halphon. MIT (Expat).
+    pub fn borrow_sgb_border(&mut self, boot_rom: Option<&[u8]>, max_frames: u32) -> bool {
+        let Some(cart) = self.mmu.cart.as_ref() else {
+            return false;
+        };
+        if !self.model.is_cgb()
+            || !cart.cgb
+            || cart.rom.get(0x146) != Some(&3)
+            || cart.rom.get(0x14b) != Some(&0x33)
+        {
+            return false;
+        }
+        let mut donor_cart = Cartridge::from_bytes(cart.rom.clone());
+        donor_cart.ram.clone_from(&cart.ram);
+        let mut donor = if let Some(boot) = boot_rom {
+            let mut donor = Self::new_power_on(Model::Sgb);
+            donor.mmu.load_boot_rom(boot.to_vec());
+            donor
+        } else {
+            Self::new(Model::Sgb)
+        };
+        donor.load_cart(donor_cart);
+        let deadline = u64::from(max_frames) * 70_224;
+        while donor.cpu.cycles < deadline {
+            let before = donor.cpu.cycles;
+            donor.cpu.run_for_dots(&mut donor.mmu, 4096);
+            if donor.cpu.faulted || donor.cpu.cycles == before {
+                return false;
+            }
+            if donor.mmu.ppu.frame_ready() {
+                donor.mmu.ppu.clear_frame_flag();
+                if let Some(border) = donor.mmu.ppu.sgb.as_ref().and_then(|sgb| sgb.border()) {
+                    self.mmu.ppu.set_sgb_border(border);
+                    self.mmu.sync_joypad_player();
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Load a cartridge and apply header-dependent CPU state when skipping boot.
+    /// Replacing a running cartridge keeps CPU and device clocks. Flush a file-backed
+    /// battery before replacement. Construct a fresh machine to start a new game.
+    pub fn load_cart(&mut self, cart: Cartridge) {
+        if !self.mmu.boot_mapped && self.cpu.pc == 0x100 && self.cpu.cycles == 0 {
+            if self.model == Model::Mgb {
+                self.cpu.f = if cart.rom.get(0x14d) == Some(&0) {
+                    0x80
+                } else {
+                    0xb0
+                };
+            }
+            if self.model.is_cgb() && !cart.cgb {
+                let boot = crate::cgb_boot::BootColorization::from_header(&cart.rom);
+                let checksum = boot.checksum;
+                // CGB leaves the title checksum in B and clears A with XOR.
+                // The AGB boot ROM follows that instruction with INC B.
+                self.cpu.b = checksum;
+                if self.model.is_agb() {
+                    self.cpu.b = checksum.wrapping_add(1);
+                    self.cpu.f = (if self.cpu.b == 0 { 0x80 } else { 0 })
+                        | (if checksum & 0xf == 0xf { 0x20 } else { 0 });
+                }
+                self.cpu.d = 0;
+                self.cpu.e = 8;
+                let hl: u16 = if boot.logo_tilemap_entry().is_some() {
+                    0x991a
+                } else {
+                    0x007c
+                };
+                self.cpu.h = (hl >> 8) as u8;
+                self.cpu.l = hl as u8;
+            }
+        }
+        self.mmu.load_cart(cart);
+    }
+
+    /// Resets to the post-boot state, preserving cartridge and boot ROM.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use vibe_emu_core::gameboy::GameBoy;
+    /// use vibe_emu_core::cartridge::Cartridge;
+    /// use vibe_emu_core::hardware::Model;
+    ///
+    /// let mut gb = GameBoy::new(Model::default());
+    /// gb.load_cart(Cartridge::from_bytes(vec![0u8; 0x8000]));
+    /// gb.step();
+    ///
+    /// gb.reset();
+    ///
+    /// assert_eq!(gb.inspect().cpu().pc, 0x0100); // PC restored to post-boot entry point
+    /// assert!(gb.cartridge().is_some()); // cartridge preserved
+    /// ```
+    pub fn reset(&mut self) {
+        let sgb_extensions = self
+            .mmu
+            .ppu
+            .sgb
+            .as_ref()
+            .is_some_and(|sgb| sgb.is_command_host());
+        let border = self
+            .mmu
+            .ppu
+            .sgb
+            .as_ref()
+            .filter(|sgb| !sgb.is_command_host())
+            .and_then(|sgb| sgb.border());
+        let cart = self.mmu.cart.take();
+        let boot = self.mmu.boot_rom.take();
+        self.cpu = Cpu::new(self.model);
+        self.mmu.reset_post_boot_in_place(self.model);
+        if sgb_extensions {
+            self.enable_sgb_extensions();
+        }
+        if let Some(border) = border {
+            self.mmu.ppu.set_sgb_border(border);
+        }
+        if let Some(c) = cart {
+            self.load_cart(c);
+        }
+        if let Some(b) = boot {
+            self.mmu.boot_rom = Some(b);
+            self.mmu.boot_mapped = false;
+        }
+    }
+
+    /// Resets to the power-on state, preserving cartridge and boot ROM.
+    ///
+    /// Soft reset keeps the mapper powered. A power cycle resets bank selection,
+    /// RAM enable, and mapper control registers, retaining SRAM and RTC contents.
+    pub fn reset_power_on(&mut self) {
+        let sgb_extensions = self
+            .mmu
+            .ppu
+            .sgb
+            .as_ref()
+            .is_some_and(|sgb| sgb.is_command_host());
+        let border = self
+            .mmu
+            .ppu
+            .sgb
+            .as_ref()
+            .filter(|sgb| !sgb.is_command_host())
+            .and_then(|sgb| sgb.border());
+        let cart = self.mmu.cart.take();
+        let boot = self.mmu.boot_rom.take();
+        self.cpu = Cpu::new_power_on();
+        self.mmu.reset_power_on_in_place(self.model);
+        if sgb_extensions {
+            self.enable_sgb_extensions();
+        }
+        if let Some(border) = border {
+            self.mmu.ppu.set_sgb_border(border);
+        }
+        if let Some(mut c) = cart {
+            c.power_cycle();
+            self.load_cart(c);
+        }
+        if let Some(b) = boot {
+            self.mmu.load_boot_rom(b);
+        }
+    }
+}
+
+impl Default for GameBoy {
+    fn default() -> Self {
+        Self::new(Model::default())
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/gameboy/tests.rs"]
+mod tests;

@@ -1,0 +1,89 @@
+#[kani::proof]
+fn authorization_is_current() {
+    let mut gate = Gate::default();
+    gate.serial = kani::any();
+    let active: bool = kani::any();
+    let admitted: bool = kani::any();
+    let granted: bool = kani::any();
+    if active { gate.activate(); }
+    if let Some(ticket) = gate.begin(admitted) {
+        assert!(active && admitted, "admission requires authority");
+        assert_eq!(gate.complete(ticket, granted), granted, "completion requires current authority");
+        kani::cover!(granted);
+        kani::cover!(!granted);
+    }
+    kani::cover!(!active);
+    kani::cover!(!admitted);
+}
+#[kani::proof]
+fn completion_is_consumed() {
+    let mut gate = Gate::default();
+    gate.serial = kani::any();
+    gate.activate();
+    if let Some(ticket) = gate.begin(true) {
+        assert!(gate.complete(ticket, true));
+        assert!(!gate.complete(ticket, true), "completion cannot repeat");
+        kani::cover!(true);
+    }
+}
+#[kani::proof]
+fn superseded_action_is_rejected() {
+    let mut gate = Gate::default();
+    gate.serial = kani::any();
+    gate.activate();
+    if let Some(first) = gate.begin(true) {
+        if let Some(second) = gate.begin(true) {
+            assert!(!gate.complete(first, true), "old action cannot complete");
+            assert!(gate.complete(second, true));
+            kani::cover!(true);
+        }
+    }
+}
+#[kani::proof]
+fn revoked_session_cannot_return() {
+    let mut gate = Gate::default();
+    gate.serial = kani::any();
+    gate.activate();
+    if let Some(old) = gate.begin(true) {
+        gate.revoke();
+        assert!(!gate.complete(old, true), "revocation removes pending action");
+        assert!(gate.begin(true).is_none());
+        gate.activate();
+        assert!(!gate.complete(old, true), "reactivation cannot restore old action");
+        if let Some(new) = gate.begin(true) {
+            assert!(!gate.complete(old, true));
+            assert!(gate.complete(new, true));
+        }
+        kani::cover!(true);
+    }
+}
+#[kani::proof]
+fn counter_exhaustion_cannot_reuse_ticket() {
+    let mut gate = Gate::default();
+    gate.serial = u64::MAX - 1;
+    gate.activate();
+    let last = gate.begin(true).unwrap();
+    assert!(gate.begin(true).is_none(), "exhaustion cannot wrap");
+    assert!(gate.complete(last, true));
+    gate.revoke();
+    gate.activate();
+    assert!(gate.begin(true).is_none());
+    kani::cover!(true);
+}
+#[kani::proof]
+fn idle_tracks_pending_work() {
+    let mut gate = Gate::default();
+    gate.serial = kani::any();
+    assert!(!gate.idle());
+    gate.activate();
+    assert!(gate.idle());
+    if let Some(ticket) = gate.begin(true) {
+        assert!(!gate.idle(), "pending action is not idle");
+        assert!(gate.complete(ticket, true));
+        assert!(gate.idle());
+        kani::cover!(true);
+    }
+    gate.revoke();
+    assert!(!gate.idle());
+    kani::cover!(true);
+}

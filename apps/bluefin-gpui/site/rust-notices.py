@@ -1,9 +1,9 @@
 """Collect exact notice files and source attributions for the static Rust inventory.
 
 After cargo fetch --locked, run python3 site/rust-notices.py --check (offline).
-Use --write to refresh the report, or omit both flags to print it. A few upstream
-files are missing from the published crates. Their hashes below let us reuse
-their exact bytes from the report offline, even in a downloaded source release.
+Use --write to refresh the report, or omit both flags to print it. Pinned upstream
+files and supplemental standard texts can be reused from the report offline,
+even in a downloaded source release. Package declarations remain separate.
 Use --write --fetch to bootstrap without the report or repair missing texts.
 Review dependency and notice changes together with check-release.py --inventory.
 """
@@ -29,13 +29,41 @@ START = "Rust runtime candidates | declared license | Cargo checksum or local so
 END = "\n\nSite inputs and notices | SHA-256\n"
 SEPARATOR = b"\n===== Rust notice =====\n"
 
-# No separate full license text found in these archives. Keep the actual manifest
-# declarations, never synthesize a copyright from Cargo's author metadata. The
-# first four also have published-tree evidence in mesh-protocol-sources-20261201.json.
+# No standalone package text found at these exact releases. Pin the reviewed
+# archives independently of the inventory. Never infer a copyright from authors.
 GAPS = {
-    "binary-merge v0.1.2", "genawaiter v0.99.1", "genawaiter-macro v0.99.1",
-    "inplace-vec-builder v0.1.1", "hexf-parse v0.2.1", "pharos v0.5.3", "seahash v4.1.0",
+    "binary-merge v0.1.2": ("MIT OR Apache-2.0",
+        "597bb81c80a54b6a4381b23faba8d7774b144c94cbd1d6fe3f1329bd776554ab"),
+    "genawaiter v0.99.1": ("MIT",
+        "c86bd0361bcbde39b13475e6e36cb24c329964aa2611be285289d1e4b751c1a0"),
+    "genawaiter-macro v0.99.1": ("MIT/Apache-2.0",
+        "0b32dfe1fdfc0bbde1f22a5da25355514b5e450c33a6af6770884c8750aedfbc"),
+    "hexf-parse v0.2.1": ("CC0-1.0",
+        "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"),
+    "inplace-vec-builder v0.1.1": ("MIT OR Apache-2.0",
+        "cf64c2edc8226891a71f127587a2861b132d2b942310843814d5001d99a1d307"),
+    "pharos v0.5.3": ("Unlicense",
+        "e9567389417feee6ce15dd6527a8a1ecac205ef62c2932bcf3d9f6fc5b78b414"),
+    "seahash v4.1.0": ("MIT",
+        "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"),
 }
+
+# Supply the Apache option for these dual declarations. Cargo's historical
+# slash convention is documented at https://doc.rust-lang.org/style-guide/cargo.html
+OPTIONS = {"MIT OR Apache-2.0": "Apache-2.0", "MIT/Apache-2.0": "Apache-2.0"}
+SPDX = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text"
+UNLICENSE_REV = "5b05e26d711e32508f46d7a1381f988079e42b4e"
+STANDARD = {
+    "Apache-2.0": ("https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
+    "CC0-1.0": (f"{SPDX}/CC0-1.0.txt",
+        "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"),
+    "MIT": (f"{SPDX}/MIT.txt",
+        "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5"),
+    "Unlicense": (f"https://github.com/unlicense/unlicense.org/blob/{UNLICENSE_REV}/public/UNLICENSE",
+        "b5065838cbac452dfc855ba6e6e031481ad2c68406f70d21ead9321374653e6c"),
+}
+
 
 # Repository-root files at the git.sha1 from each checksum-verified crate's
 # .cargo_vcs_info.json. Both published Lyon revisions have the same two blobs.
@@ -101,6 +129,27 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def pinned_text(url, digest, cached, fetch):
+    if digest in cached:
+        data = cached[digest]
+    elif fetch:
+        if url.startswith("https://github.com/"):
+            repo, path = url.removeprefix("https://github.com/").split("/blob/")
+            revision, name = path.split("/", 1)
+            api = f"https://api.github.com/repos/{repo}/contents/{name}?ref={revision}"
+            with urlopen(api, timeout=30) as response:
+                data = base64.b64decode(json.load(response)["content"])
+        else:
+            with urlopen(url, timeout=30) as response:
+                data = response.read()
+    else:
+        raise ValueError(f"Missing or changed pinned text {url}. Recover with --write --fetch.")
+    if sha(data) != digest:
+        raise ValueError(f"Wrong upstream notice for {url}")
+    cached[digest] = data
+    return data
+
+
 def supplements(revision, cached, fetch):
     repo, files = UPSTREAM[revision]
     for name, digest in files.items():
@@ -108,17 +157,10 @@ def supplements(revision, cached, fetch):
         if revision == IROH:
             # Verified copies also recorded in native-runtime-20261226.json.
             data = (ROOT / "vendor/iroh-server-1.7.0" / name).read_bytes()
-        elif digest in cached:
-            data = cached[digest]
-        elif fetch:
-            with urlopen(f"https://api.github.com/repos/{repo}/contents/{name}?ref={revision}",
-                         timeout=30) as response:
-                data = base64.b64decode(json.load(response)["content"])
-            cached[digest] = data
+            if sha(data) != digest:
+                raise ValueError(f"Wrong upstream notice for {url}")
         else:
-            raise ValueError(f"Missing or changed pinned text {url}. Recover with --write --fetch.")
-        if sha(data) != digest:
-            raise ValueError(f"Wrong upstream notice for {url}")
+            data = pinned_text(url, digest, cached, fetch)
         yield url, data
 
 
@@ -156,7 +198,8 @@ def registry_files(slug, checksum):
             prefix, _, path = member.name.partition("/")
             if prefix != slug or ".." in path.split("/") or path.startswith("/"):
                 raise ValueError(f"Unexpected archive path for {slug}")
-            if member.isfile() and wanted(path):
+            readme = slug == "pharos-0.5.3" and path == "README.md"
+            if member.isfile() and (wanted(path) or readme):
                 yield path, tar.extractfile(member).read()
 
 
@@ -190,6 +233,7 @@ def collect(label, license_id, pin, cached, fetch):
     notices = {p: data for p, data in files.items() if NOTICE.search(p.rsplit("/", 1)[-1])}
     if "license-file" in meta:
         notices[meta["license-file"]] = files[meta["license-file"]]
+    revision = None
     if ".cargo_vcs_info.json" in files and re.fullmatch("[a-f0-9]{64}", pin):
         revision = json.loads(files[".cargo_vcs_info.json"])["git"]["sha1"]
         if revision in UPSTREAM:
@@ -198,13 +242,20 @@ def collect(label, license_id, pin, cached, fetch):
         if TERMINAL.encode() not in files["src/platform.rs"]:
             raise ValueError("Review GPUI's adapted Terminal notice")
         notices.update(supplements(TERMINAL, cached, fetch))
-    if label in GAPS and not notices:
+    if label in GAPS:
+        if not revision or notices or (license_id, pin) != GAPS[label]:
+            raise ValueError(f"Review notice coverage for {label}")
         line = re.search(rb"(?m)^license\s*=.*$", files["Cargo.toml.orig"])
         if not line or tomllib.loads(line[0].decode())["license"] != license_id:
             raise ValueError(f"Review license declaration for {label}")
-        yield "Cargo.toml.orig (declaration only)", line[0]
-        return
-    if not notices or label in GAPS:
+        repo = meta["repository"]
+        yield f"Cargo.toml.orig (declaration only) | {repo} @ {revision}", line[0]
+        if name == "pharos":
+            _, heading, link = files.get("README.md", b"").rpartition(b"## License\n")
+            if not heading or link != b"\n[Unlicence](https://unlicense.org/)\n":
+                raise ValueError("Review pharos README license link")
+            yield f"{repo}/blob/{revision}/README.md#license (excerpt)", heading + link
+    elif not notices:
         raise ValueError(f"Review notice coverage for {label}")
     yield from sorted(notices.items())
 
@@ -242,17 +293,27 @@ def generate(previous, fetch=False):
 
     groups = defaultdict(list)
     gaps = []
+    standards = []
     for row in rows.splitlines():
         label, license_id, pin = row.split(" | ")
         if not re.fullmatch(r"[\w-]+ v[0-9][\w.+-]*", label) or locks[label] != [pin if "/" not in pin else None]:
             raise ValueError(f"Check inventory against Cargo.lock for {label}")
         if label in GAPS:
-            gaps.append(f"{label} | {license_id}")
+            standard = OPTIONS.get(license_id, license_id)
+            kind = "MIT template only" if standard == "MIT" else standard
+            gaps.append(f"{label} | {license_id} | {kind}")
+            standards.append((label, standard, kind))
         for origin, data in collect(label, license_id, pin, cached, fetch):
             if not data.strip() or b"\0" in data or SEPARATOR in data:
                 raise ValueError(f"Invalid notice in {label}")
             data.decode("utf-8")
             groups[data].append(f"{label} | {origin}")
+
+    # Keep package origins first when their exact bytes also serve as a standard.
+    for label, standard, kind in standards:
+        url, digest = STANDARD[standard]
+        data = pinned_text(url, digest, cached, fetch)
+        groups[data].append(f"{label} | supplemental standard text ({kind}) | {url}")
 
     lines = [
         "Bluefin static player — Rust copyright and license notices",
@@ -263,8 +324,15 @@ def generate(previous, fetch=False):
         "not establish final linkage or identify every notice embedded in source code.",
     ]
     if gaps:
-        lines += ["", "Gaps — only the published manifest declaration was available for",
-                  "these versions. No separate full license text was recovered.", *gaps]
+        lines += [
+            "", "Gaps — no standalone package license file was recovered for these versions.",
+            "Each declaration is preserved below. Supplemental standard texts come from",
+            "the cited publishers. They do not supply missing package-specific notices.",
+            "For dual declarations the supplement covers the Apache-2.0 option.",
+            "The MIT template retains its placeholders. No package copyright notice",
+            "was recovered for the MIT-only entries.",
+            "", "Package | declared license | supplemental standard text", *gaps,
+        ]
     report = bytearray(("\n".join(lines) + "\n").encode())
     for data, sources in sorted(groups.items(), key=lambda item: item[1][0]):
         report.extend(SEPARATOR + "\n".join(sources).encode() + b"\n\n" + data + b"\n")
@@ -276,7 +344,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify the checked-in report offline")
     mode.add_argument("--write", action="store_true", help="replace the report")
-    parser.add_argument("--fetch", action="store_true", help="download missing pinned GitHub files")
+    parser.add_argument("--fetch", action="store_true", help="download missing pinned texts")
     args = parser.parse_args()
     if args.fetch and not args.write:
         parser.error("--fetch requires --write")

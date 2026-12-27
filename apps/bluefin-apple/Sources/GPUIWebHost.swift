@@ -150,6 +150,7 @@ private struct GPUIWebView: UIViewRepresentable {
 /// The private page endpoint returns projected library data only. Connect is a separate action.
 /// Each presentation gets a fresh origin scoped to this one web view.
 @MainActor final class GPUIWebSession: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
+    private let gameFiles = GPUIGameFiles()
     private static let scheme = "bluefin-gpui"
     private static let connectHandler = "bluefinConnect"
     // The page dispatches a plain Event. Only the isolated world can post to Swift.
@@ -272,10 +273,10 @@ private struct GPUIWebView: UIViewRepresentable {
     private static let preferencePrefix = "bluefin.sharedUI."
 
     static func validated(_ key: String, _ raw: String) -> Bool {
-        guard preferenceKeys.contains(key), raw.utf8.count <= 12_288 else { return false }
+        guard preferenceKeys.contains(key) else { return false }
+        if key == "bluefin.gpui.puzzles.v1" { return GPUIGameFileRules.progress(raw) }
+        guard raw.utf8.count <= 12_288 else { return false }
         switch key {
-        case "bluefin.gpui.puzzles.v1":
-            return raw.utf8.count <= 256 && raw.range(of: #"^\[(?:null|\[\d{1,10},\d{1,10},\[[0-3](?:,[0-3]){15}\]\]),\d{1,10}\]\z"#, options: .regularExpression) != nil
         case "bluefin.gpui.rooms": return ["auto", "on", "off"].contains(raw)
         case "bluefin.gpui.captions.v1": return raw == "on" || raw == "off"
         case "bluefin.gpui.shows":
@@ -360,6 +361,7 @@ private struct GPUIWebView: UIViewRepresentable {
         configuration.setURLSchemeHandler(self, forURLScheme: Self.scheme)
         let controller = configuration.userContentController
         controller.add(self, contentWorld: .defaultClient, name: Self.connectHandler)
+        controller.addScriptMessageHandler(self, contentWorld: .page, name: "bluefinGames")
         controller.addUserScript(WKUserScript(source: Self.connectScript, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: .defaultClient))
         if library != nil {
@@ -391,6 +393,8 @@ private struct GPUIWebView: UIViewRepresentable {
 
     func close(_ view: WKWebView) {
         active = false
+        gameFiles.cancel()
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "bluefinGames", contentWorld: .page)
         roomObservation = nil
         modeObservation = nil
         gameDisplayObservation = nil
@@ -431,12 +435,24 @@ private struct GPUIWebView: UIViewRepresentable {
                                replyHandler: @escaping (Any?, String?) -> Void) {
         let frame = message.frameInfo
         let origin = frame.securityOrigin
+        if message.name == "bluefinGames" {
+            guard message.world == .page, let view = message.webView,
+                  permitsConnect(isMainFrame: frame.isMainFrame, frameURL: frame.request.url, documentURL: view.url),
+                  origin.protocol == Self.scheme, origin.host == root.host, origin.port == 0,
+                  let input = message.body as? [String:Any] else { replyHandler(nil,"Unavailable"); return }
+            gameFiles.receive(input, view:view, reply:replyHandler)
+            return
+        }
         guard message.name == "bluefinPage", message.world == .page, let library, let view = message.webView,
               permitsConnect(isMainFrame: frame.isMainFrame, frameURL: frame.request.url, documentURL: view.url),
               origin.protocol == Self.scheme, origin.host == root.host, origin.port == 0,
-              let text = message.body as? String, text.utf8.count <= 16384,
+              let text = message.body as? String, text.utf8.count <= 132096,
               let input = try? JSONSerialization.jsonObject(with:Data(text.utf8)) as? [String:Any],
               let operation = input["op"] as? String else { replyHandler(nil,"Unavailable"); return }
+        // Games may hold 24 bounded levels and 16 explicitly remembered sources.
+        // Only that preference can use an envelope larger than the normal limit.
+        guard text.utf8.count <= 16384 || (operation == "preference" && input["key"] as? String == "bluefin.gpui.puzzles.v1")
+        else { replyHandler(nil,"Unavailable"); return }
         Task { @MainActor [weak self, weak view] in
             do {
                 guard let self, let view, self.active, library.current, view.url == self.entry else { throw CancellationError() }
@@ -589,7 +605,7 @@ private struct GPUIWebView: UIViewRepresentable {
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         onFailure()
     }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onFailure() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { gameFiles.cancel(); onFailure() }
 }
 #endif
 

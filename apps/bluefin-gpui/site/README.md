@@ -649,6 +649,7 @@ node tests/site-policies-browser.mjs /tmp/bluefin-static webkit
 python3 site/check-release.py /tmp/bluefin-static
 python3 tests/release-integrity.py /tmp/bluefin-static
 python3 site/rust-notices.py --check
+python3 tests/rust-notices.py
 ```
 
 For a desktop release, use the SHA-256 recorded by the packager and test
@@ -665,7 +666,18 @@ to a temporary file and compare it with [web-licenses.txt](web-licenses.txt).
 Review new upstream licenses, notices and assets before updating the
 inventory. Refresh the accompanying texts with `python3 site/rust-notices.py --write`
 and review all changes and gaps. The checker reads the locked Cargo archives
-and pinned texts offline. The inventory lists candidate package versions,
+and pinned texts offline. The report lists the reviewed versions that lack
+standalone package texts. It preserves their declarations and identifies each
+supplemental standard text separately, even when another package ships identical
+bytes. For dual declarations it includes the Apache-2.0 option, including
+[Cargo's legacy slash form](https://doc.rust-lang.org/style-guide/cargo.html#metadata-conventions).
+For MIT-only entries the unfilled SPDX template is for reference. The
+[MIT notice condition](https://opensource.org/license/mit) still needs review.
+Never fill in copyright details from author metadata. Recheck package sources,
+attributions and any applicable NOTICE files before changing the pins. Use
+`python3 site/rust-notices.py --write --fetch` to restore missing pinned texts.
+
+The inventory lists candidate package versions,
 declared licenses and checksums. It cannot prove all notices are sufficient or identify exactly
 which code the linker retained. Extract the source into a fresh directory,
 build again with the matching toolchain and compare the decoded player.

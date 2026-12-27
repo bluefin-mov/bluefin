@@ -36,6 +36,12 @@ impl Group {
 pub(super) enum Row {
     Game(usize),
     Phone,
+    Source,
+    RememberLink,
+    Reload(usize),
+    ForgetLink(usize),
+    #[cfg(not(target_family = "wasm"))]
+    CancelSource,
     Page(usize),
     Route(Route),
     #[cfg(not(target_os = "tvos"))]
@@ -269,6 +275,10 @@ impl Route {
 impl Games {
     pub(super) fn shelf(&self) -> Vec<Row> {
         use Row::*;
+        #[cfg(not(target_family = "wasm"))]
+        if self.network.host().is_some() {
+            return vec![CancelSource, Source];
+        }
         let mut rows = Vec::with_capacity(26);
         let party = || (PARTIES..BUILTINS).map(Game);
         match self.group {
@@ -278,6 +288,10 @@ impl Games {
                 rows.extend(party());
                 rows.extend([9, 2, 5, 6, 1, 3].map(Game));
                 rows.extend((CLASSICS..PARTIES).map(Game));
+                rows.extend((BUILTINS..self.rows.len()).take(PAGE).map(Game));
+                if self.personal.len() > PAGE {
+                    rows.push(Page(PAGE));
+                }
             }
             Group::Together => rows.extend([7, 8, EXTRAS + 1, 9, 1, CLASSICS + 4].map(Game)),
             Group::Party => {
@@ -290,6 +304,7 @@ impl Games {
             Group::Emulators => {
                 #[cfg(not(target_os = "tvos"))]
                 rows.push(Files);
+                rows.push(Source);
                 rows.push(Route(self::Route::RetroArch));
                 #[cfg(not(target_os = "tvos"))]
                 {
@@ -334,6 +349,19 @@ impl Games {
                 }
                 #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
                 rows.push(Remember);
+                rows.push(Source);
+                if self
+                    .bookmarks
+                    .candidate
+                    .as_deref()
+                    .and_then(bookmarks::address)
+                    .is_some_and(|u| !self.bookmarks.links.contains(&u))
+                {
+                    rows.push(RememberLink);
+                }
+                for i in 0..self.bookmarks.links.len() {
+                    rows.extend([Reload(i), ForgetLink(i)]);
+                }
                 rows.push(Game(MAKER));
                 #[cfg(not(target_os = "tvos"))]
                 if !cfg!(target_family = "wasm") || browser_desktop() {
@@ -360,6 +388,11 @@ impl Games {
 }
 impl Bluefin {
     pub(super) fn game_group(&mut self, group: Group, cx: &mut Context<Self>) {
+        #[cfg(not(target_family = "wasm"))]
+        self.games.network.cancel();
+        self.games.access.activate();
+        #[cfg(target_family = "wasm")]
+        import::cancel_game_imports();
         self.games.group = group;
         self.games.offset = 0;
         self.games.notice.clear();

@@ -59,3 +59,4 @@ if __name__ == "__main__":
         raise ValueError("Reconcile the target list and notice indexes")
     for target in targets:
         check(target)
+    subprocess.check_call(["python3", "-B", "scripts/game-runtime-notices.py", "--check"], cwd=ROOT)

@@ -45,6 +45,7 @@ bluefin-contract v1.0.0 | GPL-3.0-only | crates/bluefin-contract
 bluefin-gpui v0.1.0 | GPL-3.0-only | apps/bluefin-gpui
 bluefin-sync-play v0.1.0 | GPL-3.0-only | crates/bluefin-sync-play
 bluefin-universal v0.1.0 | GPL-3.0-only | apps/bluefin-universal
+bluefin-vibe-web v0.1.0 | MIT | apps/bluefin-gpui/vendor/vibe-emu-core-web-0.1.0
 bytemuck v1.25.2 | Zlib OR Apache-2.0 OR MIT | 95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797
 byteorder v1.5.1 | Unlicense OR MIT | 34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816
 byteorder-lite v0.1.0 | Unlicense OR MIT | 8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495

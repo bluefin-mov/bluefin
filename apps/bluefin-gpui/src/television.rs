@@ -275,7 +275,7 @@ fn present_input(ui: &Bluefin) -> bool {
         bluefin_tv_keyboard(
             value.as_ptr(),
             ui.shelf == Shelf::Settings && ui.settings.secret(),
-            ui.shelf != Shelf::Settings,
+            !matches!(ui.shelf, Shelf::Settings | Shelf::Games),
         )
     }
 }
@@ -291,6 +291,14 @@ pub unsafe extern "C" fn bluefin_gpui_input(raw: *const std::ffi::c_char) {
         app.update(|cx| {
             let _ = window.update(cx, |ui, w, cx| {
                 if !ui.searching {
+                    return;
+                }
+                if ui.shelf == Shelf::Games {
+                    ui.searching = false;
+                    ui.marked = None;
+                    ui.query.clear();
+                    ui.review_game_source(text.as_deref());
+                    ui.changed(cx);
                     return;
                 }
                 if let Some(value) = text.as_deref() {

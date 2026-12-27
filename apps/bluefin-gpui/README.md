@@ -198,8 +198,25 @@ Switching to a shared application keeps sending. Hiding a connected viewer,
 locking Bluefin or losing the connection ends the session.
 
 **Interactive desktop** requires Sunshine and a separately installed, trusted
-Moonlight Web gateway. The public static site supports view-only sharing.
-Bluefin does not bundle a gateway, host, or provider applications.
+Moonlight Web gateway. Bluefin does not bundle a gateway, host or provider applications.
+
+**Control my computer** in the static browser build opens a separate review.
+Pair Sunshine and test Desktop at your gateway first. Paste its complete
+HTTPS Desktop URL, such as
+`https://desk.home.example.org/stream.html?hostId=1&appId=2`.
+Use a separate, trusted DNS name with a valid certificate. Use the gateway's
+own IDs. Keep credentials and tokens out of the URL. Check the full origin
+before opening sign-in or choosing **Connect to desktop**. Never enter
+Bluefin credentials on the gateway. Bluefin cannot determine which application
+a gateway has assigned to an ID.
+
+The gateway runs in a sandboxed frame and owns authentication, input and
+streaming. It can receive network details and actions and can keep its own
+session data. **Disconnect** removes the frame. Sign out of the gateway and
+lock the computer separately. Browser cookie partitioning, framing policies,
+device permissions or gateway settings can prevent streaming. Keep protections
+enabled. In that case, use the native client or self-hosted setup below.
+The screen code is always view-only and cannot authorize desktop control.
 
 **Native clients**
 

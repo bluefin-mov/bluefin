@@ -49,15 +49,11 @@ def stage(work):
         (project / name).symlink_to((APP / name).resolve())
     manifest = (APP / 'Cargo.toml').read_text()
     lines = []
-    desktop_profile = False
     for line in manifest.splitlines():
-        # tvOS has no local cartridge picker or desktop audio backend.
-        if line.startswith("["):
-            desktop_profile = line in ("[profile.dev.package.tetanes-core]", "[profile.dev.package.vibe-emu-core]")
-        if desktop_profile or line.startswith(("tetanes-core = ", "vibe-emu-core = ")) or '"desktop-remote"' in line:
+        if '"desktop-remote"' in line:
             continue
         # The tvOS crate uses GPUI 0.3 and has no browser or Linux patches.
-        if line.startswith(('mhr-gpui = ', 'mhr-gpui-web = ', 'mhr-gpui-wgpu = ')):
+        if line.startswith(('bluefin-vibe-web = ', 'mhr-gpui = ', 'mhr-gpui-web = ', 'mhr-gpui-wgpu = ')):
             continue
         if line.startswith('gpui_platform = '):
             line = 'gpui_platform_ios = { path = "../../../gpui_platform_ios-0.3.0", features = ["runtime_shaders"] }'

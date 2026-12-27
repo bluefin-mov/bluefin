@@ -1,0 +1,12 @@
+use vstd::prelude::*;
+
+verus! {
+pub fn fresh_until(start: u64, now: u64, limit: u64) -> (out: Option<u64>)
+    ensures
+        out.is_some() <==> start <= now && now < start as int + limit
+            && start as int + limit <= u64::MAX,
+        out.is_some() ==> out.unwrap() as int == start as int + limit,
+{
+    // PRODUCTION_BODY
+}
+}

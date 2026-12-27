@@ -8,7 +8,11 @@ struct RemoteDestination: Identifiable {
     let url: URL
     let hostID: UInt32?
     let appID: UInt32?
-    var id: String { url.absoluteString }
+    // A reconnect to the same URL still requires a new confirmation.
+    let id = UUID()
+    func mayOpen(address: String, review: UUID?, active: Bool) -> Bool {
+        active && review == id && RemoteDestination(address)?.url == url
+    }
     var authority: String { (url.host ?? "") + (url.port.map { ":\($0)" } ?? "") }
 
     init?(_ address: String) {
@@ -50,10 +54,51 @@ struct RemoteDestination: Identifiable {
 /// a new connection, even when the platform delivers its callback late.
 struct RemoteSessionOwnership {
     final class Ticket { fileprivate init() {} }
-    private var current: Ticket?
+    private(set) var current: Ticket?
     mutating func begin() -> Ticket { let ticket = Ticket(); current = ticket; return ticket }
     mutating func stop() { current = nil }
     func owns(_ ticket: Ticket) -> Bool { current === ticket }
+}
+
+// Only the six actions exposed on the remote surface can reach the gateway.
+enum RemoteKey: UInt8, CaseIterable {
+    case select = 13, space = 32, left = 37, up = 38, right = 39, down = 40
+    enum Action: UInt8 { case press = 3, release = 4 }
+
+    @MainActor func sendIfAuthorized(_ allowed: () -> Bool, send: (Data) async throws -> Void) async throws {
+        guard !Task.isCancelled, allowed() else { return }
+        try await send(packet(.press))
+        // Release on the same transport even if focus or freshness changed.
+        try await send(packet(.release))
+    }
+
+    func packet(_ action: Action) -> Data {
+        Data([0,6,2,14,0,0,0,0,10,action.rawValue,0,0,0,0,rawValue,0,0,0,0])
+    }
+}
+
+// JSONSerialization bridges true to NSNumber(1). A codec must be a number.
+struct RemoteGatewayEvent: Decodable {
+    private enum Field: String, CodingKey { case response = "Response", error = "HostError" }
+    private struct Setup: Decodable {
+        let video_codec, audio_sample_rate, audio_channel_count, audio_samples_per_frame: Int
+    }
+    let audioFrames: Int?
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: Field.self)
+        guard !fields.contains(.error) else { throw URLError(.badServerResponse) }
+        guard fields.contains(.response) else { audioFrames = nil; return }
+        let setup = try fields.decode(Setup.self, forKey: .response)
+        guard setup.video_codec == 1, setup.audio_sample_rate == 48000,
+              setup.audio_channel_count == 2, Self.validFrames(setup.audio_samples_per_frame)
+        else { throw URLError(.cannotDecodeContentData) }
+        audioFrames = setup.audio_samples_per_frame
+    }
+
+    static func validFrames(_ frames: Int) -> Bool {
+        [120,240,480,960,1920,2880].contains(frames)
+    }
 }
 
 enum RemoteInputFreshness {
@@ -118,6 +163,7 @@ struct RemoteView: View {
     @State private var destination: RemoteDestination?
     @State private var issue = ""
     @State private var review: RemoteDestination?
+    @State private var pendingReview: UUID?
     #if os(tvOS)
     @State private var username = ""
     @State private var password = ""
@@ -133,9 +179,13 @@ struct RemoteView: View {
                         .accessibilityIdentifier("disconnectRemote")
                 }.padding(.horizontal)
                 #if os(tvOS)
-                TVDesktop(target: target, username: username, password: $password)
+                TVDesktop(target: target, username: username, password: $password).id(target.id)
                 #else
-                RemoteSurface(target: target) { issue = $0; destination = nil }
+                RemoteSurface(target: target) { message in
+                    guard destination?.id == target.id else { return }
+                    issue = message
+                    destination = nil
+                }.id(target.id)
                 #endif
             } else {
                 ScrollView {
@@ -174,6 +224,7 @@ struct RemoteView: View {
                                 return
                             }
                             #endif
+                            pendingReview = target.id
                             review = target
                         }.accessibilityIdentifier("reviewRemote")
                         Button("Done") { dismiss() }
@@ -191,14 +242,18 @@ struct RemoteView: View {
             return Alert(title: Text("Connect to this computer?"),
                          message: Text(verbatim: "\(target.authority)\n\(mapping)\n\nVerify the address and mapping. Use a dedicated gateway account. The site receives your input and disconnecting leaves the host signed in."),
                          primaryButton: .default(Text("Connect")) {
-                guard phase == .active, RemoteDestination(address)?.id == target.id else { return }
+                guard target.mayOpen(address: address, review: pendingReview, active: phase == .active) else { return }
+                pendingReview = nil
                 issue = ""
                 destination = target
-            }, secondaryButton: .cancel())
+            }, secondaryButton: .cancel {
+                if pendingReview == target.id { pendingReview = nil }
+            })
         }
         .onChange(of: phase) { value in
             if value != .active {
                 destination = nil
+                pendingReview = nil
                 review = nil
                 #if os(tvOS)
                 password = ""
@@ -213,6 +268,7 @@ struct RemoteView: View {
         #endif
         .onDisappear {
             destination = nil
+            pendingReview = nil
             review = nil
             #if os(tvOS)
             password = ""
@@ -308,7 +364,7 @@ final class RemoteOpus {
     private let converter: AVAudioConverter
 
     init?(frames: Int) {
-        guard [120,240,480,960,1920,2880].contains(frames) else { return nil }
+        guard RemoteGatewayEvent.validFrames(frames) else { return nil }
         self.frames = AVAudioFrameCount(frames)
         var format = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatOpus,
             mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: self.frames,
@@ -391,33 +447,43 @@ private struct TVDesktop: View {
     let username: String
     @Binding var password: String
     @StateObject private var session = TVRemoteSession()
+    @Environment(\.scenePhase) private var phase
+    @FocusState private var desktopFocused: Bool
     var body: some View {
         VStack {
-            Button { session.tap(13) } label: {
+            Button { session.tap(.select) } label: {
                 TVSurface(layer: session.layer)
                     .overlay(Text(session.status).foregroundStyle(.white))
             }
                 .buttonStyle(.plain)
+                .focused($desktopFocused)
+                .onChange(of: desktopFocused && phase == .active, initial: true) { _, focused in
+                    session.setInputFocus(focused)
+                }
                 .accessibilityLabel("Remote desktop")
                 .onMoveCommand { direction in
                     switch direction {
-                    case .left: session.tap(37)
-                    case .up: session.tap(38)
-                    case .right: session.tap(39)
-                    case .down: session.tap(40)
+                    case .left: session.tap(.left)
+                    case .up: session.tap(.up)
+                    case .right: session.tap(.right)
+                    case .down: session.tap(.down)
                     default: break
                     }
                 }
-                .onPlayPauseCommand { session.tap(32) }
+                .onPlayPauseCommand { session.tap(.space) }
             Text("Arrows move  ·  Select confirms  ·  Play/Pause sends Space  ·  Back disconnects")
                 .font(.caption)
         }
         .task {
+            guard !Task.isCancelled, phase == .active else { return }
             let secret = password
             password = ""
             await session.run(target, username, secret)
         }
-        .onDisappear { session.stop() }
+        .onDisappear {
+            session.setInputFocus(false)
+            session.stop()
+        }
     }
 }
 
@@ -455,7 +521,8 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
     private var socket: URLSessionWebSocketTask?
     private var network: URLSession?
     private var logout: URLRequest?
-    private var inputBusy = false
+    private var inputFocus = RemoteSessionOwnership()
+    private var pendingTap: Task<Void, Never>?
     private var accepted = false
     private var ownership = RemoteSessionOwnership()
     private var lastVideo: TimeInterval?
@@ -464,19 +531,30 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
     func stop() {
         ownership.stop()
         lastVideo = nil
-        inputBusy = false
+        let finishing = pendingTap
+        pendingTap = nil
         watchdog?.cancel()
         watchdog = nil
-        socket?.cancel(with: .goingAway, reason: nil)
+        let closing = socket
         socket = nil
-        if let request = logout, let session = network {
-            // End only this viewer's gateway session. Never cancel a host app.
-            // A new task can finish even when SwiftUI cancels the viewer task.
+        if let session = network, let request = logout {
+            // Retire only this connection. Give an in-flight key-up a bounded
+            // chance to finish before closing its socket and logging out.
             Task {
+                if let finishing {
+                    let deadline = Task {
+                        try await Task.sleep(nanoseconds: 250_000_000)
+                        closing?.cancel(with: .goingAway, reason: nil)
+                    }
+                    await finishing.value
+                    deadline.cancel()
+                }
+                closing?.cancel(with: .goingAway, reason: nil)
                 defer { session.invalidateAndCancel() }
                 _ = try? await session.bytes(for: request)
             }
         } else {
+            closing?.cancel(with: .goingAway, reason: nil)
             network?.invalidateAndCancel()
         }
         logout = nil
@@ -493,6 +571,7 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
     }
 
     func run(_ target: RemoteDestination, _ name: String, _ password: String) async {
+        guard !Task.isCancelled else { return }
         guard let host = target.hostID, let app = target.appID,
               let login = URL(string:"https://\(target.authority)/api/login"),
               let url = URL(string:"wss://\(target.authority)/api/host/stream/web_socket"),
@@ -534,6 +613,8 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
                 "supported_codecs":1, "preferred_codecs":1]
             let payload = try JSONSerialization.data(withJSONObject:["Request":options])
             try await ws.send(.string(String(decoding:payload, as:UTF8.self)))
+            try Task.checkCancellation()
+            guard ownership.owns(ticket), socket === ws else { return }
             let started = ProcessInfo.processInfo.systemUptime
             watchdog = Task { [weak self] in
                 while !Task.isCancelled {
@@ -551,16 +632,10 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
                 guard ownership.owns(ticket), socket === ws, !Task.isCancelled else { return }
                 switch message {
                 case let .string(json):
-                    guard json.utf8.count <= 8192,
-                          let object = try JSONSerialization.jsonObject(with:Data(json.utf8)) as? [String:Any],
-                          object["HostError"] == nil else { throw URLError(.badServerResponse) }
-                    if let setup = object["Response"] as? [String:Any] {
-                        guard !accepted, setup["video_codec"] as? Int == 1,
-                              setup["audio_sample_rate"] as? Int == 48000,
-                              setup["audio_channel_count"] as? Int == 2,
-                              let samples = setup["audio_samples_per_frame"] as? Int else {
-                            throw URLError(.cannotDecodeContentData)
-                        }
+                    guard json.utf8.count <= 8192 else { throw URLError(.badServerResponse) }
+                    let event = try JSONDecoder().decode(RemoteGatewayEvent.self, from: Data(json.utf8))
+                    if let samples = event.audioFrames {
+                        guard !accepted else { throw URLError(.cannotDecodeContentData) }
                         audio = TVRemoteAudio(frames: samples)
                         accepted = true
                     }
@@ -590,19 +665,19 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
         }
     }
 
-    func tap(_ code: UInt8) {
-        guard let ws = socket, !inputBusy, canSendTap else { return }
-        inputBusy = true
-        Task {
-            defer { if socket === ws { inputBusy = false } }
-            // Recheck after scheduling. Once key-down is sent, release the
-            // key on this same socket even if the picture has since stalled.
-            guard socket === ws, canSendTap else { return }
+    func setInputFocus(_ focused: Bool) {
+        if focused { _ = inputFocus.begin() }
+        else { inputFocus.stop() }
+    }
+
+    func tap(_ key: RemoteKey) {
+        guard let ws = socket, let focus = inputFocus.current, pendingTap == nil, canSendTap else { return }
+        pendingTap = Task {
+            defer { if socket === ws { pendingTap = nil } }
             do {
-                for action: UInt8 in [3,4] {
-                    guard socket === ws, !Task.isCancelled else { return }
-                    try await ws.send(.data(Data([0,6,2,14,0,0,0,0,10,action,0,0,0,0,code,0,0,0,0])))
-                }
+                try await key.sendIfAuthorized({
+                    socket === ws && inputFocus.owns(focus) && canSendTap
+                }, send: { try await ws.send(.data($0)) })
             } catch {
                 if socket === ws {
                     status = "Disconnected while sending input."

@@ -1,0 +1,14 @@
+[package]
+name = "bluefin-vibe-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/vulcandth/vibeEmu"
+publish = false
+autoexamples = false
+
+[features]
+apu-trace = []
+cpu-trace = []
+ppu-trace = []
+state-store = []

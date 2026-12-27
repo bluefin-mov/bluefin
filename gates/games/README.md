@@ -1,0 +1,69 @@
+# Game action lifetime proofs
+
+Run from the checkout root with the pinned [playback proof environment](../playback/README.md).
+Keep the output outside the checkout and choose a fresh receipt name.
+
+```sh
+python3 -B gates/games/verify.py --out "$RUN/game-proofs.json"
+python3 -B gates/games/verify.py --out "$RUN/game-package-proofs.json" \
+  --source-archive "$SITE/assets/$BUILD_ID/source.tar.gz"
+```
+
+The gate imports the entire production `games/resources.rs` module. Kani checks
+all `u64` serial values and arbitrary authorization flags. The nine harnesses
+have seventeen required cover points. Forge checks the proof-bearing workflow,
+checker digest, source map, generated verifier input and successful receipt.
+The driver rechecks source and tool hashes before writing the receipt. Optional
+archive verification requires matching copies of the five covered production
+files. The archive and release artifact hashes belong with the receipt.
+
+The proved contract requires an active game library and authorization to admit
+an action. Completion checks current authorization and the current pending
+ticket. Successful completion consumes the ticket. A newer admitted action
+supersedes an older one. Revocation and activation clear pending work. Tickets
+never wrap at `u64::MAX`, and reactivation cannot revive an old operation.
+Idle status is true only for an active gate with no pending action.
+
+Three additional arithmetic harnesses extract the native source reader's actual
+chunk guard, per-item budget selection, manifest count predicate and total bound.
+For arbitrary `usize` lengths, the chunk step maintains `used <= limit` without
+overflow. A successfully bounded item preserves the 64 MiB aggregate budget and
+its per-format bound. One deduplication step preserves the 128-record manifest
+count. These are inductive step checks. They assume the vector length reflects
+the retained bytes, the loop calls the checked operations, and each visited row
+appends at most once. They do not prove the allocator, HTTP client, JSON parser,
+JavaScript implementation or loop refinement.
+
+The driver also mutates seven guards in temporary files. Every mutation must
+produce its intended counterexample. A compiler failure, missing assertion
+failure or successful mutated proof fails the gate.
+
+Production imports obtain a ticket before asynchronous work and consume it
+before applying results. Lifecycle callers activate and revoke the gate.
+Structural checks require those calls in the covered production sources.
+Review their placement when changing the callers. Structural checks do not
+prove all possible paths reach those calls or pass the correct authorization.
+
+The gate prevents stale library mutations. It does not cancel filesystem or
+network work. The task and underlying APIs still own their handles and cleanup.
+It does not prove game emulation accuracy, source ownership, UI rendering,
+controller behavior, external applications, platform drivers or compiler
+correctness. Existing playback and Music proofs cover their own stated
+contracts. No repository-wide formal verification claim follows from these
+receipts.
+
+## Repository resource inventory
+
+```sh
+python3 -B gates/games/resource_inventory.py --out "$RUN/resource-sites.json"
+```
+
+The inventory lists first-party application and crate source paths, hashes and
+line locations for explicit cleanup, tasks, synchronization, I/O, unsafe or
+foreign runtime boundaries, and action or authorization sites. Existing named
+proof obligations are identified separately. Every whole-file verification
+flag remains false. Comments and test blocks inside production files can also
+match these lexical expressions. This is a work inventory for review and
+subsequent proofs, with no inference that a matched site has a defect or that
+an unmatched site is safe. Vendor, generated build output, fixtures and test
+folders are excluded. An absence from this report cannot establish coverage.

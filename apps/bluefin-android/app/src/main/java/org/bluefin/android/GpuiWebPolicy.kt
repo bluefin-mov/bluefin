@@ -260,6 +260,35 @@ private fun connectHandler(policy: GpuiWebPolicy) = """
           })
         }
       }
+      let gameSerial=0
+      window.bluefinGames={postMessage:async request=>{
+        if(location.href!=='${policy.entry}' || !request || !['source','export','cancel'].includes(request.op))throw Error('Game operation unavailable')
+        const data=JSON.stringify(request)
+        if(data.length>8192)throw Error('Game operation too large')
+        const port=await Promise.race([ready,new Promise((_,reject)=>setTimeout(()=>reject(Error('Host unavailable')),4000))])
+        if(gameSerial>=2147483646)throw Error('Game session expired. Reopen Bluefin.')
+        const id=++gameSerial,prefix='games:'+id+':'
+        return new Promise((resolve,reject)=>{
+          let parts=[],length=0
+          const finish=(value,error)=>{clearTimeout(timer);port.removeEventListener('message',receive);error?reject(Error(error)):resolve(value)}
+          const receive=event=>{
+            if(typeof event.data!=='string'||!event.data.startsWith(prefix))return
+            try{
+              let value=JSON.parse(event.data.slice(prefix.length))
+              if(typeof value.segment==='string'){
+                if(value.sequence!==parts.length||(length+=value.segment.length)>96*1024*1024)throw Error('Invalid game response')
+                parts.push(value.segment)
+                if(!value.last)return
+                value=JSON.parse(parts.join(''));parts=[]
+              }
+              finish(value,value.error)
+            }catch(_){finish(null,'Invalid game response')}
+          }
+          const timer=setTimeout(()=>{port.postMessage('games:'+(++gameSerial)+':'+JSON.stringify({op:'cancel'}));finish(null,'Game operation timed out')},180000)
+          port.addEventListener('message',receive)
+          port.postMessage(prefix+data)
+        })
+      }}
       window.addEventListener('message', function bindConnect(message) {
         if (!message.isTrusted || message.source !== null || message.data !== '' || message.ports.length !== 1) return
         window.removeEventListener('message', bindConnect)
@@ -279,7 +308,7 @@ private fun connectHandler(policy: GpuiWebPolicy) = """
             if (!loading) loading = new Promise((resolve, reject) => {
               const timer = setTimeout(() => reject(Error('Uploads timed out')), 15000)
               port.onmessage = event => {
-                if (typeof event.data !== 'string' || event.data.startsWith('public:')) return
+                if (typeof event.data !== 'string' || (event.data.startsWith('public:')||event.data.startsWith('games:'))) return
                 clearTimeout(timer)
                 resolve(event.data)
               }

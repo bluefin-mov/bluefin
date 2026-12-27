@@ -486,6 +486,9 @@ impl Bluefin {
     fn browse(&mut self, shelf: Shelf) {
         self.games.leave();
         self.games.release_controller();
+        if shelf == Shelf::Games {
+            self.games.enter_library();
+        }
         // The native video player can change this preference while GPUI is
         // suspended. Pick up just that choice without resetting the catalog.
         if shelf == Shelf::Settings {
@@ -1064,7 +1067,7 @@ impl Bluefin {
                 "tab" | "escape" | "back" | "left" => self.in_menu = true,
                 "up" if self.selected == 0 => self.in_menu = true,
                 "up" => self.selected = self.selected.saturating_sub(1),
-                "down" => self.selected = (self.selected + 1).min(first + sources.len() + 4),
+                "down" => self.selected = (self.selected + 1).min(first + sources.len() + 5),
                 "right" if self.selected == first + 3 => self.next_market(),
                 "enter" | "space" => {
                     let mut p = self.preferences.clone();
@@ -1084,6 +1087,10 @@ impl Bluefin {
                         1 => p.live = !p.live,
                         2 => p.country = "unselected".into(),
                         3 => p.country = "US".into(),
+                        index if index == sources.len() + 5 => {
+                            self.open_game_library(cx);
+                            return;
+                        }
                         index if index < sources.len() + 4 => {
                             let id = &sources[index - 4].id;
                             let on = p.sources.get(id).copied().unwrap_or(true);
@@ -1228,6 +1235,7 @@ impl Bluefin {
                         "live-enabled" => self.selected == Self::FIRST_TOGGLE + 1,
                         "country-none" => self.selected == Self::FIRST_TOGGLE + 2,
                         "country-us" => self.selected == Self::FIRST_TOGGLE + 3,
+                        "game-sources" => self.selected == Self::FIRST_TOGGLE + markets::choices(&self.preferences.country).len() + 5,
                         "reload" => {
                             self.selected == Self::FIRST_TOGGLE + markets::choices(&self.preferences.country).len() + 4
                         }
@@ -1847,6 +1855,9 @@ impl Bluefin {
                     this.reload();
                     this.changed(cx);
                 })),
+        ).child(
+            self.button("game-sources", "Game files and sources", ink)
+                .on_click(cx.listener(|this, _, _, cx| this.open_game_library(cx))),
         )
     }
     fn discovery(

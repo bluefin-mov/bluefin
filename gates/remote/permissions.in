@@ -1,0 +1,120 @@
+mod permissions;
+use permissions::{Gesture, Permissions};
+
+fn enter() -> Gesture {
+    Gesture::Key { vk: 13, modifiers: 0 }
+}
+
+fn display(state: &mut Permissions, now: u64) -> bool {
+    state.video(now) && state.present(now, [1280, 720], 3_686_400).is_some()
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn picture_requires_live_video() {
+    let id: u64 = kani::any();
+    let mut state = Permissions::new(id);
+    let video: Option<u64> = kani::any();
+    if let Some(at) = video {
+        assert!(state.video(at) == (id != 0));
+    }
+    let revoked: bool = kani::any();
+    if revoked {
+        state.revoke();
+    }
+    let (w, h, bytes): (usize, usize, usize) = kani::any();
+    let now: u64 = kani::any();
+    let fresh = video.is_some_and(|at| {
+        let end = at as u128 + 1_000_000_000;
+        at <= now && (now as u128) < end && end <= u64::MAX as u128
+    });
+    let granted = state.present(now, [w, h], bytes).is_some();
+    let valid = w == 1280 && h == 720 && bytes == 3_686_400;
+    assert!(granted == (id != 0 && !revoked && fresh && valid), "picture needs a fresh source and exact surface");
+    assert!(state.last_display() == granted.then_some(now));
+    kani::cover!(granted);
+    kani::cover!(!granted && id != 0 && !revoked && valid && video.is_none());
+    kani::cover!(!granted && id != 0 && !revoked && valid && video.is_some() && !fresh);
+    kani::cover!(!granted && id != 0 && !revoked && fresh && !valid);
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn supported_gestures_only() {
+    let mut state = Permissions::new(1);
+    let (at, now): (u64, u64) = kani::any();
+    let shown = display(&mut state, at);
+    let (vk, mods, x, y): (u8, u8, u16, u16) = kani::any();
+    let key = state.queue(Gesture::Key { vk, modifiers: mods }, now).is_some();
+    let click = state.queue(Gesture::Click { x, y }, now).is_some();
+    let allowed = shown && now >= at && (now as u128) < at as u128 + 1_000_000_000
+        && now as u128 + 100_000_000 <= u64::MAX as u128;
+    let supported = matches!(vk, 8 | 9 | 13 | 32 | 37 | 38 | 39 | 40 | 46 | 48..=57 | 65..=90);
+    assert!(key == (allowed && supported && mods & !7 == 0), "unsupported or stale key");
+    assert!(click == (allowed && x <= 1279 && y <= 719), "out of bounds or stale click");
+    kani::cover!(key && vk == 90 && mods == 7);
+    kani::cover!(!key && allowed && vk == 27);
+    kani::cover!(click && x == 1279 && y == 719);
+    kani::cover!(!click && allowed && x == 1280 && y == 0);
+    kani::cover!(!key && !click && shown && now < at);
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn write_bound_to_original_frame() {
+    let mut state = Permissions::new(1);
+    let (frame, issued, now): (u64, u64, u64) = kani::any();
+    kani::assume(display(&mut state, frame));
+    let Some(queued) = state.queue(enter(), issued) else { return };
+    // Recovery before delivery cannot extend a previously queued action.
+    if now >= issued {
+        let _ = display(&mut state, now);
+    }
+    let write = state.write(queued, now);
+    let frame_end = frame as u128 + 1_000_000_000;
+    let tap_end = issued as u128 + 100_000_000;
+    let valid = now >= issued && (now as u128) < frame_end && (now as u128) < tap_end;
+    assert!(write.is_some() == valid, "delivery must respect both original deadlines");
+    if let Some(permit) = &write {
+        assert!(permit.deadline() as u128 == frame_end.min(tap_end));
+        assert!(matches!(permit.gesture(), Gesture::Key { vk: 13, modifiers: 0 }));
+    }
+    kani::cover!(valid && frame_end < tap_end);
+    kani::cover!(valid && frame_end > tap_end);
+    kani::cover!(!valid && now as u128 == frame_end && frame_end < tap_end);
+    kani::cover!(!valid && now as u128 == tap_end && tap_end < frame_end);
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn terminal_revocation_and_isolation() {
+    let (id, other): (u64, u64) = kani::any();
+    kani::assume(id != other && id != 0 && other != 0);
+    let mut current = Permissions::new(id);
+    let mut next = Permissions::new(other);
+    assert!(display(&mut current, 0) && display(&mut next, 0));
+    let pending = current.queue(enter(), 0).unwrap();
+    let cross = current.queue(enter(), 0).unwrap();
+    let permit = current.write(current.queue(enter(), 0).unwrap(), 0).unwrap();
+    let now: u64 = kani::any();
+    let writable = current.may_flush(&permit, now);
+    assert!(writable == (now < 100_000_000), "resumed write expired");
+    assert!(next.write(cross, now).is_none() && !next.may_flush(&permit, now), "gesture cannot cross sessions");
+    current.revoke();
+    assert!(!current.video(now), "revocation is terminal");
+    assert!(current.last_display().is_none() && current.queue(enter(), now).is_none());
+    assert!(current.write(pending, now).is_none() && !current.may_flush(&permit, now), "revoked socket cannot resume");
+    kani::cover!(writable);
+    kani::cover!(!writable && now == 100_000_000);
+}
+
+#[kani::proof]
+fn fresh_renderer_flag() {
+    let flags: u64 = kani::any();
+    let info = RenderFrameInfo { flags, target_time: kani::any() };
+    let fresh = info.fresh();
+    assert!(fresh == (flags % 8 == 1), "a repeat or redraw cannot authorize input");
+    kani::cover!(fresh);
+    kani::cover!(!fresh && flags == 3);
+    kani::cover!(!fresh && flags == 5);
+}

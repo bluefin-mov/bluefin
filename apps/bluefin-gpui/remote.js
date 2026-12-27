@@ -1,5 +1,13 @@
 // Screen media stays on the browser's WebRTC path. Only SDP and keepalives
 // travel over the short-lived Connect channel. No data channel or remote input.
+// Keep these tuples in sync with the calls from src/settings/remote.rs.
+// Only ready supplies a wake callback. The Wasm task polls for SDP.
+/**
+ * @typedef {['invite' | 'signal', string] | ['ready', '', () => void] | ['poll' | 'ended', '']} RemoteEvent
+ * @typedef {(...event: RemoteEvent) => string | null | void} RemoteCallback
+ * @typedef {(code: string, event: RemoteCallback) => () => void} RemoteStart
+ * @typedef {(value: string, ticket: number) => [number, string] | string | null} GatewayReview
+ */
 const invitePattern = /^bfs1-[A-Za-z0-9_-]{128}$/
 const stops = ['pagehide', 'bluefin-retire-media', 'bluefin-lock']
 let active = false
@@ -15,18 +23,28 @@ export function remoteAvailable() {
 // The operator pins a single stream on a separate sibling origin. Never take
 // gateway URLs from links, library metadata, query strings or other peers.
 function gatewayUrl() {
-  const value = document.head.querySelector('meta[name="bluefin-moonlight"]')?.content
+  const meta = document.head.querySelector('meta[name="bluefin-moonlight"]')
+  if (!(meta instanceof HTMLMetaElement)) return
+  const value = meta.content
   if (!value || location.protocol !== 'https:') return
   const match = /^https:\/\/([a-z0-9-]+(?:\.[a-z0-9-]+){2,})(?::[1-9]\d{0,4})?\/stream\.html\?hostId=(0|[1-9]\d{0,9})&appId=(0|[1-9]\d{0,9})$/.exec(value)
-  if (!match || +match[2] > 4294967295 || +match[3] > 4294967295) return
-  const host = match[1]
+  if (!match) return
+  const [, host, hostId, appId] = match
+  if (!host || !hostId || !appId || +hostId > 4294967295 || +appId > 4294967295) return
   if (host === location.hostname || host.slice(host.indexOf('.')) !== location.hostname.slice(location.hostname.indexOf('.'))) return
   try {
     const url = new URL(value)
-    if (url.hostname === host && url.href === value && !/^\d+$/.test(host.split('.').pop())) return url
+    if (url.hostname === host && url.href === value && !/^\d+$/.test(host.slice(host.lastIndexOf('.') + 1))) return url
   } catch { /* Invalid operator settings disable the gateway. */ }
 }
 
+/**
+ * @template {keyof HTMLElementTagNameMap} Tag
+ * @param {Tag} tag
+ * @param {string} text
+ * @param {HTMLElement} parent
+ * @returns {HTMLElementTagNameMap[Tag]}
+ */
 function element(tag, text, parent) {
   const node = document.createElement(tag)
   node.textContent = text
@@ -54,9 +72,19 @@ const styles = [
   '#bf-remote iframe,#bf-remote video{display:block;width:100%;height:100%;border:0;object-fit:contain}',
 ].join('\n')
 
-export function openRemote(start, hosted) {
+/**
+ * @param {RemoteStart} start
+ * @param {boolean} hosted
+ * @param {GatewayReview} [review]
+ * @returns {boolean}
+ */
+export function openRemote(start, hosted, review) {
   if (!remoteAvailable() || active || document.hidden || document.querySelector('dialog[open]')) return false
-  const gateway = hosted && gatewayUrl()
+  const pinned = hosted && gatewayUrl()
+  // Only manual entry on the static site. Never read a target from a URL,
+  // a message, a saved preference or the operator meta tag on this path.
+  const manual = !hosted && typeof review === 'function'
+  if (manual) review('', 0)
   const dialog = document.createElement('dialog')
   dialog.id = 'bf-remote'
   dialog.setAttribute('aria-label', 'Remote desktop')
@@ -70,15 +98,34 @@ export function openRemote(start, hosted) {
   status.setAttribute('role', 'status')
 
   let done = false, sending = false, viewing = false, linked = false
-  let picture = false, sound
-  let cancel, wake, pc, capture, video, timer, expires = 0, pending = '', signaled = false
+  let picture = false, expires = 0, pending = '', signaled = false
+  /** @type {HTMLButtonElement | undefined} */
+  let sound
+  /** @type {(() => void) | undefined} */
+  let cancel
+  /** @type {(() => void) | undefined} */
+  let wake
+  /** @type {RTCPeerConnection | undefined} */
+  let pc
+  /** @type {MediaStream | undefined} */
+  let capture
+  /** @type {HTMLVideoElement | undefined} */
+  let video
+  /** @type {number | undefined} */
+  let timer
 
+  /**
+   * @param {string} text
+   * @param {(event: MouseEvent) => void} action
+   * @param {HTMLElement} [parent]
+   */
   function button(text, action, parent = body) {
     const b = element('button', text, parent)
     b.type = 'button'
     b.onclick = action
     return b
   }
+  /** @param {string} label */
   function field(label) {
     const input = element('input', '', body)
     input.autocomplete = 'off'
@@ -88,24 +135,31 @@ export function openRemote(start, hosted) {
     input.placeholder = label
     return input
   }
+  /** @param {string} text */
   function reset(text) {
     body.replaceChildren()
     status.textContent = text
     close.focus()
   }
+  /**
+   * @param {number} ms
+   * @param {string} message
+   */
   function deadline(ms, message) {
     clearTimeout(timer)
     expires = Date.now() + ms
     timer = setTimeout(() => finish(message), ms)
   }
+  /** @param {string} message */
   function finish(message) {
     if (done) return
     done = true
+    if (manual) review('', 0)
     clearTimeout(timer)
     capture?.getTracks().forEach(track => track.stop())
     pc?.close()
     if (video) {
-      video.srcObject?.getTracks().forEach(track => track.stop())
+      if (video.srcObject instanceof MediaStream) video.srcObject.getTracks().forEach(track => track.stop())
       video.srcObject = null
     }
     pending = ''
@@ -132,38 +186,90 @@ export function openRemote(start, hosted) {
     // A sender normally switches to the window they just selected.
     if (document.hidden && viewing && (linked || dialog.querySelector('iframe'))) dismiss()
   }
+  /** @param {Event} event */
   function playback(event) {
-    if (event.target !== video && ['VIDEO', 'AUDIO'].includes(event.target.tagName)) dismiss()
+    if (event.target instanceof HTMLMediaElement && event.target !== video) dismiss()
   }
-  function gatewayPrompt() {
-    reset('Sign in and pair Sunshine in Moonlight Web first. Open the desktop only if you trust this gateway.')
-    element('strong', gateway.host, body)
-    element('p', 'The gateway receives your keyboard, pointer and supported gamepad input while you use it. Closing this view leaves your computer signed in.', body)
-    const login = element('a', 'Open Moonlight Web sign-in in a new tab', body)
-    login.href = gateway.origin + '/'
+  function desktopEntry() {
+    if (!manual) return
+    reset('Use the Desktop stream link from a Moonlight Web gateway you trust. Leave out passwords and tokens.')
+    const input = field('HTTPS Desktop stream link')
+    input.maxLength = 512
+    input.inputMode = 'url'
+    element('p', 'Pair Sunshine with Moonlight Web first. Choose Desktop there and copy its stream address.', body)
+    button('Review connection', e => {
+      if (!e.isTrusted || !input.isConnected || done || document.hidden) return
+      const reviewed = review(input.value.trim(), 0)
+      if (!Array.isArray(reviewed)) {
+        status.textContent = 'Use HTTPS and a separate DNS name, followed by /stream.html?hostId=1&appId=2 with your own IDs.'
+        input.focus()
+        return
+      }
+      const ids = new URL(input.value.trim()).searchParams
+      input.value = ''
+      const [ticket, origin] = reviewed
+      gatewayPrompt(origin, ticket, ids)
+    }).className = 'primary'
+    input.focus()
+  }
+  /**
+   * @param {string} origin
+   * @param {number} [ticket]
+   * @param {URLSearchParams} [ids]
+   */
+  function gatewayPrompt(origin, ticket, ids) {
+    reset('Check the entire address. Only continue if you recognize this gateway and have permission to use the computer.')
+    element('strong', origin, body).style.overflowWrap = 'anywhere'
+    if (ids) element('p', 'Host ' + ids.get('hostId') + ' · App ' + ids.get('appId'), body)
+    element('p', 'This independent site can see your network address and receives your keyboard, pointer and supported gamepad input. Never enter a Bluefin passkey or library password here.', body)
+    element('p', 'Closing the viewer leaves the computer signed in. Some browsers or gateways block embedded sessions.', body)
+    if (manual) element('p', 'Moonlight Web normally keeps sign-in on its own site. If the viewer cannot sign in, open the desktop in a new tab. You must close that tab separately.', body)
+    const login = element('a', 'Open gateway sign-in in a new tab', body)
+    login.href = origin + '/'
     login.target = '_blank'
     login.rel = 'noopener noreferrer'
-    button('Connect to desktop', () => {
+    /**
+     * @param {MouseEvent} e
+     * @param {boolean} separate
+     */
+    function launch(e, separate) {
+      if (!(e.currentTarget instanceof HTMLButtonElement)) return
+      if (!e.isTrusted || done || viewing || !e.currentTarget.isConnected || document.hidden || !dialog.open) return
+      const approved = manual && ticket ? review(origin, ticket) : pinned && pinned.href
+      if (typeof approved !== 'string' || !approved) return finish('Connection review expired. Open Remote and review the address again.')
+      const gateway = new URL(approved)
+      if (gateway.origin !== origin || gateway.hostname === location.hostname || gateway.protocol !== 'https:') {
+        return finish('This desktop address is unavailable.')
+      }
+      if (separate) {
+        window.open(gateway.href, '_blank', 'noopener,noreferrer')
+        return finish('Desktop requested in a new tab. If the browser blocked it, review the address and try again. Close the tab and sign out of the gateway when finished.')
+      }
       viewing = true
-      reset('If the stream cannot open, check gateway sign-in, pairing and frame permissions.')
+      reset('If the stream cannot open, check gateway sign-in, pairing and frame permissions. Disconnect when finished.')
       title.textContent = gateway.host
       close.textContent = 'Disconnect'
       dialog.classList.add('wide')
       const frame = document.createElement('iframe')
       frame.title = 'Moonlight Web desktop'
       frame.referrerPolicy = 'no-referrer'
-      frame.sandbox = 'allow-scripts allow-same-origin allow-pointer-lock'
-      frame.allow = "autoplay 'src'; gamepad 'src'; camera 'none'; microphone 'none'; display-capture 'none'; clipboard-read 'none'; clipboard-write 'none'; fullscreen 'none'"
+      frame.sandbox.value = 'allow-scripts allow-same-origin allow-pointer-lock'
+      frame.allow = "autoplay 'src'; gamepad 'src'; camera 'none'; microphone 'none'; display-capture 'none'; clipboard-read 'none'; clipboard-write 'none'; fullscreen 'none'; publickey-credentials-get 'none'; publickey-credentials-create 'none'"
       frame.src = gateway.href
       body.append(frame)
-    }).className = 'primary'
+    }
+    button('Connect to desktop', e => launch(e, false)).className = 'primary'
+    if (manual) button('Open desktop in a new tab', e => launch(e, true))
+    if (manual) button('Change address', () => {
+      review('', 0)
+      desktopEntry()
+    })
   }
-
   function unavailable() {
     finish('Could not establish a direct screen connection. Use a fresh code and check that the devices can reach each other on the network.')
   }
   function updateConnection() {
-    if (done) return
+    if (done || !pc) return
     if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) return unavailable()
     if (pc.connectionState !== 'connected') return
     // The transport (and even audio) can start without a usable video frame.
@@ -179,10 +285,11 @@ export function openRemote(start, hosted) {
     status.textContent = sending ? 'Sharing with one viewer. Stop here or in the browser.' : 'View only • Direct connection'
   }
   function createPeer() {
-    pc = new RTCPeerConnection({iceServers: []})
-    pc.ondatachannel = unavailable
-    pc.onconnectionstatechange = updateConnection
-    pc.ontrack = event => {
+    const peer = new RTCPeerConnection({iceServers: []})
+    pc = peer
+    peer.ondatachannel = unavailable
+    peer.onconnectionstatechange = updateConnection
+    peer.ontrack = event => {
       if (sending || done) return
       // Ask the WebRTC implementation for its minimum viable delay on a LAN.
       // The browser can still enlarge the buffer to handle packet jitter.
@@ -193,35 +300,40 @@ export function openRemote(start, hosted) {
       if (!video) {
         reset('Connecting to screen…')
         dialog.classList.add('wide')
-        video = element('video', '', body)
-        video.autoplay = video.muted = video.playsInline = true
-        video.srcObject = new MediaStream()
-        video.disablePictureInPicture = true
-        video.disableRemotePlayback = true
-        video.setAttribute('aria-label', 'Shared screen')
-        video.onerror = unavailable
+        const player = element('video', '', body)
+        video = player
+        player.autoplay = player.muted = player.playsInline = true
+        player.srcObject = new MediaStream()
+        player.disablePictureInPicture = true
+        player.disableRemotePlayback = true
+        player.setAttribute('aria-label', 'Shared screen')
+        player.onerror = unavailable
         const firstFrame = () => {
           picture = true
           updateConnection()
         }
-        if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(firstFrame)
-        else video.onplaying = () => { if (video.videoWidth) firstFrame() }
-        if (video.requestFullscreen && document.fullscreenEnabled) button('Full screen', () => video.requestFullscreen().catch(() => {}), footer)
+        if (typeof player.requestVideoFrameCallback === 'function') player.requestVideoFrameCallback(firstFrame)
+        else player.onplaying = () => { if (player.videoWidth) firstFrame() }
+        if (typeof player.requestFullscreen === 'function' && document.fullscreenEnabled) button('Full screen', () => player.requestFullscreen().catch(() => {}), footer)
       }
-      video.srcObject.addTrack(track)
+      const player = video
+      if (!(player.srcObject instanceof MediaStream)) return unavailable()
+      player.srcObject.addTrack(track)
       if (track.kind === 'video') track.onended = () => finish('Screen sharing ended.')
       else {
-        sound = button('Enable sound', () => {
-          video.muted = !video.muted
-          sound.textContent = video.muted ? 'Enable sound' : 'Mute'
+        const toggle = button('Enable sound', () => {
+          player.muted = !player.muted
+          toggle.textContent = player.muted ? 'Enable sound' : 'Mute'
         }, footer)
-        sound.disabled = !picture || pc.connectionState !== 'connected'
+        sound = toggle
+        toggle.disabled = !picture || peer.connectionState !== 'connected'
       }
     }
-    pc.onicegatheringstatechange = publish
+    peer.onicegatheringstatechange = publish
+    return peer
   }
   function publish() {
-    if (done || signaled || pc.iceGatheringState !== 'complete' || !pc.localDescription) return
+    if (done || signaled || pc?.iceGatheringState !== 'complete' || !pc.localDescription) return
     const sdp = pc.localDescription.sdp
     if (new TextEncoder().encode(sdp).length > 16384) return unavailable()
     pending = sdp
@@ -229,31 +341,35 @@ export function openRemote(start, hosted) {
     // The Connect task can send this description without waiting for a keepalive.
     wake?.()
   }
+  /** @param {string} sdp */
   async function signal(sdp) {
     // One video track and optionally one audio track, with no SCTP or renegotiation.
     const kinds = Array.from(sdp.matchAll(/^m=(\S+)/gm), m => m[1]).sort().join(',')
     if (!['video', 'audio,video'].includes(kinds) || /^(a=sendrecv|a=inactive)/m.test(sdp)) return unavailable()
     if (sending) {
-      if (!signaled || /^a=sendonly/m.test(sdp)) return unavailable()
+      if (!pc || !signaled || /^a=sendonly/m.test(sdp)) return unavailable()
       await pc.setRemoteDescription({type:'answer', sdp})
     } else {
       if (pc || document.hidden || /^a=recvonly/m.test(sdp)) return unavailable()
       deadline(30000, 'Screen connection timed out.')
-      createPeer()
-      await pc.setRemoteDescription({type:'offer', sdp})
+      const peer = createPeer()
+      await peer.setRemoteDescription({type:'offer', sdp})
       if (done) return
-      for (const t of pc.getTransceivers()) t.direction = 'recvonly'
-      await pc.setLocalDescription(await pc.createAnswer())
+      for (const t of peer.getTransceivers()) t.direction = 'recvonly'
+      await peer.setLocalDescription(await peer.createAnswer())
       publish()
     }
   }
+  /** @param {boolean} audio */
   async function share(audio) {
     if (Date.now() >= expires) return finish('Screen selection expired.')
     reset('Choose a screen or window in your browser. Close this panel to cancel.')
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
+      /** @type {DisplayMediaStreamOptions & {selfBrowserSurface: 'exclude'}} */
+      const options = {
         video: {frameRate: {ideal: 60, max: 60}}, audio, selfBrowserSurface: 'exclude',
-      })
+      }
+      const stream = await navigator.mediaDevices.getDisplayMedia(options)
       if (expires && Date.now() >= expires) finish('Screen selection expired.')
       if (done) return stream.getTracks().forEach(t => t.stop())
       capture = stream
@@ -261,7 +377,7 @@ export function openRemote(start, hosted) {
       if (!screen || screen.readyState !== 'live') return finish('No screen selected.')
       screen.onended = () => finish('Screen sharing ended.')
       deadline(30000, 'Screen connection timed out.')
-      createPeer()
+      const peer = createPeer()
       close.textContent = 'Stop sharing'
       title.textContent = 'Sharing your screen'
       status.textContent = 'Connecting to viewer…'
@@ -269,25 +385,27 @@ export function openRemote(start, hosted) {
       if (audio) element('p', stream.getAudioTracks().length ? 'Audio is included.' : 'No audio was provided by the browser.', body)
       // Preserve legible text when the encoder is busy. Both hints are optional.
       if ('contentHint' in screen) screen.contentHint = 'detail'
-      const { sender } = pc.addTransceiver(screen, {direction: 'sendonly', streams: [stream]})
+      const { sender } = peer.addTransceiver(screen, {direction: 'sendonly', streams: [stream]})
       for (const track of stream.getAudioTracks()) {
-        if (audio) pc.addTransceiver(track, {direction: 'sendonly', streams: [stream]})
+        if (audio) peer.addTransceiver(track, {direction: 'sendonly', streams: [stream]})
         else track.stop()
       }
-      if (sender.getParameters && sender.setParameters) {
+      if (typeof sender.getParameters === 'function' && typeof sender.setParameters === 'function') {
         const params = sender.getParameters()
         params.degradationPreference = 'maintain-resolution'
         await sender.setParameters(params).catch(() => {})
       }
       if (done) return
-      await pc.setLocalDescription(await pc.createOffer())
+      await peer.setLocalDescription(await peer.createOffer())
       publish()
     } catch {
       if (pc) unavailable()
       else finish('No screen shared. Check browser and system permissions before trying again.')
     }
   }
-  function event(type, data, notify) {
+  /** @type {RemoteCallback} */
+  function event(...args) {
+    const [type, data, notify] = args
     if (done) return null
     // Suspended tabs can resume before their expired timers are dispatched.
     if (expires && Date.now() >= expires) {
@@ -329,6 +447,7 @@ export function openRemote(start, hosted) {
     else if (type === 'ended') finish(linked ? 'Screen connection ended.' : 'Could not pair. Check Connect and try a fresh viewer code.')
     else unavailable()
   }
+  /** @param {string} code */
   function connect(code) {
     sending = !!code
     viewing = !sending
@@ -353,10 +472,11 @@ export function openRemote(start, hosted) {
     }).className = 'primary'
     input.focus()
   }
-  if (gateway) button('Open my computer with Moonlight', gatewayPrompt).className = 'primary'
+  if (pinned) button('Open my computer with Moonlight', () => gatewayPrompt(pinned.origin)).className = 'primary'
+  if (manual) button('Control my computer', desktopEntry)
   element('p', 'For view-only sharing, open Bluefin on both devices on the same network. The computers will exchange network addresses.', body)
-  button('View a screen', () => connect('')).className = gateway ? '' : 'primary'
-  if (navigator.mediaDevices?.getDisplayMedia) button('Share this screen', senderPrompt)
+  button('View a screen', () => connect('')).className = pinned ? '' : 'primary'
+  if (typeof navigator.mediaDevices?.getDisplayMedia === 'function') button('Share this screen', senderPrompt)
   else element('p', 'This browser can only receive a screen.', body)
 
   dialog.oncancel = e => { e.preventDefault(); dismiss() }

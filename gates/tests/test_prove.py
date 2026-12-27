@@ -1,0 +1,100 @@
+"""Exercise fail-closed orchestration independently of the installed solvers."""
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+DRIVER = Path(__file__).resolve().parents[1] / 'prove.py'
+SPEC = importlib.util.spec_from_file_location('bluefin_prove', DRIVER)
+prove = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(prove)
+
+
+class ProofBatch(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name).resolve()
+        self.root = self.work / 'repo'
+        self.out = self.work / 'proofs'
+        self.archive = self.work / 'source.tar.gz'
+        self.archive.write_bytes(b'test bundle')
+        for name in prove.CLIENTS + prove.SERVER:
+            p = self.root / 'gates' / name / 'verify.py'
+            p.parent.mkdir(parents=True)
+            p.write_text(name)
+        self.calls = []
+        self.change = lambda report: None
+        for stub in (patch.object(prove, 'ROOT', self.root), patch.object(prove.subprocess, 'run', self.simulate)):
+            stub.start()
+            self.addCleanup(stub.stop)
+
+    def simulate(self, argv, *, cwd, check):
+        self.assertTrue(check)
+        self.assertEqual(cwd, self.root)
+        driver = Path(argv[2])
+        self.calls.append(driver.parent.name)
+        sources = {str(driver.relative_to(cwd)): prove.digest(driver)}
+        contract = dict(inputs={'source.sha256': prove.sha(prove.fingerprint(sources).encode())},
+                        obligation={'kind': 'fixture'})
+        proof = dict(contract=contract, receipt={'contract_sha256': prove.fingerprint(contract)})
+        report = dict(sources=sources, proofs=[proof])
+        if '--source-archive' in argv:
+            report['source_archive_sha256'] = prove.digest(Path(argv[argv.index('--source-archive') + 1]))
+        self.change(report)
+        Path(argv[argv.index('--out') + 1]).write_text(json.dumps(report))
+
+    def test_web_receipt_uses_one_archive_and_only_client_drivers(self):
+        prove.run(self.out, self.archive)
+        report = json.loads((self.out / 'proofs.json').read_text())
+        self.assertEqual(self.calls, list(prove.CLIENTS))
+        self.assertEqual(report['source_archive_sha256'], prove.digest(self.archive))
+        self.assertEqual(report['scope'], 'web')
+        for gate in self.calls:
+            self.assertEqual(report['gates'][gate]['receipt_sha256'],
+                             prove.digest(self.out / (gate + '-proofs.json')))
+
+    def test_checkout_requires_server_and_refuses_repeat(self):
+        prove.run(self.out)
+        self.assertEqual(self.calls, list(prove.CLIENTS + prove.SERVER))
+        with self.assertRaisesRegex(ValueError, 'fresh receipt'):
+            prove.run(self.out)
+
+    def test_changed_after_success_is_rejected(self):
+        for label, filename in [('input', self.root / 'gates/playback/verify.py'),
+                                ('receipt', self.out / 'playback-proofs.json')]:
+            with self.subTest(label=label):
+                self.calls.clear()
+                self.out = self.work / label
+                def change(_):
+                    if len(self.calls) == 2:
+                        target = filename if label == 'input' else self.out / filename.name
+                        target.write_bytes(b'replacement')
+                self.change = change
+                with self.assertRaisesRegex(ValueError, 'changed'):
+                    prove.run(self.out)
+                self.assertFalse((self.out / 'proofs.json').exists())
+
+    def test_missing_empty_or_mismatched_evidence_blocks_success(self):
+        corrupt = [
+            lambda r: r.update(proofs=[]),
+            lambda r: r.update(source_archive_sha256='unrelated'),
+            lambda r: r['proofs'][0]['receipt'].update(contract_sha256='wrong'),
+            lambda r: r['proofs'][0]['contract']['inputs'].update({'source.sha256': 'wrong'}),
+            lambda r: r['sources'].update({'../outside': 'wrong'}),
+            lambda r: self.archive.write_bytes(b'changed'),
+        ]
+        for index, change in enumerate(corrupt):
+            with self.subTest(index=index):
+                self.out = self.work / str(index)
+                self.change = change
+                with self.assertRaises(ValueError):
+                    prove.run(self.out, self.archive)
+                self.assertFalse((self.out / 'proofs.json').exists())
+
+    def test_never_put_results_inside_checkout(self):
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            prove.run(self.root / 'generated')
+        self.assertEqual(self.calls, [])

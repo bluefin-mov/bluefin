@@ -996,6 +996,7 @@ dependencies = [
  "bluefin-catalog",
  "bluefin-contract",
  "bluefin-universal",
+ "bluefin-vibe-web",
  "chrono",
  "cozy-chess",
  "epaint_default_fonts",
@@ -1011,6 +1012,7 @@ dependencies = [
  "reqwest 0.13.5",
  "roxmltree",
  "serde_json",
+ "sha2 0.10.9",
  "tetanes-core",
  "tokio",
  "url",
@@ -1070,6 +1072,10 @@ dependencies = [
  "zbus 6.6.0",
  "zeroize",
 ]
+
+[[package]]
+name = "bluefin-vibe-web"
+version = "0.1.0"
 
 [[package]]
 name = "borsh"

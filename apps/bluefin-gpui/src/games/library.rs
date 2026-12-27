@@ -22,7 +22,7 @@ fn file() -> Option<PathBuf> {
     base.filter(|p| p.is_absolute())
         .map(|p| p.join("Bluefin/game-folder.json"))
 }
-fn load(file: &Path) -> Option<PathBuf> {
+fn load(file: &Path) -> Option<Vec<PathBuf>> {
     use std::io::Read;
     let meta = file.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > 16384 {
@@ -38,19 +38,38 @@ fn load(file: &Path) -> Option<PathBuf> {
         return None;
     }
     let value: Value = serde_json::from_slice(&bytes).ok()?;
-    if value["version"] != 1 {
+    let paths = match value["version"].as_u64()? {
+        1 => vec![PathBuf::from(value["folder"].as_str()?)],
+        2 => value["folders"]
+            .as_array()?
+            .iter()
+            .map(|p| p.as_str().map(PathBuf::from))
+            .collect::<Option<Vec<_>>>()?,
+        _ => return None,
+    };
+    if paths.len() > 32 || paths.iter().any(|p| !p.is_absolute()) {
         return None;
     }
-    let folder = PathBuf::from(value["folder"].as_str()?);
-    folder.is_absolute().then_some(folder)
+    let mut unique = Vec::new();
+    for path in paths {
+        if !unique.contains(&path) {
+            unique.push(path)
+        }
+    }
+    Some(unique)
 }
-fn save(file: &Path, folder: &Path) -> std::io::Result<()> {
+
+fn save(file: &Path, folders: &[PathBuf]) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
-    if !folder.is_absolute() {
+    if folders.len() > 32
+        || folders
+            .iter()
+            .any(|p| !p.is_absolute() || p.to_str().is_none())
+    {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let text = folder.to_str().ok_or(ErrorKind::InvalidInput)?;
-    let bytes = serde_json::to_vec(&json!({"version":1,"folder":text})).map_err(Error::other)?;
+    let bytes =
+        serde_json::to_vec(&json!({"version":2,"folders":folders})).map_err(Error::other)?;
     if bytes.len() > 16384 {
         return Err(ErrorKind::InvalidInput.into());
     }
@@ -74,27 +93,53 @@ fn save(file: &Path, folder: &Path) -> std::io::Result<()> {
     }
     result.map_err(|_: Error| Error::other("Could not remember this folder"))
 }
+impl Library {
+    pub(super) fn refresh_candidate(&mut self) {
+        self.remembered = self.candidate.as_ref().is_some_and(|folder| {
+            file()
+                .and_then(|p| load(&p))
+                .is_some_and(|folders| folders.contains(folder))
+        });
+    }
+}
 impl Bluefin {
     pub(super) fn restore_game_folder(&mut self, cx: &mut Context<Self>) {
-        if self.games.library.started || cfg!(test) {
+        if self.games.library.started
+            || cfg!(test)
+            || self.games.active()
+            || !self.games.access.idle()
+        {
             return;
         }
+        let Some(ticket) = self.games.access.begin(true) else {
+            return;
+        };
         self.games.library.started = true;
         let generation = self.games.library.generation;
         cx.spawn(async move |this, cx| {
-            let (folder, mut games) = cx.background_executor().spawn(async {
-                let folder = file().and_then(|p| load(&p));
-                let games = folder.clone().map(import::scan_folder).unwrap_or_default();
-                (folder, games)
+            let (folders, mut games) = cx.background_executor().spawn(async {
+                let folders = file().and_then(|p| load(&p)).unwrap_or_default();
+                let mut games=import::Scan::default();
+                for folder in &folders {
+                    let mut source=import::scan_folder(folder.clone());
+                    let remaining=import::PERSONAL_LIMIT.saturating_sub(games.games.len());
+                    games.truncated|=source.truncated || source.games.len()>remaining;
+                    games.games.extend(source.games.drain(..).take(remaining));
+                    games.skipped+=source.skipped;games.inspected+=source.inspected;
+                    if games.games.len()>=import::PERSONAL_LIMIT {break;}
+                }
+                (folders, games)
             }).await;
             let _ = this.update(cx, |app, cx| {
+                if !app.games.access.complete(ticket,true) {app.games.library.started=false;return;}
                 let g = &mut app.games;
                 if g.library.generation != generation { return; }
-                g.library.remembered = folder.is_some();
-                if g.library.candidate.is_none() { g.library.candidate = folder; }
+                g.library.remembered = !folders.is_empty();
+                if g.library.candidate.is_none() { g.library.candidate = folders.first().cloned(); }
+                g.library.refresh_candidate();
                 // Do not shift action rows while someone is using the shelf.
-                if g.active() || !g.personal.is_empty() {
-                    if g.library.remembered { g.notice = "Remembered folder is available next launch. Current games kept.".into(); }
+                if g.active() {
+                    g.library.started=false;
                 } else {
                     for (name, game) in games.games.drain(..) { g.add(name, game); }
                     if g.library.remembered {g.notice=games.message(g.personal.len());}
@@ -117,31 +162,38 @@ impl Bluefin {
             cx.notify();
             return;
         };
-        g.library.generation += 1;
-        if g.library.remembered {
-            let result = std::fs::remove_file(path);
-            if result.is_ok()
-                || result
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                g.library.remembered = false;
-                g.notice = "Folder forgotten. Current games stay until you close Bluefin.".into();
+        g.library.generation = g.library.generation.saturating_add(1);
+        let mut folders = load(&path).unwrap_or_default();
+        if let Some(folder) = &g.library.candidate {
+            let removing = folders.contains(folder);
+            if removing {
+                folders.retain(|p| p != folder)
             } else {
-                g.notice = "Could not forget this folder. Try again.".into();
+                if folders.len() >= 32 {
+                    g.notice =
+                        "Up to 32 source folders can be remembered. Forget a source first.".into();
+                    cx.notify();
+                    return;
+                }
+                folders.push(folder.clone());
             }
-        } else if let Some(folder) = &g.library.candidate {
-            if save(&path, folder).is_ok() {
-                g.library.remembered = true;
-                g.notice =
-                    "Folder remembered on this device. Games reload when you next open Games."
-                        .into();
+            if save(&path, &folders).is_ok() {
+                g.library.remembered = !removing;
+                g.notice = if removing {
+                    "Source forgotten. Imported games stay for this session.".into()
+                } else {
+                    format!(
+                        "Source remembered. {} folders reload into one library next launch.",
+                        folders.len()
+                    )
+                };
             } else {
-                g.notice = "Could not remember this folder.".into();
+                g.notice = "Could not save these game sources.".into()
             }
         } else {
-            g.notice = "Choose Add a folder first, then select Remember this folder.".into();
+            g.notice = "Choose Add a folder, then Remember this source.".into();
         }
+
         cx.notify();
     }
 }
@@ -153,7 +205,7 @@ mod tests {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let path = root.join("game-folder.json");
         assert!(load(&path).is_none());
-        assert!(save(&path, Path::new("relative")).is_err());
+        assert!(save(&path, &[PathBuf::from("relative")]).is_err());
         std::fs::create_dir_all(root.join("steamapps")).unwrap();
         let folder = root.join("steamapps");
         std::fs::write(
@@ -161,9 +213,9 @@ mod tests {
             b"\"appid\" \"42\"\n\"name\" \"Example\"",
         )
         .unwrap();
-        save(&path, &folder).unwrap();
-        assert_eq!(load(&path), Some(folder.clone()));
-        assert_eq!(import::read_folder(load(&path).unwrap()).len(), 1);
+        save(&path, &[folder.clone()]).unwrap();
+        assert_eq!(load(&path), Some(vec![folder.clone()]));
+        assert_eq!(import::read_folder(load(&path).unwrap().remove(0)).len(), 1);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -180,4 +232,26 @@ mod tests {
         assert!(load(&path).is_none());
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn multiple_sources_migrate_deduplicate_and_enforce_the_limit() {
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let p = root.join("sources.json");
+    let a = root.join("one");
+    let b = root.join("two");
+    save(&p, &[a.clone(), b.clone(), a.clone()]).unwrap();
+    assert_eq!(load(&p), Some(vec![a.clone(), b.clone()]));
+    std::fs::write(
+        &p,
+        serde_json::to_vec(&json!({"version":1,"folder":a})).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(load(&p), Some(vec![a.clone()]));
+    assert!(save(&p, &vec![a.clone(); 33]).is_err());
+    save(&p, &[b.clone()]).unwrap();
+    assert_eq!(load(&p), Some(vec![b]));
+    std::fs::remove_dir_all(root).unwrap();
 }

@@ -1,9 +1,12 @@
 //! Shared local console player. TetaNES owns NES CPU, PPU,
 //! APU and mapper behavior. No path, external save or device goes to the core.
+#[cfg(target_os = "tvos")]
+use super::tv_console::GameAudio;
 use super::*;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
 use bluefin_universal::gamepad::GameAudio;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(target_family = "wasm")]
+use bluefin_vibe_web as vibe_emu_core;
 use vibe_emu_core::{
     Cartridge, GameBoy, Model,
     audio_queue::AudioConsumer,
@@ -32,6 +35,14 @@ impl GameAudio {
 }
 
 use tetanes_core::{input::JoypadBtn, prelude::*, video::VideoFilter};
+
+pub fn handheld_supported(data: &[u8]) -> bool {
+    (32768..=8388608).contains(&data.len())
+        && data[0x148] <= 8
+        && data.len() == (32768usize << data[0x148])
+        && data[0x149] <= 5
+        && matches!(data[0x147],0..=3|5|6|8|9|0x0f..=0x13|0x19..=0x1e)
+}
 
 pub fn supported(bytes: &[u8]) -> bool {
     let Some(h) = bytes.get(..16) else {
@@ -75,7 +86,6 @@ const BUTTONS: [(u32, JoypadBtn); 8] = [
 ];
 enum Hardware {
     Nes(Box<ControlDeck>),
-    #[cfg(not(target_family = "wasm"))]
     Handheld(Box<GameBoy>, AudioConsumer, bool),
 }
 pub struct Console {
@@ -87,8 +97,16 @@ pub struct Console {
     pulses: u32,
     blocked: u32,
     pub stopped: bool,
+    running: bool,
 }
 
+impl Drop for Console {
+    fn drop(&mut self) {
+        if self.running {
+            self.suspend()
+        }
+    }
+}
 impl Console {
     pub fn new(data: &[u8]) -> Option<Box<Self>> {
         if !supported(data) {
@@ -108,14 +126,8 @@ impl Console {
         };
         Some(Self::from_hardware(Hardware::Nes(Box::new(deck)), step))
     }
-    #[cfg(not(target_family = "wasm"))]
     pub fn handheld(data: Vec<u8>) -> Option<Box<Self>> {
-        if !(32768..=8388608).contains(&data.len())
-            || data[0x148] > 8
-            || data.len() != (32768usize << data[0x148])
-            || data[0x149] > 5
-            || !matches!(data[0x147],0..=3|5|6|8|9|0x0f..=0x13|0x19..=0x1e)
-        {
+        if !handheld_supported(&data) {
             return None;
         }
         let cart = Cartridge::try_from_bytes(data).ok()?;
@@ -135,7 +147,6 @@ impl Console {
     pub fn system(&self) -> &'static str {
         match &self.hardware {
             Hardware::Nes(_) => "NES",
-            #[cfg(not(target_family = "wasm"))]
             Hardware::Handheld(_, _, color) => {
                 if *color {
                     "Game Boy Color"
@@ -146,9 +157,13 @@ impl Console {
         }
     }
     pub fn notices(&self) -> &'static str {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            include_str!("../../../bluefin-universal/assets/legal/game-runtime-notices.txt")
+        }
+        #[cfg(target_family = "wasm")]
         match &self.hardware {
             Hardware::Nes(_) => include_str!("TETANES-LICENSE-MIT"),
-            #[cfg(not(target_family = "wasm"))]
             Hardware::Handheld(..) => concat!(
                 "vibe-emu-core 0.1.0\n",
                 include_str!("VIBE-LICENSE-MIT"),
@@ -167,15 +182,22 @@ impl Console {
             pulses: 0,
             blocked: 0,
             stopped: false,
+            running: false,
         })
     }
     pub fn resume(&mut self, pad: u32) {
+        self.running = true;
+        #[cfg(target_os = "tvos")]
+        super::tv_console::active(true);
         self.blocked = pad;
         if self.audio.is_none() && !cfg!(test) {
             self.audio = GameAudio::new();
         }
     }
     pub fn silence(&mut self) {
+        self.running = false;
+        #[cfg(target_os = "tvos")]
+        super::tv_console::active(false);
         self.keyboard = 0;
         self.pulses = 0;
         if let Some(audio) = &self.audio {
@@ -233,7 +255,6 @@ impl Console {
                         audio.queue(deck.audio_samples())
                     }
                 }
-                #[cfg(not(target_family = "wasm"))]
                 Hardware::Handheld(gb, samples, _) => {
                     let mut buttons = Buttons::default();
                     for ((bit, _), button) in BUTTONS.into_iter().zip([
@@ -273,7 +294,6 @@ impl Console {
             Hardware::Nes(deck) => {
                 image::RgbaImage::from_raw(256, 240, deck.frame_buffer().to_vec())?
             }
-            #[cfg(not(target_family = "wasm"))]
             Hardware::Handheld(gb, ..) => {
                 let mut bytes = Vec::with_capacity(160 * 144 * 4);
                 for &p in gb.frame(FrameSource::Lcd).rows().flatten() {

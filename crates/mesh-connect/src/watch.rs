@@ -20,14 +20,50 @@ fn now_ms() -> Option<u64> {
     )
 }
 const MAX: usize = 16_384;
-pub struct Meeting {
+pub struct Watch;
+pub struct Game;
+
+// Shared by all references to a screen meeting. No path resets this bit.
+#[derive(Default)]
+pub struct Screen(std::sync::atomic::AtomicBool);
+
+impl Screen {
+    fn claim(&self) -> bool {
+        !self.0.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+    fn available(&self) -> bool {
+        !self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+// A direction carries one description, with heartbeats before or after it.
+#[derive(Default)]
+struct Direction {
+    described: bool,
+}
+
+impl Direction {
+    fn accept(&mut self, frame: &[u8]) -> bool {
+        if frame == [0] {
+            return true;
+        }
+        if self.described || frame.is_empty() || frame.len() > MAX {
+            return false;
+        }
+        self.described = true;
+        true
+    }
+}
+
+pub struct Meeting<P = Watch> {
+    purpose: P,
     prefix: &'static str,
     endpoint: PqcEndpoint,
     remote: Option<ServerAddress>,
     key: Zeroizing<[u8; 32]>,
     media: [u8; 32],
 }
-pub struct Channel(PqcConnection);
+pub struct Channel<P = Watch>(PqcConnection, std::marker::PhantomData<P>);
 
 enum Schedule {
     Poll,
@@ -35,10 +71,11 @@ enum Schedule {
     Game(std::sync::Arc<tokio::sync::Notify>),
 }
 
-impl Meeting {
+impl Meeting<Screen> {
     /// A single-use screen signaling invite grants no library or input access.
     pub async fn screen(relays: Vec<String>, code: Option<&str>) -> Result<Self> {
         Self::new(
+            Screen::default(),
             relays,
             code,
             "display",
@@ -49,8 +86,36 @@ impl Meeting {
         .await
     }
 
+    pub fn invitation(&self) -> Option<String> {
+        if !self.purpose.available() {
+            return None;
+        }
+        self.code()
+    }
+
+    /// Claim before returning the future, including when it is never polled.
+    /// Dropping it cancels the exchange, but leaves close() available.
+    pub fn channel(&self) -> impl Future<Output = Result<Channel<Screen>>> + '_ {
+        let claimed = self.purpose.claim();
+        async move {
+            if !claimed {
+                return Err(Error::Closed);
+            }
+            self.establish().await
+        }
+    }
+}
+
+impl Meeting<Game> {
+    pub fn invitation(&self) -> Option<String> {
+        self.code()
+    }
+    pub async fn channel(&self) -> Result<Channel<Game>> {
+        self.establish().await
+    }
     pub async fn game(relays: Vec<String>, code: Option<&str>) -> Result<Self> {
         Self::new(
+            Game,
             relays,
             code,
             "controls",
@@ -60,9 +125,19 @@ impl Meeting {
         )
         .await
     }
-    #[cfg(target_arch = "wasm32")]
+}
+
+impl Meeting<Watch> {
+    pub fn invitation(&self) -> Option<String> {
+        self.code()
+    }
+    pub async fn channel(&self) -> Result<Channel<Watch>> {
+        self.establish().await
+    }
+    #[cfg(any(target_arch = "wasm32", test))]
     pub async fn open(relays: Vec<String>, code: Option<&str>, media: &str) -> Result<Self> {
         Self::new(
+            Watch,
             relays,
             code,
             media,
@@ -72,7 +147,11 @@ impl Meeting {
         )
         .await
     }
+}
+
+impl<P> Meeting<P> {
     async fn new(
+        purpose: P,
         relays: Vec<String>,
         code: Option<&str>,
         media: &str,
@@ -128,6 +207,7 @@ impl Meeting {
             .finalize()
             .into();
         Ok(Self {
+            purpose,
             prefix,
             endpoint,
             remote,
@@ -135,8 +215,8 @@ impl Meeting {
             media,
         })
     }
-    pub fn invitation(&self) -> Option<String> {
-        if self.remote.is_some() {
+    fn code(&self) -> Option<String> {
+        if self.remote.is_some() || self.is_closed() {
             return None;
         }
         let mut bytes = Zeroizing::new([0u8; 96]);
@@ -155,7 +235,7 @@ impl Meeting {
     pub async fn close(&self) {
         self.endpoint.close().await
     }
-    pub async fn channel(&self) -> Result<Channel> {
+    async fn establish(&self) -> Result<Channel<P>> {
         // The guest sends the bearer secret only after pinning the host.
         // Never send titles, URLs, paths or any device/profile information.
         let mut channel = if let Some(peer) = &self.remote {
@@ -180,11 +260,11 @@ impl Meeting {
             }
             channel.send_frame(&[1]).await?;
         }
-        Ok(Channel(channel))
+        Ok(Channel(channel, std::marker::PhantomData))
     }
 }
 
-impl Channel {
+impl Channel<Watch> {
     /// Independent reads and writes avoid making each voice packet wait
     /// for a round trip. Closing either half releases the whole channel.
     pub async fn run(
@@ -194,21 +274,33 @@ impl Channel {
     ) {
         self.run_inner(send, receive, Schedule::Poll).await
     }
+}
+
+impl Channel<Screen> {
     /// A completed WebRTC description can arrive just after a heartbeat.
     /// Wake the writer immediately, keeping the full SDP size and rate limits.
     pub async fn run_screen(
         self,
         mut send: impl FnMut() -> Option<Vec<u8>>,
-        receive: impl FnMut(&[u8]) -> bool,
+        mut receive: impl FnMut(&[u8]) -> bool,
         wake: std::sync::Arc<tokio::sync::Notify>,
     ) {
+        let mut outbound = Direction::default();
+        let mut inbound = Direction::default();
         self.run_inner(
-            || send().map(|frame| (frame, 1000)),
-            receive,
+            || {
+                send()
+                    .filter(|frame| outbound.accept(frame))
+                    .map(|frame| (frame, 1000))
+            },
+            |frame| inbound.accept(frame) && receive(frame),
             Schedule::Screen(wake),
         )
         .await
     }
+}
+
+impl Channel<Game> {
     /// Game-only bounded event-driven exchange. Producers retain their latest
     /// state and notify after replacing it, rather than queueing obsolete frames.
     pub async fn run_game(
@@ -224,6 +316,9 @@ impl Channel {
         )
         .await
     }
+}
+
+impl<P> Channel<P> {
     async fn run_inner(
         mut self,
         mut send: impl FnMut() -> Option<(Vec<u8>, u64)>,
@@ -306,6 +401,67 @@ impl Channel {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    async fn loopback<P>(host: &Meeting<P>, purpose: P) -> Meeting<P> {
+        Meeting {
+            purpose,
+            endpoint: PqcEndpoint::client(&DeviceIdentity::generate().unwrap())
+                .await
+                .unwrap(),
+            remote: Some(host.endpoint.server_address().unwrap()),
+            key: host.key.clone(),
+            media: host.media,
+            prefix: host.prefix,
+        }
+    }
+
+    #[test]
+    fn simultaneous_screen_claims_have_one_winner() {
+        let screen = Screen::default();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let claim = || {
+                start.wait();
+                screen.claim()
+            };
+            let other = scope.spawn(claim);
+            assert_ne!(claim(), other.join().unwrap());
+        });
+        assert!(!screen.claim());
+    }
+
+    #[tokio::test]
+    async fn game_and_watch_keep_their_first_peer_while_accepting_another() {
+        let game = Meeting::game(vec![], None).await.unwrap();
+        let watch = Meeting::open(vec![], None, "fixture").await.unwrap();
+        let exchange = async {
+            let mut peers = Vec::new();
+            for _ in 0..2 {
+                let player = loopback(&game, Game).await;
+                let viewer = loopback(&watch, Watch).await;
+                let (a, b) = tokio::join!(game.channel(), player.channel());
+                let (c, d) = tokio::join!(watch.channel(), viewer.channel());
+                peers.push((
+                    a.unwrap(),
+                    b.unwrap(),
+                    c.unwrap(),
+                    d.unwrap(),
+                    player,
+                    viewer,
+                ));
+            }
+            for (game_host, game_peer, watch_host, watch_peer, player, viewer) in peers {
+                assert!(!game_host.0.is_closed() && !game_peer.0.is_closed());
+                assert!(!watch_host.0.is_closed() && !watch_peer.0.is_closed());
+                player.close().await;
+                viewer.close().await;
+            }
+        };
+        timeout(Duration::from_secs(30), exchange).await.unwrap();
+        game.close().await;
+        watch.close().await;
+    }
+
     #[tokio::test]
     async fn screen_invites_are_isolated_and_exchange_signals() {
         let viewer = Meeting::screen(vec![], None).await.unwrap();
@@ -323,15 +479,7 @@ mod tests {
             ));
         }
         // Supply a loopback route in place of the browser relay.
-        let sender = Meeting {
-            endpoint: PqcEndpoint::client(&DeviceIdentity::generate().unwrap())
-                .await
-                .unwrap(),
-            remote: Some(viewer.endpoint.server_address().unwrap()),
-            key: viewer.key.clone(),
-            media: viewer.media,
-            prefix: viewer.prefix,
-        };
+        let sender = loopback(&viewer, Screen::default()).await;
         let exchange = async {
             let (viewer, sender) = tokio::join!(viewer.channel(), sender.channel());
             // Wait for the initial heartbeat before publishing, exercising a
@@ -387,8 +535,40 @@ mod tests {
             );
         };
         timeout(Duration::from_secs(15), exchange).await.unwrap();
-        viewer.close().await;
-        sender.close().await;
+        assert!(viewer.invitation().is_none());
+        for meeting in [&viewer, &sender] {
+            assert!(matches!(meeting.channel().await, Err(Error::Closed)));
+            meeting.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn canceled_screen_admission_cannot_be_retried() {
+        for poll in [false, true] {
+            let viewer = Meeting::screen(vec![], None).await.unwrap();
+            {
+                let mut first = std::pin::pin!(viewer.channel());
+                assert!(matches!(viewer.channel().await, Err(Error::Closed)));
+                if poll {
+                    assert!(futures_util::poll!(first.as_mut()).is_pending());
+                }
+            }
+            assert!(viewer.invitation().is_none());
+            assert!(matches!(viewer.channel().await, Err(Error::Closed)));
+            viewer.close().await;
+            assert!(viewer.is_closed());
+        }
+    }
+
+    #[test]
+    fn descriptions_are_one_shot_per_direction() {
+        let mut direction = Direction::default();
+        assert!(direction.accept(&[0]));
+        assert!(!direction.accept(&[]));
+        assert!(!direction.accept(&[0; MAX + 1]));
+        assert!(direction.accept(&[3; MAX]));
+        assert!(direction.accept(&[0]));
+        assert!(!direction.accept(&[1]));
     }
 
     /// Compares only direct-channel input-to-frame acknowledgement timing.
@@ -403,15 +583,7 @@ mod tests {
         const SAMPLES: usize = 64;
         for (cadence, arrival) in [(50, 137), (25, 137), (0, 137), (0, 17)] {
             let host = Meeting::game(vec![], None).await.unwrap();
-            let guest = Meeting {
-                endpoint: PqcEndpoint::client(&DeviceIdentity::generate().unwrap())
-                    .await
-                    .unwrap(),
-                remote: Some(host.endpoint.server_address().unwrap()),
-                key: host.key.clone(),
-                media: host.media,
-                prefix: "bfg1-",
-            };
+            let guest = loopback(&host, Game).await;
             let exchange = async {
                 let (server, client) = tokio::join!(host.channel(), guest.channel());
                 let input = Cell::new(0u8);
@@ -443,7 +615,9 @@ mod tests {
                             )
                             .await;
                     } else {
-                        channel.run(guest_send, guest_receive).await;
+                        channel
+                            .run_inner(guest_send, guest_receive, Schedule::Poll)
+                            .await;
                     }
                 };
                 let host_send = || {
@@ -470,7 +644,9 @@ mod tests {
                             )
                             .await;
                     } else {
-                        channel.run(host_send, host_receive).await;
+                        channel
+                            .run_inner(host_send, host_receive, Schedule::Poll)
+                            .await;
                     }
                 };
                 // Input arrivals are independent of either sender's cadence.
@@ -514,32 +690,28 @@ mod tests {
         ));
         // Keep this entirely offline. The test supplies the direct route
         // in memory, while public invitations use the configured relays.
-        let guest = Meeting {
-            endpoint: PqcEndpoint::client(&DeviceIdentity::generate().unwrap())
-                .await
-                .unwrap(),
-            remote: Some(host.endpoint.server_address().unwrap()),
-            key: host.key.clone(),
-            media: host.media,
-            prefix: "bfg1-",
-        };
+        let guest = loopback(&host, Game).await;
         let exchange = async {
             let (server, client) = tokio::join!(host.channel(), guest.channel());
             let got_vote = std::cell::Cell::new(false);
             let mut got_score = false;
-            let send_vote = client.unwrap().run(
-                || Some((vec![1, 1, 4], 30)),
+            let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+            let send_vote = client.unwrap().run_game(
+                || Some(vec![1, 1, 4]),
                 |frame| {
                     got_score = frame == [1, 1, 1, 4, 0, 0];
                     !got_score
                 },
+                Default::default(),
             );
-            let send_score = server.unwrap().run(
-                || Some((vec![1, 1, 1, if got_vote.get() { 4 } else { 0 }, 0, 0], 30)),
+            let send_score = server.unwrap().run_game(
+                || Some(vec![1, 1, 1, if got_vote.get() { 4 } else { 0 }, 0, 0]),
                 |frame| {
                     got_vote.set(frame == [1, 1, 4]);
+                    wake.notify_one();
                     true
                 },
+                wake.clone(),
             );
             tokio::select! { _=send_vote=>{}, _=send_score=>{} }
             assert!(got_vote.get() && got_score);

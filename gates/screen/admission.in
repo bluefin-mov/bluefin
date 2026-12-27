@@ -1,0 +1,92 @@
+// Only the transport is abstracted. A call to establish may succeed or
+// fail, but must never run for a second peer after a screen claim.
+use std::cell::Cell;
+use std::marker::PhantomData;
+
+// PRODUCTION_STATE
+
+enum Error { Closed, Network }
+type Result<T> = std::result::Result<T, Error>;
+struct Channel<P>(PhantomData<P>);
+struct Meeting<P> {
+    purpose: P,
+    attempts: Cell<u8>,
+    succeeds: bool,
+}
+impl<P> Meeting<P> {
+    fn create(purpose: P, succeeds: bool) -> Self {
+        Self { purpose, attempts: Cell::new(0), succeeds }
+    }
+    async fn establish(&self) -> Result<Channel<P>> {
+        self.attempts.set(self.attempts.get() + 1);
+        if self.succeeds { Ok(Channel(PhantomData)) } else { Err(Error::Network) }
+    }
+}
+
+// PRODUCTION_CHANNELS
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn screen_attempt_is_terminal() {
+    let succeeds: bool = kani::any();
+    let canceled: bool = kani::any();
+    let screen = Meeting::create(Screen::default(), succeeds);
+    assert!(screen.purpose.available());
+    let first = screen.channel();
+    assert!(!screen.purpose.available(), "claim precedes polling");
+    let other = kani::block_on(screen.channel());
+    assert!(matches!(other, Err(Error::Closed)) && screen.attempts.get() == 0,
+            "a competing screen admission must not reach transport");
+    if canceled {
+        drop(first);
+    } else {
+        let result = kani::block_on(first);
+        assert!(result.is_ok() == succeeds, "first attempt uses transport");
+    }
+    assert!(matches!(kani::block_on(screen.channel()), Err(Error::Closed)),
+            "screen consumption must survive cancellation and failure");
+    assert!(screen.attempts.get() == u8::from(!canceled));
+    kani::cover!(canceled);
+    kani::cover!(!canceled && !succeeds);
+    kani::cover!(!canceled && succeeds);
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn other_rooms_stay_reusable() {
+    let succeeds: bool = kani::any();
+    let game = Meeting::create(Game, succeeds);
+    let watch = Meeting::create(Watch, succeeds);
+    let _ = kani::block_on(game.channel());
+    let _ = kani::block_on(watch.channel());
+    assert!(kani::block_on(game.channel()).is_ok() == succeeds && game.attempts.get() == 2,
+            "game rooms may accept another peer");
+    assert!(kani::block_on(watch.channel()).is_ok() == succeeds && watch.attempts.get() == 2,
+            "watch rooms may accept another peer");
+    kani::cover!(succeeds);
+    kani::cover!(!succeeds);
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+fn one_description_per_direction() {
+    let described: bool = kani::any();
+    let mut direction = Direction { described };
+    // The decision observes only the length and single-byte heartbeat.
+    let len: usize = kani::any();
+    kani::assume(len <= MAX + 1);
+    let mut bytes = [0u8; MAX + 1];
+    bytes[0] = kani::any();
+    let heartbeat = len == 1 && bytes[0] == 0;
+    let valid = len > 0 && len <= 16_384;
+    let accepted = direction.accept(&bytes[..len]);
+    assert!(accepted == (valid && (heartbeat || !described)), "only one bounded description");
+    let spent = described || (accepted && !heartbeat);
+    assert!(direction.described == spent, "heartbeats cannot consume or renew descriptions");
+    assert!(direction.accept(&[0]));
+    assert!(direction.accept(&[9]) == !spent);
+    kani::cover!(described && heartbeat);
+    kani::cover!(!described && accepted && len == 16_384);
+    kani::cover!(!accepted && len == 16_385);
+    kani::cover!(described && !heartbeat && valid && !accepted);
+}

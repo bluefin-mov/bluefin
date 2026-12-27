@@ -228,7 +228,10 @@ impl Bluefin {
         } else if tv {
             format!("{BUILTINS} games   ·   Siri Remote ready   ·   Right changes category")
         } else {
-            format!("{BUILTINS} games   ·   {primary} or controller")
+            format!(
+                "{} games + Game Maker   ·   {primary} or controller",
+                BUILTINS - 1
+            )
         };
         let secondary = if ink == NAVY { 0x405470 } else { MUTED };
         let mut header = div().flex().flex_col().gap_1().flex_none().px_1().py_2();
@@ -240,9 +243,9 @@ impl Bluefin {
         header = header.child(text(controls, 14., secondary));
         if g.group == Group::Emulators {
             let label = if cfg!(target_os = "tvos") {
-                "Play the Retro shelf here or open a separate emulator on Apple TV."
+                "Game controller required for NES and Game Boy. Use the remote for Retro."
             } else if cfg!(target_family = "wasm") {
-                "NES and CHIP-8 run here. For other systems, install a separate app and open your game there."
+                "NES, Game Boy, Game Boy Color and CHIP-8 run here. For other systems, install a separate app and open your game there."
             } else {
                 "NES, Game Boy, Game Boy Color and CHIP-8 run here. For other systems, install an emulator and set it as the default app for that file type."
             };
@@ -363,14 +366,22 @@ impl Bluefin {
                     row=row.child(cover(id,if wide{72.}else{54.}));
                     (t.title.clone(),t.description.clone(),tag)
                 }
+                #[cfg(not(target_family="wasm"))]
+                Row::CancelSource=>("Cancel".into(),"Return without connecting.".into(),"No files added".into()),
+                #[cfg(not(target_family="wasm"))]
+                Row::Source if g.network.host().is_some()=>("Import from this source?".into(),g.network.host().unwrap_or_default(),"Download and check up to 64 MiB  ·  This session".into()),
+                Row::RememberLink=>("Remember this source".into(),bookmarks::label(g.bookmarks.candidate.as_deref()), "Save only the address on this device. Refresh manually.".into()),
+                Row::Reload(i)=>(format!("Refresh source {}",i+1),bookmarks::label(g.bookmarks.links.get(i).map(String::as_str)),"Check for new games  ·  Review before download".into()),
+                Row::ForgetLink(i)=>(format!("Forget source {}",i+1),bookmarks::label(g.bookmarks.links.get(i).map(String::as_str)),"Remove this saved address only".into()),
+                Row::Source=>("Add game source".into(),if cfg!(target_os="tvos"){"Enter an HTTPS address for a .bluefin-games library using the remote or your phone."}else if cfg!(target_family="wasm"){"Enter an HTTPS address for a .bluefin-games library. The server must allow this app to read the files."}else{"Copy the HTTPS address of a .bluefin-games library. Choose this to review the source before connecting."}.into(),"Verified files  ·  Duplicates kept once".into()),
                 Row::Phone=>("Use a CHIP-8 file on your phone".into(),"Scan a code, choose a .ch8 file on your phone and play it on this screen. Keep the phone page open.".into(),"Phone and your own game file required".into()),
                 Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Play .nes, .ch8 or .bluefin-level files here. Add .acf for Steam."}else if cfg!(target_family="wasm"){"Play your own .nes, .ch8 or .bluefin-level files here."}else{"Play NES, Game Boy, Game Boy Color, CHIP-8 or a .bluefin-level here. Other systems use your default emulator."}.into(),"Use only games you have permission to play".into()),
+                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Play .nes, .gb, .gbc, .ch8 or .bluefin-level files here. Add .acf for Steam."}else if cfg!(target_family="wasm"){"Play your own .nes, .gb, .gbc, .ch8 or .bluefin-level files here."}else{"Play NES, Game Boy, Game Boy Color, CHIP-8 or a .bluefin-level here. Other systems use your default emulator."}.into(),"Use only games you have permission to play".into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .nes, .ch8 or .bluefin-level games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .nes, .ch8 or .bluefin-level games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
+                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .nes, .gb, .gbc, .ch8 or .bluefin-level games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .nes, .gb, .gbc, .ch8 or .bluefin-level games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
                 #[cfg(not(any(target_os="tvos",target_family="wasm")))]
-                Row::Remember=>if g.library.remembered{("Forget remembered folder".into(),"Stop loading it on future launches. Games stay available until you close Bluefin.".into(),"This device only".into())}else{("Remember this folder".into(),"Add a folder first, then choose this to reload its games automatically.".into(),"This device only".into())},
+                Row::Remember=>if g.library.remembered{("Forget this source".into(),"Stop loading it on future launches. Games stay available until you close Bluefin.".into(),"This device only".into())}else{("Remember this source".into(),"Add a folder first, then choose this to reload its games automatically.".into(),"This device only".into())},
                 Row::Page(n)=>(if n<g.offset{"Previous games"}else{"More games"}.into(),format!("Page {} of {}",n/shelf::PAGE+1,g.personal.len().div_ceil(shelf::PAGE)),String::new()),
             };
             let mut copy = div()
@@ -638,7 +649,6 @@ impl Bluefin {
             .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"))
             .pt(area.origin.y)
             .pl(area.origin.x);
-        #[cfg(not(target_os = "tvos"))]
         if matches!(play, Play::Nes(_)) {
             root = root.on_key_up(cx.listener(|app, event: &gpui::KeyUpEvent, _, _| {
                 if let Some(Play::Nes(game)) = &mut app.games.play {
@@ -747,7 +757,6 @@ impl Bluefin {
                         })),
                 );
             }
-            #[cfg(not(target_os = "tvos"))]
             if let Play::Nes(game) = play {
                 menu = menu
                     .child(text(
@@ -909,7 +918,6 @@ impl Bluefin {
                 .into(),
                 "Tap a key or press 0–9 and A–F.",
             ),
-            #[cfg(not(target_os = "tvos"))]
             Play::Nes(game) => (
                 if game.sound() {
                     game.system().into()
@@ -1050,7 +1058,6 @@ impl Bluefin {
                 }
                 body.child(panel.child(self.game_grid(keys, cx)))
             }
-            #[cfg(not(target_os = "tvos"))]
             Play::Nes(game) => {
                 let controls = search_input::touch_first()
                     || cfg!(target_family = "wasm") && g.pad.status & 128 == 0;
@@ -1093,7 +1100,6 @@ impl Bluefin {
                     _ => "Player 2 wins",
                 },
                 Play::Chip(_) => "Stopped. Check CHIP-8 compatibility.",
-                #[cfg(not(target_os = "tvos"))]
                 Play::Nes(_) => "Program stopped. Check game compatibility.",
                 _ => "End of run",
             };
@@ -1142,7 +1148,6 @@ impl Games {
     }
 }
 
-#[cfg(not(target_os = "tvos"))]
 fn console_pad(cx: &mut Context<Bluefin>) -> gpui::Div {
     let mut panel = div().flex().flex_col().items_center().gap_1();
     for row in [

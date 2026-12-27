@@ -126,6 +126,136 @@ func gameControls() -> UInt32 {
     GCController.controllers().contains { $0.extendedGamepad != nil } ? 128 : 0
 }
 
+// Rust calls these exports on the GPUI display thread, which is the main actor.
+// Playback owns at most 200 ms of PCM. Old completions cannot debit a new run.
+@MainActor private final class TVConsoleAudio {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private let format: AVAudioFormat
+    private var queued = 0
+    private var generation: UInt64 = 0
+
+    init() throws {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1) else {
+            throw NSError(domain: "BluefinConsoleAudio", code: 1)
+        }
+        self.format = format
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: format)
+        try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        try AVAudioSession.sharedInstance().setActive(true)
+        engine.prepare()
+        try engine.start()
+    }
+
+    func append(_ samples: UnsafePointer<Float>, count: Int) {
+        guard (1...4096).contains(count), queued + count <= 9600 else { return }
+        if !engine.isRunning {
+            // Device or audio-route changes may stop the engine between frames.
+            clear()
+            do { try engine.start() } catch { return }
+        }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
+              let target = buffer.floatChannelData?[0] else { return }
+        for i in 0..<count {
+            target[i] = samples[i].isFinite ? max(-1, min(1, samples[i])) : 0
+        }
+        buffer.frameLength = AVAudioFrameCount(count)
+        queued += count
+        let run = generation
+        player.scheduleBuffer(buffer, completionCallbackType: .dataRendered) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == run else { return }
+                self.queued = max(0, self.queued - count)
+            }
+        }
+        if !player.isPlaying { player.play() }
+    }
+
+    func clear() {
+        generation &+= 1
+        player.stop()
+        engine.pause()
+        queued = 0
+    }
+
+    func suspend() {
+        clear()
+        engine.pause()
+    }
+
+    func stop() {
+        clear()
+        engine.stop()
+    }
+}
+
+@MainActor private var consoleAudio: TVConsoleAudio?
+@MainActor private var consoleOwnsInput = false
+
+@_cdecl("bluefin_tv_console_start")
+@MainActor func startConsoleAudio() -> Bool {
+    if consoleAudio != nil { return true }
+    do { consoleAudio = try TVConsoleAudio(); return true }
+    catch { return false }
+}
+
+@_cdecl("bluefin_tv_console_audio")
+@MainActor func appendConsoleAudio(_ samples: UnsafePointer<Float>, _ count: Int) {
+    consoleAudio?.append(samples, count: count)
+}
+
+@_cdecl("bluefin_tv_console_clear")
+@MainActor func clearConsoleAudio() {
+    consoleAudio?.clear()
+}
+
+@_cdecl("bluefin_tv_console_stop")
+@MainActor func stopConsoleAudio() {
+    consoleOwnsInput = false
+    consoleAudio?.stop()
+    consoleAudio = nil
+}
+
+@_cdecl("bluefin_tv_console_active")
+@MainActor func setConsoleInputActive(_ active: Bool) {
+    consoleOwnsInput = active
+}
+
+@_cdecl("bluefin_tv_console_pad")
+@MainActor func consolePad() -> UInt32 {
+    var flags: UInt32 = 0
+    for controller in GCController.controllers() {
+        guard let pad = controller.extendedGamepad else { continue }
+        flags |= 128
+        if pad.dpad.up.isPressed || pad.leftThumbstick.yAxis.value > 0.6 { flags |= 1 }
+        if pad.dpad.down.isPressed || pad.leftThumbstick.yAxis.value < -0.6 { flags |= 2 }
+        if pad.dpad.left.isPressed || pad.leftThumbstick.xAxis.value < -0.6 { flags |= 4 }
+        if pad.dpad.right.isPressed || pad.leftThumbstick.xAxis.value > 0.6 { flags |= 8 }
+        if pad.buttonA.isPressed { flags |= 16 }
+        if pad.buttonB.isPressed { flags |= 4096 }
+        if pad.buttonOptions?.isPressed == true { flags |= 2048 }
+        if pad.buttonMenu.isPressed { flags |= 1024 }
+        if pad.buttonY.isPressed { flags |= 8192 }
+    }
+    return flags
+}
+
+@MainActor private func consoleConsumes(_ press: UIPress) -> Bool {
+    guard consoleOwnsInput else { return false }
+    let flags = consolePad()
+    switch press.type {
+    case .upArrow: return flags & 1 != 0
+    case .downArrow: return flags & 2 != 0
+    case .leftArrow: return flags & 4 != 0
+    case .rightArrow: return flags & 8 != 0
+    case .select: return flags & (16 | 4096 | 8192) != 0
+    case .playPause: return flags & (1024 | 2048 | 8192) != 0
+    case .menu: return flags & (4096 | 1024 | 8192) != 0
+    default: return false
+    }
+}
+
 @_cdecl("bluefin_tv_preferences")
 func readPublicPreferences(_ buffer: UnsafeMutablePointer<UInt8>, _ capacity: Int) -> Int {
     #if DEBUG
@@ -286,7 +416,7 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
     }
 }
 
-@MainActor final class GPUIRemoteView: UIView {
+@MainActor final class GPUIRemoteView: UIView, UIGestureRecognizerDelegate {
     private var items: [GPUIFocusItem] = []
     private var preferred: GPUIFocusItem?
     private var frames: [Float] = []
@@ -402,23 +532,33 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
     private var handledBack = false
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let presses = presses.filter { !consoleConsumes($0) }
         if presses.contains(where: { $0.type == .menu }) {
             handledBack = onBack?() == true
         }
-        let other = presses.filter { $0.type != .menu || !handledBack }
+        let other = presses.filter { !consoleConsumes($0) && ($0.type != .menu || !handledBack) }
         if !other.isEmpty { super.pressesBegan(other, with: event) }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let other = presses.filter { $0.type != .menu || !handledBack }
+        let other = presses.filter { !consoleConsumes($0) && ($0.type != .menu || !handledBack) }
         if presses.contains(where: { $0.type == .menu }) { handledBack = false }
         if !other.isEmpty { super.pressesEnded(other, with: event) }
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let other = presses.filter { $0.type != .menu || !handledBack }
+        let other = presses.filter { !consoleConsumes($0) && ($0.type != .menu || !handledBack) }
         if presses.contains(where: { $0.type == .menu }) { handledBack = false }
         if !other.isEmpty { super.pressesCancelled(other, with: event) }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive press: UIPress) -> Bool {
+        !consoleConsumes(press)
+    }
+
+    override func shouldUpdateFocus(in context: UIFocusUpdateContext) -> Bool {
+        if consoleOwnsInput && consolePad() & 15 != 0 { return false }
+        return super.shouldUpdateFocus(in: context)
     }
 
     private var buttons: [UIGestureRecognizer: GPUIRemoteKey] = [:]
@@ -431,6 +571,7 @@ func readLibraryPage(_ bytes: UnsafePointer<UInt8>, _ size: Int, _ context: Unsa
                                                name: UIFocusSystem.movementDidFailNotification, object: nil)
 
         func bind(_ input: UIGestureRecognizer, _ button: UIPress.PressType, _ key: GPUIRemoteKey) {
+            input.delegate = self
             input.allowedTouchTypes = []
             input.allowedPressTypes = [NSNumber(value: button.rawValue)]
             input.addTarget(self, action: #selector(pressed(_:)))
@@ -515,6 +656,10 @@ struct GPUITelevisionRoot: View {
         }
         .onChange(of: phase) { phase in
             if phase == .active { renderer.open(store: store, nearby: nearby) }
+            else {
+                consoleOwnsInput = false
+                consoleAudio?.suspend()
+            }
         }
         .task {
             if store.signedIn && !store.loading { await store.refresh() }

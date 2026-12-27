@@ -8,6 +8,58 @@ import AVFoundation
 #endif
 
 final class RemoteDestinationTests: XCTestCase {
+    func testConsentCannotSurviveCancellationOrReconnectionToTheSameURL() throws {
+        let link = "https://desk.example.org/stream.html?hostId=1&appId=2"
+        let first = try XCTUnwrap(RemoteDestination(link))
+        let next = try XCTUnwrap(RemoteDestination(link))
+        XCTAssertTrue(first.mayOpen(address: link, review: first.id, active: true))
+        XCTAssertFalse(first.mayOpen(address: link, review: nil, active: true))
+        XCTAssertFalse(first.mayOpen(address: link, review: first.id, active: false))
+        XCTAssertFalse(first.mayOpen(address: link, review: next.id, active: true))
+        XCTAssertFalse(first.mayOpen(address: link + "0", review: first.id, active: true))
+    }
+
+    func testNegotiationRejectsBooleanCodecAndInvalidOpusSize() throws {
+        func frames(_ value: String) throws -> Int? {
+            try JSONDecoder().decode(RemoteGatewayEvent.self, from: Data(value.utf8)).audioFrames
+        }
+        let response = #"{"Response":{"video_codec":1,"audio_sample_rate":48000,"audio_channel_count":2,"audio_samples_per_frame":240}}"#
+        XCTAssertEqual(try frames(response), 240)
+        XCTAssertNil(try frames(#"{"Status":"starting"}"#))
+        XCTAssertThrowsError(try frames(response.replacingOccurrences(of: ":1,", with: ":true,")))
+        XCTAssertThrowsError(try frames(response.replacingOccurrences(of: "240", with: "241")))
+        XCTAssertThrowsError(try frames(#"{"Response":null}"#))
+        XCTAssertThrowsError(try frames(#"{"HostError":null}"#))
+    }
+
+    @MainActor func testBlurRevokesQueuedPressAndNeverSuppressesAnOwedRelease() async throws {
+        var focus = RemoteSessionOwnership()
+        let queued = focus.begin()
+        focus.stop()
+        let next = focus.begin()
+        var packets: [Data] = []
+        try await RemoteKey.up.sendIfAuthorized({ focus.owns(queued) }) { packets.append($0) }
+        XCTAssertTrue(packets.isEmpty)
+        try await RemoteKey.select.sendIfAuthorized({ focus.owns(next) }) { packet in
+            packets.append(packet)
+            focus.stop()
+        }
+        XCTAssertEqual(packets.map { $0[9] }, [3,4])
+        XCTAssertEqual(packets.map { $0[14] }, [13,13])
+        XCTAssertEqual(RemoteKey.allCases.map(\.rawValue), [13,32,37,38,39,40])
+    }
+
+    @MainActor func testCancelledInputCannotSendAPress() async throws {
+        var packets: [Data] = []
+        let pending = Task { @MainActor in
+            try await RemoteKey.select.sendIfAuthorized({ true }) { packets.append($0) }
+        }
+        pending.cancel()
+        try await pending.value
+        XCTAssertTrue(packets.isEmpty)
+    }
+
+
     func testTapExpiresOneSecondAfterTheLastPictureEvenWhileQueued() {
         XCTAssertFalse(RemoteInputFreshness.allows(lastFrame: nil, now: 10))
         XCTAssertTrue(RemoteInputFreshness.allows(lastFrame: 10, now: 10))

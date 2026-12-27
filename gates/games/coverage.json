@@ -1,0 +1,43 @@
+{
+  "schema": "bluefin-proof-coverage/v1",
+  "scope": "games asynchronous library mutations",
+  "implementation": "apps/bluefin-gpui/src/games/resources.rs",
+  "gate": "gates/games/verify.py",
+  "method": "Kani symbolic verification with Forge receipt and negative mutation checks",
+  "claims": [
+    "current authority at admission and completion",
+    "single successful completion",
+    "superseded completion rejection",
+    "revoked session rejection",
+    "ticket counter exhaustion without reuse",
+    "idle gate reflects current pending work",
+    "native response chunk arithmetic",
+    "native source item and aggregate budget step",
+    "native source count step"
+  ],
+  "other_scopes": [
+    {
+      "scope": "playback resources and authorization",
+      "gate": "gates/playback/verify.py",
+      "status": "separate proof obligations"
+    },
+    {
+      "scope": "music identity, scope and import actions",
+      "gate": "gates/music/verify.py",
+      "status": "separate proof obligations where present"
+    },
+    {
+      "scope": "Remote I/O, decoder ownership and action queues",
+      "status": "not established by this gate"
+    },
+    {
+      "scope": "platform frameworks, GPU, codecs and external emulators",
+      "status": "not established by this gate"
+    },
+    {
+      "scope": "all Bluefin resources and actions",
+      "status": "not established by this gate"
+    }
+  ],
+  "inventory": "gates/games/resource_inventory.py"
+}

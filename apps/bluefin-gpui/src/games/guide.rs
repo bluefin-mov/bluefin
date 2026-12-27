@@ -8,10 +8,12 @@ impl Games {
                 return "Scan the code with your phone. Choose a CHIP-8 file you have permission to run and leave the phone page open. Move to a keypad button and press Select to send it to your phone.";
             }
             Some(Play::Maker(_)) => {
-                return "Choose a square and press Select to cycle through floor, wall, gem, start and exit. Place one start, one exit and at least one gem. Leave a path to each. Move below the board to Play test, or use Menu. Walk over every gem before entering the exit. Save a playable copy in My games from Menu.";
+                return "Choose Floor, Wall, Gem, Start or Exit, then tap squares to paint. With a remote, directions move the outline and Select paints. Move below the board to choose a tool, then down again for Play test, Save, Share, Undo and Redo. Place one Start, one Exit and at least one gem with paths between them. Walk over every gem before reaching Exit. Save keeps a playable copy in My games. Share exports a level where available. Keyboard U undoes and R redoes.";
             }
-            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(_)) => {
+                #[cfg(target_os = "tvos")]
+                return "Connect a Bluetooth controller in Apple TV Settings before playing a NES, Game Boy or Game Boy Color cartridge. Use the D-pad or left stick to move, A and B for game actions, Options for Select and Menu for Start. Press Y or the Siri Remote Back button to pause. Progress lasts for this session.";
+                #[cfg(not(target_os = "tvos"))]
                 return "Use the D-pad or arrow keys to move. The bottom and right face buttons are A and B. On the keyboard use X and Z. Enter starts and Space selects. Use Y or Escape for Menu. On touch screens hold the labeled buttons. Progress lasts for this session.";
             }
             _ => {}

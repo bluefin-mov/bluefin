@@ -1,0 +1,54 @@
+// The exact length guard from the native response reader, with Vec lengths
+// represented by symbolic usize values. Vec allocation and HTTP behavior are
+// assumptions outside this arithmetic proof.
+fn append_length(used: usize, limit: usize, chunk: usize) -> Option<usize> {
+    if CHUNK_GUARD { return None; }
+    Some(used + chunk)
+}
+#[kani::proof]
+fn response_chunk_stays_bounded() {
+    let limit: usize = kani::any();
+    let used: usize = kani::any();
+    let chunk: usize = kani::any();
+    kani::assume(used <= limit);
+    let result = append_length(used, limit, chunk);
+    if let Some(length) = result {
+        assert!(length >= used && length <= limit, "response length stays within limit");
+    } else {
+        assert!(chunk > limit - used);
+    }
+    kani::cover!(result.is_some());
+    kani::cover!(result.is_none());
+}
+#[kani::proof]
+fn native_source_budget_step() {
+    let remaining: usize = kani::any();
+    let per_item: usize = kani::any();
+    let length: usize = kani::any();
+    kani::assume(remaining <= TOTAL_LIMIT);
+    let selected = SELECT_LIMIT;
+    kani::assume(length <= selected);
+    assert!(length <= remaining, "source budget cannot underflow");
+    let next = remaining - length;
+    assert!(next <= remaining && next <= TOTAL_LIMIT, "source budget cannot underflow");
+    assert!(length <= per_item, "per-item limit cannot be exceeded");
+    assert_eq!((TOTAL_LIMIT - remaining) + length + next, TOTAL_LIMIT);
+    kani::cover!(length == remaining && remaining != 0);
+    kani::cover!(length == per_item && per_item != 0);
+    kani::cover!(remaining == 0);
+}
+#[kani::proof]
+fn native_source_count_step() {
+    let source_count: usize = kani::any();
+    if COUNT_REJECT { return; }
+    let visited: usize = kani::any();
+    let retained: usize = kani::any();
+    kani::assume(visited < source_count);
+    kani::assume(retained <= visited);
+    // A deduplicated row either appends once or skips this input.
+    let keep: bool = kani::any();
+    let next = retained + usize::from(keep);
+    assert!(next <= source_count && next <= 128, "source count cannot exceed manifest");
+    kani::cover!(keep);
+    kani::cover!(!keep);
+}

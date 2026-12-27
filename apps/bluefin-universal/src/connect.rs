@@ -496,7 +496,9 @@ pub mod web_match {
 
 /// Only exchange session descriptions. The browser owns capture and media.
 #[cfg(target_arch = "wasm32")]
-pub async fn screen_link(code: Option<&str>) -> std::result::Result<watch::Meeting, &'static str> {
+pub async fn screen_link(
+    code: Option<&str>,
+) -> std::result::Result<watch::Meeting<watch::Screen>, &'static str> {
     let relays = crate::web_device_links::relays()
         .await
         .map_err(|_| "Connect relays unavailable.")?;
@@ -508,7 +510,7 @@ pub async fn screen_link(code: Option<&str>) -> std::result::Result<watch::Meeti
 /// Watch invitations have separate keys and cannot authorize device links.
 #[cfg(target_arch = "wasm32")]
 pub mod watch {
-    pub use mesh_connect::browser::watch::{Channel, Meeting};
+    pub use mesh_connect::browser::watch::{Channel, Meeting, Screen};
     pub async fn open(code: Option<&str>, media: &str) -> Result<Meeting, &'static str> {
         let relays = crate::web_device_links::relays()
             .await
@@ -525,9 +527,12 @@ pub mod watch {
 /// A temporary game invitation grants no library or installation capability.
 pub mod games {
     #[cfg(target_arch = "wasm32")]
-    pub use mesh_connect::browser::watch::{Channel, Meeting};
+    use mesh_connect::browser::watch as rooms;
     #[cfg(not(target_arch = "wasm32"))]
-    pub use mesh_connect::native::rooms::{Channel, Meeting};
+    use mesh_connect::native::rooms;
+
+    pub type Meeting = rooms::Meeting<rooms::Game>;
+    pub type Channel = rooms::Channel<rooms::Game>;
 
     pub async fn open(code: Option<&str>) -> Result<Meeting, &'static str> {
         #[cfg(target_arch = "wasm32")]

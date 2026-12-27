@@ -16,6 +16,9 @@ pub(super) struct Maker {
     collected: u64,
     moves: u32,
     won: bool,
+    tool: usize,
+    undo: Vec<[u8; CELLS]>,
+    redo: Vec<[u8; CELLS]>,
 }
 impl Maker {
     pub(super) fn new() -> Self {
@@ -37,6 +40,9 @@ impl Maker {
             collected: 0,
             moves: 0,
             won: false,
+            tool: 1,
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
     pub(super) fn parse(bytes: &[u8]) -> Option<Self> {
@@ -143,12 +149,18 @@ impl Maker {
             None
         }
     }
-    fn paint(&mut self) {
-        if self.focus >= CELLS {
+    fn remember(&mut self) {
+        if self.undo.len() == 64 {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.cells);
+        self.redo.clear();
+    }
+    fn set_tile(&mut self, next: u8) {
+        if self.focus >= CELLS || self.cells[self.focus] == next {
             return;
         }
-        let old = self.cells[self.focus];
-        let next = TYPES[(TYPES.iter().position(|&c| c == old).unwrap() + 1) % TYPES.len()];
+        self.remember();
         if matches!(next, b'S' | b'E') {
             for c in &mut self.cells {
                 if *c == next {
@@ -158,10 +170,57 @@ impl Maker {
         }
         self.cells[self.focus] = next;
     }
+    // Cycle is also available to callers that provide a single editing key.
+    fn paint(&mut self) {
+        if self.focus < CELLS {
+            let old = self.cells[self.focus];
+            self.set_tile(TYPES[(TYPES.iter().position(|&c| c == old).unwrap() + 1) % TYPES.len()]);
+        }
+    }
+    fn undo(&mut self, redo: bool) {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        if let Some(cells) = from.pop() {
+            to.push(self.cells);
+            self.cells = cells;
+        }
+    }
+    fn toolbar_action(&mut self) -> &'static str {
+        match self.focus {
+            64..=68 => {
+                self.tool = self.focus - 64;
+                ""
+            }
+            69 => "maker-test",
+            70 => "maker-save",
+            71 => "maker-export",
+            72 => "maker-undo",
+            73 => "maker-redo",
+            74 => "maker-new",
+            _ => "",
+        }
+    }
+    pub(super) fn selected_action(&self) -> Option<&'static str> {
+        if !self.edit {
+            return None;
+        }
+        match self.focus {
+            70 => Some("maker-save"),
+            71 => Some(if cfg!(target_os = "tvos") {
+                "how-to"
+            } else {
+                "maker-export"
+            }),
+            _ => None,
+        }
+    }
     fn test(&mut self) {
         if !self.valid() {
             self.edit = true;
-            self.focus = 64;
+            self.focus = 69;
             return;
         }
         self.edit = false;
@@ -211,9 +270,27 @@ impl Maker {
             self.focus = self.player;
             return;
         }
-        if key == "maker-new" {
-            *self = Self::new();
+        if self.edit && matches!(key, "maker-undo" | "maker-redo" | "u" | "r") {
+            self.undo(matches!(key, "maker-redo" | "r"));
             return;
+        }
+        if self.edit && key == "maker-new" {
+            let example = Self::new().cells;
+            if self.cells != example {
+                self.remember();
+                self.cells = example;
+            }
+            return;
+        }
+        if self.edit {
+            if let Some(tool) = key
+                .strip_prefix("maker-tool-")
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&i| i < TYPES.len())
+            {
+                self.tool = tool;
+                return;
+            }
         }
         if key == "maker-cycle" {
             if !self.edit {
@@ -231,7 +308,7 @@ impl Maker {
             if self.edit {
                 self.focus = i;
                 self.cursor = i;
-                self.paint();
+                self.set_tile(TYPES[self.tool]);
             } else if let Some(d) = (0..4).find(|&d| neighbor(self.player, d) == Some(i)) {
                 self.walk(d);
             }
@@ -243,14 +320,30 @@ impl Maker {
         if self.edit {
             if let Some(d) = dir {
                 if self.focus >= CELLS {
+                    let (first, count) = if self.focus < 69 {
+                        (64, 5)
+                    } else if self.focus < 72 {
+                        (69, 3)
+                    } else {
+                        (72, 3)
+                    };
                     self.focus = match d {
-                        0 => 56,
-                        2 => 64 + (self.focus - 64 + 2) % 3,
-                        3 => 64 + (self.focus - 64 + 1) % 3,
+                        0 if first == 64 => 56 + self.cursor % 8,
+                        0 => {
+                            if first == 72 {
+                                69 + self.focus - first
+                            } else {
+                                64 + self.tool
+                            }
+                        }
+                        1 if first == 64 => 69,
+                        1 if first == 69 => 72 + self.focus - first,
+                        2 => first + (self.focus - first + count - 1) % count,
+                        3 => first + (self.focus - first + 1) % count,
                         _ => self.focus,
                     };
                 } else if d == 1 && self.focus >= 56 {
-                    self.focus = 64;
+                    self.focus = 64 + self.tool;
                 } else {
                     self.focus = neighbor(self.focus, d).unwrap_or(self.focus);
                 }
@@ -258,14 +351,13 @@ impl Maker {
                     self.cursor = self.focus;
                 }
             } else if matches!(key, "enter" | "space") {
-                match self.focus {
-                    64 => self.test(),
-                    65 => {
-                        self.focus = self.cursor;
-                        self.paint();
+                if self.focus < CELLS {
+                    self.set_tile(TYPES[self.tool]);
+                } else {
+                    let action = self.toolbar_action();
+                    if !action.is_empty() {
+                        self.key(action);
                     }
-                    66 => *self = Self::new(),
-                    _ => self.paint(),
                 }
             }
         } else if let Some(d) = dir {
@@ -280,12 +372,23 @@ impl Maker {
         }
     }
     pub(super) fn view(&self, width: f32, height: f32, cx: &mut Context<Bluefin>) -> gpui::Div {
-        let board = (width - 24.).min(height - 250.).min(440.).max(160.);
+        let compact = self.edit && width < 500. && height < 540.;
+        let reserve = if self.edit {
+            if compact { 210. } else { 310. }
+        } else {
+            220.
+        };
+        let board = (width - 24.).min(height - reserve).min(440.).max(128.);
         let cell = board / SIDE as f32;
         let status = if self.edit {
-            self.problem()
-                .map(str::to_owned)
-                .unwrap_or_else(|| "Ready to play. Collect every gem, then reach the Exit.".into())
+            self.problem().map(str::to_owned).unwrap_or_else(|| {
+                if compact {
+                    "Ready to play"
+                } else {
+                    "Ready to play. Collect every gem, then reach E."
+                }
+                .into()
+            })
         } else if self.won {
             format!(
                 "Maze complete in {} moves! Select to edit again.",
@@ -358,19 +461,82 @@ impl Maker {
             }
             grid = grid.child(row);
         }
-        let mut controls = div().flex().gap_2().items_center();
+        let mut controls = div().flex().flex_col().gap_2().items_center();
         if self.edit {
-            for (i, id, label, key) in [
-                (64, "maker-play", "Play", "maker-test"),
-                (65, "maker-paint", "Tile", "maker-cycle"),
-                (66, "maker-example", "Example", "maker-new"),
+            for actions in [
+                [
+                    (69, "maker-play", "Play test", "maker-test"),
+                    (70, "maker-save", "Save", "maker-save"),
+                    (71, "maker-share", "Share", "maker-export"),
+                ],
+                [
+                    (72, "maker-undo", "Undo", "maker-undo"),
+                    (73, "maker-redo", "Redo", "maker-redo"),
+                    (74, "maker-example", "Example", "maker-new"),
+                ],
             ] {
-                controls = controls.child(action(id, label, self.focus == i, key, cx));
+                let mut row = div().flex().gap_2().items_center();
+                for (i, id, label, key) in actions {
+                    let (label, key) = if i == 71 && cfg!(target_os = "tvos") {
+                        ("Help", "how-to")
+                    } else {
+                        (label, key)
+                    };
+                    let enabled = match i {
+                        72 => !self.undo.is_empty(),
+                        73 => !self.redo.is_empty(),
+                        _ => true,
+                    };
+                    row = row.child(
+                        action(id, label, self.focus == i, key, cx).opacity(if enabled {
+                            1.
+                        } else {
+                            0.45
+                        }),
+                    );
+                }
+                controls = controls.child(row);
             }
         } else {
-            controls = controls
-                .child(action("maker-edit", "Edit", self.won, "maker-edit", cx))
-                .child(action("maker-retry", "Restart", false, "maker-test", cx));
+            controls = controls.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(action("maker-edit", "Edit", self.won, "maker-edit", cx))
+                    .child(action("maker-retry", "Restart", false, "maker-test", cx)),
+            );
+        }
+        let mut palette = div().flex().gap(px(4.)).items_center();
+        for (i, label) in ["Floor", "Wall", "Gem", "Start", "Exit"]
+            .into_iter()
+            .enumerate()
+        {
+            palette = palette.child(
+                div()
+                    .id(("maker-tool", i))
+                    .w(px(((width - 32.) / 5.).min(82.)))
+                    .h(px(44.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .border_2()
+                    .border_color(rgb(if self.focus == 64 + i {
+                        WHITE
+                    } else if self.tool == i {
+                        MINT
+                    } else {
+                        PANEL
+                    }))
+                    .bg(rgb(if self.tool == i { 0x176b60 } else { PANEL }))
+                    .text_color(rgb(WHITE))
+                    .text_size(px(14.))
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.game_key(&format!("maker-tool-{i}"), cx)
+                    })),
+            );
         }
         let mut result = div()
             .w(px(width.max(160.)))
@@ -378,36 +544,46 @@ impl Maker {
             .flex_col()
             .items_center()
             .gap_2()
-            .child(
-                text(self.title.clone(), 18., WHITE)
-                    .w(px(board))
-                    .text_center(),
-            )
+            .when(!compact, |d| {
+                d.child(
+                    text(self.title.clone(), 18., WHITE)
+                        .w(px(board))
+                        .text_center(),
+                )
+            })
+            .when(self.edit, |d| d.child(palette))
             .child(grid)
-            .child(text("S Start   E Exit   ◆ Gem", 12., MUTED))
-            .child(text(
-                status,
-                13.,
-                if self.edit && !self.valid() {
-                    0xffc18c
-                } else {
-                    MINT
-                },
-            ))
+            .when(!compact, |d| {
+                d.child(text("S Start   E Exit   ◆ Gem", 12., MUTED))
+            })
+            .child(
+                text(
+                    status,
+                    13.,
+                    if self.edit && !self.valid() {
+                        0xffc18c
+                    } else {
+                        MINT
+                    },
+                )
+                .w(px((width - 32.).min(480.)))
+                .text_center(),
+            )
             .child(controls);
-        if self.edit {
-            result = result
-                .child(text(
-                    "Arrows move • Select cycles Floor → Wall → Gem → Start → Exit",
+        if self.edit && !compact {
+            result = result.child(
+                text(
+                    format!(
+                        "Paint {} · Tap a square or move and Select",
+                        ["floor", "walls", "gems", "Start", "Exit"][self.tool]
+                    ),
                     12.,
                     MUTED,
-                ))
-                .child(text(
-                    "Move below the board to Play. Save a copy from Menu.",
-                    12.,
-                    MUTED,
-                ));
-        } else {
+                )
+                .w(px((width - 24.).min(480.)))
+                .text_center(),
+            );
+        } else if !self.edit {
             result = result.child(
                 div()
                     .flex()
@@ -484,7 +660,9 @@ mod tests {
         let mut m = Maker::new();
         m.focus = 56;
         m.key("down");
-        assert_eq!(m.focus, 64);
+        assert_eq!(m.focus, 65);
+        m.key("down");
+        assert_eq!(m.focus, 69);
         m.key("enter");
         assert!(!m.edit);
         m.key("maker-edit");
@@ -494,6 +672,82 @@ mod tests {
         m.paint();
         assert_eq!(m.cells[2], b'S');
         assert_eq!(m.cells.iter().filter(|&&c| c == b'S').count(), 1);
+    }
+    #[test]
+    fn painting_is_idempotent_and_moving_markers_is_undoable() {
+        let mut m = Maker::new();
+        let original = m.cells;
+        m.key("maker-tool-3");
+        m.key("maker-cell-2");
+        assert_eq!(m.cells[2], b'S');
+        assert_eq!(m.cells[0], b'.');
+        assert_eq!(m.undo.len(), 1);
+        m.key("maker-cell-2");
+        assert_eq!(m.undo.len(), 1);
+        m.key("maker-undo");
+        assert_eq!(m.cells, original);
+        m.key("maker-redo");
+        assert_eq!(m.cells[2], b'S');
+        m.key("maker-undo");
+        m.key("maker-tool-2");
+        m.key("maker-cell-2");
+        assert!(m.redo.is_empty());
+        assert_eq!(m.cells[2], b'*');
+    }
+    #[test]
+    fn every_toolbar_action_is_reachable_and_returns_to_the_board() {
+        let mut m = Maker::new();
+        m.focus = 56;
+        m.key("down");
+        assert_eq!(m.focus, 65);
+        m.key("right");
+        m.key("enter");
+        assert_eq!(m.tool, 2);
+        m.key("down");
+        assert_eq!(m.focus, 69);
+        m.key("right");
+        assert_eq!(m.selected_action(), Some("maker-save"));
+        m.key("right");
+        assert_eq!(
+            m.selected_action(),
+            Some(if cfg!(target_os = "tvos") {
+                "how-to"
+            } else {
+                "maker-export"
+            })
+        );
+        m.key("down");
+        assert_eq!(m.focus, 74);
+        m.key("up");
+        assert_eq!(m.focus, 71);
+        m.key("up");
+        assert_eq!(m.focus, 66);
+        m.key("up");
+        assert_eq!(m.focus, 56);
+    }
+    #[test]
+    fn history_stays_bounded_and_example_can_be_undone() {
+        let mut m = Maker::new();
+        for i in 0..200 {
+            m.focus = 2;
+            m.tool = i % 3;
+            m.set_tile(TYPES[m.tool]);
+        }
+        assert!(m.undo.len() <= 64);
+        let modified = m.cells;
+        m.key("maker-new");
+        assert_eq!(m.cells, Maker::new().cells);
+        m.key("maker-undo");
+        assert_eq!(m.cells, modified);
+        for _ in 0..200 {
+            m.key("maker-undo");
+        }
+        assert!(m.redo.len() <= 64);
+        for _ in 0..200 {
+            m.key("maker-redo");
+        }
+        assert_eq!(m.cells, Maker::new().cells);
+        assert!(m.undo.len() <= 64);
     }
     #[test]
     fn file_boundary_rejects_unknown_fields_invalid_dimensions_and_code() {
@@ -564,6 +818,7 @@ impl Bluefin {
             && m.solvable()
         {
             let data = m.encode();
+            self.games.pause = Some(0);
             #[cfg(target_family = "wasm")]
             {
                 self.games.notice = if exportMaze(&data) {
@@ -575,10 +830,26 @@ impl Bluefin {
             }
             #[cfg(not(target_family = "wasm"))]
             {
+                let Some(ticket) = self.games.access.begin(true) else {
+                    return;
+                };
                 let dialog =
                     cx.prompt_for_new_path(std::path::Path::new("."), Some("maze.bluefin-level"));
                 cx.spawn(async move |this, cx| {
-                    let Ok(Ok(Some(mut path))) = dialog.await else {
+                    let chosen = dialog.await;
+                    let Ok(Some(write_ticket)) = this.update(cx, |app, _| {
+                        let active = app.shelf == Shelf::Games
+                            && matches!(app.games.play, Some(Play::Maker(_)));
+                        if !app.games.access.complete(ticket, active)
+                            || !matches!(chosen, Ok(Ok(Some(_))))
+                        {
+                            return None;
+                        }
+                        app.games.access.begin(active)
+                    }) else {
+                        return;
+                    };
+                    let Ok(Ok(Some(mut path))) = chosen else {
                         return;
                     };
                     path.set_extension("bluefin-level");
@@ -594,6 +865,11 @@ impl Bluefin {
                         })
                         .await;
                     let _ = this.update(cx, |app, cx| {
+                        let active = app.shelf == Shelf::Games
+                            && matches!(app.games.play, Some(Play::Maker(_)));
+                        if !app.games.access.complete(write_ticket, active) {
+                            return;
+                        }
                         app.games.notice = if result.is_ok() {
                             "Level exported. Import it from My games."
                         } else {

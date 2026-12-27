@@ -2,19 +2,24 @@
 use super::*;
 mod arcade;
 mod boards;
+mod bookmarks;
 mod collection;
 mod extras;
 mod guide;
 mod maker;
+#[cfg(not(target_family = "wasm"))]
+mod network;
 mod party;
+mod resources;
 mod shelf;
 mod table;
+#[cfg(target_os = "tvos")]
+mod tv_console;
 use shelf::{Group, Row};
 mod chip;
 mod import;
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 mod library;
-#[cfg(not(target_os = "tvos"))]
 mod nes;
 mod room;
 mod view;
@@ -162,7 +167,6 @@ enum Play {
     Chip(Box<chip::Machine>),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     External,
-    #[cfg(not(target_os = "tvos"))]
     Nes(Box<nes::Console>),
 }
 #[derive(Default)]
@@ -236,6 +240,10 @@ pub(super) struct Games {
     cursor: usize,
     pause: Option<usize>,
     guiding: bool,
+    access: resources::Gate,
+    bookmarks: bookmarks::Bookmarks,
+    #[cfg(not(target_family = "wasm"))]
+    network: network::Source,
     draft: String,
     levels: Vec<String>,
     group: Group,
@@ -246,7 +254,6 @@ pub(super) struct Games {
     image: Option<Arc<RenderImage>>,
     uploaded: Option<Arc<RenderImage>>,
     invitation: Option<Arc<RenderImage>>,
-    #[cfg(not(target_os = "tvos"))]
     suspended: Option<(usize, Box<nes::Console>)>,
     saved: Value,
     best: u32,
@@ -274,6 +281,7 @@ impl Default for Games {
             .take(24)
             .filter_map(|v| maker::Maker::parse(v.as_str()?.as_bytes()).map(|m| m.encode()))
             .collect();
+        let bookmarks = bookmarks::Bookmarks::load(&saved[5]);
         let saved = Light::load(&saved[0]).map_or(Value::Null, |board| board.save());
         let mut games = Self {
             rows: CATALOG
@@ -297,6 +305,10 @@ impl Default for Games {
                         .map(|(id, title, hint)| tile(id, title, hint)),
                 )
                 .collect(),
+            access: resources::Gate::default(),
+            bookmarks,
+            #[cfg(not(target_family = "wasm"))]
+            network: Default::default(),
             personal: Vec::new(),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             library: Default::default(),
@@ -315,7 +327,6 @@ impl Default for Games {
             image: None,
             uploaded: None,
             invitation: None,
-            #[cfg(not(target_os = "tvos"))]
             suspended: None,
             saved,
             best,
@@ -335,8 +346,11 @@ impl Games {
             #[cfg(target_family = "wasm")]
             Personal::WebSteam(id) => return format!("Steam required  ·  App {id}"),
             Personal::Level(_) => "Your maze  ·  Play or edit",
-            #[cfg(target_family = "wasm")]
-            Personal::WebNes(_) => "Play here  ·  Touch, keyboard or controller",
+            Personal::MemoryNes(_) | Personal::MemoryHandheld(_) if cfg!(target_os = "tvos") => {
+                "Game controller required"
+            }
+            Personal::MemoryNes(_) => "NES  ·  Play here",
+            Personal::MemoryHandheld(_) => "Game Boy or Game Boy Color  ·  Play here",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Handheld(_) => "Game Boy or Game Boy Color  ·  Session only",
             Personal::Chip(_) => "Play here  ·  No controller required",
@@ -398,7 +412,6 @@ impl Games {
             Some(Play::Arcade(game)) => game.running(),
             Some(Play::Chip(vm)) => !vm.stopped,
             Some(Play::Run(run)) => run.running && !run.lost,
-            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(game)) => !game.stopped,
             _ => false,
         }
@@ -406,14 +419,12 @@ impl Games {
     fn time_sensitive(&self) -> bool {
         match self.play.as_ref() {
             Some(Play::Chip(_) | Play::Run(_) | Play::Display | Play::Arcade(_)) => true,
-            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(_)) => true,
             _ => false,
         }
     }
     fn pause(&mut self) {
         self.pause = Some(0);
-        #[cfg(not(target_os = "tvos"))]
         if let Some(Play::Nes(game)) = &mut self.play {
             game.silence()
         }
@@ -437,13 +448,22 @@ impl Games {
                 self.best,
                 self.beacon_stage,
                 self.draft,
-                self.levels
+                self.levels,
+                self.bookmarks.save()
             ]))
         {
             self.notice = "Progress available in this session only".into()
         }
     }
+    pub(super) fn enter_library(&mut self) {
+        self.access.activate();
+    }
     pub(super) fn release_controller(&mut self) {
+        self.access.revoke();
+        #[cfg(target_family = "wasm")]
+        import::cancel_game_imports();
+        #[cfg(not(target_family = "wasm"))]
+        self.network.cancel();
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             self.pad.device = None;
@@ -451,7 +471,7 @@ impl Games {
         }
     }
     pub(super) fn leave(&mut self) {
-        #[cfg(not(target_os = "tvos"))]
+        self.access.activate();
         if let Some(Play::Nes(mut game)) = self.play.take() {
             game.suspend();
             if !game.stopped {
@@ -493,7 +513,12 @@ impl Games {
             })
         }
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-        if matches!(self.play, Some(Play::Nes(_))) {
+        if matches!(self.play, Some(Play::Nes(_)))
+            && matches!(
+                self.personal.get(self.index.saturating_sub(BUILTINS)),
+                Some(Personal::Nes(_) | Personal::Handheld(_))
+            )
+        {
             items.push("Open in emulator")
         }
         if let Some(Play::Maker(m)) = &self.play {
@@ -513,6 +538,11 @@ impl Games {
         items
     }
     fn start(&mut self, index: usize, restart: bool) {
+        self.access.activate();
+        #[cfg(target_family = "wasm")]
+        import::cancel_game_imports();
+        #[cfg(not(target_family = "wasm"))]
+        self.network.cancel();
         self.pause = None;
         self.image = None;
         self.index = index;
@@ -554,50 +584,64 @@ impl Games {
                 }
                 Play::Party(Box::new(game))
             }
-            _ => match self.personal.get(index - BUILTINS) {
-                #[cfg(target_family = "wasm")]
-                Some(Personal::WebSteam(id)) => Play::Setup(shelf::Route::LocalSteam(*id)),
-                Some(Personal::Level(data)) => {
-                    let Some(mut m) = maker::Maker::parse(data.as_bytes()) else {
-                        return;
-                    };
-                    m.play();
-                    Play::Maker(Box::new(m))
-                }
-                Some(Personal::Chip(data)) => {
-                    self.cursor = 5;
-                    let Some(vm) = chip::Machine::new(data) else {
-                        return;
-                    };
-                    Play::Chip(Box::new(vm))
-                }
-                #[cfg(not(target_os = "tvos"))]
-                Some(personal) if personal.console() => {
-                    let cached = (!restart
-                        && self.suspended.as_ref().is_some_and(|(i, _)| *i == index))
-                    .then(|| self.suspended.take().unwrap().1);
-                    let Some(mut game) = cached.or_else(|| personal.load_console()) else {
-                        #[cfg(not(target_family = "wasm"))]
-                        {
-                            self.play = Some(Play::External);
+            _ => {
+                match self.personal.get(index - BUILTINS) {
+                    #[cfg(target_family = "wasm")]
+                    Some(Personal::WebSteam(id)) => Play::Setup(shelf::Route::LocalSteam(*id)),
+                    Some(Personal::Level(data)) => {
+                        let Some(mut m) = maker::Maker::parse(data.as_bytes()) else {
+                            return;
+                        };
+                        m.play();
+                        Play::Maker(Box::new(m))
+                    }
+                    Some(Personal::Chip(data)) => {
+                        self.cursor = 5;
+                        let Some(vm) = chip::Machine::new(data) else {
+                            return;
+                        };
+                        Play::Chip(Box::new(vm))
+                    }
+                    Some(personal) if personal.console() => {
+                        #[cfg(target_os = "tvos")]
+                        if self.pad.read() & 128 == 0 {
+                            self.notice="Pair a game controller in Apple TV Settings to play this cartridge.".into();
+                            return;
                         }
-                        #[cfg(target_family = "wasm")]
-                        {
-                            self.notice =
-                                "Couldn’t load this cartridge. Choose a supported iNES file."
+                        let cached = (!restart
+                            && self.suspended.as_ref().is_some_and(|(i, _)| *i == index))
+                        .then(|| self.suspended.take().unwrap().1);
+                        let Some(mut game) = cached.or_else(|| personal.load_console()) else {
+                            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+                            {
+                                if matches!(
+                                    personal,
+                                    Personal::MemoryNes(_) | Personal::MemoryHandheld(_)
+                                ) {
+                                    self.notice = "Couldn’t load this cartridge.".into();
+                                } else {
+                                    self.play = Some(Play::External);
+                                }
+                            }
+                            #[cfg(any(target_family = "wasm", target_os = "tvos"))]
+                            {
+                                self.notice =
+                                "Couldn’t load this cartridge. Choose a compatible NES, Game Boy or Game Boy Color file."
                                     .into();
-                        }
-                        return;
-                    };
-                    game.resume(self.pad.status);
-                    Play::Nes(game)
+                            }
+                            return;
+                        };
+                        // Drain the previous console before attaching the replacement.
+                        drop(self.play.take());
+                        game.resume(self.pad.status);
+                        Play::Nes(game)
+                    }
+                    Some(Personal::MemoryNes(_) | Personal::MemoryHandheld(_)) => unreachable!(),
+                    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+                    Some(_) => Play::External,
+                    None => return,
                 }
-                #[cfg(target_family = "wasm")]
-                Some(Personal::WebNes(_)) => unreachable!(),
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                Some(_) => Play::External,
-                None => return,
-            },
+            }
         });
     }
     fn pause_action(&mut self, n: usize) {
@@ -627,7 +671,6 @@ impl Games {
                 self.leave();
                 self.play = Some(Play::External);
             }
-            #[cfg(not(target_os = "tvos"))]
             "Resume" => {
                 if let Some(Play::Nes(console)) = &mut self.play {
                     console.resume(self.pad.status)
@@ -677,7 +720,6 @@ impl Games {
             Some(Play::Quiz(g)) => g.revealed && g.round == 8,
             Some(Play::Run(g)) => g.lost,
             Some(Play::Chip(g)) => g.stopped,
-            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(g)) => g.stopped,
             _ => false,
         }
@@ -705,7 +747,6 @@ impl Games {
         }
         let sharing = self.sharing();
         match self.play.as_mut() {
-            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(game)) => {
                 if let Some(frame) = game.tick(delta, self.pad.status) {
                     self.image = Some(frame)
@@ -769,6 +810,11 @@ impl Games {
     }
 }
 impl Bluefin {
+    pub(super) fn open_game_library(&mut self, cx: &mut Context<Self>) {
+        self.browse(Shelf::Games);
+        self.game_group(Group::Library, cx);
+        self.changed(cx);
+    }
     pub(super) fn launch_game(&mut self, index: usize, cx: &mut Context<Self>) {
         self.in_menu = false;
         self.searching = false;
@@ -779,6 +825,41 @@ impl Bluefin {
         self.games.notice.clear();
         match row {
             Row::Game(i) => self.games.start(i, false),
+            Row::Source => self.add_game_source(cx),
+            Row::RememberLink => {
+                if self.games.bookmarks.remember() {
+                    self.games.notice =
+                        "Source saved. Choose Refresh to check for new games.".into();
+                    self.games.persist();
+                } else {
+                    self.games.notice = "You can remember up to 16 different game sources.".into();
+                }
+            }
+            Row::Reload(i) => {
+                #[cfg(target_family = "wasm")]
+                self.reload_game_source(i, cx);
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let address = self.games.bookmarks.links.get(i).cloned();
+                    self.review_game_source(address.as_deref());
+                }
+            }
+            Row::ForgetLink(i) => {
+                if self.games.bookmarks.forget(i) {
+                    self.games.bookmarks.candidate = None;
+                    self.games.notice =
+                        "Source forgotten. Games already imported stay in this session.".into();
+                    self.games.persist();
+                    self.selected = index
+                        .saturating_sub(1)
+                        .min(self.games.shelf().len().saturating_sub(1));
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Row::CancelSource => {
+                self.games.network.cancel();
+                self.selected = 0;
+            }
             Row::Phone => {
                 self.games.play = Some(Play::Display);
                 self.games.cursor = 5;
@@ -801,6 +882,31 @@ impl Bluefin {
         cx.notify();
     }
     pub(super) fn game_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let key = if matches!(key, "enter" | "space") && self.games.pause.is_none() {
+            match &self.games.play {
+                Some(Play::Maker(m)) => m.selected_action().unwrap_or(key),
+                _ => key,
+            }
+        } else {
+            key
+        };
+        if matches!(key, "maker-save" | "maker-export")
+            && self.games.pause.is_none()
+            && matches!(self.games.play, Some(Play::Maker(_)))
+        {
+            let action = if key == "maker-save" {
+                "Save in My games"
+            } else {
+                "Export level"
+            };
+            if let Some(i) = self.games.options().iter().position(|item| *item == action) {
+                self.game_option(i, cx);
+            } else {
+                self.games.notice = "Finish a playable maze first.".into();
+            }
+            cx.notify();
+            return;
+        }
         let direction = ACTIONS[..4].iter().position(|k| *k == key);
         let select = matches!(key, "enter" | "space");
         let back = matches!(key, "escape" | "back" | "tab");
@@ -966,7 +1072,6 @@ impl Bluefin {
                         vm.press(k as u8)
                     }
                 }
-                #[cfg(not(target_os = "tvos"))]
                 Play::Nes(game) => game.key(key, true),
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 Play::External => {
@@ -1016,10 +1121,13 @@ impl Bluefin {
         }
         // The console samples all held buttons together, not just a single
         // rising edge. Reserve Y for its menu so B and Start reach the game.
+        #[cfg(target_os = "tvos")]
+        if self.games.pause.is_none() && matches!(self.games.play, Some(Play::Nes(_))) {
+            status = tv_console::buttons();
+        }
         let old_status = self.games.pad.status;
         #[allow(unused_mut)]
         let mut key = self.games.pad.edge(status, now);
-        #[cfg(not(target_os = "tvos"))]
         if self.games.pause.is_none() && matches!(self.games.play, Some(Play::Nes(_))) {
             key = (status & 8192 != 0 && old_status & 8192 == 0).then_some("escape")
         }

@@ -66,6 +66,23 @@ class GpuiActivity : ComponentActivity() {
     private var musicAssistant: ComposeView? = null
     private val reads = mutableMapOf<String, kotlinx.coroutines.Job>()
     private var highlights: kotlinx.coroutines.Job? = null
+    private var games: GpuiGames? = null
+    private var levelExport: Pair<String,(Boolean)->Unit>? = null
+    private val saveGameLevel = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val request=levelExport ?: return@registerForActivityResult
+        levelExport=null
+        lifecycleScope.launch {
+            val ok=withContext(Dispatchers.IO) {
+                runCatching {
+                    require(uri?.scheme=="content")
+                    contentResolver.openOutputStream(uri!!,"w")?.use {it.write(request.first.toByteArray(Charsets.UTF_8))} ?: error("No export destination")
+                    true
+                }.getOrDefault(false)
+            }
+            request.second(ok)
+        }
+    }
+
     private var gameFiles: ValueCallback<Array<Uri>>? = null
     private var musicFiles: ValueCallback<Array<Uri>>? = null
     private val pickMusic = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -200,12 +217,22 @@ class GpuiActivity : ComponentActivity() {
     private fun bindConnect(view: WebView) {
         val (receiver, sender) = view.createWebMessageChannel()
         connectPort = receiver
+        games?.cancel()
+        games = GpuiGames(this, lifecycleScope,
+            foreground={web===view && !isFinishing && !connecting && fullscreen==null && youtube==null && view.url==policy.entry && connectPort===receiver && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)},
+            respond={reply->if(web===view && !isFinishing && view.url==policy.entry && connectPort===receiver)runCatching{receiver.postMessage(WebMessage(reply))};Unit},
+            export={data,done->
+                levelExport?.second?.invoke(false)
+                levelExport=data to done
+                try{saveGameLevel.launch("maze.bluefin-level")}catch(_:RuntimeException){levelExport=null;done(false)}
+            })
         receiver.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
             override fun onMessage(port: WebMessagePort, message: WebMessage) {
                 if (web !== view || isFinishing || connecting || fullscreen != null || youtube != null || musicAssistant != null ||
                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
                     view.url != policy.entry || !message.ports.isNullOrEmpty()) return
                 val payload = message.data ?: return
+                if(payload.startsWith("games:")){games?.receive(payload);return}
                 if (payload.startsWith("public:") && !policy.hasPublicService) {
                     val read = GpuiPublicRead.parse(payload) ?: return
                     if (read.id in reads || reads.size >= 12) return
@@ -541,6 +568,7 @@ class GpuiActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        if(levelExport==null)games?.cancel()
         web?.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause())", null)
         web?.onPause()
         super.onPause()
@@ -563,6 +591,8 @@ class GpuiActivity : ComponentActivity() {
     }
 
     private fun destroyWebView() {
+        games?.cancel();games=null
+        levelExport?.second?.invoke(false);levelExport=null
         val view = web ?: return
         web = null
         gameFiles?.onReceiveValue(null)
@@ -639,6 +669,7 @@ internal fun gpuiGameFile(name: String?, size: Long): Boolean {
     return when (name.substringAfterLast('.').lowercase()) {
         "ch8" -> size in 2L..3584L
         "nes" -> size in 16400L..2097168L
+        "gb", "gbc" -> size in 32768L..8388608L && size.countOneBits() == 1
         "bluefin-level" -> size in 2L..4096L
         else -> false
     }

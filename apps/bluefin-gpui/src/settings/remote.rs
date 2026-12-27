@@ -1,5 +1,7 @@
 //! Keep browser permissions, SDP and video in the browser. Connect authenticates
 //! one peer and carries a single offer/answer exchange plus liveness frames.
+mod gateway;
+
 use bluefin_universal::connect::screen_link;
 use futures_util::future::{AbortHandle, Abortable};
 use js_sys::Function;
@@ -10,19 +12,40 @@ extern "C" {
     #[wasm_bindgen(js_name = remoteAvailable)]
     pub fn available() -> bool;
     #[wasm_bindgen(catch, js_name = openRemote)]
-    fn open_remote(start: &Function, hosted: bool) -> Result<bool, JsValue>;
+    fn open_remote(start: &Function, hosted: bool, review: &Function) -> Result<bool, JsValue>;
 }
 
 pub fn open() -> bool {
     thread_local! {
+        // The UI can present one reviewed gateway at a time. Closing, canceling,
+        // replacing a review and opening another panel invalidate prior consent.
+        static REVIEW: Closure<dyn FnMut(String, u32) -> JsValue> = {
+            let mut pending = gateway::Review::default();
+            Closure::new(move |input: String, ticket: u32| {
+                if ticket != 0 {
+                    JsValue::from_str(&pending.connect(ticket, &input).unwrap_or_default())
+                } else {
+                    let host = web_sys::window()
+                        .and_then(|w| w.location().hostname().ok())
+                        .unwrap_or_default();
+                    match pending.begin(&input, &host) {
+                        Some((id, origin)) => js_sys::Array::of2(&id.into(), &origin.into()).into(),
+                        None => JsValue::NULL,
+                    }
+                }
+            })
+        };
         static START: Closure<dyn Fn(String, Function) -> JsValue> = Closure::new(start);
     }
     START.with(|start| {
-        open_remote(
-            start.as_ref().unchecked_ref(),
-            !cfg!(feature = "static-site"),
-        )
-        .unwrap_or(false)
+        REVIEW.with(|review| {
+            open_remote(
+                start.as_ref().unchecked_ref(),
+                !cfg!(feature = "static-site"),
+                review.as_ref().unchecked_ref(),
+            )
+            .unwrap_or(false)
+        })
     })
 }
 

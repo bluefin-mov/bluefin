@@ -3,8 +3,16 @@
 use crate::mpv::{Decoder, Frame};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{sync::mpsc, time::Duration};
-use tokio::sync::{mpsc as queue, oneshot, watch};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    task::Poll,
+    time::Duration,
+};
+use tokio::sync::{mpsc as queue, oneshot};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, protocol::WebSocketConfig,
@@ -12,13 +20,12 @@ use tokio_tungstenite::tungstenite::{
 use url::Url;
 use zeroize::Zeroizing;
 mod mux;
+mod permissions;
+use permissions::{Gesture, Permissions, Queued};
 type Result<T> = std::result::Result<T, &'static str>;
 // Allow a brief codec/device warm-up. Never accumulate unbounded latency.
 const MEDIA_QUEUE: usize = 64;
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(12);
-// The decoder may take longer than an input gesture to drain a burst.
-// A stale tap must never be replayed once the video recovers.
-const INPUT_TIMEOUT: Duration = Duration::from_millis(100);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const NO_VIDEO: &str =
     "No desktop video. Check the host display and the Sunshine connection to the gateway.";
@@ -33,39 +40,109 @@ pub struct Session {
     result: mpsc::Receiver<Result<()>>,
     // Dropping the sender cancels the entire I/O task, including a pending sign-in.
     stop: Option<oneshot::Sender<()>>,
-    keys: queue::Sender<Action>,
-    displayed: watch::Sender<Option<Instant>>,
-}
-
-struct Action {
-    queued: Instant,
-    packets: Vec<Vec<u8>>,
-}
-
-impl Action {
-    fn new(packets: Vec<Vec<u8>>) -> Self {
-        Self {
-            queued: Instant::now(),
-            packets,
-        }
-    }
+    keys: queue::Sender<Queued>,
+    access: Arc<Access>,
 }
 
 struct Input {
-    keys: queue::Receiver<Action>,
-    displayed: watch::Receiver<Option<Instant>>,
-}
-// Check both when queueing and when writing. Video may freeze or recover
-// while an action waits for the network.
-fn interactive(displayed: Option<Instant>) -> bool {
-    displayed.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    keys: queue::Receiver<Queued>,
+    access: Arc<Access>,
 }
 
-fn video_deadline(displayed: Option<Instant>) -> Result<Instant> {
-    displayed
-        .map(|last| last + VIDEO_TIMEOUT)
-        .filter(|deadline| *deadline > Instant::now())
-        .ok_or(NO_VIDEO)
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.access.revoke();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.access.revoke();
+        self.stop.take();
+    }
+}
+
+struct Access {
+    origin: Instant,
+    state: Mutex<Permissions>,
+}
+
+impl Access {
+    fn new() -> Result<Arc<Self>> {
+        // Never recycle a generation, even if two connections have the same origin.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let session = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| LOST)?;
+        Ok(Arc::new(Self {
+            origin: Instant::now(),
+            state: Mutex::new(Permissions::new(session)),
+        }))
+    }
+
+    fn check<T>(&self, f: impl FnOnce(&mut Permissions, u64) -> Option<T>) -> Option<T> {
+        let mut state = self.state.lock().ok()?;
+        let now = Instant::now()
+            .checked_duration_since(self.origin)?
+            .as_nanos()
+            .try_into()
+            .ok()?;
+        f(&mut state, now)
+    }
+
+    fn revoke(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.revoke();
+        }
+    }
+
+    fn video_deadline(&self) -> Result<Instant> {
+        self.check(|state, _| state.last_display())
+            .and_then(|last| self.origin.checked_add(Duration::from_nanos(last)))
+            .and_then(|last| last.checked_add(VIDEO_TIMEOUT))
+            .filter(|deadline| *deadline > Instant::now())
+            .ok_or(NO_VIDEO)
+    }
+
+    async fn send(
+        &self,
+        ws: &mut (impl futures_util::Sink<Message> + Unpin),
+        queued: Queued,
+    ) -> Result<()> {
+        let Some(permit) = self.check(|state, now| state.write(queued, now)) else {
+            return Ok(());
+        };
+        let deadline = self
+            .origin
+            .checked_add(Duration::from_nanos(permit.deadline()))
+            .ok_or(LOST)?;
+        let packets = match *permit.gesture() {
+            Gesture::Key { vk, modifiers } => tap(vk, modifiers),
+            Gesture::Click { x, y } => click(x, y),
+        };
+        let mut sending = std::pin::pin!(async {
+            for packet in packets {
+                ws.feed(Message::Binary(packet.into()))
+                    .await
+                    .map_err(|_| LOST)?;
+            }
+            ws.flush().await.map_err(|_| LOST)
+        });
+        // Serialize each synchronous sink poll with revocation. Never hold the
+        // lock across a wait. If a partial gesture expires, close the socket so
+        // a later flush cannot replay the remaining packets.
+        let guarded = std::future::poll_fn(|cx| {
+            self.check(|state, now| {
+                state
+                    .may_flush(&permit, now)
+                    .then(|| sending.as_mut().poll(cx))
+            })
+            .unwrap_or(Poll::Ready(Err(LOST)))
+        });
+        tokio::time::timeout_at(deadline, guarded)
+            .await
+            .map_err(|_| LOST)?
+    }
 }
 
 pub struct Target {
@@ -130,10 +207,10 @@ impl Session {
         let (media, rx) = mpsc::sync_channel(MEDIA_QUEUE);
         let (stop, cancel) = oneshot::channel();
         let (keys, actions) = queue::channel(24);
-        let (displayed, progress) = watch::channel(None);
+        let access = Access::new()?;
         let input = Input {
             keys: actions,
-            displayed: progress,
+            access: access.clone(),
         };
         let (done, result) = mpsc::sync_channel(1);
         let (ready, prepared) = mpsc::sync_channel(1);
@@ -182,7 +259,7 @@ impl Session {
             result,
             stop: Some(stop),
             keys,
-            displayed,
+            access,
         })
     }
     pub fn host(&self) -> &str {
@@ -194,21 +271,22 @@ impl Session {
             return Err(LOST);
         }
         let next = if focused {
-            self.next_frame()
+            self.next_frame().and_then(|frame| {
+                if let Some(frame) = &frame {
+                    self.access
+                        .check(|state, now| state.present(now, frame.size, frame.rgba.len()))
+                        .ok_or(NO_VIDEO)?;
+                }
+                Ok(frame)
+            })
         } else {
             Err("Disconnected when the Bluefin window lost focus.")
         };
-        match &next {
-            Ok(Some(_)) => {
-                self.displayed.send_replace(Some(Instant::now()));
-            }
-            Ok(None) => {}
-            Err(_) => {
-                self.displayed.send_replace(None);
-                self.stop.take();
-                self.prepared.take();
-                self.decoder.take();
-            }
+        if next.is_err() {
+            self.access.revoke();
+            self.stop.take();
+            self.prepared.take();
+            self.decoder.take();
         }
         next
     }
@@ -230,15 +308,16 @@ impl Session {
         }
         Ok(decoder.frame())
     }
-    pub fn key(&self, vk: u8, modifiers: u8) {
-        if interactive(*self.displayed.borrow()) {
-            let _ = self.keys.try_send(Action::new(tap(vk, modifiers)));
+    fn queue(&self, gesture: Gesture) {
+        if let Some(queued) = self.access.check(|state, now| state.queue(gesture, now)) {
+            let _ = self.keys.try_send(queued);
         }
     }
+    pub fn key(&self, vk: u8, modifiers: u8) {
+        self.queue(Gesture::Key { vk, modifiers });
+    }
     pub fn click(&self, x: u16, y: u16) {
-        if x < 1280 && y < 720 && interactive(*self.displayed.borrow()) {
-            let _ = self.keys.try_send(Action::new(click(x, y)));
-        }
+        self.queue(Gesture::Click { x, y });
     }
 }
 
@@ -325,22 +404,12 @@ async fn receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
                 // Only a decoded frame consumed by the viewer extends the
                 // deadline. Check the latest timestamp once per interval.
-                deadline = video_deadline(*input.displayed.borrow())?;
+                deadline = input.access.video_deadline()?;
                 continue;
             }
             keys = input.keys.recv() => {
                 let Some(keys) = keys else { return Ok(()) };
-                if started.is_some()
-                    && keys.queued.elapsed() < INPUT_TIMEOUT
-                    && interactive(*input.displayed.borrow())
-                {
-                    tokio::time::timeout(WRITE_TIMEOUT, async {
-                        for key in keys.packets {
-                            ws.feed(Message::Binary(key.into())).await?;
-                        }
-                        ws.flush().await
-                    }).await.map_err(|_| LOST)?.map_err(|_| LOST)?;
-                }
+                input.access.send(&mut ws, keys).await?;
                 continue;
             }
             packet = ws.next() => packet.ok_or(LOST)?.map_err(|_| LOST)?,
@@ -374,6 +443,12 @@ async fn receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     return Err(LOST);
                 }
                 if let Some(packet) = mux.packet(&data)? {
+                    if data[0] == 1 {
+                        input
+                            .access
+                            .check(|state, now| state.video(now).then_some(()))
+                            .ok_or(LOST)?;
+                    }
                     let first = started.get_or_insert_with(|| {
                         let now = Instant::now();
                         deadline = now + VIDEO_TIMEOUT;
@@ -468,7 +543,7 @@ mod tests {
         let (_done, result) = mpsc::sync_channel(1);
         let (stop, mut cancel) = oneshot::channel();
         let (keys, mut input) = queue::channel(4);
-        let (displayed, progress) = watch::channel(None);
+        let access = Access::new().unwrap();
         let mut session = Session {
             host: String::new(),
             decoder: None,
@@ -476,28 +551,100 @@ mod tests {
             result,
             stop: Some(stop),
             keys,
-            displayed,
+            access,
         };
-        assert_eq!(video_deadline(*progress.borrow()), Err(NO_VIDEO));
+        assert_eq!(session.access.video_deadline(), Err(NO_VIDEO));
         session.key(13, 0);
-        session
-            .displayed
-            .send_replace(Some(Instant::now() - VIDEO_TIMEOUT));
-        assert_eq!(video_deadline(*progress.borrow()), Err(NO_VIDEO));
         session.click(10, 10);
         assert!(input.try_recv().is_err());
 
-        let now = Instant::now();
-        session.displayed.send_replace(Some(now));
-        assert_eq!(video_deadline(*progress.borrow()), Ok(now + VIDEO_TIMEOUT));
+        display(&session.access);
+        assert!(session.access.video_deadline().is_ok());
+        session.key(27, 0);
+        session.key(13, 8);
+        session.click(1280, 0);
+        session.click(0, 720);
+        assert!(input.try_recv().is_err());
         session.key(13, 0);
-        assert_eq!(input.try_recv().unwrap().packets, tap(13, 0));
+        let queued = input.try_recv().unwrap();
         assert!(session.poll(false).is_err());
         assert_eq!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-        assert!(progress.borrow().is_none());
+        assert_eq!(session.access.video_deadline(), Err(NO_VIDEO));
+        assert!(
+            session
+                .access
+                .check(|state, now| state.write(queued, now))
+                .is_none()
+        );
         assert!(session.poll(true).is_err());
         session.click(10, 10);
         assert!(input.try_recv().is_err());
+    }
+
+    fn display(access: &Access) {
+        access
+            .check(|state, now| {
+                assert!(state.video(now));
+                state.present(now, [1280, 720], 1280 * 720 * 4)
+            })
+            .unwrap();
+    }
+
+    fn enter() -> Gesture {
+        Gesture::Key {
+            vk: 13,
+            modifiers: 0,
+        }
+    }
+
+    #[test]
+    fn frozen_picture_cannot_grant_or_renew_input_after_recovery() {
+        let mut state = Permissions::new(1);
+        let present = |s: &mut Permissions, now| s.present(now, [1280, 720], 1280 * 720 * 4);
+        assert!(present(&mut state, 0).is_none());
+        assert!(state.video(0));
+        assert!(state.present(0, [1280, 720], 1).is_none());
+        assert!(state.queue(enter(), 0).is_none());
+        present(&mut state, 0).unwrap();
+        let queued = state.queue(enter(), 999_999_999).unwrap();
+        assert!(state.queue(enter(), 1_000_000_000).is_none());
+        assert!(present(&mut state, 1_000_000_000).is_none());
+        assert!(state.video(1_000_000_000));
+        present(&mut state, 1_000_000_000).unwrap();
+        assert!(state.write(queued, 1_000_000_000).is_none());
+        let next = state.queue(enter(), 1_000_000_000).unwrap();
+        assert!(state.write(next, 1_100_000_000).is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pending_socket_write_cannot_resume_after_revocation_or_expiry() {
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+        for revoke in [true, false] {
+            // A one-byte pipe forces a partial flush, even for a single tap.
+            let (a, _b) = tokio::io::duplex(1);
+            let mut ws = WebSocketStream::from_raw_socket(a, Role::Client, None).await;
+            let access = Access::new().unwrap();
+            display(&access);
+            let queued = access
+                .check(|state, now| state.queue(enter(), now))
+                .unwrap();
+            let mut pending = std::pin::pin!(access.send(&mut ws, queued));
+            assert!(futures_util::poll!(pending.as_mut()).is_pending());
+            if revoke {
+                access.revoke();
+                assert_eq!(
+                    futures_util::poll!(pending.as_mut()),
+                    Poll::Ready(Err(LOST))
+                );
+            } else {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(1), pending)
+                        .await
+                        .unwrap(),
+                    Err(LOST)
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -510,10 +657,10 @@ mod tests {
             Target::parse("https://desk.example.org/stream.html?hostId=3&appId=42").unwrap();
         let (media, packets) = mpsc::sync_channel(2);
         let (keys, actions) = queue::channel(2);
-        let (displayed, progress) = watch::channel(None);
+        let access = Access::new().unwrap();
         let input = Input {
             keys: actions,
-            displayed: progress,
+            access: access.clone(),
         };
         let task = tokio::spawn(receive(client, target, media, input));
         let request = gateway.next().await.unwrap().unwrap().into_text().unwrap();
@@ -540,7 +687,17 @@ mod tests {
             gateway.next().await.unwrap().unwrap(),
             Message::Pong(_)
         ));
-        keys.send(Action::new(tap(13, 0))).await.unwrap();
+        assert!(
+            access
+                .check(|state, now| state.present(now, [1280, 720], 1280 * 720 * 4))
+                .is_none()
+        );
+        // A valid action from a previous connection cannot authorize this one.
+        let old = Access::new().unwrap();
+        display(&old);
+        keys.send(old.check(|state, now| state.queue(enter(), now)).unwrap())
+            .await
+            .unwrap();
         // Wait for the receiver to consume the tap before sending video.
         drop(keys.reserve_many(2).await.unwrap());
         gateway
@@ -575,30 +732,26 @@ mod tests {
                 .starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
         );
         assert!(packets.try_recv().unwrap().ends_with(&[0xf8, 0xff, 0xfe]));
-        // A queued IDR alone is insufficient. Reject input until a frame
-        // reaches the viewer, and again while it is stale.
-        for last in [None, Some(Instant::now() - Duration::from_secs(2))] {
-            displayed.send_replace(last);
-            keys.send(Action::new(tap(13, 0))).await.unwrap();
-            drop(keys.reserve_many(2).await.unwrap());
-            gateway
-                .send(Message::Ping(Default::default()))
-                .await
-                .unwrap();
-            assert!(matches!(
-                gateway.next().await.unwrap().unwrap(),
-                Message::Pong(_)
-            ));
-        }
-        displayed.send_replace(Some(Instant::now()));
-        // Even with fresh video, a tap held behind a decoder stall is stale.
-        keys.send(Action {
-            queued: Instant::now() - INPUT_TIMEOUT,
-            packets: tap(13, 0),
-        })
+        // A queued IDR alone is insufficient. A fresh frame from the
+        // current connection cannot authorize a different session's input.
+        assert!(
+            access
+                .check(|state, now| state.queue(enter(), now))
+                .is_none()
+        );
+        access
+            .check(|state, now| state.present(now, [1280, 720], 1280 * 720 * 4))
+            .unwrap();
+        keys.send(old.check(|state, now| state.queue(enter(), now)).unwrap())
+            .await
+            .unwrap();
+        keys.send(
+            access
+                .check(|state, now| state.queue(Gesture::Click { x: 150, y: 260 }, now))
+                .unwrap(),
+        )
         .await
         .unwrap();
-        keys.send(Action::new(click(150, 260))).await.unwrap();
         for expected in click(150, 260) {
             assert_eq!(
                 gateway.next().await.unwrap().unwrap().into_data().as_ref(),
@@ -611,6 +764,11 @@ mod tests {
             .await
             .unwrap();
         assert!(task.await.unwrap().is_err());
+        assert!(
+            access
+                .check(|state, now| state.queue(enter(), now))
+                .is_none()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
