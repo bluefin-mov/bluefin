@@ -98,7 +98,13 @@ class RemoteActivity : ComponentActivity() {
                 }
                 dialog = AlertDialog.Builder(this@RemoteActivity)
                     .setTitle("Connect to this computer?")
-                    .setMessage("${review.url.rawAuthority}\n${review.mapping}\n\nVerify the address and mapping before entering credentials. This site can receive your keyboard and pointer input.")
+                    .setMessage(
+                        if (review.publicViewer) {
+                            "bluefin.mov\nBluefin screen viewer\n\nView only. When you request a code, Bluefin checks two Connect relays at iroh.link. They can see your network address. Only share your code with a computer you trust."
+                        } else {
+                            "${review.url.rawAuthority}\n${review.mapping}\n\nVerify the address and mapping before entering credentials. This site can receive your keyboard and pointer input."
+                        }
+                    )
                     .setNegativeButton("Cancel") { _, _ -> session.cancel(review) }
                     .setPositiveButton("Connect") { _, _ ->
                         val viewer = Viewer(review)
@@ -175,7 +181,7 @@ class RemoteActivity : ComponentActivity() {
                     !request.isForMainFrame || !session.allowsRequest(review, request.url.toString(), true)
 
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                    if (session.allowsRequest(review, request.url.toString(), request.isForMainFrame)) return null
+                    if (session.allowsRequest(review, request.url.toString(), request.isForMainFrame, request.method)) return null
                     return WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(), null)
                 }
 

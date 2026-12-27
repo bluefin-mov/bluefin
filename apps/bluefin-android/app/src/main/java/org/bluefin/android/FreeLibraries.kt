@@ -63,12 +63,18 @@ private fun libraryActions(value: JSONObject, external: Boolean = false): Set<St
         require(it.isNotEmpty() && freeLibraryActions.containsAll(it)) { "Invalid free library actions" }
     }
 
+@ConsistentCopyVisibility
 data class FreeLibrarySource private constructor(
     val id: String, val title: String, val description: String, val mediaTypes: List<String>,
     val defaultEnabled: Boolean, val requiresAccount: Boolean, val eligible: Boolean, val eligibilityKind: String,
     val allowedCountries: List<String>, val eligibilityReason: String?,
     val permittedActions: Set<String>, val supportsSearch: Boolean
 ) {
+    internal fun withExternalCountryEligibility(country: String): FreeLibrarySource {
+        require(isExternalSourceId(id)) { "Expected a personal external source" }
+        require(country == "unselected" || country.matches(Regex("[A-Z]{2}"))) { "Invalid content country" }
+        return copy(eligible = allowedCountries.isEmpty() || country in allowedCountries)
+    }
     companion object {
         fun parse(value: JSONObject, external: Boolean = false): FreeLibrarySource {
             val id = libraryText(value, "id", 40)
@@ -94,6 +100,7 @@ data class FreeLibrarySource private constructor(
         }
     }
 }
+@ConsistentCopyVisibility
 data class FreeLibraryArtwork private constructor(
     val url: String, val creator: String, val licenseName: String, val licenseUrl: String,
     val attribution: String, val sourceUrl: String
@@ -108,6 +115,7 @@ data class FreeLibraryArtwork private constructor(
         }
     }
 }
+@ConsistentCopyVisibility
 data class FreeLibraryItem private constructor(
     val sourceId: String, val id: String, val title: String, val kind: String, val creator: String,
     val description: String, val durationSeconds: Double?, val artwork: FreeLibraryArtwork?,
@@ -187,6 +195,7 @@ data class FreeLibraryPlayback(val item: FreeLibraryItem, val access: FreeLibrar
     val audio get() = item.kind in setOf("audio", "audiobook")
     val key get() = item.key + "/" + access.revision + "/" + access.country + "/" + occurrence
 }
+@ConsistentCopyVisibility
 data class FreeLibraryPlan private constructor(val item: FreeLibraryItem, val streamUrl: String, val mimeType: String?) {
     companion object {
         fun parse(value: JSONObject, selected: FreeLibraryItem, access: FreeLibraryAccess, action: String): FreeLibraryPlan {
@@ -338,7 +347,7 @@ suspend fun CoreClient.freeLibrarySources(access: FreeLibraryAccess, current: ()
     val result = freeLibraryCall("freeLibrarySources", JSONObject().put("country", access.country))
     checkFreeLibraryCurrent(current)
     return FreeLibrarySource.catalog(result) + access.customSources.values.map { record ->
-        record.source.copy(eligible = record.source.allowedCountries.isEmpty() || access.country in record.source.allowedCountries)
+        record.source.withExternalCountryEligibility(access.country)
     }
 }
 suspend fun CoreClient.freeLibraryBrowse(source: String, access: FreeLibraryAccess, cursor: String? = null,

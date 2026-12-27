@@ -24,6 +24,32 @@ class RemoteSessionTest {
         }
     }
 
+    @Test fun relayChecksBelongOnlyToTheActivePublicViewer() {
+        val publicPage = "https://bluefin.mov/remote.html"
+        val pings = listOf("https://use1-1.relay.n0.iroh.link/ping", "https://usw1-1.relay.n0.iroh.link/ping")
+        val session = RemoteSession().apply { resume() }
+        for (page in listOf(publicPage, publicPage, viewerLink, link, publicPage.replace(".mov", ".mov.example.org"),
+                publicPage.replace(".mov", ".mov:8443"), link.replace("desk.example.org", "bluefin.mov"))) {
+            val review = session.review(page)!!
+            assertFalse(session.allowsRequest(review, pings.first(), false))
+            assertTrue(session.approve(review, page, Viewer(), false))
+            session.cookiesCleared(review)
+            assertFalse(session.allowsRequest(review, pings.first(), false))
+            session.focusGained()
+            for (ping in pings) {
+                assertEquals(page == publicPage, session.allowsRequest(review, ping, false, "GET"))
+                assertFalse(session.allowsRequest(review, ping, true))
+                assertFalse(session.allowsRequest(review, ping, false, "POST"))
+                for (other in listOf("$ping?device=1", "$ping/", "$ping#frag",
+                        ping.replace("/ping", "/"), ping.replace(".link/", ".link.example.org/"))) {
+                    assertFalse(session.allowsRequest(review, other, false))
+                }
+            }
+            assertTrue(session.fail(review))
+            assertFalse(session.allowsRequest(review, pings.first(), false))
+        }
+    }
+
     @Test fun exactReviewMustStillBeCurrentAtConsent() {
         val session = RemoteSession()
         val viewer = Viewer()

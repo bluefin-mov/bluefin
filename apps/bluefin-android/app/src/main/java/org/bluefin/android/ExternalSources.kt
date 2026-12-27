@@ -39,6 +39,7 @@ internal fun externalSourceMime(value: String): Boolean {
         "application/pdf", "application/epub+zip", "image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml", "application/ogg")
 }
 
+@ConsistentCopyVisibility
 data class ExternalSourceDescriptor private constructor(val kind: String, val url: String, val title: String?) {
     fun json() = JSONObject().put("kind", kind).put("url", url).apply { title?.let { put("title", it) } }
     companion object {
@@ -60,6 +61,7 @@ data class ExternalSourceDescriptor private constructor(val kind: String, val ur
     }
 }
 
+@ConsistentCopyVisibility
 data class ExternalSourceRecord private constructor(val descriptor: ExternalSourceDescriptor, val source: FreeLibrarySource) {
     fun json(): JSONObject {
         val value = JSONObject().put("id", source.id).put("title", source.title).put("description", source.description)

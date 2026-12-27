@@ -45,6 +45,21 @@ class ExternalSourcesTest {
     private fun page(item: JSONObject = row()) = JSONObject().put("schema", 1).put("sourceId", sourceId)
         .put("items", JSONArray().put(item)).put("nextCursor", JSONObject.NULL)
 
+    @Test fun externalCountryEligibilityPreservesValidatedSourceFields() {
+        val value = record().json().getJSONObject("source")
+        value.getJSONObject("eligibility").put("allowedCountries", JSONArray(listOf("US")))
+        val source = FreeLibrarySource.parse(value, external = true)
+        val allowed = source.withExternalCountryEligibility("US")
+        val denied = source.withExternalCountryEligibility("GB")
+        assertTrue(allowed.eligible)
+        assertFalse(denied.eligible)
+        assertFalse(source.withExternalCountryEligibility("unselected").eligible)
+        assertEquals(source, allowed)
+        assertEquals(source, denied.withExternalCountryEligibility("US"))
+        assertThrows(IllegalArgumentException::class.java) { source.withExternalCountryEligibility("us") }
+        assertThrows(IllegalArgumentException::class.java) { source.withExternalCountryEligibility("US,GB") }
+    }
+
     @Test fun explicitDescriptorsPersistWithoutAccountFieldsOrChangingPublisherEligibility() {
         val value = record()
         val restored = ExternalSourceRecord.saved(JSONArray().put(value.json()).toString())

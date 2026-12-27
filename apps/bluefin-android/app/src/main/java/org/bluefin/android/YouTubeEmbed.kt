@@ -7,6 +7,7 @@ import java.net.URLEncoder
 import java.util.UUID
 
 /** Validated output of the pure shared Rust selector. This is not playback admission. */
+@ConsistentCopyVisibility
 internal data class YouTubePublicSelection private constructor(val kind: String, val id: String,
     val startSeconds: Int, val watchUrl: String) {
     val label get() = if (kind == "playlist") "YouTube playlist" else "YouTube video"

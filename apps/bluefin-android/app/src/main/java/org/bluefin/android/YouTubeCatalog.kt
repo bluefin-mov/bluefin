@@ -5,6 +5,7 @@ import org.json.JSONObject
 import java.net.URLEncoder
 
 /** Only the pure shared Rust operation constructs this canonical source. */
+@ConsistentCopyVisibility
 internal data class YouTubeCatalogSource private constructor(val kind: String, val id: String, val watchUrl: String) {
     val label get() = if (kind == "playlist") "YouTube playlist" else "YouTube channel"
     companion object {
@@ -40,6 +41,7 @@ internal data class YouTubeCatalogSource private constructor(val kind: String, v
 internal fun youtubeCatalogCursor(value: String) = value.matches(Regex("[a-f0-9]{32}"))
 
 internal data class YouTubeCatalogRow(val title: String, val selection: YouTubePublicSelection, val eligibility: YouTubeEligibility)
+@ConsistentCopyVisibility
 internal data class YouTubeCatalogPage private constructor(val source: YouTubeCatalogSource, val availability: String,
     val items: List<YouTubeCatalogRow>, val nextCursor: String?) {
     val message get() = when (availability) {

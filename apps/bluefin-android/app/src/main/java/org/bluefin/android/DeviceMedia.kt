@@ -28,6 +28,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 
+@ConsistentCopyVisibility
 internal data class PickedDeviceMedia private constructor(val uri: String, val title: String, val mimeType: String,
     val occurrence: String = java.util.UUID.randomUUID().toString()) {
     companion object {
