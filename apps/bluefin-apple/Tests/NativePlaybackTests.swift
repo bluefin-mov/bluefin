@@ -479,10 +479,12 @@ import CryptoKit
             try await waitForPlayback(playback) { playback.isPlaying && playback.positionSeconds > 0.1 }
             XCTAssertEqual(store.musicQueue.map(\.Id), ["audio"])
             store.musicExpanded = false
+            #if os(iOS)
             let dock = UIHostingController(rootView: NativeMusicDock(bottom: 84, height: .constant(0)).environmentObject(store))
             let fitted = dock.sizeThatFits(in: CGSize(width: 320, height: 640))
             XCTAssertGreaterThan(fitted.height, 84 + 44)
             XCTAssertLessThanOrEqual(fitted.width, 320.5)
+            #endif
             XCTAssertTrue(store.playback === playback)
             playback.toggle()
             try await waitForPlayback(playback) { !playback.isPlaying && playback.player.rate == 0 }
