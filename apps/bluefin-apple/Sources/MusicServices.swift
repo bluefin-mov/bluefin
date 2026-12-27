@@ -279,6 +279,35 @@ enum AppleMusicTransferAPI {
     }
 }
 
+struct MusicLibraryTransferReview {
+    struct Row: Identifiable {
+        let id: Int
+        let track: MusicServiceTrack
+        let match: MusicAssistantReview.Match
+    }
+    let source: SpotifySourceSnapshot
+    let rows: [Row]
+    var ids: [String] { rows.compactMap { $0.match.kind == .matched ? $0.match.id : nil } }
+    var complete: Bool {
+        !rows.isEmpty && rows.count <= 200 && rows.count == source.tracks.count &&
+        rows.enumerated().allSatisfy { $0.offset == $0.element.id && $0.element.track == source.tracks[$0.offset] &&
+            $0.element.match.kind == .matched && $0.element.match.id.flatMap(NativeRoomID.parse) != nil }
+    }
+    func confirms(_ next: SpotifySourceSnapshot) -> Bool {
+        complete && source.accountID == next.accountID && source.playlist == next.playlist &&
+        source.revision == next.revision && source.tracks == next.tracks
+    }
+}
+
+struct MusicLibraryTransferScope {
+    let account: UUID
+    private let session: AccountSession
+    init(account: UUID, session: AccountSession) { self.account = account; self.session = session }
+    func accepts(account: UUID, session: AccountSession?) -> Bool {
+        self.account == account && session == self.session
+    }
+}
+
 @MainActor final class MusicServicesModel: ObservableObject {
     static let shared = MusicServicesModel()
     let spotify = SpotifyLibraryConnection()
@@ -289,6 +318,9 @@ enum AppleMusicTransferAPI {
     @Published private(set) var progress = ""
     @Published private(set) var problem: String?
     @Published private(set) var completion: String?
+    @Published private(set) var libraryReview: MusicLibraryTransferReview?
+    @Published var libraryPlaylistName = ""
+    private var libraryScope: MusicLibraryTransferScope?
     @Published private(set) var previewName: String?
     @Published private(set) var previewProvider = "spotify"
     @Published var destinationName = ""
@@ -374,6 +406,7 @@ enum AppleMusicTransferAPI {
         appleSubscription?.cancel(); appleSubscription = nil; destinationScope = nil
         namespace = nil; accountEpoch = nil; store = nil; records = []; rows = []; snapshot = nil; existingRecordID = nil
         busy = false; reviewComplete = false; progress = ""; problem = nil; completion = nil; previewName = nil; destinationName = ""; keepAdditions = false
+        libraryReview = nil; libraryScope = nil; libraryPlaylistName = ""
         lastAutomaticCheck = .distantPast; automaticChecks = [:]
     }
 
@@ -385,6 +418,10 @@ enum AppleMusicTransferAPI {
         do { try spotify.disconnect() } catch { failure = error }
         records = retainedFiles
         do { try persist() } catch { failure = failure ?? error }
+        if let namespace {
+            do { try MusicServicesVault.remove(namespace: namespace, item: "spotify-library-saves") }
+            catch { failure = failure ?? error }
+        }
         problem = failure?.localizedDescription
     }
 
@@ -405,7 +442,134 @@ enum AppleMusicTransferAPI {
         generation = UUID()
         busy = false; reviewComplete = false; progress = ""
         rows = []; snapshot = nil; existingRecordID = nil; previewName = nil; destinationScope = nil
+        libraryReview = nil; libraryScope = nil; libraryPlaylistName = ""
         // Pending effect records stay held. Cancellation is never treated as a remote rollback.
+    }
+
+    var libraryAvailable: Bool { store?.signedIn == true && store?.preview == false && store?.signingOut == false }
+    var canSaveLibrary: Bool {
+        guard !busy, let review = libraryReview, review.complete, let store, let scope = libraryScope,
+              !store.preview, !store.signingOut, store.accountContext == accountEpoch else { return false }
+        return scope.accepts(account: store.accountContext, session: store.session) &&
+            spotify.connected && spotify.accountID == review.source.accountID &&
+            !libraryPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && libraryPlaylistName.utf8.count <= 300
+    }
+    private func checkLibrary(_ epoch: UUID, scope: MusicLibraryTransferScope) throws {
+        try Task.checkCancellation()
+        guard generation == epoch, namespace != nil, let store, !store.preview, !store.signingOut,
+              store.accountContext == accountEpoch, scope.accepts(account: store.accountContext, session: store.session),
+              spotify.connected else { throw CancellationError() }
+    }
+    private func libraryWork(_ operation: @escaping (UUID, MusicLibraryTransferScope, LibraryStore) async throws -> Void) {
+        guard !busy, previewName == nil, let store, let session = store.session, libraryAvailable,
+              namespace != nil, store.accountContext == accountEpoch else { return }
+        let scope = libraryScope ?? MusicLibraryTransferScope(account: store.accountContext, session: session)
+        let epoch = generation
+        destinationScope = nil
+        busy = true; problem = nil; completion = nil
+        work = Task { [weak self] in
+            guard let self else { return }
+            defer { if self.generation == epoch { self.busy = false; self.progress = ""; self.work = nil } }
+            do { try self.checkLibrary(epoch, scope: scope); try await operation(epoch, scope, store) }
+            catch is CancellationError { if self.generation == epoch { self.libraryReview = nil; self.libraryScope = nil } }
+            catch { if self.generation == epoch { self.problem = error.localizedDescription } }
+        }
+    }
+    private func libraryMatch(_ track: MusicServiceTrack, store: LibraryStore) async throws -> MusicAssistantReview.Match {
+        guard track.canMatch else { return .init(kind: .missing, id: nil) }
+        let recording = MusicAssistantRecording(id: track.id, title: track.title, artists: track.artists,
+            album: nil, version: nil, isrc: track.isrc, durationMs: track.durationMs.map(UInt64.init), explicit: track.explicit)
+        let metadata = try JSONSerialization.jsonObject(with: JSONEncoder().encode(recording))
+        return try await store.authenticated("musicServicesLibraryMatch", fields: ["track": metadata])
+    }
+    func prepareLibrary(_ playlist: SpotifyPlaylistReference) {
+        guard libraryReview == nil else { return }
+        libraryWork { epoch, scope, store in
+            self.progress = "Reading Spotify playlist"
+            let source = try await self.spotify.snapshot(playlist)
+            try self.checkLibrary(epoch, scope: scope)
+            guard !source.tracks.isEmpty, source.tracks.count <= 200 else {
+                throw MusicServicesFailure.message("Choose up to 200 songs for a single private Bluefin playlist. Nothing was saved.")
+            }
+            var rows: [MusicLibraryTransferReview.Row] = []
+            for (index, track) in source.tracks.enumerated() {
+                self.progress = "Matching \(index + 1) of \(source.tracks.count) in your library"
+                let match = try await self.libraryMatch(track, store: store)
+                try self.checkLibrary(epoch, scope: scope)
+                guard self.spotify.accountID == source.accountID else { throw CancellationError() }
+                rows.append(.init(id: index, track: track, match: match))
+            }
+            self.libraryScope = scope; self.libraryPlaylistName = source.playlist.title
+            self.libraryReview = .init(source: source, rows: rows)
+        }
+    }
+    func saveLibraryReview() {
+        guard canSaveLibrary, let review = libraryReview else { return }
+        let name = libraryPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        libraryWork { epoch, scope, store in
+            self.progress = "Verifying songs and playlist order"
+            let current = try await self.spotify.snapshot(review.source.playlist)
+            try self.checkLibrary(epoch, scope: scope)
+            guard review.confirms(current) else { self.libraryReview = nil; throw MusicServicesFailure.message("Spotify changed. Review the playlist again; nothing was saved.") }
+            // Revalidate every match before the one atomic playlist creation.
+            for row in review.rows {
+                let match = try await self.libraryMatch(row.track, store: store)
+                try self.checkLibrary(epoch, scope: scope)
+                guard match.kind == .matched, match.id == row.match.id else {
+                    self.libraryReview = nil; throw MusicServicesFailure.message("A library match changed. Review again; nothing was saved.")
+                }
+            }
+            func canonical(_ value: String) -> String { value.lowercased().replacingOccurrences(of: "-", with: "") }
+            var start = 0
+            while true {
+                let page = try await store.musicItems(type: "Playlist", start: start, query: name)
+                try self.checkLibrary(epoch, scope: scope)
+                guard let total = page.TotalRecordCount, total >= start + page.Items.count,
+                      !page.Items.isEmpty || start == total else { throw MusicServicesFailure.message("Playlist list is incomplete. Nothing was saved.") }
+                for item in page.Items where item.title.caseInsensitiveCompare(name) == .orderedSame {
+                    let members: ItemPage = try await store.authenticated("musicItems", fields: ["kind": "playlistItems", "playlistId": item.Id, "limit": 200])
+                    try self.checkLibrary(epoch, scope: scope)
+                    guard members.TotalRecordCount == review.ids.count, members.Items.map({ canonical($0.Id) }) == review.ids.map(canonical) else {
+                        throw MusicServicesFailure.message("A different playlist already uses this name. Choose another name to avoid a duplicate.")
+                    }
+                    self.libraryReview = nil; self.libraryScope = nil; self.completion = "This playlist is already in your Bluefin library."
+                    return
+                }
+                start += page.Items.count
+                if start == total { break }
+                guard start <= 6_000 else { throw MusicServicesFailure.message("Too many playlist results to verify. Choose a more specific name.") }
+            }
+            guard let namespace = self.namespace, self.spotify.accountID == review.source.accountID else { throw CancellationError() }
+            let fingerprint = SHA256.hash(data: Data(([review.source.accountID, review.source.playlist.id, name] + review.ids).joined(separator: "\u{0}").utf8)).map { String(format: "%02x", $0) }.joined()
+            var pending = try MusicServicesVault.load([String].self, namespace: namespace, item: "spotify-library-saves") ?? []
+            guard !pending.contains(fingerprint), pending.count < 32 else {
+                throw MusicServicesFailure.message("An earlier save needs verification. Check your Bluefin playlists before trying again.")
+            }
+            pending.append(fingerprint)
+            try MusicServicesVault.save(pending, namespace: namespace, item: "spotify-library-saves")
+            try self.checkLibrary(epoch, scope: scope)
+            self.progress = "Saving private Bluefin playlist"
+            struct Created: Decodable, Sendable { let Id: String }
+            do {
+                let created: Created = try await store.authenticated("createPlaylist", fields: ["name": name, "itemIds": review.ids])
+                try self.checkLibrary(epoch, scope: scope)
+                guard NativeRoomID.parse(created.Id) != nil, self.spotify.accountID == review.source.accountID else { throw CancellationError() }
+                let saved: ItemPage = try await store.authenticated("musicItems", fields: ["kind": "playlistItems", "playlistId": created.Id, "limit": 200])
+                try self.checkLibrary(epoch, scope: scope)
+                guard self.spotify.accountID == review.source.accountID,
+                      saved.TotalRecordCount == review.ids.count,
+                      saved.Items.map({ canonical($0.Id) }) == review.ids.map(canonical) else {
+                    throw MusicServicesFailure.message("The saved playlist is incomplete")
+                }
+            } catch {
+                if self.generation == epoch { self.libraryReview = nil }
+                throw MusicServicesFailure.message("The save could not be confirmed. Check your Bluefin playlists; automatic retries are paused.")
+            }
+            pending.removeAll { $0 == fingerprint }
+            try MusicServicesVault.save(pending, namespace: namespace, item: "spotify-library-saves")
+            self.libraryReview = nil; self.libraryScope = nil
+            self.completion = "Saved \(review.ids.count) songs in a private Bluefin playlist."
+        }
     }
 
     func connectApple() {
@@ -661,7 +825,7 @@ enum AppleMusicTransferAPI {
     }
 
     func foregroundRefresh() {
-        guard !busy, previewName == nil, spotify.connected, appleConnected,
+        guard !busy, previewName == nil, libraryReview == nil, spotify.connected, appleConnected,
               Date().timeIntervalSince(lastAutomaticCheck) >= 60,
               let record = records.first(where: {
                   $0.keepAdditions && $0.pending == nil && $0.spotifyAccountID == spotify.accountID &&
@@ -681,7 +845,7 @@ enum AppleMusicTransferAPI {
     }
 
     private func start(preservingDestination: Bool = false, _ operation: @escaping (UUID) async throws -> Void) {
-        guard !busy, namespace != nil, let store, store.accountContext == accountEpoch,
+        guard !busy, libraryReview == nil, namespace != nil, let store, store.accountContext == accountEpoch,
               !store.preview, !store.signingOut else { return }
         if preservingDestination {
             guard destinationIsCurrent else {

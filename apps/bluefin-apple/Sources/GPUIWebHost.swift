@@ -92,25 +92,26 @@ struct GPUIHost: View {
         // Keep the library and dock under the same presentation owner. A
         // separate sheet here blocks the root Now Playing and device covers.
         .accessibilityHidden(showingMusic)
+        #if DEBUG && targetEnvironment(simulator)
+        .onAppear {
+            if store.preview && ProcessInfo.processInfo.arguments.contains("--bluefin-ui-open-music") {
+                showingMusic = true
+            }
+        }
+        #endif
         .overlay {
             if showingMusic {
-                BluefinNavigation {
-                    MusicHubView(openSettings: { showingSettings = true }, startInLibrary: true,
-                                 startInServices: startAtMusicServices, bottomAccessoryHeight: CGFloat(dockHeight))
-                        .environment(\.bluefinConnect, { showingConnect = true })
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("Done") { showingMusic = false }
-                            }
-                        }
-                }
+                MusicHubView(openSettings: { showingSettings = true }, startInLibrary: true,
+                             startInServices: startAtMusicServices, bottomAccessoryHeight: CGFloat(dockHeight),
+                             closeLibrary: { showingMusic = false })
+                    .environment(\.bluefinConnect, { showingConnect = true })
                 .background(BluefinStyle.background.ignoresSafeArea())
                 .tint(BluefinStyle.accent)
             }
         }
         .overlay(alignment: .bottom) {
             if primary {
-                NativeMusicDock(bottom: showingMusic ? MusicHubView.tabBarHeight : dockBottom, height: $dockHeight)
+                NativeMusicDock(bottom: showingMusic ? MusicHubView.tabBarHeight + 6 : dockBottom, height: $dockHeight)
             }
         }
         .sheet(isPresented: $showingSettings) {

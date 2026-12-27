@@ -11,6 +11,39 @@ final class MusicServicesTests: XCTestCase {
         redirectURI: "https://music.example/spotify/return")
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testBluefinReviewRequiresEveryEntryAndPreservesRepeatedSongs() {
+        let track = MusicServiceTrack(id: "source-song", title: "Fixture", artists: ["Fixture artist"])
+        let playlist = SpotifyPlaylistReference(id: "fixture", title: "Owned playlist", count: 2, readable: true, snapshot: nil)
+        let source = SpotifySourceSnapshot(playlist: playlist, accountID: "source-account", tracks: [track, track], revision: "first")
+        let id = UUID().uuidString
+        let rows = (0..<2).map { MusicLibraryTransferReview.Row(id: $0, track: track, match: .init(kind: .matched, id: id)) }
+        let review = MusicLibraryTransferReview(source: source, rows: rows)
+        XCTAssertTrue(review.complete)
+        XCTAssertEqual(review.ids, [id, id], "Repeated occurrences must survive in source order")
+        XCTAssertTrue(review.confirms(source))
+        XCTAssertFalse(MusicLibraryTransferReview(source: source, rows: Array(rows.prefix(1))).complete)
+        XCTAssertFalse(MusicLibraryTransferReview(source: source, rows: [rows[0], .init(id: 1, track: track, match: .init(kind: .ambiguous, id: nil))]).complete)
+        XCTAssertFalse(MusicLibraryTransferReview(source: source, rows: [rows[0], .init(id: 1, track: track, match: .init(kind: .missing, id: nil))]).complete)
+        XCTAssertFalse(review.confirms(.init(playlist: playlist, accountID: "other-account", tracks: [track, track], revision: "first")))
+        XCTAssertFalse(review.confirms(.init(playlist: playlist, accountID: "source-account", tracks: [track, track], revision: "changed")))
+        XCTAssertFalse(review.confirms(.init(playlist: playlist, accountID: "source-account", tracks: [track], revision: "first")))
+    }
+
+    func testBluefinTransferScopeRejectsChangedAccountCredentialsAndServer() {
+        let epoch = UUID()
+        let session = AccountSession(server: "https://library.example", token: "fixture-token", userId: "fixture-user", username: "Fixture", deviceId: "fixture-device", allowHttp: false)
+        let scope = MusicLibraryTransferScope(account: epoch, session: session)
+        XCTAssertTrue(scope.accepts(account: epoch, session: session))
+        XCTAssertFalse(scope.accepts(account: UUID(), session: session))
+        XCTAssertFalse(scope.accepts(account: epoch, session: nil))
+        var replacement = session; replacement.server = "https://other.example"
+        XCTAssertFalse(scope.accepts(account: epoch, session: replacement))
+        replacement = session; replacement.userId = "other-user"
+        XCTAssertFalse(scope.accepts(account: epoch, session: replacement))
+        replacement = session; replacement.token = "replacement-token"
+        XCTAssertFalse(scope.accepts(account: epoch, session: replacement))
+    }
+
     func testTransferRequiresPlaylistOwnership() {
         let shared: [String: Any] = ["owner": ["id": "creator"], "collaborative": true]
         XCTAssertFalse(SpotifyPlaylistReference.owned(shared, by: "listener"))

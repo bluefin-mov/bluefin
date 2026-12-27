@@ -20,7 +20,10 @@ enum MusicDestination: String, CaseIterable, Identifiable {
 }
 
 struct MusicHubView: View {
-    static let tabBarHeight = 52
+    static var tabBarHeight: Int {
+        if #available(iOS 26, *) { return 78 }
+        return 60
+    }
     @Environment(\.bluefinConnect) private var connect
     @Environment(\.bluefinCategoryIsActive) private var active
     @EnvironmentObject private var store: LibraryStore
@@ -34,8 +37,10 @@ struct MusicHubView: View {
     var openSearch: (() -> Void)? = nil
     var openSettings: (() -> Void)? = nil
     var bottomAccessoryHeight: CGFloat
+    private let closeLibrary: (() -> Void)?
 
-    init(openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false, startInServices: Bool = false, bottomAccessoryHeight: CGFloat = 0) {
+    init(openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false, startInServices: Bool = false, bottomAccessoryHeight: CGFloat = 0, closeLibrary: (() -> Void)? = nil) {
+        self.closeLibrary = closeLibrary
         self.openSearch = openSearch
         self.openSettings = openSettings
         self.bottomAccessoryHeight = max(0, bottomAccessoryHeight)
@@ -44,6 +49,38 @@ struct MusicHubView: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        musicNavigation
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: bottomAccessoryHeight).allowsHitTesting(false)
+                    MusicSectionBar(selection: Binding(get: { destination }, set: select))
+                        .frame(height: CGFloat(Self.tabBarHeight))
+                        .accessibilityIdentifier("musicSource")
+                }
+            }
+        #else
+        musicContent
+        #endif
+    }
+
+    #if os(iOS)
+    // Keep tabs and the measured player inset outside pushed destinations.
+    // Selecting another tab starts at its root even from an album or playlist.
+    @ViewBuilder private var musicNavigation: some View {
+        if let closeLibrary {
+            BluefinNavigation {
+                musicContent.toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Done", action: closeLibrary)
+                    }
+                }
+            }.id(destination)
+        } else { musicContent }
+    }
+    #endif
+
+    private var musicContent: some View {
         pageContent
         .modifier(MusicSearchPull(enabled: !searching && !showingServices, reveal: { searching = true }))
         .safeAreaInset(edge: .top, spacing: 0) {
@@ -62,10 +99,7 @@ struct MusicHubView: View {
             .background(BluefinStyle.background)
             .focusSection()
             #else
-            VStack(spacing: 8) {
-                #if !os(iOS)
-                musicSectionPicker
-                #endif
+            Group {
                 #if os(iOS)
                 if searching {
                     HStack(spacing: 10) {
@@ -82,6 +116,8 @@ struct MusicHubView: View {
                     }
                     .onAppear { searchFocused = destination == .search }
                 }
+                #else
+                musicSectionPicker
                 #endif
             }
             .frame(maxWidth: 560)
@@ -92,18 +128,6 @@ struct MusicHubView: View {
             #endif
         }
         #if os(iOS)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 0) {
-                // The host overlays the actual player in this reserved space.
-                // Keep the native tabs at the bottom, beneath that player.
-                Color.clear.frame(height: bottomAccessoryHeight).allowsHitTesting(false)
-                MusicSectionBar(selection: Binding(get: { destination }, set: select))
-                    .frame(height: CGFloat(Self.tabBarHeight))
-                    .background(.regularMaterial)
-                    .overlay(alignment: .top) { Divider() }
-                    .accessibilityIdentifier("musicSource")
-            }
-        }
         .navigationTitle(showingServices ? "Music Services" : destination.rawValue)
         #elseif !os(tvOS)
         .navigationTitle("Music")

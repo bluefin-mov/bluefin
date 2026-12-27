@@ -9,10 +9,11 @@ enum UnifiedMusicSection: String, CaseIterable, Identifiable {
     var mediaType: String { switch self { case .songs: return "Audio"; case .albums: return "MusicAlbum"; case .artists: return "MusicArtist"; case .playlists: return "Playlist" } }
 }
 
+#if os(iOS)
 /// Library categories follow the native Music navigation, with every source in one place.
 struct UnifiedMusicLibraryHomeView: View {
     @EnvironmentObject private var store: LibraryStore
-    @State private var query = ""
+    @StateObject private var recent = MusicLibraryModel()
 
     private let categories: [(UnifiedMusicSection, String)] = [
         (.playlists, "music.note.list"), (.artists, "music.mic"),
@@ -24,44 +25,79 @@ struct UnifiedMusicLibraryHomeView: View {
             Section {
                 ForEach(categories, id: \.0.id) { category, symbol in
                     NavigationLink {
-                        UnifiedMusicLibraryView(query: $query, initialSection: category)
-                            .navigationTitle(category.rawValue)
+                        MusicCategoryView(section: category)
                     } label: {
                         Label(category.rawValue, systemImage: symbol)
-                            .font(.title3).padding(.vertical, 5)
+                            .font(.title3).padding(.vertical, 1)
                     }
                     .accessibilityIdentifier("musicLibrary_" + category.id)
                 }
                 if store.signedIn {
                     NavigationLink(destination: MusicCollection(title: "Favorite Songs", initialFavorites: true)) {
-                        Label("Favorite Songs", systemImage: "star").font(.title3).padding(.vertical, 5)
+                        Label("Favorite Songs", systemImage: "star").font(.title3).padding(.vertical, 1)
                     }
                     .accessibilityIdentifier("musicLibraryFavorites")
                     NavigationLink(destination: MusicCollection(title: "Recently Played", initialSort: .played)) {
-                        Label("Recently Played", systemImage: "clock").font(.title3).padding(.vertical, 5)
+                        Label("Recently Played", systemImage: "clock").font(.title3).padding(.vertical, 1)
                     }
                     .accessibilityIdentifier("musicLibraryRecentlyPlayed")
                     NavigationLink(destination: DownloadsView(offline: store.offline)) {
-                        Label("Downloaded", systemImage: "arrow.down.circle").font(.title3).padding(.vertical, 5)
+                        Label("Downloaded", systemImage: "arrow.down.circle").font(.title3).padding(.vertical, 1)
                     }
+                }
+            }
+            .listRowBackground(Color.clear)
+            if !recent.items.isEmpty {
+                Section {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 135, maximum: 225), spacing: 16)],
+                              alignment: .leading, spacing: 18) {
+                        ForEach(recent.items) { item in
+                            NavigationLink(destination: MusicCollection(title: item.title, parent: item)) {
+                                MusicShelfCard(item: item)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 14, trailing: 20))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                } header: {
+                    NavigationLink(destination: MusicCollection(title: "Recently Added", type: "MusicAlbum", initialSort: .added)) {
+                        HStack {
+                            Text("Recently Added").font(.title2.bold())
+                            Image(systemName: "chevron.right").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                        }.foregroundStyle(.primary)
+                    }.buttonStyle(.plain).textCase(nil)
                 }
             }
             Section {
                 NavigationLink(destination: MusicServicesView()) {
                     Label("Connect & Import Music", systemImage: "person.crop.circle.badge.plus")
-                }
-                .accessibilityIdentifier("musicLibraryConnectServices")
+                }.accessibilityIdentifier("musicLibraryConnectServices")
                 NavigationLink(destination: MusicAssistantHostView()) {
                     Label("Music Assistant", systemImage: "hifispeaker.2")
-                }
-                .accessibilityIdentifier("musicLibraryAssistant")
-                Text("Connect Apple Music to browse your songs, albums and playlists here. Review Spotify playlists and Liked Songs before copying matches to Apple Music.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
+                }.accessibilityIdentifier("musicLibraryAssistant")
+            }.listRowBackground(Color.clear)
         }
+        .listStyle(.plain)
         .bluefinScreenSurface()
+        .task(id: store.accountContext) {
+            if store.signedIn { await recent.load(store: store, type: "MusicAlbum", parent: nil, sort: .added, limit: 12) }
+        }
     }
 }
+
+private struct MusicCategoryView: View {
+    let section: UnifiedMusicSection
+    @State private var query = ""
+    var body: some View {
+        UnifiedMusicLibraryView(query: $query, initialSection: section)
+            .navigationTitle(section.rawValue)
+            .modifier(MusicSearch(text: $query, enabled: true, prompt: "Search " + section.rawValue.lowercased()))
+    }
+}
+
+#endif
 
 struct UnifiedMusicLibraryView: View {
     @EnvironmentObject private var store: LibraryStore
@@ -92,12 +128,14 @@ struct UnifiedMusicLibraryView: View {
 
     var body: some View {
         List {
+            #if !os(iOS)
             if query.isEmpty {
                 NavigationLink(destination: MusicServicesView()) {
                     Label("Connect & Import Music", systemImage: "person.crop.circle.badge.plus")
                 }
                 .accessibilityIdentifier("musicLibraryConnectServices")
             }
+            #endif
             Section {
                 if query.isEmpty {
                     #if !os(iOS)
@@ -192,6 +230,7 @@ struct UnifiedMusicLibraryView: View {
                     }
                 }
             }
+            #if !os(iOS)
             if query.isEmpty {
                 Section("Music sources") {
                     if store.signedIn {
@@ -215,6 +254,7 @@ struct UnifiedMusicLibraryView: View {
                     }
                 }
             }
+            #endif
             if !model.notices.isEmpty {
                 Section("Library status") {
                     ForEach(Array(model.notices.enumerated()), id: \.offset) { _, notice in Text(notice).font(.footnote).foregroundStyle(.secondary) }
@@ -226,6 +266,18 @@ struct UnifiedMusicLibraryView: View {
             if let message = assistance.message, !query.isEmpty { Section { Text(message).font(.footnote).foregroundStyle(.secondary) } }
         }
         .bluefinScreenSurface()
+        #if os(iOS)
+        .listStyle(.plain)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    NavigationLink(destination: MusicServicesView()) { Label("Connect & Import Music", systemImage: "person.crop.circle.badge.plus") }
+                    Button { model.refresh() } label: { Label("Refresh music", systemImage: "arrow.clockwise") }.disabled(model.loading)
+                    NavigationLink(destination: UnifiedMusicPreferencesView(model: model)) { Label("Music privacy", systemImage: "hand.raised") }
+                } label: { Label("Music options", systemImage: "ellipsis") }
+            }
+        }
+        #endif
         .task(id: store.accountContext) {
             if boundAccount != store.accountContext {
                 assistance.cancel(); lastIntentQuery = nil; literalQuery = nil
@@ -269,9 +321,23 @@ private struct PersonalMusicCatalogSection: View {
     let query: String
     @EnvironmentObject private var store: LibraryStore
     @StateObject private var pages = PagedMediaModel()
+    @State private var playlistTrack: MediaItem?
+    @State private var favoriteChanges: [String: Bool] = [:]
+    @State private var pendingFavorites = Set<String>()
 
     var body: some View {
         Section {
+            if section == .songs, !pages.items.isEmpty {
+                let songs = pages.items.map(displayed)
+                MusicPlayActions(pageOnly: pages.window.cachedItemCount < pages.window.total,
+                                 songCount: songs.count, disabled: store.startingPlayback) { shuffle in
+                    let context = store.accountContext
+                    Task {
+                        guard context == store.accountContext, !store.signingOut else { return }
+                        await store.playMusic(songs, shuffled: shuffle)
+                    }
+                }
+            }
             ForEach(pages.window.pages) { page in
                 ForEach(page.range, id: \.self) { index in
                     slot(index, page: page)
@@ -298,6 +364,10 @@ private struct PersonalMusicCatalogSection: View {
                 if pages.window.total > 0 { Text(pages.window.total.formatted()).monospacedDigit() }
             }
         }
+        .listRowBackground(Color.clear)
+        .sheet(item: $playlistTrack) { track in
+            MusicPlaylistPicker(items: [track]).environmentObject(store)
+        }
         .task {
             let context = store.accountContext
             await pages.start(identity: context.uuidString + "|" + section.kind + "|" + query) { start, limit in
@@ -310,22 +380,72 @@ private struct PersonalMusicCatalogSection: View {
         .onDisappear { pages.cancel() }
     }
 
+    // Resolve a merged track only at selection time, against the current
+    // account and playback permissions. Paging must work before indexing ends.
+    private func playPreferredCopy(of item: MediaItem) -> Bool {
+        guard let session = store.session else { return false }
+        let source = UnifiedMusicSource(provider: "personalLibrary",
+                                        account: OfflineLibrary.identity(session), id: item.Id)
+        let library = UnifiedMusicLibraryModel.shared
+        guard let entity = library.items.first(where: { $0.sources.contains(source) }),
+              let preferred = library.preferredTrack(entity), preferred.provider != source.provider else { return false }
+        library.play(entity, source: preferred)
+        return true
+    }
+
+    private func displayed(_ item: MediaItem) -> MediaItem {
+        guard let value = favoriteChanges[item.Id] else { return item }
+        var track = item
+        if track.UserData == nil { track.UserData = UserData() }
+        track.UserData?.IsFavorite = value
+        return track
+    }
+
+    private func toggleFavorite(_ item: MediaItem, to value: Bool) {
+        guard pendingFavorites.insert(item.Id).inserted else { return }
+        let context = store.accountContext
+        Task {
+            defer { pendingFavorites.remove(item.Id) }
+            guard store.accountContext == context, !store.signingOut else { return }
+            do {
+                try await store.setFavorite(item, value: value)
+                if store.accountContext == context { favoriteChanges[item.Id] = value }
+            } catch is CancellationError {
+            } catch {
+                if store.accountContext == context { store.error = error.localizedDescription }
+            }
+        }
+    }
+
     @ViewBuilder private func slot(_ index: Int, page: MediaPageWindow.Page) -> some View {
         if pages.window.isDuplicate(at: index) {
             Color.clear.accessibilityHidden(true)
         } else if let item = pages.window.item(at: index) {
             if item.Type == "Audio" {
+                let track = displayed(item)
                 Button {
+                    if playPreferredCopy(of: track) { return }
                     let context = store.accountContext
-                    let queue = page.items ?? [item]
+                    let queue = (page.items ?? [track]).map(displayed)
                     let position = max(0, index - page.start)
                     Task {
                         guard store.accountContext == context, !store.signingOut else { return }
                         await store.playMusic(queue, at: position)
                     }
-                } label: { MusicRow(item: item) }
+                } label: { MusicRow(item: track) }
                 .modifier(MusicContentLinkStyle())
                 .disabled(store.startingPlayback)
+                .contextMenu {
+                    if !store.preview {
+                        let favorite = track.UserData?.IsFavorite == true
+                        Button { toggleFavorite(track, to: !favorite) } label: {
+                            Label(favorite ? "Remove from Favorites" : "Favorite", systemImage: favorite ? "star.slash" : "star")
+                        }.disabled(pendingFavorites.contains(item.Id))
+                        Button { playlistTrack = track } label: { Label("Add to Playlist", systemImage: "music.note.list") }
+                    }
+                    Button { store.enqueueMusic([item], next: true) } label: { Label("Play Next", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                    Button { store.enqueueMusic([item], next: false) } label: { Label("Add to Queue", systemImage: "text.badge.plus") }
+                }
             } else {
                 NavigationLink(destination: MusicCollection(title: item.title,
                     type: item.Type == "MusicArtist" ? "MusicAlbum" : "Audio", parent: item)) {

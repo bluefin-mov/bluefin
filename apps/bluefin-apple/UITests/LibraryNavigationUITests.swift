@@ -14,6 +14,31 @@ import UIKit
         try super.tearDownWithError()
     }
 
+    func testMusicLibraryKeepsSearchPlayerAndTabsReachableInsideSongs() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        application = app
+        app.launchArguments = ["--bluefin-ui-music-dock", "--bluefin-ui-open-music"]
+        app.launch()
+        let songs = app.buttons["musicLibrary_Songs"]
+        XCTAssertTrue(songs.waitForExistence(timeout: 20))
+        songs.tap()
+        let filter = app.textFields["musicCollectionFilter"]
+        let mini = app.buttons["expandMusicPlayer"]
+        let tabs = app.tabBars.firstMatch
+        XCTAssertTrue(filter.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["Shuffle"].waitForExistence(timeout: 10))
+        XCTAssertTrue(filter.isHittable && mini.isHittable && tabs.exists)
+        XCTAssertLessThan(filter.frame.maxY, mini.frame.minY)
+        XCTAssertLessThanOrEqual(mini.frame.maxY, tabs.frame.minY + 8)
+        mini.tap()
+        let close = app.buttons["Close Now Playing"]
+        XCTAssertTrue(close.waitForExistence(timeout: 10))
+        close.tap()
+        XCTAssertTrue(mini.waitForExistence(timeout: 10))
+        XCTAssertTrue(mini.isHittable && filter.isHittable)
+    }
+
     func testNowPlayingCollapsesAndReopensFromSharedCatalog() {
         continueAfterFailure = false
         let app = XCUIApplication()

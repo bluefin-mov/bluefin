@@ -34,7 +34,7 @@ struct MusicServicesView: View {
                 Button { addingService = true } label: { Label("Other music services", systemImage: "plus.circle") }
                     .accessibilityIdentifier("musicServicesAdd")
             } header: { Text("Connect your music") } footer: {
-                Text("Sign in to a service first. Apple Music appears in your unified library. Spotify imports create an Apple Music playlist after you review the matches; Spotify playback stays in Spotify.")
+                Text("Sign in to a service first. Apple Music appears in your unified library. Spotify imports create a private Bluefin playlist from songs in your connected library, or an Apple Music playlist after review. Spotify playback stays in Spotify.")
             }
             Section("Your libraries") {
                 NavigationLink(destination: MusicAssistantHostView()) {
@@ -106,6 +106,9 @@ struct MusicServicesView: View {
                 MusicServicePicker(model: model, importPlaylist: { addingService = false; importing = true })
                     .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { addingService = false } } }
             }.environmentObject(store)
+        }
+        .sheet(isPresented: Binding(get: { model.libraryReview != nil }, set: { if !$0 { model.cancelWork() } })) {
+            NavigationView { MusicLibraryTransferReviewView(model: model) }.environmentObject(store)
         }
         .sheet(isPresented: Binding(get: { model.previewName != nil }, set: { if !$0 { model.cancelWork() } })) {
             NavigationView { MusicTransferReviewView(model: model) }.environmentObject(store)
@@ -179,10 +182,10 @@ private struct MusicServicePicker: View {
     @State private var search = ""
     private let providers: [(String, String, String)] = [
         ("YouTube Music", "Open YouTube Music. Its full music library is not available through the YouTube playlist API.", "https://music.youtube.com/"),
-        ("TIDAL", "Account connection and cross-service transfers require TIDAL approval.", "https://tidal.com/"),
+        ("TIDAL", "Add TIDAL in Music Assistant, then open its synced playlists here.", "https://www.music-assistant.io/music-providers/tidal/"),
         ("Amazon Music", "Account and playlist access is limited to approved Amazon partners.", "https://music.amazon.com/"),
-        ("Deezer", "New developer app access is currently restricted by Deezer.", "https://www.deezer.com/"),
-        ("Qobuz", "Account connection requires a Qobuz-approved application.", "https://www.qobuz.com/")
+        ("Deezer", "Add Deezer in Music Assistant, then open its synced playlists here.", "https://www.music-assistant.io/music-providers/deezer/"),
+        ("Qobuz", "Add Qobuz in Music Assistant, then open its synced playlists here.", "https://www.music-assistant.io/music-providers/qobuz/")
     ]
     private func matches(_ name: String) -> Bool { search.isEmpty || name.localizedCaseInsensitiveContains(search) }
     var body: some View {
@@ -190,11 +193,19 @@ private struct MusicServicePicker: View {
             Section("Connect") {
                 if matches("Apple Music") { NavigationLink(destination: AppleMusicView()) { Label("Apple Music", systemImage: "music.note") } }
                 if matches("Spotify") { NavigationLink(destination: SpotifyServiceView(model: model)) { Label("Spotify", systemImage: "person.crop.circle") } }
+                if matches("Music Assistant") {
+                    NavigationLink(destination: MusicAssistantHostView()) { Label("Music Assistant", systemImage: "hifispeaker.2") }
+                }
             }
             Section("Other services") {
                 ForEach(providers.filter { matches($0.0) }, id: \.0) { provider in
                     NavigationLink(destination: MusicServiceInformation(name: provider.0, detail: provider.1, url: URL(string: provider.2)!)) {
-                        Text(provider.0)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(provider.0)
+                            if provider.2.hasPrefix("https://www.music-assistant.io/") {
+                                Text("Via Music Assistant").font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
             }
@@ -220,21 +231,34 @@ private struct MusicServiceInformation: View {
             Section {
                 Text(name).font(.title2.bold())
                 Text(detail).foregroundStyle(.secondary)
+                if url.host == "www.music-assistant.io" {
+                    NavigationLink(destination: MusicAssistantHostView()) {
+                        Label("Open Music Assistant", systemImage: "hifispeaker.2")
+                    }
+                }
                 #if os(tvOS)
-                MusicAuthorizationCode(url: url, instruction: "Scan to open the service on your phone.")
+                MusicAuthorizationCode(url: url, instruction: "Scan to open on your phone.")
                 #else
-                Link("Open \(name)", destination: url)
+                Link(url.host == "www.music-assistant.io" ? "Set up \(name)" : "Open \(name)", destination: url)
                 #endif
             }
             Section {
-                Text("bluefin shows a service as connected only after its official account API verifies access.")
+                #if os(tvOS)
+                MusicAuthorizationCode(url: URL(string: "https://support.apple.com/en-us/118249")!,
+                                       instruction: "Scan to see how to transfer supported playlists to Apple Music.")
+                #else
+                Link("Transfer with Apple Music", destination: URL(string: "https://music.apple.com/")!)
+                Text("With an Apple Music subscription, sign in and choose Transfer Music from your profile. Available services vary. Connect Apple Music in Bluefin to see your transferred playlists.")
                     .font(.footnote).foregroundStyle(.secondary)
+                Link("See Apple’s transfer instructions", destination: URL(string: "https://support.apple.com/en-us/118249")!)
+                #endif
             }
         }.navigationTitle(name)
     }
 }
 
 private struct SpotifyServiceView: View {
+    @State private var toLibrary = true
     @ObservedObject var model: MusicServicesModel
     @StateObject private var authentication = SpotifyNativeAuthentication()
     @State private var returnAddress = ""
@@ -293,22 +317,32 @@ private struct SpotifyServiceView: View {
             }
             if model.spotify.connected {
                 Section("Copy a playlist") {
-                    if !model.appleConnected {
+                    Picker("Destination", selection: $toLibrary) {
+                        Text("Bluefin Library").tag(true)
+                        Text("Apple Music").tag(false)
+                    }.pickerStyle(.segmented)
+                    if toLibrary {
+                        Text(model.libraryAvailable
+                            ? "Review matches to songs already in your Bluefin library. Up to 200 entries, with repeats preserved. No Apple Music account is needed."
+                            : "Connect your Bluefin library before importing here, or choose Apple Music as the destination.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if !toLibrary && !model.appleConnected {
                         Button(model.appleConnecting ? "Connecting Apple Music…" : "Connect Apple Music") { model.connectApple() }
                             .disabled(model.busy || model.appleConnecting)
                         Text("Connect the destination before reviewing songs.").font(.footnote).foregroundStyle(.secondary)
                     }
-                    Button { model.prepare(.likedSongs) } label: { Label("Liked Songs", systemImage: "heart") }
-                        .disabled(model.busy)
+                    Button { prepare(.likedSongs) } label: { Label("Liked Songs", systemImage: "heart") }
+                        .disabled(model.busy || (toLibrary && !model.libraryAvailable))
                     ForEach(model.spotify.playlists) { playlist in
                         HStack {
-                            Button { model.prepare(playlist) } label: {
+                            Button { prepare(playlist) } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(playlist.title).foregroundStyle(.primary)
                                     if let count = playlist.count { Text("\(count) songs").font(.subheadline).foregroundStyle(.secondary) }
                                     if !playlist.readable { Text("Available in Spotify").font(.caption).foregroundStyle(.secondary) }
                                 }.frame(maxWidth: .infinity, alignment: .leading)
-                            }.disabled(!playlist.readable || model.busy)
+                            }.disabled(!playlist.readable || model.busy || (toLibrary && !model.libraryAvailable))
                             #if !os(tvOS)
                             Link(destination: URL(string: "https://open.spotify.com/playlist/" + playlist.id)!) {
                                 Image(systemName: "arrow.up.right").frame(minWidth: 44, minHeight: 44)
@@ -342,6 +376,14 @@ private struct SpotifyServiceView: View {
                     #endif
                 }
             }
+            if model.busy {
+                Section {
+                    ProgressView(model.progress.isEmpty ? "Preparing playlist" : model.progress)
+                    Button("Cancel") { model.cancelWork() }
+                }
+            }
+            if let problem = model.problem { Section { Text(problem).foregroundStyle(.secondary) } }
+            if let completion = model.completion { Section { Label(completion, systemImage: "checkmark.circle") } }
             Section {
                 Text("Disconnect removes Spotify credentials, cached results and Spotify transfer history from this device. Playlists already created in Apple Music remain there.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -360,6 +402,11 @@ private struct SpotifyServiceView: View {
                 publicClientID = configuration.clientID; redirectURI = configuration.redirectURI
             }
         }
+    }
+
+    private func prepare(_ playlist: SpotifyPlaylistReference) {
+        if toLibrary { model.prepareLibrary(playlist) }
+        else { model.prepare(playlist) }
     }
 
     @ViewBuilder
@@ -388,6 +435,43 @@ private struct SpotifyServiceView: View {
                 }
             }
         } catch { localProblem = error.localizedDescription }
+    }
+}
+
+private struct MusicLibraryTransferReviewView: View {
+    @ObservedObject var model: MusicServicesModel
+    var body: some View {
+        List {
+            if let review = model.libraryReview {
+                Section {
+                    SpotifyAttribution()
+                    Text(review.source.playlist.title).font(.title2.bold())
+                    TextField("Bluefin playlist name", text: $model.libraryPlaylistName).disabled(model.busy)
+                    Text("\(review.ids.count) of \(review.rows.count) songs matched in your library.")
+                    Text("All entries must match before saving. Playlist order and repeated songs are preserved. Only library references are copied.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Review Bluefin matches") {
+                    ForEach(review.rows) { row in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(row.track.title).font(.headline)
+                            Text(row.track.artists.joined(separator: ", ")).foregroundStyle(.secondary)
+                            Text(row.match.kind == .matched ? "Matched in your library" : row.match.kind == .ambiguous ? "Ambiguous · cannot save" : "Not in your library · cannot save")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section {
+                    Button("Save private Bluefin playlist") { model.saveLibraryReview() }
+                        .disabled(!model.canSaveLibrary).accessibilityIdentifier("musicServicesSaveBluefin")
+                }
+            }
+            if model.busy { ProgressView(model.progress) }
+            if let problem = model.problem { Text(problem).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("Review Bluefin Playlist")
+        .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { model.cancelWork() } } }
+        .interactiveDismissDisabled(model.busy)
     }
 }
 

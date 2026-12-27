@@ -148,7 +148,7 @@ struct MusicPlayActions: View {
     @ViewBuilder private var shuffleButton: some View {
         let button = Button { play(true) } label: {
             Label("Shuffle", systemImage: "shuffle")
-                .frame(minHeight: 44)
+                .frame(maxWidth: .infinity, minHeight: 44)
         }
         Group {
             #if os(visionOS)
@@ -169,8 +169,29 @@ struct MusicSearch: ViewModifier {
     var enabled: Bool
     var prompt: String
     @ViewBuilder func body(content: Content) -> some View {
-        if enabled { content.searchable(text: $text, prompt: Text(prompt)) }
-        else { content }
+        if enabled {
+            #if os(iOS)
+            // Automatic search placement can put the field under the floating
+            // tab bar on iOS 26. Reserve a real inset above the collection.
+            content.safeAreaInset(edge: .top, spacing: 0) {
+                HStack(spacing: 10) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField(prompt, text: $text).submitLabel(.search)
+                        .accessibilityIdentifier("musicCollectionFilter")
+                    if !text.isEmpty {
+                        Button { text = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .buttonStyle(.plain).accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.horizontal, 16).padding(.vertical, 6)
+            }
+            #else
+            content.searchable(text: $text, prompt: Text(prompt))
+            #endif
+        } else { content }
     }
 }
 
