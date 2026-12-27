@@ -130,9 +130,11 @@ pub fn quote_if_needed(value: &str) -> Cow<'_, str> {
 /// or passes the whole string as one argument, which cannot add an option.
 pub fn split_args(arguments: &str) -> Result<Vec<String>, String> {
     shlex::split(arguments).ok_or_else(|| {
+        // Hide the uncertain header tail before scrubbing opened inputs in the prefix.
+        let shown = crate::transcoding::shown_argument_line(arguments);
         format!(
             "unbalanced quoting in ffmpeg arguments `{}`",
-            crate::transcoding::retained_input::redact_inputs(arguments)
+            crate::transcoding::retained_input::redact_inputs(&shown)
         )
     })
 }
@@ -286,6 +288,28 @@ mod tests {
         assert!(err.contains("-probesize 1 -"), "{err}");
         assert!(err.contains("<redacted>"), "{err}");
         assert!(!err.contains("ua-secret"), "ua-secret shown in: {err}");
+    }
+
+    #[test]
+    fn malformed_arguments_hide_opened_inputs_urls_and_the_entire_header_tail() {
+        let err = split_args(
+            r#"-i file:/proc/self/fd/12 -i "https://user:secret@media.example/token" -headers "Cookie: private" -i "tail"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            r#"unbalanced quoting in ffmpeg arguments `-i file:<opened-input> -i "https://media.example" -headers <redacted>`"#
+        );
+    }
+
+    #[test]
+    fn balanced_arguments_keep_header_values_and_opened_inputs_for_ffmpeg() {
+        let header = "Cookie: private\r\n";
+        let arguments = format!("-headers {} -i file:/proc/self/fd/12", quote(header));
+        assert_eq!(
+            split_args(&arguments).unwrap(),
+            ["-headers", header, "-i", "file:/proc/self/fd/12"]
+        );
     }
 
     #[test]

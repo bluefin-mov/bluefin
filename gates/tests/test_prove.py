@@ -37,10 +37,12 @@ class ProofBatch(unittest.TestCase):
         driver = Path(argv[2])
         self.calls.append(driver.parent.name)
         sources = {str(driver.relative_to(cwd)): prove.digest(driver)}
-        contract = dict(inputs={'source.sha256': prove.sha(prove.fingerprint(sources).encode())},
-                        obligation={'kind': 'fixture'})
-        proof = dict(contract=contract, receipt={'contract_sha256': prove.fingerprint(contract)})
-        report = dict(sources=sources, proofs=[proof])
+        report = dict(sources=sources, proofs=[])
+        for kind in prove.BACKENDS[driver.parent.name]:
+            contract = dict(inputs={'source.sha256': prove.sha(prove.fingerprint(sources).encode())},
+                            obligation={'kind': kind})
+            proof = dict(contract=contract, receipt={'contract_sha256': prove.fingerprint(contract)})
+            report['proofs'].append(proof)
         if '--source-archive' in argv:
             report['source_archive_sha256'] = prove.digest(Path(argv[argv.index('--source-archive') + 1]))
         self.change(report)
@@ -80,6 +82,8 @@ class ProofBatch(unittest.TestCase):
     def test_missing_empty_or_mismatched_evidence_blocks_success(self):
         corrupt = [
             lambda r: r.update(proofs=[]),
+            lambda r: r['proofs'].pop(),
+            lambda r: r['proofs'].__setitem__(1, r['proofs'][0]),
             lambda r: r.update(source_archive_sha256='unrelated'),
             lambda r: r['proofs'][0]['receipt'].update(contract_sha256='wrong'),
             lambda r: r['proofs'][0]['contract']['inputs'].update({'source.sha256': 'wrong'}),

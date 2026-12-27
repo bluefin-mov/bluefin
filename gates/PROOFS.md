@@ -30,3 +30,17 @@ command. The two orchestration fixture suites run without solvers.
 python3 -B -m unittest discover -s gates/tests -p test_prove.py
 bats gates/tests/run.bats
 ```
+
+Run the Rust compiler probes with the checkout toolchain. The offline suite
+skips them on workers without rustc. The positive case must type-check. Each
+invalid use must fail with its expected diagnostic, including use after move,
+cloning, construction outside the module and dropping a borrowed write token.
+
+```sh
+python3 -B -m unittest discover -s gates/tests -p test_remote_ownership.py -v
+(cd apps/bluefin-gpui/tests/remote-types && npm ci --ignore-scripts && npm test)
+```
+
+The second command checks the Remote browser module and its callback contract
+in strict mode without emitting code. Keep the browser integration test with
+the packaged Wasm as a separate check of the actual calls across the boundary.

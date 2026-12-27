@@ -287,6 +287,9 @@ impl FakeTranscodeChild {
 #[async_trait]
 impl TranscodeChild for FakeTranscodeChild {
     fn has_exited(&self) -> bool {
+        if self.exited.load(Ordering::SeqCst) {
+            return true;
+        }
         // Each poll of `has_exited` spends one unit of the write budget; when it
         // reaches zero the scripted files appear, letting a wait-loop observe
         // segments materialising after N polls without any wall clock.
@@ -304,7 +307,10 @@ impl TranscodeChild for FakeTranscodeChild {
     }
 
     async fn wait(&self) -> i32 {
-        self.finish();
+        // Waiting for an already exited child must not write its files again.
+        if !self.exited.load(Ordering::SeqCst) {
+            self.finish();
+        }
         self.exit_code
     }
 

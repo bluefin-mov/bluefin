@@ -10,6 +10,16 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 CLIENTS = ("playback", "music", "remote", "screen", "games")
 SERVER = ("server-actions",)
+# Require every backend expected for this suite, even if a child returns
+# successfully after writing only the first of its receipts.
+BACKENDS = {
+    "playback": ("kani", "verus", "tlc"),
+    "music": ("kani", "verus"),
+    "remote": ("kani", "verus"),
+    "screen": ("kani",),
+    "games": ("kani",),
+    "server-actions": ("kani",),
+}
 
 
 def sha(data):
@@ -48,7 +58,10 @@ def verify_receipt(name, data, archive_hash):
         check(contract['inputs']['source.sha256'] == binding, f'{name} source binding mismatch')
         check(proof['receipt']['contract_sha256'] == fingerprint(contract),
               f'{name} contract mismatch')
-    return [p['contract']['obligation'] for p in data['proofs']]
+    obligations = [p['contract']['obligation'] for p in data['proofs']]
+    check(tuple(o['kind'] for o in obligations) == BACKENDS[name],
+          f'Incomplete or unexpected {name} proof set')
+    return obligations
 
 
 def run(out, archive=None):

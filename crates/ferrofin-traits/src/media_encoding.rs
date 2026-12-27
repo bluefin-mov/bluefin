@@ -69,6 +69,19 @@ pub enum TranscodingJobType {
     Dash,
 }
 
+/// Identity of one transcode registration. Clones keep its allocation alive,
+/// so even an identical restart at the same path has a distinct identity.
+#[derive(Clone, Debug, Default)]
+pub struct TranscodeRegistration(std::sync::Arc<()>);
+
+impl PartialEq for TranscodeRegistration {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TranscodeRegistration {}
+
 /// A handle to a running transcode job.
 ///
 /// Port of the identity/reporting subset of `MediaEncoding/TranscodingJob.cs`.
@@ -80,6 +93,8 @@ pub enum TranscodingJobType {
 /// ([`Self::media_source_for`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscodingJobHandle {
+    /// Process-local identity for callbacks and teardown, independent of mutable metadata.
+    pub registration: TranscodeRegistration,
     /// The playback-session id this job serves, if any.
     pub play_session_id: Option<String>,
     /// The output path of the transcoded file.
@@ -1178,6 +1193,7 @@ mod tests {
     fn a_jobs_source_is_read_by_its_own_user_or_a_request_naming_none() {
         let (owner, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let job = |user_id, source: bool| TranscodingJobHandle {
+            registration: super::TranscodeRegistration::default(),
             play_session_id: Some("session".to_owned()),
             path: "/transcodes/out.m3u8".to_owned(),
             job_type: TranscodingJobType::Hls,

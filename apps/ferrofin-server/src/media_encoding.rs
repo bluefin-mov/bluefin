@@ -1676,6 +1676,7 @@ mod tests {
         play_session_id: Option<&str>,
     ) -> ferrofin_traits::media_encoding::TranscodingJobHandle {
         ferrofin_traits::media_encoding::TranscodingJobHandle {
+            registration: ferrofin_traits::media_encoding::TranscodeRegistration::default(),
             play_session_id: play_session_id.map(str::to_owned),
             path: "/cache/out.m3u8".to_owned(),
             job_type: ferrofin_traits::media_encoding::TranscodingJobType::Hls,

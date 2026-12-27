@@ -530,6 +530,68 @@ async fn eviction_keeps_a_live_stream_the_next_job_reads(
     );
 }
 
+/// Never finishes spawning.
+struct HangingSpawn;
+
+#[async_trait]
+impl SegmentTranscoder for HangingSpawn {
+    async fn start_transcode(
+        &self,
+        _request: &SpawnRequest,
+    ) -> Result<Box<dyn TranscodeChild>, String> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_replacement_before_spawn_restores_the_original_registration() {
+    use ferrofin_traits::media_encoding::TranscodeManager as _;
+    let fixture = Fixture::new(0, 1);
+    let old = fixture.start("same", ALICE, TRANSCODE).await.unwrap();
+    fixture.manager.supersede(&old).await;
+    let playlist = fixture.playlist("same");
+    let state = state(&playlist, "same", TRANSCODE);
+    let req = request(&state, &playlist, fixture.log_dir(), ALICE);
+    {
+        let mut replacement = std::pin::pin!(fixture.manager.start_ffmpeg(&HangingSpawn, req));
+        assert!(futures_util::poll!(&mut replacement).is_pending());
+        let starting = fixture
+            .manager
+            .get_transcoding_job_by_path(&old.path, old.job_type)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(starting.registration, old.registration);
+    }
+    assert!(fixture.manager.is_superseded(&old));
+    let next = fixture.start("same", ALICE, TRANSCODE).await.unwrap();
+    assert_ne!(old.registration, next.registration);
+    fixture.manager.kill_and_remove(&old, true, true).await;
+    assert!(playlist.exists());
+    assert_eq!(fixture.manager.active_job_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_delete_cannot_cross_two_registrations_of_the_same_path() {
+    use ferrofin_traits::media_encoding::TranscodeManager as _;
+    let fixture = Fixture::new(0, 1);
+    let old = fixture.start("same", ALICE, TRANSCODE).await.unwrap();
+    let mut stop = std::pin::pin!(fixture.manager.kill_transcoding_jobs(
+        TV.unwrap(),
+        Some("same"),
+        true
+    ));
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    assert_eq!(fixture.manager.active_job_count(), 0);
+    let next = fixture.start("same", ALICE, TRANSCODE).await.unwrap();
+    assert_ne!(old.registration, next.registration);
+    // The replacement itself has retired, explicitly keeping its files.
+    // A check for an active writer alone cannot protect them now.
+    fixture.manager.kill_and_remove(&next, false, false).await;
+    stop.await.unwrap();
+    assert!(fixture.playlist("same").exists());
+}
+
 /// A client that hangs up on a start leaves a job nobody waits for. Its slot
 /// goes to the same user's next start from the same device, not to the ping
 /// timeout, whether or not the process had started yet.
@@ -538,19 +600,6 @@ async fn eviction_keeps_a_live_stream_the_next_job_reads(
 #[case::while_waiting_for_output(false)]
 #[tokio::test]
 async fn a_start_the_client_hung_up_on_gives_up_its_slot(#[case] spawning: bool) {
-    /// Never finishes spawning.
-    struct HangingSpawn;
-
-    #[async_trait]
-    impl SegmentTranscoder for HangingSpawn {
-        async fn start_transcode(
-            &self,
-            _request: &SpawnRequest,
-        ) -> Result<Box<dyn TranscodeChild>, String> {
-            std::future::pending().await
-        }
-    }
-
     let fixture = Fixture::new(0, 1);
     // A process that runs and never writes its output in this test's time.
     let silent = FakeSegmentTranscoder::new(FakeScript {

@@ -883,6 +883,7 @@ impl HlsStreamManager for RecordingHls {
             .iter()
             .any(|job| job == play_session_id)
             .then(|| TranscodingJobHandle {
+                registration: ferrofin_traits::media_encoding::TranscodeRegistration::default(),
                 play_session_id: Some(play_session_id.to_owned()),
                 path: "/cache/job.m3u8".to_owned(),
                 job_type: TranscodingJobType::Hls,

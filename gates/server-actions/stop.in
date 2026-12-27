@@ -1,0 +1,157 @@
+mod stop;
+use stop::{Cleanup, JobPhase, StopRequest};
+
+#[kani::proof]
+fn stop_requires_current_registration() {
+    let old = TranscodeRegistration::default();
+    let replacement = TranscodeRegistration::default();
+    let current: bool = kani::any();
+    let selected = if current {
+        old.clone()
+    } else {
+        replacement.clone()
+    };
+    let (delete, release) = kani::any::<(bool, bool)>();
+    let cleanup = JobPhase::Active.cleanup_for(
+        &old,
+        &selected,
+        StopRequest::explicit(delete, release),
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    assert!(
+        cleanup.is_some() == current,
+        "stop requires exact registration"
+    );
+    if let Some(allowed) = cleanup {
+        assert!(
+            allowed.delete_files == delete && allowed.close_live_stream == release,
+            "explicit cleanup must preserve both effects"
+        );
+    }
+    kani::cover!(current && cleanup.is_some() && delete && !release);
+    kani::cover!(current && cleanup.is_some() && !delete && !release);
+    kani::cover!(!current && cleanup.is_none());
+}
+
+#[kani::proof]
+fn idle_sweep_rechecks_activity() {
+    let job = TranscodeRegistration::default();
+    let (readers, elapsed, timeout) = kani::any::<(i32, i64, i64)>();
+    let allowed = JobPhase::Active.cleanup_for(
+        &job,
+        &job.clone(),
+        StopRequest::Reap,
+        readers,
+        elapsed,
+        timeout,
+    );
+    assert!(
+        allowed.is_some() == (readers == 0 && elapsed > timeout),
+        "reaper needs zero readers and expired timeout"
+    );
+    if let Some(cleanup) = allowed {
+        assert!(
+            cleanup.delete_files && cleanup.close_live_stream,
+            "abandoned job needs both effects"
+        );
+    }
+    kani::cover!(allowed.is_some() && timeout > 0);
+    kani::cover!(allowed.is_none() && readers == 1 && elapsed > timeout);
+    kani::cover!(allowed.is_none() && readers == 0 && elapsed == timeout);
+    kani::cover!(allowed.is_none() && readers == 0 && elapsed < timeout);
+}
+
+#[kani::proof]
+fn retry_preserves_cleanup() {
+    let job = TranscodeRegistration::default();
+    let same: bool = kani::any();
+    let selected = if same {
+        job.clone()
+    } else {
+        TranscodeRegistration::default()
+    };
+    let original = Cleanup {
+        delete_files: kani::any(),
+        close_live_stream: kani::any(),
+    };
+    let sweep: bool = kani::any();
+    let request = if sweep {
+        StopRequest::Reap
+    } else {
+        StopRequest::explicit(kani::any(), kani::any())
+    };
+    let retry = JobPhase::Stopping(original).cleanup_for(
+        &job,
+        &selected,
+        request,
+        kani::any(),
+        kani::any(),
+        kani::any(),
+    );
+    assert!(
+        retry == same.then_some(original),
+        "retry must keep the original registration and effects"
+    );
+    kani::cover!(sweep && same && !original.delete_files && !original.close_live_stream);
+    kani::cover!(sweep && same && original.delete_files && !original.close_live_stream);
+    kani::cover!(!sweep && same && retry.is_some());
+    kani::cover!(sweep && !same && retry.is_none());
+}
+
+#[kani::proof]
+fn startup_preserves_ownership() {
+    use stop::StartupDisposition::{FinishStop, Keep, Remove, Restore};
+    let (running, previous, failed, stopping) = kani::any::<(bool, bool, bool, bool)>();
+    let phase = if stopping {
+        JobPhase::Stopping(Cleanup {
+            delete_files: kani::any(),
+            close_live_stream: kani::any(),
+        })
+    } else {
+        JobPhase::Active
+    };
+    let action = phase.after_start(running, previous, failed);
+    assert!(
+        (action == Restore) == (!running && !stopping && previous),
+        "restore only an unclaimed prior owner"
+    );
+    assert!(
+        (action == FinishStop) == (!running && stopping),
+        "a claimed stop keeps cleanup"
+    );
+    assert!(
+        (action == Remove) == (!running && !stopping && !previous && failed),
+        "remove only a failed first start"
+    );
+    assert!(
+        (action == Keep) == (running || (!previous && !failed && !stopping)),
+        "published child remains owned"
+    );
+    kani::cover!(action == Restore && failed);
+    kani::cover!(action == Restore && !failed);
+    kani::cover!(action == FinishStop && previous);
+    kani::cover!(action == Keep && running && failed);
+    kani::cover!(action == Keep && !running);
+    kani::cover!(action == Remove);
+}
+
+#[kani::proof]
+fn delayed_cleanup_requires_owner() {
+    let owner = TranscodeRegistration::default();
+    let (present, current) = kani::any::<(bool, bool)>();
+    let entry = if current {
+        owner.clone()
+    } else {
+        TranscodeRegistration::default()
+    };
+    let allowed = stop::owns_deletion(present.then_some(&entry), &owner);
+    assert!(
+        allowed == (present && current),
+        "only the current deletion may run or retire"
+    );
+    kani::cover!(allowed);
+    kani::cover!(!present && !allowed);
+    kani::cover!(present && !current && !allowed);
+}

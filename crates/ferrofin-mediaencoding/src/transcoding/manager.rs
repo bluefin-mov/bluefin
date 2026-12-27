@@ -8,13 +8,17 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::media_encoding::{
-    TranscodeManager, TranscodingJobHandle, TranscodingJobType, TranscodingProgress,
+    TranscodeManager, TranscodeRegistration, TranscodingJobHandle, TranscodingJobType,
+    TranscodingProgress,
 };
 
 use ferrofin_model::entities::HardwareAccelerationType;
 use ferrofin_model::session::TranscodingInfo;
 
 use crate::encoding_helper::EncodingJobInfo;
+
+mod stop;
+use stop::{Cleanup, JobPhase, StartupDisposition, StopRequest};
 
 use super::ffmpeg_log::shown_arguments;
 use super::fs_wait::FsWaiter;
@@ -469,10 +473,12 @@ impl<S: SessionReporter, C: FileCleaner> Drop for DownloadObserver<S, C> {
             return;
         };
         let mut jobs = manager.jobs.lock().expect("jobs lock poisoned");
-        if let Some(job) = jobs.iter_mut().find(|job| {
-            job.running
-                .as_ref()
-                .is_some_and(|running| std::sync::Arc::ptr_eq(&running.progress, &self.progress))
+        if let Some(job) = jobs.iter_mut().find_map(|job| {
+            job.reader_owner(|owner| {
+                owner.running.as_ref().is_some_and(|running| {
+                    std::sync::Arc::ptr_eq(&running.progress, &self.progress)
+                })
+            })
         }) {
             job.active_request_count = (job.active_request_count - 1).max(0);
             job.last_activity = Instant::now();
@@ -506,30 +512,97 @@ struct RegisteredJob {
     /// Whether the job re-encodes any stream, so a [`TranscodeLimits`] cap
     /// counts it ([`EncodingJobInfo::encodes_any_stream`]).
     encodes: bool,
-    /// A stopping entry reserves capacity but is never reused or evicted.
+    /// The process was retired for a restart, retaining its files.
     superseded: bool,
+    /// A stopping entry reserves capacity but is never reused or evicted.
     phase: JobPhase,
     /// Serializes registration and teardown without holding the registry lock.
     lifecycle: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// An exited owner is displaced provisionally until a new child is published.
+    previous: Option<Box<RegisteredJob>>,
     /// Generic session/device controls cannot reach private source-bound jobs.
     private_input: bool,
 }
 
 enum StartRegistration {
-    Ready(tokio::sync::OwnedMutexGuard<()>),
-    Evict(TranscodingJobHandle),
+    Ready(
+        tokio::sync::OwnedMutexGuard<()>,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ),
+    Evict(TranscodingJobHandle, Cleanup),
 }
 
-#[derive(PartialEq, Eq)]
-enum JobPhase {
-    Active,
-    Stopping,
+/// Roll back a failed or cancelled pre-spawn handoff before releasing the
+/// lifecycle lock. Once a child is published it owns the output, even if
+/// post-spawn setup fails or its startup request is cancelled.
+struct Startup<'a> {
+    jobs: &'a Mutex<Vec<RegisteredJob>>,
+    lifecycle: tokio::sync::OwnedMutexGuard<()>,
+    _deletion: Option<tokio::sync::OwnedMutexGuard<()>>,
+    failed: bool,
+}
+
+impl Drop for Startup<'_> {
+    fn drop(&mut self) {
+        let lifecycle = tokio::sync::OwnedMutexGuard::mutex(&self.lifecycle);
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let Some(index) = jobs
+            .iter()
+            .position(|j| std::sync::Arc::ptr_eq(&j.lifecycle, lifecycle))
+        else {
+            return;
+        };
+        let job = &mut jobs[index];
+        match job
+            .phase
+            .after_start(job.running.is_some(), job.previous.is_some(), self.failed)
+        {
+            // A published child or an interrupted first start remains visible for reaping.
+            StartupDisposition::Keep => {}
+            StartupDisposition::FinishStop => {
+                // An existing stop owns cleanup. Never resurrect the old registration.
+                job.running = job.previous.take().and_then(|old| old.running);
+            }
+            StartupDisposition::Restore => {
+                if let Some(previous) = job.previous.take() {
+                    *job = *previous;
+                }
+            }
+            StartupDisposition::Remove => {
+                jobs.remove(index);
+            }
+        }
+    }
 }
 
 impl RegisteredJob {
-    fn is_stopping(&self) -> bool {
-        self.phase == JobPhase::Stopping
+    fn reader_owner(&mut self, matches: impl Fn(&Self) -> bool) -> Option<&mut Self> {
+        if matches(self) {
+            Some(self)
+        } else {
+            self.previous.as_deref_mut().filter(|job| matches(job))
+        }
     }
+
+    fn is_stopping(&self) -> bool {
+        matches!(self.phase, JobPhase::Stopping(_))
+    }
+
+    fn cleanup_for(
+        &self,
+        selected: &TranscodingJobHandle,
+        request: StopRequest,
+    ) -> Option<Cleanup> {
+        self.phase.cleanup_for(
+            &self.handle.registration,
+            &selected.registration,
+            request,
+            self.active_request_count,
+            i64::try_from(self.last_activity.elapsed().as_millis()).unwrap_or(i64::MAX),
+            self.ping_timeout_ms,
+        )
+    }
+
     fn ping_timeout_for(job_type: TranscodingJobType) -> i64 {
         match job_type {
             TranscodingJobType::Progressive => PROGRESSIVE_PING_TIMEOUT_MS,
@@ -582,8 +655,8 @@ fn take_job_to_admit(
     jobs: &mut [RegisteredJob],
     limits: TranscodeLimits,
     user: Option<uuid::Uuid>,
-    device: Option<&str>,
-) -> Result<Option<TranscodingJobHandle>, TranscodeRefused> {
+    incoming: &TranscodingJobHandle,
+) -> Result<Option<(TranscodingJobHandle, Cleanup)>, TranscodeRefused> {
     let running = |user: Option<uuid::Uuid>| {
         jobs.iter()
             .filter(|job| job.holds_transcode_slot() && (user.is_none() || job.user_id == user))
@@ -594,7 +667,10 @@ fn take_job_to_admit(
     if !server_full && !user_full {
         return Ok(None);
     }
-    let device = device.filter(|device| !device.is_empty());
+    let device = incoming
+        .device_id
+        .as_deref()
+        .filter(|device| !device.is_empty());
     let longest_idle = user.zip(device).and_then(|(user, device)| {
         jobs.iter()
             .enumerate()
@@ -604,12 +680,126 @@ fn take_job_to_admit(
     });
     match longest_idle {
         Some(index) => {
-            jobs[index].phase = JobPhase::Stopping;
-            Ok(Some(jobs[index].handle.clone()))
+            let job = &mut jobs[index];
+            let cleanup = Cleanup {
+                delete_files: true,
+                close_live_stream: job.handle.live_stream_id.is_none()
+                    || job.handle.live_stream_id != incoming.live_stream_id,
+            };
+            job.phase = JobPhase::Stopping(cleanup);
+            Ok(Some((job.handle.clone(), cleanup)))
         }
         None if user_full => Err(TranscodeRefused::User),
         None => Err(TranscodeRefused::Server),
     }
+}
+
+/// Only a published replacement cancels a delayed deletion. A provisional
+/// writer holds the gate during spawn. A scan holds it through the last unlink.
+#[derive(Default, Clone)]
+struct PartialDeletions(std::sync::Arc<Mutex<std::collections::HashMap<String, Deletion>>>);
+
+struct Deletion {
+    registration: TranscodeRegistration,
+    gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl PartialDeletions {
+    // Blocking work survives cancellation of the stop. Hand it the reservation
+    // so a retry cannot release the output path while this scan can still
+    // unlink a replacement's files.
+    async fn clean_now<C: FileCleaner>(
+        reservation: tokio::sync::OwnedMutexGuard<()>,
+        cleaner: std::sync::Arc<C>,
+        output_dir: PathBuf,
+        stem: String,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, ServiceError> {
+        tokio::task::spawn_blocking(move || {
+            cleaner.delete_partial_stream_files(&output_dir, &stem);
+            reservation
+        })
+        .await
+        .map_err(|error| ServiceError::backend(error.to_string()))
+    }
+
+    // Called under the jobs lock, as is scheduling the deletion on removal.
+    fn reserve(
+        &self,
+        handle: &TranscodingJobHandle,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, TranscodeRefused> {
+        self.0
+            .lock()
+            .expect("deletions lock poisoned")
+            .get(&handle.path.to_ascii_lowercase())
+            .map(|deletion| {
+                std::sync::Arc::clone(&deletion.gate)
+                    .try_lock_owned()
+                    .map_err(|_| TranscodeRefused::Server)
+            })
+            .transpose()
+    }
+
+    fn cancel(&self, handle: &TranscodingJobHandle) {
+        self.0
+            .lock()
+            .expect("deletions lock poisoned")
+            .remove(&handle.path.to_ascii_lowercase());
+    }
+
+    fn schedule<C: FileCleaner>(
+        &self,
+        handle: &TranscodingJobHandle,
+        cleaner: std::sync::Arc<C>,
+        directory: PathBuf,
+        stem: String,
+    ) -> tokio::task::JoinHandle<()> {
+        let pending = self.clone();
+        let key = handle.path.to_ascii_lowercase();
+        let registration = handle.registration.clone();
+        let gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        pending.0.lock().expect("deletions lock poisoned").insert(
+            key.clone(),
+            Deletion {
+                registration: registration.clone(),
+                gate: std::sync::Arc::clone(&gate),
+            },
+        );
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let guard = gate.lock_owned().await;
+            {
+                let entries = pending.0.lock().expect("deletions lock poisoned");
+                if !stop::owns_deletion(
+                    entries.get(&key).map(|entry| &entry.registration),
+                    &registration,
+                ) {
+                    return;
+                }
+            }
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                cleaner.delete_partial_stream_files(&directory, &stem);
+            })
+            .await;
+            let mut entries = pending.0.lock().expect("deletions lock poisoned");
+            if stop::owns_deletion(
+                entries.get(&key).map(|entry| &entry.registration),
+                &registration,
+            ) {
+                entries.remove(&key);
+            }
+            if let Err(error) = result {
+                tracing::error!(%error, "deleting a killed transcode's partial files failed");
+            }
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DeleteWhen {
+    Immediate,
+    AwaitDelayed,
+    Background,
 }
 
 /// The `ferrofin-traits` [`TranscodeManager`] implementation plus `StartFfMpeg`.
@@ -619,6 +809,7 @@ fn take_job_to_admit(
 /// them down on kill.
 pub struct TranscodeManagerImpl<S: SessionReporter, C: FileCleaner = FsFileCleaner> {
     jobs: Mutex<Vec<RegisteredJob>>,
+    deletions: PartialDeletions,
     reporter: S,
     file_cleaner: std::sync::Arc<C>,
     encoding_config:
@@ -663,6 +854,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     pub fn with_file_cleaner(reporter: S, file_cleaner: C) -> Self {
         Self {
             jobs: Mutex::new(Vec::new()),
+            deletions: PartialDeletions::default(),
             reporter,
             file_cleaner: std::sync::Arc::new(file_cleaner),
             encoding_config: None,
@@ -956,7 +1148,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// # Panics
     ///
     /// Panics if the internal job-registry mutex has been poisoned.
-    pub fn register_job(&self, handle: TranscodingJobHandle) -> TranscodingJobHandle {
+    pub fn register_job(&self, mut handle: TranscodingJobHandle) -> TranscodingJobHandle {
+        // Even re-registering a previous handle must create a fresh owner.
+        handle.registration = TranscodeRegistration::default();
         let job = RegisteredJob {
             ping_timeout_ms: RegisteredJob::ping_timeout_for(handle.job_type),
             display: String::new(),
@@ -973,9 +1167,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             superseded: false,
             phase: JobPhase::Active,
             lifecycle: std::sync::Arc::default(),
+            previous: None,
             private_input: false,
         };
-        self.jobs.lock().expect("jobs lock poisoned").push(job);
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        self.deletions.cancel(&handle);
+        jobs.push(job);
         handle
     }
 
@@ -997,22 +1194,36 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         private_input: bool,
     ) -> Result<StartRegistration, TranscodeRefused> {
         let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
-        // A path still starting/stopping owns its output and reservation. Do
-        // not attach a second process or let old cleanup target a new job.
-        if jobs.iter().any(|job| {
-            job.handle.job_type == handle.job_type
-                && job.handle.path.eq_ignore_ascii_case(&handle.path)
-        }) {
-            return Err(TranscodeRefused::Server);
+        // Check capacity before displacing the owner. A seek may have asked
+        // ffmpeg to stop, but only an observed exit makes replacement safe.
+        let previous = jobs
+            .iter()
+            .position(|job| job.handle.path.eq_ignore_ascii_case(&handle.path));
+        if let Some(index) = previous {
+            let job = &jobs[index];
+            if job.is_stopping()
+                || job.handle.job_type != handle.job_type
+                || job.private_input != private_input
+                || (private_input
+                    && (job.user_id != user
+                        || job.handle.device_id != handle.device_id
+                        || job.handle.play_session_id != handle.play_session_id))
+                || job.lifecycle.try_lock().is_err()
+                || !job.running.as_ref().is_some_and(|r| r.child.has_exited())
+            {
+                return Err(TranscodeRefused::Server);
+            }
         }
+        let deletion = self.deletions.reserve(handle)?;
         let evicted = if encodes {
-            take_job_to_admit(&mut jobs, self.limits, user, handle.device_id.as_deref())?
+            take_job_to_admit(&mut jobs, self.limits, user, handle)?
         } else {
             None
         };
-        if let Some(evicted) = evicted {
-            return Ok(StartRegistration::Evict(evicted));
+        if let Some((evicted, cleanup)) = evicted {
+            return Ok(StartRegistration::Evict(evicted, cleanup));
         }
+        let previous = previous.map(|index| Box::new(jobs.remove(index)));
         let lifecycle = std::sync::Arc::new(tokio::sync::Mutex::new(()));
         let registration = std::sync::Arc::clone(&lifecycle)
             .try_lock_owned()
@@ -1030,9 +1241,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             superseded: false,
             phase: JobPhase::Active,
             lifecycle,
+            previous,
             private_input,
         });
-        Ok(StartRegistration::Ready(registration))
+        Ok(StartRegistration::Ready(registration, deletion))
     }
 
     async fn admit_encoding(
@@ -1041,17 +1253,27 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         user: Option<uuid::Uuid>,
         encodes: bool,
         private_input: bool,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, StartFfmpegError> {
+    ) -> Result<Startup<'_>, StartFfmpegError> {
         loop {
-            let evicted = match self.register_job_for_user(handle, user, encodes, private_input)? {
-                StartRegistration::Ready(registration) => return Ok(registration),
-                StartRegistration::Evict(evicted) => evicted,
-            };
-            let same_live_stream =
-                evicted.live_stream_id.is_some() && evicted.live_stream_id == handle.live_stream_id;
-            self.stop_job(&evicted, true, !same_live_stream)
-                .await
-                .map_err(|error| StartFfmpegError::Failed(error.to_string()))?;
+            let (evicted, cleanup) =
+                match self.register_job_for_user(handle, user, encodes, private_input)? {
+                    StartRegistration::Ready(lifecycle, deletion) => {
+                        return Ok(Startup {
+                            jobs: &self.jobs,
+                            lifecycle,
+                            _deletion: deletion,
+                            failed: false,
+                        });
+                    }
+                    StartRegistration::Evict(evicted, cleanup) => (evicted, cleanup),
+                };
+            self.stop_with_deletion(
+                &evicted,
+                StopRequest::Explicit(cleanup),
+                DeleteWhen::Background,
+            )
+            .await
+            .map_err(|error| StartFfmpegError::Failed(error.to_string()))?;
         }
     }
 
@@ -1134,6 +1356,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         } = request;
 
         let handle = TranscodingJobHandle {
+            registration: TranscodeRegistration::default(),
             play_session_id: state.play_session_id.clone(),
             path: output_path.to_string_lossy().into_owned(),
             job_type: state.transcoding_type,
@@ -1153,12 +1376,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         // reaper must not kill the job this request is waiting on. A guard, not
         // a count that stays: a start cancelled by a client disconnect drops
         // it, so its job is still reaped.
-        if self.is_superseded(&handle) {
-            self.stop_job(&handle, false, false)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        let registration = self
+        let mut registration = self
             .admit_encoding(
                 &handle,
                 user_id,
@@ -1168,17 +1386,14 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             .await?;
         let startup = TranscodeRequestGuard {
             manager: self,
-            lifecycle: std::sync::Arc::clone(tokio::sync::OwnedMutexGuard::mutex(&registration)),
+            lifecycle: std::sync::Arc::clone(tokio::sync::OwnedMutexGuard::mutex(
+                &registration.lifecycle,
+            )),
         };
 
         let (log_path, directory, display) =
-            match prepare_transcode_output(program, state, output_path, &arguments, &log_dir) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    self.remove_job_by_path(&handle.path, handle.job_type);
-                    return Err(error.into());
-                }
-            };
+            prepare_transcode_output(program, state, output_path, &arguments, &log_dir)
+                .inspect_err(|_| registration.failed = true)?;
         // Name what the job plays, so a later kill/reap log doesn't reduce to ids.
         self.set_job_display(&handle, &display);
 
@@ -1229,6 +1444,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 );
             })
             .await;
+        registration.failed = result.is_err();
         drop(registration);
         if let Err(error) = result {
             self.kill_and_remove(&handle, true, false).await;
@@ -1305,7 +1521,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             .map(|job| job.handle.clone())
             .collect();
         for handle in handles {
-            self.stop_job(&handle, true, true).await?;
+            self.stop_job(&handle, StopRequest::explicit(true, true))
+                .await?;
         }
         Ok(())
     }
@@ -1352,7 +1569,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             .map(|job| job.handle.clone())
             .collect();
         for handle in handles {
-            self.stop_job(&handle, true, false).await?;
+            self.stop_with_deletion(
+                &handle,
+                StopRequest::explicit(true, false),
+                DeleteWhen::Background,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1413,11 +1635,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
             if let Some(running) = jobs
                 .iter_mut()
-                .find(|job| {
-                    !job.is_stopping()
-                        && job.handle.job_type == handle.job_type
-                        && job.handle.path.eq_ignore_ascii_case(&handle.path)
-                })
+                .find(|job| !job.is_stopping() && job.handle.registration == handle.registration)
                 .and_then(|job| job.running.as_mut())
                 && !running.child.has_exited()
             {
@@ -1469,7 +1687,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         }
         let code = self.with_running(handle, |r| r.child.exit_code()).flatten();
         if code.unwrap_or(0) != 0 {
-            self.remove_job_by_path(&handle.path, handle.job_type);
+            // A process that ran owns its partial output until stop, retry
+            // or idle expiry. Its observed exit already frees the slot.
             // The bare exit code hides the actual cause (unreadable input, bad
             // args); ffmpeg's stderr in the transcode log names it.
             let tail = stderr_log_tail(stderr_log);
@@ -1582,38 +1801,63 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         delete_files: bool,
         close_live_stream: bool,
     ) {
-        if let Err(error) = self.stop_job(handle, delete_files, close_live_stream).await {
+        if let Err(error) = self
+            .stop_job(
+                handle,
+                StopRequest::explicit(delete_files, close_live_stream),
+            )
+            .await
+        {
             tracing::error!(error = %super::retained_input::redact_inputs(&error.to_string()), "transcode teardown failed; reservation retained");
         }
     }
 
     async fn stop_job(
         &self,
-        handle: &TranscodingJobHandle,
-        delete_files: bool,
-        close_live_stream: bool,
-    ) -> Result<(), ServiceError> {
-        let lifecycle = {
+        selected: &TranscodingJobHandle,
+        request: StopRequest,
+    ) -> Result<bool, ServiceError> {
+        self.stop_with_deletion(selected, request, DeleteWhen::Immediate)
+            .await
+    }
+
+    async fn stop_with_deletion(
+        &self,
+        selected: &TranscodingJobHandle,
+        request: StopRequest,
+        when: DeleteWhen,
+    ) -> Result<bool, ServiceError> {
+        // Selection may predate an await on a different job. Recheck the
+        // registration and idle eligibility atomically with marking it stopping.
+        let (lifecycle, handle, cleanup) = {
             let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
-            let Some(job) = jobs.iter_mut().find(|j| {
-                j.handle.job_type == handle.job_type
-                    && j.handle.path.eq_ignore_ascii_case(&handle.path)
+            let Some((job, cleanup)) = jobs.iter_mut().find_map(|job| {
+                let cleanup = job.cleanup_for(selected, request)?;
+                Some((job, cleanup))
             }) else {
-                return Ok(());
+                return Ok(false);
             };
-            job.phase = JobPhase::Stopping;
-            std::sync::Arc::clone(&job.lifecycle)
+            job.phase = JobPhase::Stopping(cleanup);
+            (
+                std::sync::Arc::clone(&job.lifecycle),
+                job.handle.clone(),
+                cleanup,
+            )
         };
+        let Cleanup {
+            delete_files,
+            close_live_stream,
+        } = cleanup;
         // Registration, concurrent stops and retries after cancellation all
         // join here. No synchronous registry mutex is held across an await.
-        let _lifecycle = lifecycle.lock().await;
+        let mut reservation = std::sync::Arc::clone(&lifecycle).lock_owned().await;
         let running = {
             let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
             let Some(job) = jobs
                 .iter_mut()
                 .find(|job| std::sync::Arc::ptr_eq(&job.lifecycle, &lifecycle))
             else {
-                return Ok(());
+                return Ok(false);
             };
             job.running.as_mut().map(|running| {
                 drop(running.segment_cleaner.take());
@@ -1625,6 +1869,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 )
             })
         };
+        let mut delayed = None;
         if let Some((child, controller, playlist_path, output_dir)) = running {
             // Stop rolling deletion before process and partial-file teardown.
             tracing::info!(
@@ -1661,27 +1906,35 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                // The directory scan and unlinks block, so they run on the
-                // blocking pool; awaited, so callers still go on only after them.
+                // Always run the directory scan and unlinks on the blocking pool.
+                // A playback stop awaits them, while eviction and DELETE do not.
                 let cleaner = std::sync::Arc::clone(&self.file_cleaner);
-                if let Err(error) = tokio::task::spawn_blocking(move || {
-                    cleaner.delete_partial_stream_files(&output_dir, &stem);
-                })
-                .await
-                {
-                    tracing::error!(path = %handle.path, %error, "deleting a killed transcode's partial files failed");
+                if matches!(when, DeleteWhen::Immediate) {
+                    reservation =
+                        PartialDeletions::clean_now(reservation, cleaner, output_dir, stem).await?;
+                } else {
+                    delayed = Some((cleaner, output_dir, stem));
                 }
             }
         }
         self.reporter
-            .on_job_killed(handle, delete_files, close_live_stream)
+            .on_job_killed(&handle, delete_files, close_live_stream)
             .await;
-        // Keep output/source ownership until cleanup and reporter completion.
-        self.jobs
-            .lock()
-            .expect("jobs lock poisoned")
-            .retain(|job| !std::sync::Arc::ptr_eq(&job.lifecycle, &lifecycle));
-        Ok(())
+        // Transfer ownership to the delayed deletion atomically with removal.
+        // Neither a slow child nor a failed reporter releases the path early.
+        let deletion = {
+            let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+            jobs.retain(|job| !std::sync::Arc::ptr_eq(&job.lifecycle, &lifecycle));
+            delayed.map(|(cleaner, output_dir, stem)| {
+                self.deletions.schedule(&handle, cleaner, output_dir, stem)
+            })
+        };
+        drop(reservation);
+        if let (DeleteWhen::AwaitDelayed, Some(task)) = (when, deletion) {
+            task.await
+                .map_err(|error| ServiceError::backend(error.to_string()))?;
+        }
+        Ok(true)
     }
 
     /// One sweep of the idle reaper: kills every job that has **no active
@@ -1699,32 +1952,33 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     ///
     /// Panics if the internal job-registry mutex has been poisoned.
     pub async fn reap_idle_jobs(&self) -> Vec<TranscodingJobHandle> {
-        let idle: Vec<(TranscodingJobHandle, String)> = {
+        let idle: Vec<_> = {
             let jobs = self.jobs.lock().expect("jobs lock poisoned");
             jobs.iter()
-                .filter(|j| {
-                    j.is_stopping()
-                        || (j.active_request_count <= 0
-                            && i64::try_from(j.last_activity.elapsed().as_millis())
-                                .unwrap_or(i64::MAX)
-                                > j.ping_timeout_ms)
-                })
-                .map(|j| (j.handle.clone(), j.display.clone()))
+                .filter(|job| job.cleanup_for(&job.handle, StopRequest::Reap).is_some())
+                .map(|job| (job.handle.clone(), job.display.clone()))
                 .collect()
         };
-        for (handle, playing_label) in &idle {
-            tracing::info!(
-                path = %handle.path,
-                play_session_id = handle.play_session_id.as_deref().unwrap_or(""),
-                device_id = handle.device_id.as_deref().unwrap_or(""),
-                playing = %playing_label,
-                "killing idle transcode job (no consumer within the ping timeout)"
-            );
-            // `OnTranscodeKillTimerStopped`: `KillTranscodingJob(job, true, _)` —
-            // the consumer is gone for good, so the tuner goes back.
-            self.kill_and_remove(handle, true, true).await;
+        let mut reaped = Vec::new();
+        for (handle, playing_label) in idle {
+            match self.stop_job(&handle, StopRequest::Reap).await {
+                Ok(true) => {
+                    tracing::info!(
+                        path = %handle.path,
+                        play_session_id = handle.play_session_id.as_deref().unwrap_or(""),
+                        device_id = handle.device_id.as_deref().unwrap_or(""),
+                        playing = %playing_label,
+                        "reaped transcode job"
+                    );
+                    reaped.push(handle);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::error!(error = %super::retained_input::redact_inputs(&error.to_string()), "transcode teardown failed; reservation retained");
+                }
+            }
         }
-        idle.into_iter().map(|(handle, _)| handle).collect()
+        reaped
     }
 
     /// Runs [`Self::reap_idle_jobs`], sweeping every `interval`, until the
@@ -1892,7 +2146,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
         if let Some(job) = jobs
             .iter_mut()
-            .find(|j| std::sync::Arc::ptr_eq(&j.lifecycle, lifecycle))
+            .find_map(|job| job.reader_owner(|j| std::sync::Arc::ptr_eq(&j.lifecycle, lifecycle)))
         {
             job.active_request_count = (job.active_request_count - 1).max(0);
             job.last_activity = std::time::Instant::now();
@@ -1910,24 +2164,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             .lock()
             .expect("jobs lock poisoned")
             .iter_mut()
-            .find(|j| {
-                j.handle.job_type == handle.job_type
-                    && j.handle.path.eq_ignore_ascii_case(&handle.path)
-            })
+            .find(|j| j.handle.registration == handle.registration)
         {
             display.clone_into(&mut job.display);
         }
-    }
-
-    /// Removes the registered job for `path`/`job_type` (no child teardown).
-    fn remove_job_by_path(&self, path: &str, job_type: TranscodingJobType) {
-        self.jobs.lock().expect("jobs lock poisoned").retain(|j| {
-            !(j.handle.job_type == job_type
-                && j.handle.path.eq_ignore_ascii_case(path)
-                && j.running
-                    .as_ref()
-                    .is_none_or(|running| running.child.has_exited()))
-        });
     }
 
     fn is_current(&self, lifecycle: &std::sync::Arc<tokio::sync::Mutex<()>>) -> bool {
@@ -1941,9 +2181,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// Attaches the live [`RunningJob`] to the registered entry for `handle`.
     fn attach_running(&self, handle: &TranscodingJobHandle, running: RunningJob) {
         let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
-        if let Some(job) = jobs.iter_mut().find(|j| {
-            j.handle.job_type == handle.job_type && j.handle.path.eq_ignore_ascii_case(&handle.path)
-        }) {
+        if let Some(job) = jobs
+            .iter_mut()
+            .find(|j| j.handle.registration == handle.registration)
+        {
+            self.deletions.cancel(handle);
+            job.previous = None;
             job.running = Some(running);
         }
     }
@@ -1956,11 +2199,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     ) -> Option<R> {
         let jobs = self.jobs.lock().expect("jobs lock poisoned");
         jobs.iter()
-            .find(|j| {
-                !j.is_stopping()
-                    && j.handle.job_type == handle.job_type
-                    && j.handle.path.eq_ignore_ascii_case(&handle.path)
-            })
+            .find(|j| !j.is_stopping() && j.handle.registration == handle.registration)
             .and_then(|j| j.running.as_ref())
             .map(f)
     }
@@ -2239,37 +2478,51 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManager for TranscodeManagerIm
         play_session_id: Option<&str>,
         delete_files: bool,
     ) -> Result<(), ServiceError> {
-        // Collect the matching handles under the lock, then tear each down via
-        // `kill_and_remove` (child.kill + partial-file delete + reporter) so a
-        // live spawned job's process is actually stopped, not just dropped.
-        let killed: Vec<TranscodingJobHandle> = {
-            let jobs = self.jobs.lock().expect("jobs lock poisoned");
-            jobs.iter()
-                .filter(|j| match play_session_id {
-                    Some(psid) if !psid.trim().is_empty() => j
-                        .handle
-                        .play_session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(psid)),
-                    _ => j
-                        .handle
-                        .device_id
-                        .as_deref()
-                        .is_some_and(|d| d.eq_ignore_ascii_case(device_id)),
-                })
-                .map(|j| j.handle.clone())
-                .collect()
-        };
-
-        for job in &killed {
-            // `KillTranscodingJobs` passes `closeLiveStream: false`; the session
-            // layer releases the stream on the stop report instead.
-            self.stop_job(job, delete_files, false).await?;
-        }
-        Ok(())
+        self.kill_matching(
+            device_id,
+            play_session_id,
+            delete_files,
+            DeleteWhen::AwaitDelayed,
+        )
+        .await
     }
 }
 impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
+    /// Stop the selected jobs now and let their partial files expire in the background.
+    ///
+    /// # Errors
+    /// Returns the process teardown error if a selected child cannot be stopped.
+    pub async fn stop_transcoding_jobs(
+        &self,
+        device_id: &str,
+        play_session_id: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        self.kill_matching(device_id, play_session_id, true, DeleteWhen::Background)
+            .await
+    }
+
+    async fn kill_matching(
+        &self,
+        device_id: &str,
+        play_session_id: Option<&str>,
+        delete_files: bool,
+        when: DeleteWhen,
+    ) -> Result<(), ServiceError> {
+        let killed: Vec<_> = self
+            .jobs
+            .lock()
+            .expect("jobs lock poisoned")
+            .iter()
+            .filter(|job| kill_selects(&job.handle, Some(device_id), play_session_id))
+            .map(|job| job.handle.clone())
+            .collect();
+        for job in &killed {
+            self.stop_with_deletion(job, StopRequest::explicit(delete_files, false), when)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Return the file extension for segments of the selected job.
     pub fn segment_extension(&self, handle: &TranscodingJobHandle) -> Option<String> {
         self.with_running(handle, |running| running.segment_extension.clone())
@@ -2323,11 +2576,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let process = {
             let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
             jobs.iter_mut()
-                .find(|j| {
-                    !j.is_stopping()
-                        && j.handle.job_type == handle.job_type
-                        && j.handle.path.eq_ignore_ascii_case(&handle.path)
-                })
+                .find(|j| !j.is_stopping() && j.handle.registration == handle.registration)
                 .and_then(|job| {
                     let running = job.running.as_mut()?;
                     // Stop rolling deletion with the process, as a teardown does.
@@ -2392,11 +2641,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// Report whether this job has been replaced.
     pub fn is_superseded(&self, handle: &TranscodingJobHandle) -> bool {
         let jobs = self.jobs.lock().expect("jobs lock poisoned");
-        jobs.iter().any(|j| {
-            j.superseded
-                && j.handle.job_type == handle.job_type
-                && j.handle.path.eq_ignore_ascii_case(&handle.path)
-        })
+        jobs.iter()
+            .any(|j| j.superseded && j.handle.registration == handle.registration)
     }
     /// Bind a reader progress callback to the active output file.
     pub fn request_progress_for_file(
@@ -2481,9 +2727,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         job: &TranscodingJobHandle,
     ) -> Result<(), ServiceError> {
         let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
-        if let Some(registered) = jobs.iter_mut().find(|j| {
-            j.handle.job_type == job.job_type && j.handle.path.eq_ignore_ascii_case(&job.path)
-        }) {
+        if let Some(registered) = jobs
+            .iter_mut()
+            .find_map(|owner| owner.reader_owner(|j| j.handle.registration == job.registration))
+        {
             // Mirror OnTranscodeEndRequest decrementing ActiveRequestCount; the
             // idle countdown starts from this moment.
             registered.active_request_count = (registered.active_request_count - 1).max(0);
@@ -2518,6 +2765,7 @@ mod tests {
         device: &str,
     ) -> TranscodingJobHandle {
         TranscodingJobHandle {
+            registration: super::TranscodeRegistration::default(),
             play_session_id: Some(session.to_owned()),
             path: path.to_owned(),
             job_type,
@@ -2611,6 +2859,101 @@ mod tests {
         m.register_job(handle("s3", "/t/c.m3u8", TranscodingJobType::Hls, "dev2"));
         m.kill_transcoding_jobs("dev1", None, false).await.unwrap();
         assert_eq!(m.active_job_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_stop_cannot_cross_into_a_private_replacement() {
+        let m = manager();
+        let owner = uuid::Uuid::from_u128(1);
+        let first = handle("session", "/first", TranscodingJobType::Hls, "device");
+        let old = handle("session", "/second", TranscodingJobType::Hls, "device");
+        for job in [&first, &old] {
+            m.register_job_for_user(job, Some(owner), true, false)
+                .unwrap();
+        }
+        // The first job is still registering. Stop selects both owned jobs,
+        // then waits on that first registration before touching the second.
+        let lifecycle = Arc::clone(&m.jobs.lock().unwrap()[0].lifecycle);
+        let blocked = lifecycle.lock().await;
+        let mut stop =
+            std::pin::pin!(m.kill_authorized_encoding(owner, false, "device", Some("session")));
+        assert!(futures_util::poll!(&mut stop).is_pending());
+        m.kill_and_remove(&old, false, false).await;
+        let replacement = handle("session", "/second", TranscodingJobType::Hls, "device");
+        let other = uuid::Uuid::from_u128(2);
+        m.register_job_for_user(&replacement, Some(other), true, true)
+            .unwrap();
+        drop(blocked);
+        stop.await.unwrap();
+        let jobs = m.jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 1, "stop reached the replacement");
+        assert_eq!(jobs[0].user_id, Some(other));
+        assert!(jobs[0].private_input && !jobs[0].is_stopping());
+    }
+
+    #[tokio::test]
+    async fn queued_reaper_rechecks_readers_and_pings() {
+        let m = manager();
+        for path in ["/first", "/reader", "/ping"] {
+            m.register_job(handle(path, path, TranscodingJobType::Hls, "device"));
+        }
+        for job in m.jobs.lock().unwrap().iter_mut() {
+            job.ping_timeout_ms = -1;
+        }
+        let lifecycle = Arc::clone(&m.jobs.lock().unwrap()[0].lifecycle);
+        let blocked = lifecycle.lock().await;
+        let mut sweep = std::pin::pin!(m.reap_idle_jobs());
+        assert!(futures_util::poll!(&mut sweep).is_pending());
+        let _reader = m
+            .begin_request_guard("/reader", TranscodingJobType::Hls)
+            .unwrap();
+        m.ping_transcoding_job("/ping", None).await.unwrap();
+        drop(blocked);
+        assert_eq!(sweep.await.len(), 1, "stale idle snapshot");
+        assert_eq!(m.active_job_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn canceled_seek_retry_preserves_files_and_tuner() {
+        let reporter = Arc::new(RecordingReporter::default());
+        let m = TranscodeManagerImpl::new(Arc::clone(&reporter));
+        let job = m.register_job(handle("seek", "/seek", TranscodingJobType::Hls, "device"));
+        let lifecycle = Arc::clone(&m.jobs.lock().unwrap()[0].lifecycle);
+        let blocked = lifecycle.lock().await;
+        {
+            let mut seek = std::pin::pin!(m.kill_and_remove(&job, false, false));
+            assert!(futures_util::poll!(&mut seek).is_pending());
+        }
+        drop(blocked);
+        assert_eq!(m.reap_idle_jobs().await.len(), 1);
+        assert_eq!(
+            *reporter.killed.lock().unwrap(),
+            [("/seek".to_owned(), false, false)]
+        );
+    }
+
+    #[tokio::test]
+    async fn old_reader_and_seek_cannot_act_on_identical_registration_metadata() {
+        let m = manager();
+        let old = m.register_job(handle("same", "/same", TranscodingJobType::Hls, "device"));
+        let reader = m
+            .on_transcode_begin_request("/same", TranscodingJobType::Hls)
+            .await
+            .unwrap()
+            .unwrap();
+        m.kill_and_remove(&old, false, false).await;
+        let current = m.register_job(old.clone());
+        let _guard = m
+            .begin_request_guard("/same", TranscodingJobType::Hls)
+            .unwrap();
+        m.on_transcode_end_request(&reader).await.unwrap();
+        let readers = m.jobs.lock().unwrap()[0].active_request_count;
+        assert_eq!(readers, 1);
+        m.supersede(&old).await;
+        m.kill_and_remove(&old, true, true).await;
+        assert_eq!(m.active_job_count(), 1);
+        m.kill_and_remove(&current, true, true).await;
+        assert_eq!(m.active_job_count(), 0);
     }
 
     /// A reporter that records the kills it was asked to perform.
@@ -2959,6 +3302,7 @@ mod start_ffmpeg_tests {
             ("/other.m3u8", "one", uuid::Uuid::from_u128(2)),
         ] {
             let handle = ferrofin_traits::media_encoding::TranscodingJobHandle {
+                registration: super::TranscodeRegistration::default(),
                 path: path.into(),
                 device_id: Some(device.into()),
                 play_session_id: Some("same-session".into()),
@@ -3328,7 +3672,13 @@ mod start_ffmpeg_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("exited with code 1"), "got: {err}");
+        assert_eq!(m.active_job_count(), 1, "the exited child owns its output");
+        assert!(playlist.exists());
+        m.kill_transcoding_jobs("dev", Some("sess"), true)
+            .await
+            .unwrap();
         assert_eq!(m.active_job_count(), 0);
+        assert!(!playlist.exists());
     }
 
     #[tokio::test]
@@ -3471,6 +3821,57 @@ mod start_ffmpeg_tests {
                 std::thread::current().id(),
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn canceled_stop_keeps_output_reserved_until_blocking_cleanup_finishes() {
+        // Dropping a Tokio task does not cancel a blocking filesystem operation.
+        // Pause the first deletion while the calling stop future is dropped.
+        type Rendezvous = (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        );
+        struct PausedCleaner(Mutex<Option<Rendezvous>>);
+        impl FileCleaner for PausedCleaner {
+            fn delete_partial_stream_files(&self, output_dir: &Path, playlist_stem: &str) {
+                let first = self.0.lock().unwrap().take();
+                if let Some((started, resume)) = first {
+                    let _ = started.send(());
+                    let _ = resume.blocking_recv();
+                }
+                FsFileCleaner.delete_partial_stream_files(output_dir, playlist_stem);
+            }
+        }
+
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        let cleaner = PausedCleaner(Mutex::new(Some((started, paused))));
+        let m = TranscodeManagerImpl::with_file_cleaner(NoopSessionReporter, cleaner);
+        let tmp = tempfile::tempdir().unwrap();
+        let playlist = tmp.path().join("s/out.m3u8");
+        let fake = FakeSegmentTranscoder::new(FakeScript {
+            extra_files: vec!["out.m3u8".to_owned()],
+            ..FakeScript::default()
+        });
+        let st = state(&playlist, Some(&playlist));
+        let job = m
+            .start_ffmpeg(&fake, ffmpeg_req(&st, &playlist, vec![]))
+            .await
+            .unwrap();
+        let lifecycle = Arc::clone(&m.jobs.lock().unwrap()[0].lifecycle);
+        tokio::select! {
+            entered = wait => entered.unwrap(),
+            () = m.kill_and_remove(&job, true, false) => panic!("stop returned during cleanup"),
+        }
+        let reserved = lifecycle.try_lock().is_err();
+        resume.send(()).unwrap();
+        assert!(
+            reserved,
+            "in-flight cleanup must keep the reservation after cancellation"
+        );
+        m.kill_and_remove(&job, true, false).await;
+        assert_eq!(m.active_job_count(), 0);
+        assert!(!playlist.exists());
     }
 
     #[tokio::test]

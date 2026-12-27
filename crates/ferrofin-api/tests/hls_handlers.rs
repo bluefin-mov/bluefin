@@ -2614,6 +2614,7 @@ async fn a_static_stream_reads_the_source_of_its_play_sessions_running_job() {
             rec: Arc::new(Recorded::default()),
             fail: None,
             running: Some(TranscodingJobHandle {
+                registration: ferrofin_traits::media_encoding::TranscodeRegistration::default(),
                 play_session_id: Some("job-session".to_owned()),
                 path: "/transcodes/running.m3u8".to_owned(),
                 job_type: ferrofin_traits::media_encoding::TranscodingJobType::Hls,

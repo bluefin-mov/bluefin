@@ -1456,9 +1456,8 @@ where
 
     async fn stop_encoding(&self, request: &HlsStreamRequest) -> Result<(), ServiceError> {
         let device = request.device_id.as_deref().unwrap_or_default();
-        use ferrofin_traits::media_encoding::TranscodeManager as _;
         self.manager
-            .kill_transcoding_jobs(device, request.play_session_id.as_deref(), true)
+            .stop_transcoding_jobs(device, request.play_session_id.as_deref())
             .await
     }
 
@@ -3427,6 +3426,12 @@ fn main() {
         let mgr = manager_capped_at_one(tmp.path());
         mgr.dynamic_segment(&req(), 0, false).await.unwrap();
         let playlist = tmp.path().join("out.m3u8").to_string_lossy().into_owned();
+        let original = mgr
+            .manager
+            .get_transcoding_job_by_path(&playlist, TranscodingJobType::Hls)
+            .await
+            .unwrap()
+            .unwrap();
         let _reading = match cause {
             NoStart::Refused => {
                 let held = take_the_slot(&mgr, tmp.path(), None).await;
@@ -3464,6 +3469,12 @@ fn main() {
         assert!(
             owner.is_some(),
             "{path:?} {cause:?}: its files lost their owner"
+        );
+        assert_eq!(owner.unwrap().registration, original.registration);
+        mgr.manager.kill_and_remove(&original, true, false).await;
+        assert!(
+            !std::path::Path::new(&playlist).exists(),
+            "the original owner still cleans its output"
         );
     }
 
@@ -4531,6 +4542,7 @@ fn main() {
             let (mgr, _) = manager_with(tmp.path(), script, "ts");
             std::fs::write(tmp.path().join("out0.ts"), b"seg").unwrap();
             mgr.manager.register_job(TranscodingJobHandle {
+                registration: ferrofin_traits::media_encoding::TranscodeRegistration::default(),
                 play_session_id: Some("sess".to_owned()),
                 path: tmp.path().join("out.m3u8").to_string_lossy().into_owned(),
                 job_type: TranscodingJobType::Hls,
@@ -4794,6 +4806,7 @@ fn main() {
         let (mgr, _) = manager_with(tmp.path(), FakeScript::default(), "ts");
         assert!(mgr.get_transcoding_job("play-1").await.unwrap().is_none());
         mgr.manager.register_job(TranscodingJobHandle {
+            registration: ferrofin_traits::media_encoding::TranscodeRegistration::default(),
             play_session_id: Some("play-1".to_owned()),
             path: tmp.path().join("job.m3u8").to_string_lossy().into_owned(),
             job_type: TranscodingJobType::Hls,

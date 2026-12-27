@@ -4542,6 +4542,7 @@ mod tests {
             ..source("other", vec![video_stream("h264"), audio_stream("aac")])
         };
         jobs.register_job(ferrofin_traits::media_encoding::TranscodingJobHandle {
+            registration: ferrofin_traits::media_encoding::TranscodeRegistration::default(),
             play_session_id: Some("job-session".to_owned()),
             path: "/transcodes/running.m3u8".to_owned(),
             job_type: TranscodingJobType::Hls,

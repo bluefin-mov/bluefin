@@ -14,16 +14,27 @@ setup() {
   for gate in verify adoption roundtrip parity bench; do fake_gate "repo/gates/$gate/run.sh"; done
   # Only exercise the runner here. Proof drivers have separate tests and
   # need the actual application sources and a pinned release environment.
-  for proof in playback music; do
+  for proof in playback music remote screen games server-actions; do
+    mkdir -p "repo/gates/$proof"
     cat > "repo/gates/$proof/verify.py" <<'EOS'
-import os, sys
+import hashlib, json, os, sys
 from pathlib import Path
 name = Path(__file__).parent.name
 print("checking " + name)
 if os.environ.get("FAKE_FAIL_PROOF") == name:
     sys.exit(1)
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+def fingerprint(data):
+    return digest(json.dumps(data, separators=(',', ':')).encode())
+sources = {"gates/" + name + "/verify.py": digest(Path(__file__).read_bytes())}
+proofs = []
+kinds = {"playback": ["kani", "verus", "tlc"], "music": ["kani", "verus"], "remote": ["kani", "verus"]}
+for kind in kinds.get(name, ["kani"]):
+    contract = dict(inputs={"source.sha256": digest(fingerprint(sources).encode())}, obligation={"kind": kind})
+    proofs.append(dict(contract=contract, receipt=dict(contract_sha256=fingerprint(contract))))
 with open(sys.argv[sys.argv.index("--out") + 1], "x") as receipt:
-    receipt.write(name)
+    json.dump(dict(sources=sources, proofs=proofs), receipt)
 EOS
   done
   cat > repo/gates/bench/gate.py <<'EOS'
@@ -67,6 +78,11 @@ esac
 echo "unexpected docker $*" >&2; exit 99
 EOS
   for tool in k6 ffmpeg ffprobe taskset sqlite3 curl; do printf '#!/usr/bin/env bash\nexit 0\n' > "bin/$tool"; done
+  # Adoption itself is a fixture in these runner tests. Its preflight
+  # imports should be as isolated from host packages as the tool shims.
+  mkdir -p "$TMP/python/PIL"
+  touch "$TMP/python/icu.py" "$TMP/python/PIL/__init__.py" "$TMP/python/PIL/Image.py"
+  export PYTHONPATH="$TMP/python${PYTHONPATH:+:$PYTHONPATH}"
   chmod +x bin/*
   PATH="$TMP/bin:$PATH"
   ORACLE=$(cat repo/gates/bench/testdata/jellyfin-image.txt)
@@ -127,9 +143,8 @@ session() { # the one session directory made under the root
   [[ "${lines[5]}" == "bench: env FERROFIN_BENCH_IMAGE=ferrofin:test gates/bench/run.sh "* ]]
   run repo/gates/run bench --image ferrofin:test --previous ferrofin:old --dry-run
   [ "$status" -eq 0 ]
-  [[ "${lines[1]}" == "proofs: python3 gates/playback/verify.py --out "*"playback-proofs.json" ]]
-  [[ "${lines[2]}" == "proofs: python3 gates/music/verify.py --out "*"music-proofs.json" ]]
-  [[ "${lines[3]}" == "bench: python3 gates/bench/gate.py ab ferrofin:old ferrofin:test "* ]]
+  [[ "${lines[1]}" == "proofs: python3 -B gates/prove.py --out "* ]]
+  [[ "${lines[2]}" == "bench: python3 gates/bench/gate.py ab ferrofin:old ferrofin:test "* ]]
   [ ! -e "$FAKE_CALLS" ]
   [ ! -e "$ROOT/runs" ]
   [ ! -e "$ROOT/gates.lock" ]
@@ -202,8 +217,7 @@ session() { # the one session directory made under the root
   s=$(session)
   [ "$(jq -r '.gates | to_entries | map("\(.key)=\(.value.status)/\(.value.exit)") | join(" ")' "$s/session.json")" = \
     "verify=failed/3 bench=passed/0" ]
-  [ "$(cat "$s/playback-proofs.json")" = playback ]
-  [ "$(cat "$s/music-proofs.json")" = music ]
+  [ "$(jq -r '.gates | keys | join(" ")' "$s/proofs.json")" = "games music playback remote screen server-actions" ]
   grep -qx "bench-gate ab ferrofin:old ferrofin:test --out $s/bench" "$FAKE_CALLS"
   [ "$(jq -r '.previous.ref' "$s/session.json")" = ferrofin:old ]
 }
@@ -213,8 +227,8 @@ session() { # the one session directory made under the root
   [ "$status" -eq 1 ]
   s=$(session)
   [ "$(jq -r .gates.bench.status "$s/session.json")" = failed ]
-  [[ "$(jq -r .gates.bench.note "$s/session.json")" == *"playback and music proofs"* ]]
-  [ "$(cat "$s/proofs.log")" = $'checking playback\nchecking music' ]
+  [[ "$(jq -r .gates.bench.note "$s/session.json")" == *"client and server proofs"* ]]
+  [ "$(grep "^checking " "$s/proofs.log")" = $'checking playback\nchecking music' ]
   [ ! -e "$s/music-proofs.json" ]
   [ ! -e "$FAKE_CALLS" ]
 }
@@ -223,7 +237,7 @@ session() { # the one session directory made under the root
   FAKE_FAIL_PROOF=playback run repo/gates/run bench --image ferrofin:test --previous ferrofin:old
   [ "$status" -eq 1 ]
   s=$(session)
-  [ "$(cat "$s/proofs.log")" = "checking playback" ]
+  [ "$(grep "^checking " "$s/proofs.log")" = "checking playback" ]
   [ ! -e "$s/music-proofs.json" ]
   [ ! -e "$FAKE_CALLS" ]
 }
@@ -395,4 +409,15 @@ session() { # the one session directory made under the root
   [ "$(jq -r '.gates | to_entries | map("\(.key)=\(.value.status)") | join(" ")' "$s/session.json")" = "verify=passed adoption=failed" ]
   [[ "$(jq -r .gates.adoption.note "$s/session.json")" == "the image ferrofin:test moved off sha256:"* ]]
   run ! grep -q '^adoption ' "$FAKE_CALLS"
+}
+
+@test "gates/run: server proof failure retains client evidence but blocks a release" {
+  FAKE_FAIL_PROOF=server-actions run repo/gates/run bench --image ferrofin:test --previous ferrofin:old
+  [ "$status" -eq 1 ]
+  s=$(session)
+  [ -s "$s/remote-proofs.json" ]
+  [ -s "$s/screen-proofs.json" ]
+  [ -s "$s/games-proofs.json" ]
+  [ ! -e "$s/proofs.json" ]
+  [ ! -e "$FAKE_CALLS" ]
 }
