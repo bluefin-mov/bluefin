@@ -14,12 +14,51 @@ import UIKit
         try super.tearDownWithError()
     }
 
+    func testMusicHomeTabsAndCompactPlayer() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        application = app
+        app.launchArguments = ["--bluefin-ui-music-dock", "--bluefin-ui-open-music", "-bluefin.appearance", "2"]
+        app.launch()
+        let bar = app.tabBars.firstMatch, mini = app.buttons["expandMusicPlayer"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 20))
+        XCTAssertTrue(mini.waitForExistence(timeout: 10))
+        for name in ["Home", "New", "Radio", "Library", "Search"] {
+            let control = bar.buttons[name]
+            XCTAssertTrue(control.waitForExistence(timeout: 8), name)
+            if !control.isSelected { control.tap() }
+            XCTAssertTrue(mini.waitForExistence(timeout: 5))
+            attach(app, phase: name, fullScreen: true)
+            if name == "Library" {
+                XCTAssertTrue(app.buttons["musicLibrary_Playlists"].isHittable)
+                XCTAssertTrue(app.buttons["musicLibrary_Songs"].isHittable)
+            }
+        }
+        mini.tap()
+        let title = app.staticTexts["nowPlayingTitle"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10))
+        // A named element swipe is constrained to the 26pt title. Start on
+        // that title and pull down through the full player, as a person would.
+        let start = title.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: 170)))
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(mini.waitForExistence(timeout: 10))
+        XCTAssertTrue(mini.isHittable)
+        mini.tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        app.buttons["Close Now Playing"].tap()
+        XCTAssertTrue(title.waitForNonExistence(timeout: 5))
+    }
+
     func testMusicLibraryKeepsSearchPlayerAndTabsReachableInsideSongs() {
         continueAfterFailure = false
         let app = XCUIApplication()
         application = app
         app.launchArguments = ["--bluefin-ui-music-dock", "--bluefin-ui-open-music"]
         app.launch()
+        let library = app.tabBars.buttons["Library"]
+        XCTAssertTrue(library.waitForExistence(timeout: 20))
+        library.tap()
         let songs = app.buttons["musicLibrary_Songs"]
         XCTAssertTrue(songs.waitForExistence(timeout: 20))
         songs.tap()
@@ -37,6 +76,44 @@ import UIKit
         close.tap()
         XCTAssertTrue(mini.waitForExistence(timeout: 10))
         XCTAssertTrue(mini.isHittable && filter.isHittable)
+    }
+
+    func testNowPlayingScrollBackBeforeMinimizing() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        application = app
+        app.launchArguments = ["--bluefin-ui-music-dock", "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let mini = app.buttons["expandMusicPlayer"]
+        XCTAssertTrue(mini.waitForExistence(timeout: 20))
+        mini.tap()
+        let viewport = app.scrollViews["nowPlayingViewport"]
+        let title = app.staticTexts["nowPlayingTitle"]
+        XCTAssertTrue(viewport.waitForExistence(timeout: 10))
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        let top = title.frame.minY
+        func drag(_ from: CGFloat, _ to: CGFloat) {
+            let start = viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: from))
+            let end = viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: to))
+            start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+        }
+        drag(0.75, 0.45)
+        XCTAssertLessThan(title.frame.minY, top - 10)
+        drag(0.2, 0.85)
+        XCTAssertTrue(viewport.exists && title.exists)
+        XCTAssertEqual(title.frame.minY, top, accuracy: 3)
+        drag(0.2, 0.85)
+        XCTAssertTrue(viewport.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(mini.isHittable)
+        mini.tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        drag(0.75, 0.45)
+        let minimize = app.buttons["minimizeFromBottom"]
+        XCTAssertTrue(minimize.isHittable)
+        minimize.tap()
+        XCTAssertTrue(viewport.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(mini.isHittable)
     }
 
     func testNowPlayingCollapsesAndReopensFromSharedCatalog() {
@@ -63,6 +140,7 @@ import UIKit
             mini.tap()
             XCTAssertTrue(title.waitForExistence(timeout: 10))
             XCTAssertEqual(title.label, "Original audio check")
+            XCTAssertFalse(app.buttons["minimizeFromBottom"].exists)
             XCTAssertTrue(app.buttons["Close Now Playing"].isHittable)
             XCTAssertTrue(app.buttons["musicPlayPause"].isHittable)
             for element in [title, app.buttons["Close Now Playing"], app.buttons["musicPlayPause"]] {
@@ -72,12 +150,14 @@ import UIKit
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.3))
             start.press(forDuration: 0.08, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.77)))
             XCTAssertTrue(mini.waitForExistence(timeout: 10))
-            mini.tap()
+            mini.swipeUp()
             XCTAssertTrue(title.waitForExistence(timeout: 10))
             XCTAssertEqual(title.label, "Original audio check")
             app.buttons["Close Now Playing"].tap()
             XCTAssertTrue(mini.waitForExistence(timeout: 10))
         }
+        app.buttons["room-close"].tap()
+        XCTAssertTrue(mini.waitForNonExistence(timeout: 5))
     }
 
     func testSelectedGlassInBothAppearances() {

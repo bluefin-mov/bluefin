@@ -123,7 +123,7 @@ enum RustBridge {
         }
     }
 
-    static func acquireAdmission(for operation: String) async throws -> Admission {
+    static func acquireAdmission(for operation: String, background: Bool = false) async throws -> Admission {
         if operation == "meshWarmConnection" {
             return .warm(try await MeshWarmAdmission.shared.acquire())
         }
@@ -132,7 +132,7 @@ enum RustBridge {
             return .invitation(try await inviteAdmission.acquire())
         }
         if cleanupOperations.contains(operation) || operation == "meshNetworkChanged" { return .local }
-        return .ordinary(try await CoreAdmission.shared.acquire(artwork: operation == "meshImage"))
+        return .ordinary(try await CoreAdmission.shared.acquire(artwork: operation == "meshImage", background: background))
     }
 
     /// Rust owns protocol validation, device profiles, playback planning, and API requests.
@@ -153,7 +153,7 @@ enum RustBridge {
         return value
     }
 
-    static func call<T: Decodable & Sendable>(_ operation: String, session: AccountSession? = nil, fields: [String: Any] = [:], as type: T.Type = T.self) async throws -> T {
+    static func call<T: Decodable & Sendable>(_ operation: String, session: AccountSession? = nil, fields: [String: Any] = [:], background: Bool = false, as type: T.Type = T.self) async throws -> T {
         let cleanup = cleanupOperations.contains(operation)
         guard MeshOwnerOperation(rawValue: operation) == nil else {
             throw BluefinError.message("Account ownership is established only while restoring or adopting a checked connection.")
@@ -245,10 +245,10 @@ enum RustBridge {
         // Capture the immutable process owner before the first admission await.
         // A queued call keeps that stamp after sign-out; it cannot re-admit its key.
         // Three ordinary calls leave room for one bounded health probe.
-        let admission = try await acquireAdmission(for: operation)
+        let admission = try await acquireAdmission(for: operation, background: background)
         defer { Task { await admission.release() } }
         if !cleanup { try Task.checkCancellation() }
-        let (response, decoded) = try await Task.detached(priority: .userInitiated) { () -> (Data, Result<T, Error>) in
+        let (response, decoded) = try await Task.detached(priority: background ? .utility : .userInitiated) { () -> (Data, Result<T, Error>) in
             guard let json = String(data: data, encoding: .utf8) else { throw BluefinError.message("The request could not be encoded.") }
             return try json.withCString { input in
                 if operation == "freeLibraryResource" || operation == "externalSourceResource" {

@@ -4,6 +4,7 @@
 pub(super) struct Pull {
     start: Option<(u64, f32, f32)>,
     dragging: bool,
+    full_card: bool,
 }
 
 // A gesture sample is expressed in viewport points. The native video
@@ -104,12 +105,12 @@ impl Pull {
     ) -> bool {
         if kind == "pointerdown" {
             let single = self.start.is_none();
-            self.start = (single
-                && x > width * 0.1
-                && x < width * 0.9
-                && y > height * 0.18
-                && y < height * 0.76)
-                .then_some((id, x, y));
+            let inside = if self.full_card {
+                (0.0..width).contains(&x) && (0.0..height).contains(&y)
+            } else {
+                x > width * 0.1 && x < width * 0.9 && y > height * 0.18 && y < height * 0.76
+            };
+            self.start = (single && inside).then_some((id, x, y));
             return false;
         }
         let Some((finger, x0, y0)) = self.start else {
@@ -121,7 +122,8 @@ impl Pull {
             self.start = None;
         } else if kind == "pointerup" {
             self.start = None;
-            return dy >= (height * 0.15).clamp(55., 112.) && dy > 2. * dx;
+            let threshold = if self.full_card { 48. } else { (height * 0.15).clamp(55., 112.) };
+            return dy >= threshold && dy > 2. * dx;
         }
         false
     }
@@ -221,6 +223,15 @@ pub(super) fn listener(cx: &Context<Bluefin>) -> gpui::Div {
                             cx.stop_propagation();
                             cx.notify();
                             return;
+                        }
+                        // Scrollable music panels own their gesture. Do not let
+                        // it fall through to the generic page-dismiss handler.
+                        if ui.music.expanded() && !ui.can_pull_player() {
+                            ui.pull = Pull::default();
+                            return;
+                        }
+                        if e.phase == Started {
+                            ui.pull.full_card = ui.music.expanded() && ui.player.is_some();
                         }
                         if ui.player.is_some() && ui.can_pull_player() {
                             if let Some(drag) = ui.pull.player(
@@ -499,6 +510,17 @@ mod tests {
                 assert_eq!(slide.sample(300., 600., false), (0., close));
             }
         }
+    }
+
+    #[test]
+    fn music_pull_includes_the_lower_controls_and_preserves_horizontal_movement() {
+        let mut pull = Pull { full_card: true, ..Default::default() };
+        for (x, y) in [(6., 22.), (393., 680.), (160., 734.)] {
+            assert!(!pull.pointer(1, "pointerdown", x, y, 400., 800.));
+            assert!(pull.pointer(1, "pointerup", x, y + 55., 400., 800.));
+        }
+        assert!(!pull.pointer(1, "pointerdown", 90., 660., 400., 800.));
+        assert!(!pull.pointer(1, "pointerup", 180., 715., 400., 800.));
     }
 
     #[test]

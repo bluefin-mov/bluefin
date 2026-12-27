@@ -13,11 +13,13 @@ private final class SameOriginImages: NSObject, URLSessionTaskDelegate, URLSessi
         return URLSession(configuration: config, delegate: shared, delegateQueue: nil)
     }()
     private let diskLock = NSLock()
+    // Memory lookups must not wait behind disk compression, writes or pruning.
+    private let stateLock = NSLock()
     private var epoch = UUID()
     private var directory: URL? {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appendingPathComponent("Bluefin/Artwork", isDirectory: true)
     }
-    func generation() -> UUID { diskLock.lock(); defer { diskLock.unlock() }; return epoch }
+    func generation() -> UUID { stateLock.lock(); defer { stateLock.unlock() }; return epoch }
     private func diskURL(_ key: String) -> URL? {
         directory?.appendingPathComponent(SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined() + ".jpg")
     }
@@ -30,7 +32,7 @@ private final class SameOriginImages: NSObject, URLSessionTaskDelegate, URLSessi
     func storeFile(_ data: Data, key: String, generation: UUID) {
         guard data.count <= 2 * 1024 * 1024 else { return }
         diskLock.lock(); defer { diskLock.unlock() }
-        guard epoch == generation, let directory, let file = diskURL(key) else { return }
+        guard self.generation() == generation, let directory, let file = diskURL(key) else { return }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try data.write(to: file, options: .atomic)
@@ -47,20 +49,22 @@ private final class SameOriginImages: NSObject, URLSessionTaskDelegate, URLSessi
         } catch { /* Artwork caching never prevents browsing or playback. */ }
     }
     func cachedImage(_ key: NSString, generation: UUID) -> UIImage? {
-        diskLock.lock(); defer { diskLock.unlock() }
+        stateLock.lock(); defer { stateLock.unlock() }
         guard epoch == generation else { return nil }
         return cache.object(forKey: key)
     }
     func cacheImage(_ image: UIImage, key: NSString, generation: UUID) -> Bool {
-        diskLock.lock(); defer { diskLock.unlock() }
+        stateLock.lock(); defer { stateLock.unlock() }
         guard epoch == generation else { return false }
         cache.setObject(image, forKey: key, cost: Int(image.size.width * image.size.height * 4))
         return true
     }
     func clear() {
         diskLock.lock(); defer { diskLock.unlock() }
+        stateLock.lock()
         epoch = UUID()
         cache.removeAllObjects()
+        stateLock.unlock()
         if let directory { try? FileManager.default.removeItem(at: directory) }
     }
     let cache: NSCache<NSString, UIImage> = {
@@ -267,7 +271,11 @@ struct Artwork: View {
               source.id.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else { return .stop }
         while components.path.hasSuffix("/") { components.path.removeLast() }
         components.path += "/Items/\(source.id)/Images/\(source.kind)"
-        components.queryItems = [URLQueryItem(name: "maxWidth", value: String(width)), URLQueryItem(name: "quality", value: "85")]
+        // Decode already caps the longest dimension. Bound both server axes too,
+        // so portrait/very tall artwork is not transferred above that pixel budget.
+        components.queryItems = [URLQueryItem(name: "maxWidth", value: String(width)),
+                                 URLQueryItem(name: "maxHeight", value: String(width)),
+                                 URLQueryItem(name: "quality", value: "85")]
         if let tag = source.tag { components.queryItems?.append(URLQueryItem(name: "tag", value: tag)) }
         guard let url = components.url else { return .stop }
         return await fetchResource(url: url, session: session, width: width, key: key, generation: generation)
@@ -284,7 +292,10 @@ struct Artwork: View {
             do {
                 let response: MeshArtworkBytes = try await RustBridge.call("meshImage", session: session,
                     fields: ["resource": url.absoluteString])
-                guard response.mime.hasPrefix("image/"), let data = Data(base64Encoded: response.bytesBase64),
+                if response.status == 404 || response.status == 410 { return .missing }
+                guard response.status == nil || response.status == 200,
+                      let mime = response.mime, mime.hasPrefix("image/"),
+                      let bytes = response.bytesBase64, let data = Data(base64Encoded: bytes),
                       data.count <= 5 * 1024 * 1024,
                       let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
                       let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -409,4 +420,8 @@ struct Artwork: View {
     }
 }
 
-private struct MeshArtworkBytes: Decodable, Sendable { let bytesBase64: String; let mime: String }
+struct MeshArtworkBytes: Decodable, Sendable {
+    let status: Int?
+    let bytesBase64: String?
+    let mime: String?
+}

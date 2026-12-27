@@ -1,13 +1,15 @@
 // Deploy as the entry module with the existing availability.mjs module.
-// Route /remote.html and the current immutable player's .br.bin through
+// Route /remote.html, /catalog/apple-music/token and the current immutable .br.bin through
 // the Worker before assets. Do not apply the static host's Content-Encoding
 // rule to the backing object. Its bytes have already been compressed.
 import availability from './availability.mjs'
+import {appleMusicToken} from './apple-music-token.mjs'
 
 const compressedPlayer = /^\/assets\/[a-f0-9]{24}\/bluefin\.wasm\.br\.bin$/
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url)
+    if (url.pathname === '/catalog/apple-music/token') return appleMusicToken(request, env)
     // The native viewer approves one exact URL. Resolve the host's clean
     // HTML path internally, never redirect the approved top-level page.
     if (url.pathname === '/remote.html') {

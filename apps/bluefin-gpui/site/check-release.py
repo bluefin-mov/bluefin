@@ -113,8 +113,10 @@ def verify_source(archive, expected):
         "Cargo.lock", "Cargo.toml", "build-web.sh", "src/lib.rs", "site/source.py",
         "site/package.mjs", "site/index.html", "site/availability.mjs",
         "site/music-auth.html", "site/music-auth.js", "music-panel.js",
+        "site/apple-music.js", "site/apple-music.d.ts", "site/apple-music-token.mjs",
         "desktop/launcher.rs", "desktop/package.py", "GAMES.md",
     ))
+    required.add("apps/bluefin-universal/apple-music.js")
     required.update(CLIENT + "/site/legal/" + s for s in POLICIES)
     required.update(str(p.relative_to(ROOT)) for p in game_inputs())
     required.update(expected)
@@ -230,6 +232,9 @@ def verify_package(site, extra=()):
         require(file.read_bytes() in credits, f"Missing credits for {file.name}")
     for name, file in VENDOR.items():
         require((assets / name).read_bytes() == file.read_bytes(), f"Unexpected vendor file {name}")
+    for name, file in {"apple-music.js": APP / "site/apple-music.js",
+                       "apple-music-controller.js": APP.parent / "bluefin-universal/apple-music.js"}.items():
+        require((assets / name).read_bytes() == file.read_bytes(), f"Stale Apple Music adapter {name}")
     for name in POLICIES:
         require((site / name).read_bytes() == (APP / "site/legal" / name).read_bytes(), f"Stale {name}")
     for name in ("music-auth.html", "music-auth.js"):

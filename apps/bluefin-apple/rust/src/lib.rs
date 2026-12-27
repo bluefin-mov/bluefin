@@ -1419,7 +1419,9 @@ pub fn call(v: &Value) -> Result<Value> {
                 ("Recursive", "true".into()),
                 (
                     "Fields",
-                    if music_fields || v.get("searchScope").and_then(Value::as_str).is_some() {
+                    if music_fields {
+                        premium::BROWSE_FIELDS
+                    } else if v.get("searchScope").and_then(Value::as_str).is_some() {
                         "PrimaryImageAspectRatio,Overview,Genres,DateCreated,ProviderIds"
                     } else {
                         "PrimaryImageAspectRatio,Overview,Genres,DateCreated"
@@ -1453,6 +1455,8 @@ pub fn call(v: &Value) -> Result<Value> {
                     count(v, "startIndex", 0, 1_000_000)?,
                     count(v, "limit", 50, 200)?,
                 )
+            } else if music_fields {
+                Ok(json!({"Items":items.iter().map(premium::browse_project).collect::<Vec<_>>(),"TotalRecordCount":total}))
             } else {
                 Ok(json!({"Items":items,"TotalRecordCount":total}))
             }

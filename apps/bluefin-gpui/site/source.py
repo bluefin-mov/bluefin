@@ -21,6 +21,7 @@ INPUTS = [
     "apps/bluefin-universal/vendor", "apps/bluefin-universal/README.md", "apps/bluefin-universal/mesh-platform.js",
     "apps/bluefin-universal/web-player.js", "apps/bluefin-universal/device-links-platform.js",
     "apps/bluefin-universal/device-peer-media-platform.js",
+    "apps/bluefin-universal/apple-music.js",
 ]
 SKIP = (
     CLIENT + "/tvos/",

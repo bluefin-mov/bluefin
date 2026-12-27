@@ -65,7 +65,9 @@ impl Lane {
     }
     pub(super) fn accepts(self, tile: &Tile) -> bool {
         match self {
-            Self::Songs | Self::Recent | Self::Favorites => shuffle::song(tile),
+            Self::Songs => shuffle::song(tile)
+                || (tile.source == crate::apple_music::SOURCE && tile.category == "Audio"),
+            Self::Recent | Self::Favorites => shuffle::song(tile),
             Self::Albums => tile.category == "MusicAlbum",
             Self::Artists => tile.category == "MusicArtist",
             Self::Playlists => tile.category == "Playlist",
@@ -168,10 +170,13 @@ fn normalized(value: &str) -> String {
 }
 fn rank(row: &Tile) -> Option<music_policy::Source> {
     use music_policy::Source;
-    if !shuffle::song(row) || row.plan["playable"] == false {
+    let song = shuffle::song(row)
+        || (row.source == crate::apple_music::SOURCE && row.category == "Audio");
+    if !song || row.plan["playable"] == false {
         return None;
     }
     Some(match row.source.as_str() {
+        super::apple_music::SOURCE => Source::AppleMusic,
         attached::SOURCE if row.plan["appleMusic"] == true => Source::AppleMusic,
         instance::LIBRARY | plex_source::SOURCE => Source::Nas,
         instance::DEVICE | attached::SOURCE | "browser-files" => Source::Device,

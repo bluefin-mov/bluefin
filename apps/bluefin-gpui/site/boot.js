@@ -1,4 +1,17 @@
 import './install.js'
+import './apple-music-controller.js'
+import {createAppleMusicSource} from './apple-music.js'
+globalThis.bluefinAppleMusicSource = createAppleMusicSource({
+  changed:snapshot=>globalThis.dispatchEvent(new CustomEvent('bluefin-apple-music-changed',{detail:snapshot})),
+  beforePlay:async()=>{
+    globalThis.dispatchEvent(new CustomEvent('bluefin-retire-media',{detail:{source:'appleMusic'}}))
+    for (const media of document.querySelectorAll('audio,video')) media.pause()
+  }
+})
+globalThis.addEventListener('pagehide',event=>{
+  if (event.persisted) globalThis.bluefinAppleMusicSource.disconnect()
+  else globalThis.bluefinAppleMusicSource.destroy()
+})
 import { installRelease } from './release.js'
 import { prepare, warmPlayer } from './startup.js'
 import { openProfile, profileState, profileChanged, readBackup } from './vault.js'

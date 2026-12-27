@@ -78,6 +78,87 @@ private struct VideoOpening: View {
     }
 }
 
+#if os(iOS)
+/// One dock for the current decoder. Minimize/restore only changes its presentation.
+struct BluefinMiniPlayer<Preview: View>: View {
+    let title: String
+    var subtitle: String? = nil
+    let playing: Bool
+    let restore: () -> Void
+    let toggle: () -> Void
+    let close: () -> Void
+    var pictureInPicture: (() -> Void)? = nil
+    var next: (() -> Void)? = nil
+    var native = false
+    var inline = false
+    var busy = false
+    @ViewBuilder var preview: () -> Preview
+    @GestureState private var translation: CGSize = .zero
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var height: CGFloat {
+        #if BLUEFIN_GPUI_FIRST || BLUEFIN_ROOMS
+        native ? 48 : RoomLayout.shared.height
+        #else
+        native ? 48 : 62
+        #endif
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: restore) {
+                HStack(spacing: 8) {
+                    preview().clipShape(RoundedRectangle(cornerRadius: 9)).allowsHitTesting(false)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title).font(.system(size: 14, weight: .semibold))
+                        if let subtitle, !subtitle.isEmpty {
+                            Text(subtitle).font(.caption).opacity(0.8)
+                        }
+                    }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                }.frame(maxHeight: .infinity).contentShape(Rectangle())
+            }
+            .accessibilityLabel(subtitle == nil ? "Restore player" : "Now playing, " + title)
+            .accessibilityIdentifier(subtitle == nil ? "mini-restore" : "expandMusicPlayer")
+            if let pictureInPicture {
+                Button("PiP", action: pictureInPicture)
+                    .font(.system(size: 14)).frame(width: 44, height: 44)
+                    .accessibilityLabel("Picture in Picture")
+            }
+            control(playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play", toggle)
+                .disabled(busy).accessibilityIdentifier("room-play")
+            if !inline {
+                if let next { control("forward.fill", "Next track", next).disabled(busy) }
+                control("xmark", "Close player", close).accessibilityIdentifier("room-close")
+            }
+        }
+        .buttonStyle(.plain).foregroundStyle(native ? Color.primary : Color.white)
+        .padding(.horizontal, inline ? 2 : 8)
+        .frame(height: height)
+        .background { if !native { Color.clear.cinemaGlass(height / 2) } }
+        .accessibilityElement(children: .contain).accessibilityIdentifier("bluefinMiniPlayer")
+        .offset(reduceMotion || native ? .zero : translation)
+        .simultaneousGesture(DragGesture(minimumDistance: 8, coordinateSpace: .global)
+            .updating($translation) { drag, offset, _ in offset = drag.translation }
+            .onEnded { drag in
+                let d = drag.translation
+                if d.height < -34 && -d.height > abs(d.width) { restore() }
+                else if abs(d.width) > max(34, abs(d.height)),
+                        (d.width < 0 && drag.location.x < 22 ||
+                         d.width > 0 && drag.location.x > UIScreen.main.bounds.width - 22) {
+                    pictureInPicture?()
+                }
+            })
+    }
+
+    private func control(_ icon: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).font(.system(size: 18, weight: .semibold))
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }.accessibilityLabel(label)
+    }
+}
+#endif
+
 #if BLUEFIN_GPUI_FIRST || BLUEFIN_GPUI_TV || BLUEFIN_ROOMS
 /// Rust builds this immutable description from the browser's room and
 /// transport templates, including the real room order and GPUI mini metrics.
@@ -335,7 +416,6 @@ struct RoomPlayer: View {
     @StateObject private var captions = RoomCaptions()
     @StateObject private var output = RoomOutput()
     @GestureState private var pull: CGFloat = 0
-    @GestureState private var miniDrag: CGSize = .zero
     private let layout = RoomLayout.shared
 
     init(player: AVPlayer, playback: PlaybackController? = nil, movie: Bool, title: String = "", close: @escaping () -> Void,
@@ -1227,51 +1307,19 @@ struct RoomPlayer: View {
 
     #if os(iOS)
     private var mini: some View {
-        HStack(spacing: 0) {
-            Button(action: restore) {
-                HStack(spacing: 8) {
-                    VideoPlane(output: output)
-                        .frame(width: layout.previewWidth, height: layout.previewHeight)
-                        .background(.black).clipShape(RoundedRectangle(cornerRadius: 10))
-                        .allowsHitTesting(false)
-                    Text(playback?.item.displayTitle ?? RoomLayout.name(options.kind))
-                        .font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: .infinity).contentShape(Rectangle())
-            }.accessibilityLabel("Restore player").accessibilityIdentifier("mini-restore")
-            if outputs.contains("pip") {
-                Button("PiP") { output.toggle() }
-                    .font(.system(size: 14)).frame(width: 44, height: 44)
-                    .accessibilityLabel("Picture in Picture")
-            }
-            ForEach(["play", "close"], id: \.self) { key in
-                Button { run(key) } label: {
-                    Image(systemName: symbol(key) ?? "xmark")
-                        .font(.system(size: 18, weight: .semibold)).frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }.accessibilityLabel(label(key)).accessibilityIdentifier("room-" + key)
-            }
+        BluefinMiniPlayer(title: playback?.item.displayTitle ?? RoomLayout.name(options.kind),
+                          playing: playing, restore: restore,
+                          toggle: { run("play") }, close: { run("close") },
+                          pictureInPicture: outputs.contains("pip") ? { output.toggle() } : nil) {
+            VideoPlane(output: output)
+                .frame(width: layout.previewWidth, height: layout.previewHeight)
+                .background(.black)
         }
-        .buttonStyle(.plain).foregroundStyle(.white).padding(.horizontal, 8)
-        .frame(height: layout.height).roomGlass(radius: layout.height / 2)
-        .accessibilityElement(children: .contain).accessibilityIdentifier("bluefinMiniPlayer")
         .overlay(alignment: .top) {
             if let msg = output.notice {
                 Text(msg).font(.caption).padding(8).roomGlass().offset(y: -44)
             }
         }
-        .offset(miniDrag)
-        .simultaneousGesture(DragGesture(minimumDistance: 8, coordinateSpace: .global)
-            .updating($miniDrag) { drag, offset, _ in offset = drag.translation }
-            .onEnded { drag in
-                let d = drag.translation
-                if d.height < -34 && -d.height > abs(d.width) { restore() }
-                else if abs(d.width) > max(34, abs(d.height)),
-                        (d.width < 0 && drag.location.x < 22 ||
-                         d.width > 0 && drag.location.x > UIScreen.main.bounds.width - 22) {
-                    output.toggle()
-                }
-            })
     }
     #endif
     private var room: some View {

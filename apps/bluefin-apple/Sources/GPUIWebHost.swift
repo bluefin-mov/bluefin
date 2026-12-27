@@ -11,6 +11,10 @@ struct GPUIHost: View {
     @State private var showingLibraries = false
     @State private var showingSettings = false
     @State private var showingMusic = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var usesMusicTabs: Bool {
+        primary && showingMusic && BluefinPlayerPlacement.usesNativeAccessory(at: typeSize)
+    }
     @State private var startAtMusicServices = false
     @State private var dockHeight = 0
     @State private var dockBottom = NativeMusicDock.defaultBottom
@@ -104,16 +108,24 @@ struct GPUIHost: View {
         #endif
         .overlay {
             if showingMusic {
-                MusicHubView(openSettings: { showingSettings = true }, startInLibrary: true,
-                             startInServices: startAtMusicServices, bottomAccessoryHeight: CGFloat(dockHeight),
-                             closeLibrary: { showingMusic = false })
-                    .environment(\.bluefinConnect, { showingConnect = true })
+                Group {
+                    if #available(iOS 26, *), usesMusicTabs {
+                        MusicTabs(startInServices: startAtMusicServices,
+                                  settings: { showingSettings = true },
+                                  close: { showingMusic = false })
+                    } else {
+                        MusicHubView(openSettings: { showingSettings = true }, startInLibrary: startAtMusicServices,
+                                     startInServices: startAtMusicServices, bottomAccessoryHeight: CGFloat(dockHeight),
+                                     closeLibrary: { showingMusic = false })
+                    }
+                }
+                .environment(\.bluefinConnect, { showingConnect = true })
                 .background(BluefinStyle.background.ignoresSafeArea())
                 .tint(BluefinStyle.accent)
             }
         }
         .overlay(alignment: .bottom) {
-            if primary {
+            if primary && !usesMusicTabs {
                 NativeMusicDock(bottom: showingMusic ? MusicHubView.tabBarHeight + 6 : dockBottom, height: $dockHeight)
             }
         }
@@ -172,6 +184,96 @@ struct GPUIHost: View {
             Button("Cancel", role: .cancel) {}
         } message: { url in
             Text(verbatim: url.absoluteString)
+        }
+    }
+}
+
+/// Each tab retains its own navigation stack. The system moves the single
+/// accessory between the expanded and inline bars as the user scrolls.
+@available(iOS 26, *)
+private struct MusicTabs: View {
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.bluefinConnect) private var connect
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var selected: MusicDestination
+    @State private var showServices: Bool
+    let settings: () -> Void
+    let close: () -> Void
+
+    init(startInServices: Bool, settings: @escaping () -> Void, close: @escaping () -> Void) {
+        _selected = State(initialValue: startInServices ? .library : .initial)
+        _showServices = State(initialValue: startInServices)
+        self.settings = settings
+        self.close = close
+    }
+
+    var body: some View {
+        TabView(selection: $selected) {
+            ForEach(MusicDestination.allCases.filter { $0 != .search }) { tab in
+                Tab(tab.rawValue, systemImage: tab.symbol, value: tab) {
+                    section(tab)
+                }
+            }
+            Tab(value: MusicDestination.search, role: .search) {
+                section(.search)
+            }
+        }
+        .tabBarMinimizeBehavior(reduceMotion ? .never : .onScrollDown)
+        .modifier(NativeTabBarAccessory(appleMusic: store.appleMusic, deviceMusic: store.deviceMusic,
+                                       hidden: store.playback.map { $0.item.Type != "Audio" } ?? false))
+        .foregroundStyle(.primary)
+        .sheet(isPresented: $showServices) {
+            BluefinNavigation {
+                MusicServicesView().toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { showServices = false } }
+                }
+            }
+            .modifier(LibraryFeedback(active: true))
+        }
+    }
+
+    private func section(_ tab: MusicDestination) -> some View {
+        NavigationStack {
+            page(tab)
+                .navigationTitle(tab.rawValue)
+                .navigationBarTitleDisplayMode(.large)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            if !store.preview {
+                                ConnectAppleMusicButton(apple: store.appleMusic)
+                            }
+                            Button { showServices = true } label: {
+                                Label("Connect & Import Music", systemImage: "person.crop.circle.badge.plus")
+                            }
+                            NavigationLink(destination: MusicAssistantHostView()) {
+                                Label("Music Assistant", systemImage: "hifispeaker.2")
+                            }
+                            if let connect {
+                                Button(action: connect) { Label("Bluefin Connect", systemImage: "qrcode") }
+                            }
+                            Button(action: settings) { Label("Settings", systemImage: "gearshape") }
+                        } label: {
+                            Label("Music account and services", systemImage: "person.crop.circle")
+                        }
+                        .accessibilityIdentifier("musicServices")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(action: close) { Label("Close Music", systemImage: "xmark") }
+                    }
+                }
+        }
+
+    }
+
+    @ViewBuilder private func page(_ tab: MusicDestination) -> some View {
+        switch tab {
+        case .listen:
+            MusicHomeView(showLibrary: { selected = .library }, showSearch: { selected = .search })
+        case .discover: MusicNewView()
+        case .radio: MusicRadioView()
+        case .library: UnifiedMusicLibraryHomeView()
+        case .search: MusicSearchTab()
         }
     }
 }

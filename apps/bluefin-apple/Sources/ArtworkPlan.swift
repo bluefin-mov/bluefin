@@ -83,9 +83,11 @@ enum ArtworkPlan {
             append(item.ParentThumbItemId, "Thumb", item.ParentThumbImageTag)
             append(item.ParentBackdropItemId, "Backdrop/0", item.ParentBackdropImageTags?.first)
         }
-        append(item.Id, "Primary", item.ImageTags?["Primary"])
+        append(item.Id, "Primary", item.ImageTags?["Primary"], allowUntagged: item.Type == "MusicAlbum")
         if item.Type == "Audio" {
-            append(item.AlbumId, "Primary", item.AlbumPrimaryImageTag)
+            // NAS listings can retain AlbumId while omitting image tags. Ask for
+            // the known album once instead of probing the song's absent cover.
+            append(item.AlbumId, "Primary", item.AlbumPrimaryImageTag, allowUntagged: true)
         }
         append(item.ParentPrimaryImageItemId, "Primary", item.ParentPrimaryImageTag)
         if result.isEmpty { append(item.Id, "Primary", nil, allowUntagged: true) }

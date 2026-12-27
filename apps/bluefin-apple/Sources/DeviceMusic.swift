@@ -858,7 +858,24 @@ private struct DeviceMusicMiniPlayer: View {
         }
     }
 
+    var inline = false
     var body: some View {
+        #if os(iOS)
+        if !textSize.isAccessibilitySize {
+            let side: CGFloat = inline ? 30 : nativeAccessory ? 36 : 45
+            BluefinMiniPlayer(title: player.item.title, subtitle: player.isSharedSong ? "Shared song" : "On this device",
+                              playing: player.isPlaying, restore: expand, toggle: player.toggle,
+                              close: { model.stopPlayback(player) },
+                              next: player.isSharedSong ? nil : { model.advance(forward: true, store: store) },
+                              native: nativeAccessory, inline: inline, busy: model.busy) {
+                MusicCover(item: player.item, radius: 7).frame(width: side, height: side)
+            }.padding(.horizontal, nativeAccessory ? 0 : 10)
+        } else { expandedLayout }
+        #else
+        expandedLayout
+        #endif
+    }
+    private var expandedLayout: some View {
         layout {
             Button(action: expand) {
                 HStack(spacing: 14) {
@@ -897,20 +914,9 @@ private struct DeviceMusicNativeAccessory: View {
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
 
     var body: some View {
-        if placement == .inline {
-            HStack(spacing: 8) {
-                Button(action: expand) {
-                    Text(player.item.title).font(.subheadline).lineLimit(1)
-                }.buttonStyle(.plain).accessibilityLabel("Now playing, \(player.item.title)")
-                Button { player.toggle() } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .frame(minWidth: 44, minHeight: 44)
-                }.buttonStyle(.plain).accessibilityLabel(player.isPlaying ? "Pause" : "Play")
-            }
-        } else {
-            DeviceMusicMiniPlayer(model: model, player: player, nativeAccessory: true, expand: expand)
-                .environmentObject(store)
-        }
+        DeviceMusicMiniPlayer(model: model, player: player, nativeAccessory: true,
+                              expand: expand, inline: placement == .inline)
+            .environmentObject(store)
     }
 }
 #endif
@@ -947,7 +953,7 @@ private struct DeviceMusicPlayer: View {
                 FittedMusicPage { cover } controls: { controls }
             }
         }.background(BluefinBackground())
-            .collapseNowPlayingOnSwipe { dismiss() }
+            .collapseNowPlayingOnSwipe(scrollablePanel: showingLyrics && !player.isSharedSong) { dismiss() }
     }
     private var cover: some View { MusicCover(item: player.item, radius: 18).aspectRatio(1, contentMode: .fit) }
     @ViewBuilder private var controls: some View {

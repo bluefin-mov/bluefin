@@ -274,6 +274,8 @@ struct NowPlayingFit: Layout {
 }
 
 struct FittedMusicPage<Artwork: View, Controls: View>: View {
+    @State private var needsScrolling = false
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
     @ViewBuilder let artwork: () -> Artwork
     @ViewBuilder let controls: () -> Controls
@@ -285,17 +287,31 @@ struct FittedMusicPage<Artwork: View, Controls: View>: View {
                     artwork().frame(maxWidth: .infinity, maxHeight: .infinity)
                     controls().frame(maxWidth: .infinity)
                 }
+                .onGeometryChange(for: Bool.self) { content in
+                    content.size.height > region.size.height + 1
+                } action: { needsScrolling = $0 }
             }
             .scrollBounceBehavior(.basedOnSize)
+            .accessibilityIdentifier("nowPlayingViewport")
+            #if os(iOS)
+            // Measure against the full region above. The inset belongs to the
+            // scroll view so adding the button cannot itself create overflow.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if needsScrolling { NowPlayingMinimize { dismiss() } }
+            }
+            #endif
         }.padding(.horizontal, 18).padding(.vertical, 6)
     }
 }
 #endif
 
 extension View {
-    @ViewBuilder func collapseNowPlayingOnSwipe(perform collapse: @escaping () -> Void) -> some View {
+    @ViewBuilder func collapseNowPlayingOnSwipe(scrollablePanel: Bool = false, perform collapse: @escaping () -> Void) -> some View {
         #if os(iOS)
-        background(NowPlayingCollapsePan(collapse: collapse))
+        safeAreaInset(edge: .bottom, spacing: 0) {
+            if scrollablePanel { NowPlayingMinimize(action: collapse) }
+        }
+        .background(NowPlayingCollapsePan(collapse: collapse))
         #else
         self
         #endif
@@ -303,9 +319,47 @@ extension View {
 }
 
 #if os(iOS)
+private struct NowPlayingMinimize: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.down")
+                .font(.body.weight(.semibold))
+                .frame(width: 90, height: 36)
+                .modifier(BluefinGlassSurface(cornerRadius: 18))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Minimize player")
+        .accessibilityIdentifier("minimizeFromBottom")
+    }
+}
+
 enum NowPlayingSwipe {
-    static func shouldCollapse(_ displacement: CGSize) -> Bool {
-        displacement.height >= max(48, 1.5 * abs(displacement.width))
+    /// Decide at touch-down. UIKit may already have moved a short distance by
+    /// the time gestureRecognizerShouldBegin runs. A return to the top belongs
+    /// to the scroll view for that entire drag, including its overscroll.
+    static func allowsPull(from touched: UIView?, through root: UIView?) -> Bool {
+        var view = touched
+        while let current = view {
+            if let scroll = current as? UIScrollView, scroll.isScrollEnabled {
+                let inset = scroll.adjustedContentInset
+                if scroll.contentSize.height + inset.top + inset.bottom > scroll.bounds.height + 1,
+                   scroll.contentOffset.y + inset.top > 0.5 {
+                    return false
+                }
+            }
+            if current === root { break }
+            view = current.superview
+        }
+        return true
+    }
+
+    static func shouldCollapse(_ displacement: CGSize, verticalVelocity: CGFloat = 0) -> Bool {
+        let threshold: CGFloat = verticalVelocity >= 400 ? 16 : 48
+        return displacement.height >= max(threshold, 1.5 * abs(displacement.width))
     }
 }
 
@@ -353,7 +407,6 @@ private struct NowPlayingCollapsePan: UIViewRepresentable {
         private weak var marker: Marker?
         private let pan = UIPanGestureRecognizer()
         private var collapsed = false
-        private weak var scrollView: UIScrollView?
 
         init(collapse: @escaping () -> Void) {
             self.collapse = collapse
@@ -388,7 +441,8 @@ private struct NowPlayingCollapsePan: UIViewRepresentable {
             if pan.state == .began { collapsed = false }
             guard !collapsed, pan.state == .changed || pan.state == .ended else { return }
             let offset = pan.translation(in: pan.view)
-            if NowPlayingSwipe.shouldCollapse(CGSize(width: offset.x, height: offset.y)) {
+            if NowPlayingSwipe.shouldCollapse(CGSize(width: offset.x, height: offset.y),
+                                             verticalVelocity: pan.velocity(in: pan.view).y) {
                 collapsed = true
                 collapse()
             }
@@ -396,25 +450,15 @@ private struct NowPlayingCollapsePan: UIViewRepresentable {
 
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let marker, marker.window != nil else { return false }
-            scrollView = nil
-            var view = touch.view
-            while let next = view {
-                if let scroll = next as? UIScrollView {
-                    scrollView = scroll
-                    break
-                }
-                view = next.superview
-            }
             return marker.bounds.contains(touch.location(in: marker))
+                && NowPlayingSwipe.allowsPull(from: touch.view, through: recognizer.view)
         }
 
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
-            if let scrollView, scrollView.contentOffset.y > -scrollView.adjustedContentInset.top + 1 {
-                return false
-            }
             let velocity = pan.velocity(in: pan.view)
-            return velocity.y > 1.5 * abs(velocity.x)
+            let direction = velocity == .zero ? pan.translation(in: pan.view) : velocity
+            return direction.y > 1.5 * abs(direction.x)
         }
 
         func gestureRecognizer(_ recognizer: UIGestureRecognizer,
@@ -480,3 +524,221 @@ struct NowPlayingAtmosphere: View {
         }.ignoresSafeArea().accessibilityHidden(true).allowsHitTesting(false)
     }
 }
+
+#if os(iOS)
+/// Radio uses the same authenticated channel catalog and playback path as CarPlay.
+struct MusicRadioView: View {
+    @EnvironmentObject private var store: LibraryStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var stations: [MediaItem] = []
+    @State private var loading = false
+    @State private var failed = false
+    @State private var nextIndex = 0
+    @State private var hasMore = false
+    @State private var requestID = UUID()
+
+    private var background: Color { colorScheme == .dark ? .black : Color(uiColor: .systemBackground) }
+    private var genres: [String] {
+        Array(Set(stations.flatMap { $0.Genres ?? [] }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }))
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 30) {
+                if stations.isEmpty {
+                    if loading { ProgressView("Loading radio").frame(maxWidth: .infinity).padding(.vertical, 40) }
+                    else { emptyState }
+                } else {
+                    featured
+                    stationGrid
+                    let onAir = stations.filter { $0.CurrentProgram?.Name?.isEmpty == false }
+                    if !onAir.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            heading("On Air Now")
+                            ForEach(onAir.prefix(6)) { station in
+                                MusicRadioStationRow(station: station)
+                                if station.Id != onAir.prefix(6).last?.Id { Divider().padding(.leading, 66) }
+                            }
+                        }
+                    }
+                    if !genres.isEmpty { genreBrowser }
+                    if failed {
+                        Text("More stations couldn’t be loaded. Your current stations are still available.")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    if hasMore || failed {
+                        Button { Task { await load(more: true) } } label: {
+                            Label(loading ? "Loading stations" : "Load more stations", systemImage: "arrow.clockwise")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }.disabled(loading).tint(BluefinStyle.accent)
+                    }
+                }
+            }.padding(.horizontal, 20).padding(.top, 12).padding(.bottom, 28)
+        }
+        .background(background.ignoresSafeArea())
+        .task(id: store.accountContext) { await load() }
+        .refreshable { await load() }
+        .accessibilityIdentifier("musicRadio")
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+    }
+
+    private var featured: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            heading("Hear Nonstop Music")
+            GeometryReader { geometry in
+                let width = max(140, (geometry.size.width - 14) / 2)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 14) {
+                        ForEach(stations.prefix(8)) { station in
+                            Button { play(station) } label: {
+                                VStack(alignment: .leading, spacing: 9) {
+                                    ZStack(alignment: .bottomLeading) {
+                                        Artwork(item: station).frame(width: width, height: 128).clipped()
+                                        LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .center, endPoint: .bottom)
+                                        Label("LIVE RADIO", systemImage: "dot.radiowaves.left.and.right")
+                                            .font(.system(size: 10, weight: .bold)).foregroundStyle(.white).padding(10)
+                                    }.clipShape(RoundedRectangle(cornerRadius: 10))
+                                    Text(station.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                                    Text(station.Genres?.first ?? "Live from your library")
+                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }.frame(width: width, alignment: .leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain).disabled(store.startingPlayback)
+                                .accessibilityLabel("Play \(station.title)")
+                        }
+                    }
+                }
+            }.frame(height: typeSize.isAccessibilitySize ? 250 : 204)
+        }
+    }
+
+    private var stationGrid: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            heading("Stations")
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: typeSize.isAccessibilitySize ? 2 : 3), alignment: .leading, spacing: 20) {
+                ForEach(stations) { station in
+                    Button { play(station) } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            MusicCover(item: station, radius: 12)
+                            Text(station.title).font(.subheadline.weight(.medium)).lineLimit(2)
+                        }.frame(maxWidth: .infinity, alignment: .topLeading).contentShape(Rectangle())
+                    }.buttonStyle(.plain).disabled(store.startingPlayback)
+                        .accessibilityLabel("Play \(station.title)")
+                }
+            }
+        }
+    }
+
+    private var genreBrowser: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            heading("Browse by Genre").padding(.bottom, 8)
+            ForEach(genres, id: \.self) { genre in
+                NavigationLink {
+                    MusicRadioGenreView(genre: genre, stations: stations.filter { $0.Genres?.contains(genre) == true })
+                } label: {
+                    HStack {
+                        Text(genre).font(.body.weight(.medium))
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    }.frame(minHeight: 48).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                Divider()
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            heading("Hear Nonstop Music")
+            ZStack {
+                RoundedRectangle(cornerRadius: 18).fill(BluefinStyle.accent.opacity(0.12))
+                Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 64, weight: .light)).foregroundStyle(BluefinStyle.accent)
+            }.frame(height: 160).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(failed ? "Radio is unavailable" : "Your stations belong here").font(.title3.bold())
+                Text(failed ? "We couldn’t load radio from your connected library. Try again to reconnect." : "Radio stations from your connected server appear here. Add radio channels to your server to listen live.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            if failed {
+                Button("Try Again") { Task { await load() } }.buttonStyle(.bordered).tint(BluefinStyle.accent)
+            }
+            NavigationLink(destination: MusicLibraryView()) {
+                Label("Explore Your Library", systemImage: "music.note.list").frame(minHeight: 44)
+            }.tint(BluefinStyle.accent)
+            // Bundled original samples remain playable without a connected library.
+            PreloadedSampleShelf(scope: .music)
+        }
+    }
+
+    private func play(_ station: MediaItem) {
+        Task { await store.play(station) }
+    }
+
+    @MainActor private func load(more: Bool = false) async {
+        let context = store.accountContext
+        let request = UUID()
+        requestID = request
+        if !more { stations = []; nextIndex = 0; hasMore = false }
+        failed = false
+        guard store.signedIn, !store.preview else { loading = false; return }
+        loading = true
+        defer { if store.accountContext == context, requestID == request { loading = false } }
+        do {
+            let page: ItemPage = try await store.authenticated("liveChannels", fields: ["type": "Radio", "limit": 60, "startIndex": nextIndex])
+            try Task.checkCancellation()
+            guard store.accountContext == context, requestID == request else { return }
+            var known = Set(stations.map(\.Id))
+            stations.append(contentsOf: page.Items.filter { known.insert($0.Id).inserted })
+            nextIndex += page.Items.count
+            hasMore = !page.Items.isEmpty && (page.TotalRecordCount.map { nextIndex < $0 } ?? (page.Items.count == 60))
+        } catch is CancellationError {} catch {
+            guard store.accountContext == context, requestID == request else { return }
+            failed = true
+        }
+    }
+}
+
+private struct MusicRadioStationRow: View {
+    let station: MediaItem
+    @EnvironmentObject private var store: LibraryStore
+
+    var body: some View {
+        Button { Task { await store.play(station) } } label: {
+            HStack(spacing: 14) {
+                MusicCover(item: station, radius: 8).frame(width: 52, height: 52)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(station.CurrentProgram?.Name ?? station.title).font(.body.weight(.medium)).lineLimit(2)
+                    Text(station.CurrentProgram?.Name == nil ? (station.Genres?.joined(separator: " · ") ?? "Live radio") : station.title)
+                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "play.fill").font(.subheadline).foregroundStyle(BluefinStyle.accent)
+            }.frame(minHeight: 60).contentShape(Rectangle())
+        }.buttonStyle(.plain).disabled(store.startingPlayback)
+            .accessibilityElement(children: .combine).accessibilityHint("Plays this radio station")
+    }
+}
+
+private struct MusicRadioGenreView: View {
+    let genre: String
+    let stations: [MediaItem]
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 8) {
+                ForEach(stations) { station in
+                    MusicRadioStationRow(station: station)
+                    Divider().padding(.leading, 66)
+                }
+            }.padding(20)
+        }
+        .background((colorScheme == .dark ? Color.black : Color(uiColor: .systemBackground)).ignoresSafeArea())
+        .navigationTitle(genre).navigationBarTitleDisplayMode(.large)
+    }
+}
+#endif

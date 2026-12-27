@@ -488,6 +488,62 @@ pub const COMPACT_ACCEPT: &str = "*/*, application/vnd.bluefin.frames-v1;q=0.1";
 pub const FRAME_HEADER: &str = "x-bluefin-frames";
 pub const PLAYBACK_HEADER: &str = "x-bluefin-owner-playback";
 
+/// Offer the transport alternative only when ordinary HTTP content negotiation
+/// is absent or accepts every type. A specific caller preference stays intact.
+pub fn offer_compact_response(headers: &mut Vec<(String, String)>) {
+    let accepts: Vec<_> = headers.iter().enumerate()
+        .filter(|(_, (key, _))| key.eq_ignore_ascii_case("accept"))
+        .map(|(index, _)| index).collect();
+    match accepts.as_slice() {
+        [] => headers.push(("accept".into(), COMPACT_ACCEPT.into())),
+        [index] if headers[*index].1.trim() == "*/*" => {
+            headers[*index].1 = COMPACT_ACCEPT.into();
+        }
+        _ => {}
+    }
+}
+
+/// No response marker means the legacy JSON records used by earlier hosts.
+/// Unknown or duplicated markers must never be guessed or treated as EOF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResponseEncoding { Legacy, Binary, Zlib }
+impl ResponseEncoding {
+    pub fn from_headers(headers: &[(String, String)]) -> Result<Self> {
+        let mut modes = headers.iter().filter(|(key, _)| key.eq_ignore_ascii_case(FRAME_HEADER));
+        match (modes.next(), modes.next()) {
+            (None, None) => Ok(Self::Legacy),
+            (Some((_, mode)), None) if mode == "binary-v1" => Ok(Self::Binary),
+            (Some((_, mode)), None) if mode == "zlib-v1" => Ok(Self::Zlib),
+            _ => Err(Error::InvalidMessage),
+        }
+    }
+    pub fn is_binary(self) -> bool { self != Self::Legacy }
+    /// Both the encoded input and decoded result keep the existing byte limit.
+    /// Require the checksum and explicit end of exactly one complete stream.
+    pub fn decode_body(self, bytes: Vec<u8>, limit: usize) -> Result<Vec<u8>> {
+        if bytes.len() > limit { return Err(Error::TooLarge); }
+        if self != Self::Zlib { return Ok(bytes); }
+        use flate2::{Decompress, FlushDecompress, Status};
+        let mut decoder = Decompress::new(true);
+        let mut output = Vec::new();
+        let mut block = [0; RESPONSE_CHUNK_BYTES];
+        loop {
+            let before_in = decoder.total_in();
+            let before_out = decoder.total_out();
+            let status = decoder.decompress(&bytes[before_in as usize..], &mut block,
+                FlushDecompress::None).map_err(|_| Error::InvalidMessage)?;
+            let count = (decoder.total_out() - before_out) as usize;
+            if output.len().saturating_add(count) > limit { return Err(Error::TooLarge); }
+            output.extend_from_slice(&block[..count]);
+            if status == Status::StreamEnd {
+                return if decoder.total_in() as usize == bytes.len() { Ok(output) }
+                    else { Err(Error::InvalidMessage) };
+            }
+            if decoder.total_in() == before_in && count == 0 { return Err(Error::InvalidMessage); }
+        }
+    }
+}
+
 /// A proof is only valid for one channel, account session and exact playback
 /// operation. No signed command can be reused as a storage or device command.
 pub fn playback_message(

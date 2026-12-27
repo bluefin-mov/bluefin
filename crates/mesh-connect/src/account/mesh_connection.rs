@@ -5,7 +5,7 @@ use super::{RESPONSE_MAX, Result, err, text};
 use crate::native::{DeviceIdentity, RelayPolicy};
 use crate::{
     Error as MeshError, ServerAddress,
-    protocol::{Envelope, FinishRejectionReason, Request, Response, ResponsePart},
+    protocol::{Envelope, FinishRejectionReason, Request, Response, ResponseEncoding, offer_compact_response},
 };
 use base64_022::{
     Engine as _,
@@ -685,13 +685,7 @@ pub fn call(v: &Value, operation: &str) -> Result<Value> {
                 return Err(err("Unsupported mesh image route."));
             }
             let response = runtime()?.block_on(fetch(v, &config, "GET", &path, &[], None, true))?;
-            if response.status != 200
-                || !response.mime.starts_with("image/")
-                || response.bytes.len() > 5 * 1024 * 1024
-            {
-                return Err(failure());
-            }
-            Ok(json!({"bytesBase64":STANDARD.encode(response.bytes),"mime":response.mime}))
+            mesh_image_value(response)
         }
         "meshNetworkChanged" => {
             Ok(json!({"notified":runtime()?.block_on(pool::network_changed())}))
@@ -851,6 +845,21 @@ impl Config {
         Ok(result)
     }
 }
+// Expose only confirmed absence so native clients can try a distinct inherited
+// image. Denials, backoff, malformed payloads and transport errors stay terminal.
+fn mesh_image_value(response: HttpResponse) -> Result<Value> {
+    if matches!(response.status, 404 | 410) {
+        return Ok(json!({"status": response.status}));
+    }
+    if response.status != 200
+        || !response.mime.starts_with("image/")
+        || response.bytes.len() > 5 * 1024 * 1024
+    {
+        return Err(failure());
+    }
+    Ok(json!({"bytesBase64":STANDARD.encode(response.bytes),"mime":response.mime}))
+}
+
 pub(super) struct HttpResponse {
     pub status: u16,
     pub mime: String,
@@ -868,6 +877,8 @@ fn request_payload(
     if bytes.len() > request_body_limit(method, path) {
         return Err(err("This mesh request is too large."));
     }
+    let mut headers = headers.to_vec();
+    offer_compact_response(&mut headers);
     let mut request = json!({"method":method,"path":path,"headers":headers,"body":[]});
     if !media
         && ((method == "PUT" && path == "/sports/api/v1/preferences")
@@ -1033,10 +1044,15 @@ async fn fetch_attempt_with_reuse(
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case("etag"))
         .map(|(_, v)| v.clone());
+    let encoding = ResponseEncoding::from_headers(&headers)?;
+    if encoding == ResponseEncoding::Zlib
+        && (media || request["method"] != "GET" || mime.split(';').next().unwrap_or("").trim() != "application/json")
+    {
+        return Err(MeshError::InvalidMessage.into());
+    }
     let mut bytes = Vec::new();
     loop {
-        let frame: Envelope<ResponsePart> = connection.receive().await?;
-        let Some(chunk) = frame.into_chunk()? else {
+        let Some(chunk) = connection.receive_response_part(encoding.is_binary()).await? else {
             break;
         };
         if bytes.len().saturating_add(chunk.len()) > response_limit {
@@ -1044,6 +1060,7 @@ async fn fetch_attempt_with_reuse(
         }
         bytes.extend(chunk);
     }
+    let bytes = encoding.decode_body(bytes, response_limit)?;
     lease.release();
     Ok(HttpResponse {
         status,
@@ -1273,7 +1290,7 @@ mod sports_preference_body_tests {
         .unwrap();
         assert_eq!(request["body"], json!([]));
         assert_eq!(request["json_body"], value);
-        assert_eq!(request["headers"], json!(headers));
+        assert_eq!(request["headers"], json!([headers[0].clone(), ("accept".to_owned(), crate::protocol::COMPACT_ACCEPT.to_owned())]));
         let frame = json!({"version":1,"body":{"type":"control","session_id":"s".repeat(64),
             "binding":"b".repeat(64),"request":request}});
         assert!(serde_json::to_vec(&frame).unwrap().len() < 65_536);

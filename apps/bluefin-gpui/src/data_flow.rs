@@ -159,7 +159,8 @@ impl Bluefin {
                 | super::attached::SOURCE
                 | plex_source::SOURCE
                 | "browser-files"
-                | "library-card" => true,
+                | "library-card"
+                | super::apple_music::SOURCE => true,
                 super::podcasts::SOURCE => self.preferences.podcast_follows.contains(&t.id),
                 _ => false,
             }
@@ -192,6 +193,8 @@ impl Bluefin {
             return;
         }
         self.poll_music_import();
+        #[cfg(target_family = "wasm")]
+        self.sync_apple_music(cx);
         self.rails.invalidate();
         #[cfg(test)]
         {
@@ -335,9 +338,17 @@ impl Bluefin {
                 .collect();
         }
         let local = self
-            .on_device
+            .apple_music
             .rows
             .iter()
+            .filter(|t| {
+                self.shelf == Shelf::Music
+                    && catalog::matches(t, self.shelf, &self.query)
+                    && t.parent.as_ref() == self.parent.as_ref()
+                        .filter(|p| p.source == super::apple_music::SOURCE)
+                        .map(|p| &p.id)
+            })
+            .chain(&self.on_device.rows)
             .chain(&self.attached.rows)
             .chain(&self.library.rows)
             .chain(&self.plex.rows)

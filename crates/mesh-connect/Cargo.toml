@@ -26,6 +26,7 @@ base64-022 = { workspace = true, default-features = true, optional = true }
 httparse = { workspace = true, default-features = true, optional = true }
 serde = { workspace = true, default-features = true, features = ["derive"] }
 serde_json = { workspace = true, default-features = true }
+flate2 = { workspace = true, default-features = true }
 sha2 = { workspace = true, default-features = true }
 subtle = { workspace = true, default-features = false }
 thiserror = { workspace = true, default-features = true }

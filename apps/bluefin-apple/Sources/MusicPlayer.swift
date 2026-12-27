@@ -380,6 +380,37 @@ struct MusicMiniPlayer: View {
     @EnvironmentObject private var store: LibraryStore
     @Environment(\.dynamicTypeSize) private var textSize
 
+    var inline = false
+
+    var body: some View {
+        #if os(iOS)
+        if !textSize.isAccessibilitySize {
+            let side: CGFloat = inline ? 30 : nativeAccessory ? 36 : 45
+            BluefinMiniPlayer(title: playback.item.title,
+                subtitle: playback.failure != nil ? "Unable to play" : playback.isBuffering ? "Loading music…" : playback.item.subtitle,
+                playing: playback.isPlaying, restore: { store.musicExpanded = true },
+                toggle: playback.toggle, close: {
+                    if store.playback === playback { store.dismissPlayback() }
+                }, next: canAdvance ? { Task { await store.skipMusic(1) } } : nil,
+                native: nativeAccessory, inline: inline) {
+                    Group {
+                        if let item = playback.freeLibraryItem { FreeLibraryArtwork(item: item) }
+                        else { Artwork(item: playback.item, thumbnailWidth: 120) }
+                    }.frame(width: side, height: side)
+                }
+                .padding(.horizontal, nativeAccessory ? 0 : 10)
+        } else { expandedLayout }
+        #else
+        expandedLayout
+        #endif
+    }
+
+    private var canAdvance: Bool {
+        playback.onNext != nil && !store.startingPlayback &&
+            (store.musicRepeat == .all || store.musicIndex + 1 < store.musicQueue.count ||
+                (playback.roomControlID != nil && store.musicRepeat == .one))
+    }
+
     @ViewBuilder private func layout<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         if textSize.isAccessibilitySize {
             VStack(alignment: .leading, spacing: 8, content: content)
@@ -388,7 +419,7 @@ struct MusicMiniPlayer: View {
         }
     }
 
-    var body: some View {
+    private var expandedLayout: some View {
         layout {
             Button { store.musicExpanded = true } label: {
                 HStack(spacing: 14) {
@@ -425,18 +456,8 @@ struct MusicMiniPlayer: View {
 struct MusicNativeAccessory: View {
     @ObservedObject var playback: PlaybackController
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
-    @EnvironmentObject private var store: LibraryStore
     var body: some View {
-        if placement == .inline {
-            HStack(spacing: 8) {
-                Button { store.musicExpanded = true } label: {
-                    Text(playback.item.title).font(.subheadline).lineLimit(1)
-                }.buttonStyle(.plain).accessibilityLabel("Now playing, \(playback.item.title)")
-                Button { playback.toggle() } label: {
-                    Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").frame(minWidth: 44, minHeight: 44)
-                }.buttonStyle(.plain).accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
-            }
-        } else { MusicMiniPlayer(playback: playback, nativeAccessory: true) }
+        MusicMiniPlayer(playback: playback, nativeAccessory: true, inline: placement == .inline)
     }
 }
 #endif
@@ -489,7 +510,7 @@ struct MusicPlayer: View {
             NowPlayingAtmosphere(playing: playback.isPlaying,
                 artwork: displayed?.identity == atmosphereIdentity ? displayed?.image : nil)
         }
-        .collapseNowPlayingOnSwipe(perform: closePlayer)
+        .collapseNowPlayingOnSwipe(scrollablePanel: lyricsVisible) { store.musicExpanded = false }
         .onAppear { favorite = playback.item.UserData?.IsFavorite == true }
         .onChange(of: playback.item.Id) { _ in favorite = playback.isFavorite }
         .onChange(of: playback.isFavorite) { favorite = $0 }

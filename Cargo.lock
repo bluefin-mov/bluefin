@@ -4947,6 +4947,7 @@ name = "mesh-connect"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "hkdf",

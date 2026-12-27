@@ -3,6 +3,7 @@
 #[cfg(all(target_family = "wasm", feature = "static-site", feature = "web-admin"))]
 compile_error!("The static site must never include the server administration editor.");
 mod attached;
+mod apple_music;
 mod availability;
 mod backlight;
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -206,6 +207,14 @@ impl Render for SectionDrag {
             .child(self.0.title())
     }
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum MusicSection {
+    Home, New, Radio,
+    #[default]
+    Library,
+    Search,
+}
+
 struct Bluefin {
     games: games::Games,
     #[cfg(target_family = "wasm")]
@@ -293,8 +302,10 @@ struct Bluefin {
     sing: sing::Panel,
     music: sing::Music,
     music_page: music_library::Page,
+    music_section: MusicSection,
     music_lane: music_library::Lane,
     music_import: music_library::ImportState,
+    apple_music: apple_music::Source,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     music_assistant: music_assistant_desktop::State,
     #[cfg(target_family = "wasm")]
@@ -438,8 +449,10 @@ impl Bluefin {
             sing: Default::default(),
             music: Default::default(),
             music_page: Default::default(),
+            music_section: Default::default(),
             music_lane: Default::default(),
             music_import: Default::default(),
+            apple_music: Default::default(),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             music_assistant: Default::default(),
             #[cfg(target_family = "wasm")]
@@ -559,6 +572,8 @@ impl Bluefin {
         // on the same page across that transition, even with no album tags.
         self.all_titles = shelf == Shelf::Music;
         self.music_page = music_library::Page::Library;
+        self.music_section = MusicSection::Library;
+        self.apple_music.catalog = false;
         self.music_lane = music_library::Lane::Songs;
         self.category.clear();
         self.source.clear();
@@ -588,6 +603,15 @@ impl Bluefin {
     }
 
     fn activate(&mut self, tile: Tile, cx: &mut Context<Self>) {
+        #[cfg(target_family = "wasm")]
+        if tile.source == apple_music::SOURCE {
+            self.activate_apple_music(tile, cx);
+            return;
+        }
+        #[cfg(target_family = "wasm")]
+        if self.apple_music.has_playback && tile.action == Action::Play {
+            self.stop_apple_music();
+        }
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
         if tile.source == browser_files::CARD {
             self.close_detail();
@@ -1739,6 +1763,8 @@ impl Bluefin {
             self.button("music-assistant-source", "Music Assistant", ink)
                 .on_click(cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx))),
         );
+        #[cfg(target_family = "wasm")]
+        let page = page.child(self.apple_music_controls(ink, cx));
         let free = if first == 1 { "Public libraries" } else { "Free collections" };
         let mut page = page
             .child(
@@ -2505,6 +2531,10 @@ impl Bluefin {
             Shelf::Sources if self.settings.public_from_settings => "Public libraries",
             Shelf::More if !self.television => "All sections",
             Shelf::Live => "Explore",
+            Shelf::Music if self.music_page == music_library::Page::Transfer => "Sources",
+            Shelf::Music if self.music_section == MusicSection::Home => "Home",
+            Shelf::Music if self.music_section == MusicSection::New => "New",
+            Shelf::Music if self.music_section == MusicSection::Search => "Search",
             Shelf::Music => match self.music_page {
                 music_library::Page::Library => "Library",
                 music_library::Page::Collection => self.music_lane.name(),
@@ -2837,8 +2867,15 @@ impl Bluefin {
                 .child(self.sources(ink, cx));
         }
         let filtered = home_tiles.unwrap_or_else(|| self.results());
-        if self.shelf == Shelf::Music && self.parent.is_none() {
+        #[cfg(target_family = "wasm")]
+        if self.shelf == Shelf::Music && self.parent.as_ref().is_some_and(|p| p.source == apple_music::SOURCE) {
+            header = header.child(self.apple_music_controls(ink, cx));
+        }
+        if self.parent.is_none() && (self.shelf == Shelf::Music ||
+            self.shelf == Shelf::Radio && self.music_section == MusicSection::Radio) {
             header = header.child(self.music_library_controls(stage, ink, cx));
+        }
+        if self.shelf == Shelf::Music && self.parent.is_none() {
             match self.music_page {
                 music_library::Page::Transfer => return list.child(header),
                 music_library::Page::Library if !self.searching && self.query.is_empty() => {
@@ -4109,8 +4146,12 @@ impl Bluefin {
         });
         #[cfg(not(target_family = "wasm"))]
         let native_dock = px(0.);
+        #[cfg(target_family = "wasm")]
+        let official_audio = self.apple_music.has_playback;
+        #[cfg(not(target_family = "wasm"))]
+        let official_audio = false;
         let trailing = mini_bottom + native_dock
-            + px(if self.music.docked() || (behind && !self.television) {
+            + px(if self.music.docked() || official_audio || (behind && !self.television) {
                 70.
             } else if tabs {
                 4.

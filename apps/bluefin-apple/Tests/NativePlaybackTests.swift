@@ -1312,6 +1312,59 @@ import CryptoKit
         Artwork.clearCache()
     }
 
+    func testMusicArtworkWithoutVersionTagsUsesKnownAlbumIdentity() {
+        let song = MediaItem(Id: "untagged-song", Type: "Audio", AlbumId: "untagged-album")
+        XCTAssertEqual(ArtworkPlan.sources(for: song, backdrop: false),
+                       [ArtworkSource(id: "untagged-album", kind: "Primary", tag: nil)])
+        let album = MediaItem(Id: "untagged-album", Type: "MusicAlbum",
+                              ParentPrimaryImageItemId: "artist", ParentPrimaryImageTag: "artist-v1")
+        XCTAssertEqual(ArtworkPlan.sources(for: album, backdrop: false).first,
+                       ArtworkSource(id: "untagged-album", kind: "Primary", tag: nil))
+        let invalid = MediaItem(Id: "safe-song", Type: "Audio", AlbumId: "../private")
+        XCTAssertEqual(ArtworkPlan.sources(for: invalid, backdrop: false),
+                       [ArtworkSource(id: "safe-song", kind: "Primary", tag: nil)])
+    }
+
+    func testMeshArtworkEnvelopeAcceptsMissingWithoutImageBytes() throws {
+        let decoder = JSONDecoder()
+        for status in [404, 410] {
+            let response = try decoder.decode(MeshArtworkBytes.self, from: Data("{\"status\":\(status)}".utf8))
+            XCTAssertEqual(response.status, status)
+            XCTAssertNil(response.bytesBase64)
+            XCTAssertNil(response.mime)
+        }
+        let success = try decoder.decode(MeshArtworkBytes.self, from: Data(#"{"bytesBase64":"aW1hZ2U=","mime":"image/png"}"#.utf8))
+        XCTAssertNil(success.status)
+        XCTAssertEqual(success.bytesBase64, "aW1hZ2U=")
+        XCTAssertEqual(success.mime, "image/png")
+    }
+
+    func testArtworkWithoutAlbumTagLoadsAlbumInOneRequest() async throws {
+        Artwork.clearCache()
+        defer { Artwork.clearCache() }
+        let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image {
+            UIColor.blue.setFill(); $0.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }.pngData())
+        let server = try NativePlaybackHTTP(files: files)
+        server.intercept = { request, respond in
+            if request.path.hasPrefix("/Items/known-album/Images/Primary?") {
+                respond(.init(bytes: png, type: "image/png"))
+            } else { respond(.init(bytes: Data(), status: "404 Not Found")) }
+            return true
+        }
+        try await server.start()
+        var account = try XCTUnwrap(session)
+        account.server = server.origin
+        let image = await Artwork.nativeImage(for: MediaItem(Id: "song-no-art", Type: "Audio", AlbumId: "known-album"), session: account)
+        XCTAssertNotNil(image)
+        let requests = await server.requests()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(requests.first?.path.hasPrefix("/Items/known-album/Images/Primary?") == true)
+        XCTAssertTrue(requests.first?.path.contains("maxWidth=500") == true)
+        XCTAssertTrue(requests.first?.path.contains("maxHeight=500") == true)
+        await server.stop()
+    }
+
     func testArtworkMissingUsesDistinctFallbackButDenialStops() async throws {
         let png = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image {
             UIColor.blue.setFill(); $0.fill(CGRect(x: 0, y: 0, width: 16, height: 16))

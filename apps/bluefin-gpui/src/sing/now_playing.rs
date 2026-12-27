@@ -694,18 +694,8 @@ impl Music {
                     ),
             )
             .on_click(cx.listener(|ui, _, w, cx| ui.music_button(Expand, w, cx)));
-        let bar = div()
-            .flex()
-            .items_center()
-            .w_full()
+        let bar = crate::mini::player_bar(self.glass)
             .max_w(px(940.))
-            .relative()
-            .h(px(crate::player_layout::BAR_HEIGHT))
-            .px_2()
-            .rounded(px(20.))
-            .when(!self.glass, |d| d.border_1().border_color(rgba(0)))
-            .child(material::player_panel(20., self.glass))
-            .text_color(rgb(PLAYER_INK))
             .child(label)
             .when(width >= 560., |d| {
                 d.child(self.button(Previous, 36., false, cx))

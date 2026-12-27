@@ -34,9 +34,9 @@ struct MusicServicesView: View {
                 Button { addingService = true } label: { Label("Other music services", systemImage: "plus.circle") }
                     .accessibilityIdentifier("musicServicesAdd")
             } header: { Text("Connect your music") } footer: {
-                Text("Sign in to a service first. Apple Music appears in your unified library. Spotify imports create a private Bluefin playlist from songs in your connected library, or an Apple Music playlist after review. Spotify playback stays in Spotify.")
+                Text("Sign in to a service first. Apple Music appears in your library. Spotify imports create a private Bluefin playlist from songs in your connected library, or an Apple Music playlist after review. Spotify playback stays in Spotify.")
             }
-            Section("Your libraries") {
+            Section("Music sources") {
                 NavigationLink(destination: MusicAssistantHostView()) {
                     MusicServiceLabel(title: "Music Assistant", subtitle: "Library, speakers and queue", symbol: "hifispeaker.2")
                 }
@@ -44,9 +44,7 @@ struct MusicServicesView: View {
                 #if !os(tvOS)
                 NavigationLink(destination: DeviceMusicView()) { Label("Music on this device", systemImage: "internaldrive") }
                 #endif
-                if store.signedIn {
-                    NavigationLink(destination: MusicLibraryView()) { Label("Connected library", systemImage: "music.note.house") }
-                } else {
+                if !store.signedIn {
                     NavigationLink(destination: LibraryConnectionPrompt(title: "Your music library",
                         message: "Connect your library to browse its artists, albums, songs and playlists.")) {
                         Label("Connect a library", systemImage: "externaldrive.badge.plus")

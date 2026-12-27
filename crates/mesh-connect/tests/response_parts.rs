@@ -94,3 +94,57 @@ fn response_part_runtime() {
         );
     }
 }
+
+
+#[test]
+fn compact_negotiation_preserves_specific_accept_and_rejects_ambiguous_modes() {
+    use mesh_connect::protocol::{offer_compact_response, ResponseEncoding, COMPACT_ACCEPT, FRAME_HEADER};
+    let mut headers = vec![("If-Match".into(), "revision".into())];
+    offer_compact_response(&mut headers);
+    assert_eq!(headers[1], ("accept".into(), COMPACT_ACCEPT.into()));
+    offer_compact_response(&mut headers);
+    assert_eq!(headers.len(), 2);
+    let mut specific = vec![("Accept".into(), "image/webp".into())];
+    offer_compact_response(&mut specific);
+    assert_eq!(specific, [("Accept".into(), "image/webp".into())]);
+    specific[0].1 = " */* ".into();
+    offer_compact_response(&mut specific);
+    assert_eq!(specific[0].1, COMPACT_ACCEPT);
+    assert_eq!(ResponseEncoding::from_headers(&[]).unwrap(), ResponseEncoding::Legacy);
+    for (mode, expected) in [("binary-v1", ResponseEncoding::Binary), ("zlib-v1", ResponseEncoding::Zlib)] {
+        let header = ("X-Bluefin-Frames".into(), mode.into());
+        assert_eq!(ResponseEncoding::from_headers(&[header.clone()]).unwrap(), expected);
+        assert!(ResponseEncoding::from_headers(&[header.clone(), header]).is_err());
+    }
+    for mode in ["", "unknown", "binary-v1,zlib-v1", "binary-v1\n"] {
+        assert!(ResponseEncoding::from_headers(&[(FRAME_HEADER.into(), mode.into())]).is_err());
+    }
+}
+
+#[test]
+fn compact_catalog_checks_decoded_limit_checksum_truncation_and_trailing_data() {
+    use mesh_connect::protocol::ResponseEncoding;
+    use std::io::Write;
+    let compress = |data: &[u8]| {
+        let mut writer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        writer.write_all(data).unwrap(); writer.finish().unwrap()
+    };
+    for data in [Vec::new(), vec![7], b"catalog entry ".repeat(8192)] {
+        let encoded = compress(&data);
+        let limit = data.len().max(encoded.len());
+        assert_eq!(ResponseEncoding::Zlib.decode_body(encoded.clone(), limit).unwrap(), data);
+        let mut trailing = encoded.clone(); trailing.push(0);
+        assert!(ResponseEncoding::Zlib.decode_body(trailing, limit + 1).is_err());
+        for end in [0, 1, encoded.len() / 2, encoded.len() - 1] {
+            assert!(ResponseEncoding::Zlib.decode_body(encoded[..end].to_vec(), limit).is_err());
+        }
+        let mut corrupt = encoded; *corrupt.last_mut().unwrap() ^= 0x80;
+        assert!(ResponseEncoding::Zlib.decode_body(corrupt, limit).is_err());
+    }
+    let encoded = compress(&vec![0; 65537]);
+    assert!(matches!(ResponseEncoding::Zlib.decode_body(encoded, 65536), Err(Error::TooLarge)));
+    for encoding in [ResponseEncoding::Legacy, ResponseEncoding::Binary] {
+        assert_eq!(encoding.decode_body(vec![1, 2], 2).unwrap(), [1, 2]);
+        assert!(matches!(encoding.decode_body(vec![1, 2], 1), Err(Error::TooLarge)));
+    }
+}

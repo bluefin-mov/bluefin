@@ -4,7 +4,7 @@ use crate::protocol::{self, Result, Session};
 use mesh_connect::{
     ConnectInvite, InviteIntent, ServerAddress,
     browser::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy, now_ms},
-    protocol::{Envelope, Request, Response, ResponsePart, COMPACT_ACCEPT, FRAME_HEADER, PLAYBACK_HEADER},
+    protocol::{Envelope, Request, Response, ResponsePart, ResponseEncoding, offer_compact_response, FRAME_HEADER, PLAYBACK_HEADER},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1729,9 +1729,10 @@ fn playback_request(method: &str, path: &str) -> bool {
     }
 }
 
-fn wire_mode(headers: &mut Vec<(String, String)>) -> Option<String> {
-    let i = headers.iter().position(|(k,_)| k == FRAME_HEADER)?;
-    Some(headers.remove(i).1)
+fn wire_mode(headers: &mut Vec<(String, String)>) -> std::result::Result<ResponseEncoding, mesh_connect::Error> {
+    let encoding = ResponseEncoding::from_headers(headers)?;
+    headers.retain(|(key, _)| !key.eq_ignore_ascii_case(FRAME_HEADER));
+    Ok(encoding)
 }
 
 async fn open_request_once(
@@ -1768,9 +1769,7 @@ async fn open_request_once(
     // Compatibility negotiation lives inside the authenticated channel.
     // Older servers accept ordinary Accept headers and return JSON frames.
     let mut headers = headers.to_vec();
-    if compact_limit.is_none() {
-        headers.push(("accept".into(), COMPACT_ACCEPT.into()));
-    }
+    offer_compact_response(&mut headers);
     let request = if let Some(limit) = compact_limit {
         if body.len() > limit {
             return Err(Local("Control request size limit.".into()));
@@ -1844,10 +1843,10 @@ async fn fetch_once(
     let (mut connection, status, mut headers) =
         open_request_once(session, method, url, headers, body, media).await?;
     let result = n0_future::time::timeout(Duration::from_secs(45), async {
-        let mode = wire_mode(&mut headers);
+        let mode = wire_mode(&mut headers).map_err(Transport)?;
         let mut bytes = Vec::new();
         loop {
-            let frame = connection.receive_response_part(mode.is_some()).await.map_err(Transport)?;
+            let frame = connection.receive_response_part(mode.is_binary()).await.map_err(Transport)?;
             ensure_transport(session)?;
             let Some(chunk) = frame else {
                 break;
@@ -1877,11 +1876,11 @@ async fn fetch_once(
             }
             // Catalog, artwork and command responses do not predict media bitrate.
             let (status, mut headers, mut bytes, mode) = response;
-            if mode.as_deref() == Some("zlib-v1") {
+            if mode == ResponseEncoding::Zlib {
                 if media || method != "GET" || response_mime(&headers) != "application/json" {
                     return Err(Transport(mesh_connect::Error::InvalidMessage));
                 }
-                bytes = crate::mesh_response::inflate_catalog(&bytes, limit).map_err(Transport)?;
+                bytes = mode.decode_body(bytes, limit).map_err(Transport)?;
                 headers.retain(|(k,_)| k != "content-length");
                 headers.push(("content-length".into(), bytes.len().to_string()));
             }
@@ -2362,7 +2361,9 @@ pub(crate) async fn open_media(
     let rate = session.payload_rate.borrow().clone();
     let (connection, status, mut headers) =
         open_request(&session, &method, &url, &headers, vec![], true).await?;
-    let binary = wire_mode(&mut headers).as_deref() == Some("binary-v1");
+    let encoding = wire_mode(&mut headers).map_err(|_| failure())?;
+    if encoding == ResponseEncoding::Zlib { return Err(failure()); }
+    let binary = encoding.is_binary();
     let cancel = connection.cancel_handle();
     let head = json!({"status":status,"headers":headers}).to_string();
     Ok(MeshMediaStream {

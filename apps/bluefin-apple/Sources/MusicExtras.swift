@@ -246,7 +246,7 @@ struct MusicPlaylistPicker: View {
                 }
                 if busy { ProgressView() }
                 if let failure { Text(failure).foregroundStyle(.secondary) }
-            }.navigationTitle("Add to playlist")
+            }.navigationTitle(items.isEmpty ? "New Playlist" : "Add to playlist")
                 .toolbar { ToolbarItem(placement: .primaryAction) { Button("Cancel") { dismiss() } } }
                 .task { if !items.isEmpty { await load() } }
         }.navigationViewStyle(.stack)

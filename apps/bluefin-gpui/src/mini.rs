@@ -19,6 +19,22 @@ fn method(video: &web_sys::HtmlVideoElement, name: &str) -> Option<js_sys::Funct
         .ok()
 }
 
+// Video, library audio and MusicKit share one dock and hit region. Only
+// the preview and the transport actions depend on the playback owner.
+pub(crate) fn player_bar(glass: bool) -> gpui::Div {
+    let radius = if glass { player_layout::BAR_HEIGHT * 0.5 } else { 19. };
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(player_layout::BAR_HEIGHT))
+        .px_2()
+        .rounded(px(radius))
+        .relative()
+        .child(material::player_panel(radius, glass))
+        .text_color(rgb(material::PLAYER_INK))
+}
+
 impl Bluefin {
     #[cfg(target_family = "wasm")]
     fn picture_in_picture(&mut self, cx: &mut Context<Self>) {
@@ -95,6 +111,8 @@ impl Bluefin {
                             }
                             if !edge && movement.y < px(-34.) && movement.y.abs() > movement.x.abs()
                             {
+                                #[cfg(target_family = "wasm")]
+                                if ui.apple_music.has_playback { ui.browse(Shelf::Music); }
                                 ui.restore_player();
                                 ui.changed(cx);
                             }
@@ -187,19 +205,7 @@ impl Bluefin {
                 .map(material::player_row)
                 .child(label)
         };
-        let mut bar = div()
-            .flex()
-            .items_center()
-            .w_full()
-            .h(px(player_layout::BAR_HEIGHT))
-            .px_2()
-            .rounded(px(if self.preferences.glass { 31. } else { 19. }))
-            .relative()
-            .child(material::player_panel(
-                if self.preferences.glass { 31. } else { 19. },
-                self.preferences.glass,
-            ))
-            .text_color(rgb(material::PLAYER_INK))
+        let mut bar = player_bar(self.preferences.glass)
             .child(
                 div()
                     .id("restore")

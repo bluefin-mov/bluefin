@@ -9,18 +9,60 @@ enum UnifiedMusicSection: String, CaseIterable, Identifiable {
     var mediaType: String { switch self { case .songs: return "Audio"; case .albums: return "MusicAlbum"; case .artists: return "MusicArtist"; case .playlists: return "Playlist" } }
 }
 
+struct ConnectAppleMusicButton: View {
+    @EnvironmentObject private var store: LibraryStore
+    @ObservedObject var apple: AppleMusicConnection
+    var body: some View {
+        if apple.connected {
+            NavigationLink(destination: AppleMusicView(preferredSource: .catalog)) {
+                Label("Explore Apple Music", systemImage: "music.note")
+            }
+        } else {
+            Button {
+                apple.bind(to: store)
+                apple.connect()
+            } label: {
+                Label(apple.checking ? "Connecting Apple Music…" : "Connect Apple Music", systemImage: "music.note")
+            }.disabled(apple.checking || apple.changingPlayback || store.signingOut)
+             .accessibilityIdentifier("musicConnectApple")
+        }
+    }
+}
+
 #if os(iOS)
-/// Library categories follow the native Music navigation, with every source in one place.
 struct UnifiedMusicLibraryHomeView: View {
     @EnvironmentObject private var store: LibraryStore
+    var body: some View {
+        MusicLibraryContents(apple: store.appleMusic, device: store.deviceMusic)
+            .id(store.accountContext)
+    }
+}
+
+private struct MusicLibraryContents: View {
+    @EnvironmentObject private var store: LibraryStore
+    @ObservedObject var apple: AppleMusicConnection
+    @ObservedObject var device: DeviceMusicLibrary
     @StateObject private var recent = MusicLibraryModel()
+    @StateObject private var native = MusicNativeAppleShelf()
+    @State private var creating = false
+    @AppStorage("bluefin.music.showGenres") private var showGenres = true
+    @AppStorage("bluefin.music.showVideos") private var showVideos = true
+    @AppStorage("bluefin.music.showHistory") private var showHistory = true
 
     private let categories: [(UnifiedMusicSection, String)] = [
         (.playlists, "music.note.list"), (.artists, "music.mic"),
         (.albums, "square.stack"), (.songs, "music.note")
     ]
 
+    private var additions: [MusicNativeEntry] {
+        let albums = native.current(apple).filter { $0.kind == "album" || $0.kind == "playlist" }
+        let merged = MusicNativeEntry.merged(albums + recent.items.map(MusicNativeEntry.library) + MusicNativeEntry.deviceItems(device))
+        return merged.sorted { ($0.addedAt ?? .distantPast) > ($1.addedAt ?? .distantPast) }
+    }
+
     var body: some View {
+        let additions = self.additions
+        GeometryReader { viewport in
         List {
             Section {
                 ForEach(categories, id: \.0.id) { category, symbol in
@@ -37,40 +79,47 @@ struct UnifiedMusicLibraryHomeView: View {
                         Label("Favorite Songs", systemImage: "star").font(.title3).padding(.vertical, 1)
                     }
                     .accessibilityIdentifier("musicLibraryFavorites")
+                    if showGenres {
+                        NavigationLink(destination: MusicGenreBrowser()) { Label("Genres", systemImage: "guitars").font(.title3) }
+                    }
+                    if showVideos {
+                        NavigationLink(destination: ItemGrid(title: "Music Videos", parent: nil, includeItemTypes: "MusicVideo")) {
+                            Label("Music Videos", systemImage: "music.note.tv").font(.title3)
+                        }
+                    }
+                    if showHistory {
                     NavigationLink(destination: MusicCollection(title: "Recently Played", initialSort: .played)) {
                         Label("Recently Played", systemImage: "clock").font(.title3).padding(.vertical, 1)
                     }
                     .accessibilityIdentifier("musicLibraryRecentlyPlayed")
+                    }
                     NavigationLink(destination: DownloadsView(offline: store.offline)) {
                         Label("Downloaded", systemImage: "arrow.down.circle").font(.title3).padding(.vertical, 1)
                     }
                 }
             }
             .listRowBackground(Color.clear)
-            if !recent.items.isEmpty {
-                Section {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 135, maximum: 225), spacing: 16)],
+            if !additions.isEmpty {
+                let columns = max(2, Int(viewport.size.width / 236))
+                let width = max(1, floor((viewport.size.width - 40 - CGFloat(columns - 1) * 16) / CGFloat(columns)))
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Recently Added").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(width), spacing: 16), count: columns),
                               alignment: .leading, spacing: 18) {
-                        ForEach(recent.items) { item in
-                            NavigationLink(destination: MusicCollection(title: item.title, parent: item)) {
-                                MusicShelfCard(item: item)
-                            }
-                            .buttonStyle(.plain)
+                        ForEach(additions) { item in
+                            MusicNativeCard(apple: apple, item: item, width: width)
                         }
                     }
-                    .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 14, trailing: 20))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-                } header: {
-                    NavigationLink(destination: MusicCollection(title: "Recently Added", type: "MusicAlbum", initialSort: .added)) {
-                        HStack {
-                            Text("Recently Added").font(.title2.bold())
-                            Image(systemName: "chevron.right").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
-                        }.foregroundStyle(.primary)
-                    }.buttonStyle(.plain).textCase(nil)
                 }
+                .listRowInsets(EdgeInsets(top: 18, leading: 20, bottom: 14, trailing: 20))
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
             }
             Section {
+                if !store.preview {
+                    ConnectAppleMusicButton(apple: apple)
+                    if let problem = apple.accessProblem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
+                }
                 NavigationLink(destination: MusicServicesView()) {
                     Label("Connect & Import Music", systemImage: "person.crop.circle.badge.plus")
                 }.accessibilityIdentifier("musicLibraryConnectServices")
@@ -80,14 +129,35 @@ struct UnifiedMusicLibraryHomeView: View {
             }.listRowBackground(Color.clear)
         }
         .listStyle(.plain)
-        .bluefinScreenSurface()
-        .task(id: store.accountContext) {
-            if store.signedIn { await recent.load(store: store, type: "MusicAlbum", parent: nil, sort: .added, limit: 12) }
+        .scrollContentBackground(.hidden)
+        .background(Color(uiColor: .systemBackground))
         }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    if store.session != nil {
+                        Button { creating = true } label: { Label("New Playlist", systemImage: "plus") }
+                    }
+                    if store.signedIn {
+                        Toggle("Genres", isOn: $showGenres)
+                        Toggle("Music Videos", isOn: $showVideos)
+                        Toggle("Recently Played", isOn: $showHistory)
+                    }
+                    NavigationLink(destination: MusicServicesView()) { Label("Manage Sources", systemImage: "link") }
+                } label: { Label("Edit Library", systemImage: "ellipsis") }
+            }
+        }
+        .sheet(isPresented: $creating) { MusicPlaylistPicker(items: []).environmentObject(store) }
+        .task(id: store.accountContext) {
+            if device.catalog == nil && !store.preview { device.refresh() }
+            if store.signedIn { await recent.load(store: store, type: "MusicAlbum", parent: nil, sort: .added, limit: 16) }
+        }
+        .task(id: apple.contentEpoch) { await native.load(apple) }
+        .onChange(of: apple.connected) { connected in Task { await native.load(apple, force: connected) } }
     }
 }
 
-private struct MusicCategoryView: View {
+struct MusicCategoryView: View {
     let section: UnifiedMusicSection
     @State private var query = ""
     var body: some View {
@@ -147,7 +217,7 @@ struct UnifiedMusicLibraryView: View {
                         ProgressView("Loading your music")
                     }
                 } else {
-                    Text("\(model.total) \(model.total == 1 ? "result" : "results") in your loaded libraries")
+                    Text("\(model.total) \(model.total == 1 ? "result" : "results") in your library")
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
             }
@@ -185,30 +255,13 @@ struct UnifiedMusicLibraryView: View {
                 }
             }
             if store.signedIn {
-                PersonalMusicCatalogSection(section: section, query: query)
+                PersonalMusicCatalogSection(section: section, query: query, model: model, indexed: indexedItems)
                     .id(store.accountContext.uuidString + "|" + section.kind + "|" + query)
             }
-            if !indexedItems.isEmpty || !store.signedIn || model.hasMore {
+            if !store.signedIn {
                 Section(query.isEmpty ? section.rawValue : "Results") {
                     ForEach(indexedItems) { entity in
-                        HStack {
-                            NavigationLink(destination: UnifiedMusicEntityView(model: model, entity: entity)) {
-                                UnifiedMusicRow(model: model, entity: entity)
-                            }
-                            if let source = model.preferredTrack(entity) {
-                                Button {
-                                    if let current = model.preferredTrack(entity) { model.play(entity, source: current) }
-                                } label: {
-                                    Image(systemName: "play.circle.fill").font(.title2).frame(minWidth: 44, minHeight: 44)
-                                }
-                                #if os(iOS)
-                                .buttonStyle(.borderless)
-                                #endif
-                                .disabled(store.startingPlayback)
-                                .accessibilityLabel("Play from \(source.label)")
-                            }
-                        }
-                        .onAppear { Task { await model.loadMore(after: entity) } }
+                        IndexedMusicLink(model: model, entity: entity)
                     }
                     if model.searching { ProgressView("Searching your music") }
                     if model.items.isEmpty && !model.searching && !store.signedIn {
@@ -220,7 +273,7 @@ struct UnifiedMusicLibraryView: View {
                                 .foregroundStyle(.secondary)
                             NavigationLink(destination: MusicServicesView()) { Label("Connect music", systemImage: "plus.circle") }
                         } else {
-                            Text(query.isEmpty ? "No \(section.rawValue.lowercased()) have loaded from your connected libraries." : "No matching music in the loaded library. Try another name or refresh.")
+                            Text(query.isEmpty ? "No \(section.rawValue.lowercased()) in your library." : "No matching music in the loaded library. Try another name or refresh.")
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -233,12 +286,7 @@ struct UnifiedMusicLibraryView: View {
             #if !os(iOS)
             if query.isEmpty {
                 Section("Music sources") {
-                    if store.signedIn {
-                        NavigationLink(destination: MusicLibraryView()) { Label("Connected library", systemImage: "externaldrive") }
-                    }
-                    NavigationLink(destination: AppleMusicView(preferredSource: .library)) {
-                        Label("Apple Music Library", systemImage: "music.note")
-                    }
+                    if !store.preview { ConnectAppleMusicButton(apple: store.appleMusic) }
                     if store.signedIn {
                         NavigationLink(destination: DownloadsView(offline: store.offline)) {
                             Label("Downloads", systemImage: "arrow.down.circle")
@@ -314,11 +362,40 @@ struct UnifiedMusicLibraryView: View {
     }
 }
 
+private struct IndexedMusicLink: View {
+    @EnvironmentObject private var store: LibraryStore
+    @ObservedObject var model: UnifiedMusicLibraryModel
+    let entity: UnifiedMusicEntity
+
+    var body: some View {
+        HStack {
+            NavigationLink(destination: UnifiedMusicEntityView(model: model, entity: entity)) {
+                UnifiedMusicRow(model: model, entity: entity)
+            }
+            if let source = model.preferredTrack(entity) {
+                Button {
+                    if let current = model.preferredTrack(entity) { model.play(entity, source: current) }
+                } label: {
+                    Image(systemName: "play.circle.fill").font(.title2).frame(minWidth: 44, minHeight: 44)
+                }
+                #if os(iOS)
+                .buttonStyle(.borderless)
+                #endif
+                .disabled(store.startingPlayback)
+                .accessibilityLabel("Play from \(source.label)")
+            }
+        }
+        .onAppear { Task { await model.loadMore(after: entity) } }
+    }
+}
+
 /// Shares the category's list and native playback, retaining only nearby
 /// metadata while preserving every catalog position, including beyond 10,000.
 private struct PersonalMusicCatalogSection: View {
     let section: UnifiedMusicSection
     let query: String
+    @ObservedObject var model: UnifiedMusicLibraryModel
+    let indexed: [UnifiedMusicEntity]
     @EnvironmentObject private var store: LibraryStore
     @StateObject private var pages = PagedMediaModel()
     @State private var playlistTrack: MediaItem?
@@ -338,17 +415,30 @@ private struct PersonalMusicCatalogSection: View {
                     }
                 }
             }
+            // Both cursors advance in one list. Preserve each server slot's
+            // identity when its page is evicted, and keep other sources visible
+            // even when the connected library has thousands of tracks.
             ForEach(pages.window.pages) { page in
                 ForEach(page.range, id: \.self) { index in
+                    if indexed.indices.contains(index) {
+                        IndexedMusicLink(model: model, entity: indexed[index]).id(indexed[index].id)
+                    }
                     slot(index, page: page)
                         .onAppear { pages.appear(index) }
                         .onDisappear { pages.disappear(index) }
                 }
             }
+            ForEach(indexed.dropFirst(pages.window.nextIndex)) { entity in
+                IndexedMusicLink(model: model, entity: entity)
+            }
+            if model.hasMore, let last = model.items.last, indexed.last?.id != last.id {
+                Button("Load more results") { Task { await model.loadMore(after: last) } }
+                    .disabled(model.searching)
+            }
             if pages.loading { ProgressView("Loading \(section.rawValue.lowercased())") }
             if let problem = pages.problem, pages.window.pages.isEmpty {
                 MediaLoadingRow(message: problem, retry: { pages.retry(0) })
-            } else if !pages.loading, pages.window.pages.isEmpty {
+            } else if !pages.loading, !model.loading, !model.searching, pages.window.pages.isEmpty, indexed.isEmpty {
                 Text(query.isEmpty ? "No \(section.rawValue.lowercased()) in this library." : "No matching \(section.rawValue.lowercased()) in this library.")
                     .foregroundStyle(.secondary)
             }
@@ -361,7 +451,7 @@ private struct PersonalMusicCatalogSection: View {
             HStack {
                 Text(section.rawValue)
                 Spacer()
-                if pages.window.total > 0 { Text(pages.window.total.formatted()).monospacedDigit() }
+                if pages.window.total > 0 && !model.hasMore && !model.loading { Text((pages.window.total + indexed.count).formatted()).monospacedDigit() }
             }
         }
         .listRowBackground(Color.clear)
@@ -487,7 +577,7 @@ private struct UnifiedMusicPreferencesView: View {
     }
 }
 
-private struct UnifiedMusicRow: View {
+struct UnifiedMusicRow: View {
     @ObservedObject var model: UnifiedMusicLibraryModel
     let entity: UnifiedMusicEntity
     var body: some View {
@@ -548,7 +638,7 @@ private struct UnifiedMusicOfficialArtwork: View {
     }
 }
 
-private struct UnifiedMusicEntityView: View {
+struct UnifiedMusicEntityView: View {
     @ObservedObject var model: UnifiedMusicLibraryModel
     let entity: UnifiedMusicEntity
     @EnvironmentObject private var store: LibraryStore

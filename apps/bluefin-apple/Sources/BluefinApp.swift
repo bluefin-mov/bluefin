@@ -2810,7 +2810,7 @@ struct LibraryMiniPlayer: View {
 }
 
 #if os(iOS)
-private struct NativeTabBarAccessory: ViewModifier {
+struct NativeTabBarAccessory: ViewModifier {
     @EnvironmentObject private var store: LibraryStore
     @ObservedObject var appleMusic: AppleMusicConnection
     @ObservedObject var deviceMusic: DeviceMusicLibrary

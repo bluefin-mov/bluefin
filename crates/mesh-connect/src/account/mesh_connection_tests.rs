@@ -117,6 +117,43 @@ impl Fixture {
                                     let _ = connection.send(&json!({"version":2,"body":{"type":"response_end"}})).await;
                                     break;
                                 }
+                                if path.starts_with("/Items/compact") {
+                                    use std::io::Write;
+                                    assert!(request["body"]["request"]["headers"].as_array().unwrap().iter()
+                                        .any(|header| header[0] == "accept" && header[1] == crate::protocol::COMPACT_ACCEPT));
+                                    let compressed = path.contains("zlib");
+                                    let mode = if compressed {"zlib-v1"} else {"binary-v1"};
+                                    let mut headers = vec![("content-type", if path.contains("Images") {"image/png"} else {"application/json"}),
+                                        (crate::protocol::FRAME_HEADER, mode)];
+                                    if path.contains("duplicate") { headers.push(("X-Bluefin-Frames", mode)); }
+                                    if path.contains("unknown") { headers[1].1 = "future-v9"; }
+                                    if connection.send(&json!({"version":1,"body":{"type":"response_head","status":200,"headers":headers}})).await.is_err() { break; }
+                                    if ["badtag", "badend", "emptychunk", "oversizedchunk", "mixedframes"].iter().any(|case| path.contains(case)) {
+                                        let frame = if path.contains("badend") { vec![0, 1] }
+                                            else if path.contains("emptychunk") { vec![1] }
+                                            else if path.contains("oversizedchunk") { vec![1; crate::protocol::RESPONSE_CHUNK_BYTES + 2] }
+                                            else if path.contains("mixedframes") { serde_json::to_vec(&crate::protocol::response_chunk(b"wrong format")).unwrap() }
+                                            else { vec![2] };
+                                        let _ = connection.send_frame(&frame).await;
+                                        // Let the receiver consume the malformed frame before
+                                        // dropping the outer channel and masking it as a lost read.
+                                        let _ = connection.receive::<Value>().await;
+                                        break;
+                                    }
+                                    let data = if path.contains("bomb") {vec![0; RESPONSE_MAX + 1]}
+                                        else {b"native-fixture".repeat(2048)};
+                                    let mut bytes = if compressed {
+                                        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                                        encoder.write_all(&data).unwrap(); encoder.finish().unwrap()
+                                    } else {data};
+                                    if path.contains("truncated") { bytes.pop(); }
+                                    if path.contains("trailing") { bytes.push(0); }
+                                    for chunk in bytes.chunks(crate::protocol::RESPONSE_CHUNK_BYTES) {
+                                        if connection.send_response_part(true, Some(chunk)).await.is_err() { break; }
+                                    }
+                                    if connection.send_response_part(true, None).await.is_err() { break; }
+                                    continue;
+                                }
                                 let image=path.contains("/Images/");
                                 if path.starts_with("/Bluefin/TV/v1/media/") && ["/1", "/2", "/3"].iter().any(|suffix| path.ends_with(suffix)) {
                                     // /1 lies about length, /2 omits it, /3 is exactly one bounded chunk.
@@ -1277,4 +1314,67 @@ fn retired_account_allows_only_exact_library_withdrawal_without_readmitting_the_
     assert!(crate::account::SessionConnection::new(&fields).is_err());
     close_resources().unwrap();
     runtime.block_on(fixture.stop());
+}
+
+#[test]
+fn mesh_artwork_preserves_absence_without_exposing_denial_or_error_bodies() {
+    let response = |status, mime: &str, bytes: Vec<u8>| HttpResponse {
+        status,
+        mime: mime.to_owned(),
+        bytes,
+        etag: None,
+    };
+    for status in [404, 410] {
+        assert_eq!(
+            mesh_image_value(response(
+                status,
+                "text/html",
+                b"private error body".to_vec()
+            ))
+            .unwrap(),
+            json!({"status": status})
+        );
+    }
+    for status in [401, 403, 408, 429, 500, 502, 503, 504] {
+        assert!(mesh_image_value(response(status, "image/png", vec![])).is_err());
+    }
+    assert!(mesh_image_value(response(200, "text/html", vec![])).is_err());
+    assert!(mesh_image_value(response(200, "image/png", vec![0; 5 * 1024 * 1024 + 1])).is_err());
+    assert_eq!(
+        mesh_image_value(response(200, "image/png", b"image".to_vec())).unwrap(),
+        json!({"bytesBase64": STANDARD.encode(b"image"), "mime": "image/png"})
+    );
+}
+
+
+#[test]
+fn compact_mesh_catalog_and_artwork_negotiate_with_legacy_fallback_and_fail_closed() {
+    let _owner = TEST_OWNER.lock().unwrap();
+    runtime().unwrap().block_on(async {
+        pool::close_all().await.unwrap();
+        let mut fixture = Fixture::new().await;
+        for (path, media) in [("/Items/compact", false), ("/Items/compact-zlib", false),
+                              ("/Items/compact/Images/Primary", true)] {
+            let response = fetch_checked(&fixture.config, "GET", path, &[], None, media).await.unwrap();
+            assert_eq!(response.bytes, b"native-fixture".repeat(2048));
+        }
+        // Earlier peers ignore the offer and send unmarked legacy JSON parts.
+        let response = fetch_checked(&fixture.config, "GET", "/ready", &[], None, false).await.unwrap();
+        assert_eq!(response.bytes, b"{\"ok\":true}");
+        assert_eq!(fixture.evidence.accepted.load(Ordering::SeqCst), 1);
+        for path in ["/Items/compact-unknown", "/Items/compact-duplicate", "/Items/compact-badtag",
+                     "/Items/compact-badend", "/Items/compact-emptychunk", "/Items/compact-oversizedchunk", "/Items/compact-mixedframes",
+                     "/Items/compact-zlib-truncated", "/Items/compact-zlib-trailing", "/Items/compact-zlib-bomb"] {
+            assert!(fetch_checked(&fixture.config, "GET", path, &[], None, false).await.is_err(), "{path}");
+            assert_eq!(fixture.count(path), 1, "malformed replies cannot be retried: {path}");
+            let accepted = fixture.evidence.accepted.load(Ordering::SeqCst);
+            assert!(fetch_checked(&fixture.config, "GET", "/ready", &[], None, false).await.is_ok());
+            assert!(fixture.evidence.accepted.load(Ordering::SeqCst) > accepted,
+                "invalid or partially read replies must never return to the pool");
+        }
+        assert!(fetch_checked(&fixture.config, "GET", "/Items/compact-zlib", &[], None, true).await.is_err(),
+            "streaming media cannot reinterpret zlib catalog framing");
+        pool::close_all().await.unwrap();
+        fixture.stop().await;
+    });
 }

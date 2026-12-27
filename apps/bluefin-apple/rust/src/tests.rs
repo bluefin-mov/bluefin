@@ -1174,3 +1174,124 @@ fn movie_version_selection_respects_display_and_bandwidth() {
     sdr["MediaStreams"][0]["Width"]=json!(1920);
     assert!(source_quality(&hdr,&caps,12_000_000) < source_quality(&sdr,&caps,12_000_000));
 }
+
+#[test]
+fn browse_music_requests_exclude_player_payloads_and_preserve_selection_metadata() {
+    let row = json!({
+        "Id":"song", "Name":"Fixture song", "Type":"Audio", "AlbumId":"album", "Album":"Fixture album",
+        "Artists":["Fixture artist"], "RunTimeTicks":1230000000_i64,
+        "NormalizationGain":-4.0, "AlbumNormalizationGain":-2.0, "PlaylistItemId":"entry-7", "HasLyrics":true,
+        "ImageTags":{"Primary":"cover-v1"}, "AlbumPrimaryImageTag":"album-v2",
+        "ParentPrimaryImageItemId":"album", "ParentPrimaryImageTag":"album-v2",
+        "UserData":{"IsFavorite":true,"PlaybackPositionTicks":1234},
+        "ProviderIds":{"MusicBrainzRecording":"9235e22e-afbd-48f7-b329-21dae6da2810"},
+        "MediaStreams":[{"Type":"Audio","Codec":"flac","SampleRate":96000}],
+        "Chapters":[{"Name":"First","StartPositionTicks":0}],
+        "MediaSources":[{"Path":"/private/fixture.flac"}], "Path":"/private/fixture.flac"
+    });
+    for (operation, kind) in [
+        ("musicItems", "songs"),
+        ("musicItems", "playlistItems"),
+        ("items", "songs"),
+    ] {
+        let (server, worker) = mock(
+            "200 OK",
+            &json!({"Items":[row],"TotalRecordCount":121}).to_string(),
+        );
+        let result = call(
+            &json!({"operation":operation,"kind":kind,"playlistId":"playlist",
+            "server":server,"allowLocalHttp":true,"token":"fixture-token","userId":"viewer",
+            "startIndex":60,"limit":60,"musicLibraryFields":true,"includeItemTypes":"Audio"}),
+        )
+        .unwrap();
+        let request = worker.join().unwrap();
+        let target = request
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap();
+        let url = Url::parse(&format!("http://fixture{target}")).unwrap();
+        let query: std::collections::HashMap<_, _> = url
+            .query_pairs()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
+            .collect();
+        let fields: std::collections::HashSet<_> = query["fields"].split(',').collect();
+        for field in ["MediaStreams", "MediaSources", "Chapters"] {
+            assert!(!fields.contains(field), "{operation} requested {field}");
+        }
+        for field in [
+            "ProviderIds",
+            "AlbumNormalizationGain",
+            "Genres",
+            "PrimaryImageAspectRatio",
+        ] {
+            assert!(fields.contains(field));
+        }
+        assert_eq!(query["startindex"], "60");
+        assert_eq!(query["limit"], "60");
+        assert_eq!(result["TotalRecordCount"], 121);
+        let selected = &result["Items"][0];
+        for field in [
+            "Id",
+            "Name",
+            "Type",
+            "AlbumId",
+            "Artists",
+            "RunTimeTicks",
+            "NormalizationGain",
+            "AlbumNormalizationGain",
+            "PlaylistItemId",
+            "HasLyrics",
+            "ImageTags",
+            "AlbumPrimaryImageTag",
+            "ParentPrimaryImageItemId",
+            "ParentPrimaryImageTag",
+            "UserData",
+            "ProviderIds",
+        ] {
+            assert_eq!(selected[field], row[field], "{operation} lost {field}");
+        }
+        for field in ["MediaStreams", "MediaSources", "Chapters", "Path"] {
+            assert!(selected.get(field).is_none());
+        }
+    }
+    // The exact selected item's player-details request still returns decoder and chapter metadata.
+    let (server, worker) = mock("200 OK", &row.to_string());
+    let detailed = call(
+        &json!({"operation":"item","itemId":"song","playerDetails":true,
+        "server":server,"allowLocalHttp":true,"token":"fixture-token","userId":"viewer"}),
+    )
+    .unwrap();
+    let request = worker.join().unwrap();
+    assert!(request.contains("MediaStreams"));
+    assert!(request.contains("Chapters"));
+    assert_eq!(detailed["MediaStreams"][0]["Codec"], "flac");
+    assert_eq!(detailed["Chapters"][0]["Name"], "First");
+}
+
+#[test]
+fn browse_projection_avoids_serializing_unsolicited_player_arrays() {
+    let row = json!({"Id":"song","Type":"Audio","Name":"Fixture", "AlbumId":"album",
+        "AlbumPrimaryImageTag":"cover", "NormalizationGain":-4.0, "AlbumNormalizationGain":-2.0,
+        "MediaStreams":(0..64).map(|n|json!({"Index":n,"Type":"Audio","Codec":"flac","Language":"und","DisplayTitle":"Stereo lossless fixture"})).collect::<Vec<_>>(),
+        "Chapters":(0..128).map(|n|json!({"Name":format!("Chapter {n}"),"StartPositionTicks":n*10000000,"ImageTag":"chapter-art"})).collect::<Vec<_>>()});
+    let detailed = premium::project(&row).to_string();
+    let browse = premium::browse_project(&row).to_string();
+    assert!(browse.len() * 10 < detailed.len());
+    for field in [
+        "Id",
+        "AlbumId",
+        "AlbumPrimaryImageTag",
+        "NormalizationGain",
+        "AlbumNormalizationGain",
+    ] {
+        assert_eq!(premium::browse_project(&row)[field], row[field]);
+    }
+    eprintln!(
+        "Synthetic metadata projection bytes: detail={}, browse={}",
+        detailed.len(),
+        browse.len()
+    );
+}

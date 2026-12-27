@@ -6,6 +6,60 @@ import XCTest
 #endif
 
 final class UnifiedMusicTests: XCTestCase {
+    func testIndexAdmissionReservesVisibleSlotsAndAlternatesArtwork() async throws {
+        // A long index refresh keeps only one request in the ordinary pool.
+        let indexing = CoreAdmission()
+        let background = try await indexing.acquire(background: true)
+        let backgroundQueued = Task { try await indexing.acquire(background: true) }
+        while await indexing.waitingCount < 1 { await Task.yield() }
+        let visibleArt = try await indexing.acquire(artwork: true)
+        let visibleCatalog = try await indexing.acquire()
+        let backgroundPending = await indexing.waitingCount
+        XCTAssertEqual(backgroundPending, 1)
+        await indexing.release(visibleCatalog)
+        await indexing.release(visibleArt)
+        let backgroundStillPending = await indexing.waitingCount
+        XCTAssertTrue(backgroundStillPending == 1, "Background work occupied its reserved visible slots")
+        await indexing.release(background)
+        let nextBackground = try await backgroundQueued.value
+        await indexing.release(nextBackground)
+
+        // A stream of metadata requests cannot indefinitely bypass a queued image.
+        let fairness = CoreAdmission()
+        let occupiedA = try await fairness.acquire()
+        let occupiedB = try await fairness.acquire()
+        let occupiedC = try await fairness.acquire()
+        let catalogA = Task { try await fairness.acquire() }
+        while await fairness.waitingCount < 1 { await Task.yield() }
+        let artworkA = Task { try await fairness.acquire(artwork: true) }
+        while await fairness.waitingCount < 2 { await Task.yield() }
+        let catalogB = Task { try await fairness.acquire() }
+        while await fairness.waitingCount < 3 { await Task.yield() }
+        await fairness.release(occupiedA)
+        let grantedArtwork = try await artworkA.value
+        let catalogRequestsPending = await fairness.waitingCount
+        XCTAssertTrue(catalogRequestsPending == 2, "Visible artwork was bypassed by metadata")
+        await fairness.release(grantedArtwork)
+        let grantedCatalogA = try await catalogA.value
+        let nextCatalogPending = await fairness.waitingCount
+        XCTAssertTrue(nextCatalogPending == 1, "Foreground requests lost their FIFO order")
+        await fairness.release(grantedCatalogA)
+        let grantedCatalogB = try await catalogB.value
+        await fairness.release(grantedCatalogB)
+        await fairness.release(occupiedB)
+        await fairness.release(occupiedC)
+        let recoveredForeground = try await fairness.acquire()
+        await fairness.release(recoveredForeground)
+    }
+
+    func testBrowseAvoidsDuplicateCatalogSweepAndCoalescesReindexing() {
+        XCTAssertFalse(UnifiedMusicLibraryModel.needsServerIndex(apple: false, device: false, recommendations: false, intent: false))
+        for flag in 0..<4 {
+            XCTAssertTrue(UnifiedMusicLibraryModel.needsServerIndex(apple: flag == 0, device: flag == 1, recommendations: flag == 2, intent: flag == 3))
+        }
+        XCTAssertEqual((1...167).filter(UnifiedMusicLibraryModel.shouldPublishPreview), [1, 8, 16, 32, 64, 128])
+    }
+
     private func observation(provider: String = "personalLibrary") -> UnifiedMusicObservation {
         UnifiedMusicObservation(kind: "track", source: UnifiedMusicSource(provider: provider, account: "account", id: "track"),
             title: "An observed song", artists: ["Observed artist"], available: true)

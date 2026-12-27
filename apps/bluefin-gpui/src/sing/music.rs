@@ -845,10 +845,20 @@ impl Bluefin {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        if !self.music.docked() {
+        #[cfg(target_family = "wasm")]
+        let official = self.apple_music.has_playback;
+        #[cfg(not(target_family = "wasm"))]
+        let official = false;
+        if !self.music.docked() && !official {
             return page;
         }
-        let mini = if let Some(out) = self.music_output() {
+        #[cfg(target_family = "wasm")]
+        let official_mini = official.then(|| self.apple_music_mini(cx));
+        #[cfg(not(target_family = "wasm"))]
+        let official_mini: Option<gpui::Div> = None;
+        let mini = if let Some(mini) = official_mini {
+            mini
+        } else if let Some(out) = self.music_output() {
             self.prepare_music(&out, cx);
             let tile = &self.music.dock.as_ref().unwrap().tile;
             self.music

@@ -29,7 +29,7 @@ rmSync(join(stage, 'README.md'))
 const interiors = [...Array.from({length:6}, (_,i) => 'radiance-'+i+'.webp'), ...Array.from({length:11}, (_,i) => ['seat-'+i+'.webp','upright-'+i+'.webp']).flat(), 'walnut.webp', 'amplifier.webp', 'heritage.webp', 'den-360.webp', 'moon-print.webp', 'parlor-360.webp', 'loft-360.webp', 'cinema-360.webp', 'auditorium-360.webp', 'oled-360.webp', 'waterfront.webp', 'bay.bin', 'lunar.bin', 'still-life.webp', 'textiles.webp', 'coast.webp', 'den.webp', 'parlor.webp', 'loft.webp', 'cinema.webp', 'nocturne.webp', 'furnishings.bin', 'fixtures.bin', 'heritage.bin']
 for (const name of interiors) renameSync(join(stage, name), join(build, name))
 for (const name of ['snippets', 'bluefin_gpui.js', 'room-mic.js']) renameSync(join(stage, name), join(build, name))
-for (const name of ['shared-file.js', 'vault.js', 'recovery.js', 'startup.js', 'style.css', 'streams.js', 'library-cards.js', 'library-access.js', 'library-reader.js', 'library-player.js', 'libraries-us.json', 'install.js', 'playback.js', 'video-settings.js', 'release.js']) copyFileSync(join('site', name), join(build, name))
+for (const name of ['shared-file.js', 'vault.js', 'recovery.js', 'startup.js', 'style.css', 'streams.js', 'library-cards.js', 'library-access.js', 'library-reader.js', 'library-player.js', 'apple-music.js', 'libraries-us.json', 'install.js', 'playback.js', 'video-settings.js', 'release.js']) copyFileSync(join('site', name), join(build, name))
 for (const name of ['navy', 'silver', 'periwinkle']) {
   copyFileSync('../bluefin-universal/assets/material/bluefin_' + name + '.png', join(build, name + '.png'))
 }
@@ -44,6 +44,7 @@ for (const mode of ['dark', 'light']) {
 }
 copyFileSync(join(build, 'bluefin-dark.png'), join(stage, 'apple-touch-icon.png'))
 copyFileSync('../bluefin-universal/assets/bluefin-app-512.png', join(build, 'icon.png'))
+copyFileSync('../bluefin-universal/apple-music.js', join(build, 'apple-music-controller.js'))
 copyFileSync('vendor/hls/hls.min.js', join(build, 'hls.min.js'))
 copyFileSync('../bluefin-universal/vendor/hls.LICENSE', join(build, 'hls.LICENSE'))
 for (const name of ['mediabunny.min.mjs', 'mediabunny.LICENSE']) {
@@ -140,7 +141,7 @@ for (const page of ['privacy.html', 'terms.html', 'copyright.html', 'legal.css']
 copyFileSync('remote.html', join(stage, 'remote.html'))
 writeFileSync(join(stage, 'play.html'), readFileSync('site/play.html','utf8').replaceAll('BUILD_ID',id))
 writeFileSync(join(stage, '_headers'),readFileSync('site/_headers','utf8')
-  .replace("style-src ", "script-src-elem 'self' '" + sha(arrival) + "'; style-src ") +
+  .replace("style-src ", "script-src-elem 'self' https://js-cdn.music.apple.com '" + sha(arrival) + "'; style-src ") +
   (encoded ? '\n/assets/' + id + '/' + encoded.file + '\n  Content-Encoding: br\n  Content-Type: application/wasm\n' : ''))
 writeFileSync(join(stage, 'manifest.webmanifest'), JSON.stringify({
   bluefin: {id, resources},

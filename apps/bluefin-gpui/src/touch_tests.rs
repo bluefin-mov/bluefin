@@ -1443,19 +1443,19 @@ fn music_opens_in_library_and_returns_from_categories_and_imports() {
     assert_eq!(p.read(|ui| ui.music_lane), Lane::Songs);
     for (i,lane) in [Lane::Playlists, Lane::Artists, Lane::Albums, Lane::Songs,
         Lane::Favorites, Lane::Recent].into_iter().enumerate() {
-        p.tap(123., 96. + i as f32 * 49.);
+        p.tap(123., 200. + i as f32 * 49.);
         assert_eq!(p.read(|ui| ui.music_page), Page::Collection);
         assert_eq!(p.read(|ui| ui.music_lane), lane);
-        p.tap(52., 95.);
+        p.tap(52., 199.);
         assert_eq!(p.read(|ui| ui.music_page), Page::Library);
     }
-    p.tap(123.,390.);
+    p.tap(95.,146.);
     assert_eq!(p.read(|ui| ui.music_page), Page::Transfer);
     dispatch(&mut p, "escape");
     assert_eq!(p.read(|ui| ui.music_page), Page::Library);
-    p.tap(72.,450.);
+    p.tap(126.,94.);
     assert_eq!(p.read(|ui| ui.music_page), Page::Discover);
-    p.tap(52.,95.);
+    p.tap(260.,94.);
     assert!(p.read(|ui| ui.my_library() && ui.music_lane == Lane::Songs));
 }
 
@@ -1477,4 +1477,29 @@ fn music_receives_songs_without_albums_after_navigation() {
         ui.music_home(cx);
         assert_eq!(ui.results().len(),1);
     }).unwrap();
+}
+
+#[test]
+fn music_sections_keep_the_integrated_library_and_search_available() {
+    let mut p = Phone::at(320., 640.);
+    p.window.update(&mut p.app, |ui, _, cx| {
+        ui.browse(Shelf::Music);
+        assert_eq!(ui.music_section, MusicSection::Library);
+        for section in [MusicSection::Home, MusicSection::New, MusicSection::Radio,
+            MusicSection::Library, MusicSection::Search] {
+            ui.select_music_section(section, cx);
+            assert_eq!(ui.music_section, section);
+            assert_eq!(ui.shelf, if section == MusicSection::Radio { Shelf::Radio } else { Shelf::Music });
+            if matches!(section, MusicSection::Home | MusicSection::Library | MusicSection::Search) {
+                assert!(ui.my_library(), "Music sections must retain integrated library ownership");
+            }
+            assert!(!ui.searching, "Selecting Search must not start text editing");
+        }
+        ui.query = "Fixture artist".into();
+        ui.music_home(cx);
+        assert_eq!(ui.music_section, MusicSection::Library);
+        assert!(ui.query.is_empty());
+        assert!(!ui.apple_music.catalog);
+    }).unwrap();
+    p.draw();
 }

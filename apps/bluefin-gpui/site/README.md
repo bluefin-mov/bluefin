@@ -596,11 +596,12 @@ then **View** on one device and **Share with** on the other. A different
 passkey must fail before capture, even if the devices share a library.
 
 For Workers Static Assets, deploy `scripts/bluefin-edge/player.mjs` as the
-entry module with `site/availability.mjs` under the module name
-`availability.mjs`. Keep the existing `SCORES` binding and bind assets as
+entry module with `site/availability.mjs` and `site/apple-music-token.mjs` under
+their respective filenames. Keep the existing `SCORES` binding and bind assets as
 `ASSETS`. Set `run_worker_first` to
-`["/assets/<build-id>/bluefin.wasm.br.bin", "/remote.html"]` using the current build ID.
+`["/assets/<build-id>/bluefin.wasm.br.bin", "/remote.html", "/catalog/apple-music/token"]` using the current build ID.
 The second route serves the inert return link for old Remote bookmarks.
+The third serves the MusicKit developer token only for configured origins.
 Check that a GET returns 200 without redirecting and run
 `node tests/remote-static.mjs --live --receiver` on the published build.
 Omit the static Content-Encoding rule for that backing object. The worker
@@ -928,18 +929,40 @@ the Bluefin server. As required by Spotify's flow, a one-time authorization code
 arrives in the callback query, which the callback immediately removes.
 
 The callback uses BroadcastChannel with random state so that the site's
-`Cross-Origin-Opener-Policy: same-origin` can stay enabled. A postMessage fallback
+strict opener isolation can remain on callback documents. A postMessage fallback
 checks the callback origin, popup source and state. Callback documents and script
 are served with `Cache-Control: no-store`; the callback document permits only
 same-origin scripts and has no API connection permission. The main site's
 existing HTTPS connection policy permits Spotify's token and API endpoints.
-No third-party scripts are added.
+Spotify authorization adds no third-party scripts.
 
-Direct Apple Music authorization is unavailable in the browser build. The native
-app and a user's own Music Assistant connection provide the available account
-paths. XML or text exported from Music on a Mac or PC continues to work through
-**Use a file**. No MusicKit private keys or Apple user tokens are requested by the
-browser importer.
+Apple Music uses Apple's standalone, hosted MusicKit v3 SDK, loaded only after
+**Prepare Apple Music**. A prepared **Connect Apple Music** action must call
+`bluefinAppleMusicSource.authorize()` directly in its click gesture so Apple can
+open its own account login. Library descriptors feed Bluefin's existing library;
+no Apple metadata is imported into Rust storage or exported as playlist files.
+The bridge's typed contract is in `site/apple-music.d.ts`. Its change event is
+`bluefin-apple-music-changed`; the library must remove Apple rows whenever
+`authorized` is false. Call `bind(accountKey)` when the active Bluefin account
+changes. All playback and queue controls remain inside official MusicKit.
+
+The optional site Worker handles `POST /catalog/apple-music/token`. Set Worker
+secrets `APPLE_MUSIC_PRIVATE_KEY` (the MusicKit PKCS#8 signing key),
+`APPLE_MUSIC_TEAM_ID`, and `APPLE_MUSIC_KEY_ID`, plus `APPLE_MUSIC_ORIGINS` as a
+comma-separated allowlist of exact HTTPS origins. The browser never receives the
+private key. The endpoint checks the exact request origin and issues a 15-minute,
+origin-bound ES256 developer token with no caching. It accepts no user token or
+library data. Route this endpoint through `scripts/bluefin-edge/player.mjs` before
+static assets. Missing configuration leaves a useful setup state without loading
+the SDK or requesting an Apple account login. No signing material is bundled.
+
+The main document permits Apple's exact SDK host in both script directives and
+uses `same-origin-allow-popups` so Apple's sign-in window can communicate back.
+MusicKit remains a separately loaded official library; it is never downloaded,
+modified, bundled or rehosted. Apple library content is used only for authorized
+library browsing and user-initiated MusicKit playback. Tests use disposable
+responses and ephemeral signing keys; live authorization, subscription and browser
+DRM checks require the site's owner to configure and test an eligible account.
 
 Provider references checked for this implementation:
 [Spotify developer policy](https://developer.spotify.com/policy),

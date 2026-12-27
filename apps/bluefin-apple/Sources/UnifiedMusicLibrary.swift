@@ -132,6 +132,15 @@ enum UnifiedMusicAction {
     private var snapshotIsComplete = false
     private var rawRowsConsumed = 0
     private let observationLimit = 10_000
+    // Server paging already provides uncapped browse + search. A second pass
+    // through the same catalog is useful only when joining or interpreting it.
+    nonisolated static func needsServerIndex(apple: Bool, device: Bool, recommendations: Bool, intent: Bool) -> Bool {
+        apple || device || recommendations || intent
+    }
+
+    nonisolated static func shouldPublishPreview(pages: Int) -> Bool {
+        pages == 1 || (pages >= 8 && pages.nonzeroBitCount == 1)
+    }
 
     private static func key(kind: String, source: UnifiedMusicSource) -> String {
         kind + "\u{0}" + source.provider + "\u{0}" + source.account + "\u{0}" + source.id
@@ -205,19 +214,26 @@ enum UnifiedMusicAction {
             do {
                 await self.retirement?.value
                 try self.check(epoch)
-                if self.revision == nil { try await self.publish(epoch: epoch) }
+                if self.revision == nil && !self.stagedObservations.isEmpty { try await self.publish(epoch: epoch) }
                 if store.appleMusic.connected && MusicAuthorization.currentStatus == .authorized {
                     if #available(iOS 16.0, tvOS 16.0, macCatalyst 17.0, *) {
-                        await self.loadAppleKind(MusicKit.Song.self, kind: "track", epoch: epoch) { self.appleObservation($0) }
-                        await self.loadAppleKind(MusicKit.Artist.self, kind: "artist", epoch: epoch) { self.appleObservation($0) }
-                        await self.loadAppleKind(MusicKit.Album.self, kind: "album", epoch: epoch) { self.appleObservation($0) }
                         await self.loadAppleKind(MusicKit.Playlist.self, kind: "playlist", epoch: epoch) { self.appleObservation($0) }
+                        await self.loadAppleKind(MusicKit.Album.self, kind: "album", epoch: epoch) { self.appleObservation($0) }
+                        await self.loadAppleKind(MusicKit.Artist.self, kind: "artist", epoch: epoch) { self.appleObservation($0) }
+                        await self.loadAppleKind(MusicKit.Song.self, kind: "track", epoch: epoch) { self.appleObservation($0) }
                     } else { self.refreshHadIncompleteSource = true; self.notices.append("Apple Music library indexing needs iOS or tvOS 16 or later.") }
                 }
                 try self.check(epoch)
                 if store.session != nil {
-                    for pair in [("Audio", "track"), ("MusicAlbum", "album"), ("MusicArtist", "artist"), ("Playlist", "playlist")] {
-                        await self.loadPersonalKind(type: pair.0, kind: pair.1, epoch: epoch)
+                    if Self.needsServerIndex(apple: self.appleConnected, device: store.deviceMusic.catalog?.items.isEmpty == false,
+                                             recommendations: self.personalize, intent: self.understandQueries) {
+                        for pair in [("Playlist", "playlist"), ("MusicAlbum", "album"), ("MusicArtist", "artist"), ("Audio", "track")] {
+                            try self.check(epoch)
+                            await self.loadPersonalKind(type: pair.0, kind: pair.1, epoch: epoch)
+                        }
+                    } else {
+                        // Never prune history based on a deliberately partial index.
+                        self.refreshHadIncompleteSource = true
                     }
                 }
                 try self.check(epoch)
@@ -307,7 +323,7 @@ enum UnifiedMusicAction {
                     stage(pair)
                 }
                 progress = "Loaded \(stagedObservations.count) music items"
-                if pageCount == 1 || pageCount % 5 == 0 { try await publish(epoch: epoch) }
+                if values.hasNextBatch && Self.shouldPublishPreview(pages: pageCount) { try await publish(epoch: epoch) }
                 if admittedCount < values.count || (rawRowsConsumed >= observationLimit && values.hasNextBatch) { capped = true; return }
                 if stagedObservations.count >= observationLimit && values.hasNextBatch { capped = true; return }
                 if values.isEmpty && values.hasNextBatch { throw MusicServicesFailure.message("Apple Music returned an incomplete library page.") }
@@ -335,7 +351,7 @@ enum UnifiedMusicAction {
                 guard rawRowsConsumed < observationLimit else { capped = true; return }
                 progress = "Loading library \(Self.kindTitle(kind))"
                 let pageLimit = min(60, observationLimit - rawRowsConsumed)
-                let page = try await store.musicItems(type: type, start: start, limit: pageLimit)
+                let page = try await store.musicItems(type: type, start: start, limit: pageLimit, background: true)
                 try check(epoch)
                 pages += 1
                 guard pages <= 168 else { capped = true; return }
@@ -355,7 +371,7 @@ enum UnifiedMusicAction {
                     stage(pair)
                 }
                 progress = "Loaded \(stagedObservations.count) music items"
-                if pages == 1 || pages % 9 == 0 { try await publish(epoch: epoch) }
+                if Self.shouldPublishPreview(pages: pages) && (expectedTotal ?? Int.max) > start + page.Items.count { try await publish(epoch: epoch) }
                 if admittedCount < page.Items.count { capped = true; return }
                 start += page.Items.count
                 if let expectedTotal, start > expectedTotal {
@@ -553,17 +569,23 @@ enum UnifiedMusicAction {
         ["artist": "artists", "album": "albums", "track": "songs", "playlist": "playlists"][kind] ?? "items"
     }
 
+    // Encoding, bridging and validating up to 10,000 observations must not
+    // occupy the main actor. Keep the task cancellable and scope it to its context.
+    nonisolated private static func replaceIndex(_ captured: [String: UnifiedMusicObservation],
+                                                 context: String) async throws -> UnifiedMusicReplacement {
+        try Task.checkCancellation()
+        let data = try JSONEncoder().encode(captured.keys.sorted().compactMap { captured[$0] })
+        guard data.count <= 8 * 1024 * 1024 else { throw MusicServicesFailure.message("The local music index reached its size limit.") }
+        try Task.checkCancellation()
+        let encoded = try JSONSerialization.jsonObject(with: data)
+        return try await RustBridge.call("musicLibraryReplace", fields: ["context": context, "observations": encoded], background: true)
+    }
+
     private func publish(epoch: UUID, complete: Bool = false) async throws {
         try check(epoch)
         let captured = stagedObservations
         let retainedActions = stagedActions
-        let data = try await Task.detached(priority: .utility) {
-            try JSONEncoder().encode(captured.keys.sorted().compactMap { captured[$0] })
-        }.value
-        try check(epoch)
-        guard data.count <= 8 * 1024 * 1024 else { throw MusicServicesFailure.message("The local music index reached its size limit.") }
-        let encoded = try JSONSerialization.jsonObject(with: data)
-        let reply: UnifiedMusicReplacement = try await RustBridge.call("musicLibraryReplace", fields: ["context": context, "observations": encoded])
+        let reply = try await Self.replaceIndex(captured, context: context)
         try check(epoch)
         observations = captured; actions = retainedActions; revision = reply.revision; counts = reply.counts
         snapshotIsComplete = complete && !capped && !refreshHadIncompleteSource
@@ -683,11 +705,12 @@ enum UnifiedMusicAction {
         }
         do { try MusicServicesVault.save(preferences, namespace: namespace, item: "unified-preferences") }
         catch { personalize = false; preferences.personalize = false; problem = "The music privacy preference could not be saved. Personalization is off for this session." }
-        if personalize { Task { await loadRecommendations() } }
+        if personalize { refresh(); Task { await loadRecommendations() } }
     }
     func setUnderstandQueries(_ enabled: Bool) {
         guard current, let namespace else { return }
         understandQueries = enabled; preferences.understandQueries = enabled
+        if enabled { refresh() }
         do { try MusicServicesVault.save(preferences, namespace: namespace, item: "unified-preferences") }
         catch { understandQueries = false; preferences.understandQueries = false; problem = "The local search preference could not be saved." }
     }
@@ -718,7 +741,7 @@ enum UnifiedMusicAction {
             let day = UInt32(max(0, min(Double(UInt32.max), floor(Date().timeIntervalSince1970 / 86400))))
             let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Array(signals.values)))
             let result: UnifiedMusicRecommendations = try await RustBridge.call("musicLibraryRecommend",
-                fields: ["context": context, "revision": revision, "signals": encoded, "nowDay": day, "limit": 12])
+                fields: ["context": context, "revision": revision, "signals": encoded, "nowDay": day, "limit": 12], background: true)
             try check(epoch)
             guard recommendationGeneration == request, self.revision == revision, personalize else { return }
             // An ID absent from a partial index may belong to a page not loaded yet.

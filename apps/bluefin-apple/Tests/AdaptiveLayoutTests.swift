@@ -1,4 +1,7 @@
 import XCTest
+#if os(iOS)
+import UIKit
+#endif
 import SwiftUI
 #if os(tvOS)
 @testable import BluefinTV
@@ -71,11 +74,33 @@ import SwiftUI
         XCTAssertEqual(NativeMusicDock.placement(84), 84)
     }
 
+    @MainActor func testReturningToTopKeepsTheEntireDragEvenInsideNestedRows() {
+        let page = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 440))
+        page.contentSize = CGSize(width: 320, height: 720)
+        page.contentInset.top = 32
+        let row = UIScrollView(frame: CGRect(x: 0, y: 0, width: 320, height: 48))
+        row.contentSize = CGSize(width: 680, height: 48)
+        page.addSubview(row)
+        let cell = UIView()
+        row.addSubview(cell)
+        page.contentOffset.y = -29
+        let startedNearTop = NowPlayingSwipe.allowsPull(from: cell, through: page)
+        page.contentOffset.y = -32
+        XCTAssertFalse(startedNearTop)
+        XCTAssertTrue(NowPlayingSwipe.allowsPull(from: cell, through: page))
+        page.contentOffset.y = 180
+        XCTAssertFalse(NowPlayingSwipe.allowsPull(from: cell, through: page))
+        page.contentSize.height = 350
+        XCTAssertTrue(NowPlayingSwipe.allowsPull(from: cell, through: page))
+    }
+
     func testNowPlayingCollapseNeedsAnIntentionalDownwardSwipe() {
         XCTAssertTrue(NowPlayingSwipe.shouldCollapse(CGSize(width: 12, height: 68)))
         XCTAssertFalse(NowPlayingSwipe.shouldCollapse(CGSize(width: 78, height: 30)))
         XCTAssertFalse(NowPlayingSwipe.shouldCollapse(CGSize(width: 8, height: -64)))
         XCTAssertFalse(NowPlayingSwipe.shouldCollapse(CGSize(width: 1, height: 20)))
+        XCTAssertTrue(NowPlayingSwipe.shouldCollapse(CGSize(width: 1, height: 24), verticalVelocity: 600))
+        XCTAssertFalse(NowPlayingSwipe.shouldCollapse(CGSize(width: 31, height: 24), verticalVelocity: 600))
     }
     #endif
 

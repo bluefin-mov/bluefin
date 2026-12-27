@@ -743,7 +743,7 @@ struct PublicPlaybackProgress {
         ])
     }
 
-    func musicItems(type: String, parent: MediaItem? = nil, start: Int = 0, query: String = "", sort: String = "SortName", descending: Bool = false, favorites: Bool = false, fromLetter: String = "", genre: String = "", limit: Int = 60) async throws -> ItemPage {
+    func musicItems(type: String, parent: MediaItem? = nil, start: Int = 0, query: String = "", sort: String = "SortName", descending: Bool = false, favorites: Bool = false, fromLetter: String = "", genre: String = "", limit: Int = 60, background: Bool = false) async throws -> ItemPage {
         if preview {
             let source: [MediaItem] = type == "MusicAlbum" ? [.previewAlbum] : type == "MusicArtist" ? [.previewArtist] : type == "Audio" ? [.previewAudio] : []
             let values = source.filter {
@@ -770,7 +770,7 @@ struct PublicPlaybackProgress {
             default: fields["parentId"] = parent.Id
             }
         }
-        let page: ItemPage = try await RustBridge.call("musicItems", session: session, fields: fields)
+        let page: ItemPage = try await RustBridge.call("musicItems", session: session, fields: fields, background: background)
         try Task.checkCancellation()
         guard accountGeneration == generation else { throw CancellationError() }
         return page

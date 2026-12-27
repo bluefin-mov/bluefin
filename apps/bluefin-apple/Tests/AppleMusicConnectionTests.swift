@@ -9,7 +9,11 @@ import MusicKit
 final class AppleMusicConnectionTests: XCTestCase {
     func testMusicOpensToListenWithAllSectionsAvailable() {
         XCTAssertEqual(MusicDestination.initial, .listen)
+        #if os(iOS)
+        XCTAssertEqual(MusicDestination.allCases.map(\.rawValue), ["Home", "New", "Radio", "Library", "Search"])
+        #else
         XCTAssertEqual(MusicDestination.allCases, [.listen, .discover, .library, .search])
+        #endif
     }
 
     func testLateConsentCannotReconnectAfterDisconnect() throws {

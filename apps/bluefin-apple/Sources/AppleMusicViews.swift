@@ -1277,7 +1277,7 @@ private struct AppleMusicMiniPlayer: View {
             changingPlayback: model.changingPlayback,
             nativeAccessory: nativeAccessory, inline: inline,
             open: { model.expanded = true }, toggle: model.togglePlayback,
-            next: { model.skip(forward: true) })
+            next: { model.skip(forward: true) }, stop: { model.stopPlayback() })
     }
 }
 
@@ -1293,9 +1293,24 @@ struct AppleMusicMiniPlayerContent: View {
     let open: () -> Void
     let toggle: () -> Void
     let next: () -> Void
+    var stop: (() -> Void)? = nil
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        #if os(iOS)
+        if let stop, !typeSize.isAccessibilitySize {
+            BluefinMiniPlayer(title: title, subtitle: subtitle, playing: playing,
+                              restore: open, toggle: toggle, close: stop, next: next,
+                              native: nativeAccessory, inline: inline, busy: changingPlayback) {
+                AppleMusicArtwork(artwork: artwork, size: inline ? 30 : nativeAccessory ? 36 : 45)
+            }.padding(.horizontal, nativeAccessory ? 0 : 10)
+        } else { expandedLayout }
+        #else
+        expandedLayout
+        #endif
+    }
+
+    private var expandedLayout: some View {
         Group {
             if inline {
                 HStack(spacing: 8) {
@@ -1419,7 +1434,7 @@ private struct AppleMusicPlayerContent: View {
             }
         }
         .backgroundPreferenceValue(DisplayedMusicArtworkKey.self, atmosphere)
-        .collapseNowPlayingOnSwipe { dismiss() }
+        .collapseNowPlayingOnSwipe(scrollablePanel: showingLyrics || showingQueue) { dismiss() }
         #endif
     }
 

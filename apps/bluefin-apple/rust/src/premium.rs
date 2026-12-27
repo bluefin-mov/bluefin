@@ -1,4 +1,7 @@
 use super::*;
+// Full item/player details are fetched separately from listing pages.
+pub(super) const BROWSE_FIELDS: &str =
+    "PrimaryImageAspectRatio,Overview,Genres,DateCreated,ProviderIds,AlbumNormalizationGain";
 pub(super) const FIELDS: &str = "PrimaryImageAspectRatio,Overview,Genres,DateCreated,ProviderIds,MediaStreams,Chapters,MediaSources,AlbumNormalizationGain";
 fn optional(
     v: &Value,
@@ -48,6 +51,14 @@ pub(super) fn ids(v: &Value, key: &str, empty: bool) -> Result<Vec<String>> {
 }
 // Explicit metadata projection excludes server paths, stream URLs and secret query strings.
 pub(super) fn project(v: &Value) -> Value {
+    project_metadata(v, true)
+}
+
+pub(super) fn browse_project(v: &Value) -> Value {
+    project_metadata(v, false)
+}
+
+fn project_metadata(v: &Value, details: bool) -> Value {
     let mut out = json!({});
     for k in [
         "Id",
@@ -55,6 +66,7 @@ pub(super) fn project(v: &Value) -> Value {
         "Type",
         "MediaType",
         "Overview",
+        "OfficialRating",
         "RunTimeTicks",
         "IndexNumber",
         "ParentIndexNumber",
@@ -149,6 +161,9 @@ pub(super) fn project(v: &Value) -> Value {
             ][..],
         ),
     ] {
+        if !details {
+            break;
+        }
         if let Some(a) = v[key].as_array() {
             out[key] = Value::Array(
                 a.iter()
@@ -228,7 +243,7 @@ pub(super) fn project(v: &Value) -> Value {
     if v["CurrentProgram"].is_object() {
         let mut p = v["CurrentProgram"].clone();
         p.as_object_mut().unwrap().remove("CurrentProgram");
-        out["CurrentProgram"] = project(&p);
+        out["CurrentProgram"] = project_metadata(&p, details);
     }
     out
 }
@@ -367,10 +382,6 @@ fn update_recording_timer(api: &Api<'_>, user: &str) -> Result<Value> {
     Ok(json!({"updated":true}))
 }
 
-fn page(v: Value) -> Result<Value> {
-    page_by(v, project)
-}
-
 fn page_by(v: Value, projection: fn(&Value) -> Value) -> Result<Value> {
     let a = v["Items"]
         .as_array()
@@ -493,7 +504,7 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                     if op == "livePrograms" && v["isSports"] == true {
                         "ChannelInfo,Overview,Genres".into()
                     } else {
-                        FIELDS.into()
+                        BROWSE_FIELDS.into()
                     },
                 ),
                 ("enableUserData", "true".into()),
@@ -616,7 +627,7 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                 boolean(v, &mut q, "isSports", "isSports")?;
                 api.get(&["LiveTv", "Programs"], q)?
             };
-            let mut listings = page(result)?;
+            let mut listings = page_by(result, browse_project)?;
             if op == "livePrograms" && v["isSports"] == true {
                 let allowed = can_manage_dvr(api, user);
                 listings["canRecord"] = json!(allowed);
