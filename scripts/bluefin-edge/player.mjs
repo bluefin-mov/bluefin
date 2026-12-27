@@ -9,7 +9,26 @@ const compressedPlayer = /^\/assets\/[a-f0-9]{24}\/bluefin\.wasm\.br\.bin$/
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url)
-    if (url.pathname === '/catalog/apple-music/token') return appleMusicToken(request, env)
+    if (url.pathname === '/catalog/apple-music/token') {
+      // Workers may represent an empty POST as a stream. Verify EOF before
+      // passing the same empty request shape as a native browser fetch.
+      if (request.method === 'POST' && request.body &&
+          (request.headers.get('Content-Length') ?? '0') === '0' &&
+          !request.headers.has('Transfer-Encoding')) {
+        const reader = request.body.getReader()
+        try {
+          const {done} = await reader.read()
+          if (done) return appleMusicToken(new Request(request.url, {
+            method:'POST',headers:request.headers
+          }), env)
+        } catch {
+          // Interrupted requests are not eligible for a token.
+        } finally {
+          reader.releaseLock()
+        }
+      }
+      return appleMusicToken(request, env)
+    }
     // The native viewer approves one exact URL. Resolve the host's clean
     // HTML path internally, never redirect the approved top-level page.
     if (url.pathname === '/remote.html') {

@@ -104,3 +104,18 @@ test('standalone Remote rejects parameters, writes, redirects and non-HTML asset
     assert.equal(page.body, null)
   }
 })
+
+test('MusicKit accepts a verified empty Worker stream and still rejects content and other origins', async()=>{
+  const origin='https://bluefin.mov'
+  const route=origin+'/catalog/apple-music/token'
+  const post=(body, caller=origin, size='0')=>worker.fetch(new Request(route,{
+    method:'POST',body,headers:{'Content-Length':size, Origin:caller}
+  }),{})
+  const empty=await post('')
+  assert.equal(empty.status,503)
+  assert.deepEqual(await empty.json(),{error:'apple_music_not_configured'})
+  assert.equal(empty.headers.get('Cache-Control'),'no-store')
+  assert.equal((await post('','https://other.example')).status,403)
+  assert.equal((await post('x')).status,404)
+  assert.equal((await post('x',origin,'1')).status,404)
+})
