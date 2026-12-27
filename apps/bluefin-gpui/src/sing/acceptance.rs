@@ -421,7 +421,7 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                 out.status.paused = true;
                 let area = w.viewport_size();
                 ui.music
-                    .now_playing(&self.1, &out, area, ui.television, false,None, cx)
+                    .now_playing(&self.1, &out, area, ui.television, false, None, cx)
             })
         }
     }
@@ -438,6 +438,9 @@ fn now_playing_keeps_seek_and_transport_in_view() {
     };
     for (width, height) in [
         (320., 568.),
+        (375., 610.),
+        (568., 320.),
+        (667., 260.),
         (390., 844.),
         (844., 390.),
         (1180., 760.),
@@ -461,6 +464,7 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                     ui.music
                         .queue(&tile, &tracks.iter().collect::<Vec<_>>(), &[], 0);
                     ui.music.credits.artist = "The Tides".into();
+                    ui.music.glass = width < 700.;
                     if width == 390. || width == 1180. {
                         ui.music.credits.cover = Some(ui.spring.clone());
                     }
@@ -475,7 +479,7 @@ fn now_playing_keeps_seek_and_transport_in_view() {
             .update(&mut app, |preview, _, cx| {
                 let track = preview.0.read(cx).music.seek.track.get().unwrap();
                 assert!(
-                    track.size.width > px(160.)
+                    track.size.width > px(if height <= 320. { 96. } else { 160. })
                         && track.origin.x >= px(0.)
                         && track.right() <= px(width),
                     "{width}x{height} {track:?}"
@@ -491,9 +495,120 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                 .unwrap()
                 .save(dir.join(format!("now-playing-{width}.png")))
                 .unwrap();
+            if width == 320. || width == 667. {
+                for (panel, button) in [("details", Button::Info), ("queue", Button::Queue)] {
+                    window
+                        .update(&mut app, |preview, w, cx| {
+                            preview.0.update(cx, |ui, cx| ui.music_button(button, w, cx));
+                        })
+                        .unwrap();
+                    app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+                        .unwrap();
+                    app.capture_screenshot(window.into())
+                        .unwrap()
+                        .save(dir.join(format!("now-playing-{width}-{panel}.png")))
+                        .unwrap();
+                }
+            }
         }
         window
             .update(&mut app, |_, w, _| w.remove_window())
             .unwrap();
     }
+}
+
+#[test]
+fn phone_music_pull_keeps_the_same_player_for_tap_and_swipe_to_reopen() {
+    use bluefin_universal::service::Service;
+    use gpui::{PlatformInput, TouchEvent, TouchId, TouchPhase::*};
+
+    let mut app = gpui::HeadlessAppContext::new(gpui_platform::bench_text_system());
+    let window = app
+        .open_window(size(px(320.), px(568.)), |w, cx| {
+            cx.set_reduce_motion(true);
+            cx.new(|cx| {
+                let mut ui = Bluefin::new(w, cx);
+                ui.data_pending = false;
+                ui.shelf = Shelf::Music;
+                ui.order = catalog::ordered(&[]);
+                let mut tile = catalog::load(&Availability {
+                    enabled: true,
+                    country: "US".into(),
+                    ..Default::default()
+                })
+                .into_iter()
+                .find(shuffle::song)
+                .unwrap();
+                tile.title = "Offshore".repeat(15);
+                tile.category = "Audio".into();
+                tile.source = instance::LIBRARY.into();
+                tile.id = "disposable-track".into();
+                tile.plan = serde_json::json!({});
+                let owner = protocol::Session {
+                    base: "http://127.0.0.1:1/".parse().unwrap(),
+                    token: String::new(),
+                    user: Uuid::nil(),
+                };
+                // No play command or decoder. Keep a distinctive paused clock.
+                let service = Service::start(owner.clone(), true, None);
+                {
+                    let mut status = service.status.lock().unwrap();
+                    status.position = 53.;
+                    status.duration = 171.;
+                    status.paused = true;
+                }
+                ui.library.session = Some(owner.clone());
+                ui.player = Some(instance::Player::Library(service, owner));
+                ui.playing = Some(tile);
+                ui
+            })
+        })
+        .unwrap();
+    let mut draw = |touch| {
+        app.update_window(window.into(), |_, w, cx| {
+            if let Some((phase, x, y)) = touch {
+                w.dispatch_event(
+                    PlatformInput::Touch(TouchEvent {
+                        id: TouchId(1),
+                        phase,
+                        position: gpui::point(px(x), px(y)),
+                        predicted_position: None,
+                        force: None,
+                    }),
+                    cx,
+                );
+            }
+        })
+        .unwrap();
+        // Do not synchronize the disposable library over the network.
+        window
+            .update(&mut app, |ui, _, _| ui.data_pending = false)
+            .unwrap();
+        app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        window
+            .update(&mut app, |ui, _, _| {
+                let state = ui.music_output().expect("lost playback").status;
+                assert!(state.paused && state.position == 53.);
+                ui.music.docked()
+            })
+            .unwrap()
+    };
+    assert!(!draw(None));
+    for release in [Cancelled, Ended] {
+        assert!(!draw(Some((Started, 145., 150.))));
+        assert!(!draw(Some((Moved, 145., 280.))));
+        assert_eq!(draw(Some((release, 145., 290.))), release == Ended);
+    }
+    assert!(draw(Some((Started, 140., 451.))));
+    assert!(!draw(Some((Ended, 140., 451.))));
+    assert!(!draw(Some((Started, 145., 150.))));
+    assert!(!draw(Some((Moved, 145., 280.))));
+    assert!(draw(Some((Ended, 145., 290.))));
+    assert!(draw(Some((Started, 70., 451.))));
+    assert!(draw(Some((Moved, 70., 380.))));
+    assert!(draw(Some((Cancelled, 70., 370.))));
+    // A fast flick can be delivered without intermediate motion events.
+    assert!(draw(Some((Started, 70., 451.))));
+    assert!(!draw(Some((Ended, 70., 370.))));
 }

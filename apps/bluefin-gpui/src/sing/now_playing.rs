@@ -30,6 +30,17 @@ impl Music {
         paused: bool,
         cx: &Context<Bluefin>,
     ) -> impl IntoElement + use<> {
+        self.control(kind, dim, paused, None, cx)
+    }
+
+    fn control(
+        &self,
+        kind: Button,
+        dim: f32,
+        paused: bool,
+        label: Option<&'static str>,
+        cx: &Context<Bluefin>,
+    ) -> impl IntoElement + use<> {
         let path = match kind {
             Collapse => "M5 9l7 7 7-7",
             Stop => "M6 6l12 12M18 6L6 18",
@@ -81,10 +92,13 @@ impl Music {
             Previous | Next => dim * 0.72,
             _ => dim * 0.46,
         };
-        let label = (kind == Stop).then_some("Stop playback");
         let jump = !self.multiple() && matches!(kind, Previous | Next);
         div()
             .id(("music-control", kind as usize))
+            .when(kind == Stop, |d| d.aria_label("Stop playback"))
+            .when(kind == Collapse, |d| {
+                d.aria_label("Minimize to mini player")
+            })
             .relative()
             .flex()
             .flex_none()
@@ -99,13 +113,19 @@ impl Music {
             .border_color(rgba(0))
             .cursor_pointer()
             .when_else(
-                matches!(kind, Collapse | Info | Play | Previous | Next | Shuffle | Repeat),
+                matches!(
+                    kind,
+                    Collapse | Info | Play | Previous | Next | Shuffle | Repeat
+                ),
                 material::player_button,
                 material::player_row,
             )
             .when(selected, |d| d.bg(material::player_selected()))
             .when(self.focus == Some(kind), |d| d.bg(material::player_focus()))
-            .child(glyph(path, if jump { dim * 0.68 } else { size }, solid).text_color(rgb(PLAYER_INK)))
+            .child(
+                glyph(path, if jump { dim * 0.68 } else { size }, solid)
+                    .text_color(rgb(PLAYER_INK)),
+            )
             .when(jump, |d| {
                 d.child(
                     div()
@@ -284,7 +304,9 @@ impl Music {
         tv: bool,
     ) -> (f32, f32, bool, bool, bool, f32, f32, f32, f32) {
         let (width, height) = (f32::from(area.width), f32::from(area.height));
-        let wide = width > height && width >= 580.;
+        // Use the safe viewport, which can be much smaller than the screen
+        // after landscape cutouts and browser chrome are subtracted.
+        let wide = width > height && width >= 480.;
         let short = height < 530.;
         let large = wide && (tv || width > 1300.) && height >= 690. && width >= 880.;
         let pad = if short {
@@ -303,7 +325,11 @@ impl Music {
         };
         let small = if large { 56. } else { 44. };
         let side = if wide {
+            // Leave room for all five transport targets, including their
+            // spacing. On very short screens the header shares the art column.
+            let transport = if short { 246. } else { 286. };
             (width * 0.42)
+                .min(width - 2. * pad - (width * 0.065).min(96.) - transport)
                 .min(height - small - 2. * pad - 2. * gap)
                 .min(630.)
         } else {
@@ -311,11 +337,13 @@ impl Music {
                 .min(
                     height
                         - if short {
-                            304.
+                            310.
                         } else if height < 700. {
                             405.
+                        } else if height >= 800. {
+                            484.
                         } else {
-                            450.
+                            464.
                         },
                 )
                 .min(520.)
@@ -337,7 +365,8 @@ impl Music {
         let (backdrop, receiver) = room
             .map(|(wall, art)| (Some(wall), Some(art)))
             .unwrap_or_default();
-        let play = if short {
+        let side_header = wide && height < 316.;
+        let play = if short || width < 340. {
             50.
         } else if large {
             82.
@@ -366,7 +395,11 @@ impl Music {
                     .text_color(rgba(0xffffffd9))
                     .font_weight(FontWeight::BOLD)
                     .text_size(px(if large { 15. } else { 12. }))
-                    .child("N O W   P L A Y I N G"),
+                    .child(if side_header {
+                        "Now Playing"
+                    } else {
+                        "N O W   P L A Y I N G"
+                    }),
             )
             .child(self.button(Info, small, false, cx));
         let paused = out.status.paused || out.ended();
@@ -467,7 +500,7 @@ impl Music {
             .max_w(px(if wide {
                 if large { 520. } else { 426. }
             } else {
-                (width - 56.).max(240.).min(520.)
+                (width - 56.).clamp(240., 520.)
             }))
             .min_w_0()
             .gap(px(if height < 700. && !wide { 7. } else { gap }))
@@ -475,6 +508,22 @@ impl Music {
             .child(self.timeline(out, short, cx))
             .child(transport)
             .child(tools);
+        // Details and queue rows need a readable width even on phones where
+        // only a small square of artwork fits above the controls.
+        let panel = || {
+            div()
+                .w(px(if wide {
+                    side
+                } else {
+                    (width - 2. * pad).min(520.)
+                }))
+                .h(px(side))
+                .flex_none()
+                .rounded(px(18.))
+                .p_3()
+                .relative()
+                .child(material::player_panel(18., self.glass))
+        };
         let art = if self.up_next {
             let mut queue = div()
                 .id("music-queue")
@@ -513,20 +562,13 @@ impl Music {
                         })),
                 );
             }
-            div()
-                .size(px(side))
-                .flex_none()
-                .rounded(px(18.))
-                .p_3()
-                .relative()
-                .child(material::player_panel(18., self.glass))
-                .child(queue)
+            panel().child(queue)
         } else if self.info {
-            div().size(px(side)).p_3().flex_none().rounded(px(18.)).relative().child(material::player_panel(18., self.glass))
+            panel()
                 .child(div().id("track-details").size_full().overflow_y_scroll().flex().flex_col()
                     .text_center().gap_2().text_sm()
-                    .child(div().font_weight(FontWeight::BOLD).child(tile.source_title.clone()))
-                    .child(self.button(Stop,small,false,cx))
+                    .child(div().flex_none().truncate().font_weight(FontWeight::BOLD).child(tile.source_title.clone()))
+                    .child(self.control(Stop, small, false, Some("Stop playback"), cx))
                     .map(|d|{
                         #[cfg(all(target_family="wasm",feature="static-site"))]
                         if host::can_share(){return d.child(self.button(Share,small,false,cx));}
@@ -550,6 +592,22 @@ impl Music {
                 )
             };
             art
+        };
+        let (header, art) = if side_header {
+            (
+                None,
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(px(side.max(184.)))
+                    .items_center()
+                    .gap(px(gap))
+                    .child(header)
+                    .child(art),
+            )
+        } else {
+            (Some(header), art)
         };
         let body = div()
             .flex()
@@ -581,7 +639,7 @@ impl Music {
             })
             .when_some(backdrop, |d, b| d.child(b))
             .when(!wide && height >= 800., |view| view.pt(px(38.)))
-            .child(header)
+            .children(header)
             .child(body)
     }
 
@@ -601,6 +659,8 @@ impl Music {
         };
         let label = div()
             .id("music-expand")
+            .aria_label("Open Now Playing")
+            .h_full()
             .flex()
             .items_center()
             .gap_3()
@@ -619,7 +679,11 @@ impl Music {
                             .truncate()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .child(tile.title.clone()),
+                            .child(if self.credits.title.is_empty() {
+                                tile.title.clone()
+                            } else {
+                                self.credits.title.clone()
+                            }),
                     )
                     .child(
                         div()
@@ -636,7 +700,7 @@ impl Music {
             .w_full()
             .max_w(px(940.))
             .relative()
-            .h(px(62.))
+            .h(px(crate::player_layout::BAR_HEIGHT))
             .px_2()
             .rounded(px(20.))
             .when(!self.glass, |d| d.border_1().border_color(rgba(0)))
@@ -647,7 +711,9 @@ impl Music {
                 d.child(self.button(Previous, 36., false, cx))
             })
             .child(self.button(Play, 35., paused, cx))
-            .child(self.button(Next, 36., false, cx))
+            .when(width >= 320., |d| {
+                d.child(self.button(Next, 36., false, cx))
+            })
             .child(self.button(Stop, 35., false, cx))
             .when(out.timed(), |d| {
                 d.child(
@@ -659,16 +725,11 @@ impl Music {
                         .h(px(2.))
                         .rounded_full()
                         .bg(rgba(material::PLAYER_TRACK))
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .bg(rgb(PERIWINKLE))
-                                .w(gpui::relative(
-                                    (out.status.position / out.status.duration).clamp(0., 1.)
-                                        as f32,
-                                )),
-                        ),
+                        .child(div().h_full().rounded_full().bg(rgb(PERIWINKLE)).w(
+                            gpui::relative(
+                                (out.status.position / out.status.duration).clamp(0., 1.) as f32,
+                            ),
+                        )),
                 )
             });
         div()

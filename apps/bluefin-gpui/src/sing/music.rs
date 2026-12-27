@@ -414,9 +414,11 @@ impl Bluefin {
                 return;
             }
             self.music.info = false;
+            self.music.up_next = false;
             self.music.focus = None;
             #[cfg(not(target_os = "tvos"))]
             {
+                self.music.album_drag = None;
                 self.music.seek.preview = None;
             }
             self.music.dock = Some(Box::new(Dock {
@@ -563,7 +565,6 @@ impl Bluefin {
     }
 
     pub(super) fn prepare_music(&mut self, state: &Output, cx: &mut Context<Self>) {
-        self.music.glass = self.preferences.glass;
         let (player, tile) = if let Some(dock) = &self.music.dock {
             (&dock.player, &dock.tile)
         } else {
@@ -603,6 +604,7 @@ impl Bluefin {
         } else if self.music.credits.cover.is_none() {
             self.music.credits.cover = self.artwork(tile);
         }
+        self.music.glass = self.preferences.glass;
         self.music.play_recorded |= started;
         if state.status.plan.is_some() || (!state.status.message.is_empty() && !state.status.busy) {
             self.music.switching = false;

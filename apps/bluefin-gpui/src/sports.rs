@@ -196,6 +196,10 @@ pub(super) struct Sports {
 }
 
 impl Sports {
+    pub(super) fn scroll_offset(&self) -> f32 {
+        -f32::from(self.page.scroll.offset().y)
+    }
+
     pub(super) fn page_loading(&self) -> bool {
         self.load || self.pending.is_some()
     }

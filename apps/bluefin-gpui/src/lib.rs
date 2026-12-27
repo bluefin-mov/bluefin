@@ -2393,7 +2393,12 @@ impl Bluefin {
             .items_center()
             .rounded_full()
             .p(px(3.))
-            .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 15)))
+            .block_mouse_except_scroll()
+            .child(strip::floating_menu_input())
+            .when(!self.preferences.glass, |d| {
+                d.bg(rgb(if ink == NAVY { material::PAPER } else { NAVY }))
+                    .child(material::rim(1000., ink, false))
+            })
             .when(self.preferences.glass, |d| {
                 d.child(material::navigation(1000., ink))
             });
@@ -2422,7 +2427,8 @@ impl Bluefin {
             .child(
                 tool("search")
                     .child(nav_icon(Shelf::Search).size(px(23.)).text_color(rgb(ink)))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        w.focus(&this.focus, cx);
                         let scope = if this.shelf == Shelf::Sports {
                             Some(Shelf::Sports)
                         } else if this.shelf == Shelf::Home || this.shelf == Shelf::Search {
@@ -2436,7 +2442,10 @@ impl Bluefin {
                                 this.finder.scope = search::Scope::Media(shelf);
                             }
                         } else {
+                            this.reset_scroll();
                             this.searching = true;
+                            #[cfg(target_family = "wasm")]
+                            w.request_virtual_keyboard();
                         }
                         this.changed(cx);
                     })),
@@ -2479,32 +2488,28 @@ impl Bluefin {
     }
 
     fn browse_header(&self) -> bool {
-        cfg!(all(target_family = "wasm", feature = "static-site"))
-            && !self.television
-            && self.parent.is_none()
-            && self.detail.is_none()
-            && self.shelf != Shelf::Home
+        !cfg!(target_os = "tvos") && !self.television && self.detail.is_none()
+    }
+
+    fn browse_title(&self) -> &'static str {
+        match self.shelf {
+            Shelf::Settings | Shelf::Remote => self.settings.title(),
+            Shelf::Sources if self.settings.public_from_settings => "Public libraries",
+            Shelf::More if !self.television => "All sections",
+            Shelf::Live => "Explore",
+            _ => self.shelf.title(),
+        }
     }
 
     fn home_bar(
         &self,
         stage: cinema::Stage,
         portrait: bool,
-        pinned: bool,
         ink: u32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         // One coherent group, with a separate 44pt hit region for each action.
         let wide = stage.width >= 710.;
-        // Only the action group stays over the moving page. Fade the mark
-        // within the initial gap so it never competes with titles or Play.
-        let offset = if pinned {
-            -f32::from(self.scroll.offset().y)
-        } else {
-            0.
-        };
-        let mark = (1. - offset / 52.).clamp(0., 1.);
-        let tools = self.browse_tools(wide || stage.width >= 346. && portrait, ink, cx);
         div()
             .flex()
             .relative()
@@ -2519,7 +2524,6 @@ impl Bluefin {
                         .items_center()
                         .font_weight(FontWeight::BOLD)
                         .text_size(px(23.))
-                        .opacity(mark)
                         .child(fin(33., ink))
                         .child("bluefin"),
                 )
@@ -2560,8 +2564,78 @@ impl Bluefin {
                         .child("Home"),
                 )
             })
-            .child(tools)
+            .when(!self.browse_header(), |d| {
+                d.child(self.browse_tools(wide || stage.width >= 346. && portrait, ink, cx))
+            })
     }
+    fn library_modes(&self, ink: u32, cx: &Context<Self>) -> gpui::Div {
+        let mut modes = div()
+            .flex()
+            .w_full()
+            .gap(px(3.))
+            .p(px(4.))
+            .rounded(px(23.))
+            .relative()
+            .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 17)))
+            .when(self.preferences.glass, |d| {
+                d.child(material::navigation(23., ink))
+            });
+        let labels = if self.shelf.has_library() {
+            [(false, "Explore"), (true, "My Library")]
+        } else {
+            [(false, "Discover"), (true, "All titles")]
+        };
+        for (all, title) in labels {
+            modes = modes.child(
+                div()
+                    .id(match (self.shelf, all) {
+                        (Shelf::Music, true) => "music-library",
+                        (Shelf::Music, false) => "music-explore",
+                        (_, true) => "all-titles-mode",
+                        (_, false) => "discover-mode",
+                    })
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .h(px(40.))
+                    .rounded(px(19.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(self.all_titles == all && !self.preferences.glass, |d| {
+                        d.bg(rgb(PERIWINKLE))
+                            .text_color(rgb(NAVY))
+                            .child(texture::layer(&self.selection, 19.))
+                    })
+                    .when(self.all_titles == all && self.preferences.glass, |d| {
+                        d.child(material::rim(19., ink, true))
+                    })
+                    .when(self.all_titles != all, |d| {
+                        d.hover(|d| d.bg(rgba(0xffffff16)))
+                    })
+                    .child(div().relative().child(title))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.shelf == Shelf::Music {
+                            this.switch_music(all.then_some(this.music_lane), cx);
+                            return;
+                        }
+                        this.all_titles = all;
+                        this.selected = 0;
+                        if !all || this.shelf.has_library() {
+                            this.sort = Sort::Featured;
+                            this.category.clear();
+                            this.source.clear();
+                        }
+                        this.reset_scroll();
+                        this.changed(cx);
+                    })),
+            );
+        }
+        div().flex().max_w(px(430.)).w_full().child(modes)
+    }
+
     fn library(
         &self,
         stage: cinema::Stage,
@@ -2588,17 +2662,7 @@ impl Bluefin {
             .gap_3()
             .when(!stage.full_screen, |d| d.px(px(stage.bleed.max(8.))));
         let mut header = div().flex().flex_col().flex_none().gap_3().pb_2();
-        let title = if matches!(self.shelf, Shelf::Settings | Shelf::Remote) {
-            self.settings.title()
-        } else if self.shelf == Shelf::Sources && self.settings.public_from_settings {
-            "Public libraries"
-        } else if self.shelf == Shelf::More && !self.television {
-            "All sections"
-        } else {
-            self.parent
-                .as_ref()
-                .map_or(self.shelf.title(), |t| t.title.as_str())
-        };
+        let title = self.parent.as_ref().map_or(self.browse_title(), |t| &t.title);
         let home = self.shelf == Shelf::Home && self.parent.is_none();
         let home_tiles = home.then(|| self.results());
         let stage = if home && !portrait {
@@ -2606,8 +2670,6 @@ impl Bluefin {
         } else {
             stage
         };
-        let pinned_home =
-            home && portrait && !top && scroll_insets.is_some() && stage.height > 420.;
         // Keep the field and first category row above the software keyboard.
         let short_search = self.shelf == Shelf::Search && self.searching && stage.height < 540.;
         if (!top && !short_search)
@@ -2615,12 +2677,8 @@ impl Bluefin {
             || matches!(self.shelf, Shelf::Settings | Shelf::Remote | Shelf::Sources | Shelf::More)
         {
             if home && !top {
-                if pinned_home {
-                    // The toolbar floats above the scroll area. At rest the
-                    // original artwork begins below it, at its own aspect.
-                    list = list.pt(scroll_insets.unwrap().0 + px(62.));
-                } else {
-                    header = header.child(self.home_bar(stage, portrait, false, ink, cx));
+                if !self.browse_header() || !portrait {
+                    header = header.child(self.home_bar(stage, portrait, ink, cx));
                 }
             } else {
                 if self.shelf == Shelf::Sources && self.settings.public_from_settings {
@@ -2648,18 +2706,20 @@ impl Bluefin {
                             | Shelf::Sources
                             | Shelf::Guide
                     );
-                let title_row = div().flex().items_center().gap_2().min_h(px(44.)).child(
-                    div()
+                let mut title_row = div().flex().items_center().gap_2().min_h(px(44.));
+                let mut show_row = !self.browse_header() || self.parent.is_some();
+                if show_row {
+                    title_row = title_row.child(div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_size(px(if compact { 27. } else { 34. }))
                         .line_height(px(if compact { 38. } else { 46. }))
                         .font_weight(FontWeight::BOLD)
-                        .child(title.to_owned()),
-                );
+                        .child(title.to_owned()));
+                }
                 #[cfg(target_family = "wasm")]
-                let title_row = if self.shelf == Shelf::More
+                if self.shelf == Shelf::More
                     && let Some(document) = web_sys::window().and_then(|w| w.document())
                     && document.fullscreen_enabled()
                 {
@@ -2668,18 +2728,19 @@ impl Bluefin {
                     } else {
                         "Full screen"
                     };
-                    title_row.child(
+                    show_row = true;
+                    title_row = title_row.child(
                         self.button("toggle-fullscreen", label, ink)
                             .on_click(cx.listener(|_, _, window, _| window.toggle_fullscreen())),
-                    )
-                } else {
-                    title_row
-                };
-                if !self.browse_header() || matches!(self.shelf, Shelf::More | Shelf::Settings | Shelf::Remote | Shelf::Sources) {
+                    );
+                }
+                let all_sections = self.shelf == Shelf::Settings && self.settings.overview() && portrait;
+                show_row |= all_sections;
+                if show_row {
                 header = header.child(
                     title_row
                         .when(
-                            self.shelf == Shelf::Settings && self.settings.overview() && portrait,
+                            all_sections,
                             |d| {
                                 d.child(
                                     self.button("to-all-sections", "All sections", ink)
@@ -2745,6 +2806,9 @@ impl Bluefin {
         if self.shelf == Shelf::Guide {
             return div()
                 .id("guide")
+                .when(stage.guide_insets.is_none(), |d| {
+                    d.when_some(scroll_insets, |d, (start, _)| d.pt(start))
+                })
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -2936,66 +3000,7 @@ impl Bluefin {
             && !matches!(self.shelf, Shelf::Search | Shelf::Radio | Shelf::Music)
             && !(self.television && self.feature(&filtered).is_some())
         {
-            let mut modes = div()
-                .flex()
-                .w_full()
-                .gap(px(3.))
-                .p(px(4.))
-                .rounded(px(23.))
-                .relative()
-                .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 17)))
-                .when(self.preferences.glass, |d| {
-                    d.child(material::navigation(23., ink))
-                });
-            let labels = if self.shelf.has_library() {
-                [(false, "Explore"), (true, "My Library")]
-            } else {
-                [(false, "Discover"), (true, "All titles")]
-            };
-            for (all, title) in labels {
-                modes = modes.child(
-                    div()
-                        .id(if all {
-                            "all-titles-mode"
-                        } else {
-                            "discover-mode"
-                        })
-                        .relative()
-                        .flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .h(px(40.))
-                        .rounded(px(19.))
-                        .cursor_pointer()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .when(self.all_titles == all && !self.preferences.glass, |d| {
-                            d.bg(rgb(PERIWINKLE))
-                                .text_color(rgb(NAVY))
-                                .child(texture::layer(&self.selection, 19.))
-                        })
-                        .when(self.all_titles == all && self.preferences.glass, |d| {
-                            d.child(material::rim(19., ink, true))
-                        })
-                        .when(self.all_titles != all, |d| {
-                            d.hover(|d| d.bg(rgba(0xffffff16)))
-                        })
-                        .child(div().relative().child(title))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.all_titles = all;
-                            this.selected = 0;
-                            if !all || this.shelf.has_library() {
-                                this.sort = Sort::Featured;
-                                this.category.clear();
-                                this.source.clear();
-                            }
-                            this.reset_scroll();
-                            this.changed(cx);
-                        })),
-                );
-            }
-            header = header.child(div().flex().max_w(px(430.)).w_full().child(modes));
+            header = header.child(self.library_modes(ink, cx));
         }
         if self.shelf == Shelf::Podcasts && self.parent.is_some() {
             header = header.child(self.podcast_controls(ink, cx));
@@ -3812,6 +3817,9 @@ impl Render for Bluefin {
         self.music_tick(w, cx);
         #[cfg(target_family = "wasm")]
         {
+            if self.player.is_some() || self.reader.is_some() || self.games.active() {
+                attached::native_dock(-1.);
+            }
             let editing = self.searching
                 && self.reader.is_none()
                 && self.player.is_none()
@@ -4045,7 +4053,21 @@ impl Bluefin {
                 0.
             });
         let mini_inset = floating.then_some((if bleed { padding } else { px(0.) }, mini_bottom));
-        let trailing = mini_bottom
+        #[cfg(target_family = "wasm")]
+        let native_dock = px(if behind {
+            0.
+        } else {
+            attached::native_dock(if self.music.docked() || self.browsing_tv() {
+                -1.
+            } else if tabs && !side && !nav.top {
+                f32::from(padding) + player_layout::NAV_CLEARANCE
+            } else {
+                0.
+            })
+        });
+        #[cfg(not(target_family = "wasm"))]
+        let native_dock = px(0.);
+        let trailing = mini_bottom + native_dock
             + px(if self.music.docked() || (behind && !self.television) {
                 70.
             } else if tabs {
@@ -4053,11 +4075,23 @@ impl Bluefin {
             } else {
                 0.
             });
-        let toolbar = self.browse_header();
+        let root = root.when(!floating, |d| d.pb(padding + bottom + native_dock));
+        // The first 50pt are the Home controls with a 12pt gap. Put their
+        // clearance in the scrolling content so the viewport reaches the top.
+        let toolbar = self.browse_header() && !expanded_guide;
+        let portrait = size.width < px(580.);
+        let wide_home = self.shelf == Shelf::Home && self.parent.is_none() && !portrait;
         let top_inset = if floating { padding + area.origin.y } else { px(0.) };
-        let scroll_insets = floating.then_some((if toolbar { px(0.) } else { top_inset }, trailing));
+        let start = top_inset + px(if toolbar && !wide_home { 62. } else { 0. });
+        let scroll_insets = if floating {
+            Some((start, trailing))
+        } else if toolbar && !wide_home {
+            Some((start, px(0.)))
+        } else {
+            None
+        };
         if floating && floating_guide {
-            stage.guide_insets = Some((if toolbar && !expanded_guide { 0. } else { top_inset.into() }, trailing.into()));
+            stage.guide_insets = Some((start.into(), trailing.into()));
         }
         if expanded_guide {
             let guide = self.guide_view(stage, ink, cx).into_any_element();
@@ -4096,55 +4130,49 @@ impl Bluefin {
             )
             .into_any_element()
         };
-        // One stationary action group across all main sections, outside
-        // the scroll viewport and below any safe-area or browser inset.
+        // Only the buttons own touches. The title fades as the first row
+        // moves up, leaving the rest of the canvas free for taps and swipes.
         let page = if toolbar {
             let x = if bleed { padding + px(8.) } else { px(8.) };
-            let title = match self.shelf {
-                Shelf::Guide => "Live TV",
-                Shelf::Live => "Explore",
-                Shelf::More | Shelf::Settings | Shelf::Remote | Shelf::Sources => "",
-                _ => self.shelf.title(),
+            let offset = match self.shelf {
+                Shelf::Sports => self.sports.scroll_offset(),
+                Shelf::Guide => 0.,
+                Shelf::Live if self.preferences.directory => 0.,
+                _ => -f32::from(self.scroll.offset().y),
             };
-            div().flex().flex_col().flex_1().min_h_0().min_w_0()
-                .pt(top_inset)
-                .child(div().flex().flex_none().items_center().gap_2().mx(x).mb_2()
-                    .child(div().flex_1().min_w_0().truncate()
+            let mark = (1. - offset / 52.).clamp(0., 1.);
+            let home = self.shelf == Shelf::Home && self.parent.is_none();
+            let label = stage.width >= 710. || (stage.width >= 346. && portrait);
+            let bar = div()
+                .absolute()
+                .top(top_inset)
+                .left(x)
+                .right(x)
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .when(home && portrait, |d| {
+                    d.child(self.home_bar(stage, true, ink, cx).flex_1().min_w_0().opacity(mark))
+                })
+                .when(!home, |d| {
+                    d.child(div().flex_1().min_w_0().truncate().opacity(mark)
                         .text_size(px(if compact { 24. } else { 30. }))
-                        .font_weight(FontWeight::BOLD).child(title))
-                    .child(self.browse_tools(stage.width >= 710., ink, cx)))
-                .child(page)
-                .into_any_element()
-        } else if floating
-            && self.shelf == Shelf::Home
-            && self.detail.is_none()
-            && self.parent.is_none()
-            && size.width < px(580.)
-            && size.height > px(420.)
-        {
-            let y = padding + area.origin.y;
-            let offset = f32::from(-self.scroll.offset().y);
-            let x = padding + px(8.);
+                        .font_weight(FontWeight::BOLD).child(self.browse_title()))
+                })
+                .child(self.browse_tools(label, ink, cx));
             div()
                 .relative()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .child(page)
                 .when(!self.preferences.glass, |d| {
-                    d.child(material::veil(f32::from(y) + 54., ink, offset))
+                    d.child(material::veil(f32::from(top_inset) + 54., ink, offset))
                 })
-                .child(
-                    div()
-                        .absolute()
-                        .top(y)
-                        .left(x)
-                        .right(x)
-                        .block_mouse_except_scroll()
-                        .child(strip::floating_menu_input())
-                        .child(self.home_bar(stage, true, true, ink, cx)),
-                )
+                .child(bar)
                 .into_any_element()
         } else {
             page
@@ -4207,7 +4235,7 @@ impl Bluefin {
             let root = if floating {
                 root
             } else {
-                root.pb(bottom + padding + px(74.))
+                root.pb(bottom + padding + px(74.) + native_dock)
             };
             // Scroll to the canvas edge. The bar floats above the content but
             // reserves enough trailing space to reach the very last control.
@@ -4379,6 +4407,9 @@ fn capture_layouts() {
         ("music", 1180., 760., false, Shelf::Music),
         ("music-phone", 390., 844., false, Shelf::Music),
         ("music-library-phone-dark", 390., 844., false, Shelf::Music),
+        ("music-library-glass-dark", 390., 844., false, Shelf::Music),
+        ("music-library-scroll-glass-dark", 390., 844., false, Shelf::Music),
+        ("audiobooks-phone-glass", 320., 568., false, Shelf::Audiobooks),
         ("music-library-narrow-dark", 320., 640., false, Shelf::Music),
         ("music-library-wide-dark", 1280., 720., false, Shelf::Music),
         ("all-books", 1180., 760., false, Shelf::Books),
@@ -4415,6 +4446,9 @@ fn capture_layouts() {
                     root.items = catalog::load(&root.preferences);
                     root.error.clear();
                     root.browse(shelf);
+                    if name == "audiobooks-phone-glass" {
+                        root.order = catalog::ordered(&["Audiobooks".into()]);
+                    }
                     if name.starts_with("music-library-") {
                         root.all_titles = true;
                         root.music_lane = music_library::Lane::Albums;
@@ -4611,6 +4645,14 @@ fn capture_layouts() {
                 )
             })
             .unwrap();
+        if name == "music-library-scroll-glass-dark" {
+            let _ = app.capture_screenshot(handle.into()).unwrap();
+            handle.update(&mut app, |root, _, cx| {
+                root.scroll.set_offset(gpui::point(px(0.), px(-428.)));
+                cx.notify();
+            }).unwrap();
+            app.run_until_parked();
+        }
         let image = app.capture_screenshot(handle.into()).unwrap();
         assert_eq!(
             image.dimensions(),
@@ -4659,6 +4701,17 @@ fn capture_layouts() {
                     painted > edge.len() * 9 / 10,
                     "{name} has a margin around its TV feature"
                 );
+            }
+        } else if shelf == Shelf::Home && width < 580. && !tv {
+            // The phone feature begins just below the floating controls.
+            // Check both edges of the artwork and the clear margin above it.
+            let start = (72. * scale) as u32;
+            for (x, y) in top.chain(left.filter(|&(_, y)| y < start)) {
+                assert!(matches_material(x, y), "{name} changed the texture at {x},{y}");
+            }
+            for x in [0, image.width() - 1] {
+                let painted = (start..start + 80).filter(|&y| !matches_material(x, y)).count();
+                assert!(painted > 70, "{name} has an inset feature at x={x}");
             }
         } else if name.starts_with("games-") && !matches!(name, "games-phone-dark" | "games-tv-dark") {
             // The playfield replaces the navigation and its material.

@@ -50,7 +50,14 @@ impl Bluefin {
                     let _ = owner.update(cx, |ui, cx| {
                         let p = &mut ui.mini_pull;
                         if e.phase == TouchPhase::Started {
-                            p.start = bounds.contains(&e.position).then_some((e.id.0, e.position));
+                            // A second contact cancels the pull. Never reuse the
+                            // first finger's distance for a different touch.
+                            if p.start.is_some() {
+                                *p = Contact::default();
+                                cx.notify();
+                            } else {
+                                p.start = bounds.contains(&e.position).then_some((e.id.0, e.position));
+                            }
                             return;
                         }
                         let Some((id, origin)) = p.start else { return };
@@ -68,7 +75,10 @@ impl Bluefin {
                             }
                             p.drag = movement;
                         } else {
-                            let moved = p.drag != Point::default();
+                            // WebKit can coalesce a quick flick down to the
+                            // start and end events. Use the release point too.
+                            let moved = p.drag != Point::default()
+                                || movement.x.abs().max(movement.y.abs()) > px(7.);
                             *p = Contact::default();
                             if !moved {
                                 return;

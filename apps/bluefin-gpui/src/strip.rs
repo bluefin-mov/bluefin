@@ -674,7 +674,7 @@ impl Bluefin {
                 .text_color(rgb(color))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(if !side {
-                    11.
+                    nav.tab_label_size(tab)
                 } else if nav.compact {
                     16.
                 } else {

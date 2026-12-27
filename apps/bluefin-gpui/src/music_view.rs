@@ -30,7 +30,7 @@ impl Bluefin {
         }
         ((music_width(stage) + 14.) / 167.).floor().clamp(2., 8.) as usize
     }
-    fn switch_music(&mut self, lane: Option<Lane>, cx: &mut Context<Self>) {
+    pub(crate) fn switch_music(&mut self, lane: Option<Lane>, cx: &mut Context<Self>) {
         if let Some(value) = lane {
             self.music_lane = value;
         }
@@ -54,93 +54,54 @@ impl Bluefin {
         let width = music_width(stage);
         let library = self.my_library();
         let columns = if width < 720. { 3 } else { 6 };
-        let mut panel = div().flex().flex_col().gap_2().child(
+        let utility = |id| {
             div()
+                .id(id)
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_center()
+                .relative()
+                .rounded_full()
                 .gap_1()
-                .child(
-                    div().flex().items_center().gap_3().children(
-                        [("music-library", "Library"), ("music-explore", "Explore")]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (id, title))| {
-                                div()
-                                    .id(id)
-                                    .flex()
-                                    .items_center()
-                                    .h(px(44.))
-                                    .cursor_pointer()
-                                    .text_color(rgba(
-                                        (ink << 8) | if library == (i == 0) { 255 } else { 168 },
-                                    ))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(title)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.switch_music((i == 0).then_some(this.music_lane), cx)
-                                    }))
-                            }),
-                    ),
-                )
-                .child(
-                    div()
-                        .id("music-services-import")
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .h(px(44.))
-                        .cursor_pointer()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(
-                            glyph("M12 3v18M3 12h18", false)
-                                .size(px(17.))
-                                .text_color(rgb(ink)),
-                        )
-                        .child(if width < 350. {
-                            "Import"
-                        } else if attached::available() && width > 460. {
-                            "Apple Music & imports"
-                        } else {
-                            "Import playlist"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.open_music_services(cx))),
-                ),
-        );
-        panel = panel.child(
-            div()
-                .id("music-assistant-open")
-                .flex()
-                .gap_2()
-                .items_center()
                 .px_3()
                 .h(px(44.))
-                .rounded(px(14.))
                 .cursor_pointer()
-                .bg(rgba((ink << 8) | 12))
+                .text_size(px(if width < 340. { 13. } else { 14. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(self.preferences.glass, |d| d.child(material::navigation(1000., ink)))
+                .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 16)))
                 .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 54)))
-                .child(
-                    glyph("M3 9v6M7 5v14M11 2v20M15 7v10M19 5v14M23 10v4", false)
-                        .size(px(21.))
-                        .text_color(rgb(ink)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Music Assistant"),
-                )
-                .when(width > 440., |d| {
-                    d.child(div().text_sm().child("Library, speakers and queue"))
-                })
-                .child(
-                    glyph("M9 5l7 7-7 7", false)
-                        .size(px(14.))
-                        .text_color(rgb(ink)),
-                )
-                .on_click(cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx))),
+        };
+        let services = div()
+            .flex()
+            .gap_2()
+            .child(
+                utility("music-assistant-open")
+                    .flex_1()
+                    .min_w_0()
+                    .child(glyph("M3 9v6M7 5v14M11 2v20M15 7v10M19 5v14M23 10v4", false)
+                        .size(px(19.)).text_color(rgb(ink)))
+                    .child(div().relative().truncate().child("Music Assistant"))
+                    .on_click(cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx))),
+            )
+            .child(
+                utility("music-services-import")
+                    .flex_none()
+                    .child(glyph("M12 3v18M3 12h18", false).size(px(17.)).text_color(rgb(ink)))
+                    .child(div().relative().child(if width < 340. {
+                        "Import"
+                    } else if attached::available() && width > 460. {
+                        "Apple Music & imports"
+                    } else {
+                        "Import playlist"
+                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_music_services(cx))),
+            );
+        let mut panel = div().flex().flex_col().gap_2().child(
+            div().flex().gap_2()
+                .when(width < 720., |d| d.flex_col())
+                .child(self.library_modes(ink, cx))
+                .child(services.when(width >= 720., |d| d.flex_1().min_w(px(370.)))),
         );
         if library {
             let mut tabs = div()
@@ -148,8 +109,10 @@ impl Bluefin {
                 .flex_col()
                 .p_1()
                 .gap_1()
+                .relative()
                 .rounded(px(18.))
-                .bg(rgba((ink << 8) | 13));
+                .when(self.preferences.glass, |d| d.child(material::navigation(18., ink)))
+                .when(!self.preferences.glass, |d| d.bg(rgba((ink << 8) | 13)));
             for group in Lane::ALL.chunks(columns) {
                 let mut row = div().flex().gap_1();
                 for &lane in group {
@@ -174,7 +137,9 @@ impl Bluefin {
                                 .cursor_pointer()
                                 .text_size(px(if width < 390. { 13. } else { 14. }))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .when(active, |d| d.bg(rgba((PERIWINKLE << 8) | 86)))
+                                .relative()
+                                .when(active, |d| d.bg(rgba((PERIWINKLE << 8) | 86))
+                                    .child(material::rim(14., ink, true)))
                                 .when(!active, |d| d.hover(|d| d.bg(rgba((ink << 8) | 19))))
                                 .when(width / (columns as f32) > 111., |d| {
                                     d.child(icon(lane).size(px(18.)).text_color(rgb(ink)))
@@ -445,11 +410,6 @@ impl Bluefin {
     }
 }
 fn music_width(stage: cinema::Stage) -> f32 {
-    (stage.width
-        - if stage.full_screen {
-            0.
-        } else {
-            stage.bleed.max(8.) * 2.
-        })
-    .max(1.)
+    // Stage already excludes the rail margins and the outer page padding.
+    stage.width
 }

@@ -1393,3 +1393,55 @@ fn selected_games_stay_clear_of_floating_phone_tabs() {
         assert!(p.read(|r| r.scroll.offset().y < px(0.)));
     }
 }
+
+#[test]
+fn phone_browse_actions_stay_in_home_position_over_scrolled_pages() {
+    let mut p = Phone::at(320., 568.);
+    for shelf in catalog::TABS.into_iter().chain([Shelf::More, Shelf::Live]) {
+        p.window
+            .update(&mut p.app, |ui, _, cx| {
+                cx.set_reduce_motion(true);
+                ui.preferences.glass = true;
+                ui.browse(shelf);
+                ui.changed(cx);
+            })
+            .unwrap();
+        p.draw();
+        let scroll = p.read(|ui| ui.scroll.clone());
+        if !matches!(shelf, Shelf::Sports | Shelf::Guide | Shelf::Live) {
+            assert_eq!(scroll.bounds().top(), px(0.), "{shelf:?}");
+        }
+        scroll.set_offset(point(px(0.), -scroll.max_offset().y));
+        p.draw();
+        p.input(TouchPhase::Started, 275., 35.);
+        p.input(TouchPhase::Cancelled, 275., 35.);
+        assert_eq!(p.read(|ui| ui.shelf), shelf);
+        p.tap(224., 35.);
+        assert_eq!(p.read(|ui| ui.shelf), Shelf::Search, "from {shelf:?}");
+        if shelf == Shelf::Search {
+            assert!(p.read(|ui| ui.searching && ui.scroll.offset().y == px(0.)));
+        }
+    }
+    p.tap(275., 35.);
+    assert!(p.read(|ui| ui.shelf == Shelf::Settings && !ui.settings.overview()));
+}
+
+#[test]
+fn music_uses_library_switch_and_keeps_its_lane_across_explore() {
+    let mut p = Phone::new();
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.browse(Shelf::Music);
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    p.tap(283., 96.);
+    assert!(p.read(|ui| ui.my_library()));
+    p.tap(75., 247.);
+    assert!(p.read(|ui| ui.music_lane == music_library::Lane::Songs));
+    p.tap(105., 96.);
+    assert!(p.read(|ui| !ui.my_library()));
+    p.tap(283., 96.);
+    assert!(p.read(|ui| ui.my_library() && ui.music_lane == music_library::Lane::Songs));
+}

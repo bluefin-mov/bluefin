@@ -233,11 +233,20 @@ impl Layout {
         }
     }
 
+    pub(super) fn tab_label_size(&self, shelf: Shelf) -> f32 {
+        // Allow the complete name to fit the four equal hit regions on a
+        // narrow phone. The ellipsis remains a separate stationary target.
+        if shelf == Shelf::Audiobooks {
+            (self.label_width / 5.9).clamp(9., 11.)
+        } else {
+            11.
+        }
+    }
+
     pub fn label(&self, shelf: Shelf) -> &'static str {
         if !self.side && !self.top {
             match shelf {
                 Shelf::Series if self.label_width < 58. => return "Shows",
-                Shelf::Audiobooks if self.label_width < 72. => return "Audio",
                 Shelf::Collections if self.label_width < 69. => return "Sets",
                 Shelf::Podcasts if self.label_width < 55. => return "Pods",
                 Shelf::YouTube if self.label_width < 51. => return "Videos",
@@ -415,6 +424,15 @@ impl Bluefin {
 mod tests {
     use super::*;
     use crate::catalog::ordered;
+
+    #[test]
+    fn bottom_navigation_names_audiobooks_even_on_small_phones() {
+        for width in [320., 375., 390., 430.] {
+            let nav = Layout::new(&ordered(&[]), width, 844., false);
+            assert_eq!(nav.label(Shelf::Audiobooks), "Audiobooks");
+            assert!(nav.tab_label_size(Shelf::Audiobooks) >= 9.);
+        }
+    }
 
     #[test]
     fn moving_sidebar_tools_and_pages_preserves_overflow_and_saved_order() {

@@ -43,6 +43,31 @@ pub fn available() -> bool {
     }
 }
 
+// The attached app owns protected playback. The browser owns the tab bar,
+// including whether it is present above the safe-area inset.
+#[cfg(target_family = "wasm")]
+pub(super) fn native_dock(bottom: f32) -> f32 {
+    use js_sys::Reflect;
+    let Some(window) = web_sys::window().filter(|_| available()) else {
+        return 0.;
+    };
+    let value = |name: &str| {
+        Reflect::get(&window, &name.into()).ok()?.as_f64().map(|v| v as f32)
+    };
+    let key = "__bluefinNativeDockBottom";
+    if value(key) != Some(bottom)
+        && Reflect::set(&window, &key.into(), &bottom.into()).unwrap_or(false)
+    {
+        super::host::notify_host("bluefin-dock-placement");
+    }
+    if bottom < 0. {
+        return 0.;
+    }
+    value("__bluefinNativeDockHeight")
+        .filter(|v| v.is_finite() && *v > 0.)
+        .map_or(0., |height| height + 8.)
+}
+
 #[cfg(target_family = "wasm")]
 async fn send(request: Value) -> Result<Vec<u8>, String> {
     use wasm_bindgen::prelude::*;
