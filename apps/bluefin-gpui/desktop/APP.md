@@ -32,8 +32,10 @@ or override the permissions of the operating system.
 * Use a supported desktop with an Internet connection to https://bluefin.mov/.
   Bluefin Connect carries the authenticated session setup. The linked peer
   and the same personal passkey are both required. A library share grants
-  no desktop rights. The published player uses direct WebRTC for media and
-  input. Some networks block this path. There is no automatic media relay.
+  no desktop rights. The screen v2 test player carries encoded media and
+  approved input through Connect. Browser iroh uses a relay. Both devices
+  must use the same protocol. Opening the released player can still select
+  the earlier WebRTC protocol, so check the actual player build.
 * Your platform must make the same user-verified passkey and WebAuthn PRF
   available inside the app. Passkey providers available in your browser
   may be absent in its embedded engine. The preview does not import an

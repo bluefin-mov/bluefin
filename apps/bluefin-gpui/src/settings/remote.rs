@@ -1,5 +1,5 @@
-//! Keep browser permissions, SDP and video in the browser. Connect routes to
-//! the selected pin. The personal passkey authenticates this channel before SDP.
+//! Keep capture permissions and video codecs in the browser. Connect routes to
+//! the selected pin. The personal passkey authenticates this channel before media.
 mod gateway;
 #[path = "../../desktop/host/src/protocol.rs"]
 mod protocol;
@@ -123,7 +123,7 @@ fn start(route: ScreenRoute, callback: Function) -> JsValue {
                 return;
             }
             // Keep the closure alive only for this channel. A permit also
-            // covers a description published while a heartbeat is in flight.
+            // covers media queued while a heartbeat is in flight.
             let wake = std::sync::Arc::new(tokio::sync::Notify::new());
             let notify = wake.clone();
             let ready = Closure::<dyn Fn()>::new(move || notify.notify_one());
@@ -148,32 +148,24 @@ fn start(route: ScreenRoute, callback: Function) -> JsValue {
             {
                 return;
             }
-            let mut received = false;
             channel
                 .run_screen(
                     || {
                         if !route.current() {
                             return None;
                         }
-                        let message = event("poll", "").ok()?.as_string()?;
-                        if message.is_empty() {
-                            Some(vec![0])
-                        } else {
-                            Some(message.into_bytes())
-                        }
+                        let frame = event("poll", "").ok()?.dyn_into::<js_sys::Uint8Array>().ok()?;
+                        (frame.length() <= 2 * 1024 * 1024).then(|| frame.to_vec())
                     },
                     |frame| {
                         if !route.current() {
                             return false;
                         }
-                        if frame == [0] {
-                            return true;
-                        }
-                        if received {
-                            return false;
-                        }
-                        received = true;
-                        std::str::from_utf8(frame).is_ok_and(|s| event("signal", s).is_ok())
+                        frame == [0] || callback.call2(
+                            &JsValue::NULL,
+                            &"media".into(),
+                            &js_sys::Uint8Array::from(frame)
+                        ).is_ok_and(|accepted| accepted.as_bool() == Some(true))
                     },
                     wake,
                 )

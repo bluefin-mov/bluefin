@@ -600,7 +600,7 @@ async function run() {
   result.samePersonalProof=true
   for(const role of [0,1]) {
     const proofs=await Promise.all([viewer,sender].map(page=>page.evaluate(async role=>{
-      const prefix=new TextEncoder().encode('Bluefin linked screen personal passkey v1\0')
+      const prefix=new TextEncoder().encode('Bluefin linked screen personal passkey v2\0')
       const context=new Uint8Array(prefix.length+1+3*32)
       context.set(prefix)
       context[prefix.length]=role
@@ -635,12 +635,10 @@ async function run() {
   assert(await sender.evaluate(() => screenTest.picks === 1 && !screenTest.audio))
   for (const page of [viewer, sender]) {
     assert(await page.evaluate(() => {
-      const [peer] = screenTest.peers
-      return screenTest.peers.length === 1 && peer.connectionState === 'connected' &&
-        !peer.sctp && !peer.getConfiguration().iceServers.length
+      return screenTest.peers.length === 0
     }))
   }
-  passed('real direct WebRTC, changing synthetic pixels, muted and view only')
+  passed('changing video over passkey-bound Connect with zero RTCPeerConnections, muted and view only')
   stage = 'viewer disconnect'
   await button(viewer, 'Disconnect').click()
   await button(sender, 'Return to Bluefin').waitFor()
@@ -657,7 +655,7 @@ async function run() {
   await sender.evaluate(() => screenTest.resume())
   await button(viewer, 'Return to Bluefin').waitFor()
   await Promise.all([clean(viewer), clean(sender)])
-  assert(await sender.evaluate(() => screenTest.picks === 2 && screenTest.peers.length === 1))
+  assert(await sender.evaluate(() => screenTest.picks === 2 && screenTest.peers.length === 0))
   passed('cancelled picker stops late stream without opening a peer')
 
   stage = 'reopen after cancellation'
@@ -669,7 +667,7 @@ async function run() {
   await sender.getByText(/No screen shared/).waitFor()
   await button(viewer, 'Return to Bluefin').waitFor()
   await Promise.all([clean(viewer), clean(sender)])
-  assert(await sender.evaluate(() => screenTest.picks === 3 && screenTest.peers.length === 1))
+  assert(await sender.evaluate(() => screenTest.picks === 3 && screenTest.peers.length === 0))
   passed('permission denial ends both sessions before media')
 
   stage = 'reload with linked device selected'
@@ -708,7 +706,7 @@ async function run() {
     assert.equal(await page.locator('#bf-remote video, #bf-remote iframe').count(),0)
     await noRemoteCode(page)
   }
-  passed('different personal passkeys are denied before capture or WebRTC media')
+  passed('different personal passkeys are denied before capture or media')
 }
 
 try {

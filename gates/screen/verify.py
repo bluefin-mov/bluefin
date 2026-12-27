@@ -41,7 +41,7 @@ SHELL = (APP / "main.cjs", APP / "policy.cjs", APP / "preload.cjs", APP / "packa
          WAYLAND / "src/main.rs", WAYLAND / "src/output.rs", WAYLAND / "Cargo.lock", WAYLAND / "Cargo.toml",
          PROTOCOL.parents[1] / "Cargo.lock", PROTOCOL.parents[1] / "Cargo.toml")
 FILES = (DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
-COVERS = dict(control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+COVERS = dict(linked_media_authority=5, control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
 COVERS = dict(sorted(COVERS.items()))
 PROTOCOL_FAULTS = (
     ("control_frame_is_exact_and_bounded", "[0] => Action::Pulse", "[0, ..] => Action::Pulse", "native input needs exact width kind and bounded payload"),
@@ -77,7 +77,11 @@ FAULTS = (
      "admit exactly one unambiguous selected display"),
     ("display::exact_display", "a.overlaps(*b)", "false",
      "admit exactly one unambiguous selected display"),
-    ("linked_callbacks_observe_retirement", "!state.load(std::sync::atomic::Ordering::Acquire)", "true",
+    ("linked_media_authority", "self.picture && self.flags.is_some_and(|f| f & 1 == 1)", "self.picture",
+     "only a picture and explicit control grant admit viewer input"),
+    ("linked_media_authority", "self.flags.is_some_and(|f| f & 2 == 2)", "true",
+     "audio requires an explicit grant"),
+    ("linked_callbacks_observe_retirement", "!revoked.load(std::sync::atomic::Ordering::Acquire)", "true",
      "linked callbacks require an unretired channel"),
     ("linked_personal_passkeys_both_required", "self.phase == LinkedProofPhase::Ready", "self.phase != LinkedProofPhase::Closed",
      "a linked transport alone grants no screen callbacks"),
@@ -112,23 +116,23 @@ def control_boundary(inputs, media, ui):
         "void share(audio.checked, !control.disabled && control.checked)",
         "if (!wholeMonitor(screen)) return finish(",
         "if (!await allowDesktop(screen) || done || !wholeMonitor(screen) || !personalRemoteAvailable()) return controlEnded()",
-        "if (control) attachInput(peer.createDataChannel(inputLabel, { ordered: true }))",
-        "if (application) peer.ondatachannel = e => attachInput(e.channel)",
-        "peer.ondatachannel = unavailable", "!channel.ordered || channel.negotiated || channel.maxRetransmits !== null",
-        "channel.maxPacketLifeTime !== null || (sending && !approved)",
+        "enqueue(Uint8Array.of(1, +approved | (soundTrack ? 2 : 0)))",
+        "if (sending) return applyInput(frame)", "if (!sending || !approved || !native || !screen || !wholeMonitor(screen)",
         "runtime.connect(hostExtension, {name:inputLabel})", "value !== 'approved' || approved || done || !wholeMonitor(screen)",
-        "!data.byteLength || data.byteLength > 5", "input.bufferedAmount > 4096",
-        "native?.disconnect()", "input?.close()", "permit = undefined",
+        "queue.length >= 32", "backlog + frame.byteLength > 3145728",
+        "native?.disconnect()", "permit = undefined", "queue.length = backlog = 0",
         "screen.getSettings().displaySurface === 'monitor'", "permit(frame) === true",
         "if (done || !linked || !personalRemoteAvailable() || !permit) return false",
     ):
         require(fragment in media, f"Missing explicit desktop control boundary {fragment}")
-    require(media.count("createDataChannel(") == 1, "Only the approved host creates one input channel")
-    require(media.count("if (!authorized(bytes)) return controlEnded()") == 2,
+    require(all(word not in media for word in ("RTCPeerConnection", "WebSocket", "RTCDataChannel", "WebTransport", "createDataChannel(")),
+            "Linked media cannot open a separate transport")
+    require("!controlOffered || !authorized(bytes)" in media and "data[0] !== 4 || !authorized(data.subarray(1))" in media,
             "Both input directions require a current Rust permit")
     share = media[media.index("async function share(audio, control)"):]
     require(share.index("if (!wholeMonitor(screen))") < share.index("await allowDesktop(screen)")
-            < share.index("peer.createDataChannel("), "Monitor approval must precede input channel creation")
+            < share.index("enqueue(Uint8Array.of(1,") < share.index("void encodeVideo(screen)"),
+            "Monitor approval and a unique control grant must precede controlled media")
     for fragment in ("std::rc::Rc::downgrade(&route)", "weak.upgrade().is_some_and(|route| route.current())",
                      "protocol::decode(&bytes).is_some_and(|action| held.apply(&action))"):
         require(fragment in ui, f"Missing route-owned input permit {fragment}")
@@ -226,20 +230,29 @@ def production(inputs):
         "self.closed.load(std::sync::atomic::Ordering::Acquire)",
     ):
         require(fragment in linked, f"Missing personal passkey screen boundary {fragment}")
-    require(linked.index("if !authorization.ready()") < linked.index("Ok(Channel("),
+    require(linked.index("if !authorization.ready()") < linked.index("Ok(ProtectedScreen("),
             "Screen channel must follow passkey admission")
-    predicate, = re.findall(r"^        let active = \|\| (.*);$", text, re.M)
+    protected = text.split("impl ProtectedScreen {",1)[1].split("enum Schedule {",1)[0]
+    grant = text[text.index("const VIDEO_LIMIT"):text.index("#[derive(Default)]\nstruct MediaBudget")]
+    predicate, = re.findall(r"^        let active = \|\| (.*);$", protected, re.M)
+    for fragment in ("active() && grant.lock()", "!accept(peer, &buf) || !receive(&buf)",
+                     "!accept(local, &bytes)", "while active()", "self.0.stream.io()", "if !budget.admit(peer, len)"):
+        require(fragment in protected, f"Missing protected channel boundary {fragment}")
+    require("bluefin/screen-linked/2" in linked and "Bluefin linked screen personal passkey v2" in linked
+            and "Bluefin linked screen personal passkey v2" in vault, "Media must use the new service and personal proof")
+    require(protected.index("!budget.admit(peer, len)") < protected.index("buf.resize(len, 0)"),
+            "Validate a remote length before allocation")
     require("if frames > rate || !active() || !receive(&buf[..n])" in text
             and "while active() {\n                let Some((bytes, delay)) = send()" in text,
             "Screen callbacks must check retirement before dispatch")
-    require("Some(self.closed.clone())" in linked
+    require("Ok(ProtectedScreen(connection, self.role, self.closed.clone()))" in linked
             and "self.closed.store(true, std::sync::atomic::Ordering::Release)" in linked,
             "Linked channels must retain terminal retirement ownership")
     passkey = inputs[PASSKEY].decode()
     require(passkey.count("// PRODUCTION_LINKED_CALLBACK_PREDICATE") == 1, "Missing callback proof boundary")
     passkey = passkey.replace("// PRODUCTION_LINKED_CALLBACK_PREDICATE", predicate)
     require(passkey.count("// PRODUCTION_LINKED_AUTHORIZATION") == 1, "Missing linked passkey proof input")
-    passkey = passkey.replace("// PRODUCTION_LINKED_AUTHORIZATION", roles + "\n" + authority)
+    passkey = passkey.replace("// PRODUCTION_LINKED_AUTHORIZATION", roles + "\n" + authority + "\n" + grant)
     template = inputs[HARNESS].decode()
     require(template.count("// PRODUCTION_STATE") == template.count("// PRODUCTION_CHANNELS") == 1,
             "Missing production proof inputs")

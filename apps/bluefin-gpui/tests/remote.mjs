@@ -1,5 +1,5 @@
-// Two isolated browsers, real peer connections, generated pixels and local
-// signaling. No live relay, real desktop, provider accounts or gateway needed.
+// Two isolated browsers, real WebCodecs, generated pixels and local
+// message delivery. No live relay, real desktop, provider accounts or gateway needed.
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { readFileSync } from 'node:fs'
@@ -63,7 +63,7 @@ async function fixture(native = false) {
       const ctx = canvas.getContext('2d')
       window.surface = canvas.captureStream(30)
       if (options.audio) {
-        window.audio = new AudioContext()
+        window.audio = new AudioContext({sampleRate:48000})
         surface.addTrack(audio.createMediaStreamDestination().stream.getAudioTracks()[0])
       }
       const timer = setInterval(() => {
@@ -94,15 +94,41 @@ function pollAfterDeadline(page) {
     try { return eventLink('poll') } finally { Date.now = now }
   })
 }
-async function exchange(from, to) {
+// Emulate just the ordered callbacks. The static two-profile test runs the
+// compiled Rust transport, admission policy and revocation over actual iroh.
+async function drain(from, to, allowVideo = true) {
+  const batch = await from.evaluate(() => {
+    const frames = []
+    for (let i = 0; i < 32; i++) {
+      const bytes = eventLink('poll', '')
+      if (!bytes) return null
+      if (!bytes.length) break
+      frames.push([...bytes])
+    }
+    return frames
+  })
+  if (!batch) {
+    await to.evaluate(() => eventLink('ended', ''))
+    return false
+  }
+  for (const frame of batch) {
+    if (!allowVideo && frame[0] === 2) continue
+    assert.equal(await to.evaluate(bytes => eventLink('media', new Uint8Array(bytes)), frame), true)
+  }
+  return true
+}
+async function exchange(from, to, allowVideo = true) {
   await from.waitForFunction(() => wakes > 0)
-  const packet = await from.evaluate(() => eventLink('poll'))
-  assert(packet)
-  assert.deepEqual(await from.evaluate(() => {
-    peer.dispatchEvent(new Event('icegatheringstatechange'))
-    return [wakes, eventLink('poll')]
-  }), [1, ''])
-  await to.evaluate(sdp => eventLink('signal', sdp), packet)
+  for (let n = 0; n < 120; ++n) {
+    assert(await drain(from, to, allowVideo))
+    assert(await drain(to, from))
+    if (await to.evaluate(allowVideo => {
+      const video = document.querySelector('video')
+      return allowVideo ? video?.currentTime > .1 : video?.srcObject.getAudioTracks().length === 1
+    }, allowVideo)) break
+    await from.waitForTimeout(20)
+  }
+  for (const page of [from, to]) assert.equal(await page.evaluate(() => !!window.peer), false)
 }
 try {
   const denied = await fixture()
@@ -110,6 +136,7 @@ try {
     bluefinRemote.active = false
     return [openPanel(), openPanel(false, '', null, 'share'), calls]
   }), [false, false, []])
+  if (engine === 'chromium') {
   assert(await denied.evaluate(() => {
     bluefinRemote.active = true
     return openPanel(false, '', null, 'share')
@@ -117,6 +144,13 @@ try {
   await denied.evaluate(() => eventLink('denied', ''))
   assert(await denied.getByText(/same personal passkey/).isVisible())
   assert.deepEqual(await denied.evaluate(() => [picks, stopped, !!window.peer]), [0, 1, false])
+  } else {
+    assert(!await denied.evaluate(() => {
+      bluefinRemote.active = true
+      if (typeof VideoDecoder === 'undefined' || typeof MediaStreamTrackGenerator !== 'function') return openPanel()
+      return false
+    }))
+  }
   await denied.close()
   const viewer = await fixture()
   for (const [hosted, url] of [
@@ -202,19 +236,14 @@ try {
       const sender = await fixture()
       await pair(sender)
       assert(await viewer.evaluate(() => openPanel()))
-      await viewer.evaluate(withSound => {
-        // Also exercise the fallback on browsers without frame callbacks.
-        if (withSound) delete HTMLVideoElement.prototype.requestVideoFrameCallback
-        readyLink()
-      }, withSound)
+      await viewer.evaluate(() => readyLink())
       if (withSound) await sender.getByRole('checkbox').check()
       await click(sender, 'Choose a screen')
       assert.equal(await sender.evaluate(() => options.audio), withSound)
       await exchange(sender, viewer)
-      await exchange(viewer, sender)
       await viewer.waitForFunction(() => document.querySelector('video')?.currentTime > .1)
-      await viewer.getByText(/View only • Direct connection/).waitFor()
-      assert.equal(await pollAfterDeadline(viewer), '')
+      await viewer.getByText(/View only • Bluefin Connect/).waitFor()
+      assert.notEqual(await pollAfterDeadline(viewer), null)
       assert.equal(await viewer.evaluate(() => document.querySelector('video').muted), true)
       if (withSound) {
         await click(viewer, 'Enable sound')
@@ -244,44 +273,32 @@ try {
     await noPicture.evaluate(() => readyLink())
     await audioOnly.getByRole('checkbox').check()
     await click(audioOnly, 'Choose a screen')
-    await audioOnly.evaluate(() => peer.getSenders().find(s => s.track.kind === 'video').replaceTrack(null))
-    await exchange(audioOnly, noPicture)
-    await exchange(noPicture, audioOnly)
-    await noPicture.waitForFunction(() => peer.connectionState === 'connected')
+    await exchange(audioOnly, noPicture, false)
     assert(await noPicture.getByRole('button', { name:'Enable sound' }).isDisabled())
     assert.equal(await pollAfterDeadline(noPicture), null)
-    assert.deepEqual(await noPicture.evaluate(() => [stopped, peer.connectionState, !!document.querySelector('video')]), [1, 'closed', false])
+    assert.deepEqual(await noPicture.evaluate(() => [stopped, !!window.peer, !!document.querySelector('video')]), [1, false, false])
     await audioOnly.evaluate(() => eventLink('ended'))
     assert.equal(await audioOnly.evaluate(() => surface.active), false)
     await noPicture.close()
     await audioOnly.close()
 
-    // The picker may still be open or ICE gathering may finish after cancel.
-    for (const mode of ['defer','deny','gathering']) {
+    // Retirement must invalidate an outstanding picker or queued codec output.
+    for (const mode of ['defer','deny','queued']) {
       const host = await fixture()
       await pair(host)
-      await host.evaluate(mode => {
-        if (mode === 'gathering') {
-          Object.defineProperty(RTCPeerConnection.prototype, 'iceGatheringState', {
-            get: () => window.complete ? 'complete' : 'gathering',
-          })
-        } else window[mode] = true
-      }, mode)
+      await host.evaluate(mode => { window[mode] = true }, mode)
       await click(host, 'Choose a screen')
       if (mode === 'defer') {
         await host.keyboard.press('Escape')
         await host.evaluate(() => release())
         await host.waitForFunction(() => !surface.active)
-      } else if (mode === 'gathering') {
-        await host.waitForFunction(() => peer.localDescription)
-        await host.evaluate(() => {
-          window.dispatchEvent(new Event('bluefin-lock'))
-          window.complete = true
-          peer.dispatchEvent(new Event('icegatheringstatechange'))
-        })
+      } else if (mode === 'queued') {
+        await host.waitForFunction(() => wakes > 1)
+        await host.evaluate(() => window.dispatchEvent(new Event('bluefin-lock')))
         assert.equal(await host.evaluate(() => surface.active), false)
       } else await host.getByText(/No screen shared/).waitFor()
-      assert.deepEqual(await host.evaluate(() => [stopped, wakes, eventLink('poll')]), [1, 0, null])
+      assert.deepEqual(await host.evaluate(() => [stopped, !!window.peer, eventLink('poll')]), [1, false, null])
+      if (mode !== 'queued') assert.equal(await host.evaluate(() => wakes), 0)
       await host.close()
     }
     assert(await viewer.evaluate(() => openPanel()))
@@ -291,8 +308,8 @@ try {
     })
     assert.equal(await viewer.evaluate(() => stopped), 3)
     const recovery = await viewer.locator("#bf-remote [role=status]").textContent()
-    assert.match(recovery, /select the linked device again in Remote/)
-    assert.doesNotMatch(recovery, /code|invitation/i)
+    assert.match(recovery, /protected Bluefin Connect screen session/)
+    assert.doesNotMatch(recovery, /\bcode\b|invitation/i)
   }
   if (engine === 'chromium') {
     async function host(surface = 'monitor') {
@@ -343,7 +360,6 @@ try {
     await controller.evaluate(() => { openPanel(); readyLink() })
     await desktop.evaluate(() => approve())
     await exchange(desktop,controller)
-    await exchange(controller,desktop)
     await click(controller,'Take control')
     const video = controller.locator('video')
     await video.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyD'})))
@@ -355,6 +371,7 @@ try {
     await controller.keyboard.down('Shift')
     await controller.keyboard.press('a')
     await controller.keyboard.press('Escape')
+    assert(await drain(controller,desktop))
     await desktop.waitForFunction(() => framesSent.some(f => f[0] === 1))
     const frames = await desktop.evaluate(() => framesSent.filter(f => f[0]))
     const move = frames.find(f=>f[0]===4)
@@ -365,17 +382,20 @@ try {
     await click(controller,'Take control')
     await controller.keyboard.down('b')
     await video.evaluate(el => el.blur())
+    assert(await drain(controller,desktop))
     await desktop.waitForFunction(() => framesSent.filter(f => f[0]===1).length === 2)
     await controller.keyboard.up('b')
     await click(controller,'Take control')
     await controller.evaluate(() => { window.retired = true })
     await controller.keyboard.press('c')
     await controller.getByText(/Desktop control ended/).waitFor()
+    assert(!await drain(controller,desktop))
     await desktop.waitForFunction(() => disconnected === 1)
     assert.deepEqual(await desktop.evaluate(() => [stopped,surface.active,framesSent.some(f=>f[0]===2 && f[1]===6)]),[1,false,false])
     await controller.close()
     await desktop.close()
   }
+  if (engine === 'chromium') {
   const expired = await fixture()
   assert(await expired.evaluate(() => openPanel()))
   await expired.evaluate(() => {
@@ -386,6 +406,7 @@ try {
   assert.equal(await expired.evaluate(() => stopped), 1)
   await expired.getByText(/timed out/).waitFor()
   await expired.close()
+  }
   assert.deepEqual(errors, [])
   assert.deepEqual(requests, [stream, stream])
   console.log(engine, 'remote desktop checks passed')

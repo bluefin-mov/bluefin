@@ -66,7 +66,7 @@ fn linked_passkey_gate_inductive() {
 fn linked_callbacks_observe_retirement() {
     let closed: bool = kani::any();
     let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(closed));
-    let revoked = Some(flag.clone());
+    let revoked = flag.clone();
     let active = || { // PRODUCTION_LINKED_CALLBACK_PREDICATE
     };
     assert!(active() == !closed, "linked callbacks require an unretired channel");
@@ -78,4 +78,53 @@ fn linked_callbacks_observe_retirement() {
     kani::cover!(!closed && repeat);
     kani::cover!(closed && !repeat);
     kani::cover!(closed && repeat);
+}
+
+#[kani::proof]
+fn linked_media_authority() {
+    let flags: Option<u8> = kani::any();
+    let picture = kani::any();
+    let mut state = MediaGrant { flags, picture };
+    let from = if kani::any() { ScreenRole::Share } else { ScreenRole::View };
+    let frame: [u8; 24] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= frame.len());
+    let before = state;
+    let ok = state.accept(from, &frame[..len]);
+    kani::cover!(ok && from == ScreenRole::View && frame[0] == 4);
+    kani::cover!(ok && from == ScreenRole::Share && frame[0] == 3);
+    kani::cover!(ok && from == ScreenRole::Share && frame[0] == 2 && !picture);
+    kani::cover!(ok && from == ScreenRole::Share && frame[0] == 1);
+    kani::cover!(!ok && frame[0] == 4 && picture && flags == Some(0));
+    if !ok {
+        assert!(state.flags == before.flags && state.picture == before.picture);
+        return;
+    }
+    assert!(len > 0);
+    if from == ScreenRole::View {
+        assert!(state.flags == before.flags && state.picture == before.picture);
+        assert!(len <= INPUT_LIMIT);
+        if frame[0] == 5 {
+            assert!(len == 2);
+            assert!((frame[1] == 2 && picture) ||
+                (frame[1] == 3 && flags.is_some() && flags.unwrap() & 2 != 0));
+        } else if frame[0] != 0 {
+            assert!(frame[0] == 4);
+            assert!(picture && flags.is_some() && flags.unwrap() & 1 != 0, "only a picture and explicit control grant admit viewer input");
+        }
+    } else {
+        assert!(frame[0] <= 3);
+        if frame[0] == 1 {
+            assert!(len == 2 && flags.is_none() && frame[1] <= 3);
+            assert!(state.flags == Some(frame[1]));
+        } else {
+            assert!(state.flags == before.flags);
+        }
+        if frame[0] == 3 { assert!(flags.is_some() && flags.unwrap() & 2 != 0, "audio requires an explicit grant"); }
+        if frame[0] == 2 {
+            assert!(flags.is_some() && state.picture);
+            if frame[1] == 0 { assert!(picture); }
+        }
+        if !picture && state.picture { assert!(frame[0] == 2 && frame[1] == 1); }
+    }
 }

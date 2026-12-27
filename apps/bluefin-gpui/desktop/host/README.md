@@ -49,8 +49,8 @@ Switching the host to another application leaves sharing active.
 
 The extension accepts the top-level Bluefin home page only. The native helper
 has no network listener, stored pairing, clipboard or file transfer. The
-browser owns capture and the WebRTC connection. Connect and both passkey
-proofs precede media negotiation. The Rust client checks the route on each
+browser owns capture and encoding. Bluefin Connect and both passkey
+proofs precede media delivery. The Rust client checks the route on each
 input. The helper requires approval each time and releases held inputs on
 normal shutdown, loss of the stream or a five-second timeout. Force-killing
 the process or OS failures can prevent cleanup. A trusted browser, extension,

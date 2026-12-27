@@ -19,8 +19,8 @@ prevent a performance or cross-platform release claim.
 | --- | --- |
 | More → Remote and Settings → Remote | Independent of Sources, with no library login required in the shared UI. A user must initiate a connection. |
 | Linked devices | Sign in on both devices with the same personal passkey on the same origin. Select a saved Bluefin Connect peer. The passkey-enabled web app requires mutual proofs bound to both device IDs, direction and the current connection. A library grant cannot substitute for the proof. The legacy viewer URL only links back to the app. |
-| View only | The sending browser requires a user-selected screen or window. Connect carries signaling. WebRTC carries the direct stream without a data channel or configured STUN/TURN server. Switching applications on the sender can leave capture running. Disconnect or stop sharing to end capture. |
-| Linked desktop control preview | After both proofs, the host can explicitly authorize keyboard and mouse on a single full monitor. The [desktop app](desktop/APP.md) bundles the native helper and requires local approval. The browser extension is optional for the separate browser setup. Only this mode creates a reliable ordered WebRTC data channel. Removing the peer or ending capture closes control. Desktop applications and files are accessible while control is granted. See [setup and boundaries](desktop/host/README.md). |
+| View only | The sending browser requires a user-selected screen or window. In this testing build, Connect carries the encoded stream on the authenticated channel. Browser iroh routes encrypted traffic through a relay. Switching applications on the sender can leave capture running. Disconnect or stop sharing to end capture. |
+| Linked desktop control preview | After both proofs, the host can explicitly authorize keyboard and mouse on a single full monitor. The [desktop app](desktop/APP.md) bundles the native helper and requires local approval. The browser extension is optional for the separate browser setup. The v2 channel admits typed input only after the host grants control and starts sending video. Removing the peer or ending capture closes control. Desktop applications and files are accessible while control is granted. See [setup and boundaries](desktop/host/README.md). |
 | Static browser desktop | Control my computer accepts a manually entered, canonical HTTPS Desktop link. Rust issues a single-use review tied to its origin and the exact desktop selection. Review alone makes no gateway request. The user can visit the gateway sign-in or open a sandboxed stream. Browser session isolation may prevent embedded sign-in. The gateway can observe input and controls host and app mapping. |
 | Regular self-hosted web build | An operator can pin one Moonlight Web stream at a separate HTTPS sibling origin. Its sign-in is external to the embedded stream. The static build ignores this setting. The browser sandbox constrains the frame. The gateway still has access to the desktop and input. |
 | Android and Android TV, iPhone, iPad, Catalyst, visionOS | A user reviews the destination for a Moonlight Web Desktop link. This opens an isolated browser surface without a Bluefin library bridge. The site executes its own code. Browser data clearing does not guarantee server logout or prevent all third-party network requests. |
@@ -131,7 +131,7 @@ and Apple TV clients request logout on disconnect. Closing an embedded site
 cannot guarantee remote logout. See [setup](README.md#remote).
 
 Use browser [screen capture](https://www.w3.org/TR/screen-capture/) and
-[WebRTC](https://developer.mozilla.org/en-US/docs/Web/API/RTCPeerConnection)
+[WebCodecs](https://www.w3.org/TR/webcodecs/) over Bluefin Connect
 for attended sessions. Keep browser prompts, native decoders and lifecycle
 controls in the platform layer. Rust handles desktop transport and packet
 processing. WASM is useful for shared UI and state. Moving decoded frames

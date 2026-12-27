@@ -194,7 +194,7 @@ A second credential for the same account cannot authorize this session.
    **Disconnect** or your browser’s stop control to finish.
 
 Connect routes the session to the saved peer. Both ends need the same
-passkey-derived proof before exchanging WebRTC descriptions. A library grant,
+passkey-derived proof before sending any screen data. A library grant,
 a device link alone or an invitation to a room cannot authorize viewing.
 Screen sharing defaults to view only. For keyboard and mouse control,
 use the [bundled Bluefin app](desktop/APP.md) on the sharing computer.
@@ -202,10 +202,12 @@ The [browser extension](desktop/host/README.md) is an alternative. Check **Allow
 and approve the local prompt. The viewer can then choose **Take control**.
 Press Escape to release control. Stop sharing to end access. Control grants
 access to applications and files across the whole desktop. Stay present.
-The configured Connect relays handle encrypted signaling and can see
-connection metadata. Media travels directly between browsers, which may learn
-each other's network addresses. Use mutually reachable devices, typically on
-the same LAN. There is no STUN or TURN server configured for this mode.
+This preview requires two compatible screen protocol v2 clients. Video,
+optional audio and approved input share a passkey-bound Connect stream.
+Browser iroh uses relays that see connection metadata and traffic volume.
+The public relays are intended for testing. The preview uses Chromium
+WebCodecs and media track generators. Unsupported clients cannot connect.
+The separate Moonlight gateway is outside this protocol.
 Switching to a shared application keeps sending. Hiding a connected viewer,
 locking Bluefin or losing the connection ends the session.
 
@@ -311,7 +313,7 @@ to exercise Connect, sign-in, streaming and rejection of a different passkey. Bo
 implementation. In `../bluefin-universal`, run
 `cargo test --locked --lib remote::tests -- --include-ignored` to exercise the
 WebSocket transport and live decoder with libmpv and FFmpeg with libx264. The tests use local fixtures. Chromium exchanges
-real WebRTC tracks using a synthetic screen. For a full deployment check,
+encoded frames over Connect using a synthetic screen. For a full deployment check,
 use two fresh profiles, share a disposable test window, verify sound opt-in,
 then disconnect from each end and check that capture stops. Verify the
 gateway separately with a paired, non-sensitive test desktop.

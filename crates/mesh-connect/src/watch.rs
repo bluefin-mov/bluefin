@@ -105,7 +105,7 @@ impl LinkedAuthorization {
 
 /// One screen exchange with a previously linked installation. Saved identity
 /// pins select the peer but grant neither screen capture nor remote input.
-/// The caller must obtain fresh display selection before sending a description.
+/// The caller must obtain fresh display selection before sending media.
 pub struct LinkedScreen {
     purpose: Screen,
     endpoint: PqcEndpoint,
@@ -119,7 +119,7 @@ impl Drop for LinkedScreen {
 }
 
 impl LinkedScreen {
-    const SERVICE: &'static str = "bluefin/screen-linked/1";
+    const SERVICE: &'static str = "bluefin/screen-linked/2";
 
     pub async fn open(
         identity: &DeviceIdentity,
@@ -161,7 +161,7 @@ impl LinkedScreen {
     /// passkey's nonextractable Remote key. It must return None once locked.
     /// This transport never receives a passkey or PRF secret.
     pub fn channel<'a, F, Fut>(&'a self, prove: F)
-        -> impl Future<Output = Result<Channel<Screen>>> + 'a
+        -> impl Future<Output = Result<ProtectedScreen>> + 'a
     where
         F: Fn(Vec<u8>) -> Fut + 'a,
         Fut: Future<Output = Option<[u8; 32]>> + 'a,
@@ -189,12 +189,12 @@ impl LinkedScreen {
             ScreenRole::View => (local, peer),
             ScreenRole::Share => (peer, local),
         };
-        [b"Bluefin linked screen personal passkey v1\0".as_slice(),
+        [b"Bluefin linked screen personal passkey v2\0".as_slice(),
          &[match role { ScreenRole::View => 0, ScreenRole::Share => 1 }],
          &viewer, &sharer, &binding].concat()
     }
 
-    async fn establish<F, Fut>(&self, prove: &F) -> Result<Channel<Screen>>
+    async fn establish<F, Fut>(&self, prove: &F) -> Result<ProtectedScreen>
     where
         F: Fn(Vec<u8>) -> Fut,
         Fut: Future<Output = Option<[u8; 32]>>,
@@ -259,7 +259,156 @@ impl LinkedScreen {
             connection.abort();
             return Err(Error::Authentication);
         }
-        Ok(Channel(connection, std::marker::PhantomData, Some(self.closed.clone())))
+        Ok(ProtectedScreen(connection, self.role, self.closed.clone()))
+    }
+}
+
+// Bound to the linked passkey protocol. A temporary meeting never produces this type.
+pub struct ProtectedScreen(
+    PqcConnection,
+    ScreenRole,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+);
+
+const VIDEO_LIMIT: usize = 2 * 1024 * 1024;
+const INPUT_LIMIT: usize = 6;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct MediaGrant {
+    flags: Option<u8>,
+    picture: bool,
+}
+
+impl MediaGrant {
+    // One ordered, full-duplex TLS stream. No frame nor input precedes the
+    // sharer's single grant. Either end treats a grammar violation as terminal.
+    fn accept(&mut self, from: ScreenRole, bytes: &[u8]) -> bool {
+        use ScreenRole::{Share, View};
+        match (from, bytes) {
+            (_, [0]) => true,
+            (Share, [1, flags @ 0..=3]) if self.flags.is_none() => {
+                self.flags = Some(*flags);
+                true
+            }
+            // A renderer may acknowledge decoding without receiving input authority.
+            // Receipts replenish only codec capacity. They cannot reach the OS adapter.
+            (View, [5, 2]) => self.picture,
+            (View, [5, 3]) => self.flags.is_some_and(|flags| flags & 2 != 0),
+            (View, [4, action @ ..]) => {
+                self.picture && self.flags.is_some_and(|f| f & 1 == 1)
+                    && matches!(action, [0 | 1] | [2 | 3, _, _] | [4, _, _, _, _] | [5, _])
+            }
+            (Share, [3, 1 | 2, ..]) => self.flags.is_some_and(|f| f & 2 == 2)
+                && (11..=4096).contains(&bytes.len()),
+            (Share, [2, key @ 0..=1, ..]) if self.flags.is_some()
+                && (13..=VIDEO_LIMIT).contains(&bytes.len()) => {
+                let vp8 = &bytes[10..];
+                if *key == 0 {
+                    return self.picture && vp8[0] & 1 == 1;
+                }
+                if vp8.len() < 10 || vp8[0] & 1 != 0 || vp8[3..6] != [0x9d, 0x01, 0x2a] {
+                    return false;
+                }
+                let width = u16::from_le_bytes([vp8[6], vp8[7]]) & 0x3fff;
+                let height = u16::from_le_bytes([vp8[8], vp8[9]]) & 0x3fff;
+                if !(1..=4096).contains(&width) || !(1..=4096).contains(&height)
+                    || u32::from(width) * u32::from(height) > 4096 * 2304 {
+                    return false;
+                }
+                self.picture = true;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MediaBudget {
+    start: u64,
+    messages: u32,
+    bytes: usize,
+}
+
+impl MediaBudget {
+    fn admit(&mut self, from: ScreenRole, size: usize) -> bool {
+        let now = now_ms().unwrap_or(0);
+        if now == 0 { return false; }
+        if now.saturating_sub(self.start) >= 1000 {
+            *self = Self { start: now, ..Self::default() };
+        }
+        let (limit, per_second) = match from {
+            ScreenRole::View => (INPUT_LIMIT, 512),
+            ScreenRole::Share => (VIDEO_LIMIT, 256),
+        };
+        if size == 0 || size > limit || self.messages >= per_second
+            || self.bytes + size > 16 * 1024 * 1024 {
+            return false;
+        }
+        self.messages += 1;
+        self.bytes += size;
+        true
+    }
+}
+
+impl ProtectedScreen {
+    pub async fn run_screen(
+        mut self,
+        mut send: impl FnMut() -> Option<Vec<u8>>,
+        mut receive: impl FnMut(&[u8]) -> bool,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        let local = self.1;
+        let peer = match local {
+            ScreenRole::Share => ScreenRole::View,
+            ScreenRole::View => ScreenRole::Share,
+        };
+        let revoked = self.2.clone();
+        let active = || !revoked.load(std::sync::atomic::Ordering::Acquire);
+        let grant = std::sync::Mutex::new(MediaGrant::default());
+        let accept = |role, frame: &[u8]| {
+            active() && grant.lock().is_ok_and(|mut g| g.accept(role, frame))
+        };
+        let (mut rx, mut tx) = tokio::io::split(self.0.stream.io());
+        let read = async {
+            let mut buf = Vec::new();
+            let mut budget = MediaBudget::default();
+            while active() {
+                let Ok(Ok(len)) = timeout(Duration::from_secs(5), rx.read_u32()).await else { break };
+                let len = len as usize;
+                if !budget.admit(peer, len) { break; }
+                buf.resize(len, 0);
+                if !matches!(timeout(Duration::from_secs(3), rx.read_exact(&mut buf)).await, Ok(Ok(_)))
+                    || !accept(peer, &buf) || !receive(&buf) {
+                    break;
+                }
+            }
+        };
+        let write = async {
+            let mut budget = MediaBudget::default();
+            while active() {
+                let Some(mut bytes) = send() else { break };
+                if bytes.is_empty() {
+                    let notified = wake.notified();
+                    let heartbeat = sleep(Duration::from_secs(1));
+                    futures_util::pin_mut!(notified, heartbeat);
+                    if matches!(select(notified, heartbeat).await, futures_util::future::Either::Left(_)) {
+                        continue;
+                    }
+                    bytes.push(0);
+                }
+                if !budget.admit(local, bytes.len()) || !accept(local, &bytes) { break; }
+                if !matches!(timeout(Duration::from_secs(3), async {
+                    tx.write_u32(bytes.len() as u32).await?;
+                    tx.write_all(&bytes).await?;
+                    tx.flush().await
+                }).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        };
+        futures_util::pin_mut!(read, write);
+        let _ = select(read, write).await;
     }
 }
 
@@ -925,6 +1074,86 @@ mod tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod linked_tests {
+    #[tokio::test]
+    #[ignore = "requires a synthetic 600-frame VP8 IVF stream in BLUEFIN_IVF"]
+    async fn linked_screen_protected_paced_video_and_reverse_input() {
+        use std::{collections::VecDeque, sync::{Arc, Mutex}, time::Instant};
+        let file = std::fs::read(std::env::var_os("BLUEFIN_IVF").unwrap()).unwrap();
+        assert_eq!(&file[..4], b"DKIF");
+        assert_eq!(&file[8..12], b"VP80");
+        let mut tail = &file[32..];
+        let mut encoded = vec![];
+        while !tail.is_empty() {
+            let size = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+            let body = &tail[12..12+size];
+            let mut frame = vec![2, 1 - (body[0] & 1)];
+            frame.extend_from_slice(&tail[4..12]);
+            frame.extend_from_slice(body);
+            encoded.push(frame);
+            tail = &tail[12+size..];
+        }
+        assert_eq!(encoded.len(), 600);
+        let (viewer, sender, owner) = fixture(false, false, false).await;
+        let (view, share) = tokio::join!(viewer.channel(proof),sender.channel(proof));
+        let video = Arc::new(tokio::sync::Notify::new());
+        let input = Arc::new(tokio::sync::Notify::new());
+        let outbound = Mutex::new(VecDeque::from([vec![1,1]]));
+        let feedback = Mutex::new(VecDeque::new());
+        let stamps = Mutex::new(Vec::new());
+        let mut delays = Vec::new();
+        let mut received = 0;
+        let mut controls = 0;
+        let mut granted = false;
+        let start = Instant::now();
+        {
+            let host = share.unwrap().run_screen(
+                || Some(outbound.lock().unwrap().pop_front().unwrap_or_default()),
+                |data| {
+                    if data == [0] { return true; }
+                    assert_eq!(data, [4, 4, 0, 0, 0, 0]);
+                    controls += 1;
+                    controls != 60
+                }, video.clone());
+            let client = view.unwrap().run_screen(
+                || Some(feedback.lock().unwrap().pop_front().unwrap_or_default()),
+                |data| {
+                    if data == [0] { return true; }
+                    if !granted {
+                        assert_eq!(data, [1,1]);
+                        granted = true;
+                        return true;
+                    }
+                    assert_eq!(data, &encoded[received]);
+                    let sent: Instant = stamps.lock().unwrap()[received];
+                    delays.push(sent.elapsed().as_micros());
+                    received += 1;
+                    if received % 10 == 0 {
+                        feedback.lock().unwrap().push_back(vec![4, 4, 0, 0, 0, 0]);
+                        input.notify_one();
+                    }
+                    true
+                }, input.clone());
+            let pace = async {
+                for (i, frame) in encoded.iter().enumerate() {
+                    tokio::time::sleep_until((start+Duration::from_secs_f64((i+1) as f64/60.)).into()).await;
+                    stamps.lock().unwrap().push(Instant::now());
+                    outbound.lock().unwrap().push_back(frame.clone());
+                    video.notify_one();
+                }
+            };
+            timeout(Duration::from_secs(20), async { tokio::join!(host,client,pace); }).await.unwrap();
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        assert_eq!(received,600);
+        assert_eq!(controls,60);
+        delays.sort_unstable();
+        println!("LOOPBACK source=720p60 frames={} controls={} seconds={:.3} fps={:.2} payload_bytes={} enqueue_to_verified_p50_us={} p95_us={} p99_us={} max_us={}",
+            received,controls,elapsed,received as f64/elapsed,encoded.iter().map(Vec::len).sum::<usize>(),delays[299],delays[569],delays[593],delays[599]);
+        viewer.close().await;
+        sender.close().await;
+        owner.close().await;
+    }
+
     use super::*;
     use crate::{device_link::Peer, device_link_journal::PeerRoute};
 
@@ -1049,7 +1278,7 @@ mod linked_tests {
         let (view, share) = timeout(Duration::from_secs(20), async {
             tokio::join!(viewer.channel(proof), sender.channel(|context| {
                 assert_eq!(context.len(), 139);
-                assert_eq!(&context[..42], b"Bluefin linked screen personal passkey v1\0");
+                assert_eq!(&context[..42], b"Bluefin linked screen personal passkey v2\0");
                 if context[42] == 1 {
                     *first_binding.lock().unwrap() = Some(context[107..].to_vec());
                 }
