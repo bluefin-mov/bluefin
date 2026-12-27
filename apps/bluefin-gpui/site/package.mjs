@@ -108,15 +108,14 @@ rmSync(raw)
 const mesh = readdirSync(join(build,'snippets')).find(name => name.startsWith('bluefin-universal-'))
 if (!mesh || !statSync(join(build,'snippets',mesh,'mesh-platform.js')).isFile()) throw Error('Missing Connect bindings')
 writeFileSync(join(build, 'play.js'), readFileSync('site/play.js','utf8').replace('MODULE_DIGEST',digest))
-writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8').replace('MODULE_DIGEST', digest)
-  .replace('MODULE_RAW', sha(wasm)).replace('MODULE_PATCHES', JSON.stringify(patches))
-  .replace('MODULE_PARTS', JSON.stringify(parts)).replace('MODULE_ENCODED', JSON.stringify(encoded))
-  .replace('ROOM_HASHES', JSON.stringify(resources)).replace('MODULE_BYTES', String(compressed.length)).replace('MODULE_UNPACKED', String(wasm.length)))
+const manifest = {size:compressed.length, unpacked:wasm.length, digest, raw:sha(wasm), parts, patches, encoded}
+writeFileSync(join(build, 'boot.js'), readFileSync('site/boot.js', 'utf8')
+  .replace('MODULE_MANIFEST', JSON.stringify(manifest)).replace('ROOM_HASHES', JSON.stringify(resources)))
 execFileSync('python3', ['site/source.py', join(build, 'source.tar.gz')])
 const hash = createHash('sha256')
 for (const name of readdirSync(build, { recursive: true }).sort()) {
   const file = join(build, name)
-  if (statSync(file).isFile()) hash.update(name).update('\0').update(createHash('sha256').update(readFileSync(file)).digest())
+  if (statSync(file).isFile()) hash.update(name.replaceAll('\\','/')).update('\0').update(createHash('sha256').update(readFileSync(file)).digest())
 }
 const desktop = process.env.BLUEFIN_DESKTOP_DIR
 if (desktop) {
@@ -159,7 +158,10 @@ writeFileSync(join(stage, '404.html'), `<!doctype html>
 <title>Bluefin</title>${shellStyle}</head>
 <body><main id="arrival">${mark}
 <a href="/">Open Bluefin</a></main></body></html>`)
-appendFileSync(join(stage, 'font-notices.txt'), '\n' + readFileSync('site/web-licenses.txt', 'utf8'))
+for (const notice of ['web-licenses.txt', 'rust-notices.txt']) {
+  appendFileSync(join(stage, 'font-notices.txt'), '\n')
+  appendFileSync(join(stage, 'font-notices.txt'), readFileSync(join('site', notice)))
+}
 if (desktop) execFileSync('python3', ['desktop/package.py', stage, desktop, join(stage, 'assets', id, 'desktop.bin')], {stdio:'inherit'})
 for (const [name,bytes] of recovery) writeFileSync(join(stage,'assets',id,name),bytes)
 for (const file of readdirSync(stage, { recursive: true })) {

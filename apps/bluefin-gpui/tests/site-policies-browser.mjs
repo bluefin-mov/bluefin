@@ -17,15 +17,21 @@ try {
     await ctx.route('**/*', async route => {
       const url = new URL(route.request().url())
       requests.push(url.href)
-      if (url.origin !== origin || !/^\/(legal\.css|(privacy|terms|copyright)\.html)$/.test(url.pathname))
+      if (url.origin !== origin || !/^\/(legal\.css|(privacy|terms|copyright)\.html)?$/.test(url.pathname))
         return route.abort()
-      await route.fulfill({path:join(site,url.pathname),contentType:mime[extname(url.pathname)]})
+      const path = url.pathname === '/' ? 'index.html' : url.pathname
+      await route.fulfill({path:join(site,path),contentType:mime[extname(path)]})
     })
     const page = await ctx.newPage()
+    await page.goto(origin)
+    const fallback = page.locator('#arrival nav a')
+    assert.equal(await fallback.count(), 6)
+    for (const link of await fallback.all()) assert(await link.isVisible())
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
     for (const name of pages) {
       const path = '/' + name + '.html'
       assert(readFileSync(join(site,'index.html'),'utf8').includes('href="' + path + '"'))
-      if (name === 'privacy') await page.goto(origin + path)
+      if (name === 'privacy') await page.locator('#arrival nav a[href="' + path + '"]').click()
       else await page.locator('nav a[href="' + path + '"]').click()
       await page.waitForURL(origin + path)
       await page.reload()

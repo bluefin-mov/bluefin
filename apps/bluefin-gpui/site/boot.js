@@ -129,7 +129,7 @@ function ready() {
 const meter = document.querySelector('#load-progress')
 const restart = document.querySelector('#restart')
 const gate = document.querySelector('#gate')
-const manifest = {size:MODULE_BYTES, unpacked:MODULE_UNPACKED, digest:'MODULE_DIGEST', raw:'MODULE_RAW', parts:MODULE_PARTS, patches:MODULE_PATCHES, encoded:MODULE_ENCODED}
+const manifest = MODULE_MANIFEST
 let reload = false
 let closing = false
 

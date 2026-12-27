@@ -41,6 +41,8 @@ def main():
                     raise RuntimeError('The player stopped before opening')
                 try:
                     with urlopen(home,timeout=3) as response:
+                        assert response.headers.get('Content-Encoding') is None
+                        assert "frame-ancestors 'none'" in response.headers['Content-Security-Policy']
                         html = response.read()
                     break
                 except URLError:

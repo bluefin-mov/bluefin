@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { lookup } from '../site/availability.mjs'
+const launcher = readFileSync(new URL('../desktop/launcher.rs', import.meta.url), 'utf8')
+const portableOrigin = new URL(launcher.match(/const HOME: &str = "([^"]+)"/)[1]).origin
 const request = path => new Request('https://bluefin.mov/catalog/' + path, {headers:{authorization:'test',cookie:'test=1'}})
 test('removed watch and image transports never fetch upstream', async () => {
   let requests=0
@@ -28,7 +31,7 @@ test('book delivery requires an edge US decision even for portable and repeated 
   const read = () => { reads++; return new Response('text') }
   assert.equal((await lookup(usBook('65238'), read)).status, 200)
   for (const country of [undefined, null, '', 'XX', 'T1', 'GB', 'CA', 'us', 'US ']) {
-    for (const origin of ['https://bluefin.mov', 'http://127.0.0.1:48327']) {
+    for (const origin of ['https://bluefin.mov', portableOrigin]) {
       const req = request('books/65238')
       req.headers.set('Origin', origin)
       req.headers.set('CF-IPCountry', 'US')
@@ -63,9 +66,13 @@ test('the book transport accepts only catalog editions and keeps the profile pri
   assert.equal(r.headers.get('Set-Cookie'), null)
   assert.equal(r.headers.get('Access-Control-Allow-Origin'), null)
   assert.equal(r.headers.get('Cache-Control'), 'no-store')
-  req.headers.set('Origin', 'http://127.0.0.1:48327')
+  for (const origin of ['http://localhost:48328', 'http://127.0.0.1:48327', 'https://other.example.org']) {
+    req.headers.set('Origin', origin)
+    assert.equal((await lookup(req, read)).status, 403)
+  }
+  req.headers.set('Origin', portableOrigin)
   const desktop = await lookup(req, read)
-  assert.equal(desktop.headers.get('Access-Control-Allow-Origin'), 'http://127.0.0.1:48327')
+  assert.equal(desktop.headers.get('Access-Control-Allow-Origin'), portableOrigin)
   assert.equal(await desktop.text(), 'Chapter I')
   assert.deepEqual(calls, ['https://mirrors.xmission.com/gutenberg/1/11/11-0.txt',
     'https://mirrors.xmission.com/gutenberg/1/3/4/1342/1342-0.txt'])

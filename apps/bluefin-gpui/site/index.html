@@ -59,7 +59,19 @@
     ARRIVAL_MARK
     <span class="wordmark">bluefin</span>
     <a href="/">Reopen Bluefin</a>
-    <noscript>Enable JavaScript to open Bluefin.</noscript>
+    <noscript>
+      <style>
+        html[data-arriving] #arrival {position:static;box-sizing:border-box;height:auto;min-height:100dvh;padding:1rem}
+        #arrival .wordmark:after, #arrival > a {display:none}
+        #arrival nav {display:flex;flex-wrap:wrap;justify-content:center;max-width:32rem}
+        #arrival nav a {position:static;animation:none;padding:.7rem;border:0;text-decoration:underline}
+      </style>
+      <p>Enable JavaScript to open the player.</p>
+      <nav aria-label="Site policies and downloads">
+        <a href="/privacy.html">Privacy policy</a><a href="/terms.html">Terms of use</a><a href="/copyright.html">Copyright &amp; contact</a>
+        <a href="/LICENSE" download>License</a><a href="/font-notices.txt" download>Credits</a><a href="/assets/BUILD_ID/source.tar.gz" download>Source code</a>
+      </nav>
+    </noscript>
   </div>
   <div id="shell-lenses" aria-hidden="true"></div>
   <div id="update" hidden>
@@ -122,7 +134,8 @@
       <form method="dialog"><button class="close" aria-label="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M6 18 18 6"/></svg></button></form>
       <h2 id="privacy-title">Privacy in bluefin</h2>
       <p>Your passkey unlocks encrypted preferences, playback positions, reading progress and subscriptions in this browser. When a passkey can sign in but cannot encrypt data, Bluefin can offer a temporary session. Your passkey manager may sync the key. Clearing site data removes the profile. Save an encrypted backup in Connect before clearing data. Restore the latest file with the original passkey if this browser loses its profile.</p>
-      <p>Use an existing passkey to reopen a saved library when it’s online. Remembered libraries keep a limited encrypted copy of recent titles and artwork on this device. Device links and preferences stay on the original device. By default, files you add are encrypted in this browser when supported. Clearing site data removes them. Profile backups exclude media.</p>
+      <p>Remembered libraries keep a limited encrypted copy of recent titles and artwork on this device. An encrypted profile backup can restore preferences and eligible device links in another browser with the original passkey. It excludes media.</p>
+      <p>Automatic storage can save encrypted downloads to a linked library with write access. Check the save destination before downloading. Clearing site data removes browser copies. Remove remote copies at their destination.</p>
       <p>bluefin has no central account or tracking service. Cloudflare receives site requests. Public titles include Blender films and music under Creative Commons licenses. See each title for credits. Optional catalog searches contact their providers. You can manage sources in Settings. Your local profile stays in this browser. Connected services can receive title requests and playback activity.</p>
       <p>Media providers, Connect relays and connected libraries can receive requests when you use those features.</p>
       <footer><a href="/privacy.html">Privacy policy</a><a href="/terms.html">Terms of use</a><a href="/copyright.html">Copyright &amp; contact</a></footer>

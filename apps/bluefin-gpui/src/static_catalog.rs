@@ -303,7 +303,7 @@ pub(crate) async fn public_read(input: &Value, signal: &AbortSignal) -> Result<V
                 && web_sys::window().is_some_and(|w| {
                     matches!(
                         w.location().origin().as_deref(),
-                        Ok("https://bluefin.mov" | "http://127.0.0.1:48327")
+                        Ok("https://bluefin.mov" | "http://localhost:48327")
                     )
                 }))
             .then_some(&input["itemId"])

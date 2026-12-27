@@ -18,3 +18,11 @@ test('policies are readable before sign in, without scripts or a third-party con
   assert.match(read('legal/privacy.html'), /Cloudflare/)
   assert.match(read('legal/terms.html'), /GNU GPL/)
 })
+
+test('storage disclosures cover linked downloads and recovery with a passkey', () => {
+  for (const document of [read('index.html'), read('legal/privacy.html')]) {
+    assert.match(document, /Automatic storage[^.]*linked library/)
+    assert.match(document, /restore preferences and eligible device links in another browser/)
+    assert.doesNotMatch(document, /stay on the original device/)
+  }
+})

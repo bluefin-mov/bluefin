@@ -648,13 +648,25 @@ node tests/site-policies-browser.mjs /tmp/bluefin-static chromium
 node tests/site-policies-browser.mjs /tmp/bluefin-static webkit
 python3 site/check-release.py /tmp/bluefin-static
 python3 tests/release-integrity.py /tmp/bluefin-static
+python3 site/rust-notices.py --check
+```
+
+For a desktop release, use the SHA-256 recorded by the packager and test
+the actual ZIP on each platform. The launchers serve unencoded responses
+at `http://localhost:48327/`. CDN compression headers belong only to the
+specific asset paths on the hosted site.
+
+```sh
+BLUEFIN_DESKTOP_SHA256="$EXPECTED_SHA256" python3 tests/portable.py /tmp/bluefin-static/assets/*/desktop.bin chromium
 ```
 
 When dependencies change, run `python3 site/check-release.py --inventory`
 to a temporary file and compare it with [web-licenses.txt](web-licenses.txt).
 Review new upstream licenses, notices and assets before updating the
-inventory. It lists candidate package versions, declared licenses and
-checksums. It cannot prove all notices are sufficient or identify exactly
+inventory. Refresh the accompanying texts with `python3 site/rust-notices.py --write`
+and review all changes and gaps. The checker reads the locked Cargo archives
+and pinned texts offline. The inventory lists candidate package versions,
+declared licenses and checksums. It cannot prove all notices are sufficient or identify exactly
 which code the linker retained. Extract the source into a fresh directory,
 build again with the matching toolchain and compare the decoded player.
 Run `python3 scripts/check-client-notices.py` at the repository root for

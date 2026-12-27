@@ -32,7 +32,8 @@ with tempfile.TemporaryDirectory() as temp:
 
     with patch.dict(verify.__globals__, inventory=lambda: inventory + "new dependency"):
         reject("Dependencies or notices changed")
-    with patch.dict(verify.__globals__, inventory=lambda: inventory):
+    # The immutable Cargo inputs have already been checked on the original.
+    with patch.dict(verify.__globals__, inventory=lambda: inventory, verify_notice_inputs=lambda: None):
         for path, error in [
             (site / "LICENSE", "Wrong root license"),
             (site / "font-notices.txt", "Missing web dependency inventory"),
@@ -44,6 +45,45 @@ with tempfile.TemporaryDirectory() as temp:
             data = path.read_bytes()
             path.write_bytes(b"altered")
             reject(error)
+            path.write_bytes(data)
+
+        path = assets / "boot.js"
+        data = path.read_bytes()
+        path.write_bytes(data.replace(b'const manifest = {"size":', b'const manifest = {"size":9', 1))
+        reject("Player hash mismatch")
+        path.write_bytes(data)
+        for path, error in [
+            (assets / "bluefin.wasm.br.bin", "Brotli availability mismatch"),
+            (assets / "desktop.bin", "Portable download availability mismatch"),
+            (assets / "player.0.bin", "Damaged recovery block"),
+            (assets / "update.bin", "Missing advertised patch"),
+        ]:
+            if path.is_file():
+                data = path.read_bytes()
+                path.unlink()
+                reject(error)
+                path.write_bytes(data)
+
+        # Reconstructing the build ID must catch binding changes even when
+        # the media bytes and their advertised hashes still agree.
+        path = assets / "bluefin_gpui.js"
+        data = path.read_bytes()
+        path.write_bytes(b"")
+        reject("Portable content mismatch" if (assets / "desktop.bin").exists() else "Build ID mismatch")
+        path.write_bytes(data)
+
+        if (assets / "desktop.bin").exists():
+            import zipfile
+            path = assets / "desktop.bin"
+            data = path.read_bytes()
+            with zipfile.ZipFile(path) as archive:
+                files = [(i, archive.read(i)) for i in archive.infolist()]
+            with zipfile.ZipFile(path, "w") as archive:
+                for info, payload in files:
+                    if info.filename == "Bluefin/Bluefin.player":
+                        payload = payload.replace(b"Connection: close\r\n", b"Content-Encoding: br\r\n", 1)
+                    archive.writestr(info, payload)
+            reject("Invalid portable headers")
             path.write_bytes(data)
 
         if (assets / "bluefin.wasm.br.bin").exists():
@@ -60,6 +100,8 @@ with tempfile.TemporaryDirectory() as temp:
 
         path = site / "font-notices.txt"
         data = path.read_bytes()
+        path.write_bytes(data[:-1])
+        reject("Missing Rust notices")
         path.write_bytes(data.replace(b"Glowbox", b"Removed", 1))
         reject("Missing room attribution")
         path.write_bytes(data)

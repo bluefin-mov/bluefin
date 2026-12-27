@@ -7,8 +7,17 @@ import sys
 import zipfile
 
 root, launchers, output = map(Path, sys.argv[1:])
-headers = ''.join(line.strip()+'\r\n' for line in (root/'_headers').read_text().splitlines()[1:]
-                  if line.startswith('  ') and 'Cache-Control:' not in line and 'Content-Type:' not in line)
+# Only inherit the global security policy. Each archive entry has its own
+# unencoded body, MIME type and length, independent of CDN representations.
+lines = (root/'_headers').read_text().splitlines()
+if not lines or lines[0] != '/*':
+    raise ValueError('Missing global player policy')
+headers = ''
+for line in lines[1:]:
+    if not line.startswith('  '):
+        break
+    if line.strip().partition(':')[0].lower() not in ('cache-control', 'content-type', 'content-encoding', 'content-length'):
+        headers += line.strip() + '\r\n'
 types = {'.gz':'application/gzip','.svg':'image/svg+xml','.webp':'image/webp','.png':'image/png',
          '.css':'text/css','.html':'text/html; charset=utf-8','.js':'text/javascript',
          '.LICENSE':'text/plain','.txt':'text/plain','.json':'application/json','.webmanifest':'application/manifest+json',

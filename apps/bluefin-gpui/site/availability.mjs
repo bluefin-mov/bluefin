@@ -56,7 +56,7 @@ async function book(id, read, portable, country) {
     } })
     return new Response(source.body.pipeThrough(bounded), {
       headers: { ...headers, 'Vary': 'Origin', 'Content-Type': 'text/plain; charset=utf-8', ...(portable ? {
-        'Access-Control-Allow-Origin': 'http://127.0.0.1:48327', 'Cross-Origin-Resource-Policy': 'cross-origin'
+        'Access-Control-Allow-Origin': desktop, 'Cross-Origin-Resource-Policy': 'cross-origin'
       } : {}) }
     })
   } catch { return failure(502) }
@@ -67,7 +67,7 @@ export async function lookup(request, read = fetch, env, ctx) {
   const edition = /^\/catalog\/books\/([1-9][0-9]{0,4})$/.exec(url.pathname)
   const league = /^\/catalog\/scores\/(pl|bl1|bl2|ffb1|del|nfl)$/.exec(url.pathname)?.[1]
   const origin = request.headers.get('Origin')
-  const portable = (league && origin === desktop) || (edition && origin === 'http://127.0.0.1:48327')
+  const portable = (league || edition) && origin === desktop
   if (!portable && request.headers.get('Sec-Fetch-Site') === 'cross-site') return failure(403)
   if (edition) return book(edition[1], read, portable, request.cf?.country)
   if (url.pathname === '/catalog/country') {

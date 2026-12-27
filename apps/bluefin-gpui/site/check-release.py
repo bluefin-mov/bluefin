@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 import re
 import runpy
+import struct
 import subprocess
+import sys
 import tarfile
 import tomllib
 import zipfile
@@ -129,17 +131,89 @@ def verify_source(archive, expected):
     return len(names)
 
 
+def verify_notice_inputs():
+    subprocess.run([sys.executable, str(APP / "site/rust-notices.py"), "--check"], check=True)
+
+
 def verify(site):
     actual = inventory()
     require(actual == (APP / "site/web-licenses.txt").read_text(),
             "Dependencies or notices changed. Review --inventory output.")
-    require(actual.encode() in (site / "font-notices.txt").read_bytes(),
-            "Missing web dependency inventory in credits")
-    verify_package(site, (CLIENT + "/site/check-release.py", CLIENT + "/site/web-licenses.txt"))
+    credits = (site / "font-notices.txt").read_bytes()
+    require(actual.encode() in credits, "Missing web dependency inventory in credits")
+    notices = (APP / "site/rust-notices.txt").read_bytes()
+    require(notices and credits.endswith(b"\n" + notices), "Missing Rust notices in credits")
+    verify_notice_inputs()
+    verify_package(site, tuple(CLIENT + "/site/" + name for name in (
+        "check-release.py", "web-licenses.txt", "rust-notices.py", "rust-notices.txt")))
+
+
+def sri(data):
+    return "sha256-" + base64.b64encode(hashlib.sha256(data).digest()).decode()
+
+
+def verify_blocks(assets, name, data, parts):
+    block = 384 * 1024
+    hashes = []
+    for offset in range(0, len(data), block):
+        path = assets / f"{name}.{len(hashes)}.bin"
+        piece = data[offset:offset + block]
+        require(path.is_file() and path.read_bytes() == piece, f"Damaged recovery block {path.name}")
+        hashes.append(sri(piece))
+    require(parts == dict(file=name, blockSize=block, hashes=hashes), "Recovery manifest mismatch")
+
+
+def verify_id(assets, launchers):
+    # package.mjs commits to the supplemental representations through boot.js.
+    # Hash all the other inputs, including generated wasm-bindgen glue and snippets.
+    digest = hashlib.sha256()
+    for name in sorted(p.relative_to(assets).as_posix() for p in assets.rglob("*") if p.is_file()):
+        if name in ("desktop.bin", "bluefin.wasm.br.bin") or re.fullmatch(
+            r"(?:player\.\d+|update(?:-\d+)?\.\d+|update-\d+)\.bin", name
+        ):
+            continue
+        digest.update(name.encode() + b"\0")
+        digest.update(hashlib.sha256((assets / name).read_bytes()).digest())
+    for name, binary in launchers:
+        digest.update(name.encode())
+        digest.update(hashlib.sha256(binary).digest())
+    require(digest.hexdigest()[:24] == assets.name, "Build ID mismatch")
+
+
+def verify_portable(player, site, source):
+    # Parse the actual response table so a correct body with unusable HTTP
+    # headers cannot pass by merely appearing somewhere in the archive.
+    expected = {"/" + p.relative_to(site).as_posix(): p for p in site.rglob("*") if p.is_file()
+                and p.name not in ("_headers", "source.tar.gz", "desktop.bin", "bluefin.wasm.br.bin")
+                and not re.fullmatch(r"(?:player\.\d+|update(?:-\d+)?(?:\.\d+)?)\.bin", p.name)}
+    offset = 0
+    while offset < len(player):
+        require(len(player) - offset >= 6, "Truncated portable record")
+        size, length = struct.unpack_from("<HI", player, offset)
+        offset += 6
+        path = player[offset:offset + size].decode()
+        offset += size
+        response = player[offset:offset + length]
+        offset += length
+        require(len(response) == length and path in expected, "Unexpected portable record")
+        head, sep, body = response.partition(b"\r\n\r\n")
+        fields = head.lower().split(b"\r\n")
+        require(sep and fields[0] == b"http/1.1 200 ok"
+                and not any(f.startswith((b"content-encoding:", b"transfer-encoding:")) for f in fields)
+                and f"content-length: {len(body)}".encode() in fields
+                and any(f.startswith(b"content-security-policy:") for f in fields),
+                f"Invalid portable headers for {path}")
+        original = expected.pop(path).read_bytes()
+        if path == "/index.html":
+            original = original.replace(b"<head>", b'<head><meta name="bluefin-player" content="portable">')
+            original = original.replace(source.encode(), ("https://bluefin.mov" + source).encode())
+        require(body == original, f"Portable content mismatch for {path}")
+    require(not expected, "Incomplete portable player")
 
 
 def verify_package(site, extra=()):
-    build = json.loads((site / "manifest.webmanifest").read_text())["bluefin"]["id"]
+    web = json.loads((site / "manifest.webmanifest").read_text())["bluefin"]
+    build = web["id"]
     require(re.fullmatch("[0-9a-f]{24}", build), "Invalid asset directory")
     assets = site / "assets" / build
     index = (site / "index.html").read_text()
@@ -159,10 +233,28 @@ def verify_package(site, extra=()):
     wasm = (assets / "bluefin.wasm.bin").read_bytes()
     module = gzip.decompress(wasm)
     require(module.startswith(b"\0asm\x01\0\0\0"), "Missing Wasm module")
-    for data in (wasm, module):
-        digest = base64.b64encode(hashlib.sha256(data).digest()).decode()
-        require("sha256-" + digest in (assets / "boot.js").read_text(), "Player hash mismatch")
+    boot = (assets / "boot.js").read_text()
+    line = re.search(r"^const manifest = (\{.*\})$", boot, re.M)
+    require(line, "Player hash mismatch or missing manifest")
+    manifest = json.loads(line[1])
+    require(manifest["size"] == len(wasm) and manifest["unpacked"] == len(module)
+            and manifest["digest"] == sri(wasm) and manifest["raw"] == sri(module), "Player hash mismatch")
+    resources = web["resources"]
+    require(resources and "installRelease(" + json.dumps(resources, separators=(",", ":")) + "," in boot,
+            "Room manifest mismatch")
+    for name, digest in resources.items():
+        require(Path(name).name == name and sri((assets / name).read_bytes()) == digest, "Room asset mismatch")
+    verify_blocks(assets, "player", wasm, manifest["parts"])
+    for i, patch in enumerate(manifest["patches"]):
+        name = "update" if i == 0 else f"update-{i}"
+        path = assets / (name + ".bin")
+        require(path.is_file(), "Missing advertised patch")
+        data = path.read_bytes()
+        require(len(data) == patch["size"] and sri(data) == patch["digest"]
+                and len(gzip.decompress(data)) == patch["unpacked"], "Patch manifest mismatch")
+        verify_blocks(assets, name, data, patch["parts"])
     encoded = assets / "bluefin.wasm.br.bin"
+    require(encoded.is_file() == (manifest["encoded"] is not None), "Brotli availability mismatch")
     if encoded.exists():
         try:
             decoded = subprocess.check_output([
@@ -173,21 +265,26 @@ def verify_package(site, extra=()):
         except subprocess.CalledProcessError as exc:
             raise ValueError("Brotli player mismatch") from exc
         require(decoded == module, "Brotli player mismatch")
-        encoded_hash = base64.b64encode(hashlib.sha256(encoded.read_bytes()).digest()).decode()
-        require("sha256-" + encoded_hash in (assets / "boot.js").read_text(), "Brotli player hash mismatch")
+        require(manifest["encoded"] == dict(file=encoded.name, size=encoded.stat().st_size,
+                                            digest=sri(encoded.read_bytes())), "Brotli player hash mismatch")
         require(len(encoded.read_bytes()) < len(wasm), "Brotli player is not smaller")
         require(f"/assets/{build}/bluefin.wasm.br.bin\n  Content-Encoding: br\n"
                 in (site / "_headers").read_text(), "Missing Brotli decoding header")
     desktop = assets / "desktop.bin"
+    require(desktop.is_file() == (f'href="/assets/{build}/desktop.bin"' in index),
+            "Portable download availability mismatch")
+    launchers = []
     if desktop.exists():
         with zipfile.ZipFile(desktop) as archive:
             require(archive.read("Bluefin/SOURCE.txt").decode().strip() == "https://bluefin.mov" + source,
                     "Wrong portable source link")
             require(archive.read("Bluefin/LICENSE.txt") == (site / "LICENSE").read_bytes(),
                     "Wrong portable license")
-            player = archive.read("Bluefin/Bluefin.player")
-            for data in [wasm, credits, *((site / p).read_bytes() for p in POLICIES)]:
-                require(data in player, "Portable player differs from static release")
+            require(len(set(archive.namelist())) == len(archive.namelist()), "Duplicate portable archive entry")
+            for name in ("Bluefin.exe", "Bluefin-linux", "Bluefin-macOS"):
+                launchers.append((name, archive.read("Bluefin/" + name)))
+            verify_portable(archive.read("Bluefin/Bluefin.player"), site, source)
+    verify_id(assets, launchers)
     print(f"Verified {build}, {count} source files, {len(module)} decoded bytes and release notices")
 
 
