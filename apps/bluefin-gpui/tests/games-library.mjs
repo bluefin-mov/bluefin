@@ -76,6 +76,8 @@ try{
   await snap('saved')
   await key('Escape')
   await active(false)
+  // Navigating to the same fragment alone keeps the current document alive.
+  await page.goto('about:blank')
   await open()
   assert.equal((await save())[3],draft)
   assert.deepEqual((await save())[4],[draft])
@@ -92,13 +94,26 @@ try{
   await exit()
   await key('ArrowRight',2)
   await snap('systems')
-  // Original iNES cartridge. Repeatedly write a color to the backdrop.
+  // Original iNES cartridge. Wait for the PPU, then set a blue backdrop.
   const data=Buffer.alloc(16+16384+8192)
   data.set([0x4e,0x45,0x53,26,1,1])
-  data.set([0xa9,0x3f,0x8d,6,0x20,0xa9,0,0x8d,6,0x20,0xa9,0x21,0x8d,7,0x20,0x4c,15,0x80],16)
+  data.set([
+    0x2c,2,0x20,0x10,0xfb,0x2c,2,0x20,0x10,0xfb,
+    0xa9,0x3f,0x8d,6,0x20,0xa9,0,0x8d,6,0x20,0xa9,0x21,0x8d,7,0x20,
+    0xa9,0,0x8d,6,0x20,0x8d,6,0x20,0x4c,0x21,0x80
+  ],16)
   data.set([0,128],16+16384-4)
   await upload('nes',data)
   await snap('homebrew')
+  // Check the cartridge output, not just the host controls around it.
+  const pixel=await page.screenshot({clip:{x:195,y:422,width:1,height:1}})
+  const rgb=await page.evaluate(async png=>{
+    const bitmap=await createImageBitmap(new Blob([Uint8Array.from(png)],{type:'image/png'}))
+    const ctx=document.createElement('canvas').getContext('2d')
+    ctx.drawImage(bitmap,0,0)
+    return [...ctx.getImageData(0,0,1,1).data].slice(0,3)
+  },[...pixel])
+  assert(rgb[2]>160 && rgb[2]>rgb[0]+70,'NES cartridge failed to draw its blue backdrop: '+rgb)
   await exit()
   assert(!JSON.stringify(await ctx.storageState()).includes('private-fixture'))
   assert.deepEqual(unexpected,[])
