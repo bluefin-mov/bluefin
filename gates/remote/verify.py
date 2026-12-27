@@ -22,15 +22,27 @@ REVIEW = HERE / "gateway.in"
 POLICY = APP / "remote/permissions.rs"
 HARNESS = HERE / "permissions.in"
 LIFETIME = HERE / "lifetime.in"
+TRANSITIONS = HERE / "transitions.in"
 FILES = (
-    HERE / "verify.py", HARNESS, LIFETIME, PLAYBACK / "verify.py", PLAYBACK / "tools.sha256",
+    HERE / "verify.py", HARNESS, LIFETIME, TRANSITIONS, PLAYBACK / "verify.py", PLAYBACK / "tools.sha256",
     GATEWAY, REVIEW, APP / "remote.rs", POLICY, APP / "remote/mux.rs", APP / "mpv.rs",
 )
-COVERS = dict(fresh_renderer_flag=3, gateway_failed_review=3, gateway_one_shot=3,
+COVERS = dict(**{"permissions::induction::permission_state_inductive":4,"permissions::induction::retained_action_inductive":6,"permissions::induction::queue_from_inductive_state":4}, fresh_renderer_flag=3, gateway_failed_review=3, gateway_one_shot=3,
               gateway_replacement=4, picture_requires_live_video=4, supported_gestures_only=5,
               terminal_revocation_and_isolation=2, write_bound_to_original_frame=4)
+COVERS = dict(sorted(COVERS.items()))
 # Each change must fail its specific assertion. A compiler error cannot pass.
 FAULTS = (
+    ("permissions::induction::permission_state_inductive", "permissions.rs", "self.video = Some(now);", "self.video = Some(0);",
+     "video cannot mutate display or session"),
+    ("permissions::induction::queue_from_inductive_state", "permissions.rs", "session: self.session,", "session: 0,",
+     "admitted action retains its session and issue time"),
+    ("permissions::induction::queue_from_inductive_state", "permissions.rs", "frame.until.min(now.checked_add(INPUT_NS)?)", "now.checked_add(INPUT_NS)?",
+     "admitted action witnesses its original display deadline"),
+    ("permissions::induction::retained_action_inductive", "permissions.rs", "self.open && queued.session", "true && queued.session",
+     "retained action uses its original owner and deadlines"),
+    ("permissions::induction::retained_action_inductive", "permissions.rs", "queued.at <= now", "true",
+     "retained action uses its original owner and deadlines"),
     ("gateway_one_shot", "lib.rs", "desktop.link.origin().ascii_serialization() == approved", "true",
      "origin and ticket must both match"),
     ("gateway_one_shot", "lib.rs", "self.pending.take()?",
@@ -149,7 +161,7 @@ def run(out, archive=None):
 
         k = root / "kani"
         k.mkdir()
-        (k / "permissions.rs").write_bytes(inputs[POLICY])
+        (k / "permissions.rs").write_bytes(inputs[POLICY] + b"\n" + inputs[TRANSITIONS])
         (k / "lib.rs").write_text(harness)
         kani = [tools["kani-driver"], "lib.rs", "--solver", "cadical"]
         prove(k, kani, dict(kind="kani", harnesses=COVERS))

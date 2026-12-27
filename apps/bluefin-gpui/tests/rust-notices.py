@@ -15,7 +15,7 @@ EXPECTED = {
     "hexf-parse v0.2.1": ("CC0-1.0", "CC0-1.0"),
     "inplace-vec-builder v0.1.1": ("MIT OR Apache-2.0", "Apache-2.0"),
     "pharos v0.5.3": ("Unlicense", "Unlicense"),
-    "seahash v4.1.0": ("MIT", "MIT template only"),
+    "seahash v4.1.0": ("MIT", "MIT upstream text from immediate successor"),
 }
 
 
@@ -40,11 +40,18 @@ class RustNotices(unittest.TestCase):
                 line, = [k for k in package if "Cargo.toml.orig (declaration only)" in k]
                 self.assertRegex(line, r"https://\S+ @ [0-9a-f]{40}$")
                 self.assertEqual(package[line], f'license = "{declaration}"'.encode())
-                url, digest = notices["STANDARD"][kind.split()[0]]
-                text = package[f"{label} | supplemental standard text ({kind}) | {url}"]
+                if label == "seahash v4.1.0":
+                    url, digest = notices["SEAHASH_LICENSE"]
+                    text = package[f"{label} | upstream LICENSE added immediately after release | {url}"]
+                    self.assertNotIn(b"<copyright holders>", text)
+                    self.assertNotIn(b"Copyright", text)
+                    self.assertEqual(len(package), 2)
+                else:
+                    url, digest = notices["STANDARD"][kind.split()[0]]
+                    text = package[f"{label} | supplemental standard text ({kind}) | {url}"]
                 self.assertEqual(notices["sha"](text), digest)
                 self.assertEqual(bodies.count(text), 1)
-                if declaration == "MIT":
+                if label == "genawaiter v0.99.1":
                     self.assertIn(b"Copyright (c) <year> <copyright holders>", text)
                     self.assertEqual(len(package), 2)
                 if declaration == "Unlicense":
@@ -84,6 +91,21 @@ class RustNotices(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Wrong upstream"):
                 read(url, digest, cache, True)
         self.assertEqual(cache, {})
+
+    def test_seahash_notice_is_bound_to_the_release_and_upstream_bytes(self):
+        label = "seahash v4.1.0"
+        license_id, pin = notices["GAPS"][label]
+        files = dict(notices["registry_files"]("seahash-4.1.0", pin))
+        import json
+        files[".cargo_vcs_info.json"] = json.dumps({"git": {"sha1": "0" * 40}}).encode()
+        with patch.dict(collect.__globals__, registry_files=lambda *_: files):
+            with self.assertRaisesRegex(ValueError, "SeaHash release revision"):
+                list(collect(label, license_id, pin, {}, False))
+        read = notices["pinned_text"]
+        url, digest = notices["SEAHASH_LICENSE"]
+        with patch.dict(read.__globals__, urlopen=self.fail):
+            with self.assertRaisesRegex(ValueError, "Wrong upstream"):
+                read(url, digest, {digest: b"Changed license"}, False)
 
 
 if __name__ == "__main__":

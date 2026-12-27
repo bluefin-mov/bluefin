@@ -24,8 +24,20 @@ FILES = (HERE / "verify.py", HARNESS, PLAYBACK / "verify.py", PLAYBACK / "tools.
          TRAITS, MANAGER, STOP)
 COVERS = dict(delayed_cleanup_requires_owner=3, idle_sweep_rechecks_activity=4,
               retry_preserves_cleanup=4, startup_preserves_ownership=6,
-              stop_requires_current_registration=3)
+              stop_requires_current_registration=3, stop_commitment_is_inductive=7,
+              replacement_isolates_stop_and_deletion=3)
+COVERS = dict(sorted(COVERS.items()))
 FAULTS = (
+    ("stop_commitment_is_inductive", "registered != selected", "false",
+     "induction admits only a current eligible stop"),
+    ("stop_commitment_is_inductive", "Some(original)", "Some(Cleanup { delete_files: true, close_live_stream: true })",
+     "induction preserves the first cleanup commitment"),
+    ("stop_commitment_is_inductive", "=> StartupDisposition::FinishStop,", "=> StartupDisposition::Restore,",
+     "induction keeps committed cleanup after an unpublished handoff"),
+    ("replacement_isolates_stop_and_deletion", "pending == Some(owner)", "pending.is_some()",
+     "replacement rejects the former deletion owner"),
+    ("replacement_isolates_stop_and_deletion", "registered != selected", "false",
+     "replacement rejects the former stop owner"),
     ("startup_preserves_ownership", "=> StartupDisposition::Restore,", "=> StartupDisposition::Remove,",
      "restore only an unclaimed prior owner"),
     ("startup_preserves_ownership", "=> StartupDisposition::FinishStop,", "=> StartupDisposition::Keep,",

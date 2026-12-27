@@ -48,6 +48,18 @@ GAPS = {
         "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"),
 }
 
+# Upstream added only LICENSE in the immediate child of the published revision.
+# Preserve its exact text, including the absence of a copyright line. Never
+# replace this with an attribution inferred from Cargo authors or distributors.
+SEAHASH_RELEASE = "94b632aeac099031c373599313d5b5f0acbbaec0"
+SEAHASH_LICENSE_REV = "3088c5c912b70b586d27bf553fbe964e025a2c89"
+SEAHASH_LICENSE = (
+    "https://gitlab.redox-os.org/redox-os/seahash/-/raw/"
+    f"{SEAHASH_LICENSE_REV}/LICENSE",
+    "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+)
+SEAHASH_KIND = "MIT upstream text from immediate successor"
+
 # Supply the Apache option for these dual declarations. Cargo's historical
 # slash convention is documented at https://doc.rust-lang.org/style-guide/cargo.html
 OPTIONS = {"MIT OR Apache-2.0": "Apache-2.0", "MIT/Apache-2.0": "Apache-2.0"}
@@ -250,6 +262,11 @@ def collect(label, license_id, pin, cached, fetch):
             raise ValueError(f"Review license declaration for {label}")
         repo = meta["repository"]
         yield f"Cargo.toml.orig (declaration only) | {repo} @ {revision}", line[0]
+        if name == "seahash":
+            if revision != SEAHASH_RELEASE:
+                raise ValueError("Review SeaHash release revision")
+            url, digest = SEAHASH_LICENSE
+            yield f"upstream LICENSE added immediately after release | {url}", pinned_text(url, digest, cached, fetch)
         if name == "pharos":
             _, heading, link = files.get("README.md", b"").rpartition(b"## License\n")
             if not heading or link != b"\n[Unlicence](https://unlicense.org/)\n":
@@ -300,9 +317,11 @@ def generate(previous, fetch=False):
             raise ValueError(f"Check inventory against Cargo.lock for {label}")
         if label in GAPS:
             standard = OPTIONS.get(license_id, license_id)
-            kind = "MIT template only" if standard == "MIT" else standard
+            kind = (SEAHASH_KIND if label == "seahash v4.1.0" else
+                    "MIT template only" if standard == "MIT" else standard)
             gaps.append(f"{label} | {license_id} | {kind}")
-            standards.append((label, standard, kind))
+            if label != "seahash v4.1.0":
+                standards.append((label, standard, kind))
         for origin, data in collect(label, license_id, pin, cached, fetch):
             if not data.strip() or b"\0" in data or SEPARATOR in data:
                 raise ValueError(f"Invalid notice in {label}")
@@ -330,7 +349,9 @@ def generate(previous, fetch=False):
             "the cited publishers. They do not supply missing package-specific notices.",
             "For dual declarations the supplement covers the Apache-2.0 option.",
             "The MIT template retains its placeholders. No package copyright notice",
-            "was recovered for the MIT-only entries.",
+            "was recovered for genawaiter. SeaHash's cited upstream LICENSE was added",
+            "in the immediate successor commit and has no copyright line. Its text",
+            "is preserved exactly. The released archive itself still lacks this file.",
             "", "Package | declared license | supplemental standard text", *gaps,
         ]
     report = bytearray(("\n".join(lines) + "\n").encode())

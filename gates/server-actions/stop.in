@@ -155,3 +155,87 @@ fn delayed_cleanup_requires_owner() {
     kani::cover!(!present && !allowed);
     kani::cover!(present && !current && !allowed);
 }
+
+// Induction over one registration's lifetime. The base state has no committed
+// cleanup. Every stopping state carries the first committed effects. The caller
+// performs this assignment under its jobs lock before awaiting the lifecycle.
+#[kani::proof]
+fn stop_commitment_is_inductive() {
+    let initial = JobPhase::Active;
+    assert!(matches!(initial, JobPhase::Active));
+    let registration = TranscodeRegistration::default();
+    let committed = kani::any::<bool>().then(|| Cleanup {
+        delete_files: kani::any(),
+        close_live_stream: kani::any(),
+    });
+    let mut phase = match committed {
+        Some(effects) => JobPhase::Stopping(effects),
+        None => JobPhase::Active,
+    };
+    let same: bool = kani::any();
+    let selected = if same {
+        registration.clone()
+    } else {
+        TranscodeRegistration::default()
+    };
+    let explicit: bool = kani::any();
+    let requested = Cleanup { delete_files: kani::any(), close_live_stream: kani::any() };
+    let request = if explicit { StopRequest::explicit(requested.delete_files, requested.close_live_stream) }
+        else { StopRequest::Reap };
+    let (readers, elapsed, timeout) = kani::any::<(i32, i64, i64)>();
+    let should_commit = same && (committed.is_some() || explicit || readers == 0 && elapsed > timeout);
+    let accepted = phase.cleanup_for(&registration, &selected, request, readers, elapsed, timeout);
+    assert!(accepted.is_some() == should_commit, "induction admits only a current eligible stop");
+    let expected = if should_commit {
+        committed.or(Some(if explicit { requested } else {
+            Cleanup { delete_files: true, close_live_stream: true }
+        }))
+    } else { committed };
+    if let Some(effects) = accepted {
+        phase = JobPhase::Stopping(effects);
+    }
+    let actual = match phase { JobPhase::Active => None, JobPhase::Stopping(effects) => Some(effects) };
+    assert!(actual == expected, "induction preserves the first cleanup commitment");
+    if let Some(first) = committed {
+        assert!(actual == Some(first), "induction preserves the first cleanup commitment");
+    }
+    // A failed or canceled startup cannot undo that commitment. This also
+    // checks arbitrary publication/failure flags after every permitted stop.
+    let (published, previous, failed) = kani::any::<(bool, bool, bool)>();
+    let disposition = phase.after_start(published, previous, failed);
+    if actual.is_some() && !published {
+        assert!(disposition == stop::StartupDisposition::FinishStop,
+                "induction keeps committed cleanup after an unpublished handoff");
+    }
+    if published {
+        assert!(disposition == stop::StartupDisposition::Keep);
+    }
+    kani::cover!(committed.is_none() && explicit && accepted.is_some());
+    kani::cover!(committed.is_none() && !explicit && accepted.is_some());
+    kani::cover!(committed.is_some() && !same && accepted.is_none());
+    kani::cover!(committed.is_some() && !explicit && accepted == committed);
+    kani::cover!(committed.is_none() && same && !explicit && readers > 0 && accepted.is_none());
+    kani::cover!(actual.is_some() && !published && previous && failed);
+    kani::cover!(actual.is_some() && published && failed);
+}
+
+// A path is reusable only under a new registration. Both the scan and retirement
+// checks must continue to reject the former registration after replacement.
+#[kani::proof]
+fn replacement_isolates_stop_and_deletion() {
+    let old = TranscodeRegistration::default();
+    let replacement = TranscodeRegistration::default();
+    let old_effects = Cleanup { delete_files: kani::any(), close_live_stream: kani::any() };
+    let present: bool = kani::any();
+    let pending = present.then_some(&replacement);
+    assert!(!stop::owns_deletion(pending, &old), "replacement rejects the former deletion owner");
+    assert!(stop::owns_deletion(pending, &replacement) == present);
+    let stopping: bool = kani::any();
+    let replacement_phase = if stopping { JobPhase::Stopping(old_effects) } else { JobPhase::Active };
+    let request = if kani::any() { StopRequest::Reap } else { StopRequest::explicit(kani::any(), kani::any()) };
+    assert!(replacement_phase.cleanup_for(&replacement, &old, request, kani::any(), kani::any(), kani::any()).is_none(),
+            "replacement rejects the former stop owner");
+    kani::cover!(present && stopping);
+    kani::cover!(!present && stopping);
+    kani::cover!(present && !stopping);
+}

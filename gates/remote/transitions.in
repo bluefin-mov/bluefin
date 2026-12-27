@@ -1,0 +1,151 @@
+// This proof-only child module can inspect private production state without
+// making queued actions constructible or cloneable in the application.
+#[cfg(kani)]
+mod induction {
+    use super::*;
+
+    fn invariant(s: &Permissions) -> bool {
+        (!s.open || s.session != 0)
+            && (s.open || (s.video.is_none() && s.displayed.is_none()))
+            && s.displayed.as_ref().is_none_or(|f| {
+                f.at < f.until && f.until >= FRAME_NS && f.until - FRAME_NS <= f.at
+                    && s.video.is_some_and(|v| f.until - FRAME_NS <= v)
+            })
+    }
+
+    fn arbitrary_state() -> Permissions {
+        let (session, open, video): (u64, bool, Option<u64>) = kani::any();
+        let displayed = if kani::any() {
+            Some(Displayed { at: kani::any(), until: kani::any() })
+        } else { None };
+        let state = Permissions { session, open, video, displayed };
+        kani::assume(invariant(&state));
+        state
+    }
+
+    fn image(s: &Permissions) -> (u64, bool, Option<u64>, Option<(u64, u64)>) {
+        (s.session, s.open, s.video, s.displayed.as_ref().map(|f| (f.at, f.until)))
+    }
+
+    fn step(s: &mut Permissions, op: u8, now: u64) {
+        let before = image(s);
+        match op {
+            0 => {
+                s.revoke();
+                assert!(image(s) == (before.0, false, None, None), "revocation clears every owned picture");
+            }
+            1 => {
+                let expected = before.1 && before.2.is_none_or(|v| now >= v);
+                let accepted = s.video(now);
+                assert!(accepted == expected, "video transition follows monotonic ownership");
+                assert!(image(s) == (before.0, before.1,
+                    if expected { Some(now) } else { before.2 }, before.3),
+                    "video cannot mutate display or session");
+            }
+            2 => {
+                let (w, h, bytes): (usize, usize, usize) = kani::any();
+                let end = before.2.map(|v| v as u128 + FRAME_NS as u128);
+                let expected = before.1 && w == 1280 && h == 720 && bytes == 3_686_400
+                    && before.3.is_none_or(|f| now >= f.0)
+                    && before.2.is_some_and(|v| now >= v)
+                    && end.is_some_and(|e| e <= u64::MAX as u128 && (now as u128) < e);
+                let accepted = s.present(now, [w, h], bytes).is_some();
+                assert!(accepted == expected, "presentation transition preserves prior display on denial");
+                let displayed = if expected { Some((now, end.unwrap() as u64)) } else { before.3 };
+                assert!(image(s) == (before.0, before.1, before.2, displayed),
+                    "presentation changes only the accepted picture");
+            }
+            _ => {}
+        }
+        assert!(invariant(s), "every transition preserves the permission invariant");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn permission_state_inductive() {
+        let id: u64 = kani::any();
+        let new = Permissions::new(id);
+        assert!(invariant(&new) && image(&new) == (id, id != 0, None, None),
+            "new session establishes the permission invariant");
+        let mut state = arbitrary_state();
+        let (op, now): (u8, u64) = kani::any();
+        kani::assume(op <= 2);
+        let old = image(&state);
+        step(&mut state, op, now);
+        kani::cover!(op == 0 && old.1 && old.3.is_some());
+        kani::cover!(op == 1 && old.2.is_some_and(|v| now < v));
+        kani::cover!(op == 2 && image(&state).3 != old.3);
+        kani::cover!(op == 2 && !old.1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn retained_action_inductive() {
+        let mut state = arbitrary_state();
+        // An independently witnessed original accepted picture. Its deadline
+        // stays attached to this action as the current picture changes.
+        let (source, frame_at, at, session): (u64, u64, u64, u64) = kani::any();
+        let end = source as u128 + FRAME_NS as u128;
+        let tap_end = at as u128 + INPUT_NS as u128;
+        kani::assume(session != 0 && end <= u64::MAX as u128
+            && tap_end <= u64::MAX as u128 && source <= frame_at
+            && frame_at <= at && (at as u128) < end);
+        let original_until = end.min(tap_end) as u64;
+        let queued = Queued { session, at, until: original_until,
+            gesture: Gesture::Key { vk: 13, modifiers: 0 } };
+        let (op, now, flush_at): (u8, u64, u64) = kani::any();
+        kani::assume(op <= 3);
+        let before = image(&state);
+        step(&mut state, op, now);
+        let accepted = state.open && state.session == session && at <= now
+            && (now as u128) < end && (now as u128) < tap_end;
+        let permit = state.write(queued, now);
+        assert!(permit.is_some() == accepted, "retained action uses its original owner and deadlines");
+        if let Some(permit) = permit {
+            assert!(permit.deadline() == original_until,
+                "state transitions cannot renew a retained action");
+            assert!(matches!(permit.gesture(), Gesture::Key { vk: 13, modifiers: 0 }));
+            let flush_op: u8 = kani::any();
+            kani::assume(flush_op <= 3);
+            step(&mut state, flush_op, flush_at);
+            let expected = state.open && state.session == session && at <= flush_at
+                && (flush_at as u128) < end && (flush_at as u128) < tap_end;
+            assert!(state.may_flush(&permit, flush_at) == expected,
+                "resumed write rechecks retained owner and both deadlines");
+            kani::cover!(flush_op == 0 && !state.may_flush(&permit, flush_at));
+            kani::cover!(flush_op == 1 && state.may_flush(&permit, flush_at));
+        }
+        kani::cover!(op == 2 && accepted && image(&state).3 != before.3);
+        kani::cover!(!accepted && state.session != session);
+        kani::cover!(!accepted && now as u128 == end && end < tap_end);
+        kani::cover!(!accepted && now as u128 == tap_end && tap_end < end);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn queue_from_inductive_state() {
+        let state = arbitrary_state();
+        let before = image(&state);
+        let now: u64 = kani::any();
+        let accepted = before.1 && before.3.is_some_and(|(at, until)| {
+            at <= now && now < until && now as u128 + INPUT_NS as u128 <= u64::MAX as u128
+        });
+        let queued = state.queue(Gesture::Key { vk: 13, modifiers: 0 }, now);
+        assert!(queued.is_some() == accepted, "arbitrary display grants only bounded current input");
+        assert!(image(&state) == before, "queue admission preserves permission state");
+        if let Some(q) = queued {
+            assert!(q.session == state.session && q.at == now,
+                "admitted action retains its session and issue time");
+            let f = state.displayed.as_ref().unwrap();
+            let expected = (f.until as u128).min(now as u128 + INPUT_NS as u128);
+            assert!(q.until as u128 == expected && f.at <= q.at && q.at < q.until,
+                "admitted action witnesses its original display deadline");
+            assert!(matches!(q.gesture, Gesture::Key { vk: 13, modifiers: 0 }));
+        }
+        kani::cover!(accepted && (before.3.unwrap().1 as u128) < now as u128 + INPUT_NS as u128);
+        kani::cover!(accepted && (before.3.unwrap().1 as u128) > now as u128 + INPUT_NS as u128);
+        kani::cover!(!accepted && !before.1);
+        kani::cover!(!accepted && before.3.is_some_and(|f| now == f.1));
+    }
+
+}
