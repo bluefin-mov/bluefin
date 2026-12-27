@@ -13,7 +13,7 @@ import uuid
 
 
 class WirelessInstallTests(unittest.TestCase):
-    def install(self, pairing="paired", platform="iOS", error=None):
+    def install(self, pairing="paired", platform="iOS", error=None, watch=None):
         target = str(uuid.uuid4())
         device = dict(identifier=target,
                       hardwareProperties=dict(reality="physical", platform=platform),
@@ -23,6 +23,10 @@ class WirelessInstallTests(unittest.TestCase):
             app = Path(tmp).resolve()
             (app / "Info.plist").write_bytes(plistlib.dumps(dict(
                 CFBundleSupportedPlatforms=["iPhoneOS"], CFBundleIdentifier="fixture", CFBundleVersion="1")))
+            if watch is not None:
+                bundle = app / "Watch" / "Fixture.app"
+                bundle.mkdir(parents=True)
+                (bundle / "Info.plist").write_bytes(plistlib.dumps(watch))
             tool = app / "devicectl"
             tool.touch()
             self.installs = []
@@ -50,6 +54,14 @@ class WirelessInstallTests(unittest.TestCase):
     def test_installs_without_a_lock_state_query(self):
         self.install()
         self.assertEqual(len(self.installs), 1)
+
+    def test_watch_must_point_to_this_phone_app_before_transfer(self):
+        self.install(watch={"WKCompanionAppBundleIdentifier": "fixture"})
+        self.assertEqual(len(self.installs), 1)
+        for watch in [{}, {"WKCompanionAppBundleIdentifier": "other"}]:
+            with self.subTest(watch=watch), self.assertRaisesRegex(SystemExit, "WKCompanionAppBundleIdentifier"):
+                self.install(watch=watch)
+            self.assertFalse(self.installs)
 
     def test_rejected_transfer_is_reported_once(self):
         with self.assertRaises(subprocess.CalledProcessError):

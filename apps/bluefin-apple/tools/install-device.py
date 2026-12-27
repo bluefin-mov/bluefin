@@ -72,6 +72,12 @@ def main():
     app = args.app.resolve(strict=True)
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
     info = plistlib.loads((app / "Info.plist").read_bytes())
+    # A valid signature on each target does not guarantee that the Watch app
+    # refers to this installation's iPhone bundle after private provisioning.
+    for watch in (app / "Watch").glob("*.app"):
+        companion = plistlib.loads((watch / "Info.plist").read_bytes()).get("WKCompanionAppBundleIdentifier")
+        if companion != info["CFBundleIdentifier"]:
+            raise SystemExit("Rebuild the Watch app with WKCompanionAppBundleIdentifier set to the iPhone app's bundle ID.")
     tool = subprocess.check_output(["/usr/bin/xcrun", "--find", "devicectl"], text=True).strip()
     # Some Xcode releases install a zsh shim that can hang while loading the
     # login's shell customizations, before devicectl's own timeout starts.
