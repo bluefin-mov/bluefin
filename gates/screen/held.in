@@ -1,0 +1,55 @@
+#[cfg(kani)]
+mod proof {
+    use super::*;
+    #[kani::proof]
+    #[kani::unwind(33)]
+    fn control_held_transition_is_exact() {
+        let keys: [u64; 4] = kani::any();
+        let buttons: u8 = kani::any();
+        let mut held = Held { keys, buttons };
+        let (usage, button, operation): (u8, u8, u8) = kani::any();
+        let down: bool = kani::any();
+        kani::assume(operation <= 2);
+        let old_key = keys[usize::from(usage / 64)] & (1u64 << (usage % 64)) != 0;
+        let old_button = button < 3 && buttons & (1u8 << (button % 8)) != 0;
+        let action = match operation { 0 => Action::Key(usage,down), 1 => Action::Button(button,down), _ => Action::Release };
+        let accepted = held.apply(&action);
+        let expected = match operation { 0 => old_key != down, 1 => button < 3 && old_button != down, _ => true };
+        assert!(accepted == expected, "only changed owned key or button edges are admitted");
+        for index in 0..4 {
+            let expected_keys = if operation == 2 { 0 } else if operation == 0 && accepted && index == usize::from(usage / 64) {
+                keys[index] ^ (1u64 << (usage % 64))
+            } else { keys[index] };
+            assert!(held.keys[index] == expected_keys, "held transition preserves every unrelated key");
+        }
+        let expected_buttons = if operation == 2 { 0 } else if operation == 1 && accepted { buttons ^ (1u8 << button) } else { buttons };
+        assert!(held.buttons == expected_buttons, "held transition preserves unrelated buttons and releases all");
+        assert!(held.key(usage) == (held.keys[usize::from(usage / 64)] & (1u64 << (usage % 64)) != 0));
+        assert!(held.button(button) == (button < 3 && held.buttons & (1u8 << (button % 8)) != 0));
+        kani::cover!(operation == 0 && down && accepted);
+        kani::cover!(operation == 0 && !down && accepted);
+        kani::cover!(operation == 0 && !accepted);
+        kani::cover!(operation == 1 && down && accepted);
+        kani::cover!(operation == 1 && !down && accepted);
+        kani::cover!(operation == 1 && button > 2 && !accepted);
+        kani::cover!(operation == 2 && keys != [0;4] && buttons != 0);
+    }
+    #[kani::proof]
+    fn control_release_and_non_edges() {
+        let mut held = Held { keys:kani::any(), buttons:kani::any() };
+        let before = (held.keys,held.buttons);
+        let pick: u8 = kani::any();
+        let action = match pick % 3 { 0 => Action::Pulse, 1 => Action::Motion(kani::any(),kani::any()), _ => Action::Wheel(kani::any()) };
+        assert!(held.apply(&action));
+        assert!((held.keys,held.buttons) == before, "non-edge events cannot manufacture held input");
+        assert!(held.apply(&Action::Release));
+        assert!(held.keys == [0;4] && held.buttons == 0, "release retires every owned input");
+        assert!(held.apply(&Action::Release));
+        assert!(held.keys == [0;4] && held.buttons == 0, "repeated release remains empty");
+        let empty = Held::default();
+        assert!(empty.keys == [0;4] && empty.buttons == 0, "a new session owns no held input");
+        kani::cover!(pick % 3 == 0);
+        kani::cover!(pick % 3 == 1);
+        kani::cover!(pick % 3 == 2);
+    }
+}

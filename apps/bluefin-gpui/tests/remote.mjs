@@ -8,12 +8,13 @@ import { resolve } from 'node:path'
 const engine = process.argv[2] || 'chromium'
 const browser = await createRequire(import.meta.url)('playwright')[engine].launch()
 const module = readFileSync(process.argv[3] ? resolve(process.argv[3]) : new URL('../remote.js', import.meta.url))
-const origin = 'https://bluefin.home.example.org'
+const testOrigin = 'https://bluefin.home.example.org'
 const desk = 'https://desk.home.example.org'
 const stream = desk + '/stream.html?hostId=3000000001&appId=42'
 const errors = [], requests = []
 
-async function fixture() {
+async function fixture(native = false) {
+  const origin = native ? 'https://bluefin.mov' : testOrigin
   const page = await browser.newPage({ reducedMotion: 'reduce', viewport: {width:390, height:760} })
   page.setDefaultTimeout(6000)
   page.on('pageerror', e => errors.push(e.message))
@@ -40,7 +41,7 @@ async function fixture() {
       return openRemote(mode === 'gateway' ? null : event => {
         window.eventLink = event
         window.wakes = 0
-        window.readyLink = () => event('ready', '', () => { window.wakes++ })
+        window.readyLink = () => event('ready', '', () => { window.wakes++ }, () => !window.retired)
         calls.push(mode)
         return () => { window.stopped++ }
       }, hosted, review, mode, 'Bluefin a1b2c3d4')
@@ -52,7 +53,7 @@ async function fixture() {
       }
     }
     window.picks = 0
-    Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: async options => {
+    Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { configurable:true, value: async options => {
       window.picks++
       window.options = options
       if (window.deny) throw new DOMException('Denied', 'NotAllowedError')
@@ -120,7 +121,7 @@ try {
   const viewer = await fixture()
   for (const [hosted, url] of [
     [false, stream], [true, stream + '&token=test'], [true, stream + '#x'],
-    [true, stream.replace(desk, origin)], [true, stream.replace('https:', 'http:')],
+    [true, stream.replace(desk, testOrigin)], [true, stream.replace('https:', 'http:')],
     [true, stream.replace('desk.', 'login@desk.')], [true, stream.replace('example.org', 'other.org')],
     [true, stream.replace('42', '4294967296')], [true, stream.replace('stream.html', 'login.html')],
   ]) {
@@ -292,6 +293,88 @@ try {
     const recovery = await viewer.locator("#bf-remote [role=status]").textContent()
     assert.match(recovery, /select the linked device again in Remote/)
     assert.doesNotMatch(recovery, /code|invitation/i)
+  }
+  if (engine === 'chromium') {
+    async function host(surface = 'monitor') {
+      const page = await fixture(true)
+      await page.evaluate(surface => {
+        const original = navigator.mediaDevices.getDisplayMedia
+        Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value:async options => {
+          const stream = await original(options)
+          const track = stream.getVideoTracks()[0]
+          track.getSettings = () => ({displaySurface:surface})
+          return stream
+        }})
+        window.framesSent = []
+        window.launched = window.disconnected = 0
+        window.chrome ??= {}
+        Object.defineProperty(window.chrome, 'runtime', {value:{
+          sendMessage:async () => true,
+          connect:() => {
+            launched++
+            return {
+              onMessage:{addListener:fn => { window.approve = () => fn('approved') }},
+              onDisconnect:{addListener:fn => { window.refuse = fn }},
+              postMessage:frame => framesSent.push(frame),
+              disconnect:() => { disconnected++ }
+            }
+          }
+        }})
+      },surface)
+      await pair(page)
+      await page.getByLabel('Allow keyboard and mouse').check()
+      await click(page, 'Choose a screen')
+      return page
+    }
+    const tab = await host('browser')
+    await tab.getByText(/requires your entire single display/).waitFor()
+    assert.deepEqual(await tab.evaluate(() => [launched, surface.active]),[0,false])
+    await tab.close()
+    const refusal = await host()
+    await refusal.evaluate(() => refuse())
+    assert.deepEqual(await refusal.evaluate(() => [launched, stopped, surface.active, framesSent]),[1,1,false,[]])
+    await refusal.close()
+    const late = await host()
+    await late.evaluate(() => { window.dispatchEvent(new Event('bluefin-lock')); approve() })
+    assert.deepEqual(await late.evaluate(() => [stopped, disconnected, surface.active, framesSent]),[1,1,false,[]])
+    await late.close()
+
+    const desktop = await host(), controller = await fixture()
+    await controller.evaluate(() => { openPanel(); readyLink() })
+    await desktop.evaluate(() => approve())
+    await exchange(desktop,controller)
+    await exchange(controller,desktop)
+    await click(controller,'Take control')
+    const video = controller.locator('video')
+    await video.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyD'})))
+    const rect = await video.boundingBox()
+    const x = rect.x + rect.width/2, y = rect.y + rect.height/2
+    await controller.mouse.click(x,rect.y+1)
+    await controller.mouse.click(x,y)
+    await controller.mouse.wheel(0,100)
+    await controller.keyboard.down('Shift')
+    await controller.keyboard.press('a')
+    await controller.keyboard.press('Escape')
+    await desktop.waitForFunction(() => framesSent.some(f => f[0] === 1))
+    const frames = await desktop.evaluate(() => framesSent.filter(f => f[0]))
+    const move = frames.find(f=>f[0]===4)
+    assert(Math.abs(move[1]*256+move[2]-32768)<512)
+    assert(Math.abs(move[3]*256+move[4]-32768)<512)
+    assert.deepEqual(frames.filter(f=>f[0]!==4),[[3,0,1],[3,0,0],[5,9],[2,225,1],[2,4,1],[2,4,0],[1]])
+    await controller.keyboard.up('Shift')
+    await click(controller,'Take control')
+    await controller.keyboard.down('b')
+    await video.evaluate(el => el.blur())
+    await desktop.waitForFunction(() => framesSent.filter(f => f[0]===1).length === 2)
+    await controller.keyboard.up('b')
+    await click(controller,'Take control')
+    await controller.evaluate(() => { window.retired = true })
+    await controller.keyboard.press('c')
+    await controller.getByText(/Desktop control ended/).waitFor()
+    await desktop.waitForFunction(() => disconnected === 1)
+    assert.deepEqual(await desktop.evaluate(() => [stopped,surface.active,framesSent.some(f=>f[0]===2 && f[1]===6)]),[1,false,false])
+    await controller.close()
+    await desktop.close()
   }
   const expired = await fixture()
   assert(await expired.evaluate(() => openPanel()))

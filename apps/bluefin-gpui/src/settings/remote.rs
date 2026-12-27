@@ -1,6 +1,8 @@
 //! Keep browser permissions, SDP and video in the browser. Connect routes to
 //! the selected pin. The personal passkey authenticates this channel before SDP.
 mod gateway;
+#[path = "../../desktop/host/src/protocol.rs"]
+mod protocol;
 
 use bluefin_universal::{
     connect::{RemoteTarget, ScreenRoute},
@@ -103,6 +105,7 @@ fn start(route: ScreenRoute, callback: Function) -> JsValue {
     wasm_bindgen_futures::spawn_local(async move {
         let event =
             |name: &str, data: &str| callback.call2(&JsValue::NULL, &name.into(), &data.into());
+        let route = std::rc::Rc::new(route);
         let mut meeting = None;
         let task = async {
             let Some(link) = route.open().await else {
@@ -124,8 +127,23 @@ fn start(route: ScreenRoute, callback: Function) -> JsValue {
             let wake = std::sync::Arc::new(tokio::sync::Notify::new());
             let notify = wake.clone();
             let ready = Closure::<dyn Fn()>::new(move || notify.notify_one());
+            // Input is a child of this authenticated meeting. A queued
+            // browser event cannot keep a route alive or use a retired pin.
+            // Use the same wire types and edge rules as the OS adapter.
+            let weak = std::rc::Rc::downgrade(&route);
+            let mut held = protocol::Held::default();
+            let permit = Closure::<dyn FnMut(Vec<u8>) -> bool>::new(move |bytes: Vec<u8>| {
+                weak.upgrade().is_some_and(|route| route.current())
+                    && protocol::decode(&bytes).is_some_and(|action| held.apply(&action))
+            });
             if callback
-                .call3(&JsValue::NULL, &"ready".into(), &"".into(), ready.as_ref())
+                .call4(
+                    &JsValue::NULL,
+                    &"ready".into(),
+                    &"".into(),
+                    ready.as_ref(),
+                    permit.as_ref(),
+                )
                 .is_err()
             {
                 return;

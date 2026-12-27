@@ -27,9 +27,25 @@ OWNER = ROOT / "apps/bluefin-universal/src/web_device_links.rs"
 UI = ROOT / "apps/bluefin-gpui/src/settings/remote.rs"
 VAULT = ROOT / "apps/bluefin-gpui/site/vault.js"
 MEDIA = ROOT / "apps/bluefin-gpui/remote.js"
-FILES = (ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
-COVERS = dict(linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+PROTOCOL = ROOT / "apps/bluefin-gpui/desktop/host/src/protocol.rs"
+CONTROL = HERE / "control.in"
+HELD = HERE / "held.in"
+HOST = PROTOCOL.with_name("main.rs")
+EXTENSION = PROTOCOL.parents[1] / "extension/host.js"
+MANIFEST = EXTENSION.with_name("manifest.json")
+PLATFORM = (PROTOCOL.with_name("platform.rs"), *(PROTOCOL.parent / "platform" / name for name in ("linux.rs", "macos.rs", "windows.rs")))
+FILES = (*PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
+COVERS = dict(control_frame_is_exact_and_bounded=10, **{"protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
 COVERS = dict(sorted(COVERS.items()))
+PROTOCOL_FAULTS = (
+    ("control_frame_is_exact_and_bounded", "[0] => Action::Pulse", "[0, ..] => Action::Pulse", "native input needs exact width kind and bounded payload"),
+    ("control_frame_is_exact_and_bounded", "4..=69 | 73..=82", "4..=70 | 73..=82", "native input needs exact width kind and bounded payload"),
+    ("control_frame_is_exact_and_bounded", "button @ 0..=2", "button @ 0..=3", "native input needs exact width kind and bounded payload"),
+    ("control_frame_is_exact_and_bounded", "(1..=7 | 9..=15)", "(1..=15)", "native input needs exact width kind and bounded payload"),
+    ("protocol::proof::control_held_transition_is_exact", "if self.key(usage) == down", "if false", "only changed owned key or button edges are admitted"),
+    ("protocol::proof::control_held_transition_is_exact", "self.keys[usize::from(usage / 64)] ^=", "self.keys[0] ^=", "held transition preserves every unrelated key"),
+    ("protocol::proof::control_release_and_non_edges", "Action::Release => *self = Self::default(),", "Action::Release => (),", "release retires every owned input"),
+)
 LINKED_FAULTS = (
     ("linked_selection_is_exact", "id == [0; 32] || certificate == [0; 32]", "false",
      "a linked selection needs nonzero identity and certificate"),
@@ -78,6 +94,59 @@ def read_inputs():
     return data
 
 
+def control_boundary(inputs, media, ui):
+    # These bind the implementation around the proved protocol. Browser and OS
+    # behavior require separate runtime checks and are not modeled by Kani.
+    for fragment in (
+        "let approved = false", "control.disabled = true", "control.type = 'checkbox'",
+        "void share(audio.checked, !control.disabled && control.checked)",
+        "if (!wholeMonitor(screen)) return finish(",
+        "if (!await allowDesktop(screen) || done || !wholeMonitor(screen) || !personalRemoteAvailable()) return controlEnded()",
+        "if (control) attachInput(peer.createDataChannel(inputLabel, { ordered: true }))",
+        "if (application) peer.ondatachannel = e => attachInput(e.channel)",
+        "peer.ondatachannel = unavailable", "!channel.ordered || channel.negotiated || channel.maxRetransmits !== null",
+        "channel.maxPacketLifeTime !== null || (sending && !approved)",
+        "runtime.connect(hostExtension, {name:inputLabel})", "value !== 'approved' || approved || done || !wholeMonitor(screen)",
+        "!data.byteLength || data.byteLength > 5", "input.bufferedAmount > 4096",
+        "native?.disconnect()", "input?.close()", "permit = undefined",
+        "screen.getSettings().displaySurface === 'monitor'", "permit(frame) === true",
+        "if (done || !linked || !personalRemoteAvailable() || !permit) return false",
+    ):
+        require(fragment in media, f"Missing explicit desktop control boundary {fragment}")
+    require(media.count("createDataChannel(") == 1, "Only the approved host creates one input channel")
+    require(media.count("if (!authorized(bytes)) return controlEnded()") == 2,
+            "Both input directions require a current Rust permit")
+    share = media[media.index("async function share(audio, control)"):]
+    require(share.index("if (!wholeMonitor(screen))") < share.index("await allowDesktop(screen)")
+            < share.index("peer.createDataChannel("), "Monitor approval must precede input channel creation")
+    for fragment in ("std::rc::Rc::downgrade(&route)", "weak.upgrade().is_some_and(|route| route.current())",
+                     "protocol::decode(&bytes).is_some_and(|action| held.apply(&action))"):
+        require(fragment in ui, f"Missing route-owned input permit {fragment}")
+    native, extension = (inputs[p].decode() for p in (HOST, EXTENSION))
+    manifest = json.loads(inputs[MANIFEST])
+    require(manifest["permissions"] == ["nativeMessaging"]
+            and manifest["externally_connectable"]["matches"] == ["https://bluefin.mov/*"],
+            "The extension exposes only the first-party native-messaging bridge")
+    for fragment in (
+        "sender.frameId === 0 && !sender.id", "sender.origin === 'https://bluefin.mov'",
+        "new URL(sender.url).pathname === '/'", "typeof sender.url === 'string'",
+        "sender.url.startsWith('https://bluefin.mov/')", "if (busy || page.name !== 'bluefin-desktop/1' || !trusted(page.sender))",
+        "chrome.runtime.connectNative('mov.bluefin.remote')", "!confirmed || pending >= 64",
+        "frame.length < 1 || frame.length > 5", "frame[0] > 5", "Number.isInteger(n) && n >= 0 && n <= 255",
+    ):
+        require(fragment in extension, f"Missing native-messaging ownership boundary {fragment}")
+    for fragment in (
+        "std::env::args_os().nth(1)", "Some(std::ffi::OsStr::new(EXTENSION))", "Desktop::open()",
+        "const MAX_JSON: usize = 21", "mpsc::sync_channel(32)", "sent.elapsed() > Duration::from_millis(500)",
+        "io::stdin().lock()", "io::stdout().lock()", "Drop for Session<D>", "let _ = self.release();",
+        "installation.try_lock().is_err()", "tx.try_send((Instant::now(), message)).is_err()",
+        "closed.store(true, Ordering::Release)", "retired.load(Ordering::Acquire)",
+    ):
+        require(fragment in native, f"Missing bounded attended host lifetime {fragment}")
+    require("TcpListener" not in native and "UdpSocket" not in native,
+            "Input must not expose an additional network listener")
+
+
 def production(inputs):
     # Only establish() is replaced by an immediate transport result. Kani
     # checks sequential atomic transitions. The native tests exercise races.
@@ -112,8 +181,9 @@ def production(inputs):
             and "(auth[32] & 5) !== 5" in vault and "close() { key = undefined }" in vault,
             "Missing user-verified, revocable Remote authority")
     require("!personalRemoteAvailable()" in media and "type === 'ready'" in media
-            and "type === 'invite'" not in media and "createDataChannel(" not in media,
-            "Screen media must remain linked and view-only")
+            and "type === 'invite'" not in media,
+            "Screen media must remain linked and personally authenticated")
+    control_boundary(inputs, media, ui)
     target = inputs[LINKED_BRIDGE].decode()
     for fragment in (
         "pub struct RemoteTarget", "pub struct ScreenRoute", "Selection::new(self.peer.endpoint_id, self.peer.certificate_sha256, role)",
@@ -158,7 +228,7 @@ def production(inputs):
 def run(out, archive):
     require(ROOT not in out.parents and not out.exists(), "Expected a new external receipt file")
     inputs = read_inputs()
-    source = production(inputs) + "\n" + inputs[LINKED_HARNESS].decode()
+    source = production(inputs) + "\n" + inputs[LINKED_HARNESS].decode() + "\n" + inputs[CONTROL].decode()
     sources = {str(p.relative_to(ROOT)): forge.digest(inputs[p]) for p in sorted(inputs)}
     report = dict(sources=sources, proofs=[], counterexamples=[])
     tools = forge.check_tools()
@@ -175,8 +245,9 @@ def run(out, archive):
         k.mkdir()
         (k / "lib.rs").write_text(source)
         (k / "linked_screen.rs").write_bytes(inputs[LINKED])
+        (k / "protocol.rs").write_bytes(inputs[PROTOCOL] + b"\n" + inputs[HELD])
         kani = [tools["kani-driver"], "lib.rs", "--solver", "cadical", "-Z", "async-lib"]
-        proof = forge.prove(k, tools["forge"], kani, ["lib.rs", "linked_screen.rs"], dict(kind="kani", harnesses=COVERS),
+        proof = forge.prove(k, tools["forge"], kani, ["lib.rs", "linked_screen.rs", "protocol.rs"], dict(kind="kani", harnesses=COVERS),
                             forge.fingerprint(sources), name="bluefin-screen")
         report["proofs"].append(proof)
         for name, before, after, reason in FAULTS:
@@ -186,6 +257,11 @@ def run(out, archive):
 
         for name, before, after, reason in LINKED_FAULTS:
             forge.reject(k, kani + ["--harness", name], "linked_screen.rs", before, after,
+                         f'Failed Checks: "{reason}"', 1)
+            report["counterexamples"].append(dict(harness=name, removed=before, replacement=after))
+
+        for name, before, after, reason in PROTOCOL_FAULTS:
+            forge.reject(k, kani + ["--harness", name], "protocol.rs", before, after,
                          f'Failed Checks: "{reason}"', 1)
             report["counterexamples"].append(dict(harness=name, removed=before, replacement=after))
 

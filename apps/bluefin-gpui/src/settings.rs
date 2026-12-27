@@ -874,10 +874,10 @@ impl Settings {
                     let targets = bluefin_universal::connect::RemoteTarget::saved();
                     for device in &targets {
                         let label = device.label();
-                        rows.push(Row::action(&format!("View {label}"), "View a screen from this device",
+                        rows.push(Row::action(&format!("View {label}"), "View or control with permission",
                             Op::Screen(device.clone(), Role::View)));
                         if share && device.can_share() {
-                            rows.push(Row::action(&format!("Share with {label}"), "Choose a screen or window",
+                            rows.push(Row::action(&format!("Share with {label}"), "Choose a screen and permissions",
                                 Op::Screen(device.clone(), Role::Share)));
                         }
                     }
@@ -890,7 +890,7 @@ impl Settings {
                     } else if targets.is_empty() {
                         rows.push(Row::text("Your devices", "Sign in with the same personal passkey on both devices, then link them in Bluefin Connect."));
                     }
-                    rows.push(Row::text("Private screen sharing", "Only your passkey can authorize a session. Sharing a library does not grant screen access."));
+                    rows.push(Row::text("Private screen sharing", "Both devices need your personal passkey. Library access grants no desktop access. Keyboard and mouse control requires the Bluefin Remote host on the sharing computer."));
                 } else {
                     rows.push(Row::text("Personal passkey required", "Open Bluefin with a passkey that supports protected storage to share or view a screen."));
                     if !cfg!(feature = "static-site") && remote::gateway_available() {

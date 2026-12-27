@@ -8,6 +8,9 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { runNativeControl } from './remote-control-fixture.mjs'
 import { readFileSync, existsSync } from 'node:fs'
 import { extname, join, resolve } from 'node:path'
 import { brotliDecompressSync } from 'node:zlib'
@@ -18,6 +21,16 @@ assert(process.argv[2], 'Expected a static site directory or --live')
 const root = live ? null : resolve(process.argv[2])
 const receiver = process.argv[3] === '--receiver'
 const desktop = process.argv[3] === '--desktop'
+const controlMode = process.argv[3] === '--control'
+const fixtureDir = process.env.BLUEFIN_CONTROL_FIXTURE
+let hostContext
+let hostUsed = false
+if(controlMode) {
+  assert(fixtureDir && resolve(fixtureDir) === fixtureDir)
+  assert.equal(process.env.BLUEFIN_SYNTHETIC_DESKTOP,'1')
+  assert.equal(process.env.DISPLAY, ':91')
+  assert(!existsSync('/dev/input'))
+}
 assert(!desktop || !live, 'Desktop checks require a staged package')
 const desk = 'https://desk.example:8443'
 const stream = desk + '/stream.html?hostId=4294967295&appId=0'
@@ -36,7 +49,7 @@ const mime = {
   '.png': 'image/png', '.json': 'application/json', '.woff2': 'font/woff2',
   '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json'
 }
-const browser = await chromium.launch({args: [
+const browser = await chromium.launch({...(controlMode ? {headless:false,channel:'chromium',env:{...process.env,DISPLAY:':92'}} : {}),args: [
   '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--enable-webgl',
   '--ignore-gpu-blocklist', '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--disable-vulkan-surface',
   '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'
@@ -55,9 +68,28 @@ function button(page, name) {
 }
 
 async function fresh(standalone = false, credentials = [], inheritedPrf = null) {
-  const context = await browser.newContext({
-    serviceWorkers: 'block', viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, reducedMotion: 'reduce', colorScheme: 'dark'
-  })
+  const contextOptions = {
+    serviceWorkers: controlMode ? 'allow' : 'block', viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, reducedMotion: 'reduce', colorScheme: 'dark'
+  }
+  let context
+  if(controlMode && credentials.length && !hostUsed) {
+    hostUsed = true
+    const extension=fileURLToPath(new URL('../desktop/host/extension',import.meta.url))
+    const profile=mkdtempSync(join(fixtureDir,'host-profile-'))
+    const nativeHost=process.env.BLUEFIN_NATIVE_HOST
+    assert(nativeHost && resolve(nativeHost) === nativeHost && existsSync(nativeHost))
+    mkdirSync(join(profile,'NativeMessagingHosts'))
+    writeFileSync(join(profile,'NativeMessagingHosts/mov.bluefin.remote.json'),JSON.stringify({
+      name:'mov.bluefin.remote',description:'Isolated Bluefin input fixture',path:nativeHost,type:'stdio',
+      allowed_origins:['chrome-extension://jdchbbamjeagdfobblpbcnpfapoicmbg/'],
+    }))
+    hostContext=context=await chromium.launchPersistentContext(profile,{...contextOptions,headless:false,channel:'chromium',env:{...process.env,DISPLAY:':91'},args:[
+      '--disable-extensions-except='+extension,'--load-extension='+extension,'--enable-unsafe-extension-debugging',
+      '--window-position=800,0','--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader','--enable-webgl',
+      '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--disable-background-timer-throttling','--disable-renderer-backgrounding',
+      '--auto-select-desktop-capture-source=Entire screen',
+    ]})
+  } else context=await browser.newContext(contextOptions)
   await context.route('**/*', async route => {
     const req = route.request()
     const url = new URL(req.url())
@@ -101,7 +133,7 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
   // credential has no first result, simulate that result from the same test
   // provider and its requested salt, keeping the profile key stable on reload.
   const secondPrf = inheritedPrf || [...crypto.getRandomValues(new Uint8Array(32))]
-  await context.addInitScript(({secondPrf, allowFirstFallback}) => {
+  await context.addInitScript(({secondPrf, allowFirstFallback, realCapture}) => {
     if (window !== top) return
     const webauthnCalls = {create:0, get:0}
     for (const method of ['create', 'get']) {
@@ -126,6 +158,13 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
         return credential
       }
     }
+    if(realCapture){
+      const counts=window.controlFixtureCounts={sends:0,keys:0,pointers:0}
+      const send=RTCDataChannel.prototype.send
+      RTCDataChannel.prototype.send=function(...args){counts.sends++;return send.apply(this,args)}
+      window.addEventListener('keydown',()=>counts.keys++,true)
+      window.addEventListener('pointerdown',()=>counts.pointers++,true)
+    }
     const qa = window.screenTest = {picks: 0, peers: [], streams: [], mode: 'allow', webauthnCalls, prfFirstFallbacks:0}
     window.RTCPeerConnection = class extends RTCPeerConnection {
       constructor(...args) {
@@ -133,8 +172,10 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
         qa.peers.push(this)
       }
     }
+    const actualCapture=navigator.mediaDevices?.getDisplayMedia?.bind(navigator.mediaDevices)
     Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', {value: async options => {
       qa.picks++
+      if(realCapture) {const stream=await actualCapture(options);qa.streams.push(stream);qa.audio=options.audio;return stream}
       if (qa.mode === 'deny') throw new DOMException('Denied', 'NotAllowedError')
       const canvas = document.createElement('canvas')
       canvas.width = 320
@@ -151,7 +192,7 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
       if (qa.mode === 'defer') await new Promise(resolve => {qa.resume = resolve})
       return stream
     }})
-  }, {secondPrf, allowFirstFallback:credentials.length > 0})
+  }, {secondPrf, allowFirstFallback:credentials.length > 0, realCapture:controlMode})
   const page = await context.newPage()
   personalPrf.set(page, secondPrf)
   page.setDefaultTimeout(30000)
@@ -656,7 +697,8 @@ async function run() {
 }
 
 try {
-  if (desktop) await control()
+  if (controlMode) await runNativeControl({fresh,authenticators,personalPrf,linkDevices,pairLinked,passed,button,clean,reopen,fixtureDir,stage:v=>{stage=v;console.error('control stage',v)}})
+  else if (desktop) await control()
   else await run()
   stage = 'request destinations and runtime errors'
   assert.equal(errors, 0)
@@ -672,6 +714,7 @@ try {
   result.timeout = error.name === 'TimeoutError'
   process.exitCode = 1
 } finally {
+  await hostContext?.close()
   await browser.close()
   console.log(JSON.stringify({...result, connections, desktopRequests, errors, forbidden}))
 }

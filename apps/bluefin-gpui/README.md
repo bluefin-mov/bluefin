@@ -196,7 +196,12 @@ A second credential for the same account cannot authorize this session.
 Connect routes the session to the saved peer. Both ends need the same
 passkey-derived proof before exchanging WebRTC descriptions. A library grant,
 a device link alone or an invitation to a room cannot authorize viewing.
-The direct stream is view-only. It has no keyboard or pointer channel.
+Screen sharing defaults to view only. For keyboard and mouse control,
+[set up the optional Rust host](desktop/host/README.md) on the sharing
+computer. Check **Allow keyboard and mouse**, choose the entire display
+and approve the local prompt. The viewer can then choose **Take control**.
+Press Escape to release control. Stop sharing to end access. Control grants
+access to applications and files across the whole desktop. Stay present.
 The configured Connect relays handle encrypted signaling and can see
 connection metadata. Media travels directly between browsers, which may learn
 each other's network addresses. Use mutually reachable devices, typically on
@@ -204,8 +209,8 @@ the same LAN. There is no STUN or TURN server configured for this mode.
 Switching to a shared application keeps sending. Hiding a connected viewer,
 locking Bluefin or losing the connection ends the session.
 
-**Interactive desktop** requires Sunshine and a separately installed, trusted
-Moonlight Web gateway. Bluefin does not bundle a gateway, host or provider applications.
+**Optional Moonlight gateway** uses Sunshine and a separately installed,
+trusted Moonlight Web gateway. Linked-device control works independently.
 
 **Control my computer** in the static browser build opens a separate review.
 Pair Sunshine and test Desktop at your gateway first. Paste its complete

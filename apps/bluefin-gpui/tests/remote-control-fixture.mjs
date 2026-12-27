@@ -1,0 +1,81 @@
+// Opt-in integration against two private virtual displays. No host desktop.
+// The runner must provide the actual extension/native host and an X11 observer.
+import assert from 'node:assert/strict'
+import {execFileSync} from 'node:child_process'
+import {readFileSync} from 'node:fs'
+import {join} from 'node:path'
+export async function runNativeControl(api) {
+  const {fresh,authenticators,personalPrf,linkDevices,pairLinked,passed,button,clean,reopen,fixtureDir,stage}=api
+  assert.equal(process.env.BLUEFIN_SYNTHETIC_DESKTOP,'1')
+  async function until(test,message,timeout=15000){
+    const end=Date.now()+timeout
+    while(Date.now()<end){if(await test())return;await new Promise(r=>setTimeout(r,100))}
+    console.error('control diagnostic',message,await Promise.all([viewer,sender].map(p=>p.evaluate(()=>({active:document.activeElement?.tagName,video:!!document.querySelector('#bf-remote video'),ended:document.querySelector('#bf-remote')?.textContent.includes('Desktop control ended.'),states:screenTest.peers.map(p=>p.connectionState),input:window.controlFixtureCounts,streams:screenTest.streams.map(s=>s.active)})))))
+    throw Error(message)
+  }
+  const x11=(...args)=>execFileSync('/bin/python3',[join(fixtureDir,'x11.py'),...args],{env:{...process.env,DISPLAY:':91'},encoding:'utf8',timeout:5000})
+  const events=()=>readFileSync(join(fixtureDir,'control-events.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(x=>JSON.parse(x))
+  async function confirm(allow){
+    await until(()=>JSON.parse(x11('windows')).some(([,n])=>n==='Bluefin Remote'),'No native confirmation')
+    if(allow)x11('confirm','allow')
+    else{x11('focus','Bluefin Remote');x11('key','0xff0d')}
+  }
+  stage('control viewer sign-in')
+  const viewer=await fresh()
+  const a=authenticators.get(viewer)
+  const {credentials}=await a.cdp.send('WebAuthn.getCredentials',{authenticatorId:a.authenticatorId})
+  assert.equal(credentials.length,1)
+  stage('control host sign-in with real extension')
+  const sender=await fresh(false,credentials,personalPrf.get(viewer))
+  const b=authenticators.get(sender)
+  const other=await b.cdp.send('WebAuthn.getCredentials',{authenticatorId:b.authenticatorId})
+  assert(other.credentials.length===1 && other.credentials[0].credentialId===credentials[0].credentialId)
+  await linkDevices(viewer,sender)
+  await pairLinked(viewer,sender)
+  passed('real extension host and viewer linked by device-only Connect and personal passkey proofs')
+  stage('explicit host control permission')
+  await sender.getByLabel('Allow keyboard and mouse',{exact:false}).check({timeout:20000})
+  await button(sender,'Choose a screen').click()
+  await confirm(true)
+  x11('focus','Bluefin Control Fixture')
+  const player=viewer.locator('#bf-remote video')
+  await player.waitFor()
+  await viewer.waitForFunction(()=>{const v=document.querySelector('#bf-remote video');return v?.videoWidth>0&&v.currentTime>0&&!v.paused},null,{timeout:20000})
+  await button(viewer,'Take control').waitFor({timeout:20000})
+  assert(await sender.evaluate(()=>screenTest.streams[0]?.getVideoTracks()[0]?.getSettings().displaySurface==='monitor'))
+  passed('actual Chromium monitor capture and explicit native Allow expose Take control after authentication')
+  stage('physical keyboard and pointer through Rust native host')
+  await button(viewer,'Take control').click()
+  await button(viewer,'Release control').waitFor()
+  await player.scrollIntoViewIfNeeded()
+  const box=await player.boundingBox(),size=await player.evaluate(v=>[v.videoWidth,v.videoHeight])
+  const scale=Math.min(box.width/size[0],box.height/size[1])
+  await viewer.mouse.click(box.x+(box.width-size[0]*scale)/2+(312/1280)*size[0]*scale,box.y+(box.height-size[1]*scale)/2+(274/720)*size[1]*scale)
+  await viewer.keyboard.press('a')
+  await until(()=>events().some(e=>e.type===2&&e.detail===38)&&events().some(e=>e.type===3&&e.detail===38),'No physical key')
+  assert(events().some(e=>e.type===4&&e.detail===1))
+  stage('Escape releases held native input')
+  await viewer.keyboard.down('Shift')
+  await until(()=>events().some(e=>e.type===2&&e.detail===50),'No held modifier')
+  await viewer.keyboard.press('Escape')
+  await until(()=>events().some(e=>e.type===3&&e.detail===50),'Held modifier not released')
+  await button(viewer,'Take control').waitFor()
+  passed('authorized key and pointer reach the X11 fixture and Escape releases a held modifier')
+  stage('disconnect releases native key and actual capture')
+  await button(viewer,'Take control').click()
+  await viewer.keyboard.down('c')
+  await until(()=>events().some(e=>e.type===2&&e.detail===54),'No held key')
+  await button(viewer,'Disconnect').click()
+  await Promise.all([clean(viewer),clean(sender)])
+  await until(()=>events().some(e=>e.type===3&&e.detail===54),'Disconnect did not release')
+  passed('disconnect releases held native key, closes channel and ends actual capture')
+  await Promise.all([reopen(viewer),reopen(sender)])
+  await pairLinked(viewer,sender)
+  stage('default native Cancel denies control')
+  await sender.getByLabel('Allow keyboard and mouse',{exact:false}).check()
+  await button(sender,'Choose a screen').click()
+  await confirm(false)
+  await Promise.all([clean(viewer),clean(sender)])
+  assert.equal(await button(viewer,'Take control').count(),0)
+  passed('native confirmation defaults to Cancel and denies control while releasing capture')
+}

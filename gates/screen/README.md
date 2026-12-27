@@ -61,3 +61,33 @@ The callback predicate proof uses the actual production expression and checks
 it rejects a retired flag. Source checks require both producer and consumer
 to observe that predicate before dispatch. This does not interrupt a callback
 already admitted or executing when another thread begins closing the route.
+
+## Consented desktop input
+
+The native input proof imports the complete production protocol.rs. It checks
+all byte values in frames of zero through eight bytes against an independent
+format specification. Accepted frames have exact widths of one, two, three or
+five bytes, bounded keyboard usages, three buttons, binary edge states,
+normalized coordinates and nonzero bounded wheel movement. It includes malformed
+and oversized cases. Browser and native-messaging bounds limit the runtime
+input before parsing; the proof does not quantify arbitrary-sized allocations.
+
+The private held-state harness is appended only in the proof build. It checks
+an arbitrary four-word key set and button byte. A valid edge changes only its
+own bit. Duplicate down and unmatched up are rejected, unrelated inputs remain
+unchanged, non-edge messages cannot create held state, and release empties the
+entire set. Constructor and transition checks can be used across finite event
+sequences. This models the state bookkeeping, not success of an OS dispatch.
+The host's release-on-failure and Drop paths have separate native tests.
+
+Source checks require default view-only behavior, an explicit control checkbox,
+a full live monitor, local native approval and a current Rust permit before
+input. The host alone creates one ordered reliable channel after that approval.
+Both frame directions check a Weak route permit and decode through the shared
+protocol. The optional Chromium extension is bound to the top-level first-party
+origin and uses nativeMessaging, with one locally approved bounded session.
+The host reads only framed stdin and writes stdout replies. It exposes no
+additional input listener. All these implementation files are bound in the
+receipt. Their source checks complement browser and native runtime tests;
+they do not prove browser APIs, native consent dialogs, OS scheduling, display
+configuration or physical input delivery.

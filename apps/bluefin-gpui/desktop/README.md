@@ -31,3 +31,10 @@ aarch64-apple-darwin and x86_64-apple-darwin, combine with lipo -create
 and ad hoc sign the universal Bluefin-macOS binary. Set BLUEFIN_DESKTOP_DIR
 to the directory containing those three binaries when running the static
 web build. The packager uses only these named files.
+
+## Optional Bluefin Remote host
+
+The Remote folder contains the native host source, setup instructions and
+a local browser extension. See Remote/README.md. The host preview requires
+a local build and explicit approval for each session at https://bluefin.mov/.
+The portable player does not install it or register permissions.

@@ -1,0 +1,32 @@
+mod protocol;
+use protocol::Action;
+#[kani::proof]
+#[kani::unwind(9)]
+fn control_frame_is_exact_and_bounded() {
+    let bytes: [u8; 8] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= bytes.len());
+    let expected = match len {
+        1 if bytes[0] == 0 => Some(Action::Pulse),
+        1 if bytes[0] == 1 => Some(Action::Release),
+        2 if bytes[0] == 5 && bytes[1] >= 1 && bytes[1] <= 15 && bytes[1] != 8 => Some(Action::Wheel(bytes[1] as i8 - 8)),
+        3 if bytes[0] == 2 && bytes[2] <= 1 && ((bytes[1] >= 4 && bytes[1] <= 69)
+            || (bytes[1] >= 73 && bytes[1] <= 82) || (bytes[1] >= 224 && bytes[1] <= 231)) => Some(Action::Key(bytes[1], bytes[2] == 1)),
+        3 if bytes[0] == 3 && bytes[1] <= 2 && bytes[2] <= 1 => Some(Action::Button(bytes[1], bytes[2] == 1)),
+        5 if bytes[0] == 4 => Some(Action::Motion(u16::from(bytes[1])*256+u16::from(bytes[2]), u16::from(bytes[3])*256+u16::from(bytes[4]))),
+        _ => None,
+    };
+    let got = protocol::decode(&bytes[..len]);
+    assert!(got == expected, "native input needs exact width kind and bounded payload");
+    assert!(got.is_none() || len <= 5, "native input admits at most five bytes");
+    kani::cover!(matches!(got, Some(Action::Pulse)));
+    kani::cover!(matches!(got, Some(Action::Release)));
+    kani::cover!(matches!(got, Some(Action::Key(231, true))));
+    kani::cover!(matches!(got, Some(Action::Key(4, false))));
+    kani::cover!(matches!(got, Some(Action::Button(2, true))));
+    kani::cover!(matches!(got, Some(Action::Motion(65535, 65535))));
+    kani::cover!(matches!(got, Some(Action::Wheel(-7))));
+    kani::cover!(matches!(got, Some(Action::Wheel(7))));
+    kani::cover!(got.is_none() && len > 5);
+    kani::cover!(got.is_none() && len == 3 && bytes[0] == 2 && bytes[1] == 70 && bytes[2] == 1);
+}

@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Bluefin Remote",
+  "version": "1.0.0",
+  "description": "Allow keyboard and mouse control for a screen you choose in Bluefin Remote.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAlANKvBSL/StJE+JdwEGxIFrwk6+UxVuIx7TyAHQhIgwJY5py+33oxgj9cfwI4MoCAp7nkic2xQdn6rcZvGkhXFnh1Vq6mB1HcWdiP//daxy8PLJYe8cBfuuxGkCTpyEQC9dx+H7QR384XflIl2F6eF0E1CXaNifzxdO6beAdkpgxbiCCwQGUiylaO52fUrG5VvoZ8kiBpktEDeewwW+oMztE16iclpJJITPPmrcywimPa/y5xPVBzjvZcfB2ylUdh7+JlVm9IWkG6q31xtHuw5Sdyyrk9kyFmQbCtU+0NNN0CcBl+tDL7O8kKOzaLREghbBSThQQ39NEK09FIlFc5wIDAQAB",
+  "permissions": ["nativeMessaging"],
+  "externally_connectable": { "matches": ["https://bluefin.mov/*"] },
+  "background": { "service_worker": "host.js" }
+}

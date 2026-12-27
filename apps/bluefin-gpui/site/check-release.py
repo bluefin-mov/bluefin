@@ -295,6 +295,16 @@ def verify_package(site, extra=()):
             require(len(set(archive.namelist())) == len(archive.namelist()), "Duplicate portable archive entry")
             for name in ("Bluefin.exe", "Bluefin-linux", "Bluefin-macOS"):
                 launchers.append((name, archive.read("Bluefin/" + name)))
+            host = APP / "desktop/host"
+            expected = {p.relative_to(host).as_posix() for p in (host / "src").rglob("*.rs")}
+            expected.update({"README.md", "Cargo.toml", "Cargo.lock", "install.py",
+                             "extension/manifest.json", "extension/host.js"})
+            prefix = "Bluefin/Remote/"
+            require({f[len(prefix):] for f in archive.namelist() if f.startswith(prefix)} == expected,
+                    "Remote host source inventory mismatch")
+            for name in expected:
+                require(archive.read(prefix + name) == (host / name).read_bytes(),
+                        "Remote host source differs from release")
             verify_portable(archive.read("Bluefin/Bluefin.player"), site, source)
     verify_id(assets, launchers)
     print(f"Verified {build}, {count} source files, {len(module)} decoded bytes and release notices")

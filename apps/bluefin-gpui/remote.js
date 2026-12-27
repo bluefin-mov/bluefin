@@ -1,9 +1,9 @@
 // Screen media stays on the browser's WebRTC path. Only SDP and keepalives
-// travel over the short-lived Connect channel. No data channel or remote input.
+// travel over the short-lived Connect channel. Control requires an attended native host.
 // Keep these tuples in sync with the calls from src/settings/remote.rs.
 // Only ready supplies a wake callback. The Wasm task polls for SDP.
 /**
- * @typedef {['signal', string] | ['ready', '', () => void] | ['poll' | 'ended' | 'denied', '']} RemoteEvent
+ * @typedef {['signal', string] | ['ready', '', () => void, (frame: Uint8Array) => boolean] | ['poll' | 'ended' | 'denied', '']} RemoteEvent
  * @typedef {(...event: RemoteEvent) => string | null | void} RemoteCallback
  * @typedef {(event: RemoteCallback) => () => void} RemoteStart
  * @typedef {(value: string, ticket: number) => [number, string] | string | null} GatewayReview
@@ -67,6 +67,144 @@ function element(tag, text, parent) {
   node.textContent = text
   parent.append(node)
   return node
+}
+
+// Same-origin, top-level Chrome Native Messaging. No local HTTP service,
+// page token, passkey export or browser extension on the viewing device.
+/**
+ * @typedef {{postMessage:(frame:number[])=>void, disconnect:()=>void,
+ *   onDisconnect:{addListener:(callback:()=>void)=>void},
+ *   onMessage:{addListener:(callback:(value:unknown)=>void)=>void}}} DesktopPort
+ * @typedef {{connect:(id:string, options:{name:string})=>DesktopPort,
+ *   sendMessage:(id:string, message:string)=>Promise<unknown>,lastError?:unknown}} DesktopRuntime
+ */
+const hostExtension = 'jdchbbamjeagdfobblpbcnpfapoicmbg'
+const inputLabel = 'bluefin-desktop/1'
+function desktopRuntime() {
+  if (location.origin !== 'https://bluefin.mov' || location.pathname !== '/' || window.top !== window) return
+  return /** @type {typeof globalThis & {chrome?:{runtime?:DesktopRuntime}}} */ (globalThis).chrome?.runtime
+}
+/** @param {MediaStreamTrack} screen */
+function wholeMonitor(screen) {
+  return screen.readyState === 'live' && !screen.muted && screen.enabled &&
+    screen.getSettings().displaySurface === 'monitor'
+}
+
+// Physical keyboard usages, independent of the text or layout on the viewer.
+// System shortcuts reserved by the browser or OS never reach this handler.
+const usages = new Map([
+  ...Array.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (letter, i) => /** @type {[string,number]} */ (['Key' + letter, i + 4])),
+  ...Array.from('1234567890', (digit, i) => /** @type {[string,number]} */ (['Digit' + digit, i + 30])),
+  ...('Enter Escape Backspace Tab Space Minus Equal BracketLeft BracketRight Backslash IntlBackslash Semicolon Quote Backquote Comma Period Slash CapsLock ' +
+    'F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12').split(' ').map((key,i) => /** @type {[string,number]} */ ([key,i+40])),
+  ...'Insert Home PageUp Delete End PageDown ArrowRight ArrowLeft ArrowDown ArrowUp'.split(' ').map((key,i) => /** @type {[string,number]} */ ([key,i+73])),
+  ...'ControlLeft ShiftLeft AltLeft MetaLeft ControlRight ShiftRight AltRight MetaRight'.split(' ').map((key,i) => /** @type {[string,number]} */ ([key,i+224])),
+])
+/**
+ * @param {HTMLVideoElement} player
+ * @param {HTMLButtonElement} toggle
+ * @param {HTMLButtonElement} escape
+ * @param {HTMLElement} status
+ * @param {(frame:number[])=>void} send
+ */
+function bindDesktop(player, toggle, escape, status, send) {
+  const events = new AbortController()
+  const {signal} = events
+  const keys = new Set(), buttons = new Set()
+  let focused = false
+  player.tabIndex = 0
+  function release() {
+    if (!focused) return
+    focused = false
+    keys.clear()
+    buttons.clear()
+    toggle.textContent = 'Take control'
+    escape.hidden = true
+    status.textContent = 'View only • Control available'
+    player.style.touchAction = ''
+    send([1])
+  }
+  toggle.onclick = e => {
+    if (!e.isTrusted || document.hidden || signal.aborted || !personalRemoteAvailable()) return
+    if (focused) return release()
+    player.focus({preventScroll:true})
+    if (document.activeElement !== player) return
+    focused = true
+    player.style.touchAction = 'none'
+    toggle.textContent = 'Release control'
+    escape.hidden = false
+    status.textContent = 'Controlling desktop • Esc releases control'
+  }
+  escape.hidden = true
+  escape.onclick = e => {
+    if (!focused || !e.isTrusted || signal.aborted) return
+    send([2,41,1])
+    send([2,41,0])
+    player.focus()
+  }
+  // Clicking these buttons must not cause blur before their action runs.
+  for (const b of [toggle,escape]) b.onmousedown = e => e.preventDefault()
+  window.addEventListener('blur', release, {signal})
+  player.addEventListener('blur', release, {signal})
+  player.addEventListener('pointercancel', release, {signal})
+  player.addEventListener('contextmenu', e => { if (focused) e.preventDefault() }, {signal})
+  /** @param {KeyboardEvent} e */
+  function key(e) {
+    if (!focused || !e.isTrusted || document.activeElement !== player) return
+    e.preventDefault()
+    if (e.code === 'Escape') return release()
+    const usage = usages.get(e.code), down = e.type === 'keydown'
+    if (!usage || keys.has(usage) === down || e.repeat) return
+    if (down) keys.add(usage)
+    else keys.delete(usage)
+    send([2,usage,+down])
+  }
+  player.addEventListener('keydown', key, {signal})
+  player.addEventListener('keyup', key, {signal})
+
+  // Map through object-fit:contain, excluding the letterbox bars. Browsers
+  // coalesce pointermove at display cadence. Send the final position before
+  // each button edge, including the end of a drag outside the picture.
+  /** @param {MouseEvent} e */
+  function move(e) {
+    const box = player.getBoundingClientRect()
+    const scale = Math.min(box.width / player.videoWidth, box.height / player.videoHeight)
+    const w = player.videoWidth * scale, h = player.videoHeight * scale
+    if (!w || !h) return false
+    const x = (e.clientX - box.left - (box.width - w) / 2) / w
+    const y = (e.clientY - box.top - (box.height - h) / 2) / h
+    if (!buttons.size && (x < 0 || y < 0 || x > 1 || y > 1)) return false
+    const left = Math.round(Math.max(0, Math.min(1,x)) * 65535)
+    const top = Math.round(Math.max(0, Math.min(1,y)) * 65535)
+    send([4,left >> 8,left & 255,top >> 8,top & 255])
+    return true
+  }
+  /** @param {PointerEvent} e */
+  function pointer(e) {
+    if (!focused || !e.isTrusted || !e.isPrimary) return
+    e.preventDefault()
+    const down = e.type === 'pointerdown'
+    if (!move(e)) {
+      if (e.type === 'pointerup' && buttons.size) release()
+      return
+    }
+    if (e.type === 'pointermove' || e.button < 0 || e.button > 2 || buttons.has(e.button) === down) return
+    if (down) {
+      player.setPointerCapture(e.pointerId)
+      buttons.add(e.button)
+    } else buttons.delete(e.button)
+    send([3,e.button,+down])
+  }
+  player.addEventListener('pointermove', pointer, {signal})
+  player.addEventListener('pointerdown', pointer, {signal})
+  player.addEventListener('pointerup', pointer, {signal})
+  player.addEventListener('wheel', e => {
+    if (!focused || !e.isTrusted || !e.deltaY || !move(e)) return
+    e.preventDefault()
+    const count = Math.min(7, Math.max(1, Math.round(Math.abs(e.deltaY) / (e.deltaMode === 0 ? 100 : 1))))
+    send([5,8 + Math.sign(e.deltaY) * count])
+  }, {signal,passive:false})
+  return () => events.abort()
 }
 
 const styles = [
@@ -176,6 +314,7 @@ export function openRemote(start, hosted, review, mode, label) {
   function finish(message) {
     if (done) return
     done = true
+    endControl()
     if (manual && review) review('', 0)
     clearTimeout(timer)
     capture?.getTracks().forEach(track => track.stop())
@@ -211,6 +350,107 @@ export function openRemote(start, hosted, review, mode, label) {
   /** @param {Event} event */
   function playback(event) {
     if (event.target instanceof HTMLMediaElement && event.target !== video) dismiss()
+  }
+  /** @type {DesktopPort | undefined} */
+  let native
+  /** @type {RTCDataChannel | undefined} */
+  let input
+  /** @type {(() => void) | undefined} */
+  let unbind
+  /** @type {number | undefined} */
+  let pulse
+  let approved = false
+  /** @type {((frame: Uint8Array) => boolean) | undefined} */
+  let permit
+  /** @param {Uint8Array} frame */
+  function authorized(frame) {
+    if (done || !linked || !personalRemoteAvailable() || !permit) return false
+    try { return permit(frame) === true } catch { return false }
+  }
+
+  function endControl() {
+    clearInterval(pulse)
+    permit = undefined
+    unbind?.()
+    native?.disconnect()
+    native = undefined
+    input?.close()
+    input = undefined
+  }
+  function controlEnded() {
+    finish('Desktop control ended. Check the Bluefin Remote host and permissions, then reconnect.')
+  }
+  /** @param {MediaStreamTrack} screen */
+  function allowDesktop(screen) {
+    return new Promise(resolve => {
+      const runtime = desktopRuntime()
+      if (!runtime || !sending || !authorized(Uint8Array.of(0))) return resolve(false)
+      const port = runtime.connect(hostExtension, {name:inputLabel})
+      native = port
+      port.onDisconnect.addListener(() => {
+        void runtime.lastError
+        resolve(false)
+        controlEnded()
+      })
+      port.onMessage.addListener(value => {
+        if (value !== 'approved' || approved || done || !wholeMonitor(screen) ||
+            !personalRemoteAvailable() || Date.now() >= expires) return controlEnded()
+        approved = true
+        // Keep the locally approved helper alive only during negotiation.
+        // Once connected only the viewer can supply the input heartbeat.
+        pulse = window.setInterval(() => {
+          if (!wholeMonitor(screen) || !authorized(Uint8Array.of(0))) return controlEnded()
+          try { port.postMessage([0]) } catch { controlEnded() }
+        }, 1000)
+        resolve(true)
+      })
+    })
+  }
+  /** @param {number[]} frame */
+  function sendInput(frame) {
+    if (done) return
+    if (document.hidden || !personalRemoteAvailable() || input?.readyState !== 'open' ||
+        input.bufferedAmount > 4096) return controlEnded()
+    const bytes = Uint8Array.from(frame)
+    if (!authorized(bytes)) return controlEnded()
+    try { input.send(bytes) } catch { controlEnded() }
+  }
+  function enableViewer() {
+    if (sending || done || unbind || !picture || !video || pc?.connectionState !== 'connected' || input?.readyState !== 'open') return
+    const toggle = button('Take control', () => {}, footer)
+    const escape = button('Send Esc', () => {}, footer)
+    unbind = bindDesktop(video, toggle, escape, status, sendInput)
+    status.textContent = 'View only • Control available'
+  }
+  /** @param {RTCDataChannel} channel */
+  function attachInput(channel) {
+    if (done || input || !linked || channel.label !== inputLabel || channel.protocol ||
+        !channel.ordered || channel.negotiated || channel.maxRetransmits !== null ||
+        channel.maxPacketLifeTime !== null || (sending && !approved)) {
+      channel.close()
+      return controlEnded()
+    }
+    input = channel
+    channel.binaryType = 'arraybuffer'
+    channel.onerror = channel.onclose = controlEnded
+    channel.onmessage = ({data}) => {
+      const screen = capture?.getVideoTracks()[0]
+      if (done || !sending || !native || !approved || !screen || !wholeMonitor(screen) ||
+          !personalRemoteAvailable() || !(data instanceof ArrayBuffer) ||
+          !data.byteLength || data.byteLength > 5) return controlEnded()
+      const bytes = new Uint8Array(data)
+      if (!authorized(bytes)) return controlEnded()
+      try { native.postMessage(Array.from(bytes)) } catch { controlEnded() }
+    }
+    channel.onopen = () => {
+      if (done) return
+      clearInterval(pulse)
+      if (!sending) {
+        sendInput([0])
+        pulse = window.setInterval(() => sendInput([0]), 1000)
+        enableViewer()
+      }
+    }
   }
   function desktopEntry() {
     if (!manual || !review) return
@@ -304,7 +544,10 @@ export function openRemote(start, hosted, review, mode, label) {
     clearTimeout(timer)
     expires = 0
     if (sound) sound.disabled = false
-    status.textContent = sending ? 'Sharing with one viewer. Stop here or in the browser.' : 'View only • Direct connection'
+    if (!unbind) status.textContent = sending
+      ? approved ? 'Keyboard and mouse allowed • Stop sharing to revoke' : 'Sharing with one viewer. Stop here or in the browser.'
+      : 'View only • Direct connection'
+    enableViewer()
   }
   function createPeer() {
     const peer = new RTCPeerConnection({iceServers: []})
@@ -365,9 +608,13 @@ export function openRemote(start, hosted, review, mode, label) {
   }
   /** @param {string} sdp */
   async function signal(sdp) {
-    // One video track and optionally one audio track, with no SCTP or renegotiation.
+    // Exactly one video, optional audio and at most one ordered input channel.
+    // Only a locally approved sender may offer SCTP. No renegotiation.
     const kinds = Array.from(sdp.matchAll(/^m=(\S+)/gm), m => m[1]).sort().join(',')
-    if (!['video', 'audio,video'].includes(kinds) || /^(a=sendrecv|a=inactive)/m.test(sdp)) return unavailable()
+    const application = kinds === 'application,video' || kinds === 'application,audio,video'
+    if ((!application && !['video', 'audio,video'].includes(kinds)) ||
+        (application && !/^m=application [1-9]\d* UDP\/DTLS\/SCTP webrtc-datachannel\r?$/m.test(sdp)) ||
+        (sending && application !== approved) || /^(a=sendrecv|a=inactive)/m.test(sdp)) return unavailable()
     if (sending) {
       if (!pc || !signaled || /^a=sendonly/m.test(sdp)) return unavailable()
       await pc.setRemoteDescription({type:'answer', sdp})
@@ -375,6 +622,7 @@ export function openRemote(start, hosted, review, mode, label) {
       if (pc || document.hidden || /^a=recvonly/m.test(sdp)) return unavailable()
       deadline(30000, 'Screen connection timed out.')
       const peer = createPeer()
+      if (application) peer.ondatachannel = e => attachInput(e.channel)
       await peer.setRemoteDescription({type:'offer', sdp})
       if (done) return
       for (const t of peer.getTransceivers()) t.direction = 'recvonly'
@@ -382,8 +630,8 @@ export function openRemote(start, hosted, review, mode, label) {
       publish()
     }
   }
-  /** @param {boolean} audio */
-  async function share(audio) {
+  /** @param {boolean} audio @param {boolean} control */
+  async function share(audio, control) {
     if (Date.now() >= expires) return finish('Screen selection expired.')
     reset('Choose a screen or window in your browser. Close this panel to cancel.')
     try {
@@ -398,12 +646,21 @@ export function openRemote(start, hosted, review, mode, label) {
       const screen = stream.getVideoTracks()[0]
       if (!screen || screen.readyState !== 'live') return finish('No screen selected.')
       screen.onended = () => finish('Screen sharing ended.')
+      if (control) {
+        if (!wholeMonitor(screen)) return finish('Control requires your entire single display. Choose a screen or share view only.')
+        screen.onmute = controlEnded
+        status.textContent = 'Approve control on this computer to continue. Cancel if you did not request it.'
+        if (!await allowDesktop(screen) || done || !wholeMonitor(screen) || !personalRemoteAvailable()) return controlEnded()
+      }
       deadline(30000, 'Screen connection timed out.')
       const peer = createPeer()
+      if (control) attachInput(peer.createDataChannel(inputLabel, { ordered: true }))
+      if (done) return
       close.textContent = 'Stop sharing'
       title.textContent = 'Sharing your screen'
       status.textContent = 'Connecting to viewer…'
       element('p', 'The viewer can see the selected surface. Keep passwords and private notifications out of view.', body)
+      if (control) element('strong', label + ' can use your keyboard and mouse across this desktop. Stop sharing to end control.', body)
       if (audio) element('p', stream.getAudioTracks().length ? 'Audio is included.' : 'No audio was provided by the browser.', body)
       // Preserve legible text when the encoder is busy. Both hints are optional.
       if ('contentHint' in screen) screen.contentHint = 'detail'
@@ -427,7 +684,7 @@ export function openRemote(start, hosted, review, mode, label) {
   }
   /** @type {RemoteCallback} */
   function event(...args) {
-    const [type, data, notify] = args
+    const [type, data, notify, allow] = args
     if (done) return null
     // Suspended tabs can resume before their expired timers are dispatched.
     if (expires && Date.now() >= expires) {
@@ -443,6 +700,7 @@ export function openRemote(start, hosted, review, mode, label) {
       if (viewing && document.hidden) return dismiss()
       linked = true
       wake = notify
+      permit = allow
       deadline(120000, 'Screen selection expired.')
       reset('Waiting for the other computer to choose a screen…')
       if (sending) {
@@ -452,7 +710,38 @@ export function openRemote(start, hosted, review, mode, label) {
         const audio = element('input', '', audioLabel)
         audio.type = 'checkbox'
         audioLabel.append(' Include audio if available')
-        button('Choose a screen', e => { if (e.isTrusted && !document.hidden && personalRemoteAvailable()) void share(audio.checked) }).className = 'primary'
+        const runtime = desktopRuntime()
+        const control = document.createElement('input')
+        control.type = 'checkbox'
+        control.disabled = true
+        const guide = element('details', '', body)
+        element('summary', 'How to enable keyboard and mouse', guide)
+        element('p', 'On the sharing computer, build and register the Remote host from the desktop download, then load its extension in Chrome or Chromium. Use bluefin.mov with one display. Reload after setup.', guide)
+        const download = document.querySelector('#desktop-file')
+        if (download instanceof HTMLAnchorElement && /^\/assets\/[a-f0-9]{24}\/desktop\.bin$/.test(download.pathname) && download.origin === 'https://bluefin.mov') {
+          const link = element('a', 'Download Bluefin with Remote host source', guide)
+          link.href = download.href
+          link.download = 'Bluefin-Desktop.zip'
+        }
+        if (runtime?.sendMessage) {
+          // Discovery never starts the native host. Missing or outdated hosts
+          // leave the ordinary video-only flow available.
+          runtime.sendMessage(hostExtension, inputLabel).then(available => {
+            if (available !== true || !audio.isConnected || done) return
+            guide.remove()
+            const row = document.createElement('label')
+            control.disabled = false
+            row.append(control, ' Allow keyboard and mouse')
+            audioLabel.after(row)
+            const warning = element('p', 'Requires one entire display. This gives the viewer control of all applications on this computer.', body)
+            row.after(warning)
+          }).catch(() => {})
+        }
+        button('Choose a screen', e => {
+          if (e.isTrusted && !done && !document.hidden && personalRemoteAvailable() && audio.isConnected) {
+            void share(audio.checked, !control.disabled && control.checked)
+          }
+        }).className = 'primary'
       }
     } else if (type === 'signal' && linked) signal(data).catch(unavailable)
     else if (type === 'denied') finish('Remote requires the same personal passkey on both devices.')

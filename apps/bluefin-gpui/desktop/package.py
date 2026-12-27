@@ -51,6 +51,14 @@ with zipfile.ZipFile(output, 'w') as archive:
             raise ValueError(f'Remap local build paths in {name}')
         add(name, binary, 0o755)
     add('Bluefin.player', player)
+    # Ship the reviewed source alongside the player, never auto-install a
+    # privileged component or pick up anything from a local Cargo target.
+    for leaf in ('README.md', 'Cargo.toml', 'Cargo.lock', 'install.py',
+                 'extension/manifest.json', 'extension/host.js',
+                 'src/main.rs', 'src/protocol.rs', 'src/platform.rs',
+                 'src/platform/linux.rs', 'src/platform/windows.rs',
+                 'src/platform/macos.rs', 'src/platform/unsupported.rs'):
+        add('Remote/' + leaf, (Path('desktop/host') / leaf).read_bytes())
     add('LICENSE.txt', (root/'LICENSE').read_bytes())
     add('README.txt', Path('desktop/README.md').read_bytes())
     add('SOURCE.txt', ('https://bluefin.mov/assets/' + output.parent.name + '/source.tar.gz\n').encode())
