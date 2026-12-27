@@ -2491,7 +2491,10 @@ impl Bluefin {
         !cfg!(target_os = "tvos") && !self.television && self.detail.is_none()
     }
 
-    fn browse_title(&self) -> &'static str {
+    fn browse_title(&self) -> &str {
+        if let Some(parent) = &self.parent {
+            return &parent.title;
+        }
         match self.shelf {
             Shelf::Settings | Shelf::Remote => self.settings.title(),
             Shelf::Sources if self.settings.public_from_settings => "Public libraries",
@@ -2662,7 +2665,7 @@ impl Bluefin {
             .gap_3()
             .when(!stage.full_screen, |d| d.px(px(stage.bleed.max(8.))));
         let mut header = div().flex().flex_col().flex_none().gap_3().pb_2();
-        let title = self.parent.as_ref().map_or(self.browse_title(), |t| &t.title);
+        let title = self.browse_title();
         let home = self.shelf == Shelf::Home && self.parent.is_none();
         let home_tiles = home.then(|| self.results());
         let stage = if home && !portrait {
@@ -2707,7 +2710,7 @@ impl Bluefin {
                             | Shelf::Guide
                     );
                 let mut title_row = div().flex().items_center().gap_2().min_h(px(44.));
-                let mut show_row = !self.browse_header() || self.parent.is_some();
+                let mut show_row = !self.browse_header();
                 if show_row {
                     title_row = title_row.child(div()
                         .flex_1()
@@ -4158,7 +4161,7 @@ impl Bluefin {
                 .when(!home, |d| {
                     d.child(div().flex_1().min_w_0().truncate().opacity(mark)
                         .text_size(px(if compact { 24. } else { 30. }))
-                        .font_weight(FontWeight::BOLD).child(self.browse_title()))
+                        .font_weight(FontWeight::BOLD).child(self.browse_title().to_owned()))
                 })
                 .child(self.browse_tools(label, ink, cx));
             div()
