@@ -26,7 +26,12 @@ button.onclick = async event => {
     ))
     // Never issue an invitation after leaving during the download.
     if (session.signal.aborted || document.hidden) throw Error()
-    lib.initSync({module})
+    // Large modules require asynchronous instantiation on the browser UI thread.
+    await lib.default({module_or_path: module})
+    if (session.signal.aborted || document.hidden) {
+      window.dispatchEvent(new Event('bluefin-lock'))
+      throw Error()
+    }
     if (!document.querySelector('#bf-remote[open]')) throw Error()
     status.textContent = ''
   } catch {
