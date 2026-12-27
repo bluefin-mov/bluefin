@@ -1855,7 +1855,7 @@ struct TVVideoPlaybackPresentation: ViewModifier {
 #endif
 
 /// Present preparation errors on the visible navigation host, including Search.
-private struct LibraryFeedback: ViewModifier {
+struct LibraryFeedback: ViewModifier {
     @EnvironmentObject private var store: LibraryStore
     let active: Bool
 

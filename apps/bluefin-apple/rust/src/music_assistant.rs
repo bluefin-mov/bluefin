@@ -451,6 +451,7 @@ fn capabilities(value: &Value) -> Result<Value> {
         "search":supports(commands,"music/search",&["search_query","media_types","limit","library_only"]),
         "library":supports(commands,"music/tracks/library_items",&["limit","offset"]),
         "playlists":supports(commands, PLAYLISTS, &["limit","offset"]) && (paged || whole),
+        "favorites":supports(commands,"music/tracks/library_items",&["favorite","limit","offset","order_by"]),
         "wholePlaylist":whole,
         "players":supports(commands,"players/all",&["return_unavailable","return_disabled"]),
         "queue":supports(commands,"player_queues/get_active_queue",&["player_id"])
@@ -582,6 +583,34 @@ pub(super) fn call(value: &Value, operation: &str) -> Result<Value> {
                 false,
             )?;
             playlist_page(&result, limit, offset)
+        }
+        "musicAssistantFavoriteTracks" => {
+            let (limit, offset) = page(value)?;
+            let result = command(
+                &api,
+                "music/tracks/library_items",
+                json!({"favorite":true,"limit":limit,"offset":offset,"order_by":"sort_name"}),
+                false,
+            )?;
+            // Some servers accept arbitrary filter arguments. A successful
+            // request alone does not establish that the filter was applied.
+            let rows = result
+                .as_array()
+                .filter(|r| r.len() <= limit)
+                .ok_or_else(|| err("Invalid Music Assistant favorite songs page"))?;
+            let mut seen = HashSet::new();
+            for row in rows {
+                let uri = identifier(row, "item_id")?;
+                if row["provider"] != "library"
+                    || row["media_type"] != "track"
+                    || row["favorite"] != true
+                    || !seen.insert(uri)
+                    || row["uri"] != format!("library://track/{uri}")
+                {
+                    return Err(err("Music Assistant could not verify favorite songs"));
+                }
+            }
+            playlist_tracks(&result, "favorites", limit, offset)
         }
         "musicAssistantPlaylistTracks" => {
             let (limit, offset) = page(value)?;
@@ -867,6 +896,50 @@ mod tests {
         schema[1]["parameters"].as_array_mut().unwrap().truncate(2);
         assert_eq!(capabilities(&schema).unwrap()["playlists"], true);
         assert_eq!(capabilities(&schema).unwrap()["wholePlaylist"], true);
+    }
+
+    #[test]
+    fn favorite_tracks_require_an_explicit_filter_and_library_membership() {
+        let mut schema = fixture_schema();
+        assert_eq!(capabilities(&schema).unwrap()["favorites"], false);
+        schema[1]["parameters"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({"name":"favorite"}), json!({"name":"order_by"})]);
+        assert_eq!(capabilities(&schema).unwrap()["favorites"], true);
+        let mut song = fixture_track();
+        song["item_id"] = json!("42");
+        song["favorite"] = json!(true);
+        let mut other = song.clone();
+        other["favorite"] = json!(false);
+        let mut foreign = song.clone();
+        foreign["provider"] = json!("external");
+        let (server, worker) = sequence(vec![
+            json!([song]),
+            json!([other]),
+            json!([foreign]),
+            json!([song, song]),
+            json!([]),
+        ]);
+        let mut input = request("musicAssistantFavoriteTracks", &server);
+        input["limit"] = json!(50);
+        input["offset"] = json!(25);
+        let result = crate::call(&input).unwrap();
+        assert_eq!(result["items"][0]["position"], 26);
+        assert!(result["items"][0]["match"].is_object());
+        assert!(!result.to_string().contains("secret"));
+        for _ in 0..3 {
+            assert!(crate::call(&input).is_err());
+        }
+        assert_eq!(crate::call(&input).unwrap()["items"], json!([]));
+        for raw in worker.join().unwrap() {
+            let (_, body) = raw.split_once("\r\n\r\n").unwrap();
+            let wire: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                wire["args"],
+                json!({"favorite":true,"limit":50,"offset":25,"order_by":"sort_name"})
+            );
+        }
     }
 
     #[test]

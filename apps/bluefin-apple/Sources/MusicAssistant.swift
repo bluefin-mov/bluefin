@@ -7,6 +7,7 @@ struct MusicAssistantCapabilities: Codable, Sendable {
     // Saved connections predate playlist support. Reconnect refreshes this.
     var playlists: Bool?
     var wholePlaylist: Bool?
+    var favorites: Bool?
     let players: Bool
     let queue: Bool
     let play: Bool
@@ -44,6 +45,10 @@ struct MusicAssistantPlaylist: Decodable, Identifiable, Equatable, Sendable {
     let title: String
     let dynamic: Bool
     let available: Bool
+
+    // Library playlist identifiers are strictly decimal. This collection
+    // is local to Bluefin and is never sent as a provider playlist ID.
+    static let favorites = Self(id: "favorites", title: "Favorite Songs", dynamic: false, available: true)
 }
 
 struct MusicAssistantPlaylistPage: Decodable, Sendable {
@@ -88,7 +93,8 @@ struct MusicAssistantReview {
     // createPlaylist accepts a single batch of up to 200 library IDs.
     static let limit = 200
 
-    static func append(_ page: MusicAssistantTrackPage, to entries: inout [MusicAssistantTrack]) throws {
+    static func append(_ page: MusicAssistantTrackPage, to entries: inout [MusicAssistantTrack],
+                       collection: MusicAssistantPlaylist? = nil) throws {
         let count = entries.count + page.items.count
         guard count <= limit else {
             throw BluefinError.message("Choose a playlist with up to 200 entries. Nothing was saved.")
@@ -97,6 +103,12 @@ struct MusicAssistantReview {
               page.hasMore == (page.items.count == 50),
               page.items.enumerated().allSatisfy({ $0.element.position == UInt64(entries.count + $0.offset + 1) }) else {
             throw BluefinError.message("Music Assistant returned an incomplete playlist.")
+        }
+        if collection == .favorites {
+            var seen = Set(entries.map(\.uri))
+            guard page.items.allSatisfy({ !$0.uri.isEmpty && seen.insert($0.uri).inserted }) else {
+                throw BluefinError.message("Favorite songs changed. Refresh the list before importing.")
+            }
         }
         entries.append(contentsOf: page.items)
     }
@@ -167,6 +179,7 @@ struct MusicAssistantTrackSlot: Identifiable {
     @Published private(set) var tracks: [MusicAssistantTrack] = []
     @Published private(set) var trackPages: [MusicAssistantTrackSlot] = []
     @Published private(set) var playlists: MusicAssistantPlaylistPage?
+    var browsingCollection: Bool { playlists != nil || selectedPlaylist != nil }
     @Published private(set) var playlistOffset: UInt64 = 0
     @Published private(set) var selectedPlaylist: MusicAssistantPlaylist?
     @Published private(set) var review: MusicAssistantReview?
@@ -475,7 +488,7 @@ struct MusicAssistantTrackSlot: Identifiable {
     }
 
     func libraryPageAppeared(_ offset: UInt64, index: Int) {
-        guard playlists == nil, !isSearch else { return }
+        guard !browsingCollection, !isSearch else { return }
         visibleLibraryPages[offset, default: 0] += 1
         touchLibraryPage(offset)
         if trackPages.first(where: { $0.offset == offset })?.items == nil {
@@ -508,7 +521,7 @@ struct MusicAssistantTrackSlot: Identifiable {
     }
 
     private func scheduleLibraryPage() {
-        guard !busy, pending == nil, ready, playlists == nil, !isSearch, info?.capabilities.library == true else { return }
+        guard !busy, pending == nil, ready, !browsingCollection, !isSearch, info?.capabilities.library == true else { return }
         let visibleMissing = visibleLibraryPages.keys.sorted().first { offset in
             offset != failedLibraryPage && trackPages.first(where: { $0.offset == offset })?.items == nil
         }
@@ -536,7 +549,7 @@ struct MusicAssistantTrackSlot: Identifiable {
         }
         let cached = Set(trackPages.filter { $0.items != nil }.map(\.offset))
         libraryPageRecency.removeAll { !cached.contains($0) }
-        if !isSearch, playlists == nil { tracks = trackPages.compactMap(\.items).flatMap { $0 } }
+        if !isSearch, !browsingCollection { tracks = trackPages.compactMap(\.items).flatMap { $0 } }
     }
 
     func search() {
@@ -576,13 +589,30 @@ struct MusicAssistantTrackSlot: Identifiable {
         if info?.capabilities.library == true { libraryPage() }
     }
 
+    private func collectionTracks(_ list: MusicAssistantPlaylist, request: Request,
+                                  capabilities: MusicAssistantCapabilities, offset: UInt64,
+                                  limit: UInt64) async throws -> MusicAssistantTrackPage {
+        if list == .favorites {
+            guard capabilities.favorites == true else {
+                throw BluefinError.message("Reconnect Music Assistant to check for favorite songs.")
+            }
+            return try await call("musicAssistantFavoriteTracks", request,
+                                  fields: ["limit": limit, "offset": offset])
+        }
+        return try await call("musicAssistantPlaylistTracks", request,
+            fields: ["playlistId": list.id, "wholePlaylist": capabilities.wholePlaylist == true,
+                     "limit": limit, "offset": offset])
+    }
+
     func showPlaylist(_ list: MusicAssistantPlaylist, at start: UInt64 = 0) {
-        guard ready, list.available, playlists?.items.contains(list) == true,
+        guard ready, let capabilities = info?.capabilities, list.available,
+              list == .favorites || playlists?.items.contains(list) == true,
               !list.dynamic || start == 0 else { return }
         run { [weak self] request in
             guard let self else { return }
-            let page: MusicAssistantTrackPage = try await self.call("musicAssistantPlaylistTracks", request,
-                fields: ["playlistId": list.id, "wholePlaylist": self.info?.capabilities.wholePlaylist == true, "limit": self.playlistPageSize, "offset": start])
+            let page = try await self.collectionTracks(list, request: request, capabilities: capabilities,
+                                                       offset: start, limit: self.playlistPageSize)
+            if list == .favorites { self.resetLibraryWindow() }
             self.review = nil
             self.selectedPlaylist = list
             self.tracks = page.items
@@ -608,21 +638,27 @@ struct MusicAssistantTrackSlot: Identifiable {
         // Recheck the saved server/user before matching and again before the
         // single write. No Bluefin credentials are present on these requests.
         let current: MusicAssistantInfo = try await call("musicAssistantConnect", request)
-        guard current.capabilities.playlists == true, !list.dynamic, selectedPlaylist == list else {
+        guard !list.dynamic, selectedPlaylist == list else {
             throw BluefinError.message("Reconnect Music Assistant and choose a fixed playlist.")
         }
-        let visible: MusicAssistantPlaylistPage = try await call("musicAssistantPlaylists", request,
-            fields: ["limit": playlistPageSize, "offset": playlistOffset])
-        guard visible.items.contains(list) else {
-            throw BluefinError.message("The playlist changed or is no longer visible. Refresh your playlists.")
+        if list != .favorites {
+            guard current.capabilities.playlists == true else {
+                throw BluefinError.message("Reconnect Music Assistant to view playlists.")
+            }
+            let visible: MusicAssistantPlaylistPage = try await call("musicAssistantPlaylists", request,
+                fields: ["limit": playlistPageSize, "offset": playlistOffset])
+            guard visible.items.contains(list) else {
+                throw BluefinError.message("The playlist changed or is no longer visible. Refresh your playlists.")
+            }
         }
         var entries: [MusicAssistantTrack] = []
         while true {
-            let page: MusicAssistantTrackPage = try await call("musicAssistantPlaylistTracks", request,
-                fields: ["playlistId": list.id, "wholePlaylist": current.capabilities.wholePlaylist == true, "offset": entries.count, "limit": 50])
-            try MusicAssistantReview.append(page, to: &entries)
-            // An exact multiple of 50 needs the next, possibly empty, page.
-            if !page.hasMore { break }
+            let page = try await collectionTracks(list, request: request, capabilities: current.capabilities,
+                                                  offset: UInt64(entries.count), limit: 50)
+            try MusicAssistantReview.append(page, to: &entries, collection: list)
+            // A favorite filter may be subject to a server-specific page cap.
+            // Require an empty terminal page instead of saving a partial list.
+            if list == .favorites ? page.items.isEmpty : !page.hasMore { break }
         }
         guard !entries.isEmpty, !tracks.isEmpty,
               entries.dropFirst(Int(offset)).prefix(Int(playlistPageSize)).elementsEqual(tracks) else {
@@ -795,12 +831,12 @@ struct MusicAssistantView: View {
                 }
                 if model.ready {
                     players
-                    if model.info?.capabilities.playlists == true { playlists }
-                    if model.playlists == nil { library }
+                    if model.info?.capabilities.playlists == true || model.info?.capabilities.favorites == true { playlists }
+                    if !model.browsingCollection { library }
                     if model.info?.capabilities.queue == true { queue }
                 }
             }
-            if model.playlists == nil, model.isCurrentAccount { feedback }
+            if !model.browsingCollection, model.isCurrentAccount { feedback }
         }
         .navigationTitle("Music Assistant")
         .task(id: store.accountContext) { model.attach(to: store) }
@@ -850,12 +886,21 @@ struct MusicAssistantView: View {
                         Button("Next playlists") { model.showPlaylists(at: page.nextOffset) }.disabled(model.busy)
                     }
                 }
+            } else if model.selectedPlaylist == .favorites {
+                Button("Back to music library") { model.closePlaylists() }.disabled(model.busy)
             } else {
-                Button("Browse playlists") { model.showPlaylists() }
-                    .disabled(model.busy).accessibilityIdentifier("musicAssistantPlaylists")
+                if model.info?.capabilities.favorites == true {
+                    Button { model.showPlaylist(.favorites) } label: {
+                        Label("Favorite Songs", systemImage: "star")
+                    }.disabled(model.busy).accessibilityIdentifier("musicAssistantFavorites")
+                }
+                if model.info?.capabilities.playlists == true {
+                    Button("Browse playlists") { model.showPlaylists() }
+                        .disabled(model.busy).accessibilityIdentifier("musicAssistantPlaylists")
+                }
             }
         }
-        if model.playlists != nil { feedback }
+        if model.browsingCollection { feedback }
         if let review = model.review {
             transferReview(review)
         } else if let list = model.selectedPlaylist {

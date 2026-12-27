@@ -8,6 +8,7 @@ import WebKit
 
 struct GPUIHost: View {
     var primary = false
+    @State private var showingLibraries = false
     @State private var showingSettings = false
     @State private var showingMusic = false
     @State private var startAtMusicServices = false
@@ -49,7 +50,7 @@ struct GPUIHost: View {
                 GPUIWebView(dockHeight: dockHeight, onMusicLibrary: {
                     startAtMusicServices = false
                     showingMusic = true
-                }, onDockPlacement: { dockBottom = $0 }, active: scenePhase == .active && !showingRemote && !showingConnect && !showingSettings && !showingMusic && !showingAssistant && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
+                }, onDockPlacement: { dockBottom = $0 }, active: scenePhase == .active && !showingLibraries && !showingRemote && !showingConnect && !showingSettings && !showingMusic && !showingAssistant && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
                             onYouTube: { youtube = Destination(url:$0) },
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
@@ -76,6 +77,7 @@ struct GPUIHost: View {
         }
         .onChange(of: store.accountContext) { _ in
             showingAssistant = false
+            showingLibraries = false
             showingMusic = false
             dockBottom = NativeMusicDock.defaultBottom
         }
@@ -88,6 +90,7 @@ struct GPUIHost: View {
                         }
                     }
             }.environmentObject(store).tint(BluefinStyle.accent)
+            .modifier(LibraryFeedback(active: true))
         }
         // Keep the library and dock under the same presentation owner. A
         // separate sheet here blocks the root Now Playing and device covers.
@@ -114,6 +117,31 @@ struct GPUIHost: View {
                 NativeMusicDock(bottom: showingMusic ? MusicHubView.tabBarHeight + 6 : dockBottom, height: $dockHeight)
             }
         }
+        // The shared catalog replaces LibraryTabs on iPhone. Register the
+        // same library shortcut and keep failures on the visible presenter.
+        .onAppear {
+            if primary {
+                NativeIntegrations.shared.openLibrary = { [presented = $showingLibraries] in
+                    presented.wrappedValue = true
+                }
+            }
+        }
+        .modifier(LibraryFeedback(active: primary && !showingLibraries && !showingSettings &&
+                                  !showingAssistant && !showingRemote && !showingConnect &&
+                                  youtube == nil && publisher == nil))
+        .sheet(isPresented: $showingLibraries) {
+            BluefinNavigation {
+                LibrariesView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showingLibraries = false }
+                        }
+                    }
+            }
+            .environmentObject(store)
+            .tint(BluefinStyle.accent)
+            .modifier(LibraryFeedback(active: true))
+        }
         .sheet(isPresented: $showingSettings) {
             BluefinNavigation {
                 SettingsView()
@@ -123,6 +151,7 @@ struct GPUIHost: View {
                         }
                     }
             }.environmentObject(store)
+            .modifier(LibraryFeedback(active: true))
         }
         .sheet(item: $youtube) { choice in
             GPUIYouTubeView(url: choice.url).environmentObject(store)

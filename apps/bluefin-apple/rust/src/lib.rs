@@ -1118,6 +1118,7 @@ pub fn call(v: &Value) -> Result<Value> {
             | "musicAssistantPlayers"
             | "musicAssistantLibrary"
             | "musicAssistantPlaylists"
+            | "musicAssistantFavoriteTracks"
             | "musicAssistantPlaylistTracks"
             | "musicAssistantSearch"
             | "musicAssistantQueue"

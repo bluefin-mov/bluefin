@@ -20,7 +20,20 @@ final class MusicAssistantPlaylistTests: XCTestCase {
         """.utf8)
         let saved = try JSONDecoder().decode(MusicAssistantCapabilities.self, from: data)
         XCTAssertNil(saved.playlists)
+        XCTAssertNil(saved.favorites)
         XCTAssertTrue(saved.library && saved.play)
+    }
+
+    func testFavoriteSongsRejectRepeatedLibraryRowsAcrossPagesWithoutChangingReview() throws {
+        var entries = [MusicAssistantTrack]()
+        try MusicAssistantReview.append(.init(items: [track(1)], nextOffset: 1, hasMore: false),
+                                        to: &entries, collection: .favorites)
+        XCTAssertThrowsError(try MusicAssistantReview.append(.init(items: [track(2)], nextOffset: 2, hasMore: false),
+                                                            to: &entries, collection: .favorites))
+        XCTAssertEqual(entries, [track(1)])
+        try MusicAssistantReview.append(.init(items: [], nextOffset: 1, hasMore: false),
+                                        to: &entries, collection: .favorites)
+        XCTAssertEqual(entries.count, 1)
     }
 
     func testOnlyMetadataReachesTheMatchRequest() throws {
