@@ -40,7 +40,9 @@ impl Sources {
 
 fn cartridge(game: &Personal) -> usize {
     match game {
-        Personal::MemoryNes(b) | Personal::MemoryHandheld(b) => b.len(),
+        Personal::MemoryNes(b) | Personal::MemoryHandheld(b) | Personal::MemoryCart(_, b) => {
+            b.len()
+        }
         _ => 0,
     }
 }
@@ -78,6 +80,7 @@ impl Games {
                 game,
                 Personal::MemoryNes(_)
                     | Personal::MemoryHandheld(_)
+                    | Personal::MemoryCart(..)
                     | Personal::Level(_)
                     | Personal::Chip(_)
                     | Personal::SuperChip(_)

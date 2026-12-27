@@ -98,6 +98,7 @@ const BUTTONS: [(u32, JoypadBtn); 8] = [
     (1024, JoypadBtn::Start),
 ];
 enum Hardware {
+    Cartridge(Box<cartridge::Player>),
     Nes(Box<ControlDeck>),
     Handheld(Box<GameBoy>, AudioConsumer, bool),
 }
@@ -157,9 +158,37 @@ impl Console {
             1000. * 70224. / 4194304.,
         ))
     }
+    pub fn cartridge(kind: cartridge::Kind, data: Vec<u8>) -> Option<Box<Self>> {
+        let player = cartridge::Player::new(kind, data)?;
+        Some(Self::from_hardware(
+            Hardware::Cartridge(Box::new(player)),
+            1000. / 60.,
+        ))
+    }
+    pub fn aspect(&self) -> f32 {
+        match &self.hardware {
+            Hardware::Nes(_) => 256. / 240.,
+            Hardware::Handheld(..) => 160. / 144.,
+            Hardware::Cartridge(cart) => cart.video.aspect,
+        }
+    }
+    pub fn engine(&self) -> &'static str {
+        match &self.hardware {
+            Hardware::Nes(_) => "TetaNES 1.0.0 · Session only",
+            Hardware::Handheld(..) => "vibe-emu-core 0.1.0 · Session only",
+            Hardware::Cartridge(_) => "jgenesis 0.15.1 · Session only",
+        }
+    }
+    pub fn controls(&self) -> &'static str {
+        match &self.hardware {
+            Hardware::Cartridge(cart) => cart.kind.controls(),
+            _ => "Start begins the game",
+        }
+    }
     pub fn system(&self) -> &'static str {
         match &self.hardware {
             Hardware::Nes(_) => "NES",
+            Hardware::Cartridge(cart) => cart.kind.name(),
             Hardware::Handheld(_, _, color) => {
                 if *color {
                     "Game Boy Color"
@@ -176,6 +205,7 @@ impl Console {
         }
         #[cfg(target_family = "wasm")]
         match &self.hardware {
+            Hardware::Cartridge(_) => include_str!("../../vendor/jgenesis/LICENSE"),
             Hardware::Nes(_) => include_str!("TETANES-LICENSE-MIT"),
             Hardware::Handheld(..) => concat!(
                 "vibe-emu-core 0.1.0\n",
@@ -254,6 +284,17 @@ impl Console {
         for _ in 0..frames {
             let held = (pad & !self.blocked) | self.keyboard | std::mem::take(&mut self.pulses);
             match &mut self.hardware {
+                Hardware::Cartridge(cart) => {
+                    if cart.frame(held).is_none() {
+                        self.stopped = true;
+                        self.silence();
+                        return None;
+                    }
+                    self.step = cart.video.step_ms;
+                    if let Some(audio) = &self.audio {
+                        audio.queue(&cart.sound.0)
+                    }
+                }
                 Hardware::Nes(deck) => {
                     let input = deck.joypad_mut(Player::One);
                     for (bit, button) in BUTTONS {
@@ -304,6 +345,10 @@ impl Console {
             }
         }
         let frame = match &mut self.hardware {
+            Hardware::Cartridge(cart) => {
+                let v = &mut cart.video;
+                image::RgbaImage::from_raw(v.width, v.height, std::mem::take(&mut v.pixels))?
+            }
             Hardware::Nes(deck) => {
                 image::RgbaImage::from_raw(256, 240, deck.frame_buffer().to_vec())?
             }

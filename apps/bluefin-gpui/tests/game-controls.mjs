@@ -275,3 +275,42 @@ test('sync requires an explicit choice and unchanged sources transfer no game bo
   assert.throws(()=>h.c.syncGameSource(h.c.address,''),/unavailable/)
   assert.equal(h.calls.length,5)
 })
+
+
+test('Sega and PC Engine picker retains systems and enforces cartridge and batch bounds', async()=>{
+  const cases=[['sms','sms'],['GG','gamegear'],['sg','sg1000'],['SG1000','sg1000'],['pce','pce']]
+  const files=cases.flatMap(([ext])=>[file('Homebrew.'+ext,4194304),file('Oversized.'+ext,4194305),file('Disguised.'+ext+'.exe',10)])
+  files.push(file('sms',10))
+  const {input,result}=picker(files)
+  for(const ext of ['sms','gg','sg','sg1000','pce']) assert.ok(input.accept.includes('.'+ext))
+  assert.deepEqual(Array.from(await result,([name,bytes,kind])=>[name,bytes.length,kind]),cases.map(([,kind])=>['Homebrew',4194304,kind]))
+  let reads=0
+  const batch=Array.from({length:17},(_,i)=>({...file(i+'.sms',4194304),arrayBuffer:async()=>{reads++;return new Uint8Array(4194304).buffer}}))
+  assert.equal((await picker(batch).result).length,16)
+  assert.equal(reads,16)
+})
+test('Sega and PC Engine HTTPS sources verify checksums and deduplicate SG aliases', async()=>{
+  const bytes=new Uint8Array([0,1]),sha256=await digest(bytes)
+  const profiles=[['sms','sms'],['GG','gamegear'],['sg','sg1000'],['sg1000','sg1000'],['pce','pce']]
+  const games=profiles.map(([ext])=>({title:ext,url:'game.'+ext,sha256}))
+  const entries=Object.fromEntries(games.map(g=>['https://games.example.org/'+g.url,bytes]))
+  const h=await sourceHarness({version:1,games},entries)
+  assert.deepEqual(Array.from(await h.run(),g=>g[2]),['sms','gamegear','sg1000','pce'])
+  assert.equal(h.calls.length,5)
+  const oversized=new Uint8Array(4194305)
+  const bad=await sourceHarness({version:1,games:[{title:'Bad',url:'big.pce',sha256:await digest(oversized)}]},{'https://games.example.org/big.pce':oversized})
+  await assert.rejects(bad.run(),/size|large|limit/i)
+})
+test('packaged source bridges accept all four new systems with their size limits', async()=>{
+  for(const apple of [false,true]) {
+    const c=harness()
+    Object.assign(c,{atob,URL,AbortController})
+    const reply={sourceAddress:'https://games.example/library.bluefin-games',games:['sms','gamegear','sg1000','pce'].map(kind=>[kind,'AAE=',kind])}
+    const bridge={postMessage:async()=>reply}
+    if(apple)c.window.webkit={messageHandlers:{bluefinGames:bridge}}
+    else c.window.bluefinGames=bridge
+    assert.deepEqual(Array.from(await c.pickGameSource(),g=>g[2]),['sms','gamegear','sg1000','pce'])
+    reply.games=[['Oversize',Buffer.alloc(4194305).toString('base64'),'sms']]
+    await assert.rejects(c.pickGameSource(),/Invalid game/)
+  }
+})

@@ -19,6 +19,7 @@ mod table;
 mod tv_console;
 use samples::System;
 use shelf::{Group, Row};
+mod cartridge;
 mod chip;
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 mod emulator;
@@ -355,9 +356,14 @@ impl Games {
             #[cfg(target_family = "wasm")]
             Personal::WebSteam(id) => return format!("Steam required  ·  App {id}"),
             Personal::Level(_) => "Your maze  ·  Play or edit",
-            Personal::MemoryNes(_) | Personal::MemoryHandheld(_) if cfg!(target_os = "tvos") => {
+            Personal::MemoryNes(_) | Personal::MemoryHandheld(_) | Personal::MemoryCart(..)
+                if cfg!(target_os = "tvos") =>
+            {
                 "Game controller required"
             }
+            Personal::MemoryCart(kind, _) => return format!("{}  ·  Play here", kind.name()),
+            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            Personal::Cart(kind, _) => return format!("{}  ·  Session only", kind.name()),
             Personal::MemoryNes(_) => "NES  ·  Play here",
             Personal::MemoryHandheld(_) => "Game Boy or Game Boy Color  ·  Play here",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -526,7 +532,7 @@ impl Games {
         if matches!(self.play, Some(Play::Nes(_)))
             && matches!(
                 self.personal.get(self.index.saturating_sub(BUILTINS)),
-                Some(Personal::Nes(_) | Personal::Handheld(_))
+                Some(Personal::Nes(_) | Personal::Handheld(_) | Personal::Cart(..))
             )
         {
             items.push("Open in emulator")
@@ -633,7 +639,9 @@ impl Games {
                             {
                                 if matches!(
                                     personal,
-                                    Personal::MemoryNes(_) | Personal::MemoryHandheld(_)
+                                    Personal::MemoryNes(_)
+                                        | Personal::MemoryHandheld(_)
+                                        | Personal::MemoryCart(..)
                                 ) {
                                     self.notice = "Couldn’t load this cartridge.".into();
                                 } else {
@@ -643,7 +651,7 @@ impl Games {
                             #[cfg(any(target_family = "wasm", target_os = "tvos"))]
                             {
                                 self.notice =
-                                "Couldn’t load this cartridge. Choose a compatible NES, Game Boy or Game Boy Color file."
+                                "Couldn’t load this cartridge. Check the system and cartridge format."
                                     .into();
                             }
                             return;
@@ -653,7 +661,11 @@ impl Games {
                         game.resume(self.pad.status);
                         Play::Nes(game)
                     }
-                    Some(Personal::MemoryNes(_) | Personal::MemoryHandheld(_)) => unreachable!(),
+                    Some(
+                        Personal::MemoryNes(_)
+                        | Personal::MemoryHandheld(_)
+                        | Personal::MemoryCart(..),
+                    ) => unreachable!(),
                     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                     Some(_) => Play::External,
                     None => return,
@@ -1154,6 +1166,7 @@ impl Bluefin {
                             Personal::Steam(id) => cx.open_url(&format!("steam://rungameid/{id}")),
                             Personal::Nes(path)
                             | Personal::Handheld(path)
+                            | Personal::Cart(_, path)
                             | Personal::Emulator(path) => {
                                 if let Err(message) = emulator::launch(path, cx) {
                                     g.notice = message.into();

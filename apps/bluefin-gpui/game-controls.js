@@ -16,6 +16,16 @@ function steamGame(fileName, manifest) {
   if (app===id && title?.trim()) return [title,Number(id)]
 }
 
+const gameProfiles = new Map([
+  ['ch8', ['chip', 3584]], ['sc8', ['schip', 3584]], ['sch8', ['schip', 3584]],
+  ['nes', ['nes', 2097168]], ['gb', ['handheld', 8388608]], ['gbc', ['handheld', 8388608]],
+  ['sms', ['sms', 4194304]], ['gg', ['gamegear', 4194304]],
+  ['sg', ['sg1000', 4194304]], ['sg1000', ['sg1000', 4194304]], ['pce', ['pce', 4194304]],
+  ['bluefin-level', ['level', 4096]], ['bluefin-games', ['source', 65536]],
+])
+function gameProfile(name) { return name.includes('.') ? gameProfiles.get(name.slice(name.lastIndexOf('.') + 1).toLowerCase()) : undefined }
+function cartridgeKind(kind) { return ['nes', 'handheld', 'sms', 'gamegear', 'sg1000', 'pce'].includes(kind) }
+
 // Chosen files stay on this device. Folder access lasts for this selection.
 export function pickChips() { return chooseChips(false) }
 export function pickChipFolder() { return chooseChips(true) }
@@ -25,7 +35,7 @@ function chooseChips(folder) {
     input.type = 'file'
     input.multiple = true
     const desktop = gamePlatform() === 3
-    input.accept = '.ch8,.sc8,.sch8,.nes,.gb,.gbc,.bluefin-level' + (nativeGames() ? '' : ',.bluefin-games') + (desktop ? ',.acf' : '')
+    input.accept = '.ch8,.sc8,.sch8,.nes,.gb,.gbc,.sms,.gg,.sg,.sg1000,.pce,.bluefin-level' + (nativeGames() ? '' : ',.bluefin-games') + (desktop ? ',.acf' : '')
     if (folder) input.webkitdirectory = true
     input.oncancel = () => reject(new Error('Cancelled'))
     input.onchange = async () => {
@@ -35,10 +45,10 @@ function chooseChips(folder) {
       for (let i = 0; i < Math.min(files.length, 200000) && games.length < 5000; i++) {
         const file = files[i]
         const steam = desktop && /^appmanifest_[0-9]+\.acf$/i.test(file.name)
-        const type = /\.bluefin-level$/i.test(file.name) ? 'level' : /\.nes$/i.test(file.name) ? 'nes' : /\.ch8$/i.test(file.name) ? 'chip' : /\.sch?8$/i.test(file.name) ? 'schip' : /\.gbc?$/i.test(file.name) ? 'handheld' : /\.bluefin-games$/i.test(file.name) ? 'source' : ''
+        const [type, profileLimit] = gameProfile(file.name) || ['', 0]
         if ((!steam && !type) || /[\/\\]/.test(file.name) || file.size < 2) continue
-        const limit = steam ? 65536 : type === 'level' ? 4096 : type === 'nes' ? 2097168 : type === 'handheld' ? 8388608 : type === 'source' ? 65536 : 3584
-        if (file.size > limit || (['nes','handheld'].includes(type) && cartridgeBytes + file.size > 64 * 1024 * 1024)) continue
+        const limit = steam ? 65536 : profileLimit
+        if (file.size > limit || (cartridgeKind(type) && cartridgeBytes + file.size > 64 * 1024 * 1024)) continue
         const relative = folder ? file.webkitRelativePath || file.name : file.name
         const parts = relative.split('/')
         if (parts.length > 14 || parts.some(p => p === '..' || p === '.' || !p) || relative.includes('\\') || relative.length > 4096) continue
@@ -51,7 +61,7 @@ function chooseChips(folder) {
           if(type==='source'){if(nativeGames())continue;const selected=await importGameSource(await file.text(),64*1024*1024-cartridgeBytes);games.sourceAddress=selected.sourceAddress;cartridgeBytes+=selected.reduce((n,g)=>n+g[1].byteLength,0);games.push(...selected.slice(0,5000-games.length));continue}
           const bytes = new Uint8Array(await file.arrayBuffer())
           if (bytes.length !== file.size) continue
-          if (type === 'nes' || type === 'handheld') cartridgeBytes += bytes.length
+          if (cartridgeKind(type)) cartridgeBytes += bytes.length
           const name = file.name.slice(0, file.name.lastIndexOf('.'))
           games.push(type === 'chip' ? [name, bytes] : [name, bytes, type])
         } catch {}
@@ -205,7 +215,7 @@ async function nativeSource(bridge, address, automatic=false, revision="") {
     if (address && source !== request.address) throw Error('Source changed')
     let remaining = 64 * 1024 * 1024
     const games = result.games.map(([name, encoded, kind]) => {
-      const limit = new Map([['nes',2097168], ['handheld',8388608], ['chip',3584], ['schip',3584], ['level',4096]]).get(kind)
+      const limit = new Map(Array.from(gameProfiles.values()).filter(([type]) => type !== 'source')).get(kind)
       if (!limit || typeof name !== 'string' || !name.trim() || name.length > 144 ||
           typeof encoded !== 'string' || encoded.length > 4 * Math.ceil(Math.min(limit, remaining) / 3))
         throw Error('Invalid game')
@@ -308,9 +318,9 @@ async function loadGameSource(address,text,budget=64*1024*1024,automatic=false,r
     const plan=source.games.map(game=>{
       if(!game||typeof game.title!=='string'||!game.title.trim()||game.title.length>72||/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(game.title)||!/^([a-f0-9]{64})$/.test(game.sha256)||Object.keys(game).some(k=>!['title','url','sha256'].includes(k)))throw Error('Invalid game record')
       const url=gameSourceURL(game.url,base),path=url.pathname.toLowerCase()
-      const kind=path.endsWith('.ch8')?'chip':/\.sch?8$/.test(path)?'schip':path.endsWith('.nes')?'nes':/\.gbc?$/.test(path)?'handheld':path.endsWith('.bluefin-level')?'level':null
-      if(!kind)throw Error('Unsupported game format')
-      return {...game,url:url.href,kind,limit:kind==='handheld'?8388608:kind==='nes'?2097168:kind==='level'?4096:3584}
+      const [kind,limit]=gameProfile(path)||[]
+      if(!kind||kind==='source')throw Error('Unsupported game format')
+      return {...game,url:url.href,kind,limit}
     })
     const games=[],seen=new Set();let total=0
     for(const game of plan){

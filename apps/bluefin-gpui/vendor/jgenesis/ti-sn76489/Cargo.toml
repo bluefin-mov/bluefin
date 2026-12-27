@@ -1,0 +1,20 @@
+# Bluefin, 2026-12-27. Standalone subset of jgenesis. See ../README.md.
+[package]
+name = "ti-sn76489"
+edition = "2024"
+version = "0.15.1"
+license = "GPL-3.0-only"
+publish = false
+
+[features]
+default = []
+serde = ["dep:serde"]
+clap = ["dep:clap"]
+
+[dependencies]
+jgenesis-common = { path = "../jgenesis-common" }
+jgenesis-proc-macros = { path = "../jgenesis-proc-macros" }
+
+bincode = { version = "2" }
+clap = { version = "4", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }

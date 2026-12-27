@@ -164,7 +164,10 @@ impl Bluefin {
             .personal
             .get(self.games.index.checked_sub(BUILTINS)?)?
         {
-            Personal::Nes(p) | Personal::Handheld(p) | Personal::Emulator(p) => Some(p.clone()),
+            Personal::Nes(p)
+            | Personal::Handheld(p)
+            | Personal::Cart(_, p)
+            | Personal::Emulator(p) => Some(p.clone()),
             _ => None,
         }
     }

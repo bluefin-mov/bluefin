@@ -1,0 +1,17 @@
+# Bluefin, 2026-12-27. Standalone subset of jgenesis. See ../README.md.
+[package]
+name = "jgenesis-proc-macros"
+version = "0.15.1"
+license = "GPL-3.0-only"
+publish = false
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = { version = "1" }
+quote = { version = "1" }
+syn = { version = "3", features = ["full"] }

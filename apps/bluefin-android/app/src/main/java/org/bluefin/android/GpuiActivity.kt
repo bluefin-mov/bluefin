@@ -664,11 +664,12 @@ private fun workerScript(assets: AssetManager): WebResourceResponse = try {
 
 // Match game-controls.js. GPUI validates the selected bytes before running them.
 internal fun gpuiGameFile(name: String?, size: Long): Boolean {
-    if (name == null || name.length !in 5..255 || name.lastIndexOf('.') <= 0 ||
+    if (name == null || name.length !in 4..255 || name.lastIndexOf('.') <= 0 ||
         name.any { it == '/' || it == '\\' || it.isISOControl() }) return false
     return when (name.substringAfterLast('.').lowercase()) {
         "ch8", "sc8", "sch8" -> size in 2L..3584L
         "nes" -> size in 16400L..2097168L
+        "sms", "gg", "sg", "sg1000", "pce" -> size in 2L..4194304L
         "gb", "gbc" -> size in 32768L..8388608L && size.countOneBits() == 1
         "bluefin-level" -> size in 2L..4096L
         else -> false

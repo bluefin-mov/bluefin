@@ -1,0 +1,19 @@
+# Bluefin, 2026-12-27. Standalone subset of jgenesis. See ../README.md.
+[package]
+name = "z80-emu"
+version = "0.15.1"
+license = "GPL-3.0-only"
+publish = false
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[features]
+default = []
+bincode = ["dep:bincode"]
+
+[dependencies]
+jgenesis-common = { path = "../jgenesis-common" }
+
+bincode = { version = "2", optional = true }
+log = { version = "0.4" }

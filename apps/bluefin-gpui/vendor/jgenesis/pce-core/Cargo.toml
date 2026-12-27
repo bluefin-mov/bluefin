@@ -1,0 +1,22 @@
+# Bluefin, 2026-12-27. Standalone subset of jgenesis. See ../README.md.
+[package]
+name = "pce-core"
+version = "0.15.1"
+license = "GPL-3.0-only"
+publish = false
+edition = "2024"
+
+[dependencies]
+cdrom = { path = "../cdrom" }
+dsp = { path = "../dsp" }
+jgenesis-common = { path = "../jgenesis-common" }
+jgenesis-proc-macros = { path = "../jgenesis-proc-macros" }
+
+huc6280-emu = { path = "../huc6280-emu" }
+
+pce-config = { path = "../pce-config" }
+
+bincode = { version = "2" }
+crc = { version = "3" }
+log = { version = "0.4" }
+thiserror = { version = "2" }

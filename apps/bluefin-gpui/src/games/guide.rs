@@ -15,7 +15,7 @@ impl Games {
             }
             Some(Play::Nes(_)) => {
                 #[cfg(target_os = "tvos")]
-                return "Connect a Bluetooth controller in Apple TV Settings before playing a NES, Game Boy or Game Boy Color cartridge. Use the D-pad or left stick to move, A and B for game actions, Options for Select and Menu for Start. Press Y or the Siri Remote Back button to pause. Progress lasts for this session.";
+                return "Connect a Bluetooth controller in Apple TV Settings before playing a cartridge. Use the D-pad or left stick to move, A and B for game actions, Options for Select and Menu for Start. Press Y or the Siri Remote Back button to pause. Progress lasts for this session.";
                 #[cfg(not(target_os = "tvos"))]
                 return "Use the D-pad or arrow keys to move. The bottom and right face buttons are A and B. On the keyboard use X and Z. Enter starts and Space selects. Use Y or Escape for Menu. On touch screens hold the labeled buttons. Progress lasts for this session.";
             }

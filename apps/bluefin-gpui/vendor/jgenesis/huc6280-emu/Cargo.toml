@@ -1,0 +1,18 @@
+# Bluefin, 2026-12-27. Standalone subset of jgenesis. See ../README.md.
+[package]
+name = "huc6280-emu"
+version = "0.15.1"
+license = "GPL-3.0-only"
+publish = false
+edition = "2024"
+
+[features]
+default = []
+test-apis = []
+
+[dependencies]
+jgenesis-common = { path = "../jgenesis-common" }
+
+bincode = { version = "2" }
+log = { version = "0.4" }
+rand = { version = "0.10" }

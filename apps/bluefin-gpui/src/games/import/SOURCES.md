@@ -6,7 +6,7 @@ Each folder scan inspects up to 200,000 entries at 12 levels, retains up to 5,00
 
 Generate a source manifest using `python3 tools/game-source.py /path/to/games`. It writes `games.bluefin-games` in that folder. Existing manifests require the explicit `--replace` option. Add `--watch 60` to rescan every minute and publish changes atomically. Keep the process running on the computer hosting your authorized collection. The tool checks sizes, escapes filename characters in links and computes the checksum for every entry. Serve the folder with your existing HTTPS host, then import the HTTPS manifest address. It does not start a server or upload files.
 
-The browser picker accepts `.bluefin-games` manifests, alongside `.ch8`, `.sc8`, `.sch8`, `.nes`, `.gb`, `.gbc` and `.bluefin-level`. The Add game source action also accepts a manifest's HTTPS address. The browser reads the manifest and its games only after the person confirms the host. A manifest contains version 1 and up to 128 entries. Each entry specifies the title, URL and lowercase SHA-256 of the game bytes.
+The browser picker accepts `.bluefin-games` manifests, alongside `.ch8`, `.sc8`, `.sch8`, `.nes`, `.gb`, `.gbc`, `.sms`, `.gg`, `.sg`, `.sg1000`, `.pce` and `.bluefin-level`. The four Sega and PC Engine profiles accept cartridge files up to 4 MiB each. The Add game source action also accepts a manifest's HTTPS address. The browser reads the manifest and its games only after the person confirms the host. A manifest contains version 1 and up to 128 entries. Each entry specifies the title, URL and lowercase SHA-256 of the game bytes.
 
 ```json
 {"version":1,"games":[{"title":"My homebrew","url":"homebrew.ch8","sha256":"PUT_THE_64_CHARACTER_SHA256_HERE"}]}

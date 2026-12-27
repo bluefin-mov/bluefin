@@ -55,6 +55,10 @@ internal fun gpuiGamePlan(base: URI, bytes: ByteArray): List<GpuiGameEntry> {
             "sc8", "sch8" -> "schip" to 3584
             "nes" -> "nes" to 2097168
             "gb", "gbc" -> "handheld" to 8388608
+            "sms" -> "sms" to 4194304
+            "gg" -> "gamegear" to 4194304
+            "sg", "sg1000" -> "sg1000" to 4194304
+            "pce" -> "pce" to 4194304
             "bluefin-level" -> "level" to 4096
             else -> error("Unsupported game format")
         }

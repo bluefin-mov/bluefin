@@ -245,7 +245,7 @@ impl Bluefin {
             let label = if let Some(system) = g.system {
                 format!("{}  ·  {}", system.name(), system.files())
             } else {
-                "Choose a system to play a sample or add your games. All five are built in.".into()
+                "Choose a system to play a sample or add your games. All nine are built in.".into()
             };
             header = header.child(text(label, 16., ink));
         }
@@ -398,9 +398,9 @@ impl Bluefin {
                 #[cfg(not(target_os="tvos"))]
                 Row::Files if g.system.is_some()=>("Add game files".into(),g.system.unwrap().files().into(),"Choose files from this device".into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Play .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level files here. Add .acf for Steam."}else if cfg!(target_family="wasm"){"Play your own .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level files here."}else{"Play NES, Game Boy, Game Boy Color, CHIP-8, Super-CHIP or a maze here. Choose your own emulator for other systems."}.into(),"Use only games you have permission to play".into()),
+                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Play .nes, .gb, .gbc, .sms, .gg, .sg, .sg1000, .pce, .ch8, .sc8, .sch8 or .bluefin-level files here. Add .acf for Steam."}else if cfg!(target_family="wasm"){"Play your own .nes, .gb, .gbc, .sms, .gg, .sg, .sg1000, .pce, .ch8, .sc8, .sch8 or .bluefin-level files here."}else{"Play cartridges, CHIP-8 programs or Bluefin mazes here. Choose your own emulator for other systems."}.into(),"Use only games you have permission to play".into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
+                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .nes, .gb, .gbc, .sms, .gg, .sg, .sg1000, .pce, .ch8, .sc8, .sch8 or .bluefin-level games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .nes, .gb, .gbc, .sms, .gg, .sg, .sg1000, .pce, .ch8, .sc8, .sch8 or .bluefin-level games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
                 #[cfg(not(any(target_os="tvos",target_family="wasm")))]
                 Row::Remember=>if g.library.remembered{("Forget this source".into(),"Stop loading it on future launches. Games stay available until you close Bluefin.".into(),"This device only".into())}else{("Remember this source".into(),"Add a folder first, then choose this to reload its games automatically.".into(),"This device only".into())},
                 Row::Page(n)=>(if n<g.offset{"Previous games"}else{"More games"}.into(),format!("Page {} of {}",n/shelf::PAGE+1,g.personal.len().div_ceil(shelf::PAGE)),String::new()),
@@ -779,24 +779,14 @@ impl Bluefin {
                 );
             }
             if let Play::Nes(game) = play {
-                menu = menu
-                    .child(text(
-                        if game.system() == "NES" {
-                            "TetaNES 1.0.0 · Session only"
-                        } else {
-                            "vibe-emu-core 0.1.0 · Session only"
-                        },
-                        14.,
-                        MINT,
-                    ))
-                    .child(
-                        div()
-                            .id("engine-license")
-                            .w(px((width - 48.).clamp(220., 600.)))
-                            .max_h(px(110.))
-                            .overflow_y_scroll()
-                            .child(text(game.notices(), 13., MUTED)),
-                    );
+                menu = menu.child(text(game.engine(), 14., MINT)).child(
+                    div()
+                        .id("engine-license")
+                        .w(px((width - 48.).clamp(220., 600.)))
+                        .max_h(px(110.))
+                        .overflow_y_scroll()
+                        .child(text(game.notices(), 13., MUTED)),
+                );
             }
             if let Play::Chip(_) = play
                 && (CLASSICS..PARTIES).contains(&g.index)
@@ -946,7 +936,7 @@ impl Bluefin {
                     format!("{}  ·  Audio unavailable", game.system())
                 },
                 if search_input::touch_first() {
-                    "Hold the buttons to play. Start begins the game."
+                    game.controls()
                 } else if g.pad.status & 128 != 0 {
                     "D-pad to move  ·  A / B  ·  Start / Select  ·  Y for menu"
                 } else {
@@ -1082,11 +1072,7 @@ impl Bluefin {
             Play::Nes(game) => {
                 let controls = search_input::touch_first()
                     || cfg!(target_family = "wasm") && g.pad.status & 128 == 0;
-                let ratio = if game.system() == "NES" {
-                    256. / 240.
-                } else {
-                    160. / 144.
-                };
+                let ratio = game.aspect();
                 let horizontal = controls && width > 600. && height < 570.;
                 let h = (height
                     - if tight { 121. } else { 165. }
@@ -1116,6 +1102,7 @@ impl Bluefin {
                         .and_then(|game| match game {
                             Personal::Nes(path)
                             | Personal::Handheld(path)
+                            | Personal::Cart(_, path)
                             | Personal::Emulator(path) => Some(path),
                             _ => None,
                         }),

@@ -1,8 +1,11 @@
 {
   "schema": "bluefin-game-runtime-notices/v1",
-  "scope": "Conservative all-target normal-edge emulator dependency closure, excluding procedural macros and build-only edges. Final linkage and complete client graphs are not certified.",
+  "scope": "Conservative all-target normal-edge emulator dependency closure, including procedural macros and their normal dependencies. Build-only edges are excluded. Final linkage and complete client graphs are not certified.",
   "manifest": "apps/bluefin-gpui/Cargo.toml",
   "roots": [
+    "bluefin-vibe-web",
+    "pce-core",
+    "smsgg-core",
     "tetanes-core",
     "vibe-emu-core"
   ],
@@ -28,6 +31,26 @@
       ]
     },
     {
+      "package": "aho-corasick",
+      "version": "1.1.5",
+      "license": "Unlicense OR MIT",
+      "checksum": "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba",
+      "texts": [
+        {
+          "path": "COPYING",
+          "sha256": "01c266bced4a434da0051174d6bee16a4c82cf634e2679b6155d40d75012390f"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f"
+        },
+        {
+          "path": "UNLICENSE",
+          "sha256": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c"
+        }
+      ]
+    },
+    {
       "package": "base64",
       "version": "0.23.1",
       "license": "MIT OR Apache-2.0",
@@ -48,6 +71,18 @@
       "version": "2.0.1",
       "license": "MIT",
       "checksum": "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740",
+      "texts": [
+        {
+          "path": "LICENSE.md",
+          "sha256": "90d7e062634054e6866d3c81e6a2b3058a840e6af733e98e80bdfe1a7dec6912"
+        }
+      ]
+    },
+    {
+      "package": "bincode_derive",
+      "version": "2.0.1",
+      "license": "MIT",
+      "checksum": "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09",
       "texts": [
         {
           "path": "LICENSE.md",
@@ -90,6 +125,208 @@
           "sha256": "98181e7249d0c01737645ec982499ce99a0f07eb8f7d625b8840d799d10dbc01"
         }
       ]
+    },
+    {
+      "package": "bluefin-vibe-web",
+      "version": "0.1.0",
+      "license": "MIT",
+      "checksum": "apps/bluefin-gpui/vendor/vibe-emu-core-web-0.1.0",
+      "texts": [
+        {
+          "path": "LICENSE",
+          "sha256": "061693fbddb4f6c67f2cda54fd123dd1c0151ffaf926f0dca9230d2b5285749f"
+        },
+        {
+          "path": "THIRD_PARTY_LICENSES.md",
+          "sha256": "dacaa7ad9df39ee73fe3e6b7371ce35e53c9ead57cf77696eda79da28fddaed4"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "fe5b095d36e7afc6776532130d4bff8864370ac2f8de1352656876a605323462"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "2277c1ce4ff3e918922043084598b0354df5a89bb3cb24d6e156a2362921a37a"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "866b7eeb904218693b53b7143f9cbace662e19c808da958bb9afec0c53a07d71"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "68fe5332a469915404c4ed249e9285403559687d476588db7378a63be3a20e62"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "bc23ff6beb6a5c2159f500029613c32dfda90a08e7ebd6ef46bd168be6bee06e"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "f549c1c7d1b5645a16ffe6da873ee1ec5dcc0f47d6fc987b7b418986cc68f878"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "955175ed62c7214da1b890ab179afd0c884e3e91a0509a5101682954bd27566e"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "74fb47f9de3f726f58bf87067da6dbcb0dc957bf0e7e49df1c2a41940881f532"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "caa8f69528eaca0e784ac7c90c6bb924818512e05d2a3def34461503666e2738"
+        },
+        {
+          "path": "src/apu.rs (source comment)",
+          "sha256": "e405c27d5038a1c947317e6578db58336362a0be539bbdb7dd947cb981a541e0"
+        },
+        {
+          "path": "src/cgb_boot.rs (source comment)",
+          "sha256": "d0ca7cc157b044f85c5920d87c7b4c1a4cccb4f510baa1e5b1191eab43a1bbb6"
+        },
+        {
+          "path": "src/cgb_boot.rs (source comment)",
+          "sha256": "a7864423c3f3e14a8e7044678825abdec78fa8a9dc2fe2172d5fc999e14acf5e"
+        },
+        {
+          "path": "src/ppu.rs (source comment)",
+          "sha256": "45882a48893cad21d3e118c095d96339a19acd5706cba36b683655c1f7daf208"
+        },
+        {
+          "path": "src/ppu.rs (source comment)",
+          "sha256": "17b3b8c78a3f870531b3ba43a5d8e4cd3f40fc7ad11a3ccc18b752aece0bc095"
+        },
+        {
+          "path": "src/ppu.rs (source comment)",
+          "sha256": "73dadf4b699fc9008da9c8defd6dcdca6f4dc7556b19aa46cbee425ce5300b42"
+        },
+        {
+          "path": "src/ppu.rs (source comment)",
+          "sha256": "abcfab8d9df8eb0bb1ed99d9330b618fcb98c9b410ed3e5b2025555b5c073c68"
+        },
+        {
+          "path": "src/ppu.rs (source comment)",
+          "sha256": "96a3e2f4000e86e4fed8da14732536f20fa4d6d2fa191c47f5441fe9ec17e26e"
+        },
+        {
+          "path": "src/sgb.rs (source comment)",
+          "sha256": "18217f9c995b06eade7f7d802ea677ac5d071e34ba0c4febc2049dd821c677c0"
+        },
+        {
+          "path": "src/sgb.rs (source comment)",
+          "sha256": "b66281672b0eb6ec048bdbfabd45efaa578ee829a5e6f462e5e326eb42abb5a0"
+        }
+      ]
+    },
+    {
+      "package": "bumpalo",
+      "version": "3.20.4",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "65f94e99ddaf4f5d1782a6dae23f35d4293a9a01444a13135a6887017d353cee"
+        },
+        {
+          "path": "src/alloc.rs (source comment)",
+          "sha256": "4fa4efc313594028ed59ca6e690ee936334dd83fc1def07cbc82a0ee1af97cd1"
+        },
+        {
+          "path": "src/collections/mod.rs (source comment)",
+          "sha256": "adf1a0e285887bc3f2eab024764c82550454b236d8b5bfcb0337357dc694eae0"
+        },
+        {
+          "path": "src/collections/str/lossy.rs (source comment)",
+          "sha256": "58da8b6b8b0d2bee720583279d384e27454bf2771ace4a9a52e097652eb25e46"
+        },
+        {
+          "path": "src/collections/str/mod.rs (source comment)",
+          "sha256": "7d180a4ee4908ca52430012af77295a7923ac1a9fa0dc56514a10ea530f64287"
+        },
+        {
+          "path": "src/collections/string.rs (source comment)",
+          "sha256": "2bfdf1c90cb1bff08c29b76348919d79cc59f9bd469ddb965c45604c43293973"
+        }
+      ]
+    },
+    {
+      "package": "bytemuck",
+      "version": "1.25.2",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "checksum": "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2"
+        },
+        {
+          "path": "LICENSE-ZLIB",
+          "sha256": "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151"
+        }
+      ]
+    },
+    {
+      "package": "bytemuck_derive",
+      "version": "1.12.1",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "checksum": "6a1f896587b6f2c069c73d2f0913e2d590c3990285cd2f0b6aa02b786b4c679c",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "e3ba223bb1423f0aad8c3dfce0fe3148db48926d41e6fbc3afbbf5ff9e1c89cb"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2"
+        },
+        {
+          "path": "LICENSE-ZLIB",
+          "sha256": "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151"
+        }
+      ]
+    },
+    {
+      "package": "cdrom",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/cdrom",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/cdrom/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "common/cdrom",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/Cargo.toml": "c1d184988ec491d70f146ee23a4b97e72d89467bef26be23f0048c5ce07f55fd",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/src/bin/validator.rs": "87f670a29e61bc56095817f05d17e8cbdcc760acb5bd04b07c6bce2471f338fe",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/src/cdtime.rs": "03df7e1263f060ed8004107a5ba9dd31def4cfb3dee7e86316846d4c3f05dc34",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/src/cue.rs": "dc8fa588fac3d308d1a7be527497bb6d4dc124c69279b28cfb0bfcb16fdcfd73",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/src/lib.rs": "62c7c01ff4a92243ecac4f0bad11f63c74817298cf565fa450ed9e558689887a",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/src/reader/chd/tests.rs": "406657c84fbe708a11dd98d1f3093e1df31cb7966a99333b69b96b23930d4f62",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/src/reader/cuebin/tests.rs": "063d0eefda64df930d0c696cf82a7cbb64ca3c15c5c09d5ab5658cf5f46811fe",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/src/reader/cuebin.rs": "de9fcc835b6263ec419523a7e8cba88585584dba1020809d55dbf5aded14b28e",
+        "apps/bluefin-gpui/vendor/jgenesis/cdrom/src/reader.rs": "04f98af5cdc42ce13c244d1c79271b40e6d50a22b010b7edc2d271fec3efde44"
+      }
     },
     {
       "package": "cfg-if",
@@ -172,6 +409,38 @@
       ]
     },
     {
+      "package": "crc",
+      "version": "3.4.0",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "470355a7eed93fcc4281ec2e0f82ca3b94e7af1e4d83629f91de8cfac34d750e"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "3488679340a49ecc34d342c4009d2dabf76f4a21f12aec2ca99b15805d656544"
+        }
+      ]
+    },
+    {
+      "package": "crc-catalog",
+      "version": "2.5.0",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853",
+      "texts": [
+        {
+          "path": "https://github.com/akhilles/crc-catalog/blob/ed4ad631f22b05055c21a3a4127eb7cf6d75bb62/LICENSES/Apache-2.0.txt",
+          "sha256": "d3cdb764b98283ee7c3a3cea8d374e2a2957322374378d1f3263f4d512741fc3"
+        },
+        {
+          "path": "https://github.com/akhilles/crc-catalog/blob/ed4ad631f22b05055c21a3a4127eb7cf6d75bb62/LICENSES/MIT.txt",
+          "sha256": "5ef8fcfb6cccec8fcae043c834099a60c8b7406408db576e026d2b7e67dc5cf5"
+        }
+      ]
+    },
+    {
       "package": "crc32fast",
       "version": "1.5.6",
       "license": "MIT OR Apache-2.0",
@@ -220,6 +489,22 @@
       ]
     },
     {
+      "package": "deranged",
+      "version": "0.5.9",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e",
+      "texts": [
+        {
+          "path": "LICENSE-Apache",
+          "sha256": "edd65bdd88957a205c47d53fa499eed8865a70320f0f03f6391668cb304ea376"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "231c837c45eb53f108fb48929e488965bc4fcc14e9ea21d35f50e6b99d98685b"
+        }
+      ]
+    },
+    {
       "package": "dirs",
       "version": "6.0.0",
       "license": "MIT OR Apache-2.0",
@@ -250,6 +535,38 @@
           "sha256": "6a2e0ade09a7d5f816f11566fee2b151b32235a7fad52b41d49cce96f833c1a9"
         }
       ]
+    },
+    {
+      "package": "dsp",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/dsp",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/dsp/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "common/dsp",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/dsp/Cargo.toml": "12810884f752a66fd1b3422c2e9e128f20f47161e80d5a4d21f7edc7495dd638",
+        "apps/bluefin-gpui/vendor/jgenesis/dsp/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/dsp/src/design.rs": "18332771601552a243630203f3e909077235b0d3a57955223f4e8b36e6e2b1a0",
+        "apps/bluefin-gpui/vendor/jgenesis/dsp/src/iir.rs": "d17a35ba512261219c83702767f969af5217033dfa9ac1b53c8352b48bdcbc60",
+        "apps/bluefin-gpui/vendor/jgenesis/dsp/src/lib.rs": "21cdbf33ac256cfb3bda2b700812de682d869aa56a8c3768b3770f890c4d88e3",
+        "apps/bluefin-gpui/vendor/jgenesis/dsp/src/sinc/performance.rs": "c379c8560e5b24d7277b67f044427190773d7e96c1afdc2620a92e849427e9ba",
+        "apps/bluefin-gpui/vendor/jgenesis/dsp/src/sinc/quality.rs": "c14cdb60d5e936658b73d16cad2f2de7c124fd1c01fb59d3c9b718a678cdf60c",
+        "apps/bluefin-gpui/vendor/jgenesis/dsp/src/sinc.rs": "6821c53ab8a6fb9e982026dc656bd2433ad75a7f5bcc1c2f769827b4dece1bd7"
+      }
     },
     {
       "package": "equivalent",
@@ -368,6 +685,22 @@
       ]
     },
     {
+      "package": "futures-macro",
+      "version": "0.3.34",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "275c491d6d1160553c32fd6127061d7f9606c3ea25abfad6ca3f6ed088785427"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6652c868f35dfe5e8ef636810a4e576b9d663f3a17fb0f5613ad73583e1b88fd"
+        }
+      ]
+    },
+    {
       "package": "futures-sink",
       "version": "0.3.34",
       "license": "MIT OR Apache-2.0",
@@ -448,6 +781,36 @@
       ]
     },
     {
+      "package": "huc6280-emu",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/huc6280-emu",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/huc6280-emu/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "cpu/huc6280-emu",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/huc6280-emu/Cargo.toml": "6fbf59f6d10a35e0bfae109428a52a6899b349f0da5ec07c3f225aabc3f9a51b",
+        "apps/bluefin-gpui/vendor/jgenesis/huc6280-emu/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/huc6280-emu/src/bus.rs": "dcf9186b9f2fbbfa4b2236dcb8258934a80d642582e21aff8754a53d2a030f9a",
+        "apps/bluefin-gpui/vendor/jgenesis/huc6280-emu/src/instructions/disassemble.rs": "b21784a33aacf3643d48be748da983fb8e0e09f7c6d73f3a8237166dd081a50d",
+        "apps/bluefin-gpui/vendor/jgenesis/huc6280-emu/src/instructions.rs": "c93f9596e5867dcac9bea645e786841e8fd3e68973694d730fdc63aaa9c4c685",
+        "apps/bluefin-gpui/vendor/jgenesis/huc6280-emu/src/lib.rs": "64fd79653db4ba55f35ce133b05a22cbec7924b0a659a86ac26650e49c2cb29b"
+      }
+    },
+    {
       "package": "hybrid-array",
       "version": "0.4.16",
       "license": "MIT OR Apache-2.0",
@@ -510,6 +873,83 @@
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
       ]
+    },
+    {
+      "package": "jgenesis-common",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "common/jgenesis-common",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/Cargo.toml": "0f4a32f246b1dd28c2f289b81dada83b2be764d99f0c004d3a3fb20b5734c98e",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/audio/cubic_resampler.rs": "524659d2481ec9dd0b5a3f28f0152e48a0e10d85eaa5910dc567f20724f7e01d",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/audio/fir_resampler.rs": "2f6117c486439504044e134d83ce9c79e2b5e7ca5805e75187b7408ceaf9e17d",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/audio.rs": "06ec7f26ad9cfa08920af4265e47db6c6bbbbe764db78c69d56170e209104011",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/boxedarray.rs": "a9e4dd02b848670988d817444eeb297457438558befc265f94b9bbdf5717b8ab",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/cheats.rs": "3997ae389438b4e285515655a1216c513344ab6b8a75aebbec9f90dd1f6b68ee",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/debug.rs": "e616e54dfb48670f2863b36342d24ef5c29f7a3e56cab83197634029cf595772",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/frontend/finitefloat.rs": "433bbdb3a3cd2b6fe66bb1012584ab1b42085256f186dffdec9ef85cac74ece2",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/frontend.rs": "dbe2a9020b062fe0004a01fc818de0c4b969fcb509688238dde6c1f4f8e78191",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/input.rs": "d02110c1420812521764d525cd3dbf71cfec840c8b7c886e0e57521a6b4121aa",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/lib.rs": "92e6906fbb375af646f2c5d11fb9a17e9c487cfb17b8b48ae39697a7c9fd8db1",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/macros.rs": "97a59ef338a9527addaa88f8258054c6859567f71d98abf88f9ef364c16e2091",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/num.rs": "d512b93f7c6ae64d71168fd3f70b82ca902a6f231ce25ff5f1795502e2fbe0ef",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/patch/bps.rs": "f0dee546d328d6102a63f87e62936057e837cd286d1f37bf4c425a8a1a58a4ca",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/patch/ips.rs": "23928cbf87867edd9e599a38f95f73276e90982917252839ad67154f1447a57d",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/patch.rs": "75fc0aca2c2f22fb6d8dc712d8360a220916768ff30a76fb31df9182c4df2ceb",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/paths.rs": "cce3d14c40ae09b07d1e60352d7a3ef3998fff3d1791e6cc7f7c335022624587",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/rom.rs": "298b168512326a924dadb11dbdee081c78d08c1fe6d603964614b512aa946dc5",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/sync.rs": "d1baa5ddb28e4cc73f83902c6c376f321e23337e9269cd59ecc9ed93b18d6cf5",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-common/src/timeutils.rs": "a52fdb5f57e81397ff910b8ad3ffb0a9d4938fd3d94ad6db01c4b47021ae7197"
+      }
+    },
+    {
+      "package": "jgenesis-proc-macros",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "common/jgenesis-proc-macros",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/Cargo.toml": "168b3b88a4e217de6a47f5c9fd5f39d0e9994007557eca18be2e8be0ce4ac01c",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/src/config.rs": "3086ea129e16c2bbc44c7b642d67867c260a7b0f595516b3c3349199d44ea02e",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/src/encode.rs": "0ef0dec73d5efc660f21944a51f2b0655fc34d282ad38bc10972ef3a7c119365",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/src/enums.rs": "0c68b3497edde00fb1b56ddffe476663ea706db91ce84cbebd29f50ed4c64a62",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/src/lib.rs": "9123c4fce2bc825bc4c1da64261fbd70df114ae2449ef1fdd18ac1d835480ec2",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/src/partialclone.rs": "f894cab9c2f7d65dbf347d51c6b852ec1d7949053260d9056d44a853bc235c4d",
+        "apps/bluefin-gpui/vendor/jgenesis/jgenesis-proc-macros/src/serialization.rs": "2a83c91eb693f6dd379a45cbde5d531ae19aa3011309325ff6be3911dd75124c"
+      }
     },
     {
       "package": "js-sys",
@@ -696,6 +1136,174 @@
       ]
     },
     {
+      "package": "multiversion",
+      "version": "0.9.0",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "b4ca4bea16ffc3f443cf7d866912118196bfef4c6a1556ca00f9f9b00bb43f7c",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "3c92a19e541755a97e51b4c963aa4335bbf93b64574dfbc36a5636c2899f3ab9"
+        }
+      ]
+    },
+    {
+      "package": "multiversion-macros",
+      "version": "0.9.0",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "0d416831a7317ef4b08bee00b69cbbb9c8763da7959a7026244d6266869f9c83",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "3c92a19e541755a97e51b4c963aa4335bbf93b64574dfbc36a5636c2899f3ab9"
+        }
+      ]
+    },
+    {
+      "package": "num",
+      "version": "0.4.3",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "35bd024e8b2ff75562e5f34e7f4905839deb4b22955ef5e73d2fea1b9813cb23",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "src/lib.rs (source comment)",
+          "sha256": "ce2d442cad03465edd69cc32e84a882542eafe3ddd2872fd296af017022afd7d"
+        }
+      ]
+    },
+    {
+      "package": "num-bigint",
+      "version": "0.4.8",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "src/lib.rs (source comment)",
+          "sha256": "3ae581b4ff7e305647f4be3a738c9b0f49da57334b64de2e76800bec5e5ecf4f"
+        }
+      ]
+    },
+    {
+      "package": "num-complex",
+      "version": "0.4.6",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "73f88a1307638156682bada9d7604135552957b7818057dcef22705b4d509495",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "src/lib.rs (source comment)",
+          "sha256": "29c41b670114df4f016abbb45acd46081e275170356ac5bb6a658f8d5ca8e6b4"
+        }
+      ]
+    },
+    {
+      "package": "num-conv",
+      "version": "0.2.2",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441",
+      "texts": [
+        {
+          "path": "LICENSE-Apache",
+          "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "e2e245f2b566d0bfafb0f6a04c16b82d710c4e6e7d799e39bb4ef6e541b85b98"
+        }
+      ]
+    },
+    {
+      "package": "num-integer",
+      "version": "0.1.47",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "src/lib.rs (source comment)",
+          "sha256": "3ae581b4ff7e305647f4be3a738c9b0f49da57334b64de2e76800bec5e5ecf4f"
+        }
+      ]
+    },
+    {
+      "package": "num-iter",
+      "version": "0.1.46",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "src/lib.rs (source comment)",
+          "sha256": "3ae581b4ff7e305647f4be3a738c9b0f49da57334b64de2e76800bec5e5ecf4f"
+        }
+      ]
+    },
+    {
+      "package": "num-rational",
+      "version": "0.4.2",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "f83d14da390562dca69fc84082e73e548e1ad308d24accdedd2720017cb37824",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "src/lib.rs (source comment)",
+          "sha256": "3ae581b4ff7e305647f4be3a738c9b0f49da57334b64de2e76800bec5e5ecf4f"
+        }
+      ]
+    },
+    {
       "package": "num-traits",
       "version": "0.2.19",
       "license": "MIT OR Apache-2.0",
@@ -728,6 +1336,81 @@
       ]
     },
     {
+      "package": "pce-config",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/pce-config",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/pce-config/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "config/pce-config",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/pce-config/Cargo.toml": "875cb71d3b57344c6fec61f91564b90cef8feaa1b5050b5a84c0d814ae923deb",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-config/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-config/src/lib.rs": "8edee18292b0f33720e940f6d687118e52992437c3be97692149300b2bd835fd"
+      }
+    },
+    {
+      "package": "pce-core",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/pce-core",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/pce-core/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "backend/pce-core",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/Cargo.toml": "ef1ea40816c4860525c8ef9dbeb1029a94b37bd470f6f7753731eed14df9cecb",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/api/debug.rs": "f043a50b502b7a885de71e3ed18ab8fae890709fb053b47ae677a3bc00f11103",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/api.rs": "f1026e1abd42a46a2152618ba7c7f594c39550280c01ff23aa0829db2252940b",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/audio/constants.rs": "1d9c9643864c7468c307c5689dec360a9636550ff09e71a59be64468d8d94bfc",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/audio.rs": "7e6555b302ffe205bc041de16c6417863f9c2169d9d36c5367aa300e4db8e366",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/bus.rs": "7da4f57160dc9c118a5561d746bf53048f8e739cfbf1c662d83e29c238a25bf0",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/cartridge/arcadecard.rs": "f9516b748791a4274729f96c8b042ee4e1d99758d539d88cce0e581b1f7fdfee",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/cartridge.rs": "e4ecd7476cdd4d50d283bf90e4c50a7354352700ca196c8a979886c46cb3aef6",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/cd/adpcm/msm5205.rs": "25454dfbae637c9816c119d8a2f0bbb543dbbbb8a0e53573cd6a142cc0ca7d90",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/cd/adpcm.rs": "7bda0cf6a2dd1966bfc845de9768a66e5bfdf42f1426e88e6b23a188eac79e99",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/cd/scsi/seektime.rs": "22003321bda5a2406d325f767cbbb721ae513204c281ccc36faaf5368df9ab9b",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/cd/scsi.rs": "65a51e07a9c4be6ee587ecd9e076e59044b8599d9c8100a1d09ef39fa6608f4e",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/cd.rs": "e73647da750af57dbd5753c01dd3549cb9fec014dd197896a3d31bb5ff0f03b4",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/input.rs": "db0ea61fa5dc474e53558fdd89ecab4cf23fc1bf9549b0bac451162e398f16c6",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/lib.rs": "31d48e18884700c9b1659c6689ffe2c3cc37fc51cdaf2e90b0a30f0dded6ce6a",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/memory.rs": "d7951545342157beef9535a61ce86b5552aa57484ddd93a22575be44026e3ff7",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/psg.rs": "ece25aa662ce37c7a63fa434e8ada83296dde0ce289695553b589fa259971b28",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/video/palette.rs": "ae2bf89ccc0a37a882ae7f91093a9c6d76d9109ce0a44a0366323c446a2768c3",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/video/vce.rs": "d8f65c2fe15b868f122b60622ad60134f2cc1face71ab8027b74f786e3ddaccd",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/video/vdc/debug.rs": "e0b8918ae98ef7a5d56a4493d3c44662559f557b03b334a69a8ccad5847ea5fd",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/video/vdc/registers.rs": "b1c82a363de85adefeb71dfeb67f2c396ed9e2d3cf822fbea4139d300c83b633",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/video/vdc.rs": "8a1bc2c5effda215efc5d60c486009cebe7086dbe26e2534e956d8c69e496604",
+        "apps/bluefin-gpui/vendor/jgenesis/pce-core/src/video.rs": "fbe5b91e08a0371825bc34c05a9fb5542d26ea55fa03aef8978bcc6e176b5ce8"
+      }
+    },
+    {
       "package": "pin-project-lite",
       "version": "0.2.19",
       "license": "Apache-2.0 OR MIT",
@@ -736,6 +1419,54 @@
         {
           "path": "LICENSE-APACHE",
           "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "package": "powerfmt",
+      "version": "0.2.1",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958",
+      "texts": [
+        {
+          "path": "LICENSE-Apache",
+          "sha256": "155420c6403d4e0fca34105e3c03fdd6939b64c393c7ec6f95f5b72c5474eab0"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "070dbc7dda03a29296f2d58bdb9b7331af90f2abc9f31df22875d1eabaf29852"
+        }
+      ]
+    },
+    {
+      "package": "proc-macro2",
+      "version": "1.0.107",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "package": "quote",
+      "version": "1.0.47",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
         },
         {
           "path": "LICENSE-MIT",
@@ -832,6 +1563,58 @@
       ]
     },
     {
+      "package": "regex",
+      "version": "1.13.2",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        }
+      ]
+    },
+    {
+      "package": "regex-automata",
+      "version": "0.4.19",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        }
+      ]
+    },
+    {
+      "package": "regex-syntax",
+      "version": "0.8.12",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+        },
+        {
+          "path": "src/unicode_tables/LICENSE-UNICODE",
+          "sha256": "74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3"
+        }
+      ]
+    },
+    {
       "package": "rmp",
       "version": "0.8.15",
       "license": "MIT",
@@ -852,6 +1635,38 @@
         {
           "path": "LICENSE",
           "sha256": "979d35e1d157289100ba2a7eb13fffe4e7a1b93506c755c4c66890918e467c4e"
+        }
+      ]
+    },
+    {
+      "package": "rustc-hash",
+      "version": "2.1.4",
+      "license": "Apache-2.0 OR MIT",
+      "checksum": "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "95bd3988beee069fa2848f648dab43cc6e0b2add2ad6bcb17360caf749802bcc"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "30fefc3a7d6a0041541858293bcbea2dde4caa4c0a5802f996a7f7e8c0085652"
+        }
+      ]
+    },
+    {
+      "package": "rustversion",
+      "version": "1.0.23",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
       ]
     },
@@ -924,6 +1739,22 @@
       ]
     },
     {
+      "package": "serde_derive",
+      "version": "1.0.230",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
       "package": "serde_fmt",
       "version": "1.1.0",
       "license": "Apache-2.0 OR MIT",
@@ -982,6 +1813,71 @@
           "sha256": "8ce0830173fdac609dfb4ea603fdc002c2f4af0dc9b1a005653f5da9cf534b18"
         }
       ]
+    },
+    {
+      "package": "smsgg-config",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/smsgg-config",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/smsgg-config/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "config/smsgg-config",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-config/Cargo.toml": "c56cf16c85107ac59e0e6f7166b123e8c7abe3968ce413c1679dcaf42edfb1ba",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-config/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-config/src/cheats.rs": "f2f65ee9f1a350f95113bb02c20f7aab21d06dc688e92676e3defc5523efd593",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-config/src/lib.rs": "86486d1dc12beead7c644f561ccda0d04e2dec0ad17cf4c4497be73205d12cb1"
+      }
+    },
+    {
+      "package": "smsgg-core",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/smsgg-core",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "backend/smsgg-core",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/Cargo.toml": "9c589469283d39b688ff898447ca650384689ce1441325babc0c8c64a4f93986",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/api.rs": "f91958bdacbcb628afb9dd10ca9adfd24b245ddc16ac98d51c6ee3de0b69070a",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/audio.rs": "3e3d19a0dfb6c3bde8cf6fb0fb528286be399e04cc4cbed2c26a93e84f5224ac",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/bus.rs": "ebe334c12825761b6ee11b8c2cc2f7f308819624a2289fbe477f3a93e5aff86b",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/input.rs": "d1c7edb0125607a6a81ba79f1e7ea4166ceddaffa0fa5e88db3ca19f3235175f",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/lib.rs": "3e30a6f46189b6972f88aadc0dec17fefcc0ebe1d407d08292b862feea065f60",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/memory/mappers.rs": "db4fb2fed8e9139c7ff4d5f3cfd614dfa7700ad17a3568ca4e2892584b45f3f2",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/memory/metadata.rs": "ae0fb1005d71ed1458b1935e1533ecf153f618de684b3caa5caae195860640bb",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/memory.rs": "179ed541d47d773c136f96d6e8c3d12ce1ed9b3348812f084a0b3348a893352e",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/vdp/debug.rs": "fe07cc5aa10db97debe454c67dd5b9e71585f2b21d5a7bf12421a8beaa260227",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/vdp/tms9918.rs": "e0658631a1a208f5462712804bf72b1a68f068646aeffac6dfc49d0e402ceca2",
+        "apps/bluefin-gpui/vendor/jgenesis/smsgg-core/src/vdp.rs": "b04a6ab0d3fa368c63e817d7c0cfb8e86f182e558a07735f7f3c96d10c3f44f7"
+      }
     },
     {
       "package": "subtle",
@@ -1132,6 +2028,38 @@
       ]
     },
     {
+      "package": "syn",
+      "version": "2.0.119",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "package": "syn",
+      "version": "3.0.10",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
       "package": "tetanes-core",
       "version": "1.0.0",
       "license": "MIT OR Apache-2.0",
@@ -1164,10 +2092,133 @@
       ]
     },
     {
+      "package": "thiserror-impl",
+      "version": "2.0.21",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+        }
+      ]
+    },
+    {
+      "package": "ti-sn76489",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/ti-sn76489",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/ti-sn76489/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "backend/ti-sn76489",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/ti-sn76489/Cargo.toml": "71152f08b3c677b5098f70b3ff4520db7d95be21b77838acbe2337ad25377cc4",
+        "apps/bluefin-gpui/vendor/jgenesis/ti-sn76489/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/ti-sn76489/src/lib.rs": "595b5db7ce6611b0447632bb2ddcee973fca6ebda66614eb6e219dffed39045d"
+      }
+    },
+    {
+      "package": "time",
+      "version": "0.3.55",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134",
+      "texts": [
+        {
+          "path": "LICENSE-Apache",
+          "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "2537228d9a1b44a5dc595241349cae7090b326c8de165aaf89bfddef4a00d0fc"
+        }
+      ]
+    },
+    {
+      "package": "time-core",
+      "version": "0.1.9",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109",
+      "texts": [
+        {
+          "path": "LICENSE-Apache",
+          "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "2537228d9a1b44a5dc595241349cae7090b326c8de165aaf89bfddef4a00d0fc"
+        }
+      ]
+    },
+    {
+      "package": "time-macros",
+      "version": "0.2.32",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85",
+      "texts": [
+        {
+          "path": "LICENSE-Apache",
+          "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "2537228d9a1b44a5dc595241349cae7090b326c8de165aaf89bfddef4a00d0fc"
+        }
+      ]
+    },
+    {
+      "package": "tinyvec",
+      "version": "1.13.3",
+      "license": "Zlib OR Apache-2.0 OR MIT",
+      "checksum": "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE.md",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "LICENSE-MIT.md",
+          "sha256": "fd80a26fbb3f644af1fa994134446702932968519797227e07a1368dea80f0bc"
+        },
+        {
+          "path": "LICENSE-ZLIB.md",
+          "sha256": "84b34dd7608f7fb9b17bd588a6bf392bf7de504e2716f024a77d89f1b145a151"
+        }
+      ]
+    },
+    {
       "package": "tracing",
       "version": "0.1.44",
       "license": "MIT",
       "checksum": "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100",
+      "texts": [
+        {
+          "path": "LICENSE",
+          "sha256": "898b1ae9821e98daf8964c8d6c7f61641f5f5aa78ad500020771c0939ee0dea1"
+        }
+      ]
+    },
+    {
+      "package": "tracing-attributes",
+      "version": "0.1.32",
+      "license": "MIT",
+      "checksum": "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64",
       "texts": [
         {
           "path": "LICENSE",
@@ -1428,10 +2479,54 @@
       ]
     },
     {
+      "package": "virtue",
+      "version": "0.0.18",
+      "license": "MIT",
+      "checksum": "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1",
+      "texts": [
+        {
+          "path": "LICENSE.md",
+          "sha256": "ddcbb6914b62d5bebc3cb58ebe8d2738ffa9a48555469bbcbe65159979b878cf"
+        }
+      ]
+    },
+    {
       "package": "wasm-bindgen",
       "version": "0.2.130",
       "license": "MIT OR Apache-2.0",
       "checksum": "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397"
+        }
+      ]
+    },
+    {
+      "package": "wasm-bindgen-macro",
+      "version": "0.2.130",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397"
+        }
+      ]
+    },
+    {
+      "package": "wasm-bindgen-macro-support",
+      "version": "0.2.130",
+      "license": "MIT OR Apache-2.0",
+      "checksum": "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a",
       "texts": [
         {
           "path": "LICENSE-APACHE",
@@ -1524,6 +2619,72 @@
       ]
     },
     {
+      "package": "ym-opll",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/ym-opll",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/ym-opll/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "backend/ym-opll",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/ym-opll/Cargo.toml": "b3087f2982f1740ca25c8321c6ded2331b275c3ea1471cba1ade97b324b47ab0",
+        "apps/bluefin-gpui/vendor/jgenesis/ym-opll/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/ym-opll/src/lib.rs": "aaac98f6fc64fcd17fe2cb998430f9d8821f06aca2ea4942e135d21f381bed6f"
+      }
+    },
+    {
+      "package": "z80-emu",
+      "version": "0.15.1",
+      "license": "GPL-3.0-only",
+      "checksum": "apps/bluefin-gpui/vendor/jgenesis/z80-emu",
+      "texts": [
+        {
+          "path": "https://github.com/jsgroth/jgenesis/blob/0c8b052428efc1567d902694ca8e70481edf4bf8/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        },
+        {
+          "path": "apps/bluefin-gpui/vendor/jgenesis/z80-emu/LICENSE",
+          "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+        }
+      ],
+      "upstream": {
+        "repository": "https://github.com/jsgroth/jgenesis",
+        "revision": "0c8b052428efc1567d902694ca8e70481edf4bf8",
+        "path": "cpu/z80-emu",
+        "license_sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986"
+      },
+      "source_files": {
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/Cargo.toml": "5dd67198804816c632e7a0fff5402ac36cd00ad0b0ac753a0b7dd02bfcfd5d85",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/LICENSE": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core/instructions/arithmetic.rs": "495f0eea65647d8114e3fcdc3fc49b987ae501589a8a6a1adbbf1e40e7e2f5e3",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core/instructions/bits.rs": "0c5547bcdab7478f07638049a70c4f8489377b2221c155e9aa79c2e036efbd89",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core/instructions/control.rs": "e370c31f36e46d387bfd7d03c582d5a9e11c4d63dbfa76620ba5ddd2e5f95e59",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core/instructions/io.rs": "732e448ae43de2134c6e35b80d0eb1d72d03e655f21656ee2ca8ee6d27bbb1c3",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core/instructions/jump.rs": "0761c44575347c3035b7753b818ad5605e7b5f2dc33a28a2fb624464fdfeb788",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core/instructions/load.rs": "c96f5d450197a2a81e7b6c9dc0204f3abfe13f0881a4c4b13bc0119b6f94c771",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core/instructions/mnemonics.rs": "f4f7e365baf310d79236c1c5c55e8746bfa7b15e2e00d68af915506edca7fa32",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core/instructions.rs": "16812479424d64776a6edfebf681a01b38dcdee1549d1b47c30edcb77dbbe478",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/core.rs": "d71dca05a8f059e1a2c19d89832c82cb1f7c8e3df3a44dbffb70686f143c0e7b",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/debug.rs": "924e14c3b5ee5c4d10e4858cc3749ad35dbefdfa1164e90cea1ce6008a3d5c9d",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/disassemble.rs": "4471f6f2087786d18533ec0b9b17c33ec026ce862fc16d368318af608457ceae",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/lib.rs": "ea7c5bd7943f1ffed6ac53e096a84202b8edbe039dc98b7453ee4ab97911b15d",
+        "apps/bluefin-gpui/vendor/jgenesis/z80-emu/src/traits.rs": "b2037b9cdc41e6847ace13c6d425ffb13b04b6b8511d669dc8033732be6dc109"
+      }
+    },
+    {
       "package": "zerocopy",
       "version": "0.8.66",
       "license": "BSD-2-Clause OR Apache-2.0 OR MIT",
@@ -1576,6 +2737,38 @@
       ]
     },
     {
+      "package": "zerocopy-derive",
+      "version": "0.8.66",
+      "license": "BSD-2-Clause OR Apache-2.0 OR MIT",
+      "checksum": "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "9d185ac6703c4b0453974c0d85e9eee43e6941009296bb1f5eb0b54e2329e9f3"
+        },
+        {
+          "path": "LICENSE-BSD",
+          "sha256": "83c1763356e822adde0a2cae748d938a73fdc263849ccff6b27776dff213bd32"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "1a2f5c12ddc934d58956aa5dbdd3255fe55fd957633ab7d0d39e4f0daa73f7df"
+        },
+        {
+          "path": "src/derive/project.rs (source comment)",
+          "sha256": "7e1d26e2d548b5c0de9bfbdc734061c564e70c608e22b7eacfb271cdf24b5163"
+        },
+        {
+          "path": "src/lib.rs (source comment)",
+          "sha256": "8473470dcdf30e2b2adc789ad0fd4d3fa2675fa0bb324257e0551000f97f3955"
+        },
+        {
+          "path": "src/output_tests/mod.rs (source comment)",
+          "sha256": "0a25de49c8803df2953b5cb0af004132c01cdcebfef974560f14d84f7b03d489"
+        }
+      ]
+    },
+    {
       "package": "zeroize",
       "version": "1.9.2",
       "license": "Apache-2.0 OR MIT",
@@ -1588,6 +2781,22 @@
         {
           "path": "LICENSE-MIT",
           "sha256": "8c7516d4b27b1e495be5e38b612298b63de48d05f49cdac94f70f3cd70f8864b"
+        }
+      ]
+    },
+    {
+      "package": "zeroize_derive",
+      "version": "1.5.0",
+      "license": "Apache-2.0 OR MIT",
+      "checksum": "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328",
+      "texts": [
+        {
+          "path": "LICENSE-APACHE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+        },
+        {
+          "path": "LICENSE-MIT",
+          "sha256": "b8c6939380a400f53e11923d50fcc4dd2fa1ba8339fd9d04cda38a0251b6c9b0"
         }
       ]
     },
@@ -1617,7 +2826,7 @@
     }
   ],
   "combined_notice": {
-    "path": "third-party/texts/e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7.txt",
-    "sha256": "e73d2a4ded57183caf058a28bf6ffc450e71f039c4f49e160c8570d2807b4fb7"
+    "path": "third-party/texts/fa3e1d232edd7124e4512acdba1abcb55d1ad55222e1c8e6b5a1e45eb59a904d.txt",
+    "sha256": "fa3e1d232edd7124e4512acdba1abcb55d1ad55222e1c8e6b5a1e45eb59a904d"
   }
 }

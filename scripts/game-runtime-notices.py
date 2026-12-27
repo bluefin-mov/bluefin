@@ -15,11 +15,61 @@ ROOT = Path(__file__).resolve().parents[1]
 LEGAL = ROOT / 'docs/legal/bluefin-clients'
 MANIFEST = 'apps/bluefin-gpui/Cargo.toml'
 LOCK = ROOT / 'apps/bluefin-gpui/Cargo.lock'
-ROOTS = {'tetanes-core', 'vibe-emu-core'}
+ROOTS = {'tetanes-core', 'vibe-emu-core', 'bluefin-vibe-web', 'smsgg-core', 'pce-core'}
+JGENESIS = 'apps/bluefin-gpui/vendor/jgenesis'
+JGENESIS_REV = '0c8b052428efc1567d902694ca8e70481edf4bf8'
+JGENESIS_LICENSE = '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986'
+JGENESIS_FOLDERS = {
+    'cdrom': 'common', 'dsp': 'common', 'jgenesis-common': 'common',
+    'jgenesis-proc-macros': 'common', 'huc6280-emu': 'cpu', 'z80-emu': 'cpu',
+    'pce-config': 'config', 'smsgg-config': 'config', 'pce-core': 'backend',
+    'smsgg-core': 'backend', 'ti-sn76489': 'backend', 'ym-opll': 'backend',
+}
+
+def vendored_notices(reader, name, version, license_id, pin):
+    if (name not in JGENESIS_FOLDERS or pin != f'{JGENESIS}/{name}' or
+            version != '0.15.1' or license_id != 'GPL-3.0-only'):
+        raise ValueError('Review jgenesis crate provenance for ' + name)
+    files = dict(reader.local_files(pin))
+    meta = tomllib.loads(files['Cargo.toml'].decode())['package']
+    if (meta['name'], meta['version'], meta['license']) != (name, version, license_id):
+        raise ValueError('Vendored jgenesis manifest differs for ' + name)
+    license_data = (ROOT / JGENESIS / 'LICENSE').read_bytes()
+    if sha(license_data) != JGENESIS_LICENSE:
+        raise ValueError('Vendored jgenesis GPL text changed')
+    yield f'https://github.com/jsgroth/jgenesis/blob/{JGENESIS_REV}/LICENSE', license_data
+    seen = set()
+    for path, data in sorted(files.items()):
+        if reader.NOTICE.search(path.rsplit('/', 1)[-1]):
+            yield pin + '/' + path, data
+        if path.endswith(reader.SOURCE):
+            for match in reader.COMMENT.finditer(data):
+                block = match[0].removesuffix(b'*/').rstrip(b'\r\n')
+                if reader.COPYRIGHT.search(block) and block not in seen:
+                    seen.add(block)
+                    yield pin + '/' + path + ' (source comment)', block
 # This release omits the workspace-root license from its published archive.
 VALUABLE = ('ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65',
             '9efc29b6e58cef28f6566a47aa7e142a55fead77',
             'ed60d479b8fd1f64e9cbc3de449a16a53ac1b3d1b6aeb9bf9d190a8e93061b44')
+
+CRC_CATALOG = (
+    '217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853', 'ed4ad631f22b05055c21a3a4127eb7cf6d75bb62',
+    {'Apache-2.0.txt': 'd3cdb764b98283ee7c3a3cea8d374e2a2957322374378d1f3263f4d512741fc3',
+     'MIT.txt': '5ef8fcfb6cccec8fcae043c834099a60c8b7406408db576e026d2b7e67dc5cf5'},
+)
+
+def crc_catalog_notices(reader, license_id, pin):
+    checksum, revision, texts = CRC_CATALOG
+    files = dict(reader.registry_files('crc-catalog-2.5.0', pin))
+    vcs = json.loads(files['.cargo_vcs_info.json'])
+    if pin != checksum or license_id != 'MIT OR Apache-2.0' or vcs['git']['sha1'] != revision:
+        raise ValueError('Review crc-catalog license provenance')
+    for name, digest in sorted(texts.items()):
+        data = (LEGAL / f'third-party/texts/{digest}.txt').read_bytes()
+        if sha(data) != digest:
+            raise ValueError('Upstream crc-catalog license text changed')
+        yield f'https://github.com/akhilles/crc-catalog/blob/{revision}/LICENSES/{name}', data
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -35,11 +85,11 @@ def generate(meta):
     nodes = {p['id']: p for p in meta['resolve']['nodes']}
     pending = [p['id'] for p in meta['packages'] if p['name'] in ROOTS]
     if {packages[k]['name'] for k in pending} != ROOTS:
-        raise ValueError('Both emulator crates must be resolved')
+        raise ValueError('All emulator roots must be resolved')
     visited = set()
     while pending:
         key = pending.pop()
-        if key in visited or any('proc-macro' in t['kind'] for t in packages[key]['targets']):
+        if key in visited:
             continue
         visited.add(key)
         for edge in nodes[key]['deps']:
@@ -59,8 +109,12 @@ def generate(meta):
     for key in sorted(visited, key=lambda k: (packages[k]['name'], packages[k]['version'])):
         package = packages[key]
         name, version, license_id = package['name'], package['version'], package['license']
-        pin = locks[name, version]['checksum']
-        if (name, version) == ('valuable', '0.1.1'):
+        pin = locks[name, version].get('checksum') or str(Path(package['manifest_path']).parent.relative_to(ROOT))
+        if pin.startswith(JGENESIS + '/'):
+            parts = list(vendored_notices(reader, name, version, license_id, pin))
+        elif (name, version) == ('crc-catalog', '2.5.0'):
+            parts = list(crc_catalog_notices(reader, license_id, pin))
+        elif (name, version) == ('valuable', '0.1.1'):
             checksum, revision, digest = VALUABLE
             files = dict(reader.registry_files('valuable-0.1.1', pin))
             vcs = json.loads(files['.cargo_vcs_info.json'])
@@ -88,15 +142,25 @@ def generate(meta):
             refs.append('../' + relative)
             origins.append(dict(path=origin, sha256=digest))
             grouped[data].append(f'{name} v{version} | {origin}')
-        entries.append(dict(package=name, version=version, texts=sorted(set(refs)), reference=f'https://crates.io/crates/{name}/{version}'))
-        evidence.append(dict(package=name, version=version, license=license_id, checksum=pin, texts=origins))
-    scope = 'Conservative all-target normal-edge emulator dependency closure, excluding procedural macros and build-only edges. Final linkage and complete client graphs are not certified.'
+        reference = (f'https://github.com/jsgroth/jgenesis/tree/{JGENESIS_REV}/{JGENESIS_FOLDERS[name]}/{name}'
+                     if pin.startswith(JGENESIS + '/') else package.get('repository')
+                     if not package.get('source') else f'https://crates.io/crates/{name}/{version}')
+        entries.append(dict(package=name, version=version, texts=sorted(set(refs)), reference=reference))
+        record = dict(package=name, version=version, license=license_id, checksum=pin, texts=origins)
+        if pin.startswith(JGENESIS + '/'):
+            record['upstream'] = dict(repository='https://github.com/jsgroth/jgenesis', revision=JGENESIS_REV,
+                                     path=f'{JGENESIS_FOLDERS[name]}/{name}', license_sha256=JGENESIS_LICENSE)
+            record['source_files'] = {str(file.relative_to(ROOT)): sha(file.read_bytes())
+                                     for file in sorted(Path(package['manifest_path']).parent.rglob('*'))
+                                     if file.is_file()}
+        evidence.append(record)
+    scope = 'Conservative all-target normal-edge emulator dependency closure, including procedural macros and their normal dependencies. Build-only edges are excluded. Final linkage and complete client graphs are not certified.'
     audit = dict(schema='bluefin-game-runtime-notices/v1', scope=scope, manifest=MANIFEST,
                  roots=sorted(ROOTS), packages=evidence)
     output = {}
     lines = ['Bluefin game runtime copyright and license notices', scope, '', f'{len(entries)} dependency candidates. Identical texts are grouped below.',
              'Original files and source copyright blocks are identified by package and path.',
-             'No game ROM, external boot firmware or proprietary content is supplied.', '']
+             'No third-party game ROM, external boot firmware or proprietary content is supplied.', '']
     combined = '\n'.join(lines).encode()
     for data, origins in sorted(grouped.items(), key=lambda item: item[1][0]):
         combined += b'\n===== Game runtime notice =====\n' + '\n'.join(origins).encode() + b'\n\n' + data + b'\n'

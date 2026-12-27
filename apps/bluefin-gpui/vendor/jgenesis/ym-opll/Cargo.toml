@@ -1,0 +1,13 @@
+# Bluefin, 2026-12-27. Standalone subset of jgenesis. See ../README.md.
+[package]
+name = "ym-opll"
+version = "0.15.1"
+license = "GPL-3.0-only"
+publish = false
+edition = "2024"
+
+[dependencies]
+jgenesis-common = { path = "../jgenesis-common" }
+
+bincode = { version = "2", features = ["derive"] }
+log = { version = "0.4" }

@@ -7,6 +7,9 @@ use moonlight::Moonlight;
 pub enum Personal {
     Level(String),
     MemoryNes(Vec<u8>),
+    MemoryCart(cartridge::Kind, Vec<u8>),
+    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    Cart(cartridge::Kind, std::path::PathBuf),
     MemoryHandheld(Vec<u8>),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     Handheld(std::path::PathBuf),
@@ -26,14 +29,30 @@ pub enum Personal {
 impl Personal {
     pub(super) fn console(&self) -> bool {
         match self {
-            Self::MemoryNes(_) | Self::MemoryHandheld(_) => true,
+            Self::MemoryNes(_) | Self::MemoryHandheld(_) | Self::MemoryCart(..) => true,
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Self::Nes(_) | Self::Handheld(_) => true,
+            Self::Nes(_) | Self::Handheld(_) | Self::Cart(..) => true,
             _ => false,
         }
     }
     pub(super) fn load_console(&self) -> Option<Box<nes::Console>> {
         match self {
+            Self::MemoryCart(kind, bytes) => nes::Console::cartridge(*kind, bytes.clone()),
+            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            Self::Cart(kind, path) => {
+                use std::io::Read;
+                let meta = path.symlink_metadata().ok()?;
+                if !meta.is_file() || !kind.accepts(usize::try_from(meta.len()).ok()?) {
+                    return None;
+                }
+                let mut bytes = Vec::with_capacity(meta.len() as usize);
+                std::fs::File::open(path)
+                    .ok()?
+                    .take(cartridge::LIMIT as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                nes::Console::cartridge(*kind, bytes)
+            }
             Self::MemoryNes(data) => nes::Console::new(data),
             Self::MemoryHandheld(data) => nes::Console::handheld(data.clone()),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -145,11 +164,19 @@ fn read_unhashed(path: std::path::PathBuf) -> Option<(String, Personal)> {
             }
         }
         "gb" | "gbc" => Personal::Handheld(path),
-        "rom" | "a26" | "a52" | "a78" | "lnx" | "ngp" | "ngc" | "ws" | "wsc" | "sg" | "32x"
-        | "smd" | "sgx" | "fds" | "unf" | "unif" | "vb" | "d64" | "adf" | "mx1" | "mx2" | "gba"
-        | "sfc" | "smc" | "n64" | "z64" | "v64" | "gen" | "md" | "sms" | "gg" | "nds" | "pce"
-        | "iso" | "cue" | "bin" | "chd" | "cso" | "pbp" | "gdi" | "m3u" | "zip" | "7z" | "3ds"
-        | "cia" | "wbfs" | "rvz" | "gcm" | "wad" | "dol" => Personal::Emulator(path),
+        "sms" | "gg" | "sg" | "sg1000" | "pce" => {
+            let kind = cartridge::Kind::parse(&ext)?;
+            if kind.accepts(usize::try_from(meta.len()).ok()?) {
+                Personal::Cart(kind, path)
+            } else {
+                Personal::Emulator(path)
+            }
+        }
+        "rom" | "a26" | "a52" | "a78" | "lnx" | "ngp" | "ngc" | "ws" | "wsc" | "32x" | "smd"
+        | "sgx" | "fds" | "unf" | "unif" | "vb" | "d64" | "adf" | "mx1" | "mx2" | "gba" | "sfc"
+        | "smc" | "n64" | "z64" | "v64" | "gen" | "md" | "nds" | "iso" | "cue" | "bin" | "chd"
+        | "cso" | "pbp" | "gdi" | "m3u" | "zip" | "7z" | "3ds" | "cia" | "wbfs" | "rvz" | "gcm"
+        | "wad" | "dol" => Personal::Emulator(path),
         _ => return None,
     };
     Some((name, game))
@@ -158,7 +185,9 @@ fn read_unhashed(path: std::path::PathBuf) -> Option<(String, Personal)> {
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 fn identify(game: &Personal) {
     match game {
-        Personal::Nes(p) | Personal::Handheld(p) | Personal::Emulator(p) => identity::remember(p),
+        Personal::Nes(p) | Personal::Handheld(p) | Personal::Cart(_, p) | Personal::Emulator(p) => {
+            identity::remember(p)
+        }
         _ => {}
     }
 }
@@ -252,6 +281,14 @@ pub(super) fn same(existing: &Personal, game: &Personal) -> bool {
         (Personal::WebSteam(a), Personal::WebSteam(b)) => a == b,
         (Personal::Level(a), Personal::Level(b)) => a == b,
         (Personal::MemoryNes(a), Personal::MemoryNes(b)) => a == b,
+        (Personal::MemoryCart(ka, a), Personal::MemoryCart(kb, b)) => ka == kb && a == b,
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        (Personal::Cart(ka, a), Personal::Cart(kb, b)) => ka == kb && identity::same(a, b),
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        (Personal::MemoryCart(ka, b), Personal::Cart(kb, p))
+        | (Personal::Cart(kb, p), Personal::MemoryCart(ka, b)) => {
+            ka == kb && identity::bytes_match(p, b)
+        }
         (Personal::Chip(a), Personal::Chip(b))
         | (Personal::SuperChip(a), Personal::SuperChip(b)) => a == b,
         (Personal::MemoryHandheld(a), Personal::MemoryHandheld(b)) => a == b,
@@ -284,6 +321,13 @@ impl Games {
                 Personal::SuperChip(bytes)
             }
             "chip" | "ch8" if (2..=chip::LIMIT).contains(&bytes.len()) => Personal::Chip(bytes),
+            "sms" | "gg" | "gamegear" | "sg" | "sg1000" | "pce" => {
+                let system = cartridge::Kind::parse(kind)?;
+                if !system.accepts(bytes.len()) {
+                    return None;
+                }
+                Personal::MemoryCart(system, bytes)
+            }
             "nes" if bytes.len() <= 2097168 && nes::supported(&bytes) => Personal::MemoryNes(bytes),
             "handheld" | "gb" | "gbc"
                 if bytes.len() <= 8388608 && nes::handheld_supported(&bytes) =>
@@ -327,12 +371,17 @@ impl Games {
             Personal::Level(_) => {
                 "Collect every gem and reach the exit. Edit to make your own version."
             }
-            Personal::MemoryNes(bytes) | Personal::MemoryHandheld(bytes) => {
+            Personal::MemoryNes(bytes)
+            | Personal::MemoryHandheld(bytes)
+            | Personal::MemoryCart(_, bytes) => {
                 if self
                     .personal
                     .iter()
                     .filter_map(|p| {
-                        if let Personal::MemoryNes(b) | Personal::MemoryHandheld(b) = p {
+                        if let Personal::MemoryNes(b)
+                        | Personal::MemoryHandheld(b)
+                        | Personal::MemoryCart(_, b) = p
+                        {
                             Some(b.len())
                         } else {
                             None
@@ -347,7 +396,7 @@ impl Games {
                 "Console game · Runs here for this session"
             }
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Personal::Handheld(_) => {
+            Personal::Handheld(_) | Personal::Cart(..) => {
                 "Play here with a controller or keyboard. Open in your emulator for persistent saves."
             }
             #[cfg(target_family = "wasm")]
@@ -408,6 +457,12 @@ pub(super) fn browser_game(pair: wasm_bindgen::JsValue) -> Option<(String, Perso
         Some("nes") if bytes.length() <= 2097168 => {
             let data = bytes.to_vec();
             return nes::supported(&data).then_some((name, Personal::MemoryNes(data)));
+        }
+        Some(kind)
+            if cartridge::Kind::parse(kind).is_some()
+                && bytes.length() <= cartridge::LIMIT as u32 =>
+        {
+            return Some((name, Games::parse_bytes(kind, bytes.to_vec())?));
         }
         Some("handheld") if (32768..=8388608).contains(&bytes.length()) => {
             let data = bytes.to_vec();
@@ -711,7 +766,7 @@ impl Bluefin {
                 }
                 let count = g.personal.len() - before;
                 g.notice = if count == 0 {
-                    if cfg!(target_family="wasm") {"No new games. Choose a .bluefin-level, .ch8, .sc8, .sch8, .nes, .gb or .gbc file. Cartridge limit 64 MiB per session."}else{"No new games. Choose a level, supported ROM or game shortcut."}.into()
+                    if cfg!(target_family="wasm") {"No new games. Choose a .bluefin-level, .ch8, .sc8, .sch8, .nes, .gb, .gbc, .sms, .gg, .sg, .sg1000 or .pce file. Cartridge limit 64 MiB per session."}else{"No new games. Choose a level, supported ROM or game shortcut."}.into()
                 } else {
                     format!("Added {count} for this session")
                 };

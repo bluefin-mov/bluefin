@@ -40,6 +40,12 @@ roxmltree = "0.21.2"
 zeno = "0.3.3"
 
 tetanes-core = "=1.0.0"
+bincode = "2.0.1"
+smsgg-core = { path = "vendor/jgenesis/smsgg-core" }
+pce-core = { path = "vendor/jgenesis/pce-core" }
+smsgg-config = { path = "vendor/jgenesis/smsgg-config" }
+pce-config = { path = "vendor/jgenesis/pce-config" }
+jgenesis-common = { path = "vendor/jgenesis/jgenesis-common" }
 
 [target.'cfg(not(target_arch="wasm32"))'.dependencies]
 vibe-emu-core = { version = "=0.1.0", default-features = false }
@@ -86,4 +92,25 @@ png = "0.18"
 opt-level = 3
 
 [profile.dev.package.vibe-emu-core]
+opt-level = 3
+
+[profile.dev.package.smsgg-core]
+opt-level = 3
+
+[profile.dev.package.z80-emu]
+opt-level = 3
+
+[profile.dev.package.pce-core]
+opt-level = 3
+
+[profile.dev.package.huc6280-emu]
+opt-level = 3
+
+[profile.dev.package.dsp]
+opt-level = 3
+
+[profile.dev.package.ti-sn76489]
+opt-level = 3
+
+[profile.dev.package.ym-opll]
 opt-level = 3

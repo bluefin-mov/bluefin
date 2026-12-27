@@ -14,7 +14,7 @@ from pathlib import Path
 import unicodedata
 from urllib.parse import quote
 
-LIMITS = {'.ch8': 3584, '.sc8': 3584, '.sch8': 3584, '.nes': 2097168, '.gb': 8388608, '.gbc': 8388608, '.bluefin-level': 4096}
+LIMITS = {'.ch8': 3584, '.sc8': 3584, '.sch8': 3584, '.nes': 2097168, '.gb': 8388608, '.gbc': 8388608, '.sms': 4194304, '.gg': 4194304, '.sg': 4194304, '.sg1000': 4194304, '.pce': 4194304, '.bluefin-level': 4096}
 
 def build(folder, output=None):
     root = Path(folder).absolute()
@@ -45,7 +45,7 @@ def build(folder, output=None):
             if len(data) != stat.st_size or file.stat().st_mtime_ns != stat.st_mtime_ns:
                 raise ValueError('A game changed during generation. Retry after it finishes saving')
             digest = hashlib.sha256(data).hexdigest()
-            profile = {'.sch8': '.sc8', '.gbc': '.gb'}.get(suffix, suffix)
+            profile = {'.sch8': '.sc8', '.gbc': '.gb', '.sg1000': '.sg'}.get(suffix, suffix)
             if (profile, digest) in seen:
                 continue
             seen.add((profile, digest))
