@@ -319,7 +319,16 @@ async function media(event, session, upstream) {
       async pull(output){try{const {done,value}=await boundedRead(active.reader,controller);if(done){finish();output.close();}else{output.enqueue(value);}}catch(_){finish();controller.abort();output.error(Error('Media stream interrupted or idle'));}},
       async cancel(){controller.abort();await active.reader.cancel().catch(()=>{});finish();}
     },{highWaterMark:0});
-    return new Response(body,{status:response.status,headers:safe});
+    // WebKit can stop pumping a custom response stream after reading its
+    // last bytes, blocking both native range playback and the next worker
+    // message (including clear). A native identity transform drives pulls
+    // independently, passes the same chunks on, and propagates cancellation.
+    // Keep the direct path elsewhere. Never collect an entire song or movie.
+    const agent = self.navigator?.userAgent || '';
+    const usePipe = /AppleWebKit\//.test(agent) && !/(?:Chrome|Chromium)\//.test(agent)
+      && typeof TransformStream === 'function';
+    return new Response(usePipe ? body.pipeThrough(new TransformStream()) : body,
+      {status:response.status,headers:safe});
   } catch (_) {controller.abort();await active.reader?.cancel().catch(()=>{});finish();return new Response(null,{status:502,headers:{'Cache-Control':'no-store'}});}
 }
 

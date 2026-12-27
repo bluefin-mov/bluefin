@@ -182,6 +182,28 @@ test('paired page batches wire frames without delaying the first frame or changi
  assert.equal(source.state().free,1);
  await s.message('a',{op:'clear'});
 });
+test('WebKit forwards paired audio incrementally and cancels the owner before replacement',async()=>{
+ const s=setup(),source=frames(Array(96).fill(8192));
+ s.scope.navigator={userAgent:'AppleWebKit/605.1.15 Mobile'};
+ let pipes=0;
+ s.context.TransformStream=class extends TransformStream{constructor(){super();pipes++;}};
+ const page=pairedPage(s,async()=>source);
+ const start={op:'start',base:'https://server.example/root/',authorization:'',meshHandle:'bluefin-mesh-v1:'+'a'.repeat(64),
+  plan:{prefix:'/root/Audio/abc/',url:'https://server.example/root/Audio/abc/stream'}};
+ const ack=await s.message('a',start);
+ const reader=(await s.get('a',ack.route)).body.getReader();
+ assert.equal(pipes,1);
+ assert.equal((await reader.read()).value.byteLength,8192);
+ await new Promise(resolve=>setTimeout(resolve,10));
+ assert(source.state().reads<=2,'one consumed and at most one in transit');
+ await reader.cancel();
+ for(let n=0;n<100&&page.active();n++)await new Promise(resolve=>setTimeout(resolve,2));
+ assert.equal(source.state().free,1);
+ assert.equal(page.active(),0);
+ assert((await s.message('a',start)).ok);
+ assert.equal((await s.get('a',ack.route)).status,403);
+ await s.message('a',{op:'clear'});
+});
 test('cancel during read-ahead releases the reader without sending buffered media',async()=>{
  const s=setup();let unblock;
  const source=frames([8192]);const next=source.next;
