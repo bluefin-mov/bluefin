@@ -228,9 +228,9 @@ const TAB_ORDER: [Shelf; 5] = [
     // The guide needs both this directory and a second, time-bounded
     // programme request before its first row is useful.
     Shelf::Live,
+    Shelf::Music,
     Shelf::Movies,
     Shelf::Series,
-    Shelf::Music,
     Shelf::Collections,
 ];
 
@@ -321,10 +321,26 @@ impl RecentViews {
 #[derive(Default)]
 struct TabReads {
     pending: Vec<(View, Job<Batch>)>,
+    covers: VecDeque<Item>,
     next: Option<usize>,
 }
 
 impl TabReads {
+    // Only the first couple of covers per tab, once per warm-up. The issued
+    // items remain in the page cache, outside the current activation map.
+    fn warm_covers(&mut self, view: &View, data: &Batch) {
+        if view.parent.is_some() || !view.term.is_empty() ||
+            !matches!(view.shelf, Shelf::Music | Shelf::Series | Shelf::Movies) {
+            return;
+        }
+        for (_, item) in data.rows.iter().take(2) {
+            if self.covers.len() < 6 && !item.id.is_nil()
+                && !self.covers.iter().any(|other| other.id == item.id) {
+                self.covers.push_back(item.clone());
+            }
+        }
+    }
+
     fn take(&mut self, view: &View) -> Option<Job<Batch>> {
         let i = self.pending.iter().position(|(key, _)| key == view)?;
         Some(self.pending.swap_remove(i).1)
@@ -376,6 +392,24 @@ fn recent_shelves_are_scoped_bounded_and_expire() {
     assert!(cache.get(&view, 20.).is_some());
     view.parent = None;
     assert!(cache.get(&view, 20.).is_none());
+}
+
+#[test]
+fn only_first_row_of_warmed_tabs_can_queue_covers() {
+    let mut tabs = TabReads::default();
+    let mut page = Batch::default();
+    for n in 1..=20 {
+        page.rows.push((String::new(),Item{id:Uuid::from_u128(n),..Default::default()}));
+    }
+    tabs.warm_covers(&View::root(Shelf::Live), &page);
+    assert!(tabs.covers.is_empty());
+    for _ in 0..2 { tabs.warm_covers(&View::root(Shelf::Music), &page); }
+    assert_eq!(tabs.covers.len(), 2);
+    for _ in 0..10 {
+        page.rows.rotate_left(2);
+        tabs.warm_covers(&View::root(Shelf::Movies), &page);
+    }
+    assert_eq!(tabs.covers.len(),6);
 }
 
 #[test]
@@ -499,7 +533,7 @@ async fn recordings(s: &Session, ids: &[Uuid], search: &str) -> Reply<Vec<(Strin
 async fn audio_page(s: &Session, req: &Request, start: usize) -> Reply<catalog::Page> {
     let mut query = req.page_query(start);
     if let Some((_, fields)) = query.iter_mut().find(|(key, _)| *key == "Fields") {
-        fields.push_str(",Genres");
+        if !fields.split(',').any(|field| field == "Genres") { fields.push_str(",Genres"); }
     }
     query.push(("EnableUserData", "true".into()));
     let raw = protocol::request(&s.base, &s.token, "GET", &req.path, &query, None).await?;
@@ -787,6 +821,12 @@ async fn fetch(s: Session, view: View, parent: Option<Item>, saved: VecDeque<Uui
         Shelf::Music => {
             let request=super::music_library::request(s.user,&view.term);
             let result = music_page(&s, Some((request, 0)), saved, view.music_query()).await;
+            let result = match result {
+                Ok(batch) if view.term.is_empty() && batch.rows.is_empty() && batch.warning.is_empty() => {
+                    music_page(&s, Some((super::music_library::latest_songs(s.user), 0)), VecDeque::new(), "").await
+                }
+                other => other,
+            };
             #[cfg(all(target_family="wasm",feature="static-site"))]
             if let Some(filter)=view.term.strip_prefix("music:Playlists|")
                 && bluefin_universal::mesh::is_mesh(&s.token)
@@ -941,6 +981,11 @@ pub(super) fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uu
     };
     let subtitle = if item.kind == "Episode" && title != &item.name {
         item.name.clone()
+    } else if item.kind == "MusicAlbum" {
+        let artists = item.artists.iter().flatten().map(|value| value.trim())
+            .filter(|value| !value.is_empty()).collect::<Vec<_>>().join(", ");
+        if !artists.is_empty() { artists }
+        else { item.album_artist.as_deref().filter(|value| !value.trim().is_empty()).unwrap_or("Album").to_owned() }
     } else if item.kind == "Audio" {
         let details = item.artists.iter().flatten().chain(item.album.iter())
             .map(|s| s.trim()).filter(|s| !s.is_empty())
@@ -990,9 +1035,11 @@ pub(super) fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uu
         shelf,
         plan: {
             let mut plan = Value::Null;
+            if matches!(item.kind.as_str(), "Audio" | "MusicAlbum" | "MusicArtist" | "Playlist") {
+                plan["genres"] = serde_json::json!(item.genres);
+            }
             if item.kind == "Audio" {
                 plan["album"] = serde_json::json!(item.album);
-                plan["genres"] = serde_json::json!(item.genres);
                 // Only recording evidence crosses into the merged music view.
                 plan["recording"] = serde_json::json!({
                     "Id": item.id, "Name": item.name, "Type": item.kind,
@@ -1157,6 +1204,7 @@ pub struct Library {
     requested_art: std::cell::RefCell<Vec<Uuid>>,
     waiting: Vec<(Uuid, Job<image::RgbaImage>)>,
     images: HashMap<Uuid, Arc<RenderImage>>,
+    failed_art: HashSet<Uuid>,
     recency: VecDeque<Uuid>,
     feature: FeatureArt,
     last_features: VecDeque<FeatureArt>,
@@ -1360,15 +1408,23 @@ impl Library {
         self.preview_shown = false;
         self.feature = FeatureArt::default();
         self.images.clear();
+        self.failed_art.clear();
+        self.queue.clear();
+        self.requested_art.get_mut().clear();
         self.recency.clear();
         self.saved.clear();
         self.more = None;
         self.view = None
     }
+    #[cfg(all(test,feature="render-tests"))]
+    pub(super) fn seed_cover(&mut self, id: Uuid, cover: Arc<RenderImage>) {
+        self.images.insert(id, cover);
+    }
     pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
         let id = Uuid::parse_str(&tile.id).ok()?;
-        let hit = self.images.get(&id).cloned();
-        if hit.is_none() && self.queue.contains(&id) {
+        let art = self.objects.get(&id).map(protocol::card_artwork_id).unwrap_or(id);
+        let hit = self.images.get(&art).cloned();
+        if hit.is_none() && self.objects.contains_key(&id) && !self.failed_art.contains(&art) {
             let mut visible = self.requested_art.borrow_mut();
             if !visible.contains(&id) {
                 visible.push(id);
@@ -1388,6 +1444,12 @@ impl Library {
         }
         if self.device {
             row.source = DEVICE.into();
+        }
+        let art = protocol::card_artwork_id(&item);
+        if !self.images.contains_key(&art) && !self.failed_art.contains(&art)
+            && !self.queue.contains(&item.id) && !self.waiting.iter().any(|(id, _)| *id == art)
+        {
+            self.queue.push_back(item.id);
         }
         self.objects.insert(item.id, item);
         Some(row)
@@ -1487,13 +1549,18 @@ impl Library {
         let now = super::motion::now();
         // Poll retained reads even when a different tab is visible. A failed
         // background read never overwrites the visible page or its status.
+        let mut completed = Vec::new();
         self.tabs.pending.retain(|(key, job)| {
             let Some(result) = job.poll() else { return true };
             if let Ok(batch) = result {
-                self.recent.put(key, &batch, now);
+                completed.push((key.clone(), batch));
             }
             false
         });
+        for (key, batch) in completed {
+            self.recent.put(&key, &batch, now);
+            self.tabs.warm_covers(&key, &batch);
+        }
         if self.view.as_ref() != Some(&view) {
             if self.first_page && let Some(old) = self.view.as_ref().filter(|v| v.tab())
                 && let Some(job) = self.request.take()
@@ -1516,6 +1583,8 @@ impl Library {
             self.error.clear();
             self.queue.clear();
             self.requested_art.get_mut().clear();
+            // A transient cover miss must not follow the viewer across pages.
+            self.failed_art.clear();
             self.waiting.clear();
             self.objects.retain(|id, _| {
                 Some(*id) == view.parent || self.ancestors.iter().any(|t| t.id == id.to_string())
@@ -1634,7 +1703,7 @@ impl Library {
                 self.waiting.retain(|(id, _)| {
                     result
                         .as_ref()
-                        .is_ok_and(|batch| batch.rows.iter().any(|(_, item)| item.id == *id))
+                        .is_ok_and(|batch| batch.rows.iter().any(|(_, item)| protocol::card_artwork_id(item) == *id))
                 });
             }
             match result {
@@ -1711,11 +1780,12 @@ impl Library {
                             if self.device {
                                 t.source = DEVICE.into();
                             }
-                            if self.images.contains_key(&item.id) {
-                                self.recency.retain(|k| *k != item.id);
-                                self.recency.push_back(item.id);
+                            let art = protocol::card_artwork_id(&item);
+                            if self.images.contains_key(&art) {
+                                self.recency.retain(|k| *k != art);
+                                self.recency.push_back(art);
                             } else if t.shelf != Shelf::Sports
-                                && !self.waiting.iter().any(|(id, _)| *id == item.id)
+                                && !self.waiting.iter().any(|(id, _)| *id == art)
                             {
                                 self.queue.push_back(item.id);
                             }
@@ -1740,6 +1810,12 @@ impl Library {
                 }
                 self.recency.push_back(*id);
                 self.images.insert(*id, image_for(bytes));
+                self.failed_art.remove(id);
+            } else {
+                if self.failed_art.len() >= 96
+                    && let Some(old) = self.failed_art.iter().next().copied()
+                { self.failed_art.remove(&old); }
+                self.failed_art.insert(*id);
             }
             false
         });
@@ -1749,21 +1825,30 @@ impl Library {
     /// Called after the visible render has reserved artwork slots. Never
     /// compete with the first Home rows, foreground navigation or playback.
     pub(super) fn prepare_tabs(&mut self, live: bool, cx: &mut gpui::Context<super::Bluefin>) {
-        let prioritize_channels = live && self.tabs.next == Some(0) && self.waiting.len() < 3;
         if self.tabs.next.is_none() || self.busy() || !self.error.is_empty()
-            || !self.tabs.pending.is_empty() || (!prioritize_channels && !self.waiting.is_empty())
             || self.feature.pending.is_some() || self.feature.logo_job.is_some()
             || !self.view.as_ref().is_some_and(View::tab)
         {
             return;
         }
         let Some(session) = self.session.as_ref() else { return };
-        let Some(view) = self.tabs.next_view(&mut self.recent, live, super::motion::now()) else {
-            return;
-        };
-        let mut job = run(fetch(session.clone(), view.clone(), None, VecDeque::new()));
-        job.notify_on_completion(cx);
-        self.tabs.pending.push((view, job));
+        // At most one speculative catalog read. Keep the first image slot
+        // for the active page and never place warm art ahead of visible work.
+        if self.tabs.pending.is_empty() && self.waiting.len() < 3
+            && let Some(view) = self.tabs.next_view(&mut self.recent, live, super::motion::now()) {
+            let mut job = run(fetch(session.clone(), view.clone(), None, VecDeque::new()));
+            job.notify_on_completion(cx);
+            self.tabs.pending.push((view, job));
+        }
+        if self.waiting.is_empty() {
+            while let Some(item) = self.tabs.covers.pop_front() {
+                let art = protocol::card_artwork_id(&item);
+                if self.images.contains_key(&art) || self.failed_art.contains(&art) { continue; }
+                self.waiting.push((art, Self::cover_job(session.clone(), item, art)));
+                self.notify_on_completion(cx);
+                break;
+            }
+        }
     }
 
     /// Only start requests for art used by the current render. Rows outside
@@ -1776,23 +1861,27 @@ impl Library {
             if self.waiting.len() >= 3 {
                 break;
             }
-            let Some(index) = self.queue.iter().position(|next| *next == id) else {
-                continue;
-            };
-            self.queue.remove(index);
-            if self.images.contains_key(&id) || self.waiting.iter().any(|(other, _)| *other == id) {
+            if let Some(index) = self.queue.iter().position(|next| *next == id) { self.queue.remove(index); }
+            let Some(item) = self.objects.get(&id).cloned() else { continue };
+            let art = protocol::card_artwork_id(&item);
+            if self.images.contains_key(&art) || self.failed_art.contains(&art) || self.waiting.iter().any(|(other, _)| *other == art) {
                 continue;
             }
-            let session = s.clone();
-            let kind = self.objects.get(&id).map(|i| i.kind.as_str()).unwrap_or("");
+            self.waiting.push((art, Self::cover_job(s.clone(), item, art)));
+        }
+        self.notify_on_completion(cx);
+    }
+
+    fn cover_job(session: Session, item: Item, art: Uuid) -> Job<image::RgbaImage> {
+            let kind = item.kind.as_str();
             let wide = matches!(kind, "Video" | "MusicVideo");
             let poster = matches!(kind, "Movie" | "Series");
-            self.waiting.push((
-                id,
-                run(async move {
-                    let size = if poster { (384, 576) } else { THUMBNAIL };
+            run(async move {
+                    let music = matches!(item.kind.as_str(), "Audio" | "MusicAlbum" | "MusicArtist" | "Playlist");
+                    let size = if poster { (384, 576) } else if music { (384, 384) } else { THUMBNAIL };
                     let fetch = |wide| {
                         let session = &session;
+                        let item = &item;
                         async move {
                             let variant = match (wide, poster) {
                                 (true, _) => "wide",
@@ -1801,10 +1890,10 @@ impl Library {
                             };
                             display_art(
                                 session,
-                                id,
+                                art,
                                 variant,
                                 Some(size),
-                                protocol::card_artwork(session, id, wide, poster),
+                                protocol::item_card_artwork(session, item, wide, poster),
                             )
                             .await
                         }
@@ -1813,10 +1902,7 @@ impl Library {
                         Err(_) if wide || poster => fetch(!wide).await,
                         result => result,
                     }
-                }),
-            ));
-        }
-        self.notify_on_completion(cx);
+                })
     }
 }
 
@@ -1967,7 +2053,10 @@ async fn display_art(
     }
     let bytes = fetch.await?;
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
-    if let Some(token) = handle.filter(|_| bytes.len() <= 160 * 1024) {
+    if let Some(token) = handle.filter(|_| {
+        let kib = if matches!(_variant, "feature" | "logo" | "still") { 768 } else { 160 };
+        bytes.len() <= kib * 1024
+    }) {
         let image = decode(bytes.clone()).await?;
         let token = token.clone();
         schedule(async move {
@@ -2079,6 +2168,64 @@ mod music_tests {
             user: Uuid::from_u128(112),
             token: "test-session-only".into(),
         }
+    }
+
+    #[test]
+    fn album_tiles_keep_album_artist_and_genres_without_invented_credits() {
+        let item=Item{id:Uuid::from_u128(81),name:"Album".into(),kind:"MusicAlbum".into(),
+            album_artist:Some("Album performer".into()),genres:Some(vec!["Jazz".into()]),..Default::default()};
+        let row=tile(&item,String::new(),Shelf::Music,None).unwrap();
+        assert_eq!(row.subtitle,"Album performer");
+        assert_eq!(row.plan["genres"],json!(["Jazz"]));
+    }
+
+    #[test]
+    fn flat_music_libraries_fall_back_once_from_empty_albums_to_bounded_songs() {
+        let server=TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut s=account(); s.base=Url::parse(&format!("http://{}/",server.local_addr().unwrap())).unwrap();
+        let task=std::thread::spawn(move || {
+            for (index,stream) in server.incoming().take(2).enumerate() {
+                let mut stream=stream.unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader=BufReader::new(&stream); let mut line=String::new(); reader.read_line(&mut line).unwrap();
+                let query=line.split_whitespace().nth(1).unwrap().split_once('?').unwrap().1;
+                let fields=url::form_urlencoded::parse(query.as_bytes()).collect::<HashMap<_,_>>();
+                assert_eq!(fields["IncludeItemTypes"],if index==0 {"MusicAlbum"}else{"Audio"});
+                assert_eq!(fields["Limit"],catalog::PAGE_SIZE.to_string());
+                loop { let mut header=String::new(); reader.read_line(&mut header).unwrap(); if header=="\r\n"{break;} }
+                let body=if index==0 {json!({"Items":[],"TotalRecordCount":0})}
+                    else {json!({"Items":[song(1)],"TotalRecordCount":1})}.to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).unwrap();
+            }
+        });
+        let result=tokio::runtime::Runtime::new().unwrap().block_on(fetch(s,View::root(Shelf::Music),None,VecDeque::new())).unwrap();
+        task.join().unwrap(); assert_eq!(result.rows.len(),1); assert_eq!(result.rows[0].1.kind,"Audio");
+    }
+
+    #[test]
+    fn retained_music_queues_covers_and_songs_share_the_album_pixels() {
+        let mut library=Library{session:Some(account()),..Default::default()};
+        let album=Uuid::from_u128(91);
+        let mut item=song(1); item.album_id=Some(album);
+        let row=library.retain_match(item.clone(),Shelf::Music).unwrap();
+        assert_eq!(library.queue.iter().copied().collect::<Vec<_>>(),[item.id]);
+        library.retain_match(item,Shelf::Music).unwrap();
+        assert_eq!(library.queue.len(),1);
+        assert!(library.image(&row).is_none());
+        assert_eq!(*library.requested_art.borrow(),[Uuid::from_u128(1)]);
+        let cover=image_for(image::RgbaImage::from_pixel(8,8,image::Rgba([15,60,90,255])));
+        library.images.insert(album,cover.clone());
+        assert!(Arc::ptr_eq(&library.image(&row).unwrap(),&cover));
+        let album_row=library.retain_match(Item{id:album,kind:"MusicAlbum".into(),..Default::default()},Shelf::Music).unwrap();
+        assert!(Arc::ptr_eq(&library.image(&album_row).unwrap(),&cover));
+        library.images.clear(); library.requested_art.borrow_mut().clear();
+        library.queue.clear();
+        assert!(library.image(&row).is_none());
+        assert_eq!(*library.requested_art.borrow(),[Uuid::from_u128(1)],"evicted covers become eligible again");
+        library.failed_art.insert(album); library.requested_art.borrow_mut().clear();
+        assert!(library.image(&row).is_none());
+        assert!(library.requested_art.borrow().is_empty(),"failed art cannot loop on every paint");
+        library.refresh();
+        assert!(library.failed_art.is_empty() && library.requested_art.borrow().is_empty());
     }
 
     #[test]

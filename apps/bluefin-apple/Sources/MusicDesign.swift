@@ -525,7 +525,6 @@ struct NowPlayingAtmosphere: View {
     }
 }
 
-#if os(iOS)
 /// Radio uses the same authenticated channel catalog and playback path as CarPlay.
 struct MusicRadioView: View {
     @EnvironmentObject private var store: LibraryStore
@@ -538,7 +537,7 @@ struct MusicRadioView: View {
     @State private var hasMore = false
     @State private var requestID = UUID()
 
-    private var background: Color { colorScheme == .dark ? .black : Color(uiColor: .systemBackground) }
+    private var background: Color { colorScheme == .dark ? .black : BluefinStyle.background }
     private var genres: [String] {
         Array(Set(stations.flatMap { $0.Genres ?? [] }.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }))
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
@@ -579,7 +578,7 @@ struct MusicRadioView: View {
         }
         .background(background.ignoresSafeArea())
         .task(id: store.accountContext) { await load() }
-        .refreshable { await load() }
+        .bluefinRefresh { await load() }
         .accessibilityIdentifier("musicRadio")
     }
 
@@ -587,18 +586,26 @@ struct MusicRadioView: View {
         Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
     }
 
+    private var featureArtworkHeight: CGFloat {
+        #if os(tvOS)
+        return 250
+        #else
+        return 128
+        #endif
+    }
+
     private var featured: some View {
         VStack(alignment: .leading, spacing: 14) {
             heading("Hear Nonstop Music")
             GeometryReader { geometry in
-                let width = max(140, (geometry.size.width - 14) / 2)
+                let width = max(140, min(480, (geometry.size.width - 14) / 2))
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(stations.prefix(8)) { station in
                             Button { play(station) } label: {
                                 VStack(alignment: .leading, spacing: 9) {
                                     ZStack(alignment: .bottomLeading) {
-                                        Artwork(item: station).frame(width: width, height: 128).clipped()
+                                        Artwork(item: station).frame(width: width, height: featureArtworkHeight).clipped()
                                         LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .center, endPoint: .bottom)
                                         Label("LIVE RADIO", systemImage: "dot.radiowaves.left.and.right")
                                             .font(.system(size: 10, weight: .bold)).foregroundStyle(.white).padding(10)
@@ -612,7 +619,7 @@ struct MusicRadioView: View {
                         }
                     }
                 }
-            }.frame(height: typeSize.isAccessibilitySize ? 250 : 204)
+            }.frame(height: featureArtworkHeight + (typeSize.isAccessibilitySize ? 160 : 100))
         }
     }
 
@@ -666,7 +673,7 @@ struct MusicRadioView: View {
             if failed {
                 Button("Try Again") { Task { await load() } }.buttonStyle(.bordered).tint(BluefinStyle.accent)
             }
-            NavigationLink(destination: MusicLibraryView()) {
+            NavigationLink(destination: UnifiedMusicLibraryHomeView().navigationTitle("Library")) {
                 Label("Explore Your Library", systemImage: "music.note.list").frame(minHeight: 44)
             }.tint(BluefinStyle.accent)
             // Bundled original samples remain playable without a connected library.
@@ -737,8 +744,7 @@ private struct MusicRadioGenreView: View {
                 }
             }.padding(20)
         }
-        .background((colorScheme == .dark ? Color.black : Color(uiColor: .systemBackground)).ignoresSafeArea())
-        .navigationTitle(genre).navigationBarTitleDisplayMode(.large)
+        .background((colorScheme == .dark ? Color.black : BluefinStyle.background).ignoresSafeArea())
+        .navigationTitle(genre).modifier(MusicNavigationTitle(large: true))
     }
 }
-#endif

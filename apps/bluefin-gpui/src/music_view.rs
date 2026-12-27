@@ -32,7 +32,7 @@ impl Bluefin {
         ((music_width(stage) + 14.) / 167.).floor().clamp(2., 8.) as usize
     }
     pub(crate) fn music_home(&mut self, cx: &mut Context<Self>) {
-        self.music_destination(Page::Library, Lane::Songs, cx);
+        self.music_destination(Page::Library, Lane::Albums, cx);
     }
 
     pub(crate) fn switch_music(&mut self, lane: Option<Lane>, cx: &mut Context<Self>) {
@@ -51,12 +51,14 @@ impl Bluefin {
         if section == MusicSection::Radio {
             self.browse(Shelf::Radio);
         } else {
-            if self.shelf != Shelf::Music { self.browse(Shelf::Music); }
+            if self.shelf != Shelf::Music {
+                self.browse(Shelf::Music);
+            }
             let (page, lane) = match section {
-                MusicSection::Home => (Page::Collection, Lane::Recent),
-                MusicSection::New => (Page::Discover, Lane::Songs),
+                MusicSection::Home => (Page::Collection, Lane::Songs),
+                MusicSection::New => (Page::Discover, Lane::Albums),
                 MusicSection::Search => (Page::Collection, Lane::Songs),
-                _ => (Page::Library, Lane::Songs),
+                _ => (Page::Library, Lane::Albums),
             };
             self.music_destination(page, lane, cx);
         }
@@ -68,9 +70,17 @@ impl Bluefin {
     fn music_destination(&mut self, page: Page, lane: Lane, cx: &mut Context<Self>) {
         self.music_page = page;
         self.apple_music.catalog = false;
-        self.music_section = if page == Page::Discover { MusicSection::New } else { MusicSection::Library };
+        self.music_section = if page == Page::Discover {
+            MusicSection::New
+        } else {
+            MusicSection::Library
+        };
         self.music_lane = lane;
-        self.all_titles = page != Page::Discover;
+        self.parent = None;
+        self.library.ancestors.clear();
+        self.on_device.ancestors.clear();
+        self.close_detail();
+        self.all_titles = page != Page::Discover || lane == Lane::Albums;
         self.category.clear();
         self.source.clear();
         self.query.clear();
@@ -85,7 +95,7 @@ impl Bluefin {
         self.changed(cx);
     }
 
-    fn transfer_music(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn transfer_music(&mut self, cx: &mut Context<Self>) {
         self.music_destination(Page::Transfer, Lane::Songs, cx);
     }
 
@@ -107,7 +117,11 @@ impl Bluefin {
                     .min_h(px(if hint.is_empty() { 49. } else { 66. }))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 24)))
-                    .child(symbol.size(px(24.)).flex_none().text_color(rgb(PERIWINKLE)))
+                    .child(symbol.size(px(25.)).flex_none().text_color(if ink == NAVY {
+                        rgb(0x435bba)
+                    } else {
+                        rgb(0xabb8ff)
+                    }))
                     .child(
                         div()
                             .flex()
@@ -126,7 +140,7 @@ impl Bluefin {
                                     .flex_1()
                                     .min_w_0()
                                     .gap_1()
-                                    .child(div().text_size(px(18.)).child(title))
+                                    .child(div().text_size(px(19.)).child(title))
                                     .when(!hint.is_empty(), |d| {
                                         d.child(
                                             div()
@@ -144,42 +158,22 @@ impl Bluefin {
                             ),
                     )
             };
-        let mut navigation = div().flex().gap_1().w_full();
-        for (id, section, title) in [
-            ("music-tab-home", MusicSection::Home, "Home"),
-            ("music-tab-new", MusicSection::New, "New"),
-            ("music-tab-radio", MusicSection::Radio, "Radio"),
-            ("music-tab-library", MusicSection::Library, "Library"),
-            ("music-tab-search", MusicSection::Search, "Search"),
-        ] {
-            navigation = navigation.child(self.button(id, title, ink).flex_1().min_w_0().px_1().text_size(px(13.))
-                .when(self.music_section == section, |d| d.bg(rgba((PERIWINKLE << 8) | 60)))
-                .on_click(cx.listener(move |this, _, _, cx| this.select_music_section(section, cx))));
+        let mut panel = div().flex().flex_col().flex_none().gap_2();
+        if self.shelf == Shelf::Radio {
+            return panel;
         }
-        let tools = div().flex().gap_2()
-            .child(self.button("music-sources", "Sources", ink).flex_1().min_w_0().px_2()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.shelf != Shelf::Music { this.browse(Shelf::Music); }
-                    this.transfer_music(cx);
-                })))
-            .child(self.button("music-find-apple", "Find Apple Music", ink).flex_1().min_w_0().px_2().text_size(px(13.))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    #[cfg(target_family = "wasm")]
-                    { this.find_apple_music(cx); this.music_section = MusicSection::Search; }
-                    #[cfg(not(target_family = "wasm"))]
-                    { let _ = this; cx.open_url("https://music.apple.com/"); }
-                })));
-        let mut panel = div().flex().flex_col().flex_none().gap_2().child(navigation).child(tools);
-        if self.shelf == Shelf::Music && self.music_page != Page::Library {
+        if self.television && self.music_page != Page::Transfer {
             panel = panel.child(
-                div().flex().child(
-                    self.button("music-library", "‹ Library", ink)
-                        .on_click(cx.listener(|this, _, _, cx| this.music_home(cx))),
-                ),
+                self.button("music-sources", "Add Music", ink)
+                    .on_click(cx.listener(|this, _, _, cx| this.transfer_music(cx))),
             );
         }
-        if self.shelf == Shelf::Music && self.music_page == Page::Library && !self.searching && self.query.is_empty() {
-            let mut links = div().flex().flex_col();
+        if self.shelf == Shelf::Music
+            && self.music_page == Page::Library
+            && !self.searching
+            && self.query.is_empty()
+        {
+            let mut links = div().flex().flex_col().flex_none();
             let lanes = [
                 ("music-playlists", Lane::Playlists),
                 ("music-artists", Lane::Artists),
@@ -189,9 +183,9 @@ impl Bluefin {
                 ("music-recent", Lane::Recent),
             ];
             for group in lanes.chunks(if width >= 700. { 3 } else { 1 }) {
-                let mut row = div().flex().gap_4();
+                let mut row = div().flex().gap_4().flex_none();
                 for &(id, lane) in group {
-                    row = row.child(div().flex_1().min_w_0().child(
+                    row = row.child(div().flex_1().min_w_0().flex().flex_col().child(
                         link(id, icon(lane), lane.name(), "").on_click(
                             cx.listener(move |this, _, _, cx| this.switch_music(Some(lane), cx)),
                         ),
@@ -202,6 +196,22 @@ impl Bluefin {
             panel = panel.child(links);
         } else if self.shelf == Shelf::Music && self.music_page == Page::Transfer {
             let mut sources = div().flex().flex_col().gap_1();
+            #[cfg(target_family = "wasm")]
+            {
+                sources = sources.child(self.apple_music_controls(ink, cx));
+            }
+            sources = sources.child(
+                link(
+                    "music-connect-library",
+                    connect_icon(),
+                    "Bluefin Connect",
+                    "Link your music library",
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_instance();
+                    this.changed(cx);
+                })),
+            );
             #[cfg(target_family = "wasm")]
             {
                 sources = sources.child(
@@ -241,24 +251,70 @@ impl Bluefin {
         }
         if self.shelf == Shelf::Music && self.music_section == MusicSection::Search {
             let mut categories = div().flex().gap_1();
-            for (id, lane) in [("music-search-songs",Lane::Songs), ("music-search-albums",Lane::Albums),
-                ("music-search-artists",Lane::Artists), ("music-search-playlists",Lane::Playlists)] {
-                categories = categories.child(self.button(id,lane.name(),ink).flex_1().min_w_0().px_1().text_size(px(13.))
-                    .when(self.music_lane == lane,|d|d.bg(rgba((PERIWINKLE << 8)|40)))
-                    .on_click(cx.listener(move |this,_,_,cx| {
-                        let query = this.query.clone();
-                        let catalog = this.apple_music.catalog;
-                        this.switch_music(Some(lane),cx);
-                        this.query = query;
-                        this.apple_music.catalog = catalog;
-                        this.music_section = MusicSection::Search;
-                        this.changed(cx);
-                    })));
+            for (id, lane) in [
+                ("music-search-songs", Lane::Songs),
+                ("music-search-albums", Lane::Albums),
+                ("music-search-artists", Lane::Artists),
+                ("music-search-playlists", Lane::Playlists),
+            ] {
+                categories = categories.child(
+                    self.button(id, lane.name(), ink)
+                        .flex_1()
+                        .min_w_0()
+                        .px_1()
+                        .text_size(px(13.))
+                        .when(self.music_lane == lane, |d| {
+                            d.bg(rgba((PERIWINKLE << 8) | 40))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let query = this.query.clone();
+                            let catalog = this.apple_music.catalog;
+                            this.switch_music(Some(lane), cx);
+                            this.query = query;
+                            this.apple_music.catalog = catalog;
+                            this.music_section = MusicSection::Search;
+                            this.changed(cx);
+                        })),
+                );
             }
-            panel = panel.child(categories);
-        }
-        if self.music_section == MusicSection::Home && self.shelf == Shelf::Music {
-            panel = panel.child(div().text_sm().child("Recently played in your library"));
+            let scopes = div()
+                .flex()
+                .gap_2()
+                .child(
+                    self.button("music-local-search", "Your Library", ink)
+                        .flex_1()
+                        .when(!self.apple_music.catalog, |d| {
+                            d.bg(rgba((PERIWINKLE << 8) | 60))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.apple_music.catalog = false;
+                            this.changed(cx);
+                        })),
+                )
+                .child(
+                    self.button("music-find-apple", "Apple Music", ink)
+                        .flex_1()
+                        .when(self.apple_music.catalog, |d| {
+                            d.bg(rgba((PERIWINKLE << 8) | 60))
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            #[cfg(target_family = "wasm")]
+                            {
+                                if this.apple_music.authorized {
+                                    this.find_apple_music(cx);
+                                    this.music_section = MusicSection::Search;
+                                } else {
+                                    this.transfer_music(cx);
+                                }
+                            }
+                            #[cfg(not(target_family = "wasm"))]
+                            this.transfer_music(cx);
+                        })),
+                );
+            panel = panel.child(scopes);
+            if self.searching || !self.query.is_empty() || self.apple_music.catalog {
+                panel = panel.child(categories);
+            }
         }
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
         if !self.music_import.choices.is_empty() {
@@ -296,8 +352,6 @@ impl Bluefin {
                     })),
             );
         }
-        #[cfg(target_family = "wasm")]
-        let panel = if self.music_page == Page::Transfer { panel.child(self.apple_music_controls(ink,cx)) } else { panel };
         panel
             .when(!self.music_import.notice.is_empty(), |d| {
                 d.child(div().text_sm().child(self.music_import.notice.clone()))
@@ -332,6 +386,258 @@ impl Bluefin {
                 )
             })
     }
+    pub(crate) fn music_categories(&self, stage: cinema::Stage, cx: &Context<Self>) -> gpui::Div {
+        let mut grid = div().flex().flex_col().flex_none().gap_3().child(
+            div()
+                .text_size(px(22.))
+                .font_weight(FontWeight::BOLD)
+                .child("Browse Categories"),
+        );
+        let columns = if stage.width >= 710. { 3 } else { 2 };
+        let height = (stage.width / columns as f32 * 0.58).clamp(88., 172.);
+        for group in [
+            (Lane::Albums, 0x8d359c, 0xe65280),
+            (Lane::Songs, 0x005386, 0x0eabbe),
+            (Lane::Artists, 0x5736ae, 0x9966ef),
+            (Lane::Playlists, 0xb43c24, 0xf09540),
+            (Lane::Favorites, 0xae1548, 0xea4880),
+            (Lane::Recent, 0x035c56, 0x12a375),
+        ]
+        .chunks(columns)
+        {
+            let mut strip = div().flex().flex_none().gap_3();
+            for &(lane, dark, light) in group {
+                strip = strip.child(
+                    div()
+                        .id(("music-category", lane as usize))
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_end()
+                        .p_3()
+                        .h(px(height))
+                        .rounded(px(12.))
+                        .overflow_hidden()
+                        .bg(gpui::linear_gradient(
+                            40.,
+                            gpui::linear_color_stop(rgb(dark), 0.),
+                            gpui::linear_color_stop(rgb(light), 1.),
+                        ))
+                        .cursor_pointer()
+                        .child(
+                            div().absolute().right(px(-6.)).top(px(-8.)).child(
+                                icon(lane)
+                                    .size(px(height * 0.88))
+                                    .text_color(rgba(0xffffff48)),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(0xffffff))
+                                .text_size(px(18.))
+                                .font_weight(FontWeight::BOLD)
+                                .child(lane.name()),
+                        )
+                        .on_click(cx.listener(move |ui, _, _, cx| ui.switch_music(Some(lane), cx))),
+                );
+            }
+            grid = grid.child(strip);
+        }
+        grid
+    }
+
+    pub(crate) fn music_features(
+        &self,
+        tracks: &[&Tile],
+        stage: cinema::Stage,
+        ink: u32,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let mut page = div().flex().flex_col().flex_none().gap_4().min_w_0();
+        let mut albums = std::collections::HashSet::new();
+        let picks: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                let Some(album) = t.plan["album"].as_str().filter(|v| !v.is_empty()) else {
+                    return true;
+                };
+                albums.insert((
+                    album,
+                    t.plan["recording"]["Artists"]
+                        .get(0)
+                        .and_then(|a| a.as_str()),
+                ))
+            })
+            .take(6)
+            .collect();
+        let recent: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.plan["playedAt"].is_number())
+            .take(12)
+            .collect();
+        let favorites: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| progress::is_favorite(t))
+            .take(12)
+            .collect();
+        let songs: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .skip(recent.len())
+            .take(12)
+            .collect();
+        for (n, (name, items, lane)) in [
+            ("Top Picks for You", picks, Lane::Songs),
+            ("Recently Played", recent, Lane::Recent),
+            ("Favorites", favorites, Lane::Favorites),
+            ("More from Your Library", songs, Lane::Songs),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if items.is_empty() {
+                continue;
+            }
+            let large = n == 0;
+            let side = if large {
+                (stage.width * 0.67).clamp(175., 310.)
+            } else {
+                (stage.width * 0.42).clamp(118., 210.)
+            };
+            let mut rail = div()
+                .id(("music-rail", n))
+                .flex()
+                .flex_none()
+                .gap_3()
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll();
+            for (index, &item) in items {
+                let target = surface::Target::from(item);
+                let scope = item.plan["musicScope"].as_str().map(str::to_owned);
+                let mut cover = div()
+                    .flex()
+                    .relative()
+                    .size(px(side))
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(11.))
+                    .overflow_hidden()
+                    .bg(rgba((PERIWINKLE << 8) | 35));
+                if let Some(image) = self.artwork(item) {
+                    cover = cover.child(cinema::fitted(image, side, side, 11.));
+                } else {
+                    cover = cover.when_some(self.previews.visible(item, cx), |d, v| d.child(v)).child(
+                        icon(Lane::Songs)
+                            .size(px(side * 0.36))
+                            .text_color(rgb(PERIWINKLE)),
+                    );
+                }
+                let labels = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(if large { 18. } else { 15. }))
+                            .child(item.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(if large {
+                                rgba(0xffffffe8)
+                            } else {
+                                rgba((ink << 8) | 180)
+                            })
+                            .child(item.subtitle.clone()),
+                    );
+                let mut card = div()
+                    .id(("music-feature", n * tracks.len() + index))
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .w(px(side))
+                    .flex_col()
+                    .rounded(px(11.))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .gap_1()
+                    .child(cover);
+                card = if large {
+                    card.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .w_full()
+                            .px_3()
+                            .pb_3()
+                            .pt(px(58.))
+                            .text_color(rgb(0xffffff))
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(rgba(0x00000000), 0.),
+                                gpui::linear_color_stop(rgba(0x000000ed), 1.),
+                            ))
+                            .child(labels),
+                    )
+                } else {
+                    card.child(labels)
+                };
+                rail = rail.child(card.on_click(cx.listener(move |ui, _, w, cx| {
+                    if ui.results().get(index).is_some_and(|t| {
+                        target.matches(t) && t.plan["musicScope"].as_str() == scope.as_deref()
+                    }) {
+                        ui.selected = index;
+                        w.focus(&ui.focus, cx);
+                        ui.select_target(&target, false, cx);
+                        ui.changed(cx);
+                    }
+                })));
+            }
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .min_w_0()
+                    .flex_none()
+                    .child(
+                        div()
+                            .id(("music-feature-link", n))
+                            .flex()
+                            .gap_1()
+                            .items_center()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::BOLD)
+                            .cursor_pointer()
+                            .child(name)
+                            .child(
+                                glyph("M9 5l7 7-7 7", false)
+                                    .size(px(18.))
+                                    .text_color(rgba((ink << 8) | 160)),
+                            )
+                            .on_click(
+                                cx.listener(move |ui, _, _, cx| ui.switch_music(Some(lane), cx)),
+                            ),
+                    )
+                    .child(rail),
+            );
+        }
+        page
+    }
+
     pub(crate) fn music_rows(
         &self,
         tracks: &[&Tile],
@@ -377,7 +683,7 @@ impl Bluefin {
                 } else if columns == 1 {
                     9.
                 } else {
-                    15.
+                    11.
                 };
                 let mut cover = div()
                     .relative()
@@ -392,11 +698,13 @@ impl Bluefin {
                 cover = if let Some(art) = self.artwork(item) {
                     cover.child(cinema::fitted(art, side, side, radius))
                 } else {
-                    cover.child(
+                    cover.when_some(self.previews.visible(item, cx), |d, v| d.child(v)).child(
                         icon(if circle {
                             Lane::Artists
                         } else if item.category == "Playlist" {
                             Lane::Playlists
+                        } else if item.category == "MusicAlbum" {
+                            Lane::Albums
                         } else {
                             Lane::Songs
                         })
@@ -420,7 +728,11 @@ impl Bluefin {
                         div()
                             .truncate()
                             .max_w_full()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(if columns > 1 {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::SEMIBOLD
+                            })
                             .child(item.title.clone()),
                     );
                 if !secondary.is_empty()
@@ -464,7 +776,8 @@ impl Bluefin {
                         this.select_target(&action, false, cx);
                         this.changed(cx);
                     }));
-                if shuffle::song(item) && item.source != crate::apple_music::SOURCE {
+                if columns == 1 && shuffle::song(item) && item.source != crate::apple_music::SOURCE
+                {
                     let on = progress::is_favorite(item);
                     card = card.child(
                         div()

@@ -103,7 +103,14 @@ test('private artwork is temporary, bounded and scoped to its library and accoun
  assert.equal(slots.size,1);
  assert.equal(await api.recentMeshArt(id),undefined);
  assert.deepEqual(await api.recentMeshArt(other),bytes);
+ const wide = new Uint8Array(256*1024).fill(19)
+ await api.recentMeshArt(id,wide,true)
+ assert.deepEqual(await api.recentMeshArt(id,undefined,true),wide)
+ assert.deepEqual(await api.recentMeshArt(other),bytes)
+ await api.recentMeshArt(id,new Uint8Array(768*1024+1),true)
+ assert.deepEqual(await api.recentMeshArt(id,undefined,true),wide)
  now+=3600000;
+ assert.equal(await api.recentMeshArt(id,undefined,true),undefined)
  assert.equal(await api.recentMeshArt(other),undefined);
  assert.equal(events.length,0);
 });

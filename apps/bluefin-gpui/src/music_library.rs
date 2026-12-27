@@ -57,11 +57,7 @@ impl Lane {
         }
     }
     pub(super) fn term(self, query: &str) -> String {
-        if self == Self::Albums && query.trim().is_empty() {
-            String::new()
-        } else {
-            format!("music:{}|{}", self.name(), query.trim())
-        }
+        format!("music:{}|{}", self.name(), query.trim())
     }
     pub(super) fn accepts(self, tile: &Tile) -> bool {
         match self {
@@ -77,6 +73,13 @@ impl Lane {
         matches!(self, Self::Albums | Self::Artists | Self::Playlists)
     }
 }
+// The empty key is the cached landing page. Explicit Albums remains alphabetical.
+pub(super) fn latest_songs(user: Uuid) -> Request {
+    let mut request = Request::items(user, "Audio", None);
+    request.query.push(("SortBy", "DateCreated,SortName".into()));
+    request.query.push(("SortOrder", "Descending".into()));
+    request
+}
 pub(super) fn request(user: Uuid, term: &str) -> Request {
     let (lane, query) = term
         .strip_prefix("music:")
@@ -87,11 +90,13 @@ pub(super) fn request(user: Uuid, term: &str) -> Request {
                 .find(|l| l.name() == name)
                 .map(|l| (l, q))
         })
-        .unwrap_or((Lane::Albums, ""));
+        .unwrap_or(if term == "music:Home|" { (Lane::Songs, "") } else { (Lane::Albums, "") });
     let mut request = Request::items(user, lane.kind(), None);
     request.query.push((
         "SortBy",
-        if lane == Lane::Recent {
+        if term.is_empty() {
+            "DateCreated,SortName"
+        } else if lane == Lane::Recent || term == "music:Home|" {
             "DatePlayed,SortName"
         } else {
             "SortName"
@@ -100,7 +105,7 @@ pub(super) fn request(user: Uuid, term: &str) -> Request {
     ));
     request.query.push((
         "SortOrder",
-        if lane == Lane::Recent {
+        if term.is_empty() || lane == Lane::Recent || term == "music:Home|" {
             "Descending"
         } else {
             "Ascending"
@@ -125,6 +130,16 @@ mod presentation;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn landing_is_recent_and_album_index_is_alphabetical() {
+        for (term, order) in [(String::new(), "DateCreated,SortName"),
+            (Lane::Albums.term(""), "SortName"), ("music:Home|".into(),"DatePlayed,SortName")] {
+            let query = request(Uuid::nil(),&term).query;
+            assert!(query.contains(&("SortBy",order.into())));
+        }
+        assert!(latest_songs(Uuid::nil()).query.contains(&("IncludeItemTypes","Audio".into())));
+    }
+
     #[test]
     fn music_pages_are_independent_and_search_reaches_the_library() {
         for lane in Lane::ALL {

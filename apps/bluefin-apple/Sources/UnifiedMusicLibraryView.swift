@@ -29,131 +29,168 @@ struct ConnectAppleMusicButton: View {
     }
 }
 
-#if os(iOS)
 struct UnifiedMusicLibraryHomeView: View {
     @EnvironmentObject private var store: LibraryStore
     var body: some View {
-        MusicLibraryContents(apple: store.appleMusic, device: store.deviceMusic)
+        MusicLibraryContents(apple: store.appleMusic)
             .id(store.accountContext)
     }
 }
 
+/// A single library root on phone, tablet and television. Songs stay inside Songs.
 private struct MusicLibraryContents: View {
     @EnvironmentObject private var store: LibraryStore
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var apple: AppleMusicConnection
-    @ObservedObject var device: DeviceMusicLibrary
     @StateObject private var recent = MusicLibraryModel()
     @StateObject private var native = MusicNativeAppleShelf()
-    @State private var creating = false
-    @AppStorage("bluefin.music.showGenres") private var showGenres = true
-    @AppStorage("bluefin.music.showVideos") private var showVideos = true
-    @AppStorage("bluefin.music.showHistory") private var showHistory = true
 
     private let categories: [(UnifiedMusicSection, String)] = [
         (.playlists, "music.note.list"), (.artists, "music.mic"),
         (.albums, "square.stack"), (.songs, "music.note")
     ]
-
     private var additions: [MusicNativeEntry] {
-        let albums = native.current(apple).filter { $0.kind == "album" || $0.kind == "playlist" }
-        let merged = MusicNativeEntry.merged(albums + recent.items.map(MusicNativeEntry.library) + MusicNativeEntry.deviceItems(device))
-        return merged.sorted { ($0.addedAt ?? .distantPast) > ($1.addedAt ?? .distantPast) }
+        MusicNativeEntry.merged(native.current(apple).filter { $0.kind == "album" }
+            + recent.items.filter { $0.Type == "MusicAlbum" }.map(MusicNativeEntry.library))
+            .sorted { ($0.addedAt ?? .distantPast) > ($1.addedAt ?? .distantPast) }
     }
-
+    private var inset: CGFloat {
+        #if os(tvOS)
+        return BluefinTVLayout.contentInset
+        #else
+        return 20
+        #endif
+    }
     var body: some View {
-        let additions = self.additions
         GeometryReader { viewport in
-        List {
-            Section {
-                ForEach(categories, id: \.0.id) { category, symbol in
-                    NavigationLink {
-                        MusicCategoryView(section: category)
-                    } label: {
-                        Label(category.rawValue, systemImage: symbol)
-                            .font(.title3).padding(.vertical, 1)
-                    }
-                    .accessibilityIdentifier("musicLibrary_" + category.id)
-                }
-                if store.signedIn {
-                    NavigationLink(destination: MusicCollection(title: "Favorite Songs", initialFavorites: true)) {
-                        Label("Favorite Songs", systemImage: "star").font(.title3).padding(.vertical, 1)
-                    }
-                    .accessibilityIdentifier("musicLibraryFavorites")
-                    if showGenres {
-                        NavigationLink(destination: MusicGenreBrowser()) { Label("Genres", systemImage: "guitars").font(.title3) }
-                    }
-                    if showVideos {
-                        NavigationLink(destination: ItemGrid(title: "Music Videos", parent: nil, includeItemTypes: "MusicVideo")) {
-                            Label("Music Videos", systemImage: "music.note.tv").font(.title3)
+            let layout = MusicAlbumGridLayout(width: viewport.size.width, inset: inset)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 30) {
+                    VStack(spacing: 0) {
+                        ForEach(categories, id: \.0.id) { section, symbol in
+                            NavigationLink(destination: MusicCategoryView(section: section)) {
+                                categoryRow(section.rawValue, symbol: symbol)
+                            }.modifier(MusicContentLinkStyle())
+                                .accessibilityIdentifier("musicLibrary_" + section.id)
+                        }
+                        if store.signedIn {
+                            NavigationLink(destination: MusicCollection(title: "Favorite Songs", initialFavorites: true)) {
+                                categoryRow("Favorite Songs", symbol: "star")
+                            }.modifier(MusicContentLinkStyle())
+                            NavigationLink(destination: DownloadsView(offline: store.offline)) {
+                                categoryRow("Downloaded", symbol: "arrow.down.circle")
+                            }.modifier(MusicContentLinkStyle())
                         }
                     }
-                    if showHistory {
-                    NavigationLink(destination: MusicCollection(title: "Recently Played", initialSort: .played)) {
-                        Label("Recently Played", systemImage: "clock").font(.title3).padding(.vertical, 1)
-                    }
-                    .accessibilityIdentifier("musicLibraryRecentlyPlayed")
-                    }
-                    NavigationLink(destination: DownloadsView(offline: store.offline)) {
-                        Label("Downloaded", systemImage: "arrow.down.circle").font(.title3).padding(.vertical, 1)
-                    }
-                }
-            }
-            .listRowBackground(Color.clear)
-            if !additions.isEmpty {
-                let columns = max(2, Int(viewport.size.width / 236))
-                let width = max(1, floor((viewport.size.width - 40 - CGFloat(columns - 1) * 16) / CGFloat(columns)))
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("Recently Added").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(width), spacing: 16), count: columns),
-                              alignment: .leading, spacing: 18) {
-                        ForEach(additions) { item in
-                            MusicNativeCard(apple: apple, item: item, width: width)
+                    if !additions.isEmpty {
+                        VStack(alignment: .leading, spacing: 18) {
+                            Text("Recently Added").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                            LazyVGrid(columns: Array(repeating: GridItem(.fixed(layout.artworkWidth), spacing: layout.gap), count: layout.columns),
+                                      alignment: .leading, spacing: 24) {
+                                ForEach(additions) { entry in
+                                    MusicLibraryAlbumCard(apple: apple, entry: entry, width: layout.artworkWidth)
+                                }
+                            }.accessibilityIdentifier("musicRecentlyAddedAlbums")
                         }
+                    } else if recent.loading {
+                        ProgressView("Loading albums").padding(.vertical, 24)
+                    } else {
+                        MusicEmptyState(title: "Your music, in one place", message: "Albums from your connected libraries appear here. Browse Songs for individual tracks, or connect a music source.")
+                        if !store.preview { ConnectAppleMusicButton(apple: apple) }
+                        NavigationLink(destination: MusicServicesView()) { Label("Connect & Import Music", systemImage: "plus.circle") }
                     }
-                }
-                .listRowInsets(EdgeInsets(top: 18, leading: 20, bottom: 14, trailing: 20))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+                    if recent.problem != nil {
+                        Button("Try loading albums again") { Task { await load() } }
+                    }
+                }.padding(.horizontal, inset).padding(.top, 8).padding(.bottom, 32)
             }
-            Section {
-                if !store.preview {
-                    ConnectAppleMusicButton(apple: apple)
-                    if let problem = apple.accessProblem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
-                }
-                NavigationLink(destination: MusicServicesView()) {
-                    Label("Connect & Import Music", systemImage: "person.crop.circle.badge.plus")
-                }.accessibilityIdentifier("musicLibraryConnectServices")
-                NavigationLink(destination: MusicAssistantHostView()) {
-                    Label("Music Assistant", systemImage: "hifispeaker.2")
-                }.accessibilityIdentifier("musicLibraryAssistant")
-            }.listRowBackground(Color.clear)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(Color(uiColor: .systemBackground))
-        }
+        .background((scheme == .dark ? Color.black : BluefinStyle.background).ignoresSafeArea())
+        #if !os(tvOS)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    if store.session != nil {
-                        Button { creating = true } label: { Label("New Playlist", systemImage: "plus") }
-                    }
-                    if store.signedIn {
-                        Toggle("Genres", isOn: $showGenres)
-                        Toggle("Music Videos", isOn: $showVideos)
-                        Toggle("Recently Played", isOn: $showHistory)
-                    }
-                    NavigationLink(destination: MusicServicesView()) { Label("Manage Sources", systemImage: "link") }
-                } label: { Label("Edit Library", systemImage: "ellipsis") }
+                    NavigationLink(destination: MusicServicesView()) { Label("Connect & Import Music", systemImage: "link") }
+                    NavigationLink(destination: MusicGenreBrowser()) { Label("Genres", systemImage: "guitars") }
+                    NavigationLink(destination: ItemGrid(title: "Music Videos", parent: nil, includeItemTypes: "MusicVideo")) { Label("Music Videos", systemImage: "music.note.tv") }
+                    NavigationLink(destination: MusicAssistantHostView()) { Label("Music Assistant", systemImage: "hifispeaker.2") }
+                    Button("Refresh Albums") { Task { await load(); await native.load(apple, force: true) } }
+                } label: { Label("Library options", systemImage: "ellipsis") }
             }
         }
-        .sheet(isPresented: $creating) { MusicPlaylistPicker(items: []).environmentObject(store) }
-        .task(id: store.accountContext) {
-            if device.catalog == nil && !store.preview { device.refresh() }
-            if store.signedIn { await recent.load(store: store, type: "MusicAlbum", parent: nil, sort: .added, limit: 16) }
-        }
+        #endif
+        .task(id: store.accountContext) { await load() }
         .task(id: apple.contentEpoch) { await native.load(apple) }
         .onChange(of: apple.connected) { connected in Task { await native.load(apple, force: connected) } }
+        .bluefinRefresh { await load(); await native.load(apple, force: true) }
+    }
+    private func categoryRow(_ title: String, symbol: String) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 18) {
+                Image(systemName: symbol).font(.system(size: 25, weight: .regular))
+                    .foregroundStyle(BluefinStyle.accent).frame(width: 32)
+                Text(title).font(.title3).foregroundStyle(.primary)
+                Spacer(minLength: 12)
+                Image(systemName: "chevron.right").font(.subheadline.weight(.semibold)).foregroundStyle(.tertiary)
+            }.frame(maxWidth: .infinity, minHeight: 58).contentShape(Rectangle())
+            Divider().padding(.leading, 50)
+        }
+    }
+    private func load() async {
+        guard store.signedIn else { return }
+        await recent.load(store: store, type: "MusicAlbum", parent: nil, sort: .added, limit: 24)
+    }
+}
+
+/// The actual viewport determines columns; a phone always gets two square covers.
+struct MusicAlbumGridLayout {
+    let width: CGFloat
+    var inset: CGFloat = 20
+    var gap: CGFloat {
+        #if os(tvOS)
+        return 28
+        #else
+        return 16
+        #endif
+    }
+    var columns: Int {
+        #if os(tvOS)
+        return max(2, Int((max(0, width - 2 * inset) + gap) / 320))
+        #else
+        return max(2, Int((max(0, width - 2 * inset) + gap) / 230))
+        #endif
+    }
+    var artworkWidth: CGFloat { max(1, floor((width - 2 * inset - CGFloat(columns - 1) * gap) / CGFloat(columns))) }
+}
+
+private struct MusicLibraryAlbumCard: View {
+    @ObservedObject var apple: AppleMusicConnection
+    @Environment(\.displayScale) private var scale
+    let entry: MusicNativeEntry
+    let width: CGFloat
+    @ViewBuilder var body: some View {
+        switch entry.action {
+        case .library(let album):
+            NavigationLink(destination: MusicCollection(title: album.title, type: "Audio", parent: album)) {
+                card { Artwork(item: album, thumbnailWidth: min(1920, Int(width * scale))) }
+            }.modifier(MusicContentLinkStyle())
+        case .album:
+            NavigationLink(destination: AppleMusicUnifiedDestination(model: apple, item: entry.action, epoch: apple.contentEpoch)) {
+                card {
+                    if let art = entry.officialArtwork { ArtworkImage(art, width: width, height: width) }
+                    else { Rectangle().fill(.secondary.opacity(0.12)).overlay(Image(systemName: "music.note").foregroundStyle(.secondary)) }
+                }
+            }.modifier(MusicContentLinkStyle())
+        default: EmptyView()
+        }
+    }
+    private func card<Cover: View>(@ViewBuilder cover: () -> Cover) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            cover().frame(width: width, height: width).clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            Text(entry.title).font(.subheadline.weight(.medium)).foregroundStyle(.primary).lineLimit(1).padding(.top, 4)
+            Text(entry.subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+        }.frame(width: width, alignment: .leading).contentShape(Rectangle()).accessibilityElement(children: .combine)
     }
 }
 
@@ -166,8 +203,6 @@ struct MusicCategoryView: View {
             .modifier(MusicSearch(text: $query, enabled: true, prompt: "Search " + section.rawValue.lowercased()))
     }
 }
-
-#endif
 
 struct UnifiedMusicLibraryView: View {
     @EnvironmentObject private var store: LibraryStore

@@ -1440,23 +1440,23 @@ fn music_opens_in_library_and_returns_from_categories_and_imports() {
         .unwrap();
     p.draw();
     assert!(p.read(|ui| ui.my_library() && ui.music_page == Page::Library));
-    assert_eq!(p.read(|ui| ui.music_lane), Lane::Songs);
+    assert_eq!(p.read(|ui| ui.music_lane), Lane::Albums);
     for (i,lane) in [Lane::Playlists, Lane::Artists, Lane::Albums, Lane::Songs,
         Lane::Favorites, Lane::Recent].into_iter().enumerate() {
-        p.tap(123., 200. + i as f32 * 49.);
+        p.tap(123., 92. + i as f32 * 49.);
         assert_eq!(p.read(|ui| ui.music_page), Page::Collection);
         assert_eq!(p.read(|ui| ui.music_lane), lane);
-        p.tap(52., 199.);
+        p.tap(40., 35.);
         assert_eq!(p.read(|ui| ui.music_page), Page::Library);
     }
-    p.tap(95.,146.);
+    p.tap(257.,35.);
     assert_eq!(p.read(|ui| ui.music_page), Page::Transfer);
     dispatch(&mut p, "escape");
     assert_eq!(p.read(|ui| ui.music_page), Page::Library);
-    p.tap(126.,94.);
+    p.tap(122.,801.);
     assert_eq!(p.read(|ui| ui.music_page), Page::Discover);
-    p.tap(260.,94.);
-    assert!(p.read(|ui| ui.my_library() && ui.music_lane == Lane::Songs));
+    p.tap(264.,801.);
+    assert!(p.read(|ui| ui.my_library() && ui.music_lane == Lane::Albums));
 }
 
 #[test]

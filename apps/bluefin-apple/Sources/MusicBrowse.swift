@@ -1,31 +1,24 @@
 import SwiftUI
+import MusicKit
 #if os(iOS)
 import UIKit
 #endif
 
 enum MusicDestination: String, CaseIterable, Identifiable {
-    #if os(iOS)
     case listen = "Home", discover = "New", radio = "Radio", library = "Library", search = "Search"
-    #else
-    case listen = "Listen", discover = "Discover", library = "Library", search = "Search"
-    #endif
     var id: String { rawValue }
 
     var symbol: String {
         switch self {
         case .listen: return "house"
         case .discover: return "square.grid.2x2"
-        #if os(iOS)
         case .radio: return "dot.radiowaves.left.and.right"
         case .library: return "music.note.house"
-        #else
-        case .library: return "music.note.list"
-        #endif
         case .search: return "magnifyingglass"
         }
     }
 
-    static let initial: Self = .listen
+    static let initial: Self = .library
 }
 
 struct MusicHubView: View {
@@ -223,21 +216,17 @@ struct MusicHubView: View {
                 } else {
                     MusicSearchView(query: query)
                 }
-            #if os(iOS)
             case .discover:
+                #if os(iOS)
                 if query.isEmpty { MusicNewView() } else { MusicSearchView(query: query) }
+                #else
+                AppleMusicView(preferredSource: .catalog, hubQuery: query)
+                #endif
             case .radio:
                 if query.isEmpty { MusicRadioView() } else { MusicSearchView(query: query) }
-            #else
-            case .discover: AppleMusicView(preferredSource: .catalog, hubQuery: query)
-            #endif
             case .library:
-                #if os(iOS)
                 if query.isEmpty { UnifiedMusicLibraryHomeView() }
                 else { UnifiedMusicLibraryView(query: $query) }
-                #else
-                UnifiedMusicLibraryView(query: $query)
-                #endif
             case .search: MusicSearchView(query: query)
             }
         }
@@ -323,18 +312,6 @@ private struct MusicSearchPull: ViewModifier {
         content
         #endif
     }
-}
-
-#if os(iOS)
-import MusicKit
-
-struct MusicHomeView: View {
-    let showLibrary: () -> Void
-    let showSearch: () -> Void
-    var body: some View { MusicNativeFeed(isNew: false, showLibrary: showLibrary, showSearch: showSearch) }
-}
-struct MusicNewView: View {
-    var body: some View { MusicNativeFeed(isNew: true) }
 }
 
 /// Display adapters keep authorized native MusicKit items in memory only.
@@ -446,6 +423,16 @@ struct MusicNativeEntry: Identifiable {
             entries = next; loadedEpoch = epoch
         } catch { /* Retain this account's already displayed native items on a transient failure. */ }
     }
+}
+
+#if os(iOS)
+struct MusicHomeView: View {
+    let showLibrary: () -> Void
+    let showSearch: () -> Void
+    var body: some View { MusicNativeFeed(isNew: false, showLibrary: showLibrary, showSearch: showSearch) }
+}
+struct MusicNewView: View {
+    var body: some View { MusicNativeFeed(isNew: true) }
 }
 
 private struct MusicNativeFeed: View {
