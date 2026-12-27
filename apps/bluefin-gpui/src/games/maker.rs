@@ -791,11 +791,13 @@ impl Games {
         } else {
             let i = self.levels.len();
             self.levels.push(data.clone());
-            if !self
+            if let Some(index) = self
                 .personal
                 .iter()
-                .any(|g| matches!(g,Personal::Level(d) if d==&data))
+                .position(|g| matches!(g,Personal::Level(d) if d==&data))
             {
+                self.sources.pin(index);
+            } else {
                 self.add_level(i, &name, data);
             }
             self.notice = "Saved in My games on this device.".into();

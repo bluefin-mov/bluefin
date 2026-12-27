@@ -25,7 +25,7 @@ function chooseChips(folder) {
     input.type = 'file'
     input.multiple = true
     const desktop = gamePlatform() === 3
-    input.accept = '.ch8,.nes,.gb,.gbc,.bluefin-level' + (nativeGames() ? '' : ',.bluefin-games') + (desktop ? ',.acf' : '')
+    input.accept = '.ch8,.sc8,.sch8,.nes,.gb,.gbc,.bluefin-level' + (nativeGames() ? '' : ',.bluefin-games') + (desktop ? ',.acf' : '')
     if (folder) input.webkitdirectory = true
     input.oncancel = () => reject(new Error('Cancelled'))
     input.onchange = async () => {
@@ -35,7 +35,7 @@ function chooseChips(folder) {
       for (let i = 0; i < Math.min(files.length, 200000) && games.length < 5000; i++) {
         const file = files[i]
         const steam = desktop && /^appmanifest_[0-9]+\.acf$/i.test(file.name)
-        const type = /\.bluefin-level$/i.test(file.name) ? 'level' : /\.nes$/i.test(file.name) ? 'nes' : /\.ch8$/i.test(file.name) ? 'chip' : /\.gbc?$/i.test(file.name) ? 'handheld' : /\.bluefin-games$/i.test(file.name) ? 'source' : ''
+        const type = /\.bluefin-level$/i.test(file.name) ? 'level' : /\.nes$/i.test(file.name) ? 'nes' : /\.ch8$/i.test(file.name) ? 'chip' : /\.sch?8$/i.test(file.name) ? 'schip' : /\.gbc?$/i.test(file.name) ? 'handheld' : /\.bluefin-games$/i.test(file.name) ? 'source' : ''
         if ((!steam && !type) || /[\/\\]/.test(file.name) || file.size < 2) continue
         const limit = steam ? 65536 : type === 'level' ? 4096 : type === 'nes' ? 2097168 : type === 'handheld' ? 8388608 : type === 'source' ? 65536 : 3584
         if (file.size > limit || (['nes','handheld'].includes(type) && cartridgeBytes + file.size > 64 * 1024 * 1024)) continue
@@ -170,7 +170,7 @@ export function silenceConsole() {
   nextSample = 0
 }
 
-// A source supplies data-only games. Every import is an explicit, confirmed read.
+// A source supplies data-only games. Manual reads are confirmed every time. Sync uses a separate, device-local grant.
 let gameSourceController
 function nativeGames() {
   const bridge = window.webkit?.messageHandlers?.bluefinGames ?? window.bluefinGames
@@ -182,7 +182,7 @@ export function cancelGameImports() {
 }
 // The packaged applications prompt and verify files natively. The bridge
 // belongs only to their bundled main frame. Never give it a generic fetch op.
-async function nativeSource(bridge, address) {
+async function nativeSource(bridge, address, automatic=false, revision="") {
   cancelGameImports()
   const controller = new AbortController()
   gameSourceController = controller
@@ -194,6 +194,10 @@ async function nativeSource(bridge, address) {
   document.addEventListener?.('visibilitychange', hidden)
   try {
     const request = address ? {op:'source', address:gameSourceURL(address).href} : {op:'source'}
+    if (automatic) {
+      request.op = 'sync'
+      if (revision) request.revision = revision
+    }
     const result = await bridge.postMessage(request)
     if (controller.signal.aborted || !result || result.cancelled) return []
     if (!Array.isArray(result.games) || result.games.length > 128) throw Error('Invalid game batch')
@@ -201,7 +205,7 @@ async function nativeSource(bridge, address) {
     if (address && source !== request.address) throw Error('Source changed')
     let remaining = 64 * 1024 * 1024
     const games = result.games.map(([name, encoded, kind]) => {
-      const limit = new Map([['nes',2097168], ['handheld',8388608], ['chip',3584], ['level',4096]]).get(kind)
+      const limit = new Map([['nes',2097168], ['handheld',8388608], ['chip',3584], ['schip',3584], ['level',4096]]).get(kind)
       if (!limit || typeof name !== 'string' || !name.trim() || name.length > 144 ||
           typeof encoded !== 'string' || encoded.length > 4 * Math.ceil(Math.min(limit, remaining) / 3))
         throw Error('Invalid game')
@@ -213,6 +217,11 @@ async function nativeSource(bridge, address) {
       return kind === 'chip' ? [name, bytes] : [name, bytes, kind]
     })
     games.sourceAddress = source
+    games.sourceRevision = result.sourceRevision
+    if (result.unchanged) {
+      if (!revision || result.sourceRevision!==revision || games.length) throw Error('Invalid source revision')
+      games.unchanged = true
+    }
     return games
   } finally {
     controller.signal.removeEventListener('abort', cancel)
@@ -240,6 +249,28 @@ async function boundedGameRead(url,limit,signal) {
   for(const part of parts){bytes.set(part,offset);offset+=part.length}
   return bytes
 }
+export async function allowGameSync(address) {
+  const url = gameSourceURL(address)
+  cancelGameImports()
+  const bridge = nativeGames()
+  if (bridge) return (await bridge.postMessage({op:'allowSync',address:url.href}))?.approved === true
+  return window.confirm('Sync this library automatically?\n\n'+url.href+'\n\nCheck when you open Games and every five minutes while browsing. Download up to 64 MiB per changed library. Files you add yourself stay on this device.')
+}
+export function stopGameSync(address) {
+  cancelGameImports()
+  const bridge = nativeGames()
+  if (bridge) {
+    try { Promise.resolve(bridge.postMessage({op:'stopSync',address:gameSourceURL(address).href})).catch(()=>{}) } catch {}
+  }
+}
+// The Rust caller checks the device preference before dispatch and again on completion.
+// Native hosts additionally require their own grant for this exact canonical URL.
+export function syncGameSource(address, revision) {
+  const target=gameSourceURL(address).href
+  if (document.hidden || !target || (revision && !/^[a-f0-9]{64}$/.test(revision))) throw Error('Sync unavailable')
+  const bridge=nativeGames()
+  return bridge ? nativeSource(bridge,target,true,revision) : loadGameSource(target,undefined,undefined,true,revision)
+}
 export function reloadGameSource(address) {
   const bridge = nativeGames()
   return bridge ? nativeSource(bridge, address) : loadGameSource(address)
@@ -252,7 +283,7 @@ export function pickGameSource() {
   return loadGameSource(address)
 }
 export async function importGameSource(text,budget=64*1024*1024) { return loadGameSource(null,text,budget) }
-async function loadGameSource(address,text,budget=64*1024*1024) {
+async function loadGameSource(address,text,budget=64*1024*1024,automatic=false,revision="") {
   if(!Number.isSafeInteger(budget)||budget<0||budget>64*1024*1024)throw Error('Import size limit')
   cancelGameImports()
   const controller=new AbortController(),deadline=setTimeout(()=>controller.abort(),45000)
@@ -261,7 +292,15 @@ async function loadGameSource(address,text,budget=64*1024*1024) {
   document.addEventListener?.('visibilitychange',onHidden)
   try {
     let base
-    if(address){base=gameSourceURL(address).href;if(!window.confirm('Import games from '+new URL(base).host+'? Only add games you have permission to use.'))return [];text=new TextDecoder().decode(await boundedGameRead(base,65536,controller.signal))}
+    let sourceRevision
+    if (address) {
+      base=gameSourceURL(address).href
+      if (!automatic && !window.confirm('Import games from '+new URL(base).host+'? Only add games you have permission to use.')) return []
+      const manifest=await boundedGameRead(base,65536,controller.signal)
+      sourceRevision=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',manifest)),b=>b.toString(16).padStart(2,'0')).join('')
+      if (automatic && sourceRevision===revision) return Object.assign([],{sourceAddress:base,sourceRevision,unchanged:true})
+      text=new TextDecoder().decode(manifest)
+    }
     if(typeof text!=='string'||text.length>65536)throw Error('Source too large')
     const source=JSON.parse(text)
     if(source.version!==1||!Array.isArray(source.games)||source.games.length>128||Object.keys(source).some(k=>!['version','games'].includes(k)))throw Error('Unsupported game source')
@@ -269,7 +308,7 @@ async function loadGameSource(address,text,budget=64*1024*1024) {
     const plan=source.games.map(game=>{
       if(!game||typeof game.title!=='string'||!game.title.trim()||game.title.length>72||/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(game.title)||!/^([a-f0-9]{64})$/.test(game.sha256)||Object.keys(game).some(k=>!['title','url','sha256'].includes(k)))throw Error('Invalid game record')
       const url=gameSourceURL(game.url,base),path=url.pathname.toLowerCase()
-      const kind=path.endsWith('.ch8')?'chip':path.endsWith('.nes')?'nes':/\.gbc?$/.test(path)?'handheld':path.endsWith('.bluefin-level')?'level':null
+      const kind=path.endsWith('.ch8')?'chip':/\.sch?8$/.test(path)?'schip':path.endsWith('.nes')?'nes':/\.gbc?$/.test(path)?'handheld':path.endsWith('.bluefin-level')?'level':null
       if(!kind)throw Error('Unsupported game format')
       return {...game,url:url.href,kind,limit:kind==='handheld'?8388608:kind==='nes'?2097168:kind==='level'?4096:3584}
     })
@@ -283,6 +322,7 @@ async function loadGameSource(address,text,budget=64*1024*1024) {
       seen.add(game.kind+':'+digest);total+=bytes.length;games.push(game.kind==='chip'?[game.title,bytes]:[game.title,bytes,game.kind])
     }
     games.sourceAddress=address?base:undefined
+    games.sourceRevision=sourceRevision
     return games
   }finally{clearTimeout(deadline);controller.abort();document.removeEventListener?.('visibilitychange',onHidden);if(gameSourceController===controller)gameSourceController=undefined}
 }

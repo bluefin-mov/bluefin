@@ -3,6 +3,9 @@ use super::*;
 
 impl Games {
     pub(super) fn instructions(&self) -> &'static str {
+        if let Some((_, tip)) = self.current_example() {
+            return tip;
+        }
         match &self.play {
             Some(Play::Display) => {
                 return "Scan the code with your phone. Choose a CHIP-8 file you have permission to run and leave the phone page open. Move to a keypad button and press Select to send it to your phone.";

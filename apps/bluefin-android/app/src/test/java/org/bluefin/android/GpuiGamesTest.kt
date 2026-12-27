@@ -10,6 +10,18 @@ class GpuiGamesTest {
     private val address="https://games.example.org/games.bluefin-games"
     private val hash=MessageDigest.getInstance("SHA-256").digest(byteArrayOf(0x12,0)).joinToString(""){"%02x".format(it)}
     private fun manifest(url:String="demo.ch8",digest:String=hash):ByteArray = """{"version":1,"games":[{"title":"Homebrew","url":"$url","sha256":"$digest"}]}""".toByteArray()
+    @Test fun superChipUsesASeparateProfileAndBoundedInput() {
+        for (file in listOf("test.sc8", "test.SCH8")) {
+            val entry = gpuiGamePlan(URI(address), manifest(file)).single()
+            assertEquals("schip", entry.kind)
+            assertEquals(3584, entry.limit)
+            assertTrue(gpuiGameFile(file, 3584))
+            assertFalse(gpuiGameFile(file, 3585))
+        }
+        assertEquals(hash, gameDigest(byteArrayOf(0x12, 0)))
+        assertNotEquals(gameDigest(address.toByteArray()), gameDigest((address + "2").toByteArray()))
+        assertThrows(Exception::class.java) { gpuiGamePlan(URI(address), manifest("demo.sc8.exe")) }
+    }
     @Test fun addressesRequireHttpsWithoutAmbientCredentials() {
         assertNotNull(gpuiGameSourceAddress(address))
         assertNotNull(gpuiGameSourceAddress("https://library.local:8443/games.bluefin-games"))

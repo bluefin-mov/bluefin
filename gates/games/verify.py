@@ -14,14 +14,16 @@ sys.path.insert(0, str(HERE.parent))
 from playback import verify as forge
 
 GAME = ROOT / 'apps/bluefin-gpui/src/games'
-PRODUCTION = [GAME / name for name in ('resources.rs', 'mod.rs', 'import.rs', 'network.rs')] + [GAME.parent / 'lib.rs']
+PRODUCTION = [GAME / name for name in ('resources.rs', 'mod.rs', 'import.rs', 'network.rs', 'source_sync.rs')] + [GAME.parent / 'lib.rs']
 FILES = PRODUCTION + [HERE / name for name in ('verify.py', 'actions.in', 'budgets.in')] + [
     HERE.parent / 'playback/verify.py', HERE.parent / 'playback/tools.sha256']
 COVERS = {'resources::' + name: count for name, count in sorted(dict(
-    authorization_is_current=4, completion_is_consumed=1,
+    source_read_needs_current_grant=5, authorization_is_current=4, completion_is_consumed=1,
     superseded_action_is_rejected=1, revoked_session_cannot_return=1,
     counter_exhaustion_cannot_reuse_ticket=1, idle_tracks_pending_work=2, every_gate_transition_preserves_ownership=8).items())}
 FAULTS = (
+    ('source_read_needs_current_grant', '&& browsing && permitted', '&& browsing', 'automatic reads require current grant and owner'),
+    ('source_read_needs_current_grant', '&& browsing && permitted', '&& permitted', 'automatic reads require current grant and owner'),
     ('every_gate_transition_preserves_ownership', 'self.pending = None;\n        self.active = true;', 'self.active = true;', 'pending ownership follows the transition'),
     ('every_gate_transition_preserves_ownership', 'self.serial = serial;', 'self.serial = self.serial;', 'serial changes only on successful admission'),
     ('authorization_is_current', '!self.active || !authorized', '!self.active', 'completion requires current authority'),
@@ -39,9 +41,12 @@ def inputs():
 def callers(snapshot):
     """Require real callers. This is structural evidence, not a refinement proof."""
     model = snapshot[str((GAME / 'mod.rs').relative_to(ROOT))].decode()
+    sync = snapshot[str((GAME / 'source_sync.rs').relative_to(ROOT))].decode()
     importer = snapshot[str((GAME / 'import.rs').relative_to(ROOT))].decode()
     app = snapshot[str((GAME.parent / 'lib.rs').relative_to(ROOT))].decode()
-    for pattern, source in ((r'mod resources;', model), (r'access:\s*resources::Gate', model),
+    for pattern, source in ((r'mod resources;', model),
+                            (r'\.access\.finish_read\(ticket, browsing, read\)', sync),
+                            (r'bookmarks\.automatic\.contains\(url\)', sync), (r'access:\s*resources::Gate', model),
                             (r'\.access\.begin\(', importer), (r'\.access\.complete\(', importer),
                             (r'\.access\.revoke\(', model),
                             (r'\.access\.activate\(', model),

@@ -35,11 +35,17 @@ impl Group {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Row {
     Game(usize),
+    Choose(System),
+    Example(System),
+    Systems,
+    SystemPage(usize),
     Phone,
     Source,
     RememberLink,
     Reload(usize),
     ForgetLink(usize),
+    SyncLink(usize),
+    Harbor,
     #[cfg(not(target_family = "wasm"))]
     CancelSource,
     Page(usize),
@@ -55,13 +61,6 @@ pub(super) enum Row {
 pub(super) enum Route {
     #[cfg(not(target_os = "tvos"))]
     Octo,
-    RetroArch,
-    #[cfg(not(target_os = "tvos"))]
-    Psp,
-    #[cfg(not(target_os = "tvos"))]
-    Dolphin,
-    #[cfg(not(target_os = "tvos"))]
-    Mgba,
     Moonlight,
     Steam,
     #[cfg(not(target_os = "tvos"))]
@@ -108,13 +107,6 @@ impl Route {
         match self {
             #[cfg(not(target_os = "tvos"))]
             Self::Octo => "Make a CHIP-8 game",
-            Self::RetroArch => "RetroArch · Multiple systems",
-            #[cfg(not(target_os = "tvos"))]
-            Self::Psp => "PPSSPP · PSP",
-            #[cfg(not(target_os = "tvos"))]
-            Self::Dolphin => "Dolphin · GameCube and Wii",
-            #[cfg(not(target_os = "tvos"))]
-            Self::Mgba => "mGBA · Game Boy Advance",
             Self::Moonlight => "Moonlight + Sunshine",
             Self::Steam => "Steam Link",
             #[cfg(not(target_os = "tvos"))]
@@ -134,24 +126,6 @@ impl Route {
             #[cfg(not(target_os = "tvos"))]
             Self::Octo => {
                 "Write your own game in the Octo web editor. Choose classic CHIP-8, stay within 3,584 bytes and use Save .ch8. Come back to My games and choose Add game files. Octo is an external site."
-            }
-            Self::RetroArch if cfg!(target_os = "tvos") || apple() => {
-                "Install RetroArch from the App Store. Open RetroArch and use Load Content to choose your own authorized games. Bluefin does not send files or install cores."
-            }
-            Self::RetroArch => {
-                "Install RetroArch from the project site. In RetroArch choose a compatible core and load your own game. Only use games and firmware you have permission to run."
-            }
-            #[cfg(not(target_os = "tvos"))]
-            Self::Psp => {
-                "Install PPSSPP separately and open your own supported PSP image there. This link never sends your games to the project."
-            }
-            #[cfg(not(target_os = "tvos"))]
-            Self::Dolphin => {
-                "Use Dolphin for authorized GameCube and Wii images. Open the file in Dolphin to configure controls and saves."
-            }
-            #[cfg(not(target_os = "tvos"))]
-            Self::Mgba => {
-                "Use mGBA for authorized Game Boy Advance games. On desktop, make it your default app for .gba files. Add the folder in My games, choose a title and confirm Open."
             }
             Self::Steam => {
                 "Turn on Remote Play in Steam on your PC or Steam Deck. Open Steam Link here, select that computer and confirm its PIN in Steam. Choose a game in Steam Link."
@@ -185,25 +159,6 @@ impl Route {
         match self {
             #[cfg(not(target_os = "tvos"))]
             Self::Octo => "Open Octo editor",
-            Self::RetroArch => {
-                if apple() {
-                    "View in App Store"
-                } else {
-                    "Visit RetroArch"
-                }
-            }
-            #[cfg(not(target_os = "tvos"))]
-            Self::Psp => {
-                if apple() {
-                    "View in App Store"
-                } else {
-                    "Visit PPSSPP"
-                }
-            }
-            #[cfg(not(target_os = "tvos"))]
-            Self::Dolphin => "Visit Dolphin",
-            #[cfg(not(target_os = "tvos"))]
-            Self::Mgba => "Visit mGBA",
             Self::Moonlight | Self::Steam if apple() => "View in App Store",
             Self::Moonlight => {
                 #[cfg(not(any(target_os = "tvos", target_family = "wasm")))]
@@ -234,7 +189,6 @@ impl Route {
             // SAFETY: the Swift host accepts a fixed app selector, never an external URL.
             unsafe {
                 bluefin_tv_game_store(match self {
-                    Self::RetroArch => 2,
                     Self::Moonlight => 1,
                     Self::Steam => 0,
                 });
@@ -250,12 +204,6 @@ impl Route {
                 }
             }
             Self::Octo => cx.open_url("https://johnearnest.github.io/Octo/"),
-            Self::RetroArch if apple() => cx.open_url("https://apps.apple.com/app/id6499539433"),
-            Self::RetroArch => cx.open_url("https://www.retroarch.com/?page=platforms"),
-            Self::Psp if apple() => cx.open_url("https://apps.apple.com/app/id6496972903"),
-            Self::Psp => cx.open_url("https://www.ppsspp.org/download/"),
-            Self::Mgba => cx.open_url("https://mgba.io/downloads.html"),
-            Self::Dolphin => cx.open_url("https://dolphin-emu.org/download/"),
             Self::Moonlight if apple() => cx.open_url("https://apps.apple.com/app/id1000551566"),
             Self::Steam if apple() => cx.open_url("https://apps.apple.com/app/id1246969117"),
             Self::Steam => cx.open_url("https://store.steampowered.com/remoteplay/"),
@@ -301,25 +249,7 @@ impl Games {
                 rows.extend([2, 1].map(Game));
             }
             Group::Retro => rows.extend((CLASSICS..PARTIES).map(Game)),
-            Group::Emulators => {
-                #[cfg(not(target_os = "tvos"))]
-                rows.push(Files);
-                rows.push(Source);
-                rows.push(Route(self::Route::RetroArch));
-                #[cfg(not(target_os = "tvos"))]
-                {
-                    rows.push(Route(self::Route::Psp));
-                    if !apple() {
-                        rows.push(Route(self::Route::Dolphin));
-                        if !cfg!(target_family = "wasm") || browser_desktop() {
-                            rows.push(Route(self::Route::Mgba));
-                        }
-                    }
-                }
-                if CONNECT {
-                    rows.push(Phone);
-                }
-            }
+            Group::Emulators => self.system_rows(&mut rows),
             Group::Pc => {
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 rows.push(Route(self::Route::BigPicture));
@@ -360,9 +290,17 @@ impl Games {
                     rows.push(RememberLink);
                 }
                 for i in 0..self.bookmarks.links.len() {
-                    rows.extend([Reload(i), ForgetLink(i)]);
+                    rows.extend([Reload(i), ForgetLink(i), SyncLink(i)]);
                 }
                 rows.push(Game(MAKER));
+                if !self
+                    .bookmarks
+                    .links
+                    .iter()
+                    .any(|s| s == source_sync::HARBOR)
+                {
+                    rows.push(Harbor);
+                }
                 #[cfg(not(target_os = "tvos"))]
                 if !cfg!(target_family = "wasm") || browser_desktop() {
                     rows.push(Route(self::Route::Octo));
@@ -393,6 +331,7 @@ impl Bluefin {
         self.games.access.activate();
         #[cfg(target_family = "wasm")]
         import::cancel_game_imports();
+        self.games.system = None;
         self.games.group = group;
         self.games.offset = 0;
         self.games.notice.clear();
@@ -402,6 +341,7 @@ impl Bluefin {
         cx.notify();
     }
     pub(super) fn show_import(&mut self, first: usize) {
+        self.games.system = None;
         self.games.group = Group::Library;
         self.games.offset = first / PAGE * PAGE;
         self.selected = self

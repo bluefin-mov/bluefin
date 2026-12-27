@@ -114,7 +114,6 @@ private var testPreferences: Data? = {
     switch app {
     case 0: id = "1246969117"
     case 1: id = "1000551566"
-    case 2: id = "6499539433"
     default: return
     }
     guard let url = URL(string: "itms-apps://apps.apple.com/app/id" + id) else { return }

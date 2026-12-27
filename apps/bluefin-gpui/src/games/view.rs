@@ -242,12 +242,10 @@ impl Bluefin {
         }
         header = header.child(text(controls, 14., secondary));
         if g.group == Group::Emulators {
-            let label = if cfg!(target_os = "tvos") {
-                "Game controller required for NES and Game Boy. Use the remote for Retro."
-            } else if cfg!(target_family = "wasm") {
-                "NES, Game Boy, Game Boy Color and CHIP-8 run here. For other systems, install a separate app and open your game there."
+            let label = if let Some(system) = g.system {
+                format!("{}  ·  {}", system.name(), system.files())
             } else {
-                "NES, Game Boy, Game Boy Color and CHIP-8 run here. For other systems, install an emulator and set it as the default app for that file type."
+                "Choose a system to play a sample or add your games. All five are built in.".into()
             };
             header = header.child(text(label, 16., ink));
         }
@@ -321,7 +319,7 @@ impl Bluefin {
             .track_scroll(&self.scroll)
             // Keep the visible scroll viewport above floating tabs. Bottom padding only
             // affects the last item and can leave a newly focused game behind a tab.
-            .when_some(insets, |d, (a, b)| d.mt(a).mb(b))
+            .when_some(insets, |d, (a, b)| d.pt(a).mb(b))
             .child(header);
         for (i, entry) in g.shelf().into_iter().enumerate() {
             let selected = !cfg!(target_os = "tvos") && !self.in_menu && self.selected == i;
@@ -348,6 +346,18 @@ impl Bluefin {
                 .hover(|d| d.bg(rgba(0x7297bb30)))
                 .on_click(cx.listener(move |app, _, _, cx| app.launch_game(i, cx)));
             let (title,hint,tag):(String,String,String) = match entry {
+                Row::Choose(system)=>{
+                    let included = system.example().map(|(name,_)|format!("Play {name}")).unwrap_or_else(||format!("{} games included",collection::CATALOG.len()));
+                    let count=g.games_for(system).count();
+                    let hint=if count>0 {format!("{included}  ·  {count} in My games")}else{included};
+                    (system.name().into(),hint,format!("Built in  ·  {}",system.input(tv,touch)))
+                }
+                Row::Systems=>("All emulators".into(),"Choose another system.".into(),String::new()),
+                Row::SystemPage(n)=>(if n<g.offset{"Previous games"}else{"More games"}.into(), format!("Page {}",n/shelf::PAGE+1),String::new()),
+                Row::Example(system)=>{
+                    let (name,tip)=system.example().expect("sample row");
+                    (format!("Play {name}"),tip.into(),format!("Included  ·  {}",system.input(tv,touch)))
+                }
                 Row::Game(id)=>{
                     let t=&g.rows[id];
                     let input=if tv {"Siri Remote or controller"}else if touch {"Touch or controller"}else{"Keyboard or controller"};
@@ -372,16 +382,25 @@ impl Bluefin {
                 Row::CancelSource=>("Cancel".into(),"Return without connecting.".into(),"No files added".into()),
                 #[cfg(not(target_family="wasm"))]
                 Row::Source if g.network.host().is_some()=>("Import from this source?".into(),g.network.host().unwrap_or_default(),"Download and check up to 64 MiB  ·  This session".into()),
-                Row::RememberLink=>("Remember this source".into(),bookmarks::label(g.bookmarks.candidate.as_deref()), "Save only the address on this device. Refresh manually.".into()),
+                Row::RememberLink=>("Remember this source".into(),bookmarks::label(g.bookmarks.candidate.as_deref()), "Save on this device. You can turn on automatic sync next.".into()),
                 Row::Reload(i)=>(format!("Refresh source {}",i+1),bookmarks::label(g.bookmarks.links.get(i).map(String::as_str)),"Check for new games  ·  Review before download".into()),
+                Row::Harbor=>("Get Harbor Lights".into(),"Six editable mazes and two CHIP-8 games from Bluefin.".into(),"Review bluefin.mov  ·  8 free games".into()),
+                Row::SyncLink(i)=>{
+                    let link=g.bookmarks.links.get(i).map(String::as_str);
+                    let enabled=link.is_some_and(|s|g.bookmarks.automatic.contains(s));
+                    (format!("{} source {}",if enabled {"Stop syncing"} else {"Auto-sync"},i+1),bookmarks::label(link),
+                        if enabled {"Automatic updates on  ·  Keep current games this session"} else {"Read this source when Games opens and every 5 minutes here"}.into())
+                },
                 Row::ForgetLink(i)=>(format!("Forget source {}",i+1),bookmarks::label(g.bookmarks.links.get(i).map(String::as_str)),"Remove this saved address only".into()),
                 Row::Source=>("Add game source".into(),if cfg!(target_os="tvos"){"Enter an HTTPS address for a .bluefin-games library using the remote or your phone."}else if cfg!(target_family="wasm"){"Enter an HTTPS address for a .bluefin-games library. The server must allow this app to read the files."}else{"Copy the HTTPS address of a .bluefin-games library. Choose this to review the source before connecting."}.into(),"Verified files  ·  Duplicates kept once".into()),
                 Row::Phone=>("Use a CHIP-8 file on your phone".into(),"Scan a code, choose a .ch8 file on your phone and play it on this screen. Keep the phone page open.".into(),"Phone and your own game file required".into()),
                 Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Play .nes, .gb, .gbc, .ch8 or .bluefin-level files here. Add .acf for Steam."}else if cfg!(target_family="wasm"){"Play your own .nes, .gb, .gbc, .ch8 or .bluefin-level files here."}else{"Play NES, Game Boy, Game Boy Color, CHIP-8 or a .bluefin-level here. Other systems use your default emulator."}.into(),"Use only games you have permission to play".into()),
+                Row::Files if g.system.is_some()=>("Add game files".into(),g.system.unwrap().files().into(),"Choose files from this device".into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .nes, .gb, .gbc, .ch8 or .bluefin-level games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .nes, .gb, .gbc, .ch8 or .bluefin-level games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
+                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Play .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level files here. Add .acf for Steam."}else if cfg!(target_family="wasm"){"Play your own .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level files here."}else{"Play NES, Game Boy, Game Boy Color, CHIP-8, Super-CHIP or a maze here. Choose your own emulator for other systems."}.into(),"Use only games you have permission to play".into()),
+                #[cfg(not(target_os="tvos"))]
+                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
                 #[cfg(not(any(target_os="tvos",target_family="wasm")))]
                 Row::Remember=>if g.library.remembered{("Forget this source".into(),"Stop loading it on future launches. Games stay available until you close Bluefin.".into(),"This device only".into())}else{("Remember this source".into(),"Add a folder first, then choose this to reload its games automatically.".into(),"This device only".into())},
                 Row::Page(n)=>(if n<g.offset{"Previous games"}else{"More games"}.into(),format!("Page {} of {}",n/shelf::PAGE+1,g.personal.len().div_ceil(shelf::PAGE)),String::new()),
@@ -1089,7 +1108,49 @@ impl Bluefin {
             }
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Play::External => body
+                .max_w(px(inner_width))
                 .child(text(g.rows[g.index].description.clone(), 18., WHITE))
+                .when_some(
+                    g.personal
+                        .get(g.index.saturating_sub(BUILTINS))
+                        .and_then(|game| match game {
+                            Personal::Nes(path)
+                            | Personal::Handheld(path)
+                            | Personal::Emulator(path) => Some(path),
+                            _ => None,
+                        }),
+                    |d, path| {
+                        d.child(
+                            text(emulator::label(path), 15., MUTED)
+                                .max_w_full()
+                                .text_center(),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .justify_center()
+                                .gap_2()
+                                .child(action(
+                                    "choose-emulator",
+                                    "Choose emulator",
+                                    false,
+                                    "choose-emulator",
+                                    cx,
+                                ))
+                                .child(action(
+                                    "default-emulator",
+                                    "Use default app",
+                                    false,
+                                    "default-emulator",
+                                    cx,
+                                )),
+                        )
+                    },
+                )
+                .when(!g.notice.is_empty(), |d| {
+                    d.child(text(g.notice.clone(), 15., MINT).text_center())
+                })
                 .child(action("handoff", "Open", true, "enter", cx))
                 .child(action("cancel-handoff", "Cancel", false, "escape", cx)),
         };

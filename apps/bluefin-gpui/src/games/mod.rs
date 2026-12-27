@@ -11,12 +11,17 @@ mod maker;
 mod network;
 mod party;
 mod resources;
+mod samples;
 mod shelf;
+mod source_sync;
 mod table;
 #[cfg(target_os = "tvos")]
 mod tv_console;
+use samples::System;
 use shelf::{Group, Row};
 mod chip;
+#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+mod emulator;
 mod import;
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 mod library;
@@ -242,11 +247,13 @@ pub(super) struct Games {
     guiding: bool,
     access: resources::Gate,
     bookmarks: bookmarks::Bookmarks,
+    sources: source_sync::Sources,
     #[cfg(not(target_family = "wasm"))]
     network: network::Source,
     draft: String,
     levels: Vec<String>,
     group: Group,
+    system: Option<System>,
     offset: usize,
     pad: Pad,
     last: f64,
@@ -307,6 +314,7 @@ impl Default for Games {
                 .collect(),
             access: resources::Gate::default(),
             bookmarks,
+            sources: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             network: Default::default(),
             personal: Vec::new(),
@@ -320,6 +328,7 @@ impl Default for Games {
             draft,
             levels,
             group: Group::All,
+            system: None,
             offset: 0,
             pad: Default::default(),
             last: 0.,
@@ -353,7 +362,7 @@ impl Games {
             Personal::MemoryHandheld(_) => "Game Boy or Game Boy Color  ·  Play here",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Handheld(_) => "Game Boy or Game Boy Color  ·  Session only",
-            Personal::Chip(_) => "Play here  ·  No controller required",
+            Personal::Chip(_) | Personal::SuperChip(_) => "Play here  ·  No controller required",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Steam(_) => "Steam required  ·  Controls vary by game",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -456,6 +465,7 @@ impl Games {
         }
     }
     pub(super) fn enter_library(&mut self) {
+        self.sources.recheck();
         self.access.activate();
     }
     pub(super) fn release_controller(&mut self) {
@@ -594,6 +604,13 @@ impl Games {
                         };
                         m.play();
                         Play::Maker(Box::new(m))
+                    }
+                    Some(Personal::SuperChip(data)) => {
+                        self.cursor = 5;
+                        let Some(vm) = chip::Machine::new_super(data) else {
+                            return;
+                        };
+                        Play::Chip(Box::new(vm))
                     }
                     Some(Personal::Chip(data)) => {
                         self.cursor = 5;
@@ -802,7 +819,32 @@ impl Games {
                     room.publish(frame)
                 }
                 if std::mem::take(&mut m.dirty) {
-                    self.image = Some(display(frame));
+                    self.image = Some(if m.is_super() {
+                        let (width, height) = m.dimensions();
+                        let mut out =
+                            image::RgbaImage::new((width * 2) as u32, (height * 2) as u32);
+                        for y in 0..height {
+                            for x in 0..width {
+                                let pixel = if m.pixel(x, y) {
+                                    [206, 252, 138, 255]
+                                } else {
+                                    [30, 17, 7, 255]
+                                };
+                                for dy in 0..2 {
+                                    for dx in 0..2 {
+                                        out.put_pixel(
+                                            (x * 2 + dx) as u32,
+                                            (y * 2 + dy) as u32,
+                                            image::Rgba(pixel),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Arc::new(RenderImage::new([image::Frame::new(out)]))
+                    } else {
+                        display(frame)
+                    });
                 }
             }
             _ => {}
@@ -825,6 +867,17 @@ impl Bluefin {
         self.games.notice.clear();
         match row {
             Row::Game(i) => self.games.start(i, false),
+            Row::Choose(system) => {
+                self.game_group(Group::Emulators, cx);
+                self.games.system = Some(system);
+            }
+            Row::Example(system) => self.games.play_example(system),
+            Row::Systems => self.all_systems(cx),
+            Row::SystemPage(offset) => {
+                self.games.offset = offset;
+                self.selected = 0;
+                self.scroll.set_offset(Default::default());
+            }
             Row::Source => self.add_game_source(cx),
             Row::RememberLink => {
                 if self.games.bookmarks.remember() {
@@ -844,7 +897,13 @@ impl Bluefin {
                     self.review_game_source(address.as_deref());
                 }
             }
+            Row::SyncLink(i) => self.sync_choice(i, cx),
+            Row::Harbor => self.harbor_lights(cx),
             Row::ForgetLink(i) => {
+                if let Some(link) = self.games.bookmarks.links.get(i).cloned() {
+                    self.stop_sync(&link);
+                    self.games.sources.forget(&link);
+                }
                 if self.games.bookmarks.forget(i) {
                     self.games.bookmarks.candidate = None;
                     self.games.notice =
@@ -890,6 +949,17 @@ impl Bluefin {
         } else {
             key
         };
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        if matches!(self.games.play, Some(Play::External)) {
+            if matches!(key, "choose-emulator" | "e") {
+                self.choose_game_emulator(cx);
+                return;
+            }
+            if matches!(key, "default-emulator" | "d") {
+                self.reset_game_emulator(cx);
+                return;
+            }
+        }
         if matches!(key, "maker-save" | "maker-export")
             && self.games.pause.is_none()
             && matches!(self.games.play, Some(Play::Maker(_)))
@@ -919,6 +989,10 @@ impl Bluefin {
                 return;
             }
             if back || key == "left" || (key == "up" && self.selected == 0) {
+                if g.group == Group::Emulators && g.system.is_some() {
+                    self.all_systems(cx);
+                    return;
+                }
                 self.in_menu = true
             } else if key == "up" {
                 self.selected = self.selected.saturating_sub(1)
@@ -1080,7 +1154,13 @@ impl Bluefin {
                             Personal::Steam(id) => cx.open_url(&format!("steam://rungameid/{id}")),
                             Personal::Nes(path)
                             | Personal::Handheld(path)
-                            | Personal::Emulator(path) => cx.open_with_system(path),
+                            | Personal::Emulator(path) => {
+                                if let Err(message) = emulator::launch(path, cx) {
+                                    g.notice = message.into();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             Personal::Moonlight(profile) => {
                                 if let Err(message) = profile.launch() {
                                     g.notice = message.into()
@@ -1124,6 +1204,9 @@ impl Bluefin {
         #[cfg(target_os = "tvos")]
         if self.games.pause.is_none() && matches!(self.games.play, Some(Play::Nes(_))) {
             status = tv_console::buttons();
+        }
+        if status & 512 == 0 && !self.searching {
+            self.sync_sources(now, cx);
         }
         let old_status = self.games.pad.status;
         #[allow(unused_mut)]
@@ -1186,7 +1269,8 @@ impl Bluefin {
                 }
                 let pending = status != g.pad.status || status & 15 != 0 && now >= g.pad.repeat;
                 let moving = g.pause.is_none() && g.simulating();
-                if pending || moving || g.room.as_ref().is_some_and(room::Room::pending) {
+                let sync = status & 512 == 0 && !app.searching && g.source_due(now).is_some();
+                if pending || moving || sync || g.room.as_ref().is_some_and(room::Room::pending) {
                     g.pad.sample = Some(status);
                     cx.notify();
                     return false;

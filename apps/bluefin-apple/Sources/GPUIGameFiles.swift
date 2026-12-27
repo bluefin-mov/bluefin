@@ -35,6 +35,7 @@ enum GPUIGameFileRules {
             let kind: String, limit: Int
             switch url.pathExtension.lowercased() {
             case "ch8": kind = "chip"; limit = 3584
+            case "sc8", "sch8": kind = "schip"; limit = 3584
             case "nes": kind = "nes"; limit = 2097168
             case "gb", "gbc": kind = "handheld"; limit = 8388608
             case "bluefin-level": kind = "level"; limit = 4096
@@ -72,8 +73,15 @@ enum GPUIGameFileRules {
                   levels.allSatisfy({ level($0) != nil }) else { return false }
         }
         if values.count > 5 {
-            guard let links = values[5] as? [String], links.count <= 16,
-                  links.allSatisfy({ sourceURL($0) != nil }) else { return false }
+            guard let links = values[5] as? [Any], links.count <= 16,
+                  links.allSatisfy({ value in
+                      if let raw = value as? String { return sourceURL(raw) != nil }
+                      guard let entry = value as? [String:Any], Set(entry.keys) == ["address","automatic"],
+                            let raw = entry["address"] as? String, sourceURL(raw) != nil,
+                            let automatic = entry["automatic"] as? NSNumber,
+                            CFGetTypeID(automatic) == CFBooleanGetTypeID() else { return false }
+                      return automatic.boolValue
+                  }) else { return false }
         }
         return true
     }
@@ -99,6 +107,39 @@ enum GPUIGameFileRules {
     }
 }
 
+// Restoring preferences cannot authorize network reads. Only a native
+// confirmation writes this separate local grant, bound to exact address bytes.
+@MainActor final class GPUIGameSyncGrants {
+    private let defaults: UserDefaults
+    private let storage = "bluefin.gpui.gameSourceSync.v1"
+    init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    private func digest(_ address: String) -> String? {
+        guard GPUIGameFileRules.sourceURL(address) != nil else { return nil }
+        return SHA256.hash(data:Data(address.utf8)).map { String(format:"%02x",$0) }.joined()
+    }
+    private var keys: [String] {
+        guard let saved = defaults.array(forKey:storage) as? [String], saved.count <= 16,
+              saved.allSatisfy({ $0.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) else { return [] }
+        return saved
+    }
+    func permits(_ address: String) -> Bool {
+        guard let key = digest(address) else { return false }
+        return keys.contains(key)
+    }
+    @discardableResult func approve(_ address: String) -> Bool {
+        guard let key = digest(address) else { return false }
+        var saved = keys
+        if saved.contains(key) { return true }
+        guard saved.count < 16 else { return false }
+        saved.append(key); defaults.set(saved,forKey:storage)
+        return true
+    }
+    func revoke(_ address: String) {
+        guard let key = digest(address) else { return }
+        defaults.set(keys.filter { $0 != key },forKey:storage)
+    }
+}
+
 private final class GPUIGameRedirects: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
@@ -106,12 +147,14 @@ private final class GPUIGameRedirects: NSObject, URLSessionTaskDelegate, @unchec
 
 @MainActor final class GPUIGameFiles {
     private var task: Task<Void,Never>?
+    private let syncGrants = GPUIGameSyncGrants()
+    private var syncingAddress: String?
     private var generation = UUID()
     private weak var dialog: UIViewController?
     private var exportFolder: URL?
     private var promptReply: ((String?) -> Void)?
     func cancel(includeShare: Bool = true) {
-        generation = UUID(); task?.cancel(); task = nil
+        generation = UUID(); task?.cancel(); task = nil; syncingAddress = nil
         let reply = promptReply; promptReply = nil; reply?(nil)
         if includeShare || exportFolder == nil {
             dialog?.dismiss(animated:false); dialog = nil; removeExport()
@@ -128,20 +171,21 @@ private final class GPUIGameRedirects: NSObject, URLSessionTaskDelegate, @unchec
         while let shown = top.presentedViewController { top = shown }
         return top.isBeingDismissed ? nil : top
     }
-    private func ask(_ view: WKWebView, address: String?) async -> String? {
+    private func ask(_ view: WKWebView, address: String?, automatic: Bool = false) async -> String? {
         guard let presenter = presenter(view), dialog == nil else { return nil }
         return await withCheckedContinuation { continuation in
             promptReply = { continuation.resume(returning:$0) }
             let source = address.flatMap { GPUIGameFileRules.sourceURL($0) }
-            let alert = UIAlertController(title:address == nil ? "Add game source" : "Import games?",
-                message:source.map { "Read games from \($0.host ?? "")? Use games you have permission to play." } ?? "Enter the HTTPS address of a .bluefin-games source you have permission to use.",preferredStyle:.alert)
+            let message = automatic ? "Read games from \(address ?? "") when Games opens and periodically while browsing? You can stop updates in My games. Use games you have permission to play." : source.map { "Read games from \($0.host ?? "")? Use games you have permission to play." } ?? "Enter the HTTPS address of a .bluefin-games source you have permission to use."
+            let alert = UIAlertController(title:automatic ? "Keep this game source up to date?" : address == nil ? "Add game source" : "Import games?",
+                message:message,preferredStyle:.alert)
             if address == nil { alert.addTextField { field in field.placeholder = "https://games.example.org/library.bluefin-games"; field.keyboardType = .URL; field.autocapitalizationType = .none; field.autocorrectionType = .no } }
             let finish: (String?) -> Void = { [weak self] value in
                 guard let self else { return }
                 let reply = self.promptReply; self.promptReply = nil; self.dialog = nil; reply?(value)
             }
             alert.addAction(UIAlertAction(title:"Cancel",style:.cancel) { _ in finish(nil) })
-            alert.addAction(UIAlertAction(title:"Import",style:.default) { [weak alert] _ in finish(address ?? alert?.textFields?.first?.text) })
+            alert.addAction(UIAlertAction(title:automatic ? "Allow updates" : "Import",style:.default) { [weak alert] _ in finish(address ?? alert?.textFields?.first?.text) })
             dialog = alert; presenter.present(alert,animated:true)
         }
     }
@@ -178,16 +222,43 @@ private final class GPUIGameRedirects: NSObject, URLSessionTaskDelegate, @unchec
             } catch { removeExport(); reply(nil,"Could not share this level") }
             return
         }
-        guard op == "source", Set(input.keys).isSubset(of:["op","address"]), input["address"] == nil || input["address"] is String else { reply(nil,"Invalid game source"); return }
+        let allowedKeys: Set<String> = op == "sync" ? ["op","address","revision"] : ["op","address"]
+        guard ["source","allowSync","stopSync","sync"].contains(op), Set(input.keys).isSubset(of:allowedKeys),
+              input["address"] == nil || input["address"] is String else { reply(nil,"Invalid game source"); return }
         let address = input["address"] as? String
+        let revision = input["revision"] as? String
+        if input["revision"] != nil && (revision == nil || revision!.count != 64 || !revision!.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })) { reply(nil,"Invalid game source revision"); return }
+        if op != "source" && address == nil { reply(nil,"A game source address is required"); return }
         if let address, GPUIGameFileRules.sourceURL(address) == nil { reply(nil,"Use an HTTPS source without credentials"); return }
+        if op == "stopSync", let address {
+            syncGrants.revoke(address)
+            if syncingAddress == address { cancel(includeShare:false) }
+            reply(["approved":true],nil); return
+        }
+        if op == "sync", let address, !syncGrants.permits(address) { reply(nil,"Automatic updates need approval on this device"); return }
         guard exportFolder == nil else { reply(nil,"Finish sharing this level first"); return }
         cancel(includeShare:false); let run = generation
+        if op == "sync" { syncingAddress = address }
         task = Task { [weak self,weak view] in
             guard let self, let view else { reply(nil,"Closed"); return }
-            defer { if self.generation == run { self.task = nil } }
+            defer { if self.generation == run { self.task = nil; self.syncingAddress = nil } }
             do {
-                guard let raw = await ask(view,address:address) else { throw CancellationError() }
+                if op == "allowSync", let address {
+                    guard await ask(view,address:address,automatic:true) != nil else { reply(["cancelled":true],nil); return }
+                    try Task.checkCancellation()
+                    guard self.generation == run, presenter(view) != nil else { throw CancellationError() }
+                    guard syncGrants.approve(address) else { reply(nil,"Too many automatic game sources"); return }
+                    reply(["approved":true],nil); return
+                }
+                let raw: String
+                if op == "sync", let address { raw = address }
+                else {
+                    guard let selected = await ask(view,address:address) else { throw CancellationError() }
+                    raw = selected
+                }
+                try Task.checkCancellation()
+                guard self.generation == run, presenter(view) != nil,
+                      op != "sync" || syncGrants.permits(raw) else { throw CancellationError() }
                 guard let url = GPUIGameFileRules.sourceURL(raw) else { reply(nil,"Use an HTTPS source without a query, fragment or credentials"); return }
                 let config = URLSessionConfiguration.ephemeral
                 config.httpCookieStorage = nil; config.httpShouldSetCookies = false; config.urlCredentialStorage = nil
@@ -200,17 +271,22 @@ private final class GPUIGameRedirects: NSObject, URLSessionTaskDelegate, @unchec
                 defer { deadline.cancel(); session.invalidateAndCancel() }
                 let source = try await Self.read(url,limit:65536,session:session)
                 let records = try GPUIGameFileRules.records(source,base:url)
+                let sourceRevision = SHA256.hash(data:source).map { String(format:"%02x",$0) }.joined()
+                if op == "sync", revision == sourceRevision {
+                    guard self.generation == run, presenter(view) != nil, syncGrants.permits(raw) else { throw CancellationError() }
+                    reply(["sourceAddress":url.absoluteString,"sourceRevision":sourceRevision,"unchanged":true,"games":[]] as [String:Any],nil); return
+                }
                 var result: [[Any]] = [], seen: Set<String> = [], budget = 64 * 1024 * 1024
                 for record in records {
-                    guard self.generation == run, presenter(view) != nil else { throw CancellationError() }
+                    guard self.generation == run, presenter(view) != nil, op != "sync" || syncGrants.permits(raw) else { throw CancellationError() }
                     let key = record.kind + ":" + record.digest
                     if !seen.insert(key).inserted { continue }
                     let data = try await Self.read(record.url,limit:min(record.limit,budget),session:session)
                     guard data.count >= 2, SHA256.hash(data:data).map({ String(format:"%02x",$0) }).joined() == record.digest else { throw URLError(.cannotDecodeContentData) }
                     budget -= data.count; result.append([record.title,data.base64EncodedString(),record.kind])
                 }
-                guard self.generation == run, presenter(view) != nil else { throw CancellationError() }
-                reply(["sourceAddress":url.absoluteString,"games":result],nil)
+                guard self.generation == run, presenter(view) != nil, op != "sync" || syncGrants.permits(raw) else { throw CancellationError() }
+                reply(["sourceAddress":url.absoluteString,"sourceRevision":sourceRevision,"games":result],nil)
             } catch { reply(nil,error is CancellationError ? "Game import cancelled" : "Could not verify game source") }
         }
     }

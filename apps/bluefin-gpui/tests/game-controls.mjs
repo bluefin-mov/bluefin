@@ -247,3 +247,31 @@ test('packaged games use the main-frame bridge for source confirmation, export a
     await assert.rejects(c.reloadGameSource('http://games.example/'),/HTTPS/)
   }
 })
+
+test('Super-CHIP picker preserves the profile and rejects oversized or disguised programs', async()=>{
+  const {input,result}=picker([file('Gate.SC8',3584),file('Small.sch8',2),file('Large.sc8',3585),file('Other.sc8.txt',4)])
+  assert.match(input.accept,/\.sc8,\.sch8/)
+  assert.deepEqual(Array.from(await result,([name,bytes,kind])=>[name,bytes.length,kind]),[['Gate',3584,'schip'],['Small',2,'schip']])
+})
+test('sync requires an explicit choice and unchanged sources transfer no game bodies',async()=>{
+  const bytes=new Uint8Array([0x12,0]),sha256=await digest(bytes)
+  const manifest={version:1,games:[{title:'Gate',url:'demo.sc8',sha256}]}
+  const h=await sourceHarness(manifest,{'https://games.example.org/demo.sc8':bytes})
+  assert.equal(await h.c.allowGameSync(h.c.address),true)
+  const games=await h.run()
+  assert.equal(games[0][2],'schip')
+  assert.equal(games.sourceRevision,await digest(JSON.stringify(manifest)))
+  const again=await h.c.syncGameSource(h.c.address,games.sourceRevision)
+  assert.equal(again.unchanged,true)
+  assert.equal(again.length,0)
+  assert.equal(h.calls.length,3)
+  manifest.games[0].title='A new title'
+  const changed=await h.c.syncGameSource(h.c.address,games.sourceRevision)
+  assert.equal(changed[0][0],'A new title')
+  assert.equal(h.calls.length,5)
+  h.c.window.confirm=()=>false
+  assert.equal(await h.c.allowGameSync(h.c.address),false)
+  h.c.document.hidden=true
+  assert.throws(()=>h.c.syncGameSource(h.c.address,''),/unavailable/)
+  assert.equal(h.calls.length,5)
+})

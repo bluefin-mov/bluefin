@@ -15,6 +15,9 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal fun gameDigest(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
 private fun gameJson(text:String):JSONObject {
     var depth=0;var quoted=false;var escaped=false
     for(c in text){
@@ -49,6 +52,7 @@ internal fun gpuiGamePlan(base: URI, bytes: ByteArray): List<GpuiGameEntry> {
         require(uri.scheme == base.scheme && uri.host == base.host && effectivePort(uri) == effectivePort(base))
         val (kind, limit) = when (uri.path.substringAfterLast('.').lowercase()) {
             "ch8" -> "chip" to 3584
+            "sc8", "sch8" -> "schip" to 3584
             "nes" -> "nes" to 2097168
             "gb", "gbc" -> "handheld" to 8388608
             "bluefin-level" -> "level" to 4096
@@ -103,6 +107,7 @@ internal class GpuiGames(private val context: Context, private val scope: Corout
         if (request.optString("op") == "cancel") { cancel(); send(id, JSONObject().put("ok", true)); return }
         cancel(); if(serial==Long.MAX_VALUE){send(id,JSONObject().put("error","Game session expired. Reopen Bluefin."));return}; pending = id
         when (request.optString("op")) {
+            "allowSync", "stopSync", "sync" -> syncRequest(id, request)
             "source" -> {
                 val address = (request.opt("address") as? String)?.takeIf { it.isNotBlank() }
                 if (address == null) {
@@ -121,6 +126,41 @@ internal class GpuiGames(private val context: Context, private val scope: Corout
             else -> { pending = null; send(id, JSONObject().put("error", "Unsupported game operation")) }
         }
     }
+    private val grants by lazy { context.getSharedPreferences("game-sync-grants",Context.MODE_PRIVATE) }
+
+    private fun syncRequest(id: String, request: JSONObject) {
+        val op = request.optString("op")
+        val uri = (request.opt("address") as? String)?.let { gpuiGameSourceAddress(it) }
+        val revision = request.opt("revision") as? String
+        val expectsRevision = op == "sync" && request.has("revision")
+        if (uri == null || request.length() != (if (expectsRevision) 3 else 2) ||
+            expectsRevision && (revision == null || !revision.matches(Regex("[0-9a-f]{64}")))) {
+            pending = null
+            send(id, JSONObject().put("error", "Invalid game sync request"))
+            return
+        }
+        val key = gameDigest(uri.toASCIIString().toByteArray())
+        fun record(enable: Boolean) {
+            if (pending != id || !foreground()) { cancel(); return }
+            pending = null
+            if (enable) grants.edit().putBoolean(key,true).apply() else grants.edit().remove(key).apply()
+            send(id, JSONObject().put("approved",true))
+        }
+        when (op) {
+            "allowSync" -> {
+                dialog = AlertDialog.Builder(context).setTitle("Sync this game source automatically?")
+                    .setMessage(uri.toASCIIString() + "\n\nCheck when you open Games and every five minutes while browsing. Download up to 64 MiB per change.")
+                    .setNegativeButton("Cancel") { _, _ -> cancel() }.setOnCancelListener { cancel() }
+                    .setPositiveButton("Allow") { _, _ -> record(true) }.show()
+                dialog?.getButton(AlertDialog.BUTTON_NEGATIVE)?.requestFocus()
+            }
+            "stopSync" -> record(false)
+            "sync" -> {
+                if (grants.getBoolean(key,false)) start(id, uri, revision)
+                else { pending = null; send(id,JSONObject().put("error","Sync needs your approval on this device")) }
+            }
+        }
+    }
     private fun review(id: String, address: String) {
         if (!foreground() || pending != id) { cancel(); return }
         val uri = gpuiGameSourceAddress(address)
@@ -130,7 +170,7 @@ internal class GpuiGames(private val context: Context, private val scope: Corout
             .setNegativeButton("Cancel") { _, _ -> cancel() }.setOnCancelListener { cancel() }
             .setPositiveButton("Import") { _, _ -> start(id, uri) }.show()
     }
-    private fun start(id: String, uri: URI) {
+    private fun start(id: String, uri: URI, revision: String? = null) {
         if (!foreground() || pending != id) { cancel(); return }
         val current = serial
         val operation=Operation();this.operation=operation
@@ -138,18 +178,22 @@ internal class GpuiGames(private val context: Context, private val scope: Corout
             val deadline=scope.launch {delay(45000);operation.cancelled.set(true);operation.connection.getAndSet(null)?.disconnect()}
             try {
                 val result = withTimeout(45000) { withContext(Dispatchers.IO) {
-                    val plan = gpuiGamePlan(uri, read(uri, 65536,operation))
+                    val bytes = read(uri, 65536, operation)
+                    val digest = gameDigest(bytes)
+                    val reply = JSONObject().put("sourceAddress",uri.toASCIIString()).put("sourceRevision",digest)
+                    if (revision == digest) return@withContext reply.put("unchanged",true).put("games",JSONArray())
+                    val plan = gpuiGamePlan(uri, bytes)
                     val games = JSONArray(); var remaining = 64 * 1024 * 1024
                     for (entry in plan) {
                         ensureActive()
                         val bytes = read(entry.uri, minOf(remaining, entry.limit),operation)
                         require(bytes.size >= 2)
-                        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                        val digest = gameDigest(bytes)
                         require(digest == entry.digest)
                         remaining -= bytes.size
                         games.put(JSONArray().put(entry.title).put(Base64.getEncoder().encodeToString(bytes)).put(entry.kind))
                     }
-                    JSONObject().put("sourceAddress", uri.toASCIIString()).put("games", games)
+                    reply.put("games",games)
                 } }
                 if (current == serial && pending == id && foreground()) { pending = null; send(id, result) }
             } catch (cancelled: CancellationException) { if (current == serial && pending == id) { pending = null; send(id, JSONObject().put("error", "Game operation cancelled or timed out")) }; throw cancelled

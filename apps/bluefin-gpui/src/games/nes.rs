@@ -66,6 +66,19 @@ pub fn supported(bytes: &[u8]) -> bool {
         3 => matches!(prg, 1 | 2) && matches!(chr, 1 | 2 | 4),
         4 => prg.is_power_of_two() && (2..=32).contains(&prg) && chr <= 32,
         7 => matches!(prg, 2 | 4 | 8 | 16) && chr == 0,
+        // Conventional iNES boards implemented by the pinned TetaNES core.
+        // Keep each board's bank sizes bounded independently. No NES2 submappers.
+        9 => matches!(prg, 2 | 4 | 8) && (1..=16).contains(&chr),
+        10 => matches!(prg, 2 | 4 | 8 | 16) && (1..=16).contains(&chr),
+        11 => matches!(prg, 2 | 4 | 8) && (1..=16).contains(&chr),
+        34 => matches!(prg, 2 | 4 | 8 | 16) && matches!(chr, 0 | 2 | 4),
+        66 => matches!(prg, 2 | 4 | 8) && matches!(chr, 1 | 2 | 4),
+        71 => matches!(prg, 2 | 4 | 8 | 16) && chr == 0,
+        79 => matches!(prg, 2 | 4) && (1..=8).contains(&chr),
+        87 => matches!(prg, 1 | 2) && matches!(chr, 1 | 2 | 4),
+        94 => matches!(prg, 2 | 4 | 8) && chr == 0,
+        180 => matches!(prg, 2 | 4 | 8 | 16) && chr == 0,
+        206 => matches!(prg, 2 | 4 | 8 | 16 | 32) && chr <= 32,
         _ => false,
     };
     valid
@@ -396,6 +409,147 @@ mod tests {
             invalid[i] = value;
             assert!(!supported(&invalid))
         }
+    }
+    // Original program copied into each 8K PRG bank so every reset/bank layout
+    // runs the same input loop. This checks the adapter boundary, not commercial
+    // cartridge accuracy or a complete board compatibility matrix.
+    fn mapped_fixture(mapper: u8, prg: u8, chr: u8) -> Vec<u8> {
+        let basic = fixture();
+        // Exercise board registers with ordinary CPU stores before sampling.
+        // Every PRG bank has the same program, so switching keeps executing it.
+        let writes: &[(u16, u8)] = match mapper {
+            9 | 10 => &[
+                (0xa000, 1),
+                (0xb000, 0),
+                (0xc000, 1),
+                (0xd000, 2),
+                (0xe000, 3),
+                (0xf000, 1),
+            ],
+            11 | 66 => &[(0x8000, 0x11)],
+            34 if chr == 0 => &[(0x8000, 1)],
+            34 => &[(0x7ffd, 1), (0x7ffe, 1), (0x7fff, 2)],
+            71 => &[(0xc000, 1)],
+            79 => &[(0x4100, 9)],
+            87 => &[(0x6000, 1)],
+            94 => &[(0x8000, 4)],
+            180 => &[(0x8000, 1)],
+            206 => &[(0x8000, 6), (0x8001, 1)],
+            _ => &[],
+        };
+        let mut code = Vec::new();
+        for &(address, value) in writes {
+            code.extend([0xa9, value, 0x8d, address as u8, (address >> 8) as u8]);
+        }
+        let loop_address = 0x8000u16 + code.len() as u16;
+        code.extend_from_slice(&basic[16..35]);
+        let size = code.len();
+        code[size - 3..size - 1].copy_from_slice(&loop_address.to_le_bytes());
+        let mut rom = vec![0; 16 + usize::from(prg) * 16384 + usize::from(chr) * 8192];
+        rom[..4].copy_from_slice(b"NES\x1a");
+        rom[4] = prg;
+        rom[5] = chr;
+        rom[6] = mapper << 4;
+        rom[7] = mapper & 0xf0;
+        for bank in rom[16..16 + usize::from(prg) * 16384].chunks_exact_mut(8192) {
+            bank[..code.len()].copy_from_slice(&code);
+            for vector in [8192 - 6, 8192 - 4, 8192 - 2] {
+                bank[vector..vector + 2].copy_from_slice(&[0, 0x80]);
+            }
+        }
+        rom
+    }
+    #[test]
+    fn additional_mapper_admission_runs_original_input_programs() {
+        for (mapper, prg, chr) in [
+            (9, 8, 16),
+            (10, 16, 16),
+            (11, 8, 16),
+            (34, 16, 0),
+            (34, 2, 4),
+            (66, 8, 4),
+            (71, 16, 0),
+            (79, 4, 8),
+            (87, 2, 4),
+            (94, 8, 0),
+            (180, 16, 0),
+            (206, 32, 32),
+        ] {
+            let rom = mapped_fixture(mapper, prg, chr);
+            assert!(supported(&rom), "mapper {mapper} header");
+            let mut game = Console::new(&rom).unwrap_or_else(|| panic!("mapper {mapper} load"));
+            game.resume(0);
+            for (frame, pad) in [0, 16, 0, 16, 16, 0].into_iter().enumerate() {
+                let image = game
+                    .tick(if frame == 0 { 0. } else { 17. }, pad)
+                    .unwrap_or_else(|| panic!("mapper {mapper} frame {frame}"));
+                assert_eq!(image.as_bytes(0).unwrap().len(), 256 * 240 * 4);
+                assert_eq!(
+                    game.deck().wram()[0] & 1,
+                    u8::from(pad != 0),
+                    "mapper {mapper} input {frame}"
+                );
+                assert!(!game.stopped, "mapper {mapper} stopped");
+            }
+            game.suspend();
+            assert!(
+                !supported(&mapped_fixture(mapper, 3, chr)),
+                "mapper {mapper} non-power PRG"
+            );
+            assert!(
+                !supported(&mapped_fixture(mapper, prg, 3)),
+                "mapper {mapper} non-power CHR"
+            );
+            assert!(
+                !supported(&rom[..rom.len() - 1]),
+                "mapper {mapper} truncation"
+            );
+            let mut extra = rom.clone();
+            extra.push(0);
+            assert!(!supported(&extra));
+            for (offset, value) in [(4, 0), (4, 255), (5, 255), (6, rom[6] | 4), (7, rom[7] | 8)] {
+                let mut invalid = rom.clone();
+                invalid[offset] = value;
+                assert!(
+                    !supported(&invalid),
+                    "mapper {mapper} invalid header {offset}"
+                );
+            }
+        }
+    }
+    mod input_sample {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/games/samples/nes.rs"
+        ));
+    }
+    #[test]
+    fn signal_lane_sample_wins_misses_and_restarts_with_real_joypad_input() {
+        let bytes = input_sample::cartridge();
+        assert!(supported(&bytes));
+        assert!(!input_sample::NAME.is_empty() && input_sample::TIP.contains("Start"));
+        let mut game = Console::new(&bytes).unwrap();
+        game.resume(0);
+        for _ in 0..200 {
+            game.tick(17., 0).expect("sample frame");
+            if game.deck().wram()[0] == 16 {
+                break;
+            }
+        }
+        assert_eq!(game.deck().wram()[0], 16, "marker must move to target");
+        game.tick(17., 16).unwrap();
+        assert_eq!(game.deck().wram()[2], 1, "green win");
+        game.tick(17., 0).unwrap();
+        game.tick(17., 1024).unwrap();
+        assert_eq!(game.deck().wram()[2], 0, "Start clears result");
+        assert_eq!(game.deck().wram()[0], 0, "Start resets marker");
+        game.tick(17., 0).unwrap();
+        game.tick(17., 16).unwrap();
+        assert_eq!(game.deck().wram()[2], 2, "early press misses");
+        game.tick(17., 0).unwrap();
+        game.tick(17., 1024).unwrap();
+        assert_eq!(game.deck().wram()[2], 0);
+        assert!(!game.stopped);
     }
     #[test]
     fn real_cartridge_samples_held_released_and_short_inputs() {

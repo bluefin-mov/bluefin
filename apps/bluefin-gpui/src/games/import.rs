@@ -11,6 +11,7 @@ pub enum Personal {
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     Handheld(std::path::PathBuf),
     Chip(Vec<u8>),
+    SuperChip(Vec<u8>),
     #[cfg(target_family = "wasm")]
     WebSteam(u32),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -76,8 +77,12 @@ fn read_unhashed(path: std::path::PathBuf) -> Option<(String, Personal)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let mut name = path.file_stem()?.to_str()?.to_owned();
     let game = match ext.as_str() {
-        "ch8" | "url" | "acf" | "bluefin-game" | "bluefin-level" => {
-            let limit = if ext == "ch8" { chip::LIMIT } else { 65536 };
+        "ch8" | "sc8" | "sch8" | "url" | "acf" | "bluefin-game" | "bluefin-level" => {
+            let limit = if matches!(ext.as_str(), "ch8" | "sc8" | "sch8") {
+                chip::LIMIT
+            } else {
+                65536
+            };
             if meta.len() > limit as u64 {
                 return None;
             }
@@ -92,6 +97,7 @@ fn read_unhashed(path: std::path::PathBuf) -> Option<(String, Personal)> {
             }
             match ext.as_str() {
                 "ch8" if data.len() >= 2 => Personal::Chip(data),
+                "sc8" | "sch8" if data.len() >= 2 => Personal::SuperChip(data),
                 "bluefin-level" => Personal::Level(maker::Maker::parse(&data)?.encode()),
                 "bluefin-game" => {
                     let (title, profile) = Moonlight::parse(&data)?;
@@ -240,9 +246,43 @@ mod identity {
         cached.is_some_and(|b| b.as_ref() == bytes)
     }
 }
+pub(super) fn same(existing: &Personal, game: &Personal) -> bool {
+    match (existing, game) {
+        #[cfg(target_family = "wasm")]
+        (Personal::WebSteam(a), Personal::WebSteam(b)) => a == b,
+        (Personal::Level(a), Personal::Level(b)) => a == b,
+        (Personal::MemoryNes(a), Personal::MemoryNes(b)) => a == b,
+        (Personal::Chip(a), Personal::Chip(b))
+        | (Personal::SuperChip(a), Personal::SuperChip(b)) => a == b,
+        (Personal::MemoryHandheld(a), Personal::MemoryHandheld(b)) => a == b,
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        (Personal::Steam(a), Personal::Steam(b)) => a == b,
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        (Personal::Nes(a), Personal::Nes(b)) | (Personal::Handheld(a), Personal::Handheld(b)) => {
+            identity::same(a, b)
+        }
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        (Personal::Emulator(a), Personal::Emulator(b)) => {
+            a.extension().map(|e| e.to_ascii_lowercase())
+                == b.extension().map(|e| e.to_ascii_lowercase())
+                && identity::same(a, b)
+        }
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        (Personal::MemoryNes(bytes), Personal::Nes(path))
+        | (Personal::Nes(path), Personal::MemoryNes(bytes))
+        | (Personal::MemoryHandheld(bytes), Personal::Handheld(path))
+        | (Personal::Handheld(path), Personal::MemoryHandheld(bytes)) => {
+            identity::bytes_match(path, bytes)
+        }
+        _ => false,
+    }
+}
 impl Games {
-    pub(super) fn import_bytes(&mut self, name: String, kind: &str, bytes: Vec<u8>) -> bool {
+    pub(super) fn parse_bytes(kind: &str, bytes: Vec<u8>) -> Option<Personal> {
         let game = match kind {
+            "schip" | "sc8" | "sch8" if (2..=chip::LIMIT).contains(&bytes.len()) => {
+                Personal::SuperChip(bytes)
+            }
             "chip" | "ch8" if (2..=chip::LIMIT).contains(&bytes.len()) => Personal::Chip(bytes),
             "nes" if bytes.len() <= 2097168 && nes::supported(&bytes) => Personal::MemoryNes(bytes),
             "handheld" | "gb" | "gbc"
@@ -252,11 +292,17 @@ impl Games {
             }
             "level" | "bluefin-level" if bytes.len() <= 4096 => {
                 let Some(level) = maker::Maker::parse(&bytes) else {
-                    return false;
+                    return None;
                 };
                 Personal::Level(level.encode())
             }
-            _ => return false,
+            _ => return None,
+        };
+        Some(game)
+    }
+    pub(super) fn import_bytes(&mut self, name: String, kind: &str, bytes: Vec<u8>) -> bool {
+        let Some(game) = Self::parse_bytes(kind, bytes) else {
+            return false;
         };
         let before = self.personal.len();
         self.add(name, game);
@@ -273,37 +319,8 @@ impl Games {
         if title.trim().is_empty() || self.personal.len() >= PERSONAL_LIMIT {
             return;
         }
-        let duplicate = self
-            .personal
-            .iter()
-            .any(|existing| match (existing, &game) {
-                #[cfg(target_family = "wasm")]
-                (Personal::WebSteam(a), Personal::WebSteam(b)) => a == b,
-                (Personal::Level(a), Personal::Level(b)) => a == b,
-                (Personal::MemoryNes(a), Personal::MemoryNes(b)) => a == b,
-                (Personal::Chip(a), Personal::Chip(b)) => a == b,
-                (Personal::MemoryHandheld(a), Personal::MemoryHandheld(b)) => a == b,
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                (Personal::Steam(a), Personal::Steam(b)) => a == b,
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                (Personal::Nes(a), Personal::Nes(b))
-                | (Personal::Handheld(a), Personal::Handheld(b)) => identity::same(a, b),
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                (Personal::Emulator(a), Personal::Emulator(b)) => {
-                    a.extension().map(|e| e.to_ascii_lowercase())
-                        == b.extension().map(|e| e.to_ascii_lowercase())
-                        && identity::same(a, b)
-                }
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                (Personal::MemoryNes(bytes), Personal::Nes(path))
-                | (Personal::Nes(path), Personal::MemoryNes(bytes))
-                | (Personal::MemoryHandheld(bytes), Personal::Handheld(path))
-                | (Personal::Handheld(path), Personal::MemoryHandheld(bytes)) => {
-                    identity::bytes_match(path, bytes)
-                }
-                _ => false,
-            });
-        if duplicate {
+        if let Some(index) = self.personal.iter().position(|p| same(p, &game)) {
+            self.sources.pin(index);
             return;
         }
         let hint = match &game {
@@ -336,6 +353,7 @@ impl Games {
             #[cfg(target_family = "wasm")]
             Personal::WebSteam(_) => "Opens the Steam client installed on this computer",
 
+            Personal::SuperChip(_) => "Super-CHIP  ·  Hex keypad",
             Personal::Chip(_) if CONNECT => "CHIP-8  ·  Hex keypad  ·  Optional phone control",
             Personal::Chip(_) => "CHIP-8  ·  Hex keypad",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -345,7 +363,7 @@ impl Games {
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Steam(_) => "Opens Steam  ·  See Steam for controller support",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Personal::Emulator(_) => "Opens your default emulator  ·  Set controls there",
+            Personal::Emulator(_) => "Choose an installed emulator  ·  Set controls there",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Moonlight(profile) => {
                 let hint = profile.description();
@@ -368,7 +386,7 @@ impl Games {
 }
 
 #[cfg(target_family = "wasm")]
-fn browser_game(pair: wasm_bindgen::JsValue) -> Option<(String, Personal)> {
+pub(super) fn browser_game(pair: wasm_bindgen::JsValue) -> Option<(String, Personal)> {
     let pair = js_sys::Array::from(&pair);
     let name = pair.get(0).as_string()?;
     let data = pair.get(1);
@@ -378,6 +396,9 @@ fn browser_game(pair: wasm_bindgen::JsValue) -> Option<(String, Personal)> {
     }
     let bytes = js_sys::Uint8Array::new(&data);
     match pair.get(2).as_string().as_deref() {
+        Some("schip") if (2..=chip::LIMIT as u32).contains(&bytes.length()) => {
+            return Some((name, Personal::SuperChip(bytes.to_vec())));
+        }
         Some("level") if bytes.length() <= 4096 => {
             return Some((
                 name,
@@ -407,12 +428,8 @@ extern "C" {
     async fn pick_chips() -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
     #[wasm_bindgen::prelude::wasm_bindgen(catch,js_name=pickChipFolder)]
     async fn pick_chip_folder() -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
-    #[wasm_bindgen::prelude::wasm_bindgen(catch,js_name=pickGameSource)]
-    async fn pick_game_source() -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
     #[wasm_bindgen::prelude::wasm_bindgen(js_name=cancelGameImports)]
     pub(super) fn cancel_game_imports();
-    #[wasm_bindgen::prelude::wasm_bindgen(catch,js_name=reloadGameSource)]
-    async fn reload_source(address: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
 }
 
 /// Bounds keep mounted libraries responsive and avoid loading ROMs during catalog scans.
@@ -553,60 +570,6 @@ pub(super) fn read_folder(folder: std::path::PathBuf) -> Vec<(String, Personal)>
 }
 
 impl Bluefin {
-    #[cfg(target_family = "wasm")]
-    pub(super) fn add_game_source(&mut self, cx: &mut Context<Self>) {
-        let Some(ticket) = self.games.access.begin(true) else {
-            return;
-        };
-        cx.spawn(async move |this, cx| {
-            let result=pick_game_source().await;
-            let _=this.update(cx,|app,cx| {
-                if !app.games.access.complete(ticket,true) {return;}
-                let g=&mut app.games;
-                match result {
-                    Ok(value)=>{
-                        let candidate=js_sys::Reflect::get(&value,&"sourceAddress".into()).ok().and_then(|v|v.as_string()).as_deref().and_then(bookmarks::address);
-                        if candidate.is_none(){g.notice="Source import cancelled.".into();cx.notify();return;}
-                        g.bookmarks.candidate=candidate;
-                        let before=g.personal.len();
-                        for pair in js_sys::Array::from(&value).iter().take(128) {
-                            if let Some((name,game))=browser_game(pair) {g.add(name,game);}
-                        }
-                        g.notice=format!("Added {} games from this source. Existing copies kept once.",g.personal.len()-before);
-                        if g.personal.len()>before && app.shelf==Shelf::Games && !g.active() {app.show_import(before);}
-                    }
-                    Err(_)=>g.notice="Source was cancelled or could not be read. Check its HTTPS address, sharing permissions and game manifest.".into()
-                }
-                cx.notify();
-            });
-        }).detach();
-    }
-    #[cfg(target_family = "wasm")]
-    pub(super) fn reload_game_source(&mut self, index: usize, cx: &mut Context<Self>) {
-        let Some(address) = self.games.bookmarks.links.get(index).cloned() else {
-            return;
-        };
-        let Some(ticket) = self.games.access.begin(true) else {
-            return;
-        };
-        cx.spawn(async move |this,cx| {
-            let result=reload_source(&address).await;
-            let _=this.update(cx,|app,cx| {
-                if !app.games.access.complete(ticket,true){return;}
-                match result {
-                    Ok(value)=>{
-                        if js_sys::Reflect::get(&value,&"sourceAddress".into()).ok().and_then(|v|v.as_string()).is_none(){app.games.notice="Source refresh cancelled.".into();cx.notify();return;}
-                        let before=app.games.personal.len();
-                        for pair in js_sys::Array::from(&value).iter().take(128){if let Some((name,game))=browser_game(pair){app.games.add(name,game)}}
-                        app.games.bookmarks.candidate=Some(address);
-                        app.games.notice=format!("Refreshed source. {} new games. Existing copies kept once.",app.games.personal.len()-before);
-                    }
-                    Err(_)=>app.games.notice="Source was cancelled or unavailable. Check its address and sharing permissions.".into()
-                }
-                cx.notify();
-            });
-        }).detach();
-    }
     /// Scan the selected folder and bounded subfolders, without launching files.
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     pub(super) fn add_game_folder(&mut self, cx: &mut Context<Self>) {
@@ -748,7 +711,7 @@ impl Bluefin {
                 }
                 let count = g.personal.len() - before;
                 g.notice = if count == 0 {
-                    if cfg!(target_family="wasm") {"No new games. Choose a .bluefin-level, .ch8, .nes, .gb or .gbc file. Cartridge limit 64 MiB per session."}else{"No new games. Choose a level, supported ROM or game shortcut."}.into()
+                    if cfg!(target_family="wasm") {"No new games. Choose a .bluefin-level, .ch8, .sc8, .sch8, .nes, .gb or .gbc file. Cartridge limit 64 MiB per session."}else{"No new games. Choose a level, supported ROM or game shortcut."}.into()
                 } else {
                     format!("Added {count} for this session")
                 };

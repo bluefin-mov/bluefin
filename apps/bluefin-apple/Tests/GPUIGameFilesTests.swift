@@ -1,5 +1,6 @@
 #if os(iOS)
 import XCTest
+import WebKit
 @testable import Bluefin
 
 final class GPUIGameFilesTests: XCTestCase {
@@ -11,7 +12,7 @@ final class GPUIGameFilesTests: XCTestCase {
         }
     }
     func testGameFormatsAndBounds() throws {
-        for (ext,kind,limit) in [("ch8","chip",3584),("nes","nes",2097168),("gb","handheld",8388608),("gbc","handheld",8388608),("bluefin-level","level",4096)] {
+        for (ext,kind,limit) in [("ch8","chip",3584),("sc8","schip",3584),("sch8","schip",3584),("nes","nes",2097168),("gb","handheld",8388608),("gbc","handheld",8388608),("bluefin-level","level",4096)] {
             let data = try JSONSerialization.data(withJSONObject:["version":1,"games":[["title":"Example","url":"game."+ext,"sha256":String(repeating:"0",count:64)]]])
             let record = try XCTUnwrap(GPUIGameFileRules.records(data,base:base).first)
             XCTAssertEqual(record.kind,kind); XCTAssertEqual(record.limit,limit)
@@ -66,6 +67,90 @@ final class GPUIGameFilesTests: XCTestCase {
         for bad in ["[null,true]","[null,-1]","[null,4294967296]","[null,0,0,{},[],[]]","[null,0,0,\"\",[],[],7]"] {
             XCTAssertFalse(GPUIGameFileRules.progress(bad))
         }
+    }
+
+    func testAutomaticPreferencesValidateWithoutGrantingPermission() throws {
+        let address = "https://games.example.org/library.bluefin-games"
+        let encode: ([Any]) throws -> String = { values in
+            String(decoding:try JSONSerialization.data(withJSONObject:[NSNull(),0,0,"",[],values]),as:UTF8.self)
+        }
+        XCTAssertTrue(GPUIGameFileRules.progress(try encode([address,["address":address,"automatic":true]])))
+        for invalid: [Any] in [
+            [["address":address,"automatic":1]],
+            [["address":address,"automatic":false]],
+            [["address":address,"automatic":"true"]],
+            [["address":address]],
+            [["automatic":true]],
+            [["address":address,"automatic":true,"grant":true]],
+            [["address":"http://games.example.org/games","automatic":true]],
+            [["address":"https://user:secret@games.example.org/games","automatic":true]],
+            [["address":address+"?token=secret","automatic":true]],
+            [NSNull()], [7], Array(repeating:address,count:17)
+        ] {
+            XCTAssertFalse(GPUIGameFileRules.progress(try encode(invalid)))
+        }
+    }
+
+    @MainActor func testSyncApprovalIsLocalExactAndRevocable() throws {
+        let suite = "bluefin.sync.tests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName:suite))
+        defer { defaults.removePersistentDomain(forName:suite) }
+        let grants = GPUIGameSyncGrants(defaults:defaults)
+        let address = "https://games.example.org/one.bluefin-games"
+        XCTAssertFalse(grants.permits(address))
+        XCTAssertFalse(grants.approve("http://games.example.org/one.bluefin-games"))
+        XCTAssertTrue(grants.approve(address))
+        XCTAssertTrue(grants.approve(address))
+        XCTAssertTrue(GPUIGameSyncGrants(defaults:defaults).permits(address))
+        XCTAssertFalse(grants.permits("https://games.example.org/two.bluefin-games"))
+        XCTAssertFalse(grants.permits("https://GAMES.example.org/one.bluefin-games"))
+        let stored = try XCTUnwrap(defaults.array(forKey:"bluefin.gpui.gameSourceSync.v1") as? [String])
+        XCTAssertEqual(stored.count,1)
+        XCTAssertEqual(stored[0].count,64)
+        XCTAssertFalse(stored.joined().contains(address))
+        for i in 1..<16 { XCTAssertTrue(grants.approve("https://games.example.org/\(i)")) }
+        XCTAssertFalse(grants.approve("https://games.example.org/seventeenth"))
+        grants.revoke(address)
+        XCTAssertFalse(GPUIGameSyncGrants(defaults:defaults).permits(address))
+        XCTAssertTrue(grants.approve("https://games.example.org/seventeenth"))
+        defaults.set([address],forKey:"bluefin.gpui.gameSourceSync.v1")
+        XCTAssertFalse(grants.permits(address))
+        defaults.set(["address":address,"automatic":true],forKey:"bluefin.gpui.gameSourceSync.v1")
+        XCTAssertFalse(grants.permits(address))
+    }
+
+    @MainActor func testAutomaticBridgeFailsClosedWithoutNativeGrant() {
+        let receiver = GPUIGameFiles()
+        let web = WKWebView()
+        let address = "https://unapproved.example.org/" + UUID().uuidString
+        let inputs: [[String:Any]] = [
+            ["op":"sync","address":address],
+            ["op":"sync","address":address,"revision":String(repeating:"0",count:64)],
+            ["op":"sync","address":address,"revision":String(repeating:"A",count:64)],
+            ["op":"sync","address":address,"revision":false],
+            ["op":"sync","address":address,"revision":"short"],
+            ["op":"allowSync"],
+            ["op":"stopSync","address":address,"revision":String(repeating:"0",count:64)],
+            ["op":"source","address":address,"revision":String(repeating:"0",count:64)],
+            ["op":"sync","address":address,"script":"run()"],
+            ["op":"sync","address":address+"#fragment"]
+        ]
+        for input in inputs {
+            var calls = 0
+            receiver.receive(input,view:web) { value,error in
+                calls += 1
+                XCTAssertNil(value)
+                XCTAssertNotNil(error)
+            }
+            XCTAssertEqual(calls,1)
+        }
+        var stopped = false
+        receiver.receive(["op":"stopSync","address":address],view:web) { value,error in
+            XCTAssertNil(error)
+            XCTAssertEqual((value as? [String:Bool])?["approved"],true)
+            stopped = true
+        }
+        XCTAssertTrue(stopped)
     }
 
 }

@@ -1,9 +1,11 @@
 //! Explicitly remembered source addresses. No source executes on profile restore.
 use super::*;
+use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Bookmarks {
     pub(super) candidate: Option<String>,
     pub(super) links: Vec<String>,
+    pub(super) automatic: BTreeSet<String>,
 }
 pub(super) fn address(raw: &str) -> Option<String> {
     if raw.len() > 2048
@@ -37,8 +39,19 @@ impl Bookmarks {
         let mut saved = Self::default();
         if let Some(rows) = value.as_array() {
             for value in rows.iter().take(16) {
-                if let Some(link) = value.as_str().and_then(address) {
+                let enabled = value.as_object().is_some_and(|m| {
+                    m.len() == 2 && m.get("automatic") == Some(&Value::Bool(true))
+                });
+                let raw = if enabled {
+                    value["address"].as_str()
+                } else {
+                    value.as_str()
+                };
+                if let Some(link) = raw.and_then(address) {
                     if !saved.links.contains(&link) {
+                        if enabled && raw == Some(link.as_str()) {
+                            saved.automatic.insert(link.clone());
+                        }
                         saved.links.push(link)
                     }
                 }
@@ -47,7 +60,18 @@ impl Bookmarks {
         saved
     }
     pub(super) fn save(&self) -> Value {
-        json!(self.links)
+        Value::Array(
+            self.links
+                .iter()
+                .map(|link| {
+                    if self.automatic.contains(link) {
+                        json!({"address":link,"automatic":true})
+                    } else {
+                        json!(link)
+                    }
+                })
+                .collect(),
+        )
     }
     pub(super) fn remember(&mut self) -> bool {
         let Some(link) = self.candidate.as_deref().and_then(address) else {
@@ -63,7 +87,7 @@ impl Bookmarks {
         if index >= self.links.len() {
             return false;
         }
-        self.links.remove(index);
+        self.automatic.remove(&self.links.remove(index));
         true
     }
 }

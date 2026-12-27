@@ -2,7 +2,7 @@
 
 [Open Games](https://bluefin.mov/#games) and unlock your profile as usual. On a compact screen use **More → Games**. The default TV sidebar puts Games after Sports. Existing explicit reordering is preserved. Games and personal imports stay out of media Search.
 
-Choose **All**, **2 players**, **Party**, **Retro**, **My games**, **PC play** or **Emulators**. On TV or with a keyboard, Right cycles through these categories, Up and Down move between titles, and Select or Enter opens one. Left goes back to the sidebar. During play, Back or Escape opens the game menu. A second Back exits. On a touch screen use the buttons or tap a square. Open **Menu → How to play** for the current goal, controls and tips. On phones and computers the header also has a Help button. Return to the same position with Select or Back.
+Choose **All**, **2 players**, **Party**, **Retro**, **My games**, **PC play** or **Emulators**. On TV or with a keyboard, Right cycles through these categories, Up and Down move between titles, and Select or Enter opens one. Left goes back to the system list from a system page, then to the sidebar. During play, Back or Escape opens the game menu. A second Back exits. On a touch screen use the buttons or tap a square. Open **Menu → How to play** for the current goal, controls and tips. On phones and computers the header also has a Help button. Return to the same position with Select or Back.
 
 ## Included games
 
@@ -73,18 +73,38 @@ For a programmable game on a computer, **My games → Make a CHIP-8 game** opens
 
 Use **My games → Add game files** or **Add a folder** where offered. Desktop scans nested game and Steam libraries up to 12 levels deep, 200,000 inspected entries and 5,000 games. It skips symbolic links and imports no executables. Select a Steam library or steamapps folder to find manifests. You can also select a mounted NAS share or the output folder of your own library manager. Configure acquisition and verify rights at the source. Bluefin has no built-in archive scraper, indexer or automatic download queue.
 
-Web, NAS and packaged browser clients with a file picker accept .ch8, supported .nes, .gb and .gbc cartridges, and .bluefin-level mazes. Cartridge memory imports share a 64 MiB budget. Desktop browsers also recognize Steam appmanifest files. Confirm the title and Steam ID before launch. The library displays up to 48 personal games per page. On native desktop, add a folder and choose **Remember this source** to reload it when Games opens. Up to 32 folders can be remembered.
+Web, NAS and packaged browser clients with a file picker accept .ch8, .sc8, .sch8, supported .nes, .gb and .gbc cartridges, and .bluefin-level mazes. Cartridge memory imports share a 64 MiB budget. Desktop browsers also recognize Steam appmanifest files. Confirm the title and Steam ID before launch. The library displays up to 48 personal games per page. On native desktop, add a folder and choose **Remember this source** to reload it when Games opens. Up to 32 folders can be remembered.
 
-Open **Sources → Game files and sources** or **Games → My games**. Choose **Add game source** to use your own HTTPS collection on devices including Apple TV. Copy the address to the clipboard first on native desktop. Review the host, then confirm to import. **Remember this source** saves the address locally. **Refresh** checks it again after confirmation. **Forget** removes the address and leaves imported games available until you close the app. Each device stores its own list of up to 16 addresses. Where the browser supports it, Add game files also accepts a .bluefin-games manifest with absolute URLs.
+Open **Sources → Game files and sources** or **Games → My games**. Choose **Add game source** to use your own HTTPS collection on devices including Apple TV. Copy the address to the clipboard first on native desktop. Review the host, then confirm to import. **Remember this source** saves the address locally. **Refresh** checks it again after confirmation. Choose **Auto-sync** separately on each device to check that source on entering Games and every five minutes while browsing. Unchanged manifests skip the game downloads for the current session. A failed import leaves existing games intact. **Stop syncing** keeps the address. Game saves, private files and emulator preferences never transfer through this feature. **Forget** removes the address and leaves imported games available until you close the app. Each device stores its own list of up to 16 addresses. Where the browser supports it, Add game files also accepts a .bluefin-games manifest with absolute URLs.
 
 Use [the source generator](tools/game-source.py) with a folder you have permission to share. See [format, checksum and deduplication rules](src/games/import/SOURCES.md). Sources can serve homebrew programs, supported cartridges and shared mazes. Host the files yourself or use a compatible provider. Bluefin does not grant distribution rights, share your library publicly, or verify a provider’s license.
 
 - Classic CHIP-8 programs use the .ch8 extension, with 2 to 3,584 bytes. The interpreter runs locally, with a hex keypad, 60 Hz timers, a bounded instruction budget, clipped sprites and a visual sound indicator. Unsupported instructions or invalid memory access stop the game. No SCHIP or XO-CHIP extensions or BIOS are included.
-- Supported iNES files (.nes) can play directly in Bluefin. The core accepts a bounded subset of standard headers for mappers 0, 1, 2, 3, 4 and 7. Other .nes files can still be opened through the system association on native desktop. Individual titles may need special accessories, timing or hardware.
+- Supported iNES files (.nes) can play directly in Bluefin. The core accepts a bounded subset of standard headers for mappers 0, 1, 2, 3, 4, 7, 9, 10, 11, 34, 66, 71, 79, 87, 94, 180 and 206. Board sizes are checked separately. NES 2.0 and submappers are outside this list. Other .nes files can still be opened through the system association on native desktop. Individual titles may need special accessories, timing or hardware.
 - On desktop, choose Steam appmanifest files (.acf) or Steam game shortcuts (.url). Bluefin parses only a numeric application ID for launch. Confirm **Open** to hand off to the Steam client. Steam handles accounts, installation, entitlement and game-specific controls.
 - Bluefin also plays .gb and .gbc cartridges from 32 KiB to 8 MiB with conventional header sizes and supported ROM-only, MBC1, MBC2, MBC3 and MBC5 variants. Session progress ends when you replace the suspended console or close Bluefin. Use an external emulator for battery saves.
-- **Emulators** opens the appropriate official download or store page after confirmation. Options vary by device and include [RetroArch](https://www.retroarch.com/?page=platforms), [mGBA](https://mgba.io/downloads.html), [PPSSPP](https://www.ppsspp.org/download/) and [Dolphin](https://dolphin-emu.org/download/). On phones and TV open other formats in the separate app. Bluefin does not download or load native plug-ins.
-- For a desktop emulator, associate the file type with your emulator in the operating system. Select .gb, .gbc, .gba, .nes, .sfc, .smc, .n64, .z64, .gen, .sms, .gg, .nds .pce, .rom, .a26, .lnx, .wsc, .d64, .iso, .chd, .rvz and other recognized cartridge or disc formats. Confirm **Open** to use that association. Bluefin cannot verify an external application's controller requirements, save format or compatibility.
+- **Emulators** opens five built-in systems. Select a system, then play the first game, add compatible files where supported or choose **Add game source**. On Apple TV use a paired controller for cartridges. CHIP-8 and Super-CHIP also accept the remote. The system list offers no store links or native downloads.
+- The included original samples are Signal Lane for NES, Harbor Catch in monochrome and color, and Gate Dash for Super-CHIP. Bluefin generates cartridges locally from [original source](src/games/samples) with its own art. No vendor firmware or game dumps are included.
+- Use .ch8 for classic CHIP-8 and .sc8 or .sch8 for the [Super-CHIP 1.1 profile](https://chip8kb.gulrak.net/reference/variants/superchip/). Both accept 2 to 3,584 bytes. High resolution is 128 × 64. Low resolution uses historical 8 × 16 extended sprites. Flags last for the session. XO-CHIP programs and modern mode-switch quirks are outside this profile.
+- For a desktop emulator, choose the application in the game review, or associate the file type with your emulator in the operating system. Select .gb, .gbc, .gba, .nes, .sfc, .smc, .n64, .z64, .gen, .sms, .gg, .nds, .pce, .rom, .a26, .lnx, .wsc, .d64, .iso, .chd, .rvz and other recognized cartridge or disc formats. Confirm **Open** to use that association. Bluefin cannot verify an external application's controller requirements, save format or compatibility.
+
+## Choose a desktop emulator
+
+On the native desktop app, select a game that uses an external emulator.
+Choose **Choose emulator** or press **E** to select an installed application.
+Bluefin remembers that application for this file extension on this device.
+Review its path and choose **Open**. Choose **Use default app** or press **D**
+to return to the operating system association. Cancel closes the review.
+
+The emulator receives the selected game as one argument. Apps that need
+additional launch options must be configured separately. macOS app bundles
+open through the system application launcher. File, application and executable
+checks run again before launch. Multi-disc sets need all their companion
+files in the expected folders. Controls, saves, emulator compatibility and
+system firmware remain the responsibility of the selected emulator.
+
+These app choices stay in this device's local settings. Game source manifests
+and profile synchronization cannot select or launch an application.
 
 ## Console controls
 

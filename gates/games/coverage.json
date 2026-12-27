@@ -7,6 +7,7 @@
   "claims": [
     "current authority at admission and completion",
     "inductive preservation of one owner through all gate transitions",
+    "automatic source completion requires current ownership, browsing and continued permission",
     "single successful completion",
     "superseded completion rejection",
     "revoked session rejection",

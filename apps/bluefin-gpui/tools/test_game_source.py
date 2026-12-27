@@ -8,7 +8,25 @@ from urllib.parse import unquote
 
 build = runpy.run_path(str(Path(__file__).with_name('game-source.py')))['build']
 
+publish = runpy.run_path(str(Path(__file__).with_name('game-source.py')))['publish']
+
 class SourceTests(unittest.TestCase):
+    def test_shared_source_updates_preserve_modes_and_refuse_accidental_overwrite(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for ext in ('ch8', 'sc8', 'SCH8'):
+                (root / ('example.' + ext)).write_bytes(bytes([0x12, 0]))
+            path, data = build(root)
+            self.assertEqual(len(json.loads(data)['games']), 2)
+            publish(path, data)
+            with self.assertRaises(FileExistsError): publish(path, 'different')
+            self.assertEqual(path.read_text(), data)
+            (root / 'added.sc8').write_bytes(bytes([0x12, 2]))
+            _, updated = build(root)
+            publish(path, updated, True)
+            self.assertEqual(len(json.loads(path.read_text())['games']), 3)
+            with self.assertRaises(ValueError): publish(root / 'example.sc8', 'bad', True)
+            self.assertFalse(list(root.glob('*.tmp')))
     def test_relative_links_percent_encoding_checksums_and_exact_copies(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

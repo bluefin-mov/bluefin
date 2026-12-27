@@ -8,11 +8,13 @@ import argparse
 import hashlib
 import json
 import os
+import secrets
+import time
 from pathlib import Path
 import unicodedata
 from urllib.parse import quote
 
-LIMITS = {'.ch8': 3584, '.nes': 2097168, '.gb': 8388608, '.gbc': 8388608, '.bluefin-level': 4096}
+LIMITS = {'.ch8': 3584, '.sc8': 3584, '.sch8': 3584, '.nes': 2097168, '.gb': 8388608, '.gbc': 8388608, '.bluefin-level': 4096}
 
 def build(folder, output=None):
     root = Path(folder).absolute()
@@ -43,9 +45,10 @@ def build(folder, output=None):
             if len(data) != stat.st_size or file.stat().st_mtime_ns != stat.st_mtime_ns:
                 raise ValueError('A game changed during generation. Retry after it finishes saving')
             digest = hashlib.sha256(data).hexdigest()
-            if (suffix, digest) in seen:
+            profile = {'.sch8': '.sc8', '.gbc': '.gb'}.get(suffix, suffix)
+            if (profile, digest) in seen:
                 continue
-            seen.add((suffix, digest))
+            seen.add((profile, digest))
             total += len(data)
             if total > 64 * 1024 * 1024 or len(games) >= 128:
                 raise ValueError('Source exceeds 128 games or 64 MiB. Choose a smaller folder')
@@ -61,22 +64,57 @@ def build(folder, output=None):
         raise ValueError('Source manifest exceeds 64 KiB. Choose a smaller folder')
     return destination, encoded
 
+def publish(path, encoded, replace=False):
+    """Readers see either complete version, even during a rescan."""
+    if path.is_symlink() or path.suffix.lower() not in ('.json', '.bluefin-games'):
+        raise ValueError('Choose a regular .bluefin-games or .json manifest')
+    temp = path.with_name('.bluefin-' + secrets.token_hex(12) + '.tmp')
+    with temp.open('x', encoding='utf8') as out:
+        try:
+            out.write(encoded)
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            if replace:
+                if path.exists():
+                    if not path.is_file():
+                        raise ValueError('Choose a regular manifest')
+                    temp.chmod(path.stat().st_mode & 0o666)
+                temp.replace(path)
+            else:
+                os.link(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--replace', action='store_true', help='Replace an existing manifest')
+    parser.add_argument('--watch', type=int, metavar='SECONDS', help='Rescan every 10 seconds or more until stopped')
     args = parser.parse_args()
+    if args.watch is not None and not 10 <= args.watch <= 86400:
+        parser.error('Use a watch interval from 10 to 86400 seconds')
     try:
         path, encoded = build(args.folder, args.output)
-        # Refuse existing paths unless replacement was explicitly requested.
-        if path.is_symlink():
-            raise ValueError('The manifest path must not be a symbolic link')
-        with path.open('w' if args.replace else 'x', encoding='utf8') as out:
-            out.write(encoded)
+        publish(path, encoded, args.replace)
     except (OSError, ValueError) as error:
         parser.exit(1, str(error) + '\n')
-    print('Game source created. Import its HTTPS address in Games → My games → Add game source.')
+    print('Game source created. Import its HTTPS address in Games → My games → Add game source.', flush=True)
+    while args.watch:
+        try:
+            time.sleep(args.watch)
+            destination, updated = build(args.folder, path)
+            if destination.is_symlink() or not destination.is_file() or destination.stat().st_size > 65536 or destination.read_bytes() != encoded.encode():
+                parser.exit(1, 'The manifest was moved or edited. Watch stopped.\n')
+            if updated != encoded:
+                publish(path, updated, replace=True)
+                encoded = updated
+                print('Game source updated.', flush=True)
+        except (OSError, ValueError) as error:
+            print('Keeping the previous source.', error, flush=True)
+        except KeyboardInterrupt:
+            return
 
 if __name__ == '__main__':
     main()

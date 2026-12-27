@@ -146,3 +146,26 @@ fn every_gate_transition_preserves_ownership() {
         assert!(gate.active && gate.serial != 0 && owner.0 == gate.serial);
     }
 }
+
+#[kani::proof]
+fn source_read_needs_current_grant() {
+    let mut gate = Gate::default();
+    gate.activate();
+    gate.serial = kani::any();
+    let automatic: bool = kani::any();
+    let granted: bool = kani::any();
+    let browsing: bool = kani::any();
+    let stale: bool = kani::any();
+    let Some(ticket) = gate.begin(true) else { return };
+    if stale && gate.begin(true).is_none() { return; }
+    let read = if automatic {SourceRead::Automatic {still_granted: granted}}
+               else {SourceRead::Reviewed};
+    let result = gate.finish_read(ticket, browsing, read);
+    assert_eq!(result, !stale && browsing && (!automatic || granted), "automatic reads require current grant and owner");
+    assert_eq!(gate.idle(), !stale, "only the current completion frees the slot");
+    kani::cover!(automatic && result);
+    kani::cover!(!automatic && !granted && result);
+    kani::cover!(automatic && !granted && !stale && browsing && !result);
+    kani::cover!(stale && !gate.idle());
+    kani::cover!(!browsing && !stale && !result);
+}

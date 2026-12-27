@@ -35,7 +35,8 @@ class GpuiWebPolicyTest {
 
     @Test fun gameLinksRequireAnExactOfficialDestinationAndAnExplicitGesture() {
         for (link in listOf("https://www.retroarch.com/?page=platforms", "https://www.ppsspp.org/download/",
-            "https://dolphin-emu.org/download/", "https://moonlight-stream.org/",
+            "https://dolphin-emu.org/download/")) assertFalse(policy.publisher(link, true, true))
+        for (link in listOf("https://moonlight-stream.org/",
             "https://store.steampowered.com/remoteplay/", "https://docs.lizardbyte.dev/projects/sunshine/latest/",
             "https://bluefin.mov/#games")) {
             assertTrue(link, policy.publisher(link, true, true))

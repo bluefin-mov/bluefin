@@ -26,9 +26,6 @@ private val storeLink = Regex("""https://(?:books\.apple\.com/[a-z]{2}/(?:audio)
 // These are explicit handoffs from the trusted page, never fetch targets.
 // A provider search accepts one encoded title and no arbitrary parameters.
 private val gameDestinations = setOf(
-    "https://www.retroarch.com/?page=platforms",
-    "https://www.ppsspp.org/download/",
-    "https://dolphin-emu.org/download/",
     "https://moonlight-stream.org/",
     "https://store.steampowered.com/remoteplay/",
     "https://docs.lizardbyte.dev/projects/sunshine/latest/"

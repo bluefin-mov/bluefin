@@ -1,5 +1,5 @@
 //! Selected game sources run on this client. No server proxy, stored credentials,
-//! redirect following, background polling or opening of native programs.
+//! redirect following or opening of native programs. Automatic reads require opt-in.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, time::Duration};
@@ -71,12 +71,13 @@ fn plan(base: &Url, data: &[u8]) -> Result<Vec<Entry>> {
             .as_deref()
         {
             Some("ch8") => ("chip", 3584),
+            Some("sc8" | "sch8") => ("schip", 3584),
             Some("nes") => ("nes", 2097168),
             Some("gb" | "gbc") => ("handheld", 8388608),
             Some("bluefin-level") => ("level", 4096),
             _ => return Err("This source contains an unsupported file type."),
         };
-        if seen.insert(hash.to_owned()) {
+        if seen.insert((kind, hash.to_owned())) {
             entries.push(Entry {
                 title: title.into(),
                 url,
@@ -107,7 +108,7 @@ async fn read(client: &reqwest::Client, url: Url, limit: usize) -> Result<Vec<u8
     }
     Ok(bytes)
 }
-async fn fetch(url: Url) -> Result<Vec<Import>> {
+async fn fetch(url: Url, known: &str) -> Result<(String, Option<Vec<Import>>)> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(true)
@@ -116,6 +117,10 @@ async fn fetch(url: Url) -> Result<Vec<Import>> {
         .build()
         .map_err(|_| "Game source unavailable.")?;
     let bytes = read(&client, url.clone(), 65536).await?;
+    let revision = format!("{:x}", Sha256::digest(&bytes));
+    if revision == known {
+        return Ok((revision, None));
+    }
     let entries = plan(&url, &bytes)?;
     let mut games = Vec::new();
     let mut remaining = LIMIT;
@@ -127,7 +132,7 @@ async fn fetch(url: Url) -> Result<Vec<Import>> {
         remaining -= bytes.len();
         games.push((entry.title, entry.kind, bytes));
     }
-    Ok(games)
+    Ok((revision, Some(games)))
 }
 #[derive(Default)]
 pub(super) struct Source {
@@ -189,6 +194,9 @@ impl Bluefin {
             cx.notify();
             return;
         };
+        self.read_source(url, false, cx);
+    }
+    pub(super) fn read_source(&mut self, url: Url, automatic: bool, cx: &mut Context<Self>) {
         let Some(ticket) = self
             .games
             .access
@@ -197,11 +205,14 @@ impl Bluefin {
             return;
         };
         let address = url.to_string();
+        let known = self.games.sources.revision(&address, automatic);
         let (stop, registration) = futures_util::future::AbortHandle::new_pair();
         self.games.network.cancel();
         self.games.network.cancel = Some(stop);
         self.games.notice = "Checking game files…".into();
-        self.selected = 0;
+        if !automatic {
+            self.selected = 0;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -211,7 +222,8 @@ impl Bluefin {
                         .build()
                         .map_err(|_| "Game source unavailable.")?;
                     runtime.block_on(async {
-                        let task = tokio::time::timeout(Duration::from_secs(45), fetch(url));
+                        let task =
+                            tokio::time::timeout(Duration::from_secs(45), fetch(url, &known));
                         futures_util::future::Abortable::new(task, registration)
                             .await
                             .map_err(|_| "Import canceled.")?
@@ -220,31 +232,24 @@ impl Bluefin {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if !app
-                    .games
-                    .access
-                    .complete(ticket, app.shelf == Shelf::Games && !app.games.active())
-                {
+                if !app.read_is_current(ticket, &address, automatic) {
                     return;
                 }
                 app.games.network.cancel = None;
-                app.games.notice = match result {
-                    Err(reason) => reason.into(),
-                    Ok(games) => {
-                        app.games.bookmarks.candidate = bookmarks::address(&address);
-                        let first = app.games.personal.len();
-                        for (name, kind, bytes) in games {
-                            app.games.import_bytes(name, kind, bytes);
-                        }
-                        let added = app.games.personal.len() - first;
-                        if added > 0 {
-                            app.show_import(first);
-                        }
-                        format!(
-                            "Added {added} to My games. Skipped existing or incompatible files."
-                        )
+                match result {
+                    Err(reason) => app.games.notice = reason.into(),
+                    Ok((revision, batch)) => {
+                        let entries = batch.map(|games| {
+                            games
+                                .into_iter()
+                                .map(|(name, kind, bytes)| {
+                                    Games::parse_bytes(kind, bytes).map(|game| (name, game))
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        });
+                        app.source_result(address, automatic, revision, entries);
                     }
-                };
+                }
                 cx.notify();
             });
         })

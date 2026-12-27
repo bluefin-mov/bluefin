@@ -42,3 +42,20 @@ impl Gate {
         true
     }
 }
+
+/// Automatic reads need a grant for the same source at delivery time.
+pub(super) enum SourceRead {
+    Reviewed,
+    Automatic { still_granted: bool },
+}
+impl Gate {
+    pub(super) fn finish_read(&mut self, ticket: Ticket, browsing: bool, read: SourceRead) -> bool {
+        // Consume a matching request even after revocation. A superseded
+        // completion must not release a newer operation's slot.
+        let permitted = match read {
+            SourceRead::Reviewed => true,
+            SourceRead::Automatic { still_granted } => still_granted,
+        };
+        self.complete(ticket, true) && browsing && permitted
+    }
+}
