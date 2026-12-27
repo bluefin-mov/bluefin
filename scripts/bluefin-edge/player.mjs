@@ -1,6 +1,6 @@
 // Deploy as the entry module with the existing availability.mjs module.
-// Only the current immutable player's .br.bin URL goes through the Worker
-// before static assets. Do not apply the static host's Content-Encoding
+// Route /remote.html and the current immutable player's .br.bin through
+// the Worker before assets. Do not apply the static host's Content-Encoding
 // rule to the backing object. Its bytes have already been compressed.
 import availability from './availability.mjs'
 
@@ -8,6 +8,21 @@ const compressedPlayer = /^\/assets\/[a-f0-9]{24}\/bluefin\.wasm\.br\.bin$/
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url)
+    // The native viewer approves one exact URL. Resolve the host's clean
+    // HTML path internally, never redirect the approved top-level page.
+    if (url.pathname === '/remote.html') {
+      if (url.search || !['GET', 'HEAD'].includes(request.method)) return new Response(null, {status: 404})
+      const page = await env.ASSETS.fetch(new Request(new URL('/remote', url), {redirect: 'manual'}))
+      const type = page.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+      if (page.status !== 200 || !page.body || type !== 'text/html') {
+        await page.body?.cancel()
+        return new Response(null, {status: page.status === 404 ? 404 : 502})
+      }
+      const headers = new Headers(page.headers)
+      headers.set('Cache-Control', 'public, no-cache')
+      if (request.method === 'HEAD') await page.body.cancel()
+      return new Response(request.method === 'HEAD' ? null : page.body, {headers})
+    }
     if (!compressedPlayer.test(url.pathname)) return availability.fetch(request, env, ctx)
     if (url.search || !['GET', 'HEAD'].includes(request.method)) {
       return new Response(null, { status: 404 })

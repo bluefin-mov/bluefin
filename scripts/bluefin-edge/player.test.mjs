@@ -68,3 +68,39 @@ test('desktop scores and the website share a neutral cache without leaking CORS'
   assert.equal(cached.headers.has('Access-Control-Allow-Origin'), false)
   assert.equal(reads, 1)
 })
+
+test('standalone Remote serves HTML at the exact reviewed URL without forwarding browser state', async () => {
+  for (const method of ['GET', 'HEAD']) {
+    const request = new Request('https://bluefin.mov/remote.html', {method,
+      headers: {Cookie: 'test=1', Authorization: 'test', Range: 'bytes=0-1'}})
+    const page = await worker.fetch(request, {ASSETS: {fetch(upstream) {
+      assert.equal(upstream.url, 'https://bluefin.mov/remote')
+      assert.equal(upstream.method, 'GET')
+      assert.equal(upstream.redirect, 'manual')
+      assert.deepEqual([...upstream.headers], [])
+      return new Response('<title>Remote</title>', {headers: {
+        'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "frame-ancestors 'none'"
+      }})
+    }}})
+    assert.equal(page.status, 200)
+    assert.equal(page.headers.get('Location'), null)
+    assert.equal(page.headers.get('Content-Security-Policy'), "frame-ancestors 'none'")
+    assert.equal(page.headers.get('Cache-Control'), 'public, no-cache')
+    if (method === 'HEAD') assert.equal(page.body, null)
+    else assert.equal(await page.text(), '<title>Remote</title>')
+  }
+})
+
+test('standalone Remote rejects parameters, writes, redirects and non-HTML assets', async () => {
+  const url = 'https://bluefin.mov/remote.html'
+  for (const req of [new Request(url + '?device=1'), new Request(url, {method: 'POST'})]) {
+    assert.equal((await worker.fetch(req, {})).status, 404)
+  }
+  for (const asset of [Response.redirect('https://other.example/'), new Response('text'),
+    new Response(null, {status: 404}), new Response(null, {headers: {'Content-Type': 'text/html'}})]) {
+    const page = await worker.fetch(new Request(url), {ASSETS: {fetch: () => asset}})
+    assert.equal(page.status, asset.status === 404 ? 404 : 502)
+    assert.equal(page.headers.get('Location'), null)
+    assert.equal(page.body, null)
+  }
+})
