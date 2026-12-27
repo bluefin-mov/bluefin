@@ -183,6 +183,9 @@ self.addEventListener('message', event => {
       const session = {clientId:id, meshHandle:mesh ? message.meshHandle : null, origin:base.origin, prefix:plan.prefix, auth:message.authorization, resources:new Map(), active:new Map(), next:0, generation, route:`${scope}${generation}`};
       const route = resource(session, plan.url, base);
       session.root=route;
+      // Keep continuous radio/live audio pulls low latency. Only finite
+      // library video responses use page-to-worker coalescing.
+      session.batchMedia = !plan.live && plan.prefix.toLowerCase().includes('/videos/');
       const ticks = plan.item?.RunTimeTicks;
       if (mesh && plan.hls && !plan.live && plan.prefix.toLowerCase().includes('/videos/') &&
           Number.isSafeInteger(ticks) && ticks > 0) session.vodTicks = ticks;
@@ -209,7 +212,7 @@ async function meshFetch(session, upstream, method, range, signal) {
     throw Error('Paired browser is unavailable');
   return new Promise((resolve, reject) => {
     const channel=new MessageChannel();
-    let closed=false,head=false,waiting,output;
+    let closed=false,head=false,waiting,output,chunkLimit=8192;
     const fail = () => {
       if(closed)return;closed=true;
       channel.port1.postMessage({op:'cancel'});channel.port1.close();
@@ -236,6 +239,12 @@ async function meshFetch(session, upstream, method, range, signal) {
           if(/^(content-type|content-length|content-range|accept-ranges)$/i.test(pair[0]))
             headers.set(pair[0],pair[1]);
         }
+        // Older pages and peer streams keep the existing frame limit.
+        // Only the pinned page's mesh bridge can negotiate larger batches.
+        if(message.transferChunkLimit!==undefined){
+          if(!session.meshHandle||message.transferChunkLimit!==65536){fail();return;}
+          chunkLimit=65536;
+        }
         head=true;
         if(method==='HEAD'||[204,205,304].includes(message.status)) {
           channel.port1.postMessage({op:'cancel'});finish();
@@ -256,7 +265,7 @@ async function meshFetch(session, upstream, method, range, signal) {
         resolve(new Response(body,{status:message.status,headers}));
       } else if (message?.type === 'chunk' && head && waiting) {
         const current=waiting;waiting=undefined;
-        if(!(message.bytes instanceof Uint8Array)||!message.bytes.byteLength||message.bytes.byteLength>8192){current.reject(Error('Media chunk limit'));fail();return;}
+        if(!(message.bytes instanceof Uint8Array)||!message.bytes.byteLength||message.bytes.byteLength>chunkLimit){current.reject(Error('Media chunk limit'));fail();return;}
         current.controller.enqueue(message.bytes);current.resolve();
       } else if (message?.type === 'end' && head && waiting) {
         const current=waiting;waiting=undefined;finish();current.controller.close();current.resolve();
@@ -265,7 +274,7 @@ async function meshFetch(session, upstream, method, range, signal) {
     };
     const request=session.peerHandle
       ? {op:'bluefin-peer-read',handle:session.peerHandle,method,range:range||''}
-      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||''};
+      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||'',...(session.batchMedia?{transferChunkLimit:65536}:{})};
     client.postMessage(request,[channel.port2]);
   });
 }

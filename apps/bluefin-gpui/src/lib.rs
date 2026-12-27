@@ -22,6 +22,8 @@ mod live_probe;
 #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
 mod local_media;
 mod mini;
+mod music_library;
+mod music_services;
 mod player_layout;
 mod podcasts;
 mod progress;
@@ -281,6 +283,8 @@ struct Bluefin {
     public_search: public_search::Directory,
     sing: sing::Panel,
     music: sing::Music,
+    music_lane: music_library::Lane,
+    music_import: music_library::ImportState,
     player: Option<instance::Player>,
     playing: Option<Tile>,
     shuffle: shuffle::Queue,
@@ -414,6 +418,8 @@ impl Bluefin {
             public_search: Default::default(),
             sing: Default::default(),
             music: Default::default(),
+            music_lane: Default::default(),
+            music_import: Default::default(),
             player: None,
             playing: None,
             shuffle: Default::default(),
@@ -510,7 +516,8 @@ impl Bluefin {
         self.parent = None;
         self.close_detail();
         self.reader = None;
-        self.all_titles = false;
+        self.all_titles = shelf == Shelf::Music && (self.library.session.is_some()
+            || self.on_device.session.is_some() || self.attached.connected || self.plex.server.is_some());
         self.category.clear();
         self.source.clear();
         self.query.clear();
@@ -720,6 +727,7 @@ impl Bluefin {
         self.shuffle = Default::default();
         self.sing = Default::default();
         self.music = Default::default();
+        self.music_import = Default::default();
         if let Some(frame) = self.frame.take() {
             let _ = w.drop_image(frame);
         }
@@ -1092,7 +1100,7 @@ impl Bluefin {
                 "escape" | "back" if self.parent.is_some() => {
                     self.up_folder();
                 }
-                "back" | "escape" | "left" if self.all_titles => {
+                "back" | "escape" | "left" if self.all_titles && self.shelf != Shelf::Music => {
                     self.all_titles = false;
                     self.sort = Sort::Featured;
                     self.source.clear();
@@ -1422,6 +1430,8 @@ impl Bluefin {
                 format!("Search my library by {facet}")
             } else if cfg!(target_os = "tvos") {
                 "Search by voice or keyboard".to_owned()
+            } else if self.shelf == Shelf::Music {
+                format!("Search {}", self.music_lane.name().to_lowercase())
             } else if self.shelf == Shelf::Radio {
                 "Station, call sign or frequency".to_owned()
             } else if self.shelf == Shelf::YouTube {
@@ -2653,6 +2663,9 @@ impl Bluefin {
                 .child(self.sources(ink, cx));
         }
         let filtered = home_tiles.unwrap_or_else(|| self.results());
+        if self.shelf == Shelf::Music && self.parent.is_none() {
+            header = header.child(self.music_library_controls(ink,cx)).child(self.search_field(ink,cx));
+        }
         if filtered.is_empty()
             && self.needs_library()
             && !self.my_library()
@@ -2823,7 +2836,7 @@ impl Bluefin {
         }
         if !home
             && self.parent.is_none()
-            && !matches!(self.shelf, Shelf::Search | Shelf::Radio)
+            && !matches!(self.shelf, Shelf::Search | Shelf::Radio | Shelf::Music)
             && !(self.television && self.feature(&filtered).is_some())
         {
             let mut modes = div()
@@ -2926,7 +2939,7 @@ impl Bluefin {
                         .unwrap_or_default(),
                 ),
             );
-        } else if self.all_titles || !self.category.is_empty() || !self.source.is_empty() {
+        } else if self.shelf != Shelf::Music && (self.all_titles || !self.category.is_empty() || !self.source.is_empty()) {
             let mut categories = Vec::new();
             for item in self
                 .filter_choices()
@@ -3078,9 +3091,10 @@ impl Bluefin {
                 );
             }
         }
-        let discovery = !self.all_titles
+        let discovery = (!self.all_titles
             && self.shelf != Shelf::Search
-            && (self.parent.is_none() || self.in_franchise());
+            && (self.parent.is_none() || self.in_franchise()))
+            || (self.shelf == Shelf::Music && self.parent.is_none() && self.music_lane.collection());
         let viewport = self.rails.viewport(&self.scroll, stage.width, stage.height);
         // The header is a direct scroll child. Its measured height includes
         // the hero, shortcuts and any messages. A data or viewport change
@@ -3135,6 +3149,8 @@ impl Bluefin {
             let message =
                 if !self.source.is_empty() || !self.category.is_empty() || !self.query.is_empty() {
                     "No matches in your library. Try another filter."
+                } else if self.shelf == Shelf::Music {
+                    self.music_lane.empty_message()
                 } else if self.shelf == Shelf::Podcasts {
                     "Follow a show in Explore to see it here."
                 } else {

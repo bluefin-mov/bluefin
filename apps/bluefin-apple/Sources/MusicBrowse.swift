@@ -21,6 +21,12 @@ struct MusicHubView: View {
     var openSearch: (() -> Void)? = nil
     var openSettings: (() -> Void)? = nil
 
+    init(openSearch: (() -> Void)? = nil, openSettings: (() -> Void)? = nil, startInLibrary: Bool = false) {
+        self.openSearch = openSearch
+        self.openSettings = openSettings
+        _destination = State(initialValue: startInLibrary ? .library : .initial)
+    }
+
     var body: some View {
         pageContent
         .modifier(MusicSearchPull(enabled: !searching, reveal: { searching = true }))

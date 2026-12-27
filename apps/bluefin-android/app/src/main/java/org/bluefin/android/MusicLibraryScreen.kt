@@ -65,7 +65,7 @@ import androidx.compose.ui.unit.dp
         title = { Text("Music services") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Connect Spotify and Apple Music in Bluefin’s browser workflow. Sign in to bluefin separately in that browser.")
+                Text("Your self-hosted server may offer additional music services. Sign in separately in that browser.")
                 Text("This opens a web page. It does not connect those accounts to Android playback.")
                 if (television) Text("If this TV has no browser, open this address on your phone or computer.")
                 if (address == null) Text("Music services needs an HTTPS bluefin server address.")
@@ -98,6 +98,7 @@ import androidx.compose.ui.unit.dp
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Your music", style = MaterialTheme.typography.headlineMedium)
                 Text("Your server library, organized on this device.", style = MaterialTheme.typography.bodyMedium)
+                PersonalPlaylists(model, account)
                 MusicServicesHandoff(account, television)
                 OutlinedTextField(
                     value = library.query, onValueChange = library::search,

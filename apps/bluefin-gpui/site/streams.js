@@ -44,6 +44,14 @@ export function streamOptions(video, host = globalThis) {
 // Back off after sustained dropped frames, then let ABR probe higher again.
 // Own only our temporary cap. Never set a rendition, audio or subtitle track.
 export function watchDecoder(video, hls, events) {
+  // The library player and public streams expose the same current
+  // rendition menu. An old decoder must never detach its successor.
+  if (events.DESTROYING && hls.once) {
+    video.__bluefinHls = hls
+    hls.once(events.DESTROYING, () => {
+      if (video.__bluefinHls === hls) delete video.__bluefinHls
+    })
+  }
   if (!video.getVideoPlaybackQuality || hls.config?.capLevelToPlayerSize) return
   let baseline, misses = 0, healthy = 0, cap = -1
   hls.on(events.FRAG_CHANGED, (_, {frag}) => {

@@ -184,6 +184,7 @@ impl Bluefin {
         if !std::mem::take(&mut self.data_pending) {
             return;
         }
+        self.poll_music_import();
         self.rails.invalidate();
         #[cfg(test)]
         {
@@ -192,9 +193,10 @@ impl Bluefin {
         self.sports_tick(cx);
         let sports_at = self.sports_start();
         let term = self.library_term();
+        let attached_term = if self.shelf == Shelf::Music && self.parent.is_none() { self.music_lane.term(&term) } else { term.clone() };
         self.attached.update(
             self.shelf,
-            &term,
+            &attached_term,
             self.parent.as_ref(),
             sports_at.map(|at| at.timestamp()),
             cx,
@@ -254,12 +256,13 @@ impl Bluefin {
         {
             self.plex.notify_on_completion(cx);
         }
+        let music_term = if self.shelf == Shelf::Music && self.parent.is_none() { self.music_lane.term(&term) } else { term.clone() };
         for (source, library) in [
             (instance::LIBRARY, &mut self.library),
             (instance::DEVICE, &mut self.on_device),
         ] {
             if self.parent.as_ref().is_none_or(|t| t.source == source)
-                && library.update(self.shelf, &term, self.parent.as_ref(), sports_at)
+                && library.update(self.shelf, &music_term, self.parent.as_ref(), sports_at)
             {
                 library.notify_on_completion(cx);
             }
@@ -418,6 +421,9 @@ impl Bluefin {
             })
             .collect();
         self.refine_results(&mut rows);
+        if self.shelf == Shelf::Music && self.my_library() {
+            rows.retain(|t| self.music_lane.accepts(t));
+        }
         if self.home_root() {
             self.arrange_home(&mut rows);
         }

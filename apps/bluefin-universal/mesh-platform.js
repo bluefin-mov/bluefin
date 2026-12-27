@@ -203,6 +203,53 @@ export async function saveMeshLibraryLinks(expected, serialized = null) {
   if(memoryLibraryLinks.revision!==expected)throw Error('Library connections changed in this tab');
   memoryLibraryLinks={revision:expected+1,value:serialized};
 }
+// Never upload exports or create public/shared playlists on a borrowed library.
+// One encrypted record per list keeps a large import out of the connection journal.
+export async function personalMusicLists(scope, change) {
+  const owner = profile()
+  if (storageMode !== 'persistent' || !owner?.libraryKey || !/^[a-f0-9]{64}$/.test(scope)) {
+    if (change === undefined) return '[]'
+    throw Error('Save this connection before importing a playlist')
+  }
+  const prefix = 'music-v1-' + scope, active = () => profile() === owner && storageMode === 'persistent'
+  const load = async slot => {
+    if (!active()) throw Error('Profile changed')
+    const record = JSON.parse(await loadPersistentRecord(slot,slot))
+    if (!active()) throw Error('Profile changed')
+    return {revision:record.revision,value:JSON.parse(record.value)}
+  }
+  const index = await load(prefix), lists = index.value || []
+  if (change === undefined) return JSON.stringify(lists)
+  const {id,name,ids,read,remove} = JSON.parse(change)
+  if (!/^[a-f0-9-]{36}$/.test(id)) throw Error('Invalid playlist')
+  const slot = prefix + '-' + id
+  if (read) return JSON.stringify(lists.some(list => list.id === id) ? (await load(slot)).value : null)
+  if (remove) {
+    await savePersistentRecord(prefix,prefix,index.revision,JSON.stringify(lists.filter(list=>list.id!==id)))
+    const record = await load(slot)
+    await savePersistentRecord(slot,slot,record.revision,null)
+    return 'Removed from this browser.'
+  }
+  if (!Array.isArray(ids) || !ids.length || ids.length > 3000 || !ids.every(i=>/^[a-f0-9-]{36}$/.test(i)) ||
+      typeof name !== 'string' || !name.trim() || name.length > 400) throw Error('Invalid playlist')
+  for (const list of lists) {
+    if (list.name.trim().toLowerCase() !== name.trim().toLowerCase()) continue
+    const existing = await load(prefix + '-' + list.id)
+    if (JSON.stringify(existing.value) === JSON.stringify(ids)) return 'Already in Playlists. No duplicates added.'
+    return 'A different playlist has this name. Import again with a new name.'
+  }
+  const data = JSON.stringify(ids)
+  await savePersistentRecord(slot,slot,0,data)
+  if (!active()) throw Error('Profile changed')
+  try {
+    await savePersistentRecord(prefix,prefix,index.revision,JSON.stringify([{id,name,count:ids.length},...lists]))
+  } catch (error) {
+    if (active()) await savePersistentRecord(slot,slot,1,null)
+    throw error
+  }
+  return 'Saved to Playlists in this browser.'
+}
+
 // One encrypted, replaceable Home preview. It never participates in
 // profile backups, authorization, peer discovery or media grants.
 const homeRecord = 'recent-home', homeDomain = 'bluefin-local-home-v1'
@@ -427,7 +474,8 @@ navigator.serviceWorker?.addEventListener('message', async event => {
   const meter=document.querySelector?.('#media')?.__bluefinTransfer;
   const measured=meter && typeof message.generation==='string' && meter.generation===message.generation;
   if (measured) meter.measured=true;
-  let stream,reading=false,closed=false,idle;
+  const batched=message.transferChunkLimit===65536;
+  let stream,reading=false,closed=false,idle,first=true,ended=false;
   const finish = () => {
     clearTimeout(idle);closed=true;stream?.cancel();
     if (!reading && stream) {stream.free();stream=undefined;}
@@ -441,13 +489,27 @@ navigator.serviceWorker?.addEventListener('message', async event => {
     }
     reading=true;clearTimeout(idle);
     try {
-      const bytes=await stream.next();
-      if (closed) return;
-      if (bytes === null) {port.postMessage({type:'end'});finish();}
-      else if (bytes instanceof Uint8Array && bytes.byteLength > 0 && bytes.byteLength <= 8192) {
-        if (measured && meter.generation===message.generation) meter.bytes+=bytes.byteLength;
-        port.postMessage({type:'chunk',bytes},[bytes.buffer]);arm();
-      } else {port.postMessage({type:'error'});finish();}
+      if (ended) {port.postMessage({type:'end'});finish();return;}
+      // The wire remains bounded to 8 KiB authenticated frames. Coalesce
+      // subsequent frames before crossing the page/worker boundary so the
+      // renderer does not schedule a message round trip for every frame.
+      // First bytes are delivered immediately for decoder startup.
+      const chunks=[];let size=0;
+      const count=first||!batched?1:8;
+      for(let n=0;n<count;n++) {
+        const bytes=await stream.next();
+        if(closed)return;
+        if(bytes===null){ended=true;break;}
+        if(!(bytes instanceof Uint8Array)||bytes.byteLength===0||bytes.byteLength>8192)
+          throw Error('Invalid media frame');
+        chunks.push(bytes);size+=bytes.byteLength;
+      }
+      first=false;
+      if(!size){port.postMessage({type:'end'});finish();return;}
+      const bytes=chunks.length===1?chunks[0]:new Uint8Array(size);
+      if(chunks.length>1){let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}}
+      if (measured && meter.generation===message.generation) meter.bytes+=size;
+      port.postMessage({type:'chunk',bytes},[bytes.buffer]);arm();
     } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
     finally {
       reading=false;
@@ -459,7 +521,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
     stream=await meshMediaHandler(message.handle,message.method,message.url,message.range);
     if (closed) {stream.cancel();stream.free();stream=undefined;return;}
     const head=JSON.parse(stream.head());
-    port.postMessage({type:'head',status:head.status,headers:head.headers});arm();
+    port.postMessage({type:'head',status:head.status,headers:head.headers,...(batched?{transferChunkLimit:65536}:{})});arm();
   } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
 });
 

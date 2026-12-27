@@ -355,14 +355,11 @@ pub(crate) fn dock(root: &HtmlElement, markup: &str, room: bool) {
             .is_some_and(|b| b.has_attribute("data-opaque"));
     flag(root, "data-glass", glass);
     let mut transport = include_str!("../assets/transport.html").to_owned();
-    #[cfg(feature = "static-site")]
-    {
-        transport = transport.replace("<button data-action=\"cc\"", r#"<button data-action="tracks" aria-label="Audio &amp; subtitles" title="Audio &amp; subtitles"><svg viewBox="0 0 24 24"><path d="M3 5h18v14H3zM7 11h2m4 0h4M7 15h5m3 0h2"/></svg></button><button data-action="cc""#);
-    }
     if room {
         transport = transport
             .replace("data-action", "data-key")
-            .replace("bf-playback", "room-playback");
+            .replace("bf-playback", "room-playback")
+            .replace("data-key=\"guide:", "data-action=\"guide:");
     }
     let lenses = if glass {
         dock_lenses(root, if room { "room" } else { "tv" })
@@ -429,12 +426,42 @@ pub(crate) fn update_time(root: &HtmlElement, v: &HtmlVideoElement) {
     if root.hidden() || root.has_attribute("data-away") || root.has_attribute("data-seek") {
         return;
     }
+    if let (Ok(Some(title)), Ok(Some(name))) = (
+        root.query_selector(".media-title"),
+        root.query_selector(".head .name"),
+    ) {
+        if title.text_content().is_none_or(|s| s.is_empty()) {
+            title.set_text_content(name.text_content().as_deref());
+        }
+    }
     let total = v.duration();
     let current = v.current_time();
     let finite = total.is_finite() && total > 0.;
     flag(root, "data-seekable", finite);
     if let Ok(Some(group)) = root.query_selector(".seek") {
         flag(&group, "hidden", !finite);
+    }
+    if let Ok(Some(badge)) = root.query_selector(".live-badge") {
+        flag(&badge, "hidden", finite || v.ready_state() < 1);
+    }
+    if let Ok(Some(label)) = root.query_selector(".ends-at") {
+        if finite && total > current {
+            let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(
+                js_sys::Date::now() + (total - current) * 1000. / v.playback_rate().max(0.25),
+            ));
+            let options = js_sys::Object::new();
+            let _ = js_sys::Reflect::set(&options, &"hour".into(), &"numeric".into());
+            let _ = js_sys::Reflect::set(&options, &"minute".into(), &"2-digit".into());
+            if let Ok(f) = js_sys::Reflect::get(&date, &"toLocaleTimeString".into())
+                && let Some(f) = f.dyn_ref::<js_sys::Function>()
+                && let Ok(time) = f.call2(&date, &wasm_bindgen::JsValue::UNDEFINED, &options)
+                && let Some(time) = time.as_string()
+            {
+                label.set_text_content(Some(&format!("Ends at {time}")));
+            }
+        } else {
+            label.set_text_content(None);
+        }
     }
     if !finite {
         return;
@@ -556,8 +583,10 @@ impl Controls {
         if super::direct(video) {
             place_direct(video);
         }
-        if let Ok(Some(name)) = root.query_selector(".name") {
-            name.set_text_content(Some(title));
+        for selector in [".name", ".media-title"] {
+            if let Ok(Some(name)) = root.query_selector(selector) {
+                name.set_text_content(Some(title));
+            }
         }
         #[cfg(feature = "static-site")]
         if super::can_share()
@@ -570,6 +599,7 @@ impl Controls {
         let panel = root.clone();
         let v = video.clone();
         let guide_sender = tx.clone();
+        let room_video = video.clone();
         let room_guide = Closure::wrap(Box::new(move |event: web_sys::Event| {
             let Some(target) = event
                 .target()
@@ -577,6 +607,15 @@ impl Controls {
             else {
                 return;
             };
+            if let Ok(Some(button)) = target.closest("#bf-room [data-key=speed],#bf-room [data-key=more-local],#bf-room [data-key=local-done],#bf-room [data-action^='level:'],#bf-room [data-key=restart],#bf-room [data-action^='rate:']") {
+                if let Some(root) = room_video.owner_document().and_then(|d| d.get_element_by_id("bf-room")).and_then(|r| r.dyn_into::<HtmlElement>().ok()) {
+                    if let Some(level) = button.get_attribute("data-action").and_then(|v| v.strip_prefix("level:").map(str::to_owned)) { set_level(&root, &room_video, &level); return; }
+                    if let Some(rate) = button.get_attribute("data-action").and_then(|v| v.strip_prefix("rate:").map(str::to_owned)) {
+                        set_rate(&root, &room_video, &rate);
+                    } else if button.get_attribute("data-key").as_deref() == Some("restart") { room_video.set_current_time(0.); } else if matches!(button.get_attribute("data-key").as_deref(), Some("more-local" | "local-done")) { local_information(&root, &room_video); } else { speed_menu(&root, &room_video); }
+                }
+                return;
+            }
             if let Ok(Some(button)) = target.closest("#bf-room [data-action^='guide:']") {
                 if let Some(action) = button
                     .get_attribute("data-action")
@@ -739,6 +778,30 @@ impl Controls {
                 }
                 idle.reveal(&panel, &v);
                 notice(&panel, "");
+                if let Some(level) = action.strip_prefix("level:") {
+                    set_level(&panel, &v, level);
+                    return;
+                }
+                if let Some(fit) = action.strip_prefix("fit:") {
+                    if ["contain", "cover", "fill"].contains(&fit) {
+                        let _ = v.set_attribute("data-picture-fit", fit);
+                        for choice in ["contain", "cover", "fill"] {
+                            if let Ok(Some(button)) =
+                                panel.query_selector(&format!("[data-action='fit:{choice}']"))
+                            {
+                                let _ = button.set_attribute(
+                                    "aria-pressed",
+                                    if choice == fit { "true" } else { "false" },
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+                if let Some(rate) = action.strip_prefix("rate:") {
+                    set_rate(&panel, &v, rate);
+                    return;
+                }
                 if let Some(action) = action.strip_prefix("guide:") {
                     tray(&panel, "playback");
                     let _ = tx.unbounded_send(Update::Guide(action.to_owned()));
@@ -785,6 +848,20 @@ impl Controls {
                     }
                     "airplay" => {
                         airplay(&v, &panel);
+                        return;
+                    }
+                    "restart" => {
+                        if v.duration().is_finite() {
+                            v.set_current_time(0.);
+                        }
+                        return;
+                    }
+                    "more-local" | "local-done" => {
+                        local_information(&panel, &v);
+                        return;
+                    }
+                    "speed" => {
+                        speed_menu(&panel, &v);
                         return;
                     }
                     "rewind" | "forward" => {
@@ -1010,7 +1087,9 @@ pub(crate) fn place_direct(video: &HtmlVideoElement) {
         return;
     }
     let area = video.get_bounding_client_rect();
-    let docked = video.owner_document().and_then(|d| d.body())
+    let docked = video
+        .owner_document()
+        .and_then(|d| d.body())
         .is_some_and(|body| body.has_attribute("data-player-docked"));
     if docked || video.hidden() || area.width() < 80. || area.height() < 80. {
         root.set_hidden(true);
@@ -1210,6 +1289,72 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
     let Some(deck) = root.query_selector(".deck").ok().flatten() else {
         return false;
     };
+    if let Ok(Some(identity)) = root.query_selector(".player-identity") {
+        for (selector, value) in [
+            (".media-title", model["title"].as_str()),
+            (".media-subtitle", model["subtitle"].as_str()),
+        ] {
+            if let Ok(Some(label)) = identity.query_selector(selector) {
+                label.set_text_content(value);
+                flag(&label, "hidden", value.is_none_or(str::is_empty));
+            }
+        }
+        if let Ok(Some(logo)) = identity.query_selector(".title-logo") {
+            let source = model["logoSrc"]
+                .as_str()
+                .filter(|v| v.starts_with("data:image/") || v.starts_with("blob:"));
+            if let Some(source) = source {
+                let _ = logo.set_attribute("src", source);
+            } else {
+                let _ = logo.remove_attribute("src");
+            }
+            flag(&logo, "hidden", source.is_none());
+            if let Ok(Some(title)) = identity.query_selector(".media-title") {
+                flag(&title, "hidden", source.is_some());
+            }
+        }
+    }
+    for key in ["audio", "subtitles", "favorite", "next", "more"] {
+        if let Ok(Some(button)) = root.query_selector(&format!("[data-guide={key}]")) {
+            let enabled = match key {
+                "favorite" => model["canFavorite"] == true,
+                "next" => model["next"] == true,
+                "audio" | "subtitles" => model["tracks"] == true,
+                _ => true,
+            };
+            flag(&button, "hidden", !enabled);
+            if key == "favorite" {
+                let _ = button.set_attribute(
+                    "aria-pressed",
+                    if model["favorite"] == true {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                );
+            }
+        }
+    }
+    if let Ok(Some(tracks)) = root.query_selector("[data-action=tracks],[data-key=tracks]") {
+        flag(&tracks, "hidden", model["tracks"] == true);
+    }
+    if let Ok(Some(captions)) = root.query_selector("[data-action=cc],[data-key=cc]") {
+        flag(&captions, "hidden", true);
+    }
+    if let Ok(Some(local)) = root.query_selector("[data-action=more-local],[data-key=more-local]") {
+        flag(&local, "hidden", true);
+    }
+    if let Ok(Some(old)) = root.query_selector(".favorite-error") {
+        old.remove();
+    }
+    if let Some(message) = model["favoriteError"].as_str().filter(|s| !s.is_empty())
+        && let Ok(error) = doc.create_element("div")
+    {
+        error.set_class_name("favorite-error");
+        let _ = error.set_attribute("role", "alert");
+        error.set_text_content(Some(message));
+        let _ = deck.append_child(&error);
+    }
     let json = model.to_string();
     if root.get_attribute("data-guide-model").as_deref() == Some(json.as_str()) {
         return true;
@@ -1236,7 +1381,7 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
     if model["next"] == true {
         add(&actions, "Next episode", "next");
     }
-    add(&actions, "More", "more");
+
     let _ = deck.append_child(&actions);
     if let Some(old) = root.query_selector("#bf-guide").ok().flatten() {
         old.remove();
@@ -1280,8 +1425,150 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
     }
     // The room samples the scene under the dock. Its geometry changes
     // after the asynchronous guide update, after the original click.
-    if !super::direct(video) && let Ok(event) = web_sys::Event::new("guidechange") {
+    if !super::direct(video)
+        && let Ok(event) = web_sys::Event::new("guidechange")
+    {
         let _ = root.dispatch_event(&event);
     }
     true
+}
+
+fn set_rate(root: &HtmlElement, video: &HtmlVideoElement, rate: &str) {
+    if let Ok(rate) = rate.parse::<f64>()
+        && [0.5, 0.75, 1., 1.25, 1.5, 2.].contains(&rate)
+    {
+        video.set_playback_rate(rate);
+    }
+    if let Ok(Some(menu)) = root.query_selector(".rate-choices") {
+        menu.remove();
+    }
+}
+fn speed_menu(root: &HtmlElement, video: &HtmlVideoElement) {
+    if let Ok(Some(menu)) = root.query_selector(".rate-choices") {
+        menu.remove();
+        return;
+    }
+    let Some(doc) = root.owner_document() else {
+        return;
+    };
+    let Ok(menu) = doc.create_element("div") else {
+        return;
+    };
+    menu.set_class_name("rate-choices");
+    let _ = menu.set_attribute("role", "group");
+    let _ = menu.set_attribute("aria-label", "Playback speed");
+    for rate in [0.5, 0.75, 1., 1.25, 1.5, 2.] {
+        if let Ok(button) = doc.create_element("button") {
+            button.set_text_content(Some(&format!("{rate}×")));
+            let _ = button.set_attribute("data-action", &format!("rate:{rate}"));
+            let _ = button.set_attribute(
+                "aria-pressed",
+                if (video.playback_rate() - rate).abs() < 0.01 {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+            let _ = menu.append_child(&button);
+        }
+    }
+    if let Ok(Some(deck)) = root.query_selector(".deck") {
+        let _ = deck.append_child(&menu);
+    }
+}
+
+fn local_information(root: &HtmlElement, video: &HtmlVideoElement) {
+    if let Ok(Some(menu)) = root.query_selector(".local-information") {
+        menu.remove();
+        return;
+    }
+    let Some(doc) = root.owner_document() else {
+        return;
+    };
+    let Ok(menu) = doc.create_element("section") else {
+        return;
+    };
+    menu.set_class_name("local-information");
+    let _ = menu.set_attribute("aria-label", "Playback information");
+    for text in [
+        "Playback information".to_owned(),
+        format!(
+            "Resolution · {} × {}",
+            video.video_width(),
+            video.video_height()
+        ),
+        format!("Playback speed · {}×", video.playback_rate()),
+    ] {
+        if let Ok(row) = doc.create_element("div") {
+            row.set_text_content(Some(&text));
+            let _ = menu.append_child(&row);
+        }
+    }
+    if let Ok(hls) = js_sys::Reflect::get(video, &"__bluefinHls".into())
+        && let Ok(levels) = js_sys::Reflect::get(&hls, &"levels".into())
+        && js_sys::Array::is_array(&levels)
+    {
+        let levels = js_sys::Array::from(&levels);
+        for index in -1..(levels.length().min(24) as i32) {
+            let label = if index < 0 {
+                "Quality · Automatic".to_owned()
+            } else {
+                let level = levels.get(index as u32);
+                let height = js_sys::Reflect::get(&level, &"height".into())
+                    .ok()
+                    .and_then(|n| n.as_f64())
+                    .unwrap_or(0.);
+                let bitrate = js_sys::Reflect::get(&level, &"bitrate".into())
+                    .ok()
+                    .and_then(|n| n.as_f64())
+                    .unwrap_or(0.);
+                if height > 0. {
+                    format!("Quality · {height}p · {:.1} Mbps", bitrate / 1e6)
+                } else {
+                    format!("Quality · {:.1} Mbps", bitrate / 1e6)
+                }
+            };
+            if let Ok(button) = doc.create_element("button") {
+                button.set_text_content(Some(&label));
+                let _ = button.set_attribute("data-action", &format!("level:{index}"));
+                let _ = menu.append_child(&button);
+            }
+        }
+    }
+    if let Ok(close) = doc.create_element("button") {
+        close.set_text_content(Some("Done"));
+        let _ = close.set_attribute(
+            if root.id() == "bf-room" {
+                "data-key"
+            } else {
+                "data-action"
+            },
+            "local-done",
+        );
+        let _ = menu.append_child(&close);
+    }
+    if let Ok(Some(deck)) = root.query_selector(".deck") {
+        let _ = deck.append_child(&menu);
+    }
+}
+
+fn set_level(root: &HtmlElement, video: &HtmlVideoElement, value: &str) {
+    let Ok(level) = value.parse::<i32>() else {
+        return;
+    };
+    if let Ok(hls) = js_sys::Reflect::get(video, &"__bluefinHls".into())
+        && let Ok(levels) = js_sys::Reflect::get(&hls, &"levels".into())
+        && js_sys::Array::is_array(&levels)
+        && level >= -1
+        && level < js_sys::Array::from(&levels).length() as i32
+    {
+        let _ = js_sys::Reflect::set(
+            &hls,
+            &"nextLevel".into(),
+            &wasm_bindgen::JsValue::from_f64(level as f64),
+        );
+    }
+    if let Ok(Some(menu)) = root.query_selector(".local-information") {
+        menu.remove();
+    }
 }

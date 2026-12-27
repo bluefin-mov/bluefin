@@ -533,6 +533,8 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artists: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genres: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

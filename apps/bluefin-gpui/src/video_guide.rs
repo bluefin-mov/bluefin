@@ -125,10 +125,57 @@ fn control_deadline(activity: f64, now: f64, menu: bool) -> f64 {
     let due = activity + if menu { 12_000. } else { 4_000. };
     if due > now { due } else { now + 16. }
 }
+#[cfg(target_family = "wasm")]
+mod browser_menu {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen(inline_js = r#"
+        export function playerLogo(bytes) { return URL.createObjectURL(new Blob([bytes],{type:"image/png"})) }
+        export function releaseLogo(src) { URL.revokeObjectURL(src) }
+        export function playerLevels(video, choice) {
+            const hls = video.__bluefinHls
+            if (!hls?.levels?.length) return "[]"
+            if (choice >= -1 && choice < hls.levels.length) hls.nextLevel = choice
+            const label = (index,name) => [(index === (hls.autoLevelEnabled ? -1 : hls.manualLevel) ? "✓ " : "") + name, "level:" + index]
+            return JSON.stringify([label(-1, "Auto"), ...hls.levels.map((l,i) => {
+                const rate = l.bitrate ? (l.bitrate/1e6).toFixed(2)+" Mbps" : ""
+                return label(i,[l.height?l.height+"p":"",rate].filter(Boolean).join(" · ")||"Stream "+(i+1))
+            })])
+        }
+    "#)]
+    extern "C" {
+        #[wasm_bindgen(catch)]
+        fn playerLogo(bytes: &[u8]) -> Result<String,JsValue>;
+        fn releaseLogo(src: &str);
+        #[wasm_bindgen(catch)]
+        pub(super) fn playerLevels(video: &web_sys::HtmlVideoElement, choice: i32) -> Result<String,JsValue>;
+    }
+    pub(super) struct Logo(pub String);
+    impl Logo {
+        pub fn new(image: &image::RgbaImage) -> Option<Self> {
+            use image::ImageEncoder;
+            let mut data=Vec::new();
+            image::codecs::png::PngEncoder::new(&mut data).write_image(image.as_raw(), image.width(), image.height(), image::ExtendedColorType::Rgba8).ok()?;
+            playerLogo(&data).ok().map(Self)
+        }
+    }
+    impl Drop for Logo {
+        fn drop(&mut self) {releaseLogo(&self.0)}
+    }
+    #[derive(Default)]
+    pub(super) struct Menu {
+        pub logo: Option<Logo>,
+        pub submenu: Option<&'static str>,
+        pub saving: Option<super::Job<bool>>,
+        pub failed: bool,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Guide {
     #[cfg(target_family = "wasm")]
     web_action: Option<String>,
+    #[cfg(target_family = "wasm")]
+    menu: browser_menu::Menu,
     activity: Option<f64>,
     deadline: Option<f64>,
     owner: Weak<Mutex<Status>>,
@@ -161,6 +208,10 @@ impl Guide {
         };
     }
     fn start(&mut self, item: Item, session: &Session, cx: &mut Context<Bluefin>) {
+        if matches!(item.kind.as_str(),"TvChannel" | "Program" | "LiveTvChannel") {
+            self.item=Some(item);
+            return;
+        }
         let id = item.id;
         let s = session.clone();
         self.load_markers = job(
@@ -251,7 +302,10 @@ impl Guide {
     }
     fn poll(&mut self) {
         if let Some(Ok(logo)) = take(&mut self.load_logo) {
-            self.logo = Some(image_for(logo));
+            #[cfg(target_family = "wasm")]
+            { self.menu.logo=browser_menu::Logo::new(&logo); }
+            #[cfg(not(target_family = "wasm"))]
+            { self.logo = Some(image_for(logo)); }
         }
         if let Some(Ok(markers)) = take(&mut self.load_markers) {
             self.markers = markers;
@@ -330,7 +384,48 @@ impl Bluefin {
         let Some(action) = self.video_guide.web_action.take() else {
             return;
         };
+        self.video_guide.menu.submenu=None;
         match action.as_str() {
+            "favorite" => {
+                let Some(instance::Player::Library(_, session))=&self.player else {return};
+                let Some(item)=self.video_guide.item.as_ref() else {return};
+                if self.video_guide.menu.saving.is_some() {return;}
+                let on = !item.user_data.as_ref().is_some_and(|v| v.is_favorite);
+                let s=session.clone();
+                let path=format!("Users/{}/FavoriteItems/{}",s.user,item.id);
+                self.video_guide.menu.failed=false;
+                self.video_guide.menu.saving=job(async move{
+                    let result=protocol::request(&s.base,&s.token,if on {"POST"}else{"DELETE"},&path,&[],None).await?;
+                    if result["IsFavorite"].as_bool().is_some_and(|saved| saved!=on) { return Err("Not saved".into()) }
+                    Ok(on)
+                },cx);
+            }
+            "audio"|"subtitles"|"quality" => {
+                self.open_panel(Panel::Closed,None,0,cx);
+                self.video_guide.menu.submenu=Some(match action.as_str(){"audio"=>"Audio","subtitles"=>"Subtitle",_=>"Quality"});
+            }
+            choice if choice.starts_with("level:") => {
+                if let Some(v)=self.video_element() && let Ok(index)=choice[6..].parse::<i32>() {
+                    let _=browser_menu::playerLevels(&v,index);
+                }
+                self.open_panel(Panel::Closed,None,0,cx);
+            }
+            choice if choice.starts_with("track:") => {
+                let Some((kind,index))=choice[6..].split_once(':') else{return};
+                let Ok(index)=index.parse::<i32>() else {return};
+                let Some(instance::Player::Library(service,_))=&self.player else{return};
+                let state=service.snapshot();
+                let Some(plan)=state.plan else {return};
+                if plan.live || state.busy || state.finished || !matches!(kind,"Audio"|"Subtitle")
+                    || !self.video_guide.item.as_ref().is_some_and(|i|i.id==plan.item.id)
+                    || !(kind=="Subtitle" && index == -1 || plan.tracks.iter().any(|t|t.kind==kind&&t.index==index)) {return}
+                let mut selection=plan.selection;
+                if kind=="Audio" { selection.audio=Some(index) } else { selection.subtitle=Some(index) }
+                selection.start_paused=state.paused;
+                selection.position=state.position;
+                service.send(Command::Play(Box::new(plan.item),selection,None));
+                self.open_panel(Panel::Closed,None,0,cx);
+            }
             "close" => self.open_panel(Panel::Closed, None, 0, cx),
             "more" => self.open_panel(Panel::More, None, 0, cx),
             "seasons" => self.open_panel(Panel::Seasons, None, 0, cx),
@@ -410,7 +505,25 @@ impl Bluefin {
         };
         let mut rows = Vec::<[String; 2]>::new();
         let row = |label: &str, action: &str| [label.to_owned(), action.to_owned()];
-        if guide.page.is_some() {
+        let Some(plan)=state.plan.as_ref() else {return false};
+        let tracks=!plan.live && !matches!(plan.method.as_str(),"LocalPlayback"|"ReadOnly") && plan.tracks.iter().any(|t|matches!(t.kind.as_str(),"Audio"|"Subtitle"));
+        if let Some(menu)=guide.menu.submenu {
+            rows.push(row("Back","more"));
+            if menu=="Quality" {
+                let levels=browser_menu::playerLevels(&video,-2).ok()
+                    .and_then(|s|serde_json::from_str::<Vec<[String;2]>>(&s).ok()).unwrap_or_default();
+                if levels.len()>2 { rows.extend(levels); } else {rows.push(row("One quality available",""));}
+            } else if tracks {
+                let selected=if menu=="Audio" {plan.selection.audio.or_else(||plan.tracks.iter().find(|t|t.kind==menu&&t.is_default==Some(true)).map(|t|t.index))}
+                    else {plan.selection.subtitle};
+                if menu=="Subtitle" {rows.push(row(if selected.unwrap_or(-1)==-1 {"✓ Off"} else {"Off"},"track:Subtitle:-1"))}
+                for t in plan.tracks.iter().filter(|t|t.kind==menu) {
+                    let name=if t.display_title.is_empty(){format!("{} · {} {}",menu,t.language,t.codec)}else{t.display_title.clone()};
+                    rows.push(row(&format!("{}{name}",if selected==Some(t.index) {"✓ "}else{""}),&format!("track:{menu}:{}",t.index)));
+                }
+                if rows.len()==1 { rows.push(row("No alternate tracks","")); }
+            }
+        } else if guide.page.is_some() {
             rows.push(row("Loading…", ""));
         } else if guide.failed {
             rows.push(row("This library couldn’t load the list.", ""));
@@ -420,7 +533,8 @@ impl Bluefin {
                     if item.series_id.is_some() {
                         rows.push(row("Episodes and seasons", "seasons"));
                     }
-                    rows.push(row("Cast & Crew", "cast"));
+                    if !plan.live { rows.push(row("Cast & Crew", "cast")); }
+                    rows.push(row("Quality", "quality"));
                     rows.push(row("Playback Information", "information"));
                     if item.kind == "Episode" {
                         rows.push(row(
@@ -515,7 +629,13 @@ impl Bluefin {
         host::television::guide(
             &video,
             &serde_json::json!({
-                "title": item.name, "open":guide.panel != Panel::Closed,
+                "title": item.series_name.as_ref().unwrap_or(&item.name),
+                "subtitle": if item.series_name.is_some(){Some(&item.name)}else{item.channel_name.as_ref()},
+                "logoSrc": guide.menu.logo.as_ref().map(|v|&v.0),
+                "open":guide.panel != Panel::Closed || guide.menu.submenu.is_some(),
+                "tracks":tracks, "live":plan.live, "canFavorite":true,
+                "favorite":item.user_data.as_ref().is_some_and(|d|d.is_favorite),
+                "favoriteError":guide.menu.failed,
                 "skip":active(&guide.markers,state.position,state.duration).map(|s|s.label),
                 "next":guide.next.is_some(), "rows":rows
             }),
@@ -686,12 +806,20 @@ impl Bluefin {
         let status = service.snapshot();
         if self.video_guide.item.is_none()
             && let Some(plan) = &status.plan
-            && !plan.live
-            && matches!(plan.item.kind.as_str(), "Movie" | "Episode")
+            && (plan.live || matches!(plan.item.kind.as_str(), "Movie" | "Episode" | "MusicVideo" | "Video"))
         {
             self.video_guide.start(plan.item.clone(), session, cx);
         }
         self.video_guide.poll();
+        #[cfg(target_family="wasm")]
+        if let Some(result)=take(&mut self.video_guide.menu.saving) {
+            self.video_guide.menu.failed=result.is_err();
+            if let Ok(on)=result && let Some(item)=self.video_guide.item.as_mut() {
+                item.user_data.get_or_insert_default().is_favorite=on;
+                let owner=if self.playing.as_ref().is_some_and(|tile|tile.source==instance::DEVICE){&mut self.on_device}else{&mut self.library};
+                if let Some(cached)=owner.objects.get_mut(&item.id) {cached.user_data.get_or_insert_default().is_favorite=on;}
+            }
+        }
         if status.natural_completion
             && !self.video_guide.manual
             && let Some(next) = self.video_guide.next.take()

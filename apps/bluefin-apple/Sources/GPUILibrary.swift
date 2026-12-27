@@ -282,14 +282,14 @@ import UIKit
                 case "Series": kinds = "Season"
                 case "Season": kinds = "Episode"
                 case "MusicArtist": kinds = "MusicAlbum"
-                case "MusicAlbum": kinds = "Audio"
+                case "MusicAlbum", "Playlist": kinds = "Audio"
                 default: break
                 }
             } else {
                 switch shelf {
                 case "Movies": kinds = "Movie"
                 case "TV Shows": kinds = "Series"
-                case "Music": kinds = "MusicArtist,MusicAlbum,MusicVideo,Audio"
+                case "Music": kinds = "MusicAlbum"
                 case "Collections": kinds = "BoxSet"
                 case "Search" where !query.isEmpty:
                     kinds = "BoxSet,Series,Movie,MusicArtist,MusicAlbum,Audio,Episode,MusicVideo"
@@ -319,11 +319,24 @@ import UIKit
                 }
                 term = ""
             }
-            let page = try await store.items(parent:folder, query:term, start:start,
+            let page: ItemPage
+            if shelf == "Music" {
+                var lane = "Albums"
+                if folder == nil, term.hasPrefix("music:"), let split = term.firstIndex(of: "|") {
+                    lane = String(term[term.index(term.startIndex, offsetBy: 6)..<split])
+                    term = String(term[term.index(after: split)...])
+                }
+                let type = folder == nil ? (["Albums":"MusicAlbum", "Artists":"MusicArtist", "Playlists":"Playlist"][lane] ?? "Audio") : (folder?.Type == "MusicArtist" ? "MusicAlbum" : "Audio")
+                page = try await store.musicItems(type:type, parent:folder, start:start, query:term,
+                    sort:lane == "Recently played" ? "DatePlayed,SortName" : "SortName",
+                    descending:lane == "Recently played", favorites:lane == "Favorites", limit:60)
+            } else {
+                page = try await store.items(parent:folder, query:term, start:start,
                                              includeItemTypes:kinds, limit:64, filters:filters, includeProviderIDs:shelf == "Search")
+            }
             guard current else { throw CancellationError() }
             let end = start + page.Items.count
-            if end > start && end < (page.TotalRecordCount ?? (page.Items.count == 64 ? end + 1 : end)) { next = end }
+            if end > start && end < (page.TotalRecordCount ?? (page.Items.count == (shelf == "Music" ? 60 : 64) ? end + 1 : end)) { next = end }
             if shelf == "Search" && folder == nil {
                 if start == 0, !term.isEmpty, let channels: ItemPage = try? await store.authenticated("liveChannels",
                     fields:["searchTerm":String(query.prefix(64)), "startIndex":0, "limit":32]) {
@@ -528,6 +541,16 @@ import UIKit
         case "jacket":
             guard input.count == 2, let fields = input["input"] as? [String:Any] else { throw CancellationError() }
             response = try await GPUIPublisherCover.read(fields, jacket:true)
+        case "musicServices":
+            guard input.count == 1 else { throw CancellationError() }
+            #if os(iOS)
+            NotificationCenter.default.post(name: Notification.Name("BluefinOpenMusicLibrary"), object: store)
+            #elseif os(tvOS) && BLUEFIN_GPUI_TV
+            guard GPUITelevision.shared.present(fullScreen: true, {
+                BluefinNavigation { MusicHubView(startInLibrary: true) }
+            }) else { throw CancellationError() }
+            #endif
+            response = try JSONSerialization.data(withJSONObject: ["opened":true])
         case "page": response = try await page(input,store)
         case "discoveryAccess":
             let caps: BluefinCapabilities = try await store.authenticated("bluefinCapabilities")

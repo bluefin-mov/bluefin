@@ -8,6 +8,7 @@ import WebKit
 struct GPUIHost: View {
     var primary = false
     @State private var showingSettings = false
+    @State private var showingMusic = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var scheme
@@ -39,7 +40,7 @@ struct GPUIHost: View {
                 Button("Try Again") { failed = false }.buttonStyle(.borderedProminent)
                 Spacer()
             } else {
-                GPUIWebView(active: scenePhase == .active && !showingConnect && !showingSettings && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
+                GPUIWebView(active: scenePhase == .active && !showingConnect && !showingSettings && !showingMusic && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
                             onYouTube: { youtube = Destination(url:$0) },
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
@@ -53,6 +54,20 @@ struct GPUIHost: View {
         // Match the GPUI canvas through the home indicator's safe area.
         .background((scheme == .dark ? BluefinStyle.background :
             Color(red: 238.0 / 255, green: 243.0 / 255, blue: 250.0 / 255)).ignoresSafeArea())
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("BluefinOpenMusicLibrary"))) { message in
+            guard let owner = message.object as? LibraryStore, owner === store, scenePhase == .active else { return }
+            showingMusic = true
+        }
+        .sheet(isPresented: $showingMusic) {
+            BluefinNavigation {
+                MusicHubView(startInLibrary: true)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showingMusic = false }
+                        }
+                    }
+            }.environmentObject(store).tint(BluefinStyle.accent)
+        }
         .sheet(isPresented: $showingSettings) {
             BluefinNavigation {
                 SettingsView()

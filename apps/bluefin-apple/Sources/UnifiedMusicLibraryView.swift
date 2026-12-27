@@ -1,5 +1,6 @@
 import SwiftUI
 import MusicKit
+import UniformTypeIdentifiers
 
 private enum UnifiedMusicSection: String, CaseIterable, Identifiable {
     case songs = "Songs", albums = "Albums", artists = "Artists", playlists = "Playlists"
@@ -21,6 +22,11 @@ struct UnifiedMusicLibraryView: View {
     var body: some View {
         List {
             #if !os(tvOS)
+            if query.isEmpty, store.signedIn, !store.preview {
+                NavigationLink(destination: PersonalMusicLists().id(store.accountContext)) {
+                    Label("Import & play personal playlists", systemImage: "music.note.list")
+                }
+            }
             if !store.signedIn && query.isEmpty {
                 Section("On this device") {
                     Button { store.deviceMusicVisible = true } label: {
@@ -78,8 +84,22 @@ struct UnifiedMusicLibraryView: View {
             }
             Section(query.isEmpty ? section.rawValue : "Results") {
                 ForEach(model.items) { entity in
-                    NavigationLink(destination: UnifiedMusicEntityView(model: model, entity: entity)) {
-                        UnifiedMusicRow(model: model, entity: entity)
+                    HStack {
+                        NavigationLink(destination: UnifiedMusicEntityView(model: model, entity: entity)) {
+                            UnifiedMusicRow(model: model, entity: entity)
+                        }
+                        if let source = model.preferredTrack(entity) {
+                            Button {
+                                if let current = model.preferredTrack(entity) { model.play(entity, source: current) }
+                            } label: {
+                                Image(systemName: "play.circle.fill").font(.title2).frame(minWidth: 44, minHeight: 44)
+                            }
+                            #if os(iOS)
+                            .buttonStyle(.borderless)
+                            #endif
+                            .disabled(store.startingPlayback)
+                            .accessibilityLabel("Play from \(source.label)")
+                        }
                     }
                     .onAppear { Task { await model.loadMore(after: entity) } }
                 }
@@ -337,3 +357,257 @@ private struct UnifiedMusicEntityView: View {
         }
     }
 }
+
+#if !os(tvOS)
+// Only the compact, matched entries are retained. The account export never
+// leaves this device, and no third-party account is needed to play the list.
+private struct PersonalMusicLists: View {
+    struct Song: Codable, Identifiable {
+        let id, title: String
+        let artists: [String]
+        var item: MediaItem { MediaItem(Id: id, Name: title, Type: "Audio", Artists: artists) }
+    }
+    struct Saved: Codable, Identifiable {
+        let id: UUID
+        let name: String
+        let songs: [Song]
+    }
+    struct Export: Decodable {
+        let name: String
+        let tracks: [MusicServiceTrack]
+    }
+    @EnvironmentObject private var store: LibraryStore
+    @State private var scope: String?
+    @State private var saved: [Saved] = []
+    @State private var drafts: [Export] = []
+    @State private var selected = 0
+    @State private var preview: Saved?
+    @State private var selecting = false
+    @State private var message = ""
+    @State private var job: Task<Void, Never>?
+    @State private var generation = UUID()
+
+    var body: some View {
+        List {
+            Section {
+                Button { selecting = true } label: { Label("Choose playlist file", systemImage: "doc.badge.plus") }
+                    .disabled(scope == nil || job != nil)
+                if drafts.count > 1 {
+                    Picker("Playlist", selection: $selected) {
+                        ForEach(drafts.indices, id: \.self) { i in Text(drafts[i].name).tag(i) }
+                    }.disabled(job != nil).onChange(of: selected) { _, _ in preview = nil; message = "" }
+                }
+                if drafts.indices.contains(selected), job == nil, preview == nil {
+                    let list = drafts[selected]
+                    Button("Match \(list.tracks.count) songs in \(list.name)") { start { try await match(list) } }
+                }
+                if let job {
+                    HStack { ProgressView(); Button("Cancel") { job.cancel() } }
+                }
+                if !message.isEmpty { Text(message).foregroundStyle(.secondary) }
+                if let preview {
+                    Button("Save on this device") { save(preview) }
+                    Button("Cancel import", role: .cancel) { reset() }
+                }
+            } footer: {
+                Text("Choose Spotify playlist JSON, Apple Music XML or text, or a CSV with Title and Artist. Only song titles are searched in your connected library.")
+            }
+            if let preview {
+                Section("Matched songs") { ForEach(preview.songs) { song in songRow(song) } }
+            }
+            Section("On this device") {
+                ForEach(saved) { list in
+                    NavigationLink {
+                        List {
+                            Button { play(list, shuffle: true) } label: { Label("Shuffle", systemImage: "shuffle") }
+                            ForEach(list.songs) { song in
+                                Button { play(list, starting: song.id) } label: { songRow(song) }
+                            }
+                        }.navigationTitle(list.name)
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(list.name)
+                            Text("\(list.songs.count) songs").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }.onDelete { offsets in
+                    var copy = saved
+                    copy.remove(atOffsets: offsets)
+                    persist(copy)
+                }
+            }
+        }
+        .navigationTitle("Personal playlists")
+        .task(id: store.accountContext) {
+            reset()
+            scope = nil
+            saved = []
+            guard let key = store.session.map(OfflineLibrary.identity), !store.signingOut else { return }
+            do {
+                saved = try MusicServicesVault.load([Saved].self, namespace: key, item: "personal-lists") ?? []
+                scope = key
+            } catch { message = "Unlock your device to open personal playlists." }
+        }
+        .onDisappear { job?.cancel() }
+        .fileImporter(isPresented: $selecting, allowedContentTypes: [.json, .xml, .commaSeparatedText, .plainText]) { result in
+            guard case .success(let url) = result else { return }
+            reset()
+            start {
+                let granted = url.startAccessingSecurityScopedResource()
+                defer { if granted { url.stopAccessingSecurityScopedResource() } }
+                let lists = try await Self.read(url)
+                try Task.checkCancellation()
+                guard !lists.isEmpty else { throw MusicServicesFailure.message("No songs with a title and artist were found.") }
+                drafts = lists
+            }
+        }
+    }
+
+    private func songRow(_ song: Song) -> some View {
+        VStack(alignment: .leading) {
+            Text(song.title)
+            Text(song.artists.joined(separator: ", ")).font(.caption).foregroundStyle(.secondary)
+        }
+    }
+    private var active: Bool {
+        scope != nil && scope == store.session.map(OfflineLibrary.identity) && !store.signingOut
+    }
+    private func play(_ list: Saved, starting id: String? = nil, shuffle: Bool = false) {
+        Task {
+            guard active else { return }
+            let start = list.songs.firstIndex { $0.id == id } ?? 0
+            // Respect the native music queue limit while keeping any song reachable.
+            let offset = max(0, min(start, list.songs.count - 500))
+            let songs = shuffle && list.songs.count > 500 ? list.songs.shuffled() : list.songs
+            await store.playMusic(songs.dropFirst(offset).prefix(500).map(\.item), at: start - offset, shuffled: shuffle)
+        }
+    }
+    private func reset() {
+        generation = UUID()
+        job?.cancel(); job = nil
+        selected = 0; preview = nil; message = ""; drafts = []
+    }
+    private func start(_ work: @escaping @MainActor () async throws -> Void) {
+        guard active, job == nil else { return }
+        let token = generation
+        job = Task { @MainActor in
+            defer { if generation == token { job = nil } }
+            do { try await work() }
+            catch {
+                guard token == generation else { return }
+                message = Task.isCancelled ? "Import canceled." : error.localizedDescription
+            }
+        }
+    }
+    private func persist(_ lists: [Saved]) {
+        guard let scope, active else { return }
+        do {
+            try MusicServicesVault.save(lists, namespace: scope, item: "personal-lists")
+            saved = lists
+            reset()
+        } catch { message = error.localizedDescription }
+    }
+    private func save(_ list: Saved) {
+        if saved.contains(where: { $0.songs.map(\.id) == list.songs.map(\.id) }) {
+            reset()
+            message = "This playlist is already saved."
+        } else { persist([list] + saved) }
+    }
+    private func match(_ list: Export) async throws {
+        func key(_ s: String) -> String { s.lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+        guard (1...3000).contains(list.tracks.count) else { throw MusicServicesFailure.message("Choose up to 3,000 songs.") }
+        var seen = Set<String>(), songs = [Song](), duplicates = 0, missing = 0
+        for (i, track) in list.tracks.enumerated() {
+            try Task.checkCancellation()
+            guard active else { throw CancellationError() }
+            message = "Matching \(i + 1) of \(list.tracks.count)"
+            guard track.canMatch else { missing += 1; continue }
+            let page = try await store.musicItems(type: "Audio", query: track.title)
+            try Task.checkCancellation()
+            let choices = page.Items.filter { row in
+                guard row.Type == "Audio", key(row.title) == key(track.title) else { return false }
+                let names = Set((row.Artists ?? []).map(key))
+                return track.artists.allSatisfy { names.contains(key($0)) }
+            }
+            guard choices.count == 1, let item = choices.first else { missing += 1; continue }
+            guard seen.insert(item.Id).inserted else { duplicates += 1; continue }
+            songs.append(Song(id: item.Id, title: item.title, artists: track.artists))
+        }
+        guard active else { throw CancellationError() }
+        message = "Matched \(songs.count) · Unmatched or ambiguous \(missing) · Duplicates \(duplicates)"
+        if !songs.isEmpty { preview = Saved(id: UUID(), name: list.name, songs: songs) }
+    }
+
+    nonisolated static func read(_ url: URL) async throws -> [Export] {
+        let limit = 8 * 1024 * 1024
+        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw MusicServicesFailure.message("Choose a playlist file.")
+        }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        guard let data = try file.read(upToCount: limit + 1), data.count <= limit else {
+            throw MusicServicesFailure.message("Choose a playlist export up to 8 MB.")
+        }
+        let fallback = String(url.deletingPathExtension().lastPathComponent.prefix(200))
+        typealias Row = [String: Any]
+        func song(_ row: Row, _ n: Int) -> MusicServiceTrack? {
+            let item = row["track"] as? Row ?? row
+            let name = (item["trackName"] ?? item["name"] ?? item["Name"] ?? item["title"]) as? String
+            let artist = (item["artistName"] ?? item["Artist"] ?? item["artist"]) as? String
+            let people = (item["artists"] as? [Row])?.compactMap { $0["name"] as? String }
+            let artists = (item["artists"] as? [String]) ?? people ?? [artist].compactMap { $0 }
+            let track = MusicServiceTrack(id: String(n), title: name ?? "", artists: artists)
+            return track.canMatch ? track : nil
+        }
+        func export(_ name: String?, _ tracks: [MusicServiceTrack]) -> Export? {
+            guard !tracks.isEmpty else { return nil }
+            let title = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return Export(name: String((title.isEmpty ? fallback : title).prefix(200)), tracks: tracks)
+        }
+        switch url.pathExtension.lowercased() {
+        case "json":
+            let root = try JSONSerialization.jsonObject(with: data)
+            let obj = root as? Row ?? ["tracks":root]
+            let lists = obj["playlists"] as? [Row] ?? [obj]
+            return lists.compactMap { list in
+                let nested = list["tracks"] as? Row
+                let rows = (list["items"] ?? nested?["items"] ?? list["tracks"]) as? [Row] ?? []
+                return export(list["name"] as? String, rows.enumerated().compactMap { song($0.element, $0.offset) })
+            }
+        case "xml":
+            guard let text = String(data: data, encoding: .utf8), !text.localizedCaseInsensitiveContains("<!ENTITY"),
+                  let root = try PropertyListSerialization.propertyList(from: data, format: nil) as? Row,
+                  let tracks = root["Tracks"] as? [String: Row], let lists = root["Playlists"] as? [Row] else {
+                throw MusicServicesFailure.message("Choose an Apple Music XML playlist export.")
+            }
+            return lists.compactMap { list in
+                let rows = list["Playlist Items"] as? [Row] ?? []
+                let items = rows.enumerated().compactMap { i, ref -> MusicServiceTrack? in
+                    guard let id = ref["Track ID"] as? Int, let row = tracks[String(id)] else { return nil }
+                    return song(row, i)
+                }
+                return export(list["Name"] as? String, items)
+            }
+        default:
+            let utf16 = data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff])
+            guard let text = String(data: data, encoding: utf16 ? .utf16 : .utf8) else {
+                throw MusicServicesFailure.message("Choose a Unicode playlist export.")
+            }
+            if text.prefix(4096).contains("\t") {
+                let lines = text.split(whereSeparator: \.isNewline)
+                let header = lines.first?.split(separator: "\t", omittingEmptySubsequences: false).map { $0.lowercased() } ?? []
+                guard let t = header.firstIndex(where: { ["name", "track name", "title"].contains($0) }),
+                      let a = header.firstIndex(of: "artist") else { return [] }
+                let tracks = lines.dropFirst().enumerated().compactMap { i, line -> MusicServiceTrack? in
+                    let cells = line.split(separator: "\t", omittingEmptySubsequences: false)
+                    guard cells.indices.contains(t), cells.indices.contains(a) else { return nil }
+                    return song(["Name":String(cells[t]), "Artist":String(cells[a])], i)
+                }
+                return [export(fallback, tracks)].compactMap { $0 }
+            }
+            let parsed: Export = try await RustBridge.call("musicServicesImport", fields: ["format":"csv", "text":text])
+            return [Export(name: fallback, tracks: parsed.tracks)]
+        }
+    }
+}
+#endif

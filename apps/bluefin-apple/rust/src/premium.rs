@@ -508,6 +508,7 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                     if ![
                         "SortName",
                         "DateCreated",
+                        "DatePlayed,SortName",
                         "PremiereDate",
                         "ProductionYear",
                         "Album",
@@ -521,6 +522,9 @@ pub(super) fn call(api: &Api<'_>, op: &str) -> Result<Value> {
                     .contains(&sort)
                     {
                         return Err(err("Invalid music sort"));
+                    }
+                    if sort == "DatePlayed,SortName" {
+                        q.push(("filters", "IsPlayed".into()));
                     }
                     let order = v["sortOrder"].as_str().unwrap_or("Ascending");
                     if !["Ascending", "Descending"].contains(&order) {

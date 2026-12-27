@@ -138,3 +138,96 @@ test('paired single-rendition transcodes adapt without exposing URLs or mixing l
   await s.message('viewer',{op:'clear'});
   assert.equal((await s.get('viewer',paths[0]+'/116.ts')).status,403);
 });
+
+function pairedPage(s,handler,legacyWorker=false) {
+ const platform=fs.readFileSync(require('node:path').join(__dirname,'../mesh-platform.js'),'utf8');
+ const begin=platform.indexOf('let meshMediaHandler;'),end=platform.indexOf('let lifecycleHandler;',begin);
+ const worker={scriptURL:'https://client.example/media-worker.js'};
+ let receive;
+ const page=vm.createContext({URL,Headers,Response,ReadableStream,Uint8Array,ArrayBuffer,setTimeout,clearTimeout,
+  navigator:{serviceWorker:{controller:worker,addEventListener:(name,fn)=>{receive=fn;}}},
+  document:{baseURI:'https://client.example/',querySelector:()=>null}});
+ vm.runInContext(platform.slice(begin,end).replace('export function setMeshMediaHandler','function setMeshMediaHandler'),page);
+ page.setMeshMediaHandler(handler);
+ let replies=0;
+ s.scope.clients.get=async id=>({id,url:'https://client.example/',postMessage(data,ports){
+  ports[0].addEventListener('message',event=>{if(event.data.op==='pull')replies++;});
+  if(legacyWorker)delete data.transferChunkLimit;
+  receive({data,source:worker,ports});
+ }});
+ return {page,pulls:()=>replies};
+}
+function frames(lengths){
+ let cursor=0,cancel=0,free=0,reads=0;
+ return {head:()=>JSON.stringify({status:200,headers:[['Content-Type','video/mp4']]}),
+  next:async()=>{reads++;return cursor<lengths.length?new Uint8Array(lengths[cursor++]).fill(cursor%251):null;},
+  cancel:()=>{cancel++;},free:()=>{free++;},state:()=>({reads,cancel,free})};
+}
+async function pairedStart(s){return s.message('a',{op:'start',base:'https://server.example/root/',authorization:'',meshHandle:'bluefin-mesh-v1:'+'a'.repeat(64),plan});}
+test('paired page batches wire frames without delaying the first frame or changing bytes',async()=>{
+ const s=setup(),lengths=Array.from({length:34},(_,i)=>i===33?319:8192),source=frames(lengths);
+ const page=pairedPage(s,async()=>source),ack=await pairedStart(s);
+ const response=await s.get('a',ack.route),reader=response.body.getReader();
+ const first=await reader.read();assert.equal(first.value.byteLength,8192);
+ assert.equal(source.state().reads,1,'First frame must not await a full batch');
+ const chunks=[first.value];for(;;){const r=await reader.read();if(r.done)break;chunks.push(r.value);}
+ assert.equal(chunks.reduce((n,c)=>n+c.length,0),lengths.reduce((n,v)=>n+v,0));
+ assert.deepEqual(chunks.map(c=>c.length),[8192,65536,65536,65536,65536,319]);
+ const all=Buffer.concat(chunks.map(c=>Buffer.from(c)));
+ let offset=0;for(let i=0;i<lengths.length;i++){
+   assert(all.subarray(offset,offset+lengths[i]).every(x=>x===(i+1)%251));offset+=lengths[i];
+ }
+ assert.equal(page.pulls(),7,'34 wire frames need seven page round trips including EOF');
+ assert.equal(source.state().free,1);
+ await s.message('a',{op:'clear'});
+});
+test('cancel while assembling a batch releases the reader without sending buffered media',async()=>{
+ const s=setup();let unblock;
+ const source=frames([8192]);const next=source.next;
+ source.next=async()=>source.state().reads?new Promise(resolve=>{unblock=resolve;}):next();
+ const page=pairedPage(s,async()=>source),ack=await pairedStart(s),response=await s.get('a',ack.route);
+ const reader=response.body.getReader();await reader.read();
+ const pending=reader.read();await new Promise(resolve=>setTimeout(resolve,10));
+ await reader.cancel();
+ for(let n=0;n<100&&!source.state().cancel;n++)await new Promise(resolve=>setTimeout(resolve,2));
+ assert(source.state().cancel>0);
+ unblock?.(new Uint8Array(8192));await pending;
+ await new Promise(resolve=>setTimeout(resolve,10));
+ assert.equal(source.state().free,1);assert.equal(page.pulls(),2);
+ await s.message('a',{op:'clear'});
+});
+test('a paired frame exceeding the authenticated wire limit is still refused',async()=>{
+ const s=setup(),source=frames([8193]);pairedPage(s,async()=>source);
+ const ack=await pairedStart(s),response=await s.get('a',ack.route);
+ await assert.rejects(()=>response.arrayBuffer());assert.equal(source.state().free,1);
+ await s.message('a',{op:'clear'});
+});
+
+for(const mode of ['old-worker','live','audio'])test(mode+' keeps one wire frame per pull',async()=>{
+ const s=setup(),source=frames([8192,8192,99]);
+ const bridge=pairedPage(s,async()=>source,mode==='old-worker');
+ const ack=await s.message('a',{op:'start',base:'https://server.example/root/',authorization:'',
+  meshHandle:'bluefin-mesh-v1:'+'a'.repeat(64),plan:mode==='audio'?{
+    prefix:'/root/Audio/abc/',url:'https://server.example/root/Audio/abc/stream.mp3'
+  }:{...plan,live:mode==='live'}});
+ const response=await s.get('a',ack.route),reader=response.body.getReader(),chunks=[];
+ for(;;){const {done,value}=await reader.read();if(done)break;chunks.push(value.length);}
+ assert.deepEqual(chunks,[8192,8192,99]);assert.equal(bridge.pulls(),4);
+ assert.equal(source.state().free,1);await s.message('a',{op:'clear'});
+});
+
+test('new worker still accepts an older paired page without batch negotiation',async()=>{
+ const s=setup();let pulled=0;
+ s.scope.clients.get=async id=>({id,url:'https://client.example/',postMessage(message,[port]){
+   assert.equal(message.transferChunkLimit,65536);
+   port.onmessage=event=>{
+     if(event.data.op==='cancel'){port.close();return;}
+     if(pulled++===0)port.postMessage({type:'chunk',bytes:new Uint8Array([1,2,3])});
+     else {port.postMessage({type:'end'});port.close();}
+   };
+   port.postMessage({type:'head',status:200,headers:[['Content-Type','video/mp4']]});
+ }});
+ const ack=await pairedStart(s),response=await s.get('a',ack.route);
+ assert.deepEqual([...new Uint8Array(await response.arrayBuffer())],[1,2,3]);
+ await s.message('a',{op:'clear'});
+});

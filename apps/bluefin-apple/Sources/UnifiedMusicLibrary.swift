@@ -642,6 +642,23 @@ enum UnifiedMusicAction {
         return actions[Self.key(kind: kind, source: source)]
     }
 
+    // Resolve at playback time so revoking Music access leaves local copies available.
+    func preferredTrack(_ entity: UnifiedMusicEntity) -> UnifiedMusicSource? {
+        guard entity.kind == "track", current, let store else { return nil }
+        for service in ["appleMusic", "fileImport", "personalLibrary"] {
+            for source in entity.sources where source.provider == service {
+                guard let action = action(for: source, kind: entity.kind) else { continue }
+                switch action {
+                case .song(let song) where song.playParameters != nil && store.appleMusic.canPlay(from: .library): return source
+                case .device: return source
+                case .library(let item) where item.Type == "Audio": return source
+                default: continue
+                }
+            }
+        }
+        return nil
+    }
+
     func play(_ entity: UnifiedMusicEntity, source: UnifiedMusicSource) {
         guard current, let store, let action = action(for: source, kind: entity.kind) else { return }
         recordSelection(entity)

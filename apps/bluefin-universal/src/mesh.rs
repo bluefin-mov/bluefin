@@ -32,6 +32,8 @@ const HANDLE_PREFIX: &str = "bluefin-mesh-v1:";
 #[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
 #[wasm_bindgen(module = "/mesh-platform.js")]
 extern "C" {
+    #[wasm_bindgen(catch, js_name = personalMusicLists)]
+    async fn music_lists(scope: &str, change: Option<String>) -> std::result::Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = recentMeshHome)]
     async fn recent_home(
         scope: &str,
@@ -68,6 +70,19 @@ pub async fn saved_art(
     ensure_current(&session).await.ok()?;
     ensure_transport(&session).ok()?;
     Some(image.to_vec())
+}
+
+/// Bind browser playlists to the authenticated account and the current library.
+/// The binding receives only an opaque scope and local item identifiers.
+#[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+pub async fn personal_music_lists(handle: &str, change: Option<String>) -> Result<String> {
+    let session = connected(handle)?;
+    ensure_current(&session).await?;
+    let scope = preview_scope(&session.descriptor).ok_or_else(failure)?;
+    let result = music_lists(&scope, change).await.map_err(|_|
+        "Could not open private playlists. Check saved connection and browser storage.".to_owned())?;
+    ensure_current(&session).await?;
+    result.as_string().ok_or_else(failure)
 }
 
 /// Called only for a signed-in session. Cache failures must never block Home.

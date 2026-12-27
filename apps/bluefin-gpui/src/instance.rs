@@ -431,6 +431,29 @@ fn tab_changes_reuse_cached_pages_and_in_flight_reads() {
 }
 
 async fn load_page(s: &Session, mut req: Request, start: usize) -> Reply<Batch> {
+    #[cfg(all(target_family="wasm",feature="static-site"))]
+    let mut start=start;
+    #[cfg(all(target_family="wasm",feature="static-site"))]
+    if let Some(id)=req.path.strip_prefix("private-playlist/") {
+        // Fetch only authorized items, preserving the order of the export.
+        // This marker is never sent to a peer.
+        let raw=bluefin_universal::mesh::personal_music_lists(&s.token,Some(serde_json::json!({"id":id,"read":true}).to_string())).await?;
+        let ids:Vec<Uuid>=serde_json::from_str(&raw).map_err(|_|"This playlist is no longer saved.")?;
+        let mut batch=Batch::default();
+        for slice in ids.get(start..).unwrap_or_default().chunks(catalog::PAGE_SIZE) {
+            let mut lookup=Request::items(s.user,"Audio",None);
+            lookup.query.push(("Ids",slice.iter().map(Uuid::to_string).collect::<Vec<_>>().join(",")));
+            let page=catalog::page(s,&lookup,0).await?;
+            let mut found:HashMap<_,_>=page.items.into_iter().filter(|item|item.kind=="Audio").map(|i|(i.id,i)).collect();
+            batch.rows.extend(slice.iter().filter_map(|i|found.remove(i)).map(|i|(String::new(),i)));
+            start+=slice.len();
+            if !batch.rows.is_empty() {
+                if start<ids.len(){batch.more=Some((req,start));}
+                break;
+            }
+        }
+        return Ok(batch);
+    }
     if start == 0
         && req.query.iter().any(|(name, kinds)| {
             *name == "IncludeItemTypes" && kinds.split(',').any(|k| k == "Audio")
@@ -537,7 +560,16 @@ fn saved_home_is_bounded_and_only_complete_fresh_snapshots_skip_refresh() {
 
 async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
     if let Some(parent) = parent {
-        return load_page(&s, Request::children(s.user, &parent), 0).await;
+        let mut request = Request::children(s.user, &parent);
+        if parent.kind == "Playlist" {
+            request.path = format!("Playlists/{}/Items",parent.id);
+            #[cfg(all(target_family="wasm",feature="static-site"))]
+            if parent.provider_ids.contains_key("BluefinLocalList") {
+                request.path = format!("private-playlist/{}",parent.id);
+            }
+            request.query.retain(|(key,_)| !matches!(*key,"ParentId"|"SortBy"|"SortOrder"));
+        }
+        return load_page(&s, request, 0).await;
     }
     let mut data = Batch::default();
     match view.shelf {
@@ -616,6 +648,33 @@ async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
                 _ => 3,
             });
         }
+        Shelf::Music => {
+            let request=super::music_library::request(s.user,&view.term);
+            let result=load_page(&s,request,0).await;
+            #[cfg(all(target_family="wasm",feature="static-site"))]
+            if let Some(filter)=view.term.strip_prefix("music:Playlists|")
+                && bluefin_universal::mesh::is_mesh(&s.token)
+            {
+                let lists=bluefin_universal::mesh::personal_music_lists(&s.token,None).await;
+                let Ok(raw)=lists else {return result;};
+                let rows:Vec<Value>=serde_json::from_str(&raw).unwrap_or_default();
+                let mut personal:Vec<_>=rows.into_iter().filter_map(|v|{
+                    let name=v["name"].as_str()?.to_owned();
+                    if !name.to_lowercase().contains(&filter.to_lowercase()){return None;}
+                    let id=Uuid::parse_str(v["id"].as_str()?).ok()?;
+                    let mut item=Item{id,name,kind:"Playlist".into(),overview:format!("{} songs · Saved in this browser",v["count"].as_u64()?),..Item::default()};
+                    item.provider_ids.insert("BluefinLocalList".into(),id.to_string());
+                    Some(("In this browser".into(),item))
+                }).collect();
+                if !personal.is_empty() {
+                    let mut page=result.unwrap_or_else(|warning|Batch{warning,..Default::default()});
+                    personal.append(&mut page.rows);
+                    page.rows=personal;
+                    return Ok(page);
+                }
+            }
+            return result;
+        },
         Shelf::Sports => {
             data.rows = catalog::sports_at(&s, view.sports_at)
                 .await?
@@ -746,6 +805,11 @@ pub(super) fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uu
     };
     let subtitle = if item.kind == "Episode" && title != &item.name {
         item.name.clone()
+    } else if item.kind == "Audio" {
+        let details = item.artists.iter().flatten().chain(item.album.iter())
+            .map(|s| s.trim()).filter(|s| !s.is_empty())
+            .collect::<Vec<_>>().join(" · ");
+        if details.is_empty() { "Song".to_owned() } else { details }
     } else {
         match item.kind.as_str() {
             "MusicArtist" => "Artist",
@@ -1188,7 +1252,7 @@ impl Library {
             // windows and DVR actions stay separate from this metadata.
             shelf: if shelf == Shelf::Guide { Shelf::Live } else { shelf },
             sports_at,
-            term: if shelf == Shelf::Search {
+            term: if matches!(shelf, Shelf::Search | Shelf::Music) {
                 term.trim().to_owned()
             } else {
                 String::new()
@@ -1275,7 +1339,7 @@ impl Library {
                     if let Some(first) = first {
                         return mesh_home(session, cold, first).await;
                     }
-                    if lookup.shelf == Shelf::Search && !lookup.term.is_empty() {
+                    if (lookup.shelf == Shelf::Search && !lookup.term.is_empty()) || (lookup.shelf == Shelf::Music && lookup.term.split_once('|').is_some_and(|(_,q)| !q.is_empty())) {
                         #[cfg(not(target_family = "wasm"))]
                         tokio::time::sleep(std::time::Duration::from_millis(240)).await;
                         #[cfg(target_family = "wasm")]
