@@ -682,15 +682,16 @@ export function openRemote(start, hosted, review, mode, label) {
       return false
     }
     if (sending) return applyInput(frame)
-    if (document.hidden) return false
-    if (frame[0] === 1) return receiveScreen(frame[1])
+    if (document.hidden || frame[1] === undefined) return false
+    if (frame[0] === 1) return frame.length === 2 && receiveScreen(frame[1])
+    if (frame.length <= 10) return false
     const timestamp = Number(new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getBigInt64(2))
     if (!Number.isSafeInteger(timestamp)) return false
     if (frame[0] === 2 && decoder && decoder.decodeQueueSize < 8) {
       decoder.decode(new EncodedVideoChunk({type:frame[1] ? 'key' : 'delta', timestamp, data:frame.slice(10)}))
       return true
     }
-    if (frame[0] === 3 && audioOffered && audioDecoder && audioDecoder.decodeQueueSize < 16) {
+    if (frame[0] === 3 && (frame[1] === 1 || frame[1] === 2) && audioOffered && audioDecoder && audioDecoder.decodeQueueSize < 16) {
       if (!audioChannels) {
         audioChannels = frame[1]
         audioDecoder.configure({codec:'opus', numberOfChannels:audioChannels, sampleRate:48000})

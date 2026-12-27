@@ -302,8 +302,14 @@ try {
       await host.close()
     }
     assert(await viewer.evaluate(() => openPanel()))
+    await viewer.evaluate(() => readyLink())
+    // Rust also rejects these before dispatch. The platform boundary must
+    // reject short frames without constructing a player or a decoder.
+    for (const bytes of [[1], [1, 0, 0], [2], [2, 1], [3, 1], [3, 2, 0]]) {
+      assert.equal(await viewer.evaluate(b => eventLink('media', Uint8Array.from(b)), bytes), false)
+      assert.equal(await viewer.locator('#bf-remote video').count(), 0)
+    }
     await viewer.evaluate(() => {
-      readyLink()
       eventLink('signal', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel')
     })
     assert.equal(await viewer.evaluate(() => stopped), 3)
