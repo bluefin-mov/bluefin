@@ -10,11 +10,12 @@ class MusicAssistantPolicyTest {
     private val owner=Account("https://bluefin.test","person-a","bluefin-session-secret","device")
     private fun connection(account:Account=owner)=MusicAssistantConnection(account.scope,"https://music.test","ma-secret-token",JSONObject().put("serverId","ma-server").put("userId","ma-user"))
     @Test fun providerAndRemoteWebViewsHaveSeparateProfilesBeforeNativeAccountStartup() {
-        assertEquals("music-assistant",isolatedBluefinWebProfile("org.bluefin.android.playerqa","org.bluefin.android.playerqa:music-assistant"))
+        assertEquals("music-assistant",isolatedBluefinWebProfile("org.bluefin.android.playerqa","org.bluefin.android.playerqa:musicassistant"))
         assertEquals("remote",isolatedBluefinWebProfile("org.bluefin.android","org.bluefin.android:remote"))
         assertNull(isolatedBluefinWebProfile("org.bluefin.android","org.bluefin.android"))
-        assertNull(isolatedBluefinWebProfile("org.bluefin.android","other.app:music-assistant"))
-        assertNull(isolatedBluefinWebProfile("org.bluefin.android","org.bluefin.android:music-assistant-extra"))
+        assertNull(isolatedBluefinWebProfile("org.bluefin.android","org.bluefin.android:music-assistant"))
+        assertNull(isolatedBluefinWebProfile("org.bluefin.android","other.app:musicassistant"))
+        assertNull(isolatedBluefinWebProfile("org.bluefin.android","org.bluefin.android:musicassistant-extra"))
     }
     @Test fun serverAndManagementRoutesAreHttpsAndOriginBounded() {
         assertEquals("https://music.test",musicAssistantHttps("https://music.test/"))

@@ -102,6 +102,6 @@ internal class MusicAssistantTransfer {
 /** Web profile selection precedes native account initialization in these isolated processes. */
 internal fun isolatedBluefinWebProfile(packageName:String,processName:String):String? = when(processName) {
     "$packageName:remote"->"remote"
-    "$packageName:music-assistant"->"music-assistant"
+    "$packageName:musicassistant"->"music-assistant"
     else->null
 }
