@@ -4705,6 +4705,13 @@ fn capture_layouts() {
                     "{name} has a margin around its TV feature"
                 );
             }
+        } else if name == "music-library-scroll-glass-dark" {
+            // The first pair of album covers scrolls all the way through
+            // the upper edge behind the controls. Only the sides stay clear.
+            assert!(left.into_iter().all(|(x, y)| matches_material(x, y)));
+            for x in [image.width() / 4, image.width() * 3 / 4] {
+                assert!(!matches_material(x, 0), "Music clipped the album at x={x}");
+            }
         } else if shelf == Shelf::Home && width < 580. && !tv {
             // The phone feature begins just below the floating controls.
             // Check both edges of the artwork and the clear margin above it.
