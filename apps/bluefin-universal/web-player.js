@@ -69,6 +69,11 @@ function feedback(kind, text = '') {
     if (label) label.textContent = text;
   }
 }
+// The decoder can be empty before the library acknowledges the stop.
+// Wake the current UI to read its own service snapshot after that boundary.
+export function playbackChanged() {
+  media()?.dispatchEvent(new Event('bluefin-playback-state'));
+}
 export function mediaRevision() { return revision; }
 export function preparationFailed(mine) {
   if (mine === revision && !media()?.__bluefinOutputOwner)
@@ -191,10 +196,10 @@ export function startMedia(base,authorization,serialized,fixture,meshHandle) {
       // them in the page on Safari too when MSE or Managed Media Source is
       // available. Retain native HLS if the browser can't attach hls.js.
       const nativeHls = plan.hls && video.canPlayType('application/vnd.apple.mpegurl');
-      const pairedVod = plan.hls && meshHandle && !plan.live && (
+      const pairedHls = plan.hls && meshHandle && (
         globalThis.bluefinCanLoadHls?.() ||
         globalThis.ManagedMediaSource?.isTypeSupported?.('video/mp4; codecs="avc1.42E01E,mp4a.40.2"'));
-      let useHls = plan.hls && (!nativeHls || pairedVod || globalThis.bluefinUseHls?.(video));
+      let useHls = plan.hls && (!nativeHls || pairedHls || globalThis.bluefinUseHls?.(video));
       if (useHls && !globalThis.Hls && globalThis.bluefinLoadHls) {
         try { await globalThis.bluefinLoadHls(); }
         catch (error) { if (!nativeHls) throw error; }

@@ -6,6 +6,7 @@
 // node tests/static-mesh-handoff.mjs <static-site build directory>
 // BLUEFIN_TEST_LIBRARY_PLAYBACK=1 tests the real Home Play action after
 // reconnect. A successful range read alone doesn't exercise PlaybackInfo.
+// Add BLUEFIN_TEST_ROOM_END=1 to exercise decoder retirement and Replay in the Den.
 // BLUEFIN_LIVE_RELEASE=1 runs the same synthetic test on the verified public
 // release. Only the built-in fixture and freshly generated identities are used.
 import assert from 'node:assert/strict'
@@ -32,6 +33,7 @@ reader.prepareZXingModule({ overrides: {
 } })
 
 const env = process.env
+const roomEnd = env.BLUEFIN_TEST_ROOM_END === '1'
 const automaticStorage = env.BLUEFIN_TEST_AUTOMATIC_STORAGE === '1'
 const bridge = automaticStorage || env.BLUEFIN_TEST_AUTO_NETWORK === '1'
 // With BLUEFIN_TEST_AUTO_NETWORK=1, exercise the passkey owner's actual
@@ -225,7 +227,7 @@ async function startBrowser() {
     routing.push(await serveLocalWorker())
   }
   browser = await chromium.launch({ args: [
-    '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--enable-webgl',
+    '--enable-unsafe-swiftshader', '--use-gl=angle', roomEnd ? '--use-angle=vulkan' : '--use-angle=swiftshader', '--enable-webgl',
     '--ignore-gpu-blocklist', '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--disable-vulkan-surface',
     ...routing,
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'
@@ -768,6 +770,7 @@ try {
     viewer.on('response', res => {
       if (new URL(res.url()).pathname.startsWith('/bluefin-media/')) responses.push(res.status())
     })
+    if (roomEnd) await viewer.evaluate(() => bluefinPreferences.setItem('bluefin.gpui.rooms','on'))
     // In this 390 x 844 fixture the only library title is the Home hero.
     await viewer.touchscreen.tap(95, 340)
     await viewer.waitForFunction(() => {
@@ -779,6 +782,37 @@ try {
       const video = document.querySelector('#media')
       return video && !video.paused && video.currentTime > t + 4 && video.getVideoPlaybackQuality().totalVideoFrames > 1
     }, start, {timeout:12000})
+    if (roomEnd) {
+      stage = 'Retire and replay a connected movie without replacing the seated Den'
+      const room = viewer.locator('#bf-room[data-ready]')
+      await room.waitFor({timeout:45000})
+      await room.locator('[data-key=room-0]').evaluate(button => button.click())
+      await viewer.waitForSelector('#bf-room[data-interior="0"]', {timeout:45000})
+      await wait(2000)
+      const original = await room.elementHandle()
+      await viewer.evaluate(() => {
+        const media = document.querySelector('#media')
+        window.roomEvents = []
+        for (const ev of ['error', 'ended', 'emptied', 'playing', 'seeking', 'seeked']) {
+          media.addEventListener(ev, () => roomEvents.push([ev,media.error?.code, media.currentTime]))
+        }
+        media.currentTime = media.duration - 2
+      })
+      const replay = room.locator('[data-action="guide:replay"]')
+      await replay.waitFor({timeout:30000})
+      assert(await original.evaluate(r => r === document.querySelector('#bf-room[data-retired][data-interior="0"]')))
+      assert(await viewer.evaluate(() => document.querySelector('#media').readyState === 0))
+      assert.equal(await replay.textContent(), 'Replay', JSON.stringify(await viewer.evaluate(() => roomEvents)))
+      await wait(600)
+      if (await room.getAttribute('data-idle') !== null) await viewer.touchscreen.tap(190,239)
+      await replay.tap({timeout:8000})
+      await viewer.waitForFunction(() => {
+        const v = document.querySelector('#media')
+        return !v.paused && v.videoWidth && v.currentTime > 0 && v.currentTime < 8
+      }, null, {timeout:30000})
+      assert(await original.evaluate(r => r === document.querySelector('#bf-room[data-interior="0"]:not([data-retired])')))
+      console.log('The seated Den survived a real end, source release and Replay')
+    }
     assert(responses.some(code => code === 200 || code === 206))
     if (ownerPlayback) {
       assert(db.prepare("SELECT count(*) n FROM FerrofinPlaybackSessions WHERE Container='mkv' AND TargetContainer='ts'").get().n > 0)

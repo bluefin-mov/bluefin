@@ -183,9 +183,9 @@ self.addEventListener('message', event => {
       const session = {clientId:id, meshHandle:mesh ? message.meshHandle : null, origin:base.origin, prefix:plan.prefix, auth:message.authorization, resources:new Map(), active:new Map(), next:0, generation, route:`${scope}${generation}`};
       const route = resource(session, plan.url, base);
       session.root=route;
-      // Keep continuous radio/live audio pulls low latency. Only finite
-      // library video responses use page-to-worker coalescing.
-      session.batchMedia = !plan.live && plan.prefix.toLowerCase().includes('/videos/');
+      // Available video frames are coalesced without waiting for more data,
+      // including live TV. Audio retains its existing low-latency path.
+      session.batchMedia = plan.prefix.toLowerCase().includes('/videos/');
       const ticks = plan.item?.RunTimeTicks;
       if (mesh && plan.hls && !plan.live && plan.prefix.toLowerCase().includes('/videos/') &&
           Number.isSafeInteger(ticks) && ticks > 0) session.vodTicks = ticks;
@@ -242,8 +242,8 @@ async function meshFetch(session, upstream, method, range, signal) {
         // Older pages and peer streams keep the existing frame limit.
         // Only the pinned page's mesh bridge can negotiate larger batches.
         if(message.transferChunkLimit!==undefined){
-          if(!session.meshHandle||message.transferChunkLimit!==65536){fail();return;}
-          chunkLimit=65536;
+          if(!session.meshHandle||![65536,262144].includes(message.transferChunkLimit)){fail();return;}
+          chunkLimit=message.transferChunkLimit;
         }
         head=true;
         if(method==='HEAD'||[204,205,304].includes(message.status)) {
@@ -274,7 +274,7 @@ async function meshFetch(session, upstream, method, range, signal) {
     };
     const request=session.peerHandle
       ? {op:'bluefin-peer-read',handle:session.peerHandle,method,range:range||''}
-      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||'',...(session.batchMedia?{transferChunkLimit:65536}:{})};
+      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||'',...(session.batchMedia?{transferChunkLimit:262144}:{})};
     client.postMessage(request,[channel.port2]);
   });
 }

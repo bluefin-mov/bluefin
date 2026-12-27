@@ -350,3 +350,47 @@ test('a paired initial seek has a deadline even with trickling bytes, but pause 
   assert.deepEqual(s.actions,[3]);
   await s.binding.stopMedia(next);
 });
+
+// Safari's media subsystem can request native HLS outside the controlled
+// document. A paired live stream needs the same page-owned requests as VOD.
+test('paired live HLS keeps segment requests in the page and recovers at the live edge',async()=>{
+  const s=setup(),events={},actions=[],settings=[];
+  s.context.ManagedMediaSource={isTypeSupported:()=>true};
+  s.video.disableRemotePlayback=false;
+  s.context.Hls=class {
+    static isSupported(){return true;}
+    static Events={FRAG_CHANGED:'changed',ERROR:'error'};
+    levels=[{}];
+    constructor(config){settings.push(config);}
+    on(name,listener){events[name]=listener;}
+    loadSource(){} destroy(){}
+    attachMedia(video){actions.push('attach');video.disableRemotePlayback=true;}
+    startLoad(position){actions.push(position);}
+  };
+  const owner=await s.binding.startMedia('https://server.example/','',
+    JSON.stringify({hls:true,live:true,selection:{position:400},offset:0}),false,
+    'bluefin-mesh-v1:'+'a'.repeat(64));
+  assert.deepEqual(actions,['attach']);
+  assert.equal(settings[0].startPosition,-1);
+  assert.equal(settings[0].startLevel,undefined);
+  s.video.currentTime=450;
+  events.error(null,{type:'networkError',fatal:true,response:{code:503}});
+  assert.deepEqual(actions,['attach',-1]);
+  assert.equal(JSON.parse(s.binding.sampleMedia(owner)).failed,false);
+  await s.binding.stopMedia(owner);
+  assert.equal(s.video.disableRemotePlayback,false);
+  events.error(null,{type:'networkError',fatal:true,response:{code:503}});
+  assert.deepEqual(actions,['attach',-1]);
+});
+
+test('paired live HLS retains native playback on devices without MSE support',async()=>{
+  const s=setup();
+  s.context.ManagedMediaSource={isTypeSupported:()=>true};
+  s.context.bluefinLoadHls=async()=>{s.context.Hls={isSupported:()=>false};};
+  const owner=await s.binding.startMedia('https://server.example/','',
+    JSON.stringify({hls:true,live:true,selection:{position:0},offset:0}),false,
+    'bluefin-mesh-v1:'+'a'.repeat(64));
+  assert.match(s.video.src,/^\/media\//);
+  assert.equal(s.plays.length,1);
+  await s.binding.stopMedia(owner);
+});

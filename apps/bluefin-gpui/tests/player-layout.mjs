@@ -44,48 +44,62 @@ try {
       q('.deck').append(actions)
       return logo.decode()
     })
-    for (const [width,height] of viewports) {
-      await page.setViewportSize({width,height})
-      const context = `${engine} ${id} ${width}×${height}`
-      const result = await page.evaluate(() => {
-        const q = selector => document.querySelector(selector)
-        const bounds = selector => q(selector).getBoundingClientRect().toJSON()
-        const boxes = [...document.querySelectorAll('.bar button,.seek input,.title-logo,.media-subtitle,.ends-at')]
-          .map(b => {
-            const r = b.getBoundingClientRect()
-            const top = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2)
-            return {label:b.ariaLabel || b.textContent.trim() || b.className, r:r.toJSON(),
-              hit:!b.matches('button,input') || b.contains(top)}
-          }).filter(b => b.r.width && b.r.height)
-        return {boxes, background:getComputedStyle(q('.deck')).backgroundColor,
-          seek:bounds('.seek'), identity:bounds('.player-identity'), transport:bounds('.transport'),
-          toolbar:bounds('.toolbar'), tools:bounds('.playback-tools'), center:!!document.elementFromPoint(innerWidth/2, innerHeight/2)?.closest('.deck')}
-      })
-      if (process.env.BLUEFIN_LAYOUT_OUTPUT) {
-        await page.screenshot({path:`${process.env.BLUEFIN_LAYOUT_OUTPUT}/${engine}-${id}-${width}.png`})
-      }
-      const {boxes, seek, identity, transport, toolbar, tools} = result
-      assert.equal(result.background, 'rgba(0, 0, 0, 0)', context + ' unexpected outer card')
-      assert(!result.center, context + ' controls intercepted a picture tap')
-      assert(boxes.some(b => b.label === 'Pause' || b.label === 'Play'), context + ' no transport')
-      assert.equal(boxes.filter(b => b.label === 'Next episode').length, 1)
-      assert.equal(boxes.filter(b => b.label === 'Skip intro').length, 1)
-      for (const [index,{label,r,hit}] of boxes.entries()) {
-        assert(r.left >= -0.1 && r.right <= width + 0.1 && r.top >= 0 && r.bottom <= height, context + ' outside ' + label)
-        assert(hit, context + ' unreachable ' + label)
-        for (const other of boxes.slice(index+1)) {
-          const s = other.r
-          const overlap = Math.min(s.right,r.right) - Math.max(s.left,r.left) > 1 && Math.min(s.bottom,r.bottom) - Math.max(s.top,r.top) > 1
-          assert(!overlap, context + ' overlap ' + label + ' / ' + other.label)
+    for (const retired of [false, true]) {
+      if (retired) await page.evaluate(id => {
+        document.getElementById(id).setAttribute('data-retired','')
+        document.querySelector('.guide-actions').innerHTML =
+          '<button data-action="guide:replay">Replay</button><button data-action="guide:next">Next episode</button>'
+        for (const key of ['audio','subtitles']) document.querySelector('[data-guide='+key+']').hidden = true
+      }, id)
+      await checkLayout(retired)
+    }
+    async function checkLayout(retired) {
+      for (const [width,height] of viewports) {
+        await page.setViewportSize({width,height})
+        const context = `${engine} ${id} ${retired ? "finished" : "playing"} ${width}×${height}`
+        const result = await page.evaluate(() => {
+          const q = selector => document.querySelector(selector)
+          const bounds = selector => q(selector).getBoundingClientRect().toJSON()
+          const boxes = [...document.querySelectorAll('.bar button,.seek input,.title-logo,.media-subtitle,.ends-at')]
+            .map(b => {
+              const r = b.getBoundingClientRect()
+              const top = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2)
+              return {label:b.ariaLabel || b.textContent.trim() || b.className, r:r.toJSON(),
+                hit:!b.matches('button,input') || b.contains(top)}
+            }).filter(b => b.r.width && b.r.height)
+          return {boxes, background:getComputedStyle(q('.deck')).backgroundColor,
+            seek:bounds('.seek'), identity:bounds('.player-identity'), transport:bounds('.transport'),
+            toolbar:bounds('.toolbar'), tools:bounds('.playback-tools'), center:!!document.elementFromPoint(innerWidth/2, innerHeight/2)?.closest('.deck')}
+        })
+        if (process.env.BLUEFIN_LAYOUT_OUTPUT && !retired) {
+          await page.screenshot({path:`${process.env.BLUEFIN_LAYOUT_OUTPUT}/${engine}-${id}-${width}.png`})
         }
+        const {boxes, seek, identity, transport, toolbar, tools} = result
+        assert.equal(result.background, 'rgba(0, 0, 0, 0)', context + ' unexpected outer card')
+        assert(!result.center, context + ' controls intercepted a picture tap')
+        assert.equal(boxes.some(b => b.label === 'Pause' || b.label === 'Play'), !retired, context)
+        assert.equal(boxes.filter(b => b.label === 'Replay').length, retired ? 1 : 0, context)
+        assert.equal(boxes.filter(b => b.label === 'Next episode').length, 1)
+        assert.equal(boxes.filter(b => b.label === 'Skip intro').length, retired ? 0 : 1)
+        for (const [index,{label,r,hit}] of boxes.entries()) {
+          assert(r.left >= -0.1 && r.right <= width + 0.1 && r.top >= 0 && r.bottom <= height, context + ' outside ' + label)
+          assert(hit, context + ' unreachable ' + label)
+          for (const other of boxes.slice(index+1)) {
+            const s = other.r
+            const overlap = Math.min(s.right,r.right) - Math.max(s.left,r.left) > 1 && Math.min(s.bottom,r.bottom) - Math.max(s.top,r.top) > 1
+            assert(!overlap, context + ' overlap ' + label + ' / ' + other.label)
+          }
+        }
+        if (retired) {
+          assert.equal(seek.height + transport.height, 0, context)
+        } else if (width < height) {
+          assert(identity.top > height * .54 && identity.bottom <= seek.y && seek.bottom <= transport.y && transport.bottom <= tools.y, context + ' portrait order')
+        } else if (width >= 611) {
+          assert(seek.x > transport.right && seek.right >= width - 20 - Math.max(0,(width-1280)/2), context + ' seek alignment')
+        }
+        assert(toolbar.top < height * .25, context + ' toolbar covers picture')
+        console.log(context, boxes.length, 'visible items')
       }
-      if (width < height) {
-        assert(identity.top > height * .54 && identity.bottom <= seek.y && seek.bottom <= transport.y && transport.bottom <= tools.y, context + ' portrait order')
-      } else if (width >= 611) {
-        assert(seek.x > transport.right && seek.right >= width - 20 - Math.max(0,(width-1280)/2), context + ' seek alignment')
-      }
-      assert(toolbar.top < height * .25, context + ' toolbar covers picture')
-      console.log(context, boxes.length, 'visible items')
     }
     await page.close()
   }

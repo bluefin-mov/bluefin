@@ -688,7 +688,7 @@ impl Bluefin {
         self.video_element().is_some_and(|v| {
             !host::direct(&v)
                 && v.get_attribute("data-native-player").as_deref() != Some("inline")
-                && !host::playback_failed(&v)
+                && (v.id() == "media" || !host::playback_failed(&v))
         })
     }
     #[cfg(target_family = "wasm")]

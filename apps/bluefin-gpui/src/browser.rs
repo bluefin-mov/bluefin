@@ -279,6 +279,7 @@ struct Checkpoint {
 impl Checkpoint {
     const EVENTS: &'static [&'static str] = &[
         "bluefin-tracks",
+        "bluefin-playback-state",
         "loadedmetadata",
         "resize",
         "waiting",
@@ -462,6 +463,7 @@ impl Checkpoint {
                     || matches!(
                         kind.as_str(),
                         "pause"
+                            | "bluefin-playback-state"
                             | "loadedmetadata"
                             | "resize"
                             | "waiting"

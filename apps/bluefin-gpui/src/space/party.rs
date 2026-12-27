@@ -127,7 +127,8 @@ impl Party {
                 "Checking the room and media…"
             },
         );
-        let media = s.media.clone();
+        let media = format!("{}|{}|{}", s.screen, s.media_title.borrow(),
+            if s.video.duration().is_finite() { s.video.duration().round() as i64 } else { 0 });
         spawn_local(async move {
             let open = watch::open(code.as_deref(), &media);
             let Ok(result) = Abortable::new(open, cancel).await else {

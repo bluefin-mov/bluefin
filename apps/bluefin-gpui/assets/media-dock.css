@@ -349,3 +349,14 @@ body:not([data-player-docked]):has(#bf-tv[data-flat]:not([hidden])) > video[data
    background:#111825!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;
  }
 }
+
+/* After source retirement only the guide owns playback actions. Keep them
+   inside the same glass dock and leave the room and camera untouched. */
+:is(#bf-tv,#bf-room)[data-retired] .deck :is(.seek,.transport,.ends-at,.live-badge,
+    [data-action=tracks],[data-key=tracks],[data-action=speed],[data-key=speed]) {display:none!important}
+:is(#bf-tv,#bf-room)[data-retired] .deck .guide-actions {justify-content:flex-end;flex-wrap:wrap}
+:is(#bf-tv,#bf-room)[data-retired] .guide-actions button:last-child {background:var(--bf-player-selection);color:white}
+@media (max-width:640px) and (orientation:portrait) {
+  :is(#bf-tv,#bf-room[data-tv])[data-retired] .deck .guide-actions {grid-area:auto / 1 / auto / -1;justify-self:center}
+  :is(#bf-tv,#bf-room[data-tv])[data-retired] .deck .player-identity {grid-column:1/-1}
+}

@@ -1295,6 +1295,7 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
             .owner_document()
             .and_then(|d| d.get_element_by_id("bf-room"))
             .and_then(|r| r.dyn_into::<HtmlElement>().ok())
+            .or_else(|| panel(video))
     };
     let Some(root) = root else { return false };
     let Some(doc) = root.owner_document() else {
@@ -1391,11 +1392,16 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
             let _ = parent.append_child(&button);
         }
     };
-    if let Some(skip) = model["skip"].as_str() {
+    let retired = model["retired"] == true;
+    flag(&root, "data-retired", retired);
+    if retired {
+        add(&actions, if model["completed"] == true { "Replay" } else { "Retry" }, "replay");
+        if model["next"] == true {
+            add(&actions, "Next episode", "next");
+        }
+    } else if let Some(skip) = model["skip"].as_str() {
         add(&actions, skip, "skip");
     }
-    // The dedicated next-episode transport button is always available
-    // when a successor exists. Reserve floating actions for timed skips.
 
     let _ = deck.append_child(&actions);
     if let Some(old) = root.query_selector("#bf-guide").ok().flatten() {
@@ -1437,6 +1443,9 @@ pub(crate) fn guide(video: &HtmlVideoElement, model: &serde_json::Value) -> bool
         if let Ok(event) = web_sys::Event::new("reveal") {
             let _ = root.dispatch_event(&event);
         }
+    }
+    if retired && let Ok(event) = web_sys::Event::new("reveal") {
+        let _ = root.dispatch_event(&event);
     }
     // The room samples the scene under the dock. Its geometry changes
     // after the asynchronous guide update, after the original click.

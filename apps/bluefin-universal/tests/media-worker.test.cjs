@@ -152,7 +152,8 @@ function pairedPage(s,handler,legacyWorker=false) {
  let replies=0;
  s.scope.clients.get=async id=>({id,url:'https://client.example/',postMessage(data,ports){
   ports[0].addEventListener('message',event=>{if(event.data.op==='pull')replies++;});
-  if(legacyWorker)delete data.transferChunkLimit;
+  if(legacyWorker===true)delete data.transferChunkLimit;
+  else if(legacyWorker===65536)data.transferChunkLimit=65536;
   receive({data,source:worker,ports});
  }});
  return {page,pulls:()=>replies};
@@ -172,12 +173,12 @@ test('paired page batches wire frames without delaying the first frame or changi
  assert(source.state().reads<=33,'Read-ahead plus the consumed first frame stays bounded');
  const chunks=[first.value];for(;;){const r=await reader.read();if(r.done)break;chunks.push(r.value);}
  assert.equal(chunks.reduce((n,c)=>n+c.length,0),lengths.reduce((n,v)=>n+v,0));
- assert.deepEqual(chunks.map(c=>c.length),[8192,65536,65536,65536,65536,319]);
+ assert.deepEqual(chunks.map(c=>c.length),[8192,262144,319]);
  const all=Buffer.concat(chunks.map(c=>Buffer.from(c)));
  let offset=0;for(let i=0;i<lengths.length;i++){
    assert(all.subarray(offset,offset+lengths[i]).every(x=>x===(i+1)%251));offset+=lengths[i];
  }
- assert.equal(page.pulls(),7,'34 wire frames need seven page round trips including EOF');
+ assert.equal(page.pulls(),4,'34 wire frames need four page round trips including EOF');
  assert.equal(source.state().free,1);
  await s.message('a',{op:'clear'});
 });
@@ -203,13 +204,13 @@ test('a paired frame exceeding the authenticated wire limit is still refused',as
  await s.message('a',{op:'clear'});
 });
 
-for(const mode of ['old-worker','live','audio'])test(mode+' keeps one wire frame per pull',async()=>{
+for(const mode of ['old-worker','audio'])test(mode+' keeps one wire frame per pull',async()=>{
  const s=setup(),source=frames([8192,8192,99]);
  const bridge=pairedPage(s,async()=>source,mode==='old-worker');
  const ack=await s.message('a',{op:'start',base:'https://server.example/root/',authorization:'',
   meshHandle:'bluefin-mesh-v1:'+'a'.repeat(64),plan:mode==='audio'?{
     prefix:'/root/Audio/abc/',url:'https://server.example/root/Audio/abc/stream.mp3'
-  }:{...plan,live:mode==='live'}});
+  }:plan});
  const response=await s.get('a',ack.route),reader=response.body.getReader(),chunks=[];
  for(;;){const {done,value}=await reader.read();if(done)break;chunks.push(value.length);}
  assert.deepEqual(chunks,[8192,8192,99]);assert.equal(bridge.pulls(),4);
@@ -219,7 +220,7 @@ for(const mode of ['old-worker','live','audio'])test(mode+' keeps one wire frame
 test('new worker still accepts an older paired page without batch negotiation',async()=>{
  const s=setup();let pulled=0;
  s.scope.clients.get=async id=>({id,url:'https://client.example/',postMessage(message,[port]){
-   assert.equal(message.transferChunkLimit,65536);
+   assert.equal(message.transferChunkLimit,262144);
    port.onmessage=event=>{
      if(event.data.op==='cancel'){port.close();return;}
      if(pulled++===0)port.postMessage({type:'chunk',bytes:new Uint8Array([1,2,3])});
@@ -232,13 +233,13 @@ test('new worker still accepts an older paired page without batch negotiation',a
  await s.message('a',{op:'clear'});
 });
 
-test('paired video delivers available bytes while later wire frames are stalled',async()=>{
+for(const live of [false,true])test((live?'live':'library')+' video delivers available bytes while later wire frames are stalled',async()=>{
  const s=setup();let unblock,reads=0,freed=0,canceled=0;
  const source={head:()=>JSON.stringify({status:200,headers:[['Content-Type','video/mp4']]}),
   next:async()=>++reads<=2?new Uint8Array(8192).fill(reads):new Promise(resolve=>{unblock=resolve;}),
   cancel:()=>{canceled++;unblock?.(null);},free:()=>{freed++;}};
  pairedPage(s,async()=>source);
- const ack=await pairedStart(s),response=await s.get('a',ack.route),reader=response.body.getReader();
+ const ack=await s.message('a',{op:'start',base:'https://server.example/root/',authorization:'',meshHandle:'bluefin-mesh-v1:'+'a'.repeat(64),plan:{...plan,live}}),response=await s.get('a',ack.route),reader=response.body.getReader();
  let deadline;
  try {
    assert.equal((await reader.read()).value[0],1);
@@ -265,9 +266,9 @@ test('paired video read-ahead stops at 256 KiB until the decoder consumes bytes'
    const first=await reader.read();assert.equal(first.value.length,8192);
    await new Promise(resolve=>setTimeout(resolve,5));
    assert.equal(source.state().reads,33,'Read-ahead replenishes only consumed bytes');
-   const second=await reader.read();assert.equal(second.value.length,65536);
+   const second=await reader.read();assert.equal(second.value.length,262144);
    await new Promise(resolve=>setTimeout(resolve,5));
-   assert.equal(source.state().reads,41,'One decoder pull can transfer eight buffered frames');
+   assert.equal(source.state().reads,65,'One decoder pull can transfer 32 buffered frames');
  } finally {
    await reader.cancel();await new Promise(resolve=>setTimeout(resolve,5));
    await s.message('a',{op:'clear'});
@@ -280,5 +281,25 @@ test('paired HEAD requests do not read or buffer a response body',async()=>{
  const ack=await pairedStart(s),response=await s.get('a',ack.route,{method:'HEAD'});
  assert.equal(response.status,200);assert.equal(response.body,null);
  await new Promise(resolve=>setTimeout(resolve,5));assert.equal(source.state().reads,0);
+ assert.equal(source.state().free,1);await s.message('a',{op:'clear'});
+});
+
+for(const live of [false,true])test((live?'live':'library')+' video batches a buffered segment with bounded page round trips',async()=>{
+ const s=setup(),source=frames(Array(128).fill(8192));
+ const bridge=pairedPage(s,async()=>source);
+ const ack=await s.message('a',{op:'start',base:'https://server.example/root/',authorization:'',meshHandle:'bluefin-mesh-v1:'+'a'.repeat(64),plan:{...plan,live}});
+ const response=await s.get('a',ack.route);
+ const bytes=new Uint8Array(await response.arrayBuffer());
+ assert.equal(bytes.length,1048576);
+ for(let i=0;i<128;i++)assert(bytes.subarray(i*8192,(i+1)*8192).every(x=>x===(i+1)%251));
+ assert.equal(bridge.pulls(),6,'First frame, four buffered batches and EOF');
+ assert.equal(source.state().free,1);await s.message('a',{op:'clear'});
+});
+test('updated page honors the previous worker 64 KiB batch limit',async()=>{
+ const s=setup(),source=frames(Array(33).fill(8192));
+ pairedPage(s,async()=>source,65536);
+ const ack=await pairedStart(s),response=await s.get('a',ack.route),reader=response.body.getReader(),sizes=[];
+ for(;;){const {done,value}=await reader.read();if(done)break;sizes.push(value.length);}
+ assert.deepEqual(sizes,[8192,65536,65536,65536,65536]);
  assert.equal(source.state().free,1);await s.message('a',{op:'clear'});
 });

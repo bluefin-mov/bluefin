@@ -176,6 +176,8 @@ pub(super) struct Guide {
     web_action: Option<String>,
     #[cfg(target_family = "wasm")]
     menu: browser_menu::Menu,
+    #[cfg(target_family = "wasm")]
+    selection: bluefin_universal::playback::Selection,
     activity: Option<f64>,
     deadline: Option<f64>,
     owner: Weak<Mutex<Status>>,
@@ -435,6 +437,17 @@ impl Bluefin {
                 self.video_guide.manual = !self.video_guide.manual;
                 self.changed(cx);
             }
+            "replay" => {
+                let Some(instance::Player::Library(service, _)) = &self.player else { return };
+                let status = service.snapshot();
+                let Some(item) = self.video_guide.item.clone() else { return };
+                if status.plan.is_some() || status.busy || status.finished { return }
+                let mut selection = self.video_guide.selection;
+                selection.position = if status.natural_completion { 0. } else { status.position };
+                selection.start_paused = false;
+                service.send(Command::Play(Box::new(item), selection, None));
+                self.open_panel(Panel::Closed, None, 0, cx);
+            }
             "next" => {
                 if let Some(next) = self.video_guide.next.clone() {
                     self.choose_episode(next, w, cx);
@@ -505,15 +518,18 @@ impl Bluefin {
         };
         let mut rows = Vec::<[String; 2]>::new();
         let row = |label: &str, action: &str| [label.to_owned(), action.to_owned()];
-        let Some(plan)=state.plan.as_ref() else {return false};
-        let tracks=!plan.live && !matches!(plan.method.as_str(),"LocalPlayback"|"ReadOnly") && plan.tracks.iter().any(|t|matches!(t.kind.as_str(),"Audio"|"Subtitle"));
+        // Decoder retirement releases its lease, not the title or its guide.
+        let plan = state.plan.as_ref().filter(|p| p.item.id == item.id && !state.busy);
+        let live = plan.map_or_else(|| self.playing.as_ref().is_some_and(|t| t.shelf == Shelf::Live), |p| p.live);
+        let tracks = plan.filter(|p| !live && !matches!(p.method.as_str(), "LocalPlayback" | "ReadOnly")
+            && p.tracks.iter().any(|t| matches!(t.kind.as_str(), "Audio" | "Subtitle")));
         if let Some(menu)=guide.menu.submenu {
             rows.push(row("Back","more"));
             if menu=="Quality" {
                 let levels=browser_menu::playerLevels(&video,-2).ok()
                     .and_then(|s|serde_json::from_str::<Vec<[String;2]>>(&s).ok()).unwrap_or_default();
                 if levels.len()>2 { rows.extend(levels); } else {rows.push(row("One quality available",""));}
-            } else if tracks {
+            } else if let Some(plan) = tracks {
                 let selected=if menu=="Audio" {plan.selection.audio.or_else(||plan.tracks.iter().find(|t|t.kind==menu&&t.is_default==Some(true)).map(|t|t.index))}
                     else {plan.selection.subtitle};
                 if menu=="Subtitle" {rows.push(row(if selected.unwrap_or(-1)==-1 {"✓ Off"} else {"Off"},"track:Subtitle:-1"))}
@@ -533,9 +549,11 @@ impl Bluefin {
                     if item.series_id.is_some() {
                         rows.push(row("Episodes and seasons", "seasons"));
                     }
-                    if !plan.live { rows.push(row("Cast & Crew", "cast")); }
-                    rows.push(row("Quality", "quality"));
-                    rows.push(row("Playback Information", "information"));
+                    if !live { rows.push(row("Cast & Crew", "cast")); }
+                    if plan.is_some() {
+                        rows.push(row("Quality", "quality"));
+                        rows.push(row("Playback Information", "information"));
+                    }
                     if item.kind == "Episode" {
                         rows.push(row(
                             if guide.manual {
@@ -633,10 +651,12 @@ impl Bluefin {
                 "subtitle": if item.series_name.is_some(){Some(&item.name)}else{item.channel_name.as_ref()},
                 "logoSrc": guide.menu.logo.as_ref().map(|v|&v.0),
                 "open":guide.panel != Panel::Closed || guide.menu.submenu.is_some(),
-                "tracks":tracks, "live":plan.live, "canFavorite":true,
+                "tracks":tracks.is_some(), "live":live, "canFavorite":true,
+                "retired":plan.is_none() && !state.busy,
+                "completed":state.natural_completion,
                 "favorite":item.user_data.as_ref().is_some_and(|d|d.is_favorite),
                 "favoriteError":guide.menu.failed,
-                "skip":active(&guide.markers,state.position,state.duration).map(|s|s.label),
+                "skip":plan.and_then(|_| active(&guide.markers,state.position,state.duration)).map(|s|s.label),
                 "next":guide.next.is_some(), "rows":rows
             }),
         )
@@ -677,9 +697,33 @@ impl Bluefin {
         }) {
             return;
         }
-        owner.objects.insert(item.id, item);
-        self.stop(w);
-        self.activate(tile, cx);
+        owner.objects.insert(item.id, item.clone());
+        #[cfg(target_family = "wasm")]
+        {
+            // Keep the decoder element, camera, light settings and fullscreen
+            // owner. The service retires the old stream before starting this one.
+            let Some(instance::Player::Library(service, session)) = &self.player else { return };
+            let mut selection = bluefin_universal::playback::Selection::default();
+            selection.position = item.user_data.as_ref().map_or(0., |d| d.playback_position_ticks as f64 / 1e7);
+            if let Some(gallery) = &self.room.gallery {
+                gallery.change_episode(&tile);
+            }
+            #[cfg(feature = "static-site")]
+            if let Some(v) = self.video_element() {
+                host::playing(&v, &tile.title, &tile.subtitle, false);
+            }
+            self.video_guide.clear(w);
+            self.video_guide.owner = Arc::downgrade(&service.status);
+            self.video_guide.start(item.clone(), session, cx);
+            self.video_guide.selection = selection;
+            self.playing = Some(tile);
+            service.send(Command::Play(Box::new(item), selection, None));
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.stop(w);
+            self.activate(tile, cx);
+        }
         self.changed(cx);
     }
     fn open_panel(
@@ -809,6 +853,12 @@ impl Bluefin {
             && (plan.live || matches!(plan.item.kind.as_str(), "Movie" | "Episode" | "MusicVideo" | "Video"))
         {
             self.video_guide.start(plan.item.clone(), session, cx);
+        }
+        #[cfg(target_family = "wasm")]
+        if let Some(plan) = &status.plan
+            && self.video_guide.item.as_ref().is_some_and(|item| item.id == plan.item.id)
+        {
+            self.video_guide.selection = plan.selection;
         }
         self.video_guide.poll();
         #[cfg(target_family="wasm")]

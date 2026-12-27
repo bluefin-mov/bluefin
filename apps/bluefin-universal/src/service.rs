@@ -137,7 +137,14 @@ impl Service {
                 }
             }
             #[cfg(target_arch = "wasm32")]
-            web::interrupt_media();
+            {
+                if matches!(&command, Command::Play(..)) {
+                    let mut status = self.status.lock().unwrap();
+                    status.natural_completion = false;
+                    status.busy = true;
+                }
+                web::interrupt_media();
+            }
         }
         let _ = self.tx.send(command);
     }
@@ -722,6 +729,8 @@ async fn run(
                 }
             }
             state.lock().unwrap().busy = false;
+            #[cfg(target_arch = "wasm32")]
+            web::playback_changed();
         }
         if let Some(a) = &mut active {
             let sample = a.backend.sample();
@@ -798,6 +807,8 @@ async fn run(
                         }
                     });
                 }
+                #[cfg(target_arch = "wasm32")]
+                web::playback_changed();
                 if acknowledged && let Some((q, n)) = next {
                     let item = Item {
                         id: q.state.item_ids[n],
@@ -846,6 +857,8 @@ mod web {
     use wasm_bindgen::prelude::*;
     #[wasm_bindgen(module = "/web-player.js")]
     extern "C" {
+        #[wasm_bindgen(js_name=playbackChanged)]
+        pub fn playback_changed();
         #[wasm_bindgen(js_name=mediaRevision)]
         pub fn media_revision() -> u32;
         #[wasm_bindgen(js_name=preparationFailed)]

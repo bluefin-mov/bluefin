@@ -474,12 +474,13 @@ navigator.serviceWorker?.addEventListener('message', async event => {
   const meter=document.querySelector?.('#media')?.__bluefinTransfer;
   const measured=meter && typeof message.generation==='string' && meter.generation===message.generation;
   if (measured) meter.measured=true;
-  const batched=message.transferChunkLimit===65536;
+  const chunkLimit=[65536,262144].includes(message.transferChunkLimit)?message.transferChunkLimit:8192;
+  const batched=chunkLimit>8192;
   let stream,reading=false,closed=false,idle,first=true,ended=false;
   // A decoder pull crosses two browser contexts. Keep a bounded window of
   // authenticated video frames ready while that round trip is in progress.
   // This also lets a slow consumer exert backpressure before a whole response
-  // is buffered. Live/audio and older workers retain their original behavior.
+  // is buffered. Audio and older workers retain their original behavior.
   const ready=[];const readAheadLimit=262144;
   let buffered=0,filling=false,wake,readError;
   const release = () => {
@@ -531,7 +532,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
     try {
       if (ended && (!batched || !ready.length)) {port.postMessage({type:'end'});finish();return;}
       // Deliver the first frame immediately. Afterwards transfer frames
-      // that have arrived, up to 64 KiB, without waiting for eight more frames
+      // that have arrived, up to the negotiated bound, without waiting for more frames
       // on a slow connection or at a segment boundary.
       const chunks=[];let size=0;
       const frame=batched?await nextReady():await stream.next();
@@ -539,7 +540,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
       if(frame===null)ended=true;
       else {validate(frame);chunks.push(frame);size+=frame.byteLength;}
       if (batched && !first) {
-        while (ready.length && size+ready[0].byteLength<=65536) {
+        while (ready.length && size+ready[0].byteLength<=chunkLimit) {
           const bytes=ready.shift();buffered-=bytes.byteLength;
           chunks.push(bytes);size+=bytes.byteLength;
         }
@@ -562,7 +563,7 @@ navigator.serviceWorker?.addEventListener('message', async event => {
     stream=await meshMediaHandler(message.handle,message.method,message.url,message.range);
     if (closed) {stream.cancel();stream.free();stream=undefined;return;}
     const head=JSON.parse(stream.head());
-    port.postMessage({type:'head',status:head.status,headers:head.headers,...(batched?{transferChunkLimit:65536}:{})});arm();
+    port.postMessage({type:'head',status:head.status,headers:head.headers,...(batched?{transferChunkLimit:chunkLimit}:{})});arm();
     if (message.method==='GET' && head.status>=200 && head.status<300 && ![204,205].includes(head.status)) fill();
   } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
 });

@@ -124,7 +124,8 @@ struct Scene {
     preferred: usize,
     tap: Cell<bool>,
     song: Option<crate::sing::Screen>,
-    media: String,
+    media_title: RefCell<String>,
+    picture_size: Cell<(u32, u32)>,
     party: RefCell<Option<Rc<party::Party>>>,
     record: bool,
     art: Option<Arc<RenderImage>>,
@@ -284,7 +285,7 @@ impl Scene {
         None
     }
     fn update_phase(&self) {
-        if !self.on_demand {
+        if !self.on_demand || self.video.ready_state() == 0 {
             return;
         }
         let phase = show::phase(
@@ -380,9 +381,8 @@ impl Scene {
             return [1.; 2];
         }
         if self.tube() {
-            self.fit
-                .get()
-                .scale(self.video.video_width(), self.video.video_height())
+            let (width, height) = self.picture_dimensions();
+            self.fit.get().scale(width, height)
         } else if self.screen && self.kind.get() == 10 {
             let picture = self.picture_aspect();
             self.fit.get().scale_for_screen(picture, picture.max(16. / 9.))
@@ -390,9 +390,19 @@ impl Scene {
             [1.; 2]
         }
     }
+    // WebKit reports 0 × 0 while releasing the old source. Only a decoded
+    // replacement can change the physical screen's aspect or tube projection.
+    fn picture_dimensions(&self) -> (u32, u32) {
+        let size = (self.video.video_width(), self.video.video_height());
+        if size.0 > 0 && size.1 > 0 && self.video.ready_state() >= 2 {
+            self.picture_size.set(size);
+        }
+        self.picture_size.get()
+    }
     fn picture_aspect(&self) -> f32 {
-        if self.video.video_width() > 0 && self.video.video_height() > 0 {
-            self.video.video_width() as f32 / self.video.video_height() as f32
+        let (width, height) = self.picture_dimensions();
+        if width > 0 && height > 0 {
+            width as f32 / height as f32
         } else {
             16. / 9.
         }
@@ -1177,6 +1187,10 @@ impl Scene {
             return;
         }
         if kind == "guidechange" {
+            if self.root.has_attribute("data-retired") {
+                self.activity.set(motion::now());
+                flag(&self.root, "data-idle", false);
+            }
             if self.root.has_attribute("data-guide-open") {
                 self.tray("playback");
             }
@@ -1206,6 +1220,19 @@ impl Scene {
                 }
                 return;
             }
+        }
+        // The library owns the decoder across episodes. An empty source is
+        // expected on EOF, track changes and retries. Only releasing the
+        // player (or explicitly leaving the room) should release the scene.
+        if self.screen && self.video.id() == "media" && matches!(kind.as_str(), "emptied" | "error") {
+            if kind == "emptied" {
+                if let Some(id) = self.decoded.take() {
+                    let _ = xr::call(&self.video, "cancelVideoFrameCallback", &id.into());
+                }
+                self.sync();
+                self.wake();
+            }
+            return;
         }
         if (kind == "error" && !host::playback_failed(&self.video))
             || (kind == "emptied" && self.video.has_attribute("data-hls-managed"))
@@ -1767,6 +1794,14 @@ pub(super) struct Gallery {
     listener: Listener,
 }
 impl Gallery {
+    pub(super) fn change_episode(&self, tile: &Tile) {
+        let scene = &self.scene;
+        party::leave(scene);
+        scene.media_title.replace(tile.title.trim().to_lowercase());
+        scene.credits.set(show::plan_marker(&tile.plan));
+        scene.tray("playback");
+        scene.wake();
+    }
     pub fn ready(&self) -> bool {
         self.scene.root.has_attribute("data-ready")
     }
@@ -1774,7 +1809,7 @@ impl Gallery {
         let s = &self.scene;
         if !s.video.is_connected()
             || s.closed.get()
-            || host::playback_failed(&s.video)
+            || (host::playback_failed(&s.video) && !(s.screen && s.video.id() == "media"))
             || s.video.get_attribute("data-native-player").as_deref() == Some("inline")
         {
             return false;
@@ -1847,16 +1882,8 @@ impl Gallery {
             screen,
             #[cfg(feature = "static-site")]
             primary,
-            media: format!(
-                "{}|{}|{}",
-                screen,
-                ui.playing.as_ref()?.title.trim().to_lowercase(),
-                if media.duration().is_finite() {
-                    media.duration().round() as i64
-                } else {
-                    0
-                }
-            ),
+            media_title: RefCell::new(ui.playing.as_ref()?.title.trim().to_lowercase()),
+            picture_size: Cell::new((media.video_width(), media.video_height())),
             party: Default::default(),
             record,
             art: if record { ui.music.record_art() } else { None },
@@ -2063,7 +2090,25 @@ impl Gallery {
                     cabinets::resource("fixtures.bin")
                 );
                 let kit = kit.ok_or("kit")?;
-                let s = weak.upgrade().ok_or("closed")?;
+                if primary && screen {
+                    #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+                        export function firstPicture() {
+                            return new Promise(resolve => {
+                                const timer = setTimeout(resolve, 180);
+                                requestAnimationFrame(() => requestAnimationFrame(() => {
+                                    clearTimeout(timer);
+                                    resolve();
+                                }));
+                            });
+                        }
+                    "#)]
+                    extern "C" {
+                        #[wasm_bindgen::prelude::wasm_bindgen(js_name = firstPicture)]
+                        async fn first_picture();
+                    }
+                    first_picture().await;
+                }
+                let s = weak.upgrade().filter(|s| !s.closed.get()).ok_or("closed")?;
                 s.profiles.replace(profiles);
                 render::Renderer::new(&s.canvas, kit, Vec::new(), art.as_deref()).await
             };
