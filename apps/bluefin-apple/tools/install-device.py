@@ -92,10 +92,9 @@ def main():
             device = paired_device(tool, args.device)
             if device["connectionProperties"].get("tunnelState") in {"connected", "disconnected"}:
                 break
-    # Requiring a trusted service connection catches stale records before a
-    # package is transferred. A failed install is never replayed automatically.
-    subprocess.run([*tool, "device", "info", "lockState", "--device", str(args.device),
-                    "--timeout", "30"], check=True, stdout=subprocess.DEVNULL, timeout=50)
+    # A paired device may accept a Wi-Fi install even when a separate
+    # lock-state or app-inventory query is unavailable. Let CoreDevice
+    # authorize the transfer and report any failure from the install itself.
     from device_profiles import renewed
     with renewed(app, device, args.signing_project, args.signing_scheme) as signed:
         print(f"Installing {info['CFBundleIdentifier']} build {info['CFBundleVersion']} on {platform}", flush=True)

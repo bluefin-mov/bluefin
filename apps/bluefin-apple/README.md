@@ -243,8 +243,11 @@ The optional recovery flag permits one restart of the current Mac login's
 Apple remote pairing service when Xcode reports a paired developer device
 unavailable without a transport. It can briefly interrupt other wireless
 developer connections on that Mac. Omit the flag while another install or
-debug session is running. The tool checks the trusted connection before
-installing. It never unpairs a phone, removes an app, or resets its data.
+debug session is running. The tool verifies pairing and platform, then
+asks CoreDevice to install directly over the available transport. A separate
+lock-state query is unnecessary. If the install itself reports that the
+device has not been unlocked recently, unlock it once and retry over Wi-Fi.
+The tool never unpairs a phone, removes an app, or resets its data.
 
 ## Signing profiles
 
