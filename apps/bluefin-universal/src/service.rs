@@ -59,9 +59,14 @@ pub enum Command {
     ParkReceipt(mpsc::Sender<Result<()>>),
     Logout,
 }
+struct Request {
+    command: Command,
+    output: OutputId,
+    edition: Option<String>,
+}
 pub struct Service {
     parked: std::sync::atomic::AtomicBool,
-    tx: mpsc::Sender<(Command, OutputId)>,
+    tx: mpsc::Sender<Request>,
     wake: Arc<AtomicWaker>,
     pub status: Arc<Mutex<Status>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -128,6 +133,16 @@ impl Service {
         }
     }
     pub fn send(&self, command: Command) {
+        self.dispatch(command, None);
+    }
+    /// Replay may have no current backend to recover the original edition from.
+    pub fn play_edition(&self, item: Item, selection: Selection, edition: String) {
+        self.dispatch(
+            Command::Play(Box::new(item), selection, None),
+            Some(edition),
+        );
+    }
+    fn dispatch(&self, command: Command, edition: Option<String>) {
         if matches!(&command, Command::ParkReceipt(_)) {
             self.parked
                 .store(true, std::sync::atomic::Ordering::Release);
@@ -161,7 +176,23 @@ impl Service {
                 if matches!(&command, Command::Play(..)) {
                     status.busy = true;
                 }
-                let _ = self.tx.send((command, status.output.clone()));
+                // Track numbers belong to one edition. Capture it before the
+                // worker retires the plan, even for a caption-off request.
+                let edition = edition.or_else(|| match (&command, &status.plan) {
+                    (Command::Play(item, selection, _), Some(plan))
+                        if item.id == plan.item.id
+                            && !plan.live
+                            && (selection.audio.is_some() || selection.subtitle.is_some()) =>
+                    {
+                        Some(plan.media_source.clone())
+                    }
+                    _ => None,
+                });
+                let _ = self.tx.send(Request {
+                    command,
+                    output: status.output.clone(),
+                    edition,
+                });
             }
             self.wake.wake();
             #[cfg(target_arch = "wasm32")]
@@ -169,7 +200,11 @@ impl Service {
             return;
         }
         let output = self.status.lock().unwrap().output.clone();
-        let _ = self.tx.send((command, output));
+        let _ = self.tx.send(Request {
+            command,
+            output,
+            edition,
+        });
         self.wake.wake();
     }
     pub fn park(&self) -> mpsc::Receiver<Result<()>> {
@@ -387,7 +422,7 @@ async fn run(
     fixture: bool,
     peer: Option<(String, std::net::SocketAddr)>,
     revoke_only: bool,
-    (mut rx, wake): (mpsc::Receiver<(Command, OutputId)>, Arc<AtomicWaker>),
+    (mut rx, wake): (mpsc::Receiver<Request>, Arc<AtomicWaker>),
     state: Arc<Mutex<Status>>,
     #[cfg(not(target_arch = "wasm32"))] outputs: NativeOutputs,
 ) {
@@ -407,7 +442,12 @@ async fn run(
     loop {
         let mut stop = false;
         let mut prepared: Option<Plan> = None;
-        while let Some((command, request)) = incoming.take().or_else(|| rx.try_recv().ok()) {
+        while let Some(Request {
+            command,
+            output: request,
+            edition,
+        }) = incoming.take().or_else(|| rx.try_recv().ok())
+        {
             if matches!(
                 &command,
                 Command::Play(..)
@@ -425,6 +465,7 @@ async fn run(
                         request,
                         *item,
                         selection,
+                        edition,
                         queue.and_then(|(q, i)| {
                             QueueRun::new(q, i, uuid::Uuid::new_v4().as_u128() as u64)
                         }),
@@ -523,6 +564,7 @@ async fn run(
                                     a.output.clone(),
                                     plan.item.clone(),
                                     plan.selection,
+                                    None,
                                     a.queue.clone(),
                                 ));
                                 prepared = Some(plan);
@@ -608,7 +650,7 @@ async fn run(
             return;
         }
         if active.is_none()
-            && let Some((output, item, selection, queue)) = queued.take()
+            && let Some((output, item, selection, edition, queue)) = queued.take()
         {
             #[cfg(not(target_arch = "wasm32"))]
             let generation = preparation.lock().unwrap().generation;
@@ -629,7 +671,16 @@ async fn run(
             let attempt = web::media_revision();
             let negotiated = match prepared {
                 Some(plan) => Ok(plan),
-                None => playback::negotiate(&session, item, selection, platform).await,
+                None => {
+                    playback::negotiate_edition(
+                        &session,
+                        item,
+                        selection,
+                        platform,
+                        edition.as_deref(),
+                    )
+                    .await
+                }
             };
             match negotiated {
                 Ok(plan) => {
@@ -648,7 +699,12 @@ async fn run(
                     {
                         canceled |= cancellation.load(Ordering::Acquire);
                     }
-                    for (command, request) in commands {
+                    for Request {
+                        command,
+                        output: request,
+                        edition,
+                    } in commands
+                    {
                         match command {
                             Command::Logout => {
                                 logout = true;
@@ -676,6 +732,7 @@ async fn run(
                                     request,
                                     *i,
                                     s,
+                                    edition,
                                     q.and_then(|(q, i)| {
                                         QueueRun::new(q, i, uuid::Uuid::new_v4().as_u128() as u64)
                                     }),
@@ -895,9 +952,14 @@ async fn run(
                         channel_id: None,
                         ..Default::default()
                     };
-                    queued = Some((output, item, Selection::default(), Some(q)));
+                    queued = Some((output, item, Selection::default(), None, Some(q)));
                 }
             }
+        }
+        // Negotiation may have drained the final command. Finish retirement
+        // before acknowledging Park or sleeping for another command.
+        if logout || park {
+            continue;
         }
         if !receipts.is_empty() && active.is_none() {
             let result = if queued.is_some() {
@@ -1023,5 +1085,102 @@ mod ownership_tests {
         tx.send(2).unwrap();
         wake.wake();
         assert_eq!(waiting.await, Some(2));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod negotiation_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tiny_http::{Response, Server};
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn retire_during_negotiation(park: bool) {
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let next = || {
+            server
+                .recv_timeout(WAIT)
+                .unwrap()
+                .expect("expected playback request")
+        };
+        let session = Session {
+            base: format!("http://{}/", server.server_addr()).parse().unwrap(),
+            user: uuid::Uuid::from_u128(1),
+            token: String::new(),
+        };
+        let service = Service::start(session, true, None);
+        let id = uuid::Uuid::from_u128(2);
+        let item = Item {
+            id,
+            kind: "Movie".into(),
+            ..Default::default()
+        };
+        if park {
+            let selection = Selection {
+                audio: Some(2),
+                subtitle: Some(3),
+                position: 7.25,
+                start_paused: true,
+            };
+            service.play_edition(item, selection, "alternate".into());
+        } else {
+            service.send(Command::Play(Box::new(item), Selection::default(), None));
+        }
+
+        // Hold PlaybackInfo until the terminal command is definitely queued.
+        let mut preparation = next();
+        assert_eq!(preparation.url(), format!("/Items/{id}/PlaybackInfo"));
+        let body: serde_json::Value = serde_json::from_reader(preparation.as_reader()).unwrap();
+        if park {
+            assert_eq!(body["MediaSourceId"], "alternate");
+            assert_eq!(body["AudioStreamIndex"], 2);
+            assert_eq!(body["SubtitleStreamIndex"], 3);
+            assert_eq!(body["StartTimeTicks"], 72_500_000);
+        } else {
+            assert!(body.get("MediaSourceId").is_none());
+        }
+        let receipt = if park {
+            Some(service.park())
+        } else {
+            service.send(Command::Logout);
+            None
+        };
+        let response = serde_json::json!({"PlaySessionId":"pending","MediaSources":[{
+            "Id":"alternate","TranscodingUrl":format!("/Videos/{id}/master.m3u8"),
+            "MediaStreams":[{"Type":"Audio","Index":2},{"Type":"Subtitle","Index":3}]
+        }]});
+        preparation
+            .respond(Response::from_string(response.to_string()))
+            .unwrap();
+        let cleanup = next();
+        assert!(cleanup.url().starts_with("/Videos/ActiveEncodings?"));
+        assert!(cleanup.url().contains("playSessionId=pending"));
+        cleanup.respond(Response::empty(204)).unwrap();
+        if let Some(receipt) = receipt {
+            receipt.recv_timeout(WAIT).unwrap().unwrap();
+        } else {
+            let logout = next();
+            assert_eq!(logout.url(), "/Sessions/Logout");
+            logout.respond(Response::empty(204)).unwrap();
+            let until = Instant::now() + WAIT;
+            while !service.finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let status = service.snapshot();
+        assert!(status.finished && !status.busy && status.plan.is_none());
+        assert!(status.cleanup_acknowledged);
+        assert_eq!(status.revoked, !park);
+    }
+
+    #[test]
+    fn logout_during_negotiation_revokes_without_another_command() {
+        retire_during_negotiation(false);
+    }
+
+    #[test]
+    fn park_during_negotiation_retires_before_receipt() {
+        retire_during_negotiation(true);
     }
 }

@@ -1164,6 +1164,15 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
 pub fn is_mesh(handle: &str) -> bool {
     handle.starts_with(HANDLE_PREFIX)
 }
+pub(crate) fn music_server(session: &Session) -> Option<String> {
+    let owner = connected(&session.token).ok()?;
+    ensure_owner(&owner).ok()?;
+    let d = &owner.descriptor;
+    (!owner.blocked.get()
+        && uuid::Uuid::parse_str(&d.user_id).ok()? == session.user
+        && origin(&d.api_origin).ok()? == session.base)
+        .then(|| d.server.identity())
+}
 pub(crate) fn payload_rate(handle: &str) -> Option<u64> {
     connected(handle).ok()?.payload_rate.borrow().current(now_ms().ok()?)
 }
@@ -2250,11 +2259,31 @@ fn install_media_bridge() {
     if MEDIA_INSTALLED.with(|installed| installed.replace(true)) {
         return;
     }
-    let callback = Closure::<dyn Fn(String, String, String, String) -> js_sys::Promise>::new(
-        |handle, method, url, range| {
+    use futures_util::future::{AbortHandle, Abortable};
+    type Open =
+        dyn Fn(String, String, String, String, Option<web_sys::AbortSignal>) -> js_sys::Promise;
+    let callback = Closure::<Open>::new(
+        |handle, method, url, range, signal: Option<web_sys::AbortSignal>| {
             wasm_bindgen_futures::future_to_promise(async move {
-                open_media(handle, method, url, range)
-                    .await
+                let open = open_media(handle, method, url, range);
+                let result = if let Some(signal) = signal {
+                    // This signal belongs to one pending worker open. Dropping its
+                    // future removes a queued waiter or releases the permit and any
+                    // in-flight connection. An opened stream has its own cancel().
+                    let canceled = || JsValue::from_str("Media connection canceled");
+                    if signal.aborted() {
+                        return Err(canceled());
+                    }
+                    let (stop, registration) = AbortHandle::new_pair();
+                    let abort = Closure::<dyn Fn()>::new(move || stop.abort());
+                    signal.set_onabort(Some(abort.as_ref().unchecked_ref()));
+                    let result = Abortable::new(open, registration).await;
+                    signal.set_onabort(None);
+                    result.map_err(|_| canceled())?
+                } else {
+                    open.await
+                };
+                result
                     .map(JsValue::from)
                     .map_err(|_| JsValue::from_str("The paired media request was refused"))
             })

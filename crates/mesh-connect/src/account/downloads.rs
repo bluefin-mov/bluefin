@@ -228,8 +228,8 @@ impl Receipt {
     }
 }
 
-/// The choice is frozen before the first byte. Dropping an unfinished upload
-/// attempts cleanup only on the original grant, even after cancellation.
+/// The destination is fixed before Start. Dropping an unfinished upload tries
+/// the original grant first and leaves any unconfirmed delete for reconciliation.
 pub struct Upload {
     host: SessionConnection,
     key: LessSafeKey,
@@ -253,7 +253,7 @@ pub fn automatic(
     for host in hosts {
         capacity::reconcile(host).ok()?;
     }
-    let (host, available) = runtime().ok()?.block_on(async {
+    let mut candidates = runtime().ok()?.block_on(async {
         let deadline = tokio::time::Instant::now() + PROBE;
         let mut probes = tokio::task::JoinSet::new();
         for (index, host) in hosts.iter().cloned().enumerate() {
@@ -265,30 +265,34 @@ pub fn automatic(
                         .ok()?
                         .0;
                 Some((
-                    score(&view, local, bytes)?,
-                    std::cmp::Reverse(index),
+                    std::cmp::Reverse(score(&view, local, bytes)?),
+                    index,
                     view["available"].as_u64()?,
                 ))
             });
         }
-        let mut best = None;
+        let mut candidates = Vec::new();
         while let Some(result) = probes.join_next().await {
             if let Ok(Some(candidate)) = result {
-                best = best.max(Some(candidate));
+                candidates.push(candidate);
             }
         }
-        best.map(|(_, index, available)| (hosts[index.0].clone(), available))
-    })?;
+        candidates
+    });
+    candidates.sort_unstable();
+    let need = capacity_bytes(bytes)?;
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).ok()?;
     let id = Uuid::from_bytes(random).to_string();
+    // A probe cannot see concurrent local reservations. Try lower-ranked
+    // offers only until we acquire one reservation, before any remote write.
+    let (host, capacity) = candidates.into_iter().find_map(|(_, index, available)| {
+        let host = &hosts[index];
+        let capacity =
+            capacity::Capacity::reserve(host.download_scope(), id.clone(), need, available)?;
+        Some((host.clone(), capacity))
+    })?;
     let key = host.key(item, &id).ok()?;
-    let capacity = capacity::Capacity::reserve(
-        host.download_scope(),
-        id.clone(),
-        capacity_bytes(bytes)?,
-        available,
-    )?;
     let upload = Upload {
         host,
         key,
@@ -362,7 +366,7 @@ impl Drop for Upload {
                 .is_err()
             {
                 if let Some(capacity) = self.capacity.take() {
-                    capacity.retain(self.host.clone());
+                    capacity.retain();
                 }
             }
         }

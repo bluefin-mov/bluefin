@@ -29,6 +29,12 @@ pub struct Meeting {
 }
 pub struct Channel(PqcConnection);
 
+enum Schedule {
+    Poll,
+    Screen(std::sync::Arc<tokio::sync::Notify>),
+    Game(std::sync::Arc<tokio::sync::Notify>),
+}
+
 impl Meeting {
     /// A single-use screen signaling invite grants no library or input access.
     pub async fn screen(relays: Vec<String>, code: Option<&str>) -> Result<Self> {
@@ -186,7 +192,22 @@ impl Channel {
         send: impl FnMut() -> Option<(Vec<u8>, u64)>,
         receive: impl FnMut(&[u8]) -> bool,
     ) {
-        self.run_inner(send, receive, None).await
+        self.run_inner(send, receive, Schedule::Poll).await
+    }
+    /// A completed WebRTC description can arrive just after a heartbeat.
+    /// Wake the writer immediately, keeping the full SDP size and rate limits.
+    pub async fn run_screen(
+        self,
+        mut send: impl FnMut() -> Option<Vec<u8>>,
+        receive: impl FnMut(&[u8]) -> bool,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        self.run_inner(
+            || send().map(|frame| (frame, 1000)),
+            receive,
+            Schedule::Screen(wake),
+        )
+        .await
     }
     /// Game-only bounded event-driven exchange. Producers retain their latest
     /// state and notify after replacing it, rather than queueing obsolete frames.
@@ -196,17 +217,23 @@ impl Channel {
         receive: impl FnMut(&[u8]) -> bool,
         wake: std::sync::Arc<tokio::sync::Notify>,
     ) {
-        self.run_inner(|| send().map(|frame| (frame, 1000)), receive, Some(wake))
-            .await
+        self.run_inner(
+            || send().map(|frame| (frame, 1000)),
+            receive,
+            Schedule::Game(wake),
+        )
+        .await
     }
     async fn run_inner(
         mut self,
         mut send: impl FnMut() -> Option<(Vec<u8>, u64)>,
         mut receive: impl FnMut(&[u8]) -> bool,
-        wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+        schedule: Schedule,
     ) {
-        let max = if wake.is_some() { 2048 } else { MAX };
-        let rate = if wake.is_some() { 256 } else { 80 };
+        let (max, rate) = match schedule {
+            Schedule::Game(_) => (2048, 256),
+            Schedule::Poll | Schedule::Screen(_) => (MAX, 80),
+        };
         let (mut rx, mut tx) = tokio::io::split(self.0.stream.io());
         let read = async {
             let mut buf = vec![0u8; max];
@@ -253,17 +280,22 @@ impl Channel {
                 ) {
                     break;
                 }
-                if let Some(wake) = &wake {
-                    // Bound sustained traffic without delaying an input arriving
-                    // after an idle interval. Notify keeps a single pending permit.
-                    sleep(Duration::from_millis(4)).await;
-                    let notified = wake.notified();
-                    let heartbeat = sleep(Duration::from_millis(1000));
-                    futures_util::pin_mut!(notified, heartbeat);
-                    let _ = select(notified, heartbeat).await;
-                } else {
-                    sleep(Duration::from_millis(delay.clamp(25, 500))).await;
-                }
+                let wake = match &schedule {
+                    Schedule::Poll => {
+                        sleep(Duration::from_millis(delay.clamp(25, 500))).await;
+                        continue;
+                    }
+                    Schedule::Game(wake) => {
+                        // Bound sustained game traffic. Notify keeps one permit.
+                        sleep(Duration::from_millis(4)).await;
+                        wake
+                    }
+                    Schedule::Screen(wake) => wake,
+                };
+                let notified = wake.notified();
+                let heartbeat = sleep(Duration::from_millis(delay));
+                futures_util::pin_mut!(notified, heartbeat);
+                let _ = select(notified, heartbeat).await;
             }
         };
         futures_util::pin_mut!(read, write);
@@ -302,33 +334,57 @@ mod tests {
         };
         let exchange = async {
             let (viewer, sender) = tokio::join!(viewer.channel(), sender.channel());
-            let offered = std::cell::Cell::new(false);
+            // Wait for the initial heartbeat before publishing, exercising a
+            // notification while both writers are idle. Real SDP can exceed
+            // the smaller game frame limit.
+            let offer = vec![3; MAX];
+            let send_offer = std::cell::Cell::new(false);
+            let send_answer = std::cell::Cell::new(false);
+            let offer_ready = std::sync::Arc::new(tokio::sync::Notify::new());
+            let answer_ready = std::sync::Arc::new(tokio::sync::Notify::new());
             let mut answered = false;
-            let receive = viewer.unwrap().run(
+            let receive = viewer.unwrap().run_screen(
                 || {
-                    Some((
-                        if offered.get() {
-                            b"answer".to_vec()
-                        } else {
-                            vec![0]
-                        },
-                        50,
-                    ))
+                    Some(if send_answer.replace(false) {
+                        b"answer".to_vec()
+                    } else {
+                        vec![0]
+                    })
                 },
                 |frame| {
-                    offered.set(frame == b"offer");
+                    if frame == offer {
+                        send_answer.set(true);
+                        answer_ready.notify_one();
+                    }
                     true
                 },
+                answer_ready.clone(),
             );
-            let share = sender.unwrap().run(
-                || Some((b"offer".to_vec(), 50)),
+            let share = sender.unwrap().run_screen(
+                || {
+                    Some(if send_offer.replace(false) {
+                        offer.clone()
+                    } else {
+                        vec![0]
+                    })
+                },
                 |frame| {
+                    if frame == [0] {
+                        send_offer.set(true);
+                        offer_ready.notify_one();
+                    }
                     answered = frame == b"answer";
                     !answered
                 },
+                offer_ready.clone(),
             );
+            let started = std::time::Instant::now();
             tokio::select! { _ = receive => {}, _ = share => {} }
-            assert!(offered.get() && answered);
+            assert!(answered);
+            eprintln!(
+                "screen signaling round trip after pairing: {:?}",
+                started.elapsed()
+            );
         };
         timeout(Duration::from_secs(15), exchange).await.unwrap();
         viewer.close().await;

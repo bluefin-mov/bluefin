@@ -145,11 +145,20 @@ pub(super) fn call(api: &Api<'_>, operation: &str) -> Result<Value> {
                 ("Limit", limit.to_string()),
             ];
             let (path, expected) = if operation == "seriesEpisodes" {
-                // The player needs at most the current and following episode on open.
-                // Never load an entire long-running show to find the next item.
+                // A single series-wide window crosses season boundaries and
+                // stays bounded even for long-running shows.
                 if value["playerPage"] == true {
                     query[1].1 = "Overview,PrimaryImageAspectRatio".into();
-                    if value.get("startItemId").is_some() {
+                    if value.get("adjacentTo").is_some() {
+                        if start != 0
+                            || limit != 3
+                            || !value["seasonId"].is_null()
+                            || !value["startItemId"].is_null()
+                        {
+                            return Err(err("Invalid adjacent episode window"));
+                        }
+                        query.push(("AdjacentTo", identifier(value, "adjacentTo")?.into()));
+                    } else if value.get("startItemId").is_some() {
                         query.push(("StartItemId", identifier(value, "startItemId")?.into()));
                     }
                 }
@@ -347,6 +356,34 @@ mod tests {
             requests
         });
         (origin, worker)
+    }
+
+    #[test]
+    fn player_episode_window_is_bounded_and_crosses_seasons() {
+        let (server, requests) = fixture(vec![(
+            200,
+            json!({"Items":[
+            {"Id":"prior","Type":"Episode","SeriesId":"series","SeasonId":"one","IndexNumber":215},
+            {"Id":"current","Type":"Episode","SeriesId":"series","SeasonId":"two","IndexNumber":1},
+            {"Id":"next","Type":"Episode","SeriesId":"series","SeasonId":"two","IndexNumber":2}
+        ],"TotalRecordCount":3}),
+        )]);
+        let mut input = json!({"server":server,"allowLocalHttp":true,"token":"fixture-token","userId":"viewer",
+            "seriesId":"series","playerPage":true,"limit":3,"adjacentTo":"current"});
+        let result = call(&Api::new(&input).unwrap(), "seriesEpisodes").unwrap();
+        assert_eq!(result["Items"][0]["Id"], "prior");
+        assert_eq!(result["Items"][1]["SeriesId"], "series");
+        assert_eq!(result["Items"][2]["Id"], "next");
+        let requests = requests.join().unwrap();
+        let request = requests[0].lines().next().unwrap();
+        assert!(request.starts_with("GET /Shows/series/Episodes?"));
+        assert!(request.contains("AdjacentTo=current") && request.contains("Limit=3"));
+        assert!(!request.contains("SeasonId=") && !request.contains("StartItemId="));
+        input["seasonId"] = json!("two");
+        assert_eq!(
+            call(&Api::new(&input).unwrap(), "seriesEpisodes").unwrap_err(),
+            "Invalid adjacent episode window"
+        );
     }
 
     #[test]

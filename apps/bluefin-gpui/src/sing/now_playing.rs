@@ -577,7 +577,7 @@ impl Music {
             .text_color(rgb(PLAYER_INK))
             .relative()
             .when(!moving && backdrop.is_none(), |d| {
-                d.bg(wash(155., 0x293547, 0x101c2b))
+                d.child(self.light.background())
             })
             .when_some(backdrop, |d, b| d.child(b))
             .when(!wide && height >= 800., |view| view.pt(px(38.)))

@@ -2762,6 +2762,10 @@ struct LibrarySourcePicker: View {
                 Label("Music services and playlists", systemImage: "music.note.list")
             }
             .accessibilityIdentifier("addLibraryMusicServices")
+            NavigationLink(destination: MusicAssistantHostView()) {
+                Label("Music Assistant", systemImage: "hifispeaker.2")
+            }
+            .accessibilityIdentifier("addLibraryMusicAssistant")
             NavigationLink(destination: ConnectedAppsView().bluefinBackNavigation()) {
                 Label("Streaming apps and purchases", systemImage: "play.rectangle.on.rectangle")
             }
@@ -3960,7 +3964,7 @@ struct SettingsView: View {
             Section("Home integrations") {
                 if store.sports.available { NavigationLink(destination: SportsSettingsView(sports: store.sports)) { Label("Sports preferences", systemImage: "sportscourt") } }
                 NavigationLink(destination: HomeAssistantView()) { Label("Home Assistant", systemImage: "house") }
-                if store.session != nil && !store.preview { NavigationLink(destination: MusicAssistantView()) { Label("Music Assistant", systemImage: "music.note.list") } }
+                if store.session != nil && !store.preview { NavigationLink(destination: MusicAssistantHostView()) { Label("Music Assistant", systemImage: "music.note.list") } }
             }
             if LocalAssistanceAvailability.isAvailable {
                 Section("Help") {

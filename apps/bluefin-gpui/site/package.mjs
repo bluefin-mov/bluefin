@@ -158,7 +158,7 @@ writeFileSync(join(stage, '404.html'), `<!doctype html>
 <title>Bluefin</title>${shellStyle}</head>
 <body><main id="arrival">${mark}
 <a href="/">Open Bluefin</a></main></body></html>`)
-for (const notice of ['web-licenses.txt', 'rust-notices.txt']) {
+for (const notice of ['wasm-stdlib.txt', 'web-licenses.txt', 'rust-notices.txt']) {
   appendFileSync(join(stage, 'font-notices.txt'), '\n')
   appendFileSync(join(stage, 'font-notices.txt'), readFileSync(join('site', notice)))
 }

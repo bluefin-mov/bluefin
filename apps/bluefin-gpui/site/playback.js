@@ -167,6 +167,9 @@ export function controls(browser, localQuality) {
   document?.addEventListener?.('visibilitychange', checkPresentation)
   browser.addEventListener?.('pagehide', checkPresentation)
   browser.addEventListener?.('pageshow', checkPresentation)
+  browser.addEventListener?.('bluefin-retire-media', () => {
+    if (active) clear(active.video)
+  })
   function dock(value) {
     if (!active) return false
     active.docked = value
@@ -181,11 +184,14 @@ export function controls(browser, localQuality) {
     document?.body?.removeAttribute('data-player-docked')
     active.events.abort()
     delete video.__bluefinQuality
+    delete video.__bluefinSong
     active = undefined
     if (session) {
-      for (const action of handlers) session.setActionHandler(action, null)
-      session.metadata = null
-      session.playbackState = 'none'
+      for (const action of handlers) {
+        try { session.setActionHandler(action, null) } catch {}
+      }
+      try { session.metadata = null } catch {}
+      try { session.playbackState = 'none' } catch {}
       try { session.setPositionState?.() } catch {}
     }
     handlers = []
@@ -220,6 +226,12 @@ export function controls(browser, localQuality) {
     }
     listen('loadedmetadata', inspect)
     if (video.readyState >= 1) inspect()
+    // Music may reuse #media across tracks. Leave the clock and actions to
+    // the queue, including cleanup when this transport is superseded.
+    if (video.hasAttribute?.('data-bluefin-song')) {
+      owner.song = video.__bluefinSong = {signal:events.signal, title:''}
+      return
+    }
     if (!session) return
     if (browser.MediaMetadata) {
       try { session.metadata = new browser.MediaMetadata({title, artist}) } catch {}
@@ -235,7 +247,10 @@ export function controls(browser, localQuality) {
       seekforward: e => seek(video.currentTime + (e.seekOffset ?? 15)),
       seekbackward: e => seek(video.currentTime - (e.seekOffset ?? 15))
     })) {
-      try { session.setActionHandler(action, run); handlers.push(action) } catch {}
+      try {
+        session.setActionHandler(action, event => { if (owner === active) run(event) })
+        handlers.push(action)
+      } catch {}
     }
     for (const type of ['playing','pause','seeked','ended','ratechange','durationchange']) listen(type,sync)
     sync()
@@ -264,9 +279,11 @@ export function controls(browser, localQuality) {
   }
   // Only the displayed title may leave this document on an explicit share.
   // Never send currentSrc, session URLs, library routes or file handles.
+  const displayTitle = () => active?.song?.title ?? active?.title
   function canShare() {
     const nav = browser.navigator
-    return Boolean(active?.video.isConnected && active.title && !/[:][/][/]|[\\/]|[\x00-\x1f]/.test(active.title)
+    const title = displayTitle()
+    return Boolean(active?.video.isConnected && title && !/[:][/][/]|[\\/]|[\x00-\x1f]/.test(title)
       && (typeof nav.share === 'function' || typeof nav.clipboard?.writeText === 'function'))
   }
   async function share() {
@@ -280,7 +297,7 @@ export function controls(browser, localQuality) {
       browser.setTimeout(() => { if (status.textContent === message) status.textContent = '' }, 2800)
     }
     try {
-      const text = owner.title
+      const text = displayTitle()
       if (typeof nav.share === 'function') await nav.share({text})
       else { await nav.clipboard.writeText(text); flash('Title copied') }
     } catch (error) {

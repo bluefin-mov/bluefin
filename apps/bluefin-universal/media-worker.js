@@ -264,18 +264,6 @@ async function meshFetch(session, upstream, method, range, signal) {
           cancel(){fail();}
         },{highWaterMark:0});
         resolve(new Response(body,{status:message.status,headers}));
-      } else if (message?.type === 'frames' && head && waiting && session.meshHandle
-                 && session.batchMedia && chunkLimit===262144) {
-        // Validate the entire batch before publishing any bytes. Backpressure
-        // prevents the next page pull until all these frames have drained.
-        const frames=message.chunks;
-        if (!Array.isArray(frames) || !frames.length || frames.length>32) {fail();return;}
-        for (const frame of frames) {
-          if (!(frame instanceof Uint8Array) || !frame.byteLength || frame.byteLength>8192 ||
-              frame.byteOffset!==0 || frame.byteLength!==frame.buffer.byteLength) {fail();return;}
-        }
-        for (const frame of frames) waiting.controller.enqueue(frame);
-        const current=waiting;waiting=undefined;current.resolve();
       } else if (message?.type === 'chunk' && head && waiting) {
         const current=waiting;waiting=undefined;
         if(!(message.bytes instanceof Uint8Array)||!message.bytes.byteLength||message.bytes.byteLength>chunkLimit){current.reject(Error('Media chunk limit'));fail();return;}
@@ -287,7 +275,7 @@ async function meshFetch(session, upstream, method, range, signal) {
     };
     const request=session.peerHandle
       ? {op:'bluefin-peer-read',handle:session.peerHandle,method,range:range||''}
-      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||'',...(session.batchMedia?{transferChunkLimit:262144,transferFrames:true}:{})};
+      : {op:'bluefin-mesh-read',generation:session.generation,handle:session.meshHandle,url:upstream,method,range:range||'',...(session.batchMedia?{transferChunkLimit:262144}:{})};
     client.postMessage(request,[channel.port2]);
   });
 }
@@ -295,9 +283,10 @@ async function meshFetch(session, upstream, method, range, signal) {
 async function media(event, session, upstream) {
   const controller = new AbortController(), active = {reader:null};
   session.active.set(controller, active);
-  const abort = () => controller.abort();
-  event.request.signal.addEventListener('abort',abort,{once:true});
   const finish = () => { session.active.delete(controller);event.request.signal.removeEventListener('abort',abort); };
+  // Once headers have arrived a discarded response may never get a body pull.
+  const abort = () => {controller.abort();finish();};
+  event.request.signal.addEventListener('abort',abort,{once:true});
   try {
     const headers = new Headers();if(!session.meshHandle&&!session.peerHandle)headers.set('Authorization',session.auth);
     const range=event.request.headers.get('Range');if(range){if(range.length>128)throw Error('Invalid range');headers.set('Range',range);}
@@ -312,6 +301,7 @@ async function media(event, session, upstream) {
       ? await meshFetch(session,upstream,event.request.method,range,controller.signal)
       : await fetch(upstream,{method:event.request.method,headers,redirect:'error',credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal});}
     finally {clearTimeout(deadline);}
+    if(controller.signal.aborted){await response.body?.cancel();throw Error('Media request canceled');}
     const safe=new Headers({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'});
     for(const key of ['Content-Type','Content-Length','Content-Range','Accept-Ranges'])if(response.headers.has(key))safe.set(key,response.headers.get(key));
     if(!response.ok || !response.body || event.request.method==='HEAD'){await response.body?.cancel();finish();return new Response(null,{status:response.status,headers:safe});}
@@ -395,6 +385,12 @@ async function localMedia(event, token) {
 self.addEventListener('fetch', event => {
   const url=new URL(event.request.url),scope=new URL('./bluefin-media/',self.location.href).pathname;
   if(url.origin!==self.location.origin || !url.pathname.startsWith(scope))return;
+  // Registering an abort listener cannot observe a cancellation that has
+  // already happened. Reject it before opening a reader or returning bytes.
+  if (event.request.signal.aborted) {
+    event.respondWith(new Response(null,{status:502,headers:{'Cache-Control':'no-store'}}));
+    return;
+  }
   if (url.pathname.startsWith(scope+'local/')) {
     event.respondWith(localMedia(event, url.href.slice((url.origin + scope + 'local/').length)))
     return

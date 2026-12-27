@@ -60,6 +60,10 @@ impl Phone {
             .unwrap();
     }
     fn input(&mut self, phase: TouchPhase, x: f32, y: f32) {
+        self.dispatch_touch(phase, x, y);
+        self.draw();
+    }
+    fn dispatch_touch(&mut self, phase: TouchPhase, x: f32, y: f32) {
         if phase == TouchPhase::Started {
             self.touch += 1;
         }
@@ -77,7 +81,6 @@ impl Phone {
                 );
             })
             .unwrap();
-        self.draw();
     }
     fn tap(&mut self, x: f32, y: f32) {
         self.input(TouchPhase::Started, x, y);
@@ -259,12 +262,14 @@ fn selection_drag_previews_and_commits_once_without_reordering() {
         .unwrap();
     p.draw();
     let initial = p.read(|r| r.order.clone());
-    p.input(TouchPhase::Started, 54., 802.);
+    // Dispatch the initial movement before drawing. A slow headless render
+    // between these samples can turn a quick scrub into a 350 ms long press.
+    p.dispatch_touch(TouchPhase::Started, 54., 802.);
     p.input(TouchPhase::Moved, 131., 802.);
     assert_eq!(p.read(|r| r.shelf), Shelf::Home);
     p.input(TouchPhase::Cancelled, 131., 802.);
     assert_eq!(p.read(|r| r.shelf), Shelf::Home);
-    p.input(TouchPhase::Started, 54., 802.);
+    p.dispatch_touch(TouchPhase::Started, 54., 802.);
     p.input(TouchPhase::Moved, 131., 802.);
     p.input(TouchPhase::Ended, 131., 802.);
     assert_eq!(p.read(|r| r.shelf), Shelf::Movies);

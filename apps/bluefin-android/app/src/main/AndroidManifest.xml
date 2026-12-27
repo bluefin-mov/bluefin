@@ -42,6 +42,9 @@
             android:configChanges="uiMode|orientation|screenSize|smallestScreenSize" />
         <activity android:name=".RemoteActivity" android:hardwareAccelerated="true" android:process=":remote" android:exported="false" android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize" />
+        <activity android:name=".MusicAssistantManagementActivity" android:hardwareAccelerated="true"
+            android:process=":music-assistant" android:exported="false" android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize" />
         <activity android:name=".GpuiActivity" android:exported="false" android:enabled="@bool/bluefin_gpui_bundled"
             android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize"
             android:configChanges="uiMode|orientation|screenSize|smallestScreenSize" />

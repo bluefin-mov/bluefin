@@ -144,6 +144,13 @@ impl Bluefin {
     }
 
     pub(super) fn library_member(&self, t: &Tile) -> bool {
+        if self.shelf == Shelf::Music
+            && matches!(self.music_lane, super::music_library::Lane::Favorites | super::music_library::Lane::Recent)
+            && super::shuffle::song(t)
+            && t.parent.is_none()
+        {
+            return true;
+        }
         self.shelf.accepts_title(t)
             && t.parent.is_none()
             && match t.source.as_str() {
@@ -420,9 +427,17 @@ impl Bluefin {
                     }
             })
             .collect();
+        // A playlist is an ordered sequence. Its repeated songs are intentional.
+        if self.shelf == Shelf::Music && self.parent.as_ref().is_some_and(|p| p.category == "Playlist") {
+            return rows;
+        }
         self.refine_results(&mut rows);
         if self.shelf == Shelf::Music && self.my_library() {
-            rows.retain(|t| self.music_lane.accepts(t));
+            self.filter_music_lane(&mut rows);
+            super::music_library::unify(&mut rows);
+            if self.music_lane == super::music_library::Lane::Recent {
+                return rows;
+            }
         }
         if self.home_root() {
             self.arrange_home(&mut rows);

@@ -111,12 +111,13 @@ import UIKit
         active && generation == store?.accountContext && store?.signingOut == false
     }
 
-    private func key(_ item: MediaItem) -> String {
+    private func key(_ item: MediaItem, occurrence: String? = nil) -> String {
         if item.playsVideoOnSelection, item.Type != "TvChannel" {
             VideoDeviceCapabilities.prepareDecoders()
         }
-        let id = ids[item.Id] ?? UUID()
-        ids[item.Id] = id
+        let identity = occurrence.map { item.Id + "\u{0}playlist:" + $0 } ?? item.Id
+        let id = ids[identity] ?? UUID()
+        ids[identity] = id
         issued[id] = item
         return id.uuidString.lowercased()
     }
@@ -152,18 +153,26 @@ import UIKit
         var items: [[String: String]] = []
         var seen = Set<String>()
         var next: Int?
+        var preserveAudioOccurrences = false
         func add(_ rows: [MediaItem], label: String?) {
-            for row in rows where items.count < 160 && seen.insert(row.Id).inserted {
+            for (offset, row) in rows.enumerated() where items.count < 160 {
+                let occurrence = preserveAudioOccurrences && row.Type == "Audio"
+                    ? (parent ?? "") + "/" + (row.PlaylistItemId ?? String(start + offset)) : nil
+                guard occurrence != nil || seen.insert(row.Id).inserted else { continue }
                 guard row.isContainer || row.playsVideoOnSelection || row.Type == "Audio" || row.Type == "TvChannel" else { continue }
                 let section = label ?? row.Genres?.first ?? (row.Type == "MusicAlbum" ? "Albums" :
                     row.Type == "MusicArtist" ? "Artists" : shelf)
                 let subtitle = ["Movie","Series"].contains(row.Type ?? "") ? row.Genres?.prefix(2).joined(separator: " · ") ?? "" : row.displaySubtitle
-                items.append(["key":key(row), "title":String(row.displayTitle.prefix(300)),
+                items.append(["key":key(row, occurrence: occurrence), "title":String(row.displayTitle.prefix(300)),
                               "kind":row.Type ?? "", "section":String(section.prefix(80)),
                               "progress":String(Int(row.progress * 1000)),
                               "subtitle":String(subtitle.prefix(240)), "summary":String((row.Overview ?? "").prefix(1500))])
                 let i = items.count - 1
                 if row.Type == "Audio" {
+                    let metadata = MusicAudioProjection(account: store.session.map(OfflineLibrary.identity) ?? "preview",
+                        itemID: MediaItem.identityKey(row.Id), favorite: row.UserData?.IsFavorite == true,
+                        lastPlayed: row.UserData?.LastPlayedDate, providerIDs: row.ProviderIds ?? [:])
+                    items[i].merge(metadata.fields) { _, value in value }
                     items[i]["download"] = "audio"
                     items[i]["album"] = String((row.Album ?? "").prefix(200))
                     items[i]["genres"] = String((row.Genres ?? []).prefix(10).joined(separator:"|").prefix(300))
@@ -278,6 +287,7 @@ import UIKit
                 let value = try item(["key":parent])
                 guard value.isContainer else { throw CancellationError() }
                 folder = value
+                preserveAudioOccurrences = shelf == "Music" && value.Type == "Playlist"
                 switch value.Type {
                 case "Series": kinds = "Season"
                 case "Season": kinds = "Episode"
@@ -541,6 +551,18 @@ import UIKit
         case "jacket":
             guard input.count == 2, let fields = input["input"] as? [String:Any] else { throw CancellationError() }
             response = try await GPUIPublisherCover.read(fields, jacket:true)
+        case "musicAssistant":
+            guard input.count == 1, store.session != nil, !store.preview else { throw CancellationError() }
+            #if os(iOS)
+            NotificationCenter.default.post(name: Notification.Name("BluefinOpenMusicAssistant"), object: store)
+            #elseif os(tvOS) && BLUEFIN_GPUI_TV
+            guard GPUITelevision.shared.present(fullScreen: true, {
+                BluefinNavigation { MusicAssistantHostView() }
+            }) else { throw CancellationError() }
+            #else
+            throw CancellationError()
+            #endif
+            response = try JSONSerialization.data(withJSONObject: ["opened":true])
         case "musicServices":
             guard input.count == 1 else { throw CancellationError() }
             #if os(iOS)
@@ -604,12 +626,17 @@ import UIKit
         case "guide": response = try await schedule(input,store)
         case "favorite":
             var media = try item(input)
-            guard media.Type == "TvChannel", let value = input["value"] as? Bool else { throw CancellationError() }
+            guard ["TvChannel", "Audio"].contains(media.Type ?? ""), !media.isContainer, let value = input["value"] as? Bool else { throw CancellationError() }
             try await store.setFavorite(media,value:value)
             guard current else { throw CancellationError() }
             if media.UserData == nil { media.UserData = UserData() }
             media.UserData?.IsFavorite = value
-            _ = key(media)
+            for (handle, previous) in issued where MediaItem.matchesID(previous.Id, media.Id) {
+                var updated = previous
+                if updated.UserData == nil { updated.UserData = UserData() }
+                updated.UserData?.IsFavorite = value
+                issued[handle] = updated
+            }
             response = try JSONSerialization.data(withJSONObject:["favorite":value])
         #if os(tvOS) && BLUEFIN_GPUI_TV
         case "recordings":

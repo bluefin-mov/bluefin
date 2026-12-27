@@ -1,0 +1,47 @@
+use vstd::prelude::*;
+
+verus! {
+pub fn occurrence(count: &mut usize, prior: usize, index: usize, indices: &mut Vec<usize>)
+    requires
+        *old(count) <= index < 10_000,
+        prior <= 10_000,
+        old(indices).len() <= index,
+        forall|i: int| 0 <= i < old(indices).len() ==> old(indices)@[i] < index,
+        forall|i: int, j: int| 0 <= i < j < old(indices).len() ==> old(indices)@[i] < old(indices)@[j],
+    ensures
+        *final(count) == *old(count) + 1,
+        final(indices)@ == if *old(count) >= prior { old(indices)@.push(index) } else { old(indices)@ },
+        final(indices).len() <= index + 1,
+        forall|i: int| 0 <= i < final(indices).len() ==> final(indices)@[i] <= index,
+        forall|i: int, j: int| 0 <= i < j < final(indices).len() ==> final(indices)@[i] < final(indices)@[j],
+{
+    // OCCURRENCE
+}
+
+pub enum LibraryMatch {
+    Matched(u128),
+    Missing,
+    Ambiguous,
+}
+
+pub fn preview(result: LibraryMatch, ids: &mut Vec<u128>, missed: usize, uncertain: usize)
+    -> (counts: (usize, usize))
+    requires
+        old(ids).len() + missed + uncertain < 5000,
+    ensures
+        final(ids).len() + counts.0 + counts.1 == old(ids).len() + missed + uncertain + 1,
+        match result {
+            LibraryMatch::Matched(id) => final(ids)@ == old(ids)@.push(id)
+                && counts == (missed, uncertain),
+            LibraryMatch::Missing => final(ids)@ == old(ids)@
+                && counts.0 == missed + 1 && counts.1 == uncertain,
+            LibraryMatch::Ambiguous => final(ids)@ == old(ids)@
+                && counts.0 == missed && counts.1 == uncertain + 1,
+        },
+{
+    let mut missing = missed;
+    let mut ambiguous = uncertain;
+    // PREVIEW
+    (missing, ambiguous)
+}
+}

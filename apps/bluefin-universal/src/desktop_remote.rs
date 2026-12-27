@@ -150,9 +150,20 @@ impl View {
                 Err(error) => ui.label(*error),
             };
             ui.label("Gateway username");
-            ui.text_edit_singleline(&mut self.name);
+            if egui::TextEdit::singleline(&mut self.name)
+                .id(egui::Id::new("remote-username")).show(ui).response.changed()
+            {
+                self.password.zeroize();
+                self.note = "";
+            }
             ui.label("Gateway password");
-            ui.add(egui::TextEdit::singleline(&mut *self.password).password(true));
+            // Masking alone leaves the plaintext recoverable via Undo across views.
+            egui::TextEdit::singleline(&mut *self.password)
+                .id(egui::Id::new("remote-password"))
+                .password(true)
+                .show(ui)
+                .state
+                .clear_undoer();
             if ui.add_enabled(target.is_ok(), egui::Button::new("Connect to desktop")).clicked() {
                 match Session::connect(self.link.trim(), self.name.clone(), std::mem::take(&mut self.password)) {
                     Ok(session) => { self.session = Some(session); ui.ctx().request_repaint(); }
@@ -164,4 +175,52 @@ impl View {
             !ui.button("Done").clicked()
         }).inner
     }
+}
+
+#[test]
+fn remote_password_cannot_be_restored_by_undo_after_disconnect() {
+    let ctx = egui::Context::default();
+    let show = |view: &mut View, events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new("remote-password")));
+            view.show(ctx, false);
+        });
+    };
+    let mut previous = View::default();
+    previous.password.push_str("disposable");
+    show(&mut previous, vec![]);
+    drop(previous);
+    let mut next = View::default();
+    show(
+        &mut next,
+        vec![egui::Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }],
+    );
+    assert!(next.password.is_empty());
+}
+
+#[test]
+fn remote_username_change_clears_password() {
+    let ctx = egui::Context::default();
+    let mut view = View::default();
+    view.password.push_str("disposable");
+    let input = egui::RawInput {
+        events: vec![egui::Event::Text("other".into())],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("remote-username")));
+        view.show(ctx, false);
+    });
+    assert_eq!(view.name, "other");
+    assert!(view.password.is_empty());
 }

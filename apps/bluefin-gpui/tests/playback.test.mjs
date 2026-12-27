@@ -1,23 +1,27 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { resolveObjectURL } from 'node:buffer'
 import { controls } from '../site/playback.js'
+import { openMusic } from '../music-session.js'
 
 function fixture() {
   let prompts = 0
   const handlers = {}
-  const browser = {
+  const browser = Object.assign(new EventTarget(), {
+    URL,
     navigator: {mediaSession:{
       setActionHandler(name, handler) { handlers[name] = handler },
       setPositionState(state) { this.position = state }
     }},
     MediaMetadata: class { constructor(meta) {Object.assign(this,meta)} }
-  }
+  })
   const element = () => Object.assign(new EventTarget(), {
     isConnected:true, paused:false, currentTime:2, duration:90, playbackRate:1,
+    hasAttribute(key) { return key === 'data-bluefin-song' && !!this.song },
     pause(){this.paused=true}, async play(){this.paused=false},
     remote:{async prompt(){prompts++}}
   })
-  return { element, handlers, session:browser.navigator.mediaSession, api:controls(browser, async () => ({ audioCodec: 'flac' })), prompts:()=>prompts }
+  return { browser, element, handlers, session:browser.navigator.mediaSession, api:controls(browser, async () => ({ audioCodec: 'flac' })), prompts:()=>prompts }
 }
 
 test('system controls own only the current player and stop on dismissal', () => {
@@ -303,4 +307,203 @@ test('slow media counts only playable seconds and the current transfer, and stop
   assert(notice.hidden && details.hidden)
   assert.equal(clip.__bluefinTransfer,undefined)
   assert.equal(stats.textContent,'')
+})
+
+function songFixture() {
+  const f = fixture()
+  const media = Object.assign(f.element(), {song:true, currentSrc:'blob:private-media'})
+  const calls = []
+  const open = (library = false, offset = 0, multiple = true) =>
+    openMusic(media, library, offset, multiple, (...args) => calls.push(args), f.browser)
+  return {...f, media, calls, open, emit:type => media.dispatchEvent(new Event(type))}
+}
+
+test('static music waits for admission and shares only a verified track title', async () => {
+  const {browser, api, media, open, handlers, session} = songFixture()
+  browser.bluefinPlaying = api.attach
+  const shares = []
+  browser.navigator.share = async data => shares.push(data)
+  api.attach(media,'unverified local name','Private library',false)
+  assert.equal(open(true), undefined)
+  assert.equal(session.metadata, undefined)
+  assert.equal(handlers.play, undefined)
+  assert(!api.canShare())
+  media.__bluefinOutputOwner = {}
+  const owner = open(true)
+  owner.publish('Song', 'Artist', 'Album', new Uint8Array([1,2,3]))
+  const {artwork, ...tags} = session.metadata
+  assert.deepEqual(tags, {title:'Song', artist:'Artist', album:'Album'})
+  assert.equal(artwork.length, 1)
+  const src = artwork[0].src
+  assert.match(src, /^blob:/)
+  assert.notEqual(src, media.currentSrc)
+  assert.equal(resolveObjectURL(src).type, 'image/png')
+  assert.deepEqual([...new Uint8Array(await resolveObjectURL(src).arrayBuffer())], [1,2,3])
+  api.dock(true)
+  await api.share()
+  owner.publish('Updated', 'Artist', 'Album', 'https://example.invalid/art')
+  assert.equal(resolveObjectURL(src), undefined)
+  assert.equal(session.metadata.artwork, undefined)
+  await api.share()
+  api.clear(media)
+  assert.equal(open(true), undefined)
+  await api.share()
+  assert.deepEqual(shares, [{text:'Song'},{text:'Updated'}])
+  assert.equal(session.metadata, null)
+  assert.equal(handlers.nexttrack, null)
+})
+
+test('the packaged player routes supported actions to the queue and follows its clock', () => {
+  const {media, calls, open, handlers, session, emit} = songFixture()
+  media.__bluefinOutputOwner = {}
+  const owner = open(true, 20)
+  assert.deepEqual(session.position, {duration:110, position:22, playbackRate:1})
+  handlers.play()
+  handlers.pause()
+  handlers.previoustrack()
+  handlers.nexttrack()
+  handlers.seekto({seekTime:37})
+  handlers.seekbackward({seekOffset:50})
+  handlers.seekforward({seekOffset:8})
+  handlers.seekforward()
+  handlers.seekto({seekTime:200})
+  handlers.seekto({seekTime:NaN})
+  handlers.seekto({seekTime:'23'})
+  handlers.seekforward({seekOffset:-3})
+  handlers.seekbackward({seekOffset:Infinity})
+  handlers.stop()
+  assert.deepEqual(calls, [['play',0],['pause',0],['previoustrack',0],['nexttrack',0],
+    ['seek',37],['seek',20],['seek',30],['seek',37],['seek',110],['stop',0]])
+  assert.equal(media.currentTime, 2)
+  media.currentTime = 4.5
+  emit('timeupdate')
+  assert.equal(session.position.position, 24.5)
+  media.playbackRate = 1.25
+  emit('ratechange')
+  assert.equal(session.position.playbackRate, 1.25)
+  media.paused = true
+  emit('pause')
+  assert.equal(session.playbackState, 'paused')
+  media.paused = false
+  emit('playing')
+  assert.equal(session.playbackState, 'playing')
+  media.currentTime = 110
+  emit('seeked')
+  assert.equal(session.position.position, 110)
+  media.duration = Infinity
+  emit('durationchange')
+  handlers.seekto({seekTime:5})
+  assert.equal(calls.length, 10)
+  assert.equal(session.position, undefined)
+  owner.close()
+  assert.equal(session.playbackState, 'none')
+})
+
+test('the same decoder can switch tracks without stale actions, artwork, or metadata', () => {
+  const {media, calls, open, handlers, session, emit} = songFixture()
+  media.__bluefinOutputOwner = {}
+  const first = open(true)
+  first.publish('Old', 'Old artist', '', new Uint8Array([8]))
+  const url = session.metadata.artwork[0].src
+  const lateNext = handlers.nexttrack
+  media.__bluefinOutputOwner = {}
+  lateNext()
+  assert.equal(session.metadata, null)
+  assert.equal(resolveObjectURL(url), undefined)
+  const second = open(true, 0, false)
+  second.publish('Selected', 'Artist', 'Album')
+  first.publish('Late', 'Late', 'Late')
+  first.close()
+  lateNext()
+  assert.deepEqual(calls, [])
+  assert.equal(session.metadata.title, 'Selected')
+  assert.equal(handlers.previoustrack, null)
+  assert.equal(handlers.nexttrack, null)
+  handlers.play()
+  assert.deepEqual(calls, [['play',0]])
+  delete media.__bluefinOutputOwner
+  emit('emptied')
+  assert.equal(session.metadata, null)
+  assert.equal(handlers.play, null)
+  assert.equal(session.position, undefined)
+})
+
+test('a saved movie callback and a late song binding cannot take over a new selection', () => {
+  const {api, browser, element, media, handlers, open, session} = songFixture()
+  browser.bluefinPlaying = api.attach
+  const movie = element()
+  api.attach(movie, 'Movie', '', true)
+  const oldPause = handlers.pause
+  api.attach(media, 'Unverified', '', false)
+  open().publish('Song', '', '')
+  oldPause()
+  assert(!movie.paused)
+  api.attach(movie, 'Next movie', '', true)
+  assert.equal(open(), undefined)
+  assert.equal(session.metadata.title, 'Next movie')
+  handlers.pause()
+  assert(movie.paused)
+  api.clear(movie)
+})
+
+test('retiring media, leaving the page or changing selection retires all saved callbacks', () => {
+  for (const event of ['bluefin-retire-media','pagehide','select','error','disconnect','video']) {
+    const {browser, api, element, media, calls, open, handlers, session, emit} = songFixture()
+    api.attach(media, 'Local file', '', false)
+    const owner = open()
+    owner.publish('Tag', '', '', new Uint8Array([1]))
+    const url = session.metadata.artwork[0].src
+    const old = Object.values(handlers)
+    if (event === 'select') api.attach(element(), 'Movie', '', true)
+    else if (event === 'error') media.error = {code:4}
+    else if (event === 'disconnect') media.isConnected = false
+    else if (event === 'video') media.videoWidth = 100
+    else browser.dispatchEvent(new Event(event))
+    emit('loadedmetadata')
+    for (const callback of old) callback({seekTime:10})
+    owner.publish('Stale', 'Artist', 'Album')
+    assert.deepEqual(calls, [])
+    assert.equal(resolveObjectURL(url), undefined)
+    assert.equal(session.metadata?.title, event === 'select' ? 'Movie' : undefined)
+    assert.equal(handlers.nexttrack, null)
+    if (event !== 'select') {
+      assert.equal(session.position, undefined)
+      assert.equal(session.playbackState, 'none')
+      assert(!api.canShare())
+    }
+  }
+})
+
+test('untrusted tags, unsupported actions and unavailable APIs leave playback usable', () => {
+  const {browser, open, session, calls, handlers} = songFixture()
+  const register = session.setActionHandler
+  session.setActionHandler = (name, run) => {
+    if (name === 'stop' || !run && name === 'pause') throw Error('unsupported')
+    register(name, run)
+  }
+  session.setPositionState = () => { throw Error('unsupported') }
+  const owner = open()
+  for (const text of ['file:///private/tag', 'blob:secret', 'https://example.invalid/', 'C:\\Music\\track',
+    'song\nkey', 'token=private', '00000000-0000-0000-0000-000000000001']) {
+    owner.publish(text, text, text)
+    assert.deepEqual({...session.metadata}, {title:'Bluefin', artist:'', album:''})
+  }
+  browser.MediaMetadata = class {
+    constructor(tags) {
+      if (tags.artwork) throw Error('text only')
+      Object.assign(this, tags)
+    }
+  }
+  owner.publish('Title', 'Artist', 'Album', new Uint8Array([1]))
+  assert.equal(session.metadata.title, 'Title')
+  assert.equal(handlers.stop, undefined)
+  handlers.nexttrack()
+  owner.close()
+  handlers.pause()
+  assert.deepEqual(calls, [['nexttrack',0]])
+  assert.equal(session.metadata, null)
+  delete browser.navigator.mediaSession
+  const without = open()
+  without.publish('Tags', 'Artist', 'Album')
+  without.close()
 })

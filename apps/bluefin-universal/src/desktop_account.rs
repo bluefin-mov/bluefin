@@ -595,6 +595,15 @@ fn lookup(token: &str) -> Result<Arc<Active>> {
     }
     Ok(owner)
 }
+pub(crate) fn music_server(session: &Session) -> Option<String> {
+    let owner = lookup(&session.token).ok()?;
+    if owner.session.user != session.user || owner.session.base != session.base {
+        return None;
+    }
+    let address: mesh_connect::ServerAddress =
+        serde_json::from_value(owner.fields["mesh"]["serverAddress"].clone()).ok()?;
+    Some(address.identity())
+}
 fn activate(saved: Value, cancel: &Cancellation) -> Result<Session> {
     let observed = GENERATION.load(Ordering::Acquire);
     if cancel.canceled() {

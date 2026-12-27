@@ -14,9 +14,21 @@ struct RemoteDestination: Identifiable {
     init?(_ address: String) {
         guard address.utf8.count <= 512,
               address.range(of: #"^https://[a-zA-Z0-9.-]+(?::[1-9][0-9]{0,4})?/(remote\.html|stream\.html\?hostId=(0|[1-9][0-9]{0,9})&appId=(0|[1-9][0-9]{0,9}))\z"#, options: .regularExpression) != nil,
-              let parts = URLComponents(string: address), let host = parts.host,
-              !host.hasSuffix("."), !host.contains(".."), (parts.port ?? 443) <= 65535,
-              let url = parts.url, url.absoluteString == address else { return nil }
+              var parts = URLComponents(string: address), let host = parts.host?.lowercased(),
+              host.utf8.count <= 253, (parts.port ?? 443) <= 65535,
+              parts.url?.absoluteString == address else { return nil }
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard let last = labels.last, labels.allSatisfy({
+            (1...63).contains($0.utf8.count) && !$0.hasPrefix("-") && !$0.hasSuffix("-")
+        }) else { return nil }
+        // Reject numeric shorthand before a browser can reinterpret the
+        // address. The reviewed authority is also the one used for login.
+        if last.allSatisfy(\.isNumber) || (last.hasPrefix("0x") && last.dropFirst(2).allSatisfy(\.isHexDigit)) {
+            guard labels.count == 4, labels.allSatisfy({ UInt8($0).map(String.init) == String($0) }) else { return nil }
+        }
+        parts.host = host
+        if parts.port == 443 { parts.port = nil }
+        guard let url = parts.url else { return nil }
         self.url = url
         if let fields = parts.queryItems {
             guard fields.count == 2, let host = UInt32(fields[0].value ?? ""),
@@ -44,13 +56,68 @@ struct RemoteSessionOwnership {
     func owns(_ ticket: Ticket) -> Bool { current === ticket }
 }
 
+enum RemoteInputFreshness {
+    static func allows(lastFrame: TimeInterval?, now: TimeInterval) -> Bool {
+        guard let lastFrame else { return false }
+        let age = now - lastFrame
+        return age >= 0 && age < 1
+    }
+}
+
+/// Convert one Moonlight Annex B access unit to length-prefixed H.264.
+/// Parameter sets and metadata alone cannot start or sustain a session.
+struct RemoteVideoPacket {
+    private(set) var frame = Data()
+    private(set) var sps = Data()
+    private(set) var pps = Data()
+
+    init?(_ packet: Data, waitingForKeyframe: Bool) throws {
+        let invalid = URLError(.cannotDecodeContentData)
+        guard packet.startIndex == 0, (11...4_194_310).contains(packet.count),
+              packet.first == 1, packet[1] <= 1 else { throw invalid }
+        if waitingForKeyframe && packet[1] != 1 { return nil }
+        let prefix = Data([0,0,1])
+        var next = packet.range(of:prefix, in:6..<packet.endIndex)
+        var hasSlice = false, hasIDR = false
+        frame.reserveCapacity(packet.count)
+        var count = 0
+        while let marker = next {
+            count += 1
+            guard count <= 1024 else { throw invalid }
+            let start = marker.upperBound
+            next = packet.range(of:prefix, in:start..<packet.endIndex)
+            var end = next?.lowerBound ?? packet.endIndex
+            while end > start && packet[end-1] == 0 { end -= 1 }
+            guard end > start else { throw invalid }
+            let kind = packet[start] & 31
+            if kind == 1 || kind == 5 {
+                guard end - start > 1 else { throw invalid }
+                hasSlice = true
+                if kind == 5 { hasIDR = true }
+            }
+            switch kind {
+            case 7, 8:
+                guard end - start <= 65535 else { throw invalid }
+                if kind == 7 { sps = packet.subdata(in:start..<end) }
+                else { pps = packet.subdata(in:start..<end) }
+            default:
+                var length = UInt32(end-start).bigEndian
+                withUnsafeBytes(of:&length) { frame.append(contentsOf:$0) }
+                frame.append(packet[start..<end])
+            }
+        }
+        guard count > 0 else { throw invalid }
+        guard hasSlice, !waitingForKeyframe || hasIDR else { return nil }
+    }
+}
+
 struct RemoteView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var address = ""
     @State private var destination: RemoteDestination?
     @State private var issue = ""
-    @State private var review = false
+    @State private var review: RemoteDestination?
     #if os(tvOS)
     @State private var username = ""
     @State private var password = ""
@@ -97,31 +164,42 @@ struct RemoteView: View {
                         #endif
                         if !issue.isEmpty { Text(issue).foregroundStyle(.secondary) }
                         Button("Review connection") {
-                            guard RemoteDestination(address) != nil else {
+                            guard let target = RemoteDestination(address) else {
                                 issue = "Use a valid HTTPS desktop link without credentials or extra parameters."
                                 return
                             }
-                            review = true
+                            #if os(tvOS)
+                            guard !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !password.isEmpty else {
+                                issue = "Enter your gateway username and password."
+                                return
+                            }
+                            #endif
+                            review = target
                         }.accessibilityIdentifier("reviewRemote")
                         Button("Done") { dismiss() }
                     }.padding().frame(maxWidth: 860)
                 }
             }
         }
-        .alert("Connect to \(RemoteDestination(address)?.authority ?? "")?", isPresented: $review) {
-            Button("Cancel", role: .cancel) {}
-            Button("Connect") {
-                guard phase == .active else { return }
-                issue = ""
-                destination = RemoteDestination(address)
+        .alert(item: $review) { target in
+            let mapping: String
+            if let host = target.hostID, let app = target.appID {
+                mapping = "Desktop host ID \(host), app ID \(app)"
+            } else {
+                mapping = "Bluefin screen viewer"
             }
-        } message: {
-            Text("Verify the address and Desktop mapping. Use a dedicated gateway account. The gateway receives your input and disconnecting leaves the host signed in.")
+            return Alert(title: Text("Connect to this computer?"),
+                         message: Text(verbatim: "\(target.authority)\n\(mapping)\n\nVerify the address and mapping. Use a dedicated gateway account. The site receives your input and disconnecting leaves the host signed in."),
+                         primaryButton: .default(Text("Connect")) {
+                guard phase == .active, RemoteDestination(address)?.id == target.id else { return }
+                issue = ""
+                destination = target
+            }, secondaryButton: .cancel())
         }
         .onChange(of: phase) { value in
             if value != .active {
                 destination = nil
-                review = false
+                review = nil
                 #if os(tvOS)
                 password = ""
                 #endif
@@ -133,7 +211,13 @@ struct RemoteView: View {
             else { dismiss() }
         }
         #endif
-        .onDisappear { destination = nil }
+        .onDisappear {
+            destination = nil
+            review = nil
+            #if os(tvOS)
+            password = ""
+            #endif
+        }
     }
 }
 
@@ -158,10 +242,17 @@ private struct RemoteSurface: RemoteRepresentable {
         }
         func webView(_ view: WKWebView, decidePolicyFor response: WKNavigationResponse,
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-            decisionHandler(response.isForMainFrame && response.response.url == url && response.canShowMIMEType ? .allow : .cancel)
+            let status = (response.response as? HTTPURLResponse)?.statusCode ?? 0
+            let allowed = response.isForMainFrame && response.response.url == url &&
+                response.canShowMIMEType && (200..<300).contains(status)
+            decisionHandler(allowed ? .allow : .cancel)
+            if response.isForMainFrame && !allowed { fail("The gateway did not return the requested desktop.") }
         }
         func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
             fail("The desktop could not open. Check the gateway address, network and TLS certificate.")
+        }
+        func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            fail("The desktop could not finish loading. Check the gateway and network.")
         }
         func webViewWebContentProcessDidTerminate(_ view: WKWebView) { fail("The desktop closed.") }
         @available(macOS 12, iOS 15, *)
@@ -173,9 +264,11 @@ private struct RemoteSurface: RemoteRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.allowsAirPlayForMediaPlayback = false
         config.mediaTypesRequiringUserActionForPlayback = []
         #if !os(macOS)
         config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = false
         #endif
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
@@ -365,11 +458,12 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
     private var inputBusy = false
     private var accepted = false
     private var ownership = RemoteSessionOwnership()
-    private var lastVideo = Date()
+    private var lastVideo: TimeInterval?
     private var watchdog: Task<Void,Never>?
 
     func stop() {
         ownership.stop()
+        lastVideo = nil
         inputBusy = false
         watchdog?.cancel()
         watchdog = nil
@@ -440,12 +534,13 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
                 "supported_codecs":1, "preferred_codecs":1]
             let payload = try JSONSerialization.data(withJSONObject:["Request":options])
             try await ws.send(.string(String(decoding:payload, as:UTF8.self)))
-            lastVideo = Date()
+            let started = ProcessInfo.processInfo.systemUptime
             watchdog = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     guard !Task.isCancelled, let self, self.ownership.owns(ticket) else { return }
-                    if Date().timeIntervalSince(self.lastVideo) > 20 {
+                    if ProcessInfo.processInfo.systemUptime - (self.lastVideo ?? started) > 20 {
+                        self.status = "No desktop video. Check the host display and gateway."
                         self.stop()
                         return
                     }
@@ -473,7 +568,6 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
                     guard accepted, packet.count > 0 else { throw URLError(.badServerResponse) }
                     if packet.first == 1 {
                         try await render(packet, ticket: ticket)
-                        lastVideo = Date()
                     } else if packet.first == 2 && format != nil {
                         audio?.submit(packet)
                     }
@@ -485,46 +579,44 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
             status = "Disconnected. Check the gateway, Sunshine pairing and H.264 support."
         }
     }
+    private var canSendTap: Bool {
+        guard format != nil, RemoteInputFreshness.allows(
+            lastFrame: lastVideo, now: ProcessInfo.processInfo.systemUptime
+        ) else { return false }
+        if #available(tvOS 17, *) {
+            return layer.sampleBufferRenderer.status == .rendering
+        } else {
+            return layer.status == .rendering
+        }
+    }
+
     func tap(_ code: UInt8) {
-        guard let ws = socket, format != nil, !inputBusy else { return }
+        guard let ws = socket, !inputBusy, canSendTap else { return }
         inputBusy = true
         Task {
             defer { if socket === ws { inputBusy = false } }
+            // Recheck after scheduling. Once key-down is sent, release the
+            // key on this same socket even if the picture has since stalled.
+            guard socket === ws, canSendTap else { return }
             do {
                 for action: UInt8 in [3,4] {
                     guard socket === ws, !Task.isCancelled else { return }
                     try await ws.send(.data(Data([0,6,2,14,0,0,0,0,10,action,0,0,0,0,code,0,0,0,0])))
                 }
-            } catch { if socket === ws { stop() } }
+            } catch {
+                if socket === ws {
+                    status = "Disconnected while sending input."
+                    stop()
+                }
+            }
         }
     }
 
     private func render(_ packet: Data, ticket: RemoteSessionOwnership.Ticket) async throws {
         let invalid = URLError(.cannotDecodeContentData)
-        guard packet.count >= 11, packet[1] <= 1 else { throw invalid }
-        if format == nil && packet[1] != 1 { return }
-        let prefix = Data([0,0,1])
-        var next = packet.range(of:prefix, in:6..<packet.endIndex)
-        var frame = Data(), sps = Data(), pps = Data()
-        frame.reserveCapacity(packet.count)
-        var count = 0
-        while let marker = next {
-            count += 1
-            guard count <= 1024 else { throw invalid }
-            let start = marker.upperBound
-            next = packet.range(of:prefix, in:start..<packet.endIndex)
-            var end = next?.lowerBound ?? packet.endIndex
-            while end > start && packet[end-1] == 0 { end -= 1 }
-            guard end > start else { throw invalid }
-            switch packet[start] & 31 {
-            case 7: sps = packet.subdata(in:start..<end)
-            case 8: pps = packet.subdata(in:start..<end)
-            default:
-                var length = UInt32(end-start).bigEndian
-                withUnsafeBytes(of:&length) { frame.append(contentsOf:$0) }
-                frame.append(packet[start..<end])
-            }
-        }
+        guard let video = try RemoteVideoPacket(packet, waitingForKeyframe: format == nil) else { return }
+        let sps = video.sps, pps = video.pps, frame = video.frame
+        var candidate = format
         if !sps.isEmpty && !pps.isEmpty {
             var nextFormat: CMVideoFormatDescription?
             let result = sps.withUnsafeBytes { (s:UnsafeRawBufferPointer) in
@@ -536,10 +628,10 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
                 }
             }
             guard result == noErr else { throw invalid }
-            format = nextFormat
+            candidate = nextFormat
         }
-        guard let format, !frame.isEmpty else { throw invalid }
-        let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+        guard let candidate else { throw invalid }
+        let dimensions = CMVideoFormatDescriptionGetDimensions(candidate)
         guard dimensions.width > 0, dimensions.width <= 3840, dimensions.height > 0, dimensions.height <= 2160 else { throw invalid }
         // Preserve encoded-frame order and let AVFoundation apply backpressure.
         // Only this packet is held while waiting, with no polling on the main
@@ -573,7 +665,7 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
         var timing = CMSampleTimingInfo(duration:.invalid,
             presentationTimeStamp:CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp:.invalid)
         guard copied == noErr, CMSampleBufferCreateReady(allocator:nil, dataBuffer:block,
-            formatDescription:format, sampleCount:1, sampleTimingEntryCount:1, sampleTimingArray:&timing,
+            formatDescription:candidate, sampleCount:1, sampleTimingEntryCount:1, sampleTimingArray:&timing,
             sampleSizeEntryCount:1, sampleSizeArray:&size, sampleBufferOut:&sample) == noErr,
             let sample else { throw invalid }
         if let entries = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary:true) as? [NSMutableDictionary] {
@@ -584,6 +676,9 @@ private final class NoRemoteRedirects: NSObject, URLSessionTaskDelegate {
         } else {
             layer.enqueue(sample)
         }
+        // Only submitted pictures authorize input or renew the video deadline.
+        format = candidate
+        lastVideo = ProcessInfo.processInfo.systemUptime
         if !status.isEmpty && status != "Audio unavailable" {
             status = audio == nil ? "Audio unavailable" : ""
         }

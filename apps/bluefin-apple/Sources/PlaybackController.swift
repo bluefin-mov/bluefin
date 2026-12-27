@@ -575,11 +575,16 @@ import Network
             episodeRequest?.cancel()
             episodeRequest = Task { [weak self] in
                 let page: ItemPage? = try? await RustBridge.call("seriesEpisodes", session: session,
-                    fields: ["seriesId": series, "startItemId": itemID, "limit": 2, "playerPage": true])
-                guard let self, !self.stopped, !Task.isCancelled, let page,
-                      let next = PlayerEpisodes.next(after: self.item, in: page.Items) else { return }
-                self.followingEpisode = next
-                self.onNext = { [weak self] in self?.onEpisode?(next, false) }
+                    fields: ["seriesId": series, "adjacentTo": itemID, "limit": 3, "playerPage": true])
+                guard let self, !self.stopped, !Task.isCancelled, self.item.Id == itemID, let page else { return }
+                let episodes = PlayerEpisodes.neighbors(of: self.item, in: page.Items)
+                self.onPrevious = episodes.previous.map { previous in
+                    { [weak self] in self?.onEpisode?(previous, false) }
+                }
+                self.onNext = episodes.next.map { next in
+                    { [weak self] in self?.onEpisode?(next, false) }
+                }
+                self.followingEpisode = episodes.next
             }
         }
         segmentRequest?.cancel()

@@ -109,100 +109,8 @@ pub(super) fn request(user: Uuid, term: &str) -> Request {
     }
     request
 }
-impl Bluefin {
-    pub(super) fn music_library_controls(&self, ink: u32, cx: &Context<Self>) -> gpui::Div {
-        let mut lanes = div().flex().flex_wrap().gap_2();
-        for (i, lane) in Lane::ALL.into_iter().enumerate() {
-            lanes = lanes.child(
-                self.button(
-                    [
-                        "music-recent",
-                        "music-albums",
-                        "music-artists",
-                        "music-songs",
-                        "music-playlists",
-                        "music-favorites",
-                    ][i],
-                    lane.name(),
-                    ink,
-                )
-                .when(self.my_library() && lane == self.music_lane, |d| {
-                    d.bg(rgba((PERIWINKLE << 8) | 85))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.music_lane = lane;
-                    this.all_titles = true;
-                    this.category.clear();
-                    this.source.clear();
-                    this.selected = 0;
-                    this.reset_scroll();
-                    this.changed(cx);
-                })),
-            );
-        }
-        lanes = lanes.child(
-            self.button("music-explore", "Explore", ink)
-                .when(!self.my_library(), |d| d.bg(rgba((PERIWINKLE << 8) | 85)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.all_titles = false;
-                    this.selected = 0;
-                    this.reset_scroll();
-                    this.changed(cx);
-                })),
-        );
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(lanes)
-            .when(!self.music_import.notice.is_empty(), |d| {
-                d.child(div().text_sm().child(self.music_import.notice.clone()))
-            })
-            .when(
-                self.music_import
-                    .preview
-                    .as_ref()
-                    .is_some_and(|p| !p.ids.is_empty()),
-                |d| {
-                    d.child(
-                        self.button(
-                            "music-import-confirm",
-                            if cfg!(feature = "static-site") {
-                                "Save in this browser"
-                            } else {
-                                "Create private playlist"
-                            },
-                            ink,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.confirm_music_playlist(cx))),
-                    )
-                },
-            )
-            .when(self.music_import.preview.is_some(), |d| {
-                d.child(
-                    self.button("music-import-cancel", "Cancel import", ink)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.music_import = Default::default();
-                            this.changed(cx);
-                        })),
-                )
-            })
-            .child(
-                div().flex().flex_wrap().gap_2().child(
-                    self.button(
-                        "music-services-import",
-                        if attached::available() {
-                            "Apple Music & imports"
-                        } else {
-                            "Import playlist"
-                        },
-                        ink,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.open_music_services(cx))),
-                ),
-            )
-    }
-}
+#[path = "music_view.rs"]
+mod presentation;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +148,7 @@ mod tests {
 }
 
 use bluefin_contract::music_services::{
-    ImportFormat, ImportRequest, Track as ImportTrack, import_playlist,
+    ImportFormat, ImportRequest, LibraryMatch, import_playlist, library_match, recording_key,
 };
 fn normalized(value: &str) -> String {
     value
@@ -249,54 +157,60 @@ fn normalized(value: &str) -> String {
         .join(" ")
         .to_lowercase()
 }
-fn choose(track: &ImportTrack, rows: &[serde_json::Value]) -> Option<Uuid> {
-    let mut matches = rows
-        .iter()
-        .filter(|row| row["Type"] == "Audio")
-        .filter(|row| {
-            if let Some(isrc) = track.isrc.as_deref().filter(|s| !s.is_empty()) {
-                if let Some(code) = row["ProviderIds"].as_object().and_then(|p| {
-                    p.iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("isrc"))
-                        .and_then(|(_, v)| v.as_str())
-                }) {
-                    return code.replace('-', "").eq_ignore_ascii_case(isrc);
+fn rank(row: &Tile) -> Option<music_policy::Source> {
+    use music_policy::Source;
+    if !shuffle::song(row) || row.plan["playable"] == false {
+        return None;
+    }
+    Some(match row.source.as_str() {
+        attached::SOURCE if row.plan["appleMusic"] == true => Source::AppleMusic,
+        instance::LIBRARY | plex_source::SOURCE => Source::Nas,
+        instance::DEVICE | attached::SOURCE | "browser-files" => Source::Device,
+        _ => Source::Other,
+    })
+}
+
+/// Preserve the earliest position and keep different editions. A title or
+/// filename by itself is never an identity, even within a single provider.
+pub(super) fn unify(rows: &mut Vec<&Tile>) {
+    let mut first = std::collections::HashMap::new();
+    let mut count = 0;
+    for index in 0..rows.len() {
+        let row = rows[index];
+        if let Some(record) = row.plan.get("recording").and_then(recording_key) {
+            let position = *first.entry(record).or_insert(count);
+            if position < count {
+                if music_policy::prefer(rank(rows[position]), rank(row)) {
+                    rows[position] = row;
                 }
+                continue;
             }
-            if normalized(row["Name"].as_str().unwrap_or_default()) != normalized(&track.title)
-                || track.artists.is_empty()
-            {
-                return false;
-            }
-            let mut artists = row["Artists"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| s.as_str())
-                .map(normalized)
-                .collect::<Vec<_>>();
-            artists.extend(
-                row["ArtistItems"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v["Name"].as_str())
-                    .map(normalized),
-            );
-            track
-                .artists
-                .iter()
-                .all(|a| artists.contains(&normalized(a)))
-        })
-        .filter_map(|row| row["Id"].as_str().and_then(|id| Uuid::parse_str(id).ok()));
-    let id = matches.next()?;
-    matches.next().is_none().then_some(id)
+        }
+        rows[count] = row;
+        count += 1;
+    }
+    rows.truncate(count);
+}
+fn match_candidates(
+    track: &bluefin_contract::music_services::Track,
+    page: &serde_json::Value,
+) -> Result<LibraryMatch, String> {
+    let rows = page["Items"]
+        .as_array()
+        .ok_or("Invalid library search response.")?;
+    if page["TotalRecordCount"]
+        .as_u64()
+        .map_or(rows.len() >= 60, |n| n > rows.len() as u64)
+    {
+        return Ok(LibraryMatch::Ambiguous);
+    }
+    Ok(library_match(track, rows))
 }
 struct Preview {
     name: String,
     ids: Vec<Uuid>,
     missing: usize,
-    duplicates: usize,
+    ambiguous: usize,
 }
 async fn match_playlist(
     session: bluefin_universal::protocol::Session,
@@ -312,9 +226,9 @@ async fn match_playlist(
         return Err("Choose a named playlist with 1–3,000 tracks.".into());
     }
     let mut ids = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut missing = 0;
-    let mut duplicates = 0;
+
+    let mut missing = input.skipped;
+    let mut ambiguous = 0;
     // Limit simultaneous searches without reordering the user's playlist.
     let matches: Vec<_> = stream::iter(input.tracks)
         .map(|track| {
@@ -329,31 +243,24 @@ async fn match_playlist(
                     ("Limit", "60".into()),
                 ];
                 let page = api(&session.base, &session.token, "GET", "Items", &query, None).await?;
-                let rows = page["Items"]
-                    .as_array()
-                    .ok_or("Invalid library search response.")?;
-                Ok::<_, String>(choose(&track, rows))
+                match_candidates(&track, &page)
             }
         })
         .buffered(4)
         .try_collect()
         .await?;
     for result in matches {
-        if let Some(id) = result {
-            if seen.insert(id) {
-                ids.push(id);
-            } else {
-                duplicates += 1;
-            }
-        } else {
-            missing += 1;
+        match result {
+            LibraryMatch::Matched(id) => ids.push(id),
+            LibraryMatch::Missing => missing += 1,
+            LibraryMatch::Ambiguous => ambiguous += 1,
         }
     }
     Ok(Preview {
         name: input.name.trim().into(),
         ids,
         missing,
-        duplicates,
+        ambiguous,
     })
 }
 async fn commit_playlist(
@@ -413,10 +320,10 @@ async fn commit_playlist(
     }
     api(&session.base,&session.token,"POST","Playlists",&[],Some(json!({"Name":p.name,"UserId":session.user,"Ids":p.ids,"MediaType":"Audio","IsPublic":false}))).await?;
     Ok(format!(
-        "Imported {} songs · {} unmatched · Duplicates removed · {}.",
+        "Imported {} songs · {} unmatched · {} ambiguous.",
         p.ids.len(),
         p.missing,
-        p.duplicates
+        p.ambiguous
     ))
 }
 #[derive(Default)]
@@ -446,6 +353,11 @@ impl ImportState {
         }
     }
 }
+impl ImportState {
+    pub(super) fn busy(&self) -> bool {
+        self.matching.is_some() || self.saving.is_some()
+    }
+}
 impl Bluefin {
     pub(super) fn import_music_playlist(&mut self, raw: String, cx: &mut Context<Self>) {
         if raw.len() > 1_000_000 {
@@ -453,7 +365,7 @@ impl Bluefin {
             self.changed(cx);
             return;
         }
-        if self.music_import.matching.is_some() || self.music_import.saving.is_some() {
+        if self.music_import.busy() {
             return;
         }
         let Some(session) = self
@@ -515,11 +427,11 @@ impl Bluefin {
             match result {
                 Ok(p) => {
                     self.music_import.notice = format!(
-                        "{} · {} matched songs · {} unmatched or ambiguous · Duplicates removed · {}. Only matched songs will be saved.",
+                        "{} · {} matched · {} unavailable · {} ambiguous. Save matched songs in playlist order.",
                         p.name,
                         p.ids.len(),
                         p.missing,
-                        p.duplicates
+                        p.ambiguous
                     );
                     self.music_import.preview = Some(p);
                 }
@@ -535,6 +447,10 @@ impl Bluefin {
             self.music_import.saving = None;
             if result.is_ok() {
                 self.music_lane = Lane::Playlists;
+                self.all_titles = true;
+                self.source.clear();
+                self.category.clear();
+                self.searching = false;
                 self.query.clear();
                 self.selected = 0;
                 self.reset_scroll();
@@ -549,6 +465,66 @@ impl Bluefin {
 #[cfg(test)]
 mod import_tests {
     use super::*;
+    use bluefin_contract::music_services::Track as ImportTrack;
+    #[test]
+    fn safe_merges_keep_editions_and_unidentified_songs_separate() {
+        use serde_json::json;
+        let song = |id: u128, source: &str, explicit: bool| {
+            let mut t = instance::tile(
+                &bluefin_universal::protocol::Item {
+                    kind: "Audio".into(),
+                    name: "Test tone".into(),
+                    id: Uuid::from_u128(id),
+                    ..Default::default()
+                },
+                String::new(),
+                Shelf::Music,
+                None,
+            )
+            .unwrap();
+            t.source = source.into();
+            t.plan = json!({"recording":{"Type":"Audio","Id":Uuid::from_u128(id),"Name":"Test tone",
+                "Artists":["Test signal"],"Album":"Calibration","IsExplicit":explicit,
+                "ProviderIds":{"ISRC":"USABC2400001"},"RunTimeTicks":1200000000}});
+            t
+        };
+        let local = song(1, instance::DEVICE, false);
+        let server = song(2, instance::LIBRARY, false);
+        let alternate = song(3, instance::LIBRARY, true);
+        let mut unknown = song(4, instance::LIBRARY, false);
+        unknown.plan["recording"]["ProviderIds"] = json!({});
+        let mut preferred = song(5, attached::SOURCE, false);
+        preferred.plan["appleMusic"] = true.into();
+        let mut visible = vec![&local, &unknown, &server, &alternate];
+        unify(&mut visible);
+        assert_eq!(
+            visible.iter().map(|item| &item.id).collect::<Vec<_>>(),
+            [&server.id, &unknown.id, &alternate.id]
+        );
+        visible.push(&preferred);
+        unify(&mut visible);
+        assert_eq!(visible.len(), 3);
+        assert_eq!(visible[0].id, preferred.id);
+        preferred.plan["playable"] = false.into();
+        let mut fallback = vec![&preferred, &server];
+        unify(&mut fallback);
+        assert_eq!(fallback[0].id, server.id);
+    }
+    fn choose(track: &ImportTrack, rows: &[serde_json::Value]) -> Option<Uuid> {
+        match library_match(track, rows) {
+            LibraryMatch::Matched(id) => Some(id),
+            _ => None,
+        }
+    }
+    #[test]
+    fn partial_pages_cannot_masquerade_as_unique_matches() {
+        let track: ImportTrack = serde_json::from_value(
+            serde_json::json!({"id":"x","title":"Song","artists":["Artist"]}),
+        )
+        .unwrap();
+        let page = serde_json::json!({"TotalRecordCount":2,"Items":[{"Id":Uuid::from_u128(1),"Type":"Audio","Name":"Song","Artists":["Artist"]}]});
+        assert_eq!(match_candidates(&track, &page), Ok(LibraryMatch::Ambiguous));
+    }
     use serde_json::json;
     #[test]
     fn import_requires_matching_artists_and_rejects_ambiguous_releases() {

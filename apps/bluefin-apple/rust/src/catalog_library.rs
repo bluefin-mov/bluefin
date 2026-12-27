@@ -85,10 +85,23 @@ pub(super) fn provider_ids(value: &Value) -> Value {
         return json!({});
     };
     for (key, raw) in ids {
-        let Some(provider) = canonical_provider_name(key) else {
+        let apple_music = matches!(key.to_ascii_lowercase().as_str(), "applemusic" | "applemusiccatalog");
+        let provider = if apple_music {
+            "AppleMusic"
+        } else if let Some(provider) = canonical_provider_name(key) {
+            provider
+        } else {
             continue;
         };
-        let Some((_, id)) = raw.as_str().and_then(|raw| normalize_provider_id(key, raw)) else {
+        let id = if apple_music {
+            raw.as_str()
+                .filter(|id| (1..=20).contains(&id.len()) && !id.starts_with('0')
+                    && id.bytes().all(|byte| byte.is_ascii_digit()))
+                .map(str::to_owned)
+        } else {
+            raw.as_str().and_then(|raw| normalize_provider_id(key, raw)).map(|(_, id)| id)
+        };
+        let Some(id) = id else {
             normalized.insert(provider, None);
             continue;
         };
@@ -160,6 +173,19 @@ mod tests {
             provider_ids(&json!({"Tmdb":"603","tmdb":"invalid"})),
             json!({})
         );
+    }
+
+    #[test]
+    fn catalog_music_projection_retains_one_exact_public_apple_identity() {
+        assert_eq!(provider_ids(&json!({"AppleMusic":"123", "AppleMusicCatalog":"123",
+            "token":"private", "MusicBrainzRecording":"9235e22e-afbd-48f7-b329-21dae6da2810"})),
+            json!({"AppleMusic":"123", "MusicBrainzRecording":"9235e22e-afbd-48f7-b329-21dae6da2810"}));
+        for invalid in ["", "0", "0123", "-123", "12x", "https://music.apple.com/song/123", "123456789012345678901"] {
+            assert_eq!(provider_ids(&json!({"AppleMusic":invalid})), json!({}));
+            assert_eq!(provider_ids(&json!({"AppleMusic":"123", "applemusiccatalog":invalid})), json!({}));
+        }
+        assert_eq!(provider_ids(&json!({"AppleMusic":"123", "AppleMusicCatalog":"456"})), json!({}));
+        assert_eq!(provider_ids(&json!({"AppleMusic":123})), json!({}));
     }
 
     #[test]

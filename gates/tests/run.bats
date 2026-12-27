@@ -10,8 +10,22 @@ setup() {
   TMP="$BATS_TEST_TMPDIR"
   cd "$TMP" || exit 1
   mkdir -p repo bin
-  cp -r "$GATES" repo/gates
+  cp -R "$GATES" repo/gates
   for gate in verify adoption roundtrip parity bench; do fake_gate "repo/gates/$gate/run.sh"; done
+  # Only exercise the runner here. Proof drivers have separate tests and
+  # need the actual application sources and a pinned release environment.
+  for proof in playback music; do
+    cat > "repo/gates/$proof/verify.py" <<'EOS'
+import os, sys
+from pathlib import Path
+name = Path(__file__).parent.name
+print("checking " + name)
+if os.environ.get("FAKE_FAIL_PROOF") == name:
+    sys.exit(1)
+with open(sys.argv[sys.argv.index("--out") + 1], "x") as receipt:
+    receipt.write(name)
+EOS
+  done
   cat > repo/gates/bench/gate.py <<'EOS'
 import os, sys
 with open(os.environ["FAKE_CALLS"], "a") as calls:
@@ -52,7 +66,7 @@ case "$1 $2" in
 esac
 echo "unexpected docker $*" >&2; exit 99
 EOS
-  for tool in k6 ffmpeg ffprobe taskset sqlite3; do printf '#!/usr/bin/env bash\nexit 0\n' > "bin/$tool"; done
+  for tool in k6 ffmpeg ffprobe taskset sqlite3 curl; do printf '#!/usr/bin/env bash\nexit 0\n' > "bin/$tool"; done
   chmod +x bin/*
   PATH="$TMP/bin:$PATH"
   ORACLE=$(cat repo/gates/bench/testdata/jellyfin-image.txt)
@@ -67,7 +81,7 @@ EOS
   mkdir -p "$fixtures/oracle" "$fixtures/media" "$ROOT/fixtures/bench-testdata/jellyfin"
   touch "$fixtures/oracle/smoke-jellyfin-12.4.txt" "$ROOT/fixtures/bench-testdata/ids.json" \
     "$ROOT/fixtures/bench-testdata/jellyfin/preparation.json"
-  unset FAKE_RC_verify FAKE_RC_adoption FAKE_RC_roundtrip FAKE_RC_parity FAKE_RC_bench FAKE_SLEEP FAKE_IDLE FAKE_LEFT FAKE_DOCKER_DOWN FAKE_MOVE \
+  unset FAKE_FAIL_PROOF FAKE_RC_verify FAKE_RC_adoption FAKE_RC_roundtrip FAKE_RC_parity FAKE_RC_bench FAKE_SLEEP FAKE_IDLE FAKE_LEFT FAKE_DOCKER_DOWN FAKE_MOVE \
     FERROFIN_ADOPTION_FIXTURES ADOPTION_ORACLE ADOPTION_WORK_DIR FERROFIN_BENCH_IMAGE PARITY_PIN   # a developer's own exports
 }
 
@@ -112,7 +126,10 @@ session() { # the one session directory made under the root
   [[ "${lines[4]}" == "parity: gates/parity/run.sh --oracle "*" --ferrofin ferrofin:test "*"--requests gates/parity/requests/sweep --requests gates/parity/requests/edge" ]]
   [[ "${lines[5]}" == "bench: env FERROFIN_BENCH_IMAGE=ferrofin:test gates/bench/run.sh "* ]]
   run repo/gates/run bench --image ferrofin:test --previous ferrofin:old --dry-run
-  [[ "${lines[1]}" == "bench: python3 gates/bench/gate.py ab ferrofin:old ferrofin:test "* ]]
+  [ "$status" -eq 0 ]
+  [[ "${lines[1]}" == "proofs: python3 gates/playback/verify.py --out "*"playback-proofs.json" ]]
+  [[ "${lines[2]}" == "proofs: python3 gates/music/verify.py --out "*"music-proofs.json" ]]
+  [[ "${lines[3]}" == "bench: python3 gates/bench/gate.py ab ferrofin:old ferrofin:test "* ]]
   [ ! -e "$FAKE_CALLS" ]
   [ ! -e "$ROOT/runs" ]
   [ ! -e "$ROOT/gates.lock" ]
@@ -185,8 +202,30 @@ session() { # the one session directory made under the root
   s=$(session)
   [ "$(jq -r '.gates | to_entries | map("\(.key)=\(.value.status)/\(.value.exit)") | join(" ")' "$s/session.json")" = \
     "verify=failed/3 bench=passed/0" ]
+  [ "$(cat "$s/playback-proofs.json")" = playback ]
+  [ "$(cat "$s/music-proofs.json")" = music ]
   grep -qx "bench-gate ab ferrofin:old ferrofin:test --out $s/bench" "$FAKE_CALLS"
   [ "$(jq -r '.previous.ref' "$s/session.json")" = ferrofin:old ]
+}
+
+@test "gates/run: a failed music proof blocks the release comparison and retains both logs" {
+  FAKE_FAIL_PROOF=music run repo/gates/run bench --image ferrofin:test --previous ferrofin:old
+  [ "$status" -eq 1 ]
+  s=$(session)
+  [ "$(jq -r .gates.bench.status "$s/session.json")" = failed ]
+  [[ "$(jq -r .gates.bench.note "$s/session.json")" == *"playback and music proofs"* ]]
+  [ "$(cat "$s/proofs.log")" = $'checking playback\nchecking music' ]
+  [ ! -e "$s/music-proofs.json" ]
+  [ ! -e "$FAKE_CALLS" ]
+}
+
+@test "gates/run: a failed playback proof stops before the music proof" {
+  FAKE_FAIL_PROOF=playback run repo/gates/run bench --image ferrofin:test --previous ferrofin:old
+  [ "$status" -eq 1 ]
+  s=$(session)
+  [ "$(cat "$s/proofs.log")" = "checking playback" ]
+  [ ! -e "$s/music-proofs.json" ]
+  [ ! -e "$FAKE_CALLS" ]
 }
 
 @test "gates/run: a terminated run stops the running gate, records it as interrupted and the rest as skipped" {

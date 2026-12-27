@@ -36,7 +36,6 @@ with tempfile.TemporaryDirectory() as temp:
     with patch.dict(verify.__globals__, inventory=lambda: inventory, verify_notice_inputs=lambda: None):
         for path, error in [
             (site / "LICENSE", "Wrong root license"),
-            (site / "font-notices.txt", "Missing web dependency inventory"),
             (site / "privacy.html", "Stale privacy"),
             (site / "index.html", "Missing public link"),
             (assets / "mediabunny.LICENSE", "Unexpected vendor"),
@@ -100,6 +99,15 @@ with tempfile.TemporaryDirectory() as temp:
 
         path = site / "font-notices.txt"
         data = path.read_bytes()
+        # Remove each notice independently. Erasing the entire file only
+        # exercises the first validation, leaving the later ones untested.
+        for notice, error in [
+            ("wasm-stdlib.txt", "Missing Wasm standard library notices"),
+            ("web-licenses.txt", "Missing web dependency inventory"),
+        ]:
+            content = (app / "site" / notice).read_bytes()
+            path.write_bytes(data.replace(content, b"", 1))
+            reject(error)
         path.write_bytes(data[:-1])
         reject("Missing Rust notices")
         path.write_bytes(data.replace(b"Glowbox", b"Removed", 1))

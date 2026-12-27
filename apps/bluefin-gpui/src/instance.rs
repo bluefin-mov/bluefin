@@ -3,6 +3,7 @@
 use super::{
     catalog::{Action, Shelf, Tile},
     image_for,
+    music_library::Lane,
 };
 use bluefin_universal::{
     catalog::{self, Request},
@@ -211,6 +212,7 @@ struct Batch {
     recording: Option<bool>,
     rows: Vec<(String, Item)>,
     more: Option<(Request, usize)>,
+    saved: VecDeque<Uuid>,
     warning: String,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -236,8 +238,29 @@ impl View {
     fn root(shelf: Shelf) -> Self {
         Self { shelf, sports_at: None, term: String::new(), parent: None }
     }
+    fn music_query(&self) -> &str {
+        self.term.split_once('|').map_or("", |(_, q)| q)
+    }
+
+    fn saved_songs(&self, session: &Session) -> VecDeque<Uuid> {
+        // The UI thread owns the unlocked store. Pass only this account's
+        // opaque IDs across to the asynchronous page worker.
+        if self.shelf == Shelf::Music
+            && self.parent.is_none()
+            && let Some((tag, _)) = self.term.split_once('|')
+            && let Some(lane) = [Lane::Favorites, Lane::Recent]
+                .into_iter()
+                .find(|lane| tag.strip_prefix("music:") == Some(lane.name()))
+        {
+            return super::music_favorites::candidates(session, lane).into();
+        }
+        VecDeque::new()
+    }
+
     fn tab(&self) -> bool {
-        self.parent.is_none() && (self.shelf == Shelf::Home || TAB_ORDER.contains(&self.shelf))
+        self.parent.is_none()
+            && self.term.is_empty()
+            && (self.shelf == Shelf::Home || TAB_ORDER.contains(&self.shelf))
     }
 }
 
@@ -248,7 +271,8 @@ struct RecentViews(VecDeque<(View, f64, Batch)>);
 impl RecentViews {
     fn put(&mut self, view: &View, data: &Batch, now: f64) {
         self.0.retain(|(key, _, _)| key != view);
-        if !(view.tab() || (view.parent.is_some() && view.shelf.has_library()))
+        if !(view.tab()
+            || (view.parent.is_some() && view.shelf.has_library() && view.shelf != Shelf::Music))
             || !data.warning.is_empty()
             || data.rows.len() > 256
             || data.recording.is_some()
@@ -430,39 +454,151 @@ fn tab_changes_reuse_cached_pages_and_in_flight_reads() {
     assert!(library.recent.0.is_empty());
 }
 
-async fn load_page(s: &Session, mut req: Request, start: usize) -> Reply<Batch> {
-    #[cfg(all(target_family="wasm",feature="static-site"))]
-    let mut start=start;
-    #[cfg(all(target_family="wasm",feature="static-site"))]
-    if let Some(id)=req.path.strip_prefix("private-playlist/") {
-        // Fetch only authorized items, preserving the order of the export.
-        // This marker is never sent to a peer.
-        let raw=bluefin_universal::mesh::personal_music_lists(&s.token,Some(serde_json::json!({"id":id,"read":true}).to_string())).await?;
-        let ids:Vec<Uuid>=serde_json::from_str(&raw).map_err(|_|"This playlist is no longer saved.")?;
-        let mut batch=Batch::default();
-        for slice in ids.get(start..).unwrap_or_default().chunks(catalog::PAGE_SIZE) {
-            let mut lookup=Request::items(s.user,"Audio",None);
-            lookup.query.push(("Ids",slice.iter().map(Uuid::to_string).collect::<Vec<_>>().join(",")));
-            let page=catalog::page(s,&lookup,0).await?;
-            let mut found:HashMap<_,_>=page.items.into_iter().filter(|item|item.kind=="Audio").map(|i|(i.id,i)).collect();
-            batch.rows.extend(slice.iter().filter_map(|i|found.remove(i)).map(|i|(String::new(),i)));
-            start+=slice.len();
-            if !batch.rows.is_empty() {
-                if start<ids.len(){batch.more=Some((req,start));}
-                break;
-            }
-        }
-        return Ok(batch);
+// Resolve at most one page of explicit IDs. The server may omit revoked
+// recordings or ignore Ids entirely. Only the requested audio can be issued.
+async fn recordings(s: &Session, ids: &[Uuid], search: &str) -> Reply<Vec<(String, Item)>> {
+    if ids.is_empty() || ids.len() > catalog::PAGE_SIZE || ids.iter().any(Uuid::is_nil) {
+        return Err("Invalid recording selection.".into());
     }
-    if start == 0
-        && req.query.iter().any(|(name, kinds)| {
-            *name == "IncludeItemTypes" && kinds.split(',').any(|k| k == "Audio")
-        })
-        && let Some((_, fields)) = req.query.iter_mut().find(|(key, _)| *key == "Fields")
-    {
+    let mut lookup = Request::items(s.user, "Audio", None);
+    // Look up a repeated playlist entry once, then restore every occurrence
+    // in the caller's order from the newly authorized objects.
+    let mut requested = HashSet::new();
+    lookup.query.push((
+        "Ids",
+        ids.iter()
+            .filter(|id| requested.insert(**id))
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    ));
+    if !search.is_empty() {
+        lookup
+            .query
+            .push(("SearchTerm", search.chars().take(256).collect()));
+    }
+    let page = audio_page(s, &lookup, 0).await?;
+    let mut found = HashMap::new();
+    for item in page.items {
+        if item.kind == "Audio"
+            && requested.contains(&item.id)
+            && found.insert(item.id, item).is_some()
+        {
+            return Err("The library returned conflicting recordings.".into());
+        }
+    }
+    Ok(ids
+        .iter()
+        .filter_map(|id| found.get(id).cloned())
+        .map(|i| (String::new(), i))
+        .collect())
+}
+
+// Explicit playback restrictions take precedence over the generic Audio
+// kind. Advance by the response size even if a full page is unavailable.
+async fn audio_page(s: &Session, req: &Request, start: usize) -> Reply<catalog::Page> {
+    let mut query = req.page_query(start);
+    if let Some((_, fields)) = query.iter_mut().find(|(key, _)| *key == "Fields") {
         fields.push_str(",Genres");
     }
-    let page = catalog::page(s, &req, start).await?;
+    query.push(("EnableUserData", "true".into()));
+    let raw = protocol::request(&s.base, &s.token, "GET", &req.path, &query, None).await?;
+    let rows = raw
+        .get("Items")
+        .unwrap_or(&raw)
+        .as_array()
+        .ok_or("Invalid music page.")?;
+    if rows.len() > catalog::PAGE_SIZE {
+        return Err("Music page exceeds the requested limit.".into());
+    }
+    let mut allowed = rows
+        .iter()
+        .map(|row| {
+            row["IsMissing"] != true
+                && row["IsPlaceHolder"] != true
+                && row["CanPlay"] != false
+                && (row["PlayAccess"].is_null() || row["PlayAccess"] == "Full")
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    let mut page = catalog::Page::decode(raw, start)?;
+    page.items.retain(|_| allowed.next() == Some(true));
+    Ok(page)
+}
+
+// The provider's own filtered page and the viewer's saved IDs advance
+// independently. Never enumerate a library to find a private favorite.
+async fn music_page(
+    s: &Session,
+    provider: Option<(Request, usize)>,
+    mut saved: VecDeque<Uuid>,
+    search: &str,
+) -> Reply<Batch> {
+    let page = async {
+        match provider {
+            Some((req, start)) => load_page(s, req, start).await,
+            None => Ok(Batch::default()),
+        }
+    };
+    if saved.is_empty() {
+        return page.await;
+    }
+    let ids = saved
+        .drain(..saved.len().min(catalog::PAGE_SIZE))
+        .collect::<Vec<_>>();
+    let (upstream, local) = futures_util::join!(page, recordings(s, &ids, search));
+    let mut data = match (upstream, local) {
+        (Ok(mut data), Ok(rows)) => {
+            data.rows.extend(rows);
+            data
+        }
+        (Ok(mut data), Err(e)) => {
+            data.warning = e;
+            data
+        }
+        (Err(warning), Ok(rows)) => Batch {
+            rows,
+            warning,
+            ..Default::default()
+        },
+        (Err(e), Err(_)) => return Err(e),
+    };
+    data.saved = saved;
+    Ok(data)
+}
+
+async fn load_page(s: &Session, req: Request, start: usize) -> Reply<Batch> {
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    if let Some(id) = req.path.strip_prefix("private-playlist/") {
+        let raw = bluefin_universal::mesh::personal_music_lists(
+            &s.token,
+            Some(serde_json::json!({"id":id,"read":true}).to_string()),
+        )
+        .await?;
+        if raw.len() > 128 * 1024 {
+            return Err("Playlist exceeds the import limit.".into());
+        }
+        let ids: Vec<Uuid> =
+            serde_json::from_str(&raw).map_err(|_| "This playlist is no longer saved.")?;
+        if ids.len() > 3000 || start >= ids.len() {
+            return Err("This playlist has changed.".into());
+        }
+        let end = (start + catalog::PAGE_SIZE).min(ids.len());
+        return Ok(Batch {
+            rows: recordings(s, &ids[start..end], "").await?,
+            more: (end < ids.len()).then_some((req, end)),
+            ..Default::default()
+        });
+    }
+    let audio = req
+        .query
+        .iter()
+        .any(|(key, kinds)| *key == "IncludeItemTypes" && kinds.split(',').any(|k| k == "Audio"));
+    let page = if audio {
+        audio_page(s, &req, start).await?
+    } else {
+        catalog::page(s, &req, start).await?
+    };
     let mut data = Batch::default();
     if page.more() && page.next > start {
         data.more = Some((req, page.next))
@@ -558,7 +694,7 @@ fn saved_home_is_bounded_and_only_complete_fresh_snapshots_skip_refresh() {
     assert_eq!(snapshot(&data(true, 2)).unwrap().rows.len(), 2);
 }
 
-async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
+async fn fetch(s: Session, view: View, parent: Option<Item>, saved: VecDeque<Uuid>) -> Reply<Batch> {
     if let Some(parent) = parent {
         let mut request = Request::children(s.user, &parent);
         if parent.kind == "Playlist" {
@@ -650,7 +786,7 @@ async fn fetch(s: Session, view: View, parent: Option<Item>) -> Reply<Batch> {
         }
         Shelf::Music => {
             let request=super::music_library::request(s.user,&view.term);
-            let result=load_page(&s,request,0).await;
+            let result = music_page(&s, Some((request, 0)), saved, view.music_query()).await;
             #[cfg(all(target_family="wasm",feature="static-site"))]
             if let Some(filter)=view.term.strip_prefix("music:Playlists|")
                 && bluefin_universal::mesh::is_mesh(&s.token)
@@ -857,6 +993,29 @@ pub(super) fn tile(item: &Item, label: String, current: Shelf, parent: Option<Uu
             if item.kind == "Audio" {
                 plan["album"] = serde_json::json!(item.album);
                 plan["genres"] = serde_json::json!(item.genres);
+                // Only recording evidence crosses into the merged music view.
+                plan["recording"] = serde_json::json!({
+                    "Id": item.id, "Name": item.name, "Type": item.kind,
+                    "Album": item.album, "Artists": item.artists,
+                    "ProviderIds": item.provider_ids, "RunTimeTicks": item.run_time_ticks,
+                    "IsExplicit": item.is_explicit, "VersionName": item.version_name,
+                });
+                if let Some(data) = &item.user_data {
+                    plan["favorite"] = data.is_favorite.into();
+                    if let Some(at) = data
+                        .last_played_date
+                        .as_deref()
+                        .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                    {
+                        plan["playedAt"] = at.timestamp_millis().into();
+                    } else if data.played || data.playback_position_ticks > 0 {
+                        plan["playedAt"] = 0.into();
+                    }
+                }
+            } else if item.kind == "MusicAlbum"
+                && let Some(artists) = &item.artists
+            {
+                plan["artist"] = artists.join(", ").into();
             }
             if let progress @ 1..=999 = (item.progress() * 1000.) as u16 {
                 plan["progress"] = serde_json::json!(progress)
@@ -976,6 +1135,7 @@ fn library_speed_excludes_prior_bytes_and_stops_on_stall() {
 pub struct Library {
     device: bool,
     pub session: Option<Session>,
+    read_owner: Option<Session>,
     view: Option<View>,
     request: Option<Job<Batch>>,
     recent: RecentViews,
@@ -986,6 +1146,7 @@ pub struct Library {
     opened: bool,
     first_page: bool,
     more: Option<(Request, usize)>,
+    saved: VecDeque<Uuid>,
     pub(super) objects: HashMap<Uuid, Item>,
     pub rows: Vec<Tile>,
     pub schedule: super::guide::Schedule,
@@ -1012,6 +1173,31 @@ struct FeatureArt {
     logo: Option<Arc<RenderImage>>,
 }
 impl Library {
+    fn same_owner(&self) -> bool {
+        self.session
+            .as_ref()
+            .zip(self.read_owner.as_ref())
+            .is_some_and(|(s, owner)| {
+                s.user == owner.user && s.base == owner.base && s.token == owner.token
+            })
+    }
+
+    pub(super) fn grants_song(&self, tile: &Tile) -> bool {
+        self.same_owner()
+            && tile.source == if self.device { DEVICE } else { LIBRARY }
+            && tile.category == "Audio"
+            && tile.action == Action::Play
+            && self
+                .session
+                .as_ref()
+                .and_then(Session::music_scope)
+                .is_some_and(|scope| tile.plan["musicScope"] == scope)
+            && Uuid::parse_str(&tile.id)
+                .ok()
+                .and_then(|id| self.objects.get(&id))
+                .is_some_and(|i| i.kind == "Audio")
+    }
+
     pub fn backdrop(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
         if self.feature.id? != Uuid::parse_str(&tile.id).ok()? {
             return None;
@@ -1134,20 +1320,34 @@ impl Library {
         self.request.is_some()
     }
     pub fn has_more(&self) -> bool {
-        self.more.is_some() && !self.busy()
+        (self.more.is_some() || !self.saved.is_empty()) && !self.busy()
     }
     pub fn next(&mut self) {
         if self.busy() {
             return;
         }
-        if let (Some(s), Some((req, start))) = (self.session.clone(), self.more.take()) {
+        if self.has_more()
+            && self.same_owner()
+            && let Some(s) = self.session.clone()
+        {
             self.first_page = false;
             self.progress = LoadProgress::default();
-            self.request = Some(run(async move { load_page(&s, req, start).await }));
+            let more = self.more.take();
+            let saved = std::mem::take(&mut self.saved);
+            let query = self
+                .view
+                .as_ref()
+                .map(|v| v.music_query().to_owned())
+                .unwrap_or_default();
+            self.request = Some(run(
+                async move { music_page(&s, more, saved, &query).await },
+            ));
         }
     }
     pub(super) fn invalidate_channels(&mut self) {
-        self.recent.0.retain(|(view, _, _)| view.shelf != Shelf::Live);
+        self.recent
+            .0
+            .retain(|(view, _, _)| view.shelf != Shelf::Live);
     }
     pub fn refresh(&mut self) {
         self.tabs = TabReads::default();
@@ -1161,6 +1361,8 @@ impl Library {
         self.feature = FeatureArt::default();
         self.images.clear();
         self.recency.clear();
+        self.saved.clear();
+        self.more = None;
         self.view = None
     }
     pub fn image(&self, tile: &Tile) -> Option<Arc<RenderImage>> {
@@ -1176,6 +1378,14 @@ impl Library {
     }
     pub(super) fn retain_match(&mut self, item: Item, shelf: Shelf) -> Option<Tile> {
         let mut row = tile(&item, "In your library".into(), shelf, None)?;
+        if item.kind == "Audio" {
+            if self.read_owner.is_some() && !self.same_owner() {
+                return None;
+            }
+            let session = self.session.as_ref()?;
+            row.plan["musicScope"] = session.music_scope()?.into();
+            self.read_owner.get_or_insert_with(|| session.clone());
+        }
         if self.device {
             row.source = DEVICE.into();
         }
@@ -1196,6 +1406,9 @@ impl Library {
             .and_then(|id| self.objects.get(&id))
             .filter(|i| i.playable())
             .ok_or("Refresh the library and try again.")?;
+        if (tile.category == "Audio" || item.kind == "Audio") && !self.grants_song(tile) {
+            return Err("Refresh this song in your current library.".into());
+        }
         let now = chrono::Utc::now();
         let item = if tune_channel {
             future_channel(item, now)?
@@ -1244,9 +1457,18 @@ impl Library {
         parent: Option<&Tile>,
         sports_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> bool {
+        if self.read_owner.is_some() && !self.same_owner() {
+            // Drop pending jobs, issued objects and cached pages together.
+            *self = Self {
+                device: self.device,
+                session: self.session.take(),
+                ..Default::default()
+            };
+        }
         let Some(s) = self.session.as_ref() else {
             return false;
         };
+        self.read_owner.get_or_insert_with(|| s.clone());
         let view = View {
             // Both tabs request the same channel directory. Programme
             // windows and DVR actions stay separate from this metadata.
@@ -1290,6 +1512,7 @@ impl Library {
             self.rows.clear();
             self.recording = None;
             self.more = None;
+            self.saved.clear();
             self.error.clear();
             self.queue.clear();
             self.requested_art.get_mut().clear();
@@ -1304,9 +1527,11 @@ impl Library {
             if view.shelf == Shelf::Live && local.is_none() {
                 self.schedule.clear_rows();
             }
-            self.request = if local.is_some() || (parent.is_some() && parent_item.is_none())
-                || (view.parent.is_none() && !view.tab()
-                    && !matches!(shelf, Shelf::Search | Shelf::Sports))
+            self.request = if local.is_some()
+                || (parent.is_some() && parent_item.is_none())
+                || (view.parent.is_none()
+                    && !view.tab()
+                    && !matches!(shelf, Shelf::Search | Shelf::Sports | Shelf::Music))
                 || (view.parent.is_none() && shelf == Shelf::Search && view.term.is_empty())
             {
                 None
@@ -1334,6 +1559,7 @@ impl Library {
                 } else {
                     None
                 };
+                let saved = lookup.saved_songs(&session);
                 Some(run(async move {
                     #[cfg(all(target_family = "wasm", feature = "static-site"))]
                     if let Some(first) = first {
@@ -1345,7 +1571,7 @@ impl Library {
                         #[cfg(target_family = "wasm")]
                         super::host::delay(240).await;
                     }
-                    fetch(session, lookup, parent_item).await
+                    fetch(session, lookup, parent_item, saved).await
                 }))
             };
             if !cold && self.request.is_some() && let Some(saved) = self.recent.preview(&view, now) {
@@ -1442,15 +1668,46 @@ impl Library {
                     }
                     self.recording = batch.recording.or(self.recording);
                     self.more = batch.more;
+                    self.saved = batch.saved;
                     self.error = batch.warning;
+                    let scope = batch
+                        .rows
+                        .iter()
+                        .any(|(_, i)| i.kind == "Audio")
+                        .then(|| s.music_scope())
+                        .flatten();
+                    let playlist = view
+                        .parent
+                        .and_then(|id| self.objects.get(&id))
+                        .is_some_and(|i| i.kind == "Playlist");
                     for (label, mut item) in batch.rows {
                         if view.shelf == Shelf::Live {
                             self.schedule.seed_channel(&mut item);
                         }
-                        if item.id.is_nil() || self.objects.contains_key(&item.id) {
+                        if item.id.is_nil() || (playlist && item.kind != "Audio") {
+                            continue;
+                        }
+                        if let Some(existing) = self.objects.get(&item.id) {
+                            // Repeated entries share one authorized playback
+                            // object. Only ordered playlists repeat their rows.
+                            if playlist
+                                && existing.kind == "Audio"
+                                && let Some(mut t) = tile(existing, label, shelf, view.parent)
+                                && let Some(scope) = &scope
+                            {
+                                t.plan["musicScope"] = scope.clone().into();
+                                if self.device {
+                                    t.source = DEVICE.into();
+                                }
+                                self.rows.push(t);
+                            }
                             continue;
                         }
                         if let Some(mut t) = tile(&item, label, shelf, view.parent) {
+                            if item.kind == "Audio" {
+                                let Some(scope) = &scope else { continue };
+                                t.plan["musicScope"] = scope.clone().into();
+                            }
                             if self.device {
                                 t.source = DEVICE.into();
                             }
@@ -1504,7 +1761,7 @@ impl Library {
         let Some(view) = self.tabs.next_view(&mut self.recent, live, super::motion::now()) else {
             return;
         };
-        let mut job = run(fetch(session.clone(), view.clone(), None));
+        let mut job = run(fetch(session.clone(), view.clone(), None, VecDeque::new()));
         job.notify_on_completion(cx);
         self.tabs.pending.push((view, job));
     }
@@ -1791,4 +2048,209 @@ fn jpeg_resize_only_targets_bounded_downscales_and_preserves_shape() {
         .unwrap();
     oversized[sof + 5..sof + 9].copy_from_slice(&[0x10, 0, 0x10, 0]);
     assert_eq!(jpeg_target(&oversized, THUMBNAIL), None);
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod music_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+
+    fn song(id: u128) -> Item {
+        Item {
+            id: Uuid::from_u128(id),
+            name: "Same title".into(),
+            kind: "Audio".into(),
+            artists: Some(vec!["Performer".into()]),
+            album: Some("Recording".into()),
+            is_explicit: Some(false),
+            version_name: Some("Live".into()),
+            ..Default::default()
+        }
+    }
+
+    fn account() -> Session {
+        Session {
+            base: Url::parse("https://library.example/").unwrap(),
+            user: Uuid::from_u128(112),
+            token: "test-session-only".into(),
+        }
+    }
+
+    #[test]
+    fn music_grants_are_scoped_to_current_source_account_and_session() {
+        let mut library = Library::default();
+        library.session = Some(account());
+        let row = library.retain_match(song(1), Shelf::Music).unwrap();
+        assert!(library.grants_song(&row));
+        assert_eq!(row.plan["recording"]["VersionName"], "Live");
+        assert_eq!(row.plan["recording"]["IsExplicit"], false);
+        assert_eq!(row.plan["recording"]["Artists"], json!(["Performer"]));
+        let mut forged = row.clone();
+        forged.source = DEVICE.into();
+        assert!(!library.grants_song(&forged));
+        let pending = run(std::future::pending());
+        let cancel = pending.cancel.clone();
+        library.request = Some(pending);
+        library.session.as_mut().unwrap().token = "replacement".into();
+        assert!(!library.grants_song(&row));
+        assert!(library.play(&row).is_err());
+        library.update(Shelf::Books, "", None, None);
+        assert!(cancel.is_aborted() && library.objects.is_empty());
+        let current = library.retain_match(song(1), Shelf::Music).unwrap();
+        assert_eq!(row.plan["musicScope"], current.plan["musicScope"]);
+        library.session.as_mut().unwrap().user = Uuid::from_u128(221);
+        library.update(Shelf::Books, "", None, None);
+        let other = library.retain_match(song(1), Shelf::Music).unwrap();
+        assert!(library.grants_song(&other));
+        assert!(!library.grants_song(&row));
+        assert!(library.play(&row).is_err());
+        library.session = None;
+        library.update(Shelf::Books, "", None, None);
+        assert!(library.objects.is_empty() && !library.grants_song(&other));
+    }
+
+    #[test]
+    fn music_pages_are_fresh_and_repeat_playlist_occurrences_share_only_the_grant() {
+        let mut library = Library::default();
+        let s = account();
+        library.session = Some(s.clone());
+        library.read_owner = Some(s);
+        let parent = library
+            .retain_match(
+                Item {
+                    id: Uuid::from_u128(3),
+                    kind: "Playlist".into(),
+                    ..Default::default()
+                },
+                Shelf::Music,
+            )
+            .unwrap();
+        let mut view = View::root(Shelf::Music);
+        view.parent = Some(Uuid::from_u128(3));
+        library.view = Some(view.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_, wake) = futures_channel::oneshot::channel();
+        let (cancel, _) = futures_util::future::AbortHandle::new_pair();
+        library.request = Some(Job {
+            rx,
+            wake: Some(wake),
+            cancel,
+        });
+        tx.send(Ok(Batch {
+            rows: [1, 2, 1]
+                .into_iter()
+                .map(|id| (String::new(), song(id)))
+                .collect(),
+            ..Default::default()
+        }))
+        .unwrap();
+        library.update(Shelf::Music, "", Some(&parent), None);
+        assert_eq!(
+            library
+                .rows
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                song(1).id.to_string(),
+                song(2).id.to_string(),
+                song(1).id.to_string()
+            ]
+        );
+        assert!(library.rows.iter().all(|r| library.grants_song(r)));
+        assert_eq!(library.objects.len(), 3);
+        for lane in [Lane::Recent, Lane::Favorites, Lane::Playlists, Lane::Songs] {
+            view.parent = None;
+            view.term = lane.term("track");
+            library.recent.put(&view, &Batch::default(), 0.);
+            assert!(!view.tab() && library.recent.get(&view, 1.).is_none());
+        }
+    }
+
+    // Real transport on a disposable loopback socket. Never send a saved
+    // ID to the provider's filter request, or request the whole library.
+    #[test]
+    fn music_pages_resolve_only_a_bounded_set_of_fresh_playable_recordings() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut s = account();
+        s.base = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
+        let listener = std::thread::spawn(move || {
+            let mut lookups = 0;
+            for stream in server.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("GET /Items?"));
+                let query = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .split_once('?')
+                    .unwrap()
+                    .1;
+                let fields =
+                    url::form_urlencoded::parse(query.as_bytes()).collect::<HashMap<_, _>>();
+                assert_eq!(fields["UserId"], account().user.to_string());
+                assert_eq!(fields["SearchTerm"], "title");
+                assert_eq!(fields["IncludeItemTypes"], "Audio");
+                assert_eq!(fields["Limit"], catalog::PAGE_SIZE.to_string());
+                let data = if let Some(ids) = fields.get("Ids") {
+                    lookups += 1;
+                    assert_eq!(ids.split(',').count(), catalog::PAGE_SIZE - 1);
+                    assert!(!fields.contains_key("Filters"));
+                    json!({"Items":[song(3), song(1), song(900),
+                        {"Id":song(2).id, "Type":"Audio","PlayAccess":"None"},
+                        {"Id":song(4).id, "Type":"Audio","CanPlay":false},
+                        {"Id":song(5).id, "Type":"Audio","IsMissing":true},
+                        {"Id":song(6).id, "Type":"Audio","IsPlaceHolder":true},
+                        {"Id":song(7).id, "Type":"Movie"}]})
+                } else {
+                    assert_eq!(fields["Filters"], "IsFavorite");
+                    json!({"Items":[{"Id":song(800).id,"Name":"Server title","Type":"Audio",
+                        "UserData":{"IsFavorite":true}}], "TotalRecordCount":2})
+                }
+                .to_string();
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap() != 0 {
+                    if header == "\r\n" {
+                        break;
+                    }
+                    header.clear();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    data.len(),
+                    data
+                )
+                .unwrap();
+            }
+            assert_eq!(lookups, 1);
+        });
+        let mut view = View::root(Shelf::Music);
+        view.term = Lane::Favorites.term("title");
+        let saved = (1..=59).chain([1, 61]).map(Uuid::from_u128).collect();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let batch = rt.block_on(fetch(s, view, None, saved)).unwrap();
+        assert!(batch.warning.is_empty(), "{}", batch.warning);
+        assert_eq!(
+            batch.rows.iter().map(|(_, i)| i.id).collect::<Vec<_>>(),
+            [song(800).id, song(1).id, song(3).id, song(1).id]
+        );
+        assert_eq!(batch.saved, [song(61).id]);
+        assert_eq!(batch.more.unwrap().1, 1);
+        listener.join().unwrap();
+    }
 }

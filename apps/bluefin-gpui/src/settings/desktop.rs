@@ -56,7 +56,12 @@ impl Panel {
                 self.password.zeroize();
                 self.link = value.trim().to_owned()
             }
-            Input::Name => self.name = value,
+            Input::Name => {
+                if self.name != value {
+                    self.password.zeroize();
+                }
+                self.name = value;
+            }
             Input::Password => self.password = Zeroizing::new(value),
         }
     }
@@ -72,7 +77,34 @@ impl Panel {
 
 use super::{Bluefin, Context, ObjectFit, StyledImage, Window, div, img, px, rgb};
 use gpui::prelude::*;
+
+fn foreground(active: bool, visibility: gpui::WindowVisibility) -> bool {
+    active && visibility.is_visible()
+}
+
 impl Bluefin {
+    // A hidden window can stop drawing indefinitely. Release the session
+    // on the platform event even if another frame is never requested.
+    pub(crate) fn observe_remote_window(w: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_activation(w, |this, w, cx| {
+            if !w.is_window_active() {
+                this.suspend_desktop(w, cx);
+            }
+        })
+        .detach();
+        cx.observe_window_visibility(w, |this, visibility, w, cx| {
+            if !visibility.is_visible() {
+                this.suspend_desktop(w, cx);
+            }
+        })
+        .detach();
+    }
+    fn suspend_desktop(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.desktop.session.is_some() {
+            self.end_desktop(w, "Disconnected when Bluefin left the foreground.");
+            cx.notify();
+        }
+    }
     fn end_desktop(&mut self, w: &mut Window, note: &str) {
         let d = &mut self.settings.desktop;
         d.session = None;
@@ -89,6 +121,10 @@ impl Bluefin {
     ) -> bool {
         let d = &self.settings.desktop;
         let Some(s) = &d.session else { return false };
+        if !foreground(w.is_window_active(), w.visibility()) {
+            self.suspend_desktop(w, cx);
+            return true;
+        }
         let k = e.keystroke.key.as_str();
         if k == "escape" {
             self.end_desktop(w, "Disconnected.");
@@ -125,7 +161,7 @@ impl Bluefin {
     ) -> Option<gpui::Div> {
         let d = &mut self.settings.desktop;
         let session = d.session.as_mut()?;
-        let frame = match session.poll(w.is_window_active()) {
+        let frame = match session.poll(foreground(w.is_window_active(), w.visibility())) {
             Ok(frame) => frame,
             Err(message) => {
                 self.end_desktop(w, message);
@@ -154,10 +190,17 @@ impl Bluefin {
                 .child(img(image).size_full().object_fit(ObjectFit::Contain))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
-                    cx.listener(|this, e: &gpui::MouseDownEvent, w, _| {
+                    cx.listener(|this, e: &gpui::MouseDownEvent, w, cx| {
+                        if !foreground(w.is_window_active(), w.visibility()) {
+                            this.suspend_desktop(w, cx);
+                            return;
+                        }
                         let Some(s) = &this.settings.desktop.session else {
                             return;
                         };
+                        if this.settings.desktop.image.is_none() {
+                            return;
+                        }
                         let size = w.viewport_size();
                         let width = f32::from(size.width);
                         let height = f32::from(size.height) - 54.;
@@ -214,4 +257,24 @@ fn changing_gateway_erases_previous_password() {
         "https://desk.example.org/stream.html?hostId=0&appId=1".into(),
     );
     assert!(panel.password.is_empty());
+}
+
+#[test]
+fn changing_the_gateway_account_erases_its_password() {
+    let mut panel = Panel::default();
+    panel.edit(Input::Name, "one".into());
+    panel.edit(Input::Password, "temporary".into());
+    panel.edit(Input::Name, "one".into());
+    assert!(!panel.password.is_empty());
+    panel.edit(Input::Name, "two".into());
+    assert!(panel.password.is_empty());
+}
+
+#[test]
+fn remote_input_requires_an_active_visible_window() {
+    use gpui::WindowVisibility::{Hidden, Visible};
+    assert!(foreground(true, Visible));
+    assert!(!foreground(false, Visible));
+    assert!(!foreground(true, Hidden));
+    assert!(!foreground(false, Hidden));
 }

@@ -60,6 +60,7 @@ fn preamble(sps: &[u8], pps: &[u8], width: u16, height: u16) -> Result<Vec<u8>> 
 
 // A single bounded cluster per packet lets demux start without the next IDR.
 fn block(out: &mut Vec<u8>, track: u8, time: u64, key: bool, data: &[u8]) {
+    out.reserve(27 + data.len());
     let size = data.len() as u32 + 4;
     out.extend_from_slice(&[0x1f, 0x43, 0xb6, 0x75]);
     out.extend_from_slice(&(0x10000000u32 | (size + 15)).to_be_bytes());
@@ -90,12 +91,12 @@ impl Mux {
             }
             [1, key @ 0..=1, a, b, c, d, annex @ ..] if (5..=4194304).contains(&annex.len()) => {
                 let mut stamp = u32::from_be_bytes([*a, *b, *c, *d]);
-                let mut nals = annex
-                    .windows(3)
-                    .enumerate()
-                    .filter_map(|(i, b)| (b == [0, 0, 1]).then_some(i))
-                    .peekable();
-                let mut frame = Vec::with_capacity(annex.len());
+                // Three-byte start codes grow by one byte in the AVC container.
+                // Reserve for the maximum allowed NAL count to avoid doubling
+                // a large allocation for the last length prefix.
+                let mut nals = memchr::memmem::find_iter(annex, &[0, 0, 1]).peekable();
+                let mut frame = Vec::with_capacity(annex.len() + 1024);
+                let mut picture = false;
                 let (mut sps, mut pps) = (&[][..], &[][..]);
                 let mut count = 0;
                 while let Some(start) = nals.next() {
@@ -111,7 +112,16 @@ impl Mux {
                         .get(start + 3..end)
                         .filter(|v| !v.is_empty())
                         .ok_or(BAD)?;
+                    if nal[0] & 0x80 != 0 {
+                        return Err(BAD);
+                    }
                     match nal[0] & 31 {
+                        // Moonlight Web marks IDRs explicitly. Headers or
+                        // supplemental data alone never constitute a frame.
+                        1 | 5 if nal.len() > 1 && (nal[0] & 31 == 5) == (*key == 1) => {
+                            picture = true
+                        }
+                        1 | 5 => return Err(BAD),
                         7 => sps = nal,
                         8 => pps = nal,
                         _ => {}
@@ -119,7 +129,7 @@ impl Mux {
                     frame.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                     frame.extend_from_slice(nal);
                 }
-                if frame.is_empty() {
+                if !picture {
                     return Err(BAD);
                 }
                 if let Some(last) = self.last {
@@ -153,6 +163,21 @@ impl Mux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headers_and_non_idr_slices_cannot_start_a_desktop() {
+        let mut mux = Mux::default();
+        let mut data = vec![1, 1, 0, 0, 0, 0, 0, 0, 1, 0x67, 100, 1, 2, 0, 0, 1, 0x68, 1];
+        assert!(mux.packet(&data).is_err());
+        data.extend([0, 0, 1, 0x41, 1]);
+        assert!(mux.packet(&data).is_err());
+        assert!(mux.packet(&[2, 1]).unwrap().is_none());
+        assert_eq!(mux.last, None);
+        data[21] = 0x65;
+        assert!(mux.packet(&data).unwrap().is_some());
+        assert!(mux.packet(&[1, 0, 0, 0, 0, 1, 0, 0, 1, 0x09, 1]).is_err());
+        assert_eq!(mux.last, Some(0));
+    }
 
     #[test]
     fn late_presentations_preserve_decode_order_without_accumulating_delay() {

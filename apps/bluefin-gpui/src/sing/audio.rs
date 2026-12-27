@@ -311,9 +311,30 @@ pub(super) mod web {
         pub fn mic_start(video: &HtmlVideoElement);
         pub fn mic_stop();
         pub fn mic_state() -> i32;
+        pub fn mic_level() -> f64;
+        pub fn mic_set_level(level: f64) -> bool;
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MicPhase {
+    Unsupported,
+    Off,
+    Pending,
+    Active,
+    Failed,
+}
+impl MicPhase {
+    #[cfg(any(target_family = "wasm", test))]
+    fn from_web(state: i32) -> Self {
+        match state {
+            1 => Self::Pending,
+            2 => Self::Active,
+            n if n < 0 => Self::Failed,
+            _ => Self::Off,
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Monitor {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -335,7 +356,7 @@ impl Monitor {
         web::mic_stop();
     }
     pub fn toggle(&mut self, _player: &instance::Player) {
-        if self.active() {
+        if self.active() || self.pending() {
             self.stop();
             return;
         }
@@ -346,44 +367,77 @@ impl Monitor {
             web::mic_start(&media);
         }
     }
-    pub fn active(&self) -> bool {
+    fn phase(&self) -> MicPhase {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
-        return self.local.active();
-        #[cfg(target_family = "wasm")]
-        return web::mic_state() > 0;
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_family = "wasm")))]
-        false
-    }
-    pub fn failed(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        return self.local.unavailable();
-        #[cfg(target_family = "wasm")]
-        return web::mic_state() < 0;
-        #[cfg(not(any(target_os = "linux", target_os = "windows", target_family = "wasm")))]
-        false
-    }
-    pub fn label(&self) -> Option<&'static str> {
+        {
+            if self.local.unavailable() {
+                MicPhase::Failed
+            } else if self.local.active() {
+                MicPhase::Active
+            } else if self.local.starting() {
+                MicPhase::Pending
+            } else {
+                MicPhase::Off
+            }
+        }
         #[cfg(target_family = "wasm")]
         {
             if !web::mic_supported() {
-                return None;
-            }
-            if web::mic_state() == 1 {
-                return Some("Cancel mic");
+                MicPhase::Unsupported
+            } else {
+                MicPhase::from_web(web::mic_state())
             }
         }
-        if cfg!(any(
-            target_os = "linux",
-            target_os = "windows",
-            target_family = "wasm"
-        )) {
-            Some(if self.active() {
-                "Stop mic"
-            } else {
-                "Monitor mic"
-            })
-        } else {
-            None
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_family = "wasm")))]
+        {
+            MicPhase::Unsupported
+        }
+    }
+    pub fn active(&self) -> bool {
+        self.phase() == MicPhase::Active
+    }
+    pub fn pending(&self) -> bool {
+        self.phase() == MicPhase::Pending
+    }
+    pub fn failed(&self) -> bool {
+        self.phase() == MicPhase::Failed
+    }
+    pub fn level(&self) -> u8 {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.local.level()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            web::mic_level().clamp(0., 100.) as u8
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_family = "wasm")))]
+        {
+            12
+        }
+    }
+    pub fn set_level(&self, level: u8) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.local.set_level(level)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            web::mic_set_level(f64::from(level))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_family = "wasm")))]
+        {
+            let _ = level;
+            false
+        }
+    }
+    pub fn label(&self) -> Option<&'static str> {
+        match self.phase() {
+            MicPhase::Unsupported => None,
+            MicPhase::Pending => Some("Cancel microphone"),
+            MicPhase::Active => Some("Turn off microphone"),
+            MicPhase::Failed => Some("Retry microphone"),
+            MicPhase::Off => Some("Turn on microphone"),
         }
     }
 }
@@ -399,6 +453,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn microphone_waiting_is_not_active_and_unknown_state_is_off() {
+        assert_eq!(MicPhase::from_web(1), MicPhase::Pending);
+        assert_ne!(MicPhase::from_web(1), MicPhase::Active);
+        assert_eq!(MicPhase::from_web(2), MicPhase::Active);
+        assert_eq!(MicPhase::from_web(-1), MicPhase::Failed);
+        assert_eq!(MicPhase::from_web(99), MicPhase::Off);
+    }
     #[test]
     fn karaoke_is_only_for_playable_music() {
         let mut track = attached::decode(

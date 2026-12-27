@@ -140,6 +140,18 @@ export function reduce(video, amount, local = false) {
 
 let mic = null;
 let failed = false;
+let micLevel = 12;
+export function mic_level() { return micLevel; }
+export function mic_set_level(level) {
+  if (!Number.isFinite(level) || level < 0 || level > 100) return false;
+  micLevel=level;
+  if (mic?.gain) {
+    const gain=mic.gain.gain;
+    if (gain.setTargetAtTime) gain.setTargetAtTime(level/100,mic.context.currentTime,.025);
+    else gain.value=level/100;
+  }
+  return true;
+}
 export function mic_supported() {
   return !!(Context && navigator.mediaDevices?.getUserMedia);
 }
@@ -160,7 +172,7 @@ export async function mic_start(video) {
   mic_stop();
   if (!mic_supported() || video.paused || document.hidden) return;
   failed = false;
-  const owner = mic = {video};
+  const owner = mic = {video,output:video.__bluefinOutputOwner,src:video.currentSrc};
   owner.stop = () => { if (mic === owner) mic_stop(); };
   video.addEventListener('pause', owner.stop);
   video.addEventListener('emptied', owner.stop);
@@ -169,15 +181,19 @@ export async function mic_start(video) {
     owner.context = new Context({latencyHint: 'interactive'});
     await owner.context.resume();
     if (mic !== owner) return;
+    if (owner.context.state !== 'running') throw Error('Microphone output could not start');
+    owner.context.addEventListener?.('statechange', () => {
+      if (mic===owner && owner.context.state!=='running') {mic_stop();failed=true;}
+    });
     const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,autoGainControl:false},video:false});
     if (mic !== owner) { stream.getTracks().forEach(t => t.stop()); return; }
     owner.stream = stream;
-    if (video.paused || document.hidden) { mic_stop(); return; }
+    if (video.paused || document.hidden || video.__bluefinOutputOwner !== owner.output || video.currentSrc !== owner.src) { mic_stop(); return; }
     const input = stream.getAudioTracks()[0];
     if (!input || input.readyState === 'ended') throw Error('No input');
     input.addEventListener('ended', owner.stop, {once:true});
     owner.gain = owner.context.createGain();
-    owner.gain.gain.value = .12;
+    owner.gain.gain.value = micLevel/100;
     owner.source = owner.context.createMediaStreamSource(stream);
     owner.source.connect(owner.gain);
     owner.gain.connect(owner.context.destination);

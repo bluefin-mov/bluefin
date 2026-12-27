@@ -85,18 +85,7 @@ fn local_round_trip() {
     });
     window
         .update(&mut app, |view, _, _| {
-            let mut tile = view.items[0].clone();
-            tile.id = track.id.to_string();
-            tile.title = track.name.clone();
-            tile.source = instance::LIBRARY.to_owned();
-            tile.category = "Audio".to_owned();
-            tile.shelf = Shelf::Music;
-            tile.subtitle = "Audio".into();
-            tile.source_title = "Your library".into();
-            tile.plan = serde_json::Value::Null;
-            tile.credit.clear();
-
-            view.library.objects.insert(track.id, track.clone());
+            let tile = view.library.retain_match(track.clone(), Shelf::Music).unwrap();
             view.player = Some(view.library.play(&tile).unwrap());
             view.playing = Some(tile);
         })
@@ -328,6 +317,7 @@ fn local_round_trip() {
         .update(&mut app, |view, w, _| {
             view.stop(w);
             view.browse(Shelf::Music);
+            view.music_lane = crate::music_library::Lane::Songs;
             view.items.clear();
             view.in_menu = false;
             view.data_pending = false;
@@ -337,7 +327,7 @@ fn local_round_trip() {
     loop {
         let ready = window
             .update(&mut app, |view, _, _| {
-                view.library.update(Shelf::Music, "", None, None);
+                view.library.update(Shelf::Music, &view.music_lane.term(""), None, None);
                 view.library
                     .rows
                     .iter()
@@ -469,7 +459,7 @@ fn now_playing_keeps_seek_and_transport_in_view() {
                     ui.television = width == 1280.;
                     ui.data_pending = false;
                     ui.music
-                        .queue(&tile, &tracks.iter().collect::<Vec<_>>(), &[]);
+                        .queue(&tile, &tracks.iter().collect::<Vec<_>>(), &[], 0);
                     ui.music.credits.artist = "The Tides".into();
                     if width == 390. || width == 1180. {
                         ui.music.credits.cover = Some(ui.spring.clone());

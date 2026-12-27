@@ -3,13 +3,16 @@
 //! another Music Assistant user, or redistributes provider audio.
 #![forbid(unsafe_code)]
 
-use super::{err, response_json, text, Api, Result};
-use serde_json::{json, Value};
+use super::{Api, Result, err, response_json, text};
+use bluefin_contract::music_services::{self, LibraryMatch, Track, export_playlist};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 
 const PAGE_LIMIT: usize = 50;
 const PLAYER_LIMIT: usize = 200;
 const OFFSET_LIMIT: u64 = 100_000;
+const PLAYLISTS: &str = "music/playlists/library_items";
+const PLAYLIST_TRACKS: &str = "music/playlists/playlist_tracks";
 
 fn identifier<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     let id = text(value, key)?;
@@ -41,7 +44,7 @@ fn token(value: &Value) -> Result<&str> {
 }
 
 fn integration_api(value: &Value) -> Result<Api<'_>> {
-    if value.get("mesh").is_some_and(|v| !v.is_null()) {
+    if value.get("mesh").is_some_and(|v| !v.is_null()) || value.get("userId").is_some() {
         return Err(err("Use a separate Music Assistant connection"));
     }
     token(value)?;
@@ -61,13 +64,15 @@ fn get(api: &Api<'_>, parts: &[&str], authenticated: bool) -> Result<Value> {
 
 fn checked_response(response: reqwest::blocking::Response) -> Result<Value> {
     match response.status().as_u16() {
-        401 | 403 => return Err(err(
-            "Music Assistant refused this account or action. Reconnect or check its permissions.",
-        )),
+        401 | 403 => {
+            return Err(err(
+                "Music Assistant refused this account or action. Reconnect or check its permissions.",
+            ));
+        }
         404 => {
             return Err(err(
                 "This Music Assistant server does not support the required API.",
-            ))
+            ));
         }
         429 => return Err(err("Music Assistant is busy. Wait before trying again.")),
         _ => {}
@@ -134,7 +139,8 @@ fn track_uri(uri: &str) -> bool {
     {
         return false;
     }
-    item.strip_prefix("track/").is_some_and(|id| !id.is_empty())
+    item.strip_prefix("track/")
+        .is_some_and(|id| !id.is_empty() && !id.contains("://"))
 }
 
 fn normalized_track(item: &Value) -> Result<Value> {
@@ -162,7 +168,7 @@ fn normalized_track(item: &Value) -> Result<Value> {
     Ok(json!({
         "id":uri, "uri":uri, "title":title, "artist":artists.join(", "),
         "album":display(&item["album"]["name"], "", 300),
-        "duration":duration, "available":item["available"].as_bool().unwrap_or(true),
+        "duration":duration, "available":item["available"] != false && item["is_playable"] != false,
         "provider":display(&item["provider"], "", 128)
     }))
 }
@@ -185,6 +191,168 @@ fn track_page(result: &Value, limit: usize, offset: u64) -> Result<Value> {
     Ok(
         json!({"items":tracks,"nextOffset":offset + considered as u64,"hasMore":items.len() >= limit}),
     )
+}
+
+// A Music Assistant library item has a decimal database ID. Resolve it only
+// through "library", so the server applies the current user's visibility rules
+// and chooses the account behind the visible mapping.
+fn playlist_id<'a>(item: &'a Value, key: &str) -> Result<&'a str> {
+    let id = identifier(item, key)?;
+    if id.starts_with('0') || !id.bytes().all(|b| b.is_ascii_digit()) || id.parse::<i64>().is_err()
+    {
+        return Err(err("Choose a Music Assistant library playlist"));
+    }
+    Ok(id)
+}
+
+fn playlist_page(result: &Value, limit: usize, offset: u64) -> Result<Value> {
+    let rows = result
+        .as_array()
+        .filter(|rows| rows.len() <= limit)
+        .ok_or_else(|| err("Music Assistant returned an invalid playlist page"))?;
+    let mut seen = HashSet::new();
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = playlist_id(row, "item_id")?;
+        if row["media_type"] != "playlist" || row["provider"] != "library" || !seen.insert(id) {
+            return Err(err("Music Assistant returned an invalid library playlist"));
+        }
+        let name = row["name"].as_str().unwrap_or("");
+        // Apply the same locator and length checks as local playlist imports.
+        let title = export_playlist(name, []).map_err(err)?.name;
+        items.push(
+            json!({"id":id, "title":title, "dynamic":row["is_dynamic"] == true,
+                          "available":row["available"] != false}),
+        );
+    }
+    let next = offset + rows.len() as u64;
+    Ok(
+        json!({"items":items,"nextOffset":next,"hasMore":rows.len() == limit && next <= OFFSET_LIMIT}),
+    )
+}
+
+// Build recording evidence separately from the playback projection. Never
+// match on a truncated artist list or fall back to a URI, provider or path.
+fn recording(row: &Value, position: u64) -> Option<Track> {
+    let mut isrc = None;
+    if !row["external_ids"].is_null() {
+        for pair in row["external_ids"].as_array()? {
+            if pair[0] == "isrc" && isrc.replace(pair[1].as_str()?.to_owned()).is_some() {
+                return None;
+            }
+        }
+    }
+    let duration_ms = match &row["duration"] {
+        Value::Null => None,
+        value if value.as_f64() == Some(0.0) => None,
+        value => Some((value.as_f64()? * 1000.0).round() as u64),
+    };
+    let artists = row["artists"].as_array()?;
+    if artists.len() > 16 {
+        return None;
+    }
+    let song = Track {
+        id: String::new(),
+        title: row["name"].as_str()?.to_owned(),
+        artists: artists
+            .iter()
+            .map(|a| Some(a["name"].as_str()?.to_owned()))
+            .collect::<Option<_>>()?,
+        album: row["album"]["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        version: row["version"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        duration_ms,
+        isrc,
+        explicit: row["metadata"]["explicit"].as_bool(),
+        playable: None,
+    };
+    let mut validated = export_playlist("", [Some(song)]).ok()?.tracks.pop()?;
+    validated.id = format!("ma-{position}");
+    Some(validated)
+}
+
+fn playlist_tracks(result: &Value, id: &str, limit: usize, offset: u64) -> Result<Value> {
+    let rows = result
+        .as_array()
+        .filter(|rows| rows.len() <= limit)
+        .ok_or_else(|| err("Music Assistant returned an invalid playlist track page"))?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        // The default sort is POSITION. Preserve the response order, including
+        // repeats and unsupported entries (e.g. radio in a mixed playlist).
+        let position = offset + index as u64 + 1;
+        let mut track = normalized_track(row).unwrap_or_else(|_| {
+            json!({
+                "uri":"", "title":"Unavailable playlist item", "artist":"", "album":"",
+                "duration":null, "available":false, "provider":""
+            })
+        });
+        track["id"] = json!(format!("playlist-{id}-{position}"));
+        track["position"] = json!(position);
+        if row["provider_mappings"].as_array().is_some_and(|mappings| {
+            !mappings.is_empty() && mappings.iter().all(|mapping| mapping["available"] == false)
+        }) {
+            track["available"] = json!(false);
+        }
+        if track["available"] == true {
+            track["match"] = json!(recording(row, position));
+        }
+        items.push(track);
+    }
+    let next = offset + rows.len() as u64;
+    Ok(
+        json!({"items":items,"nextOffset":next,"hasMore":rows.len() == limit && next <= OFFSET_LIMIT}),
+    )
+}
+
+/// Bluefin session only. Never forward a Music Assistant request, provider
+/// identity or playback URI to the library. Only the title is searched.
+pub(super) fn library_match(api: &Api<'_>) -> Result<Value> {
+    if api.v.get("expectedServerId").is_some() || api.v.get("expectedUserId").is_some() {
+        return Err(err("Use the signed-in Bluefin library for matching"));
+    }
+    let user = text(api.v, "userId")?;
+    let source: Track = serde_json::from_value(api.v["track"].clone())
+        .map_err(|_| err("Invalid playlist recording"))?;
+    if source.playable == Some(false) || !music_services::valid_id(&source.id) {
+        return Err(err("Invalid playlist recording"));
+    }
+    let track = export_playlist("", [Some(source)])
+        .map_err(err)?
+        .tracks
+        .pop()
+        .ok_or_else(|| err("Invalid playlist recording"))?;
+    let result = api.get(
+        &["Items"],
+        vec![
+            ("UserId", user.into()),
+            ("Recursive", "true".into()),
+            ("IncludeItemTypes", "Audio".into()),
+            ("Fields", "ProviderIds".into()),
+            ("SearchTerm", track.title.clone()),
+            ("Limit", PAGE_LIMIT.to_string()),
+        ],
+    )?;
+    let rows = result["Items"]
+        .as_array()
+        .ok_or_else(|| err("Invalid library search response"))?;
+    if rows.len() > PAGE_LIMIT
+        || result["TotalRecordCount"]
+            .as_u64()
+            .map_or(rows.len() == PAGE_LIMIT, |n| n != rows.len() as u64)
+    {
+        return Ok(json!({"kind":"ambiguous"}));
+    }
+    Ok(match music_services::library_match(&track, rows) {
+        LibraryMatch::Matched(id) => json!({"kind":"matched","id":id.to_string()}),
+        LibraryMatch::Ambiguous => json!({"kind":"ambiguous"}),
+        LibraryMatch::Missing => json!({"kind":"missing"}),
+    })
 }
 
 fn players(result: &Value) -> Result<Value> {
@@ -238,6 +406,10 @@ fn supports(commands: &[Value], name: &str, supplied: &[&str]) -> bool {
         .all(|name| params.iter().any(|v| v["name"].as_str() == Some(name)))
         && params.iter().all(|param| {
             param["required"] != true
+                // The upstream schema generator marks **kwargs: Any as
+                // required on library_items. Its parser accepts omission.
+                || (matches!(name, PLAYLISTS | "music/tracks/library_items")
+                    && param["name"] == "kwargs" && param["type"] == "Any")
                 || param["name"]
                     .as_str()
                     .is_some_and(|name| supplied.contains(&name))
@@ -251,9 +423,35 @@ fn capabilities(value: &Value) -> Result<Value> {
     if commands.len() > 2048 {
         return Err(err("Music Assistant API description is too large"));
     }
+    // 2.10 returns a bounded HTTP response containing the entire sequence.
+    // Never guess a dialect by retrying a failed command with different arguments.
+    let paged = supports(
+        commands,
+        PLAYLIST_TRACKS,
+        &[
+            "item_id",
+            "provider_instance_id_or_domain",
+            "limit",
+            "offset",
+        ],
+    );
+    let whole = supports(
+        commands,
+        PLAYLIST_TRACKS,
+        &["item_id", "provider_instance_id_or_domain"],
+    ) && !commands.iter().any(|command| {
+        command["command"] == PLAYLIST_TRACKS
+            && command["parameters"].as_array().is_some_and(|params| {
+                params
+                    .iter()
+                    .any(|p| matches!(p["name"].as_str(), Some("offset" | "limit")))
+            })
+    });
     let mut result = json!({
         "search":supports(commands,"music/search",&["search_query","media_types","limit","library_only"]),
         "library":supports(commands,"music/tracks/library_items",&["limit","offset"]),
+        "playlists":supports(commands, PLAYLISTS, &["limit","offset"]) && (paged || whole),
+        "wholePlaylist":whole,
         "players":supports(commands,"players/all",&["return_unavailable","return_disabled"]),
         "queue":supports(commands,"player_queues/get_active_queue",&["player_id"])
             && supports(commands,"player_queues/items",&["queue_id","limit","offset"]),
@@ -276,7 +474,9 @@ fn connect(api: &Api<'_>) -> Result<Value> {
     let server_id = identifier(&info, "server_id")?;
     if let Some(expected) = api.v.get("expectedServerId") {
         if expected.as_str() != Some(server_id) {
-            return Err(err("This address now identifies a different Music Assistant server. Disconnect before connecting it."));
+            return Err(err(
+                "This address now identifies a different Music Assistant server. Disconnect before connecting it.",
+            ));
         }
     }
     // Validate the public server identity before sending saved credentials.
@@ -287,15 +487,21 @@ fn connect(api: &Api<'_>) -> Result<Value> {
     }
     if let Some(expected) = api.v.get("expectedUserId") {
         if expected.as_str() != Some(user_id) {
-            return Err(err("This token now identifies a different Music Assistant account. Disconnect before connecting it."));
+            return Err(err(
+                "This token now identifies a different Music Assistant account. Disconnect before connecting it.",
+            ));
         }
     }
     let schema = get(api, &["api-docs", "commands.json"], true)?;
     let capabilities = capabilities(&schema)?;
     if capabilities["players"] != true
-        || (capabilities["search"] != true && capabilities["library"] != true)
+        || (capabilities["search"] != true
+            && capabilities["library"] != true
+            && capabilities["playlists"] != true)
     {
-        return Err(err("This Music Assistant version does not expose the supported library and player commands."));
+        return Err(err(
+            "This Music Assistant version does not expose the supported library and player commands.",
+        ));
     }
     Ok(json!({
         "server":api.base.as_str(), "serverId":server_id, "userId":user_id,
@@ -367,6 +573,46 @@ pub(super) fn call(value: &Value, operation: &str) -> Result<Value> {
             )?;
             track_page(&result, limit, offset)
         }
+        "musicAssistantPlaylists" => {
+            let (limit, offset) = page(value)?;
+            let result = command(
+                &api,
+                PLAYLISTS,
+                json!({"limit":limit,"offset":offset}),
+                false,
+            )?;
+            playlist_page(&result, limit, offset)
+        }
+        "musicAssistantPlaylistTracks" => {
+            let (limit, offset) = page(value)?;
+            let id = playlist_id(value, "playlistId")?;
+            if value["wholePlaylist"] == true {
+                let mut result = command(
+                    &api,
+                    PLAYLIST_TRACKS,
+                    json!({"item_id":id, "provider_instance_id_or_domain":"library"}),
+                    false,
+                )?;
+                let rows = result
+                    .as_array_mut()
+                    .ok_or_else(|| err("Music Assistant returned an invalid playlist"))?;
+                // The response is already size-limited. Move only the requested window
+                // through normalization, retaining repeated tracks and absolute positions.
+                let start = (offset as usize).min(rows.len());
+                let end = (start + limit).min(rows.len());
+                let window = Value::Array(rows.drain(start..end).collect());
+                return playlist_tracks(&window, id, limit, offset);
+            }
+            let result = command(
+                &api,
+                PLAYLIST_TRACKS,
+                json!({
+                    "item_id":id,"provider_instance_id_or_domain":"library","limit":limit,"offset":offset
+                }),
+                false,
+            )?;
+            playlist_tracks(&result, id, limit, offset)
+        }
         "musicAssistantSearch" => {
             let query = text(value, "query")?.trim();
             if query.is_empty() || query.len() > 512 {
@@ -402,7 +648,9 @@ pub(super) fn call(value: &Value, operation: &str) -> Result<Value> {
                 true,
             )?;
             if !result.is_null() {
-                return Err(err("Music Assistant returned an unexpected playback response. Refresh the queue before trying again."));
+                return Err(err(
+                    "Music Assistant returned an unexpected playback response. Refresh the queue before trying again.",
+                ));
             }
             Ok(Value::Null)
         }
@@ -418,7 +666,9 @@ pub(super) fn call(value: &Value, operation: &str) -> Result<Value> {
             };
             let result = command(&api, command_name, json!({"queue_id":queue}), true)?;
             if !result.is_null() {
-                return Err(err("Music Assistant returned an unexpected playback response. Refresh the queue before trying again."));
+                return Err(err(
+                    "Music Assistant returned an unexpected playback response. Refresh the queue before trying again.",
+                ));
             }
             Ok(Value::Null)
         }
@@ -539,9 +789,11 @@ mod tests {
         assert!(requests[1].starts_with("GET /ma/auth/me "));
         assert!(requests[2].starts_with("GET /ma/api-docs/commands.json "));
         for request in &requests[1..] {
-            assert!(request
-                .to_ascii_lowercase()
-                .contains("authorization: bearer fixture-ma-token"));
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fixture-ma-token")
+            );
         }
     }
 
@@ -598,6 +850,273 @@ mod tests {
     }
 
     #[test]
+    fn playlist_capability_accepts_only_known_paging_and_no_impersonation() {
+        let mut schema = json!([
+            {"command":PLAYLISTS, "parameters":[{"name":"limit"},{"name":"offset"},
+                {"name":"kwargs","type":"Any","required":true}]},
+            {"command":PLAYLIST_TRACKS,"parameters":[{"name":"item_id","required":true},
+                {"name":"provider_instance_id_or_domain","required":true},
+                {"name":"limit"},{"name":"offset"},{"name":"user","required":false}]}
+        ]);
+        assert_eq!(capabilities(&fixture_schema()).unwrap()["playlists"], false);
+        assert_eq!(capabilities(&schema).unwrap()["playlists"], true);
+        schema[1]["parameters"][4]["required"] = json!(true);
+        assert_eq!(capabilities(&schema).unwrap()["playlists"], false);
+        schema[1]["parameters"].as_array_mut().unwrap().truncate(3);
+        assert_eq!(capabilities(&schema).unwrap()["playlists"], false);
+        schema[1]["parameters"].as_array_mut().unwrap().truncate(2);
+        assert_eq!(capabilities(&schema).unwrap()["playlists"], true);
+        assert_eq!(capabilities(&schema).unwrap()["wholePlaylist"], true);
+    }
+
+    #[test]
+    fn schema_65_slices_locally_without_unsupported_arguments() {
+        let track = fixture_track();
+        let (server, worker) = sequence(vec![json!([{}, track, track])]);
+        let mut input = request("musicAssistantPlaylistTracks", &server);
+        input["playlistId"] = json!("17");
+        input["wholePlaylist"] = json!(true);
+        input["offset"] = json!(1);
+        input["limit"] = json!(25);
+        let result = crate::call(&input).unwrap();
+        let requests = worker.join().unwrap();
+        let (_, body) = requests[0].split_once("\r\n\r\n").unwrap();
+        let wire: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            wire["args"],
+            json!({"item_id":"17","provider_instance_id_or_domain":"library"})
+        );
+        assert_eq!(result["nextOffset"], 3);
+        assert_eq!(result["items"][0]["position"], 2);
+        assert_eq!(result["items"][1]["position"], 3);
+        assert_eq!(result["hasMore"], false);
+    }
+
+    #[test]
+    fn playlists_are_scoped_to_library_and_preserve_mixed_positions_and_repeats() {
+        let list = json!({"item_id":"17","media_type":"playlist","provider":"library",
+            "name":"Evening","owner":"private owner","is_dynamic":false,
+            "provider_mappings":[{"instance":"private source"}]});
+        let mut track = fixture_track();
+        track["album"] = json!({"name":"Studio"});
+        track["version"] = json!("Live");
+        track["metadata"]["explicit"] = json!(false);
+        track["external_ids"] = json!([["isrc", "US-ABC-12-34567"], ["other", "private id"]]);
+        let mut unavailable = track.clone();
+        unavailable["available"] = json!(false);
+        let (server, worker) = sequence(vec![
+            json!([list]),
+            json!([track,{"media_type":"radio","uri":"https://example.invalid/ignore"},unavailable,track]),
+        ]);
+        let mut input = request("musicAssistantPlaylists", &server);
+        input["offset"] = json!(25);
+        input["limit"] = json!(1);
+        input["user"] = json!("never-impersonate");
+        let lists = crate::call(&input).unwrap();
+        assert_eq!(
+            lists,
+            json!({"items":[{"id":"17","title":"Evening","available":true,"dynamic":false}],
+            "nextOffset":26,"hasMore":true})
+        );
+        input["operation"] = json!("musicAssistantPlaylistTracks");
+        input["playlistId"] = lists["items"][0]["id"].clone();
+        input["provider"] = json!("never-use-this-provider");
+        input["limit"] = json!(5);
+        let page = crate::call(&input).unwrap();
+        assert_eq!(page["nextOffset"], 29);
+        assert_eq!(page["hasMore"], false);
+        let rows = page["items"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["uri"], rows[3]["uri"]);
+        assert_ne!(rows[0]["id"], rows[3]["id"]);
+        assert_eq!(rows[0]["position"], 26);
+        assert_eq!(rows[3]["position"], 29);
+        assert_eq!(
+            rows[0]["match"],
+            json!({"id":"ma-26","title":"Original song",
+            "artists":["Independent artist"],"album":"Studio","version":"Live","explicit":false,
+            "durationMs":120000,"isrc":"USABC1234567","playable":null})
+        );
+        for row in &rows[1..3] {
+            assert_eq!(row["available"], false);
+            assert!(row["match"].is_null());
+        }
+        for marker in [
+            "private",
+            "secret",
+            "example.invalid",
+            "access_token",
+            "provider_mappings",
+        ] {
+            assert!(!page.to_string().contains(marker));
+        }
+        let requests = worker.join().unwrap();
+        for (index, request) in requests.iter().enumerate() {
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("POST /ma/api "));
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fixture-ma-token")
+            );
+            let body: Value = serde_json::from_str(body).unwrap();
+            if index == 0 {
+                assert_eq!(body["command"], PLAYLISTS);
+                assert_eq!(body["args"], json!({"offset":25,"limit":1}));
+            } else {
+                assert_eq!(body["command"], PLAYLIST_TRACKS);
+                assert_eq!(
+                    body["args"],
+                    json!({"item_id":"17","provider_instance_id_or_domain":"library","offset":25,"limit":5})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn playlist_requests_and_metadata_reject_oversize_pages_and_locators() {
+        for id in [
+            "",
+            "0",
+            "all",
+            "*",
+            "+1",
+            "-1",
+            "001",
+            "1/2",
+            "https://example.invalid/1",
+        ] {
+            assert!(playlist_id(&json!({"playlistId":id}), "playlistId").is_err());
+        }
+        let list = json!({"item_id":"8","provider":"library","media_type":"playlist",
+                          "is_dynamic":true,"name":"file:///private"});
+        let lists = playlist_page(&json!([list]), 25, 0).unwrap();
+        assert_eq!(lists["items"][0]["dynamic"], true);
+        assert_eq!(lists["items"][0]["title"], "Imported playlist");
+        assert!(playlist_page(&json!([list, list]), 25, 0).is_err());
+        assert!(playlist_page(&json!([list, list]), 1, 0).is_err());
+        assert!(playlist_tracks(&json!([{}, {}]), "8", 1, 0).is_err());
+        assert!(!track_uri("builtin://track/https://example.invalid/song"));
+        let mut track = fixture_track();
+        track["name"] = json!("file:///private");
+        assert!(recording(&track, 1).is_none());
+        track["name"] = json!("Song");
+        track["external_ids"] = json!([["isrc", "USABC1234567"], ["isrc", "USABC1234568"]]);
+        assert!(recording(&track, 1).is_none());
+        let (server, worker) = mock("403 Forbidden", r#"{"error":"sensitive"}"#);
+        let mut input = request("musicAssistantPlaylistTracks", &server);
+        input["playlistId"] = json!("8");
+        let error = crate::call(&input).unwrap_err();
+        assert!(error.contains("refused") && !error.contains("sensitive"));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn matching_rejects_crossed_credentials_nonplayable_media_and_extra_source_fields() {
+        let mut track = fixture_track();
+        track["is_playable"] = json!(false);
+        let page = playlist_tracks(&json!([track]), "9", 25, 0).unwrap();
+        assert_eq!(page["items"][0]["available"], false);
+        assert!(page["items"][0]["match"].is_null());
+
+        let mut input = request("musicAssistantPlaylists", "https://example.invalid");
+        input["userId"] = json!("viewer");
+        assert!(crate::call(&input).unwrap_err().contains("separate"));
+        input["operation"] = json!("musicServicesLibraryMatch");
+        input["expectedUserId"] = json!("listener");
+        input["track"] = json!(recording(&fixture_track(), 1));
+        assert!(
+            crate::call(&input)
+                .unwrap_err()
+                .contains("signed-in Bluefin")
+        );
+        input.as_object_mut().unwrap().remove("expectedUserId");
+        input["track"]["uri"] = json!("library://track/42");
+        assert!(
+            crate::call(&input)
+                .unwrap_err()
+                .contains("Invalid playlist recording")
+        );
+        input["track"].as_object_mut().unwrap().remove("uri");
+        input["track"]["title"] = json!("https://example.invalid/ignore");
+        assert!(
+            crate::call(&input)
+                .unwrap_err()
+                .contains("Invalid playlist recording")
+        );
+    }
+
+    #[test]
+    fn only_unique_complete_bluefin_matches_are_eligible_for_private_create() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let row = json!({"Id":id,"Name":"Original song","Artists":["Independent artist"],
+            "Type":"Audio","RunTimeTicks":1200000000,"Path":"private library path"});
+        let metadata = recording(&fixture_track(), 1).unwrap();
+        for (page, expected) in [
+            (
+                json!({"Items":[row],"TotalRecordCount":1}),
+                json!({"kind":"matched","id":id}),
+            ),
+            (
+                json!({"Items":[row,row],"TotalRecordCount":2}),
+                json!({"kind":"ambiguous"}),
+            ),
+            (
+                json!({"Items":[row],"TotalRecordCount":2}),
+                json!({"kind":"ambiguous"}),
+            ),
+            (
+                json!({"Items":[],"TotalRecordCount":0}),
+                json!({"kind":"missing"}),
+            ),
+        ] {
+            let (server, worker) = mock("200 OK", &page.to_string());
+            let input = json!({"operation":"musicServicesLibraryMatch","server":server,"allowLocalHttp":true,
+                "userId":"viewer","token":"bluefin-fixture","track":metadata});
+            assert_eq!(crate::call(&input).unwrap(), expected);
+            let request = worker.join().unwrap();
+            assert!(request.starts_with("GET /jellyfin/Items?"));
+            assert!(
+                request.contains("UserId=viewer") && request.contains("IncludeItemTypes=Audio")
+            );
+            assert!(
+                request.contains("SearchTerm=Original+song")
+                    && request.contains("Fields=ProviderIds")
+            );
+            assert!(request.contains("bluefin-fixture"));
+            for marker in [
+                "Independent",
+                "ma-1",
+                "Bearer",
+                "fixture-ma-token",
+                "library://",
+                "POST",
+            ] {
+                assert!(!request.contains(marker));
+            }
+        }
+
+        let (server, worker) = mock("200 OK", r#"{"Id":"new-list"}"#);
+        let input = json!({"operation":"createPlaylist","server":server,"allowLocalHttp":true,
+            "userId":"viewer","token":"bluefin-fixture","name":"Evening","itemIds":[id,id]});
+        assert_eq!(crate::call(&input).unwrap()["Id"], "new-list");
+        let request = worker.join().unwrap();
+        assert!(request.starts_with("POST /jellyfin/Playlists "));
+        let body: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            json!({"Name":"Evening","Ids":[id,id],"MediaType":"Audio","IsPublic":false})
+        );
+        let mut oversized = input;
+        oversized["itemIds"] = json!(vec![id; 201]);
+        assert!(
+            crate::call(&oversized)
+                .unwrap_err()
+                .contains("identifier count")
+        );
+    }
+
+    #[test]
     fn duplicate_tracks_do_not_create_duplicate_view_identities() {
         let track = fixture_track();
         let result = track_page(&json!([track.clone(), track]), 2, 20).unwrap();
@@ -619,9 +1138,11 @@ mod tests {
         let received = worker.join().unwrap();
         let (headers, body) = received.split_once("\r\n\r\n").unwrap();
         assert!(headers.starts_with("POST /jellyfin/api "));
-        assert!(headers
-            .to_ascii_lowercase()
-            .contains("authorization: bearer fixture-ma-token"));
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fixture-ma-token")
+        );
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["command"], "music/search");
         assert_eq!(

@@ -141,6 +141,36 @@ faster here. No alternative technology supplies additional content rights.
 
 ## Verification and performance
 
+### December 27 follow-up
+
+* The browser viewer now waits for a picture before enabling sound or
+  clearing its startup timer. The sender still needs the browser's screen
+  picker. Chromium and WebKit exercised startup and teardown with generated
+  pixels. In ten paired Chromium trials with local signaling, median time
+  from the simulated screen selection to the first displayed frame fell
+  from 542 ms with periodic polling to 225 ms with immediate notification.
+  This excluded human interaction, relay setup and the public network.
+  A separate Rust loopback test exercised a full 16 KiB offer and answer
+  exchange after pairing, with a short answer and no game permissions.
+* The Rust client checks for recent decoded video before accepting and
+  transmitting input. It stops accepting input after one second without a
+  fresh frame and ends the stream after twelve seconds without video.
+  Changing the account clears the password. Losing window focus or hiding
+  the desktop viewer ends the session.
+* A packet-processing benchmark reused 120 generated 720p frames across
+  six alternating runs of 12,000 packets per implementation. The packets
+  matched byte for byte on the initial comparison. Median CPU time per
+  packet fell from 19.694 to 2.538 microseconds using memchr to locate
+  H.264 start codes. This measures only the mux.
+* Three new Linux pairings under heavy CPU load used the same isolated
+  software-encoded setup described below. Two delivered a decoded frame
+  after 2.19 and 3.13 seconds and then averaged 20.2 and 14.0 fps over
+  five seconds. One delivered audio without video and disconnected at
+  the video deadline. All three logouts returned 200 and all three old
+  sessions returned 401. Startup reliability remains a release blocker.
+
+### December 26 baseline
+
 * The browser checks use synthetic surfaces and exercise viewer startup,
   cancellation and peer teardown. The full Android app reached both navigation
   routes on phone and TV emulators. A standalone iPhone simulator build of

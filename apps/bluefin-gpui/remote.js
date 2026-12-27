@@ -70,7 +70,8 @@ export function openRemote(start, hosted) {
   status.setAttribute('role', 'status')
 
   let done = false, sending = false, viewing = false, linked = false
-  let cancel, pc, capture, video, timer, expires = 0, pending = '', signaled = false
+  let picture = false, sound
+  let cancel, wake, pc, capture, video, timer, expires = 0, pending = '', signaled = false
 
   function button(text, action, parent = body) {
     const b = element('button', text, parent)
@@ -108,6 +109,7 @@ export function openRemote(start, hosted) {
       video.srcObject = null
     }
     pending = ''
+    wake = undefined
     footer.replaceChildren(status)
     cancel?.()
     // Removing a gateway frame destroys its browsing context and input handlers.
@@ -160,17 +162,26 @@ export function openRemote(start, hosted) {
   function unavailable() {
     finish('Could not establish a direct screen connection. Use a fresh code and check that the devices can reach each other on the network.')
   }
+  function updateConnection() {
+    if (done) return
+    if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) return unavailable()
+    if (pc.connectionState !== 'connected') return
+    // The transport (and even audio) can start without a usable video frame.
+    // Keep the original connection deadline until the viewer has a picture.
+    if (!sending && !picture) {
+      status.textContent = 'Waiting for the first video frame…'
+      return
+    }
+    if (expires && Date.now() >= expires) return finish('Screen connection timed out.')
+    clearTimeout(timer)
+    expires = 0
+    if (sound) sound.disabled = false
+    status.textContent = sending ? 'Sharing with one viewer. Stop here or in the browser.' : 'View only • Direct connection'
+  }
   function createPeer() {
     pc = new RTCPeerConnection({iceServers: []})
     pc.ondatachannel = unavailable
-    pc.onconnectionstatechange = () => {
-      if (done) return
-      if (pc.connectionState === 'connected') {
-        clearTimeout(timer)
-        expires = 0
-        status.textContent = sending ? 'Sharing with one viewer. Stop here or in the browser.' : 'View only • Direct connection'
-      } else if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) unavailable()
-    }
+    pc.onconnectionstatechange = updateConnection
     pc.ontrack = event => {
       if (sending || done) return
       // Ask the WebRTC implementation for its minimum viable delay on a LAN.
@@ -188,15 +199,23 @@ export function openRemote(start, hosted) {
         video.disablePictureInPicture = true
         video.disableRemotePlayback = true
         video.setAttribute('aria-label', 'Shared screen')
+        video.onerror = unavailable
+        const firstFrame = () => {
+          picture = true
+          updateConnection()
+        }
+        if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(firstFrame)
+        else video.onplaying = () => { if (video.videoWidth) firstFrame() }
         if (video.requestFullscreen && document.fullscreenEnabled) button('Full screen', () => video.requestFullscreen().catch(() => {}), footer)
       }
       video.srcObject.addTrack(track)
       if (track.kind === 'video') track.onended = () => finish('Screen sharing ended.')
       else {
-        const audio = button('Enable sound', () => {
+        sound = button('Enable sound', () => {
           video.muted = !video.muted
-          audio.textContent = video.muted ? 'Enable sound' : 'Mute'
+          sound.textContent = video.muted ? 'Enable sound' : 'Mute'
         }, footer)
+        sound.disabled = !picture || pc.connectionState !== 'connected'
       }
     }
     pc.onicegatheringstatechange = publish
@@ -207,6 +226,8 @@ export function openRemote(start, hosted) {
     if (new TextEncoder().encode(sdp).length > 16384) return unavailable()
     pending = sdp
     signaled = true
+    // The Connect task can send this description without waiting for a keepalive.
+    wake?.()
   }
   async function signal(sdp) {
     // One video track and optionally one audio track, with no SCTP or renegotiation.
@@ -266,7 +287,7 @@ export function openRemote(start, hosted) {
       else finish('No screen shared. Check browser and system permissions before trying again.')
     }
   }
-  function event(type, data) {
+  function event(type, data, notify) {
     if (done) return null
     // Suspended tabs can resume before their expired timers are dispatched.
     if (expires && Date.now() >= expires) {
@@ -292,6 +313,7 @@ export function openRemote(start, hosted) {
     } else if (type === 'ready') {
       if (viewing && document.hidden) return dismiss()
       linked = true
+      wake = notify
       deadline(120000, 'Screen selection expired.')
       reset('Waiting for the other computer to choose a screen…')
       if (sending) {

@@ -84,6 +84,9 @@ from.
    enforces this before a release comparison. When using the standalone commands below,
    run the proof command first. For web releases, also match the candidate source archive.
 
+   **Music decisions.** Run the [Music proofs](gates/music/README.md) on the same
+   commit and retain the receipt. Match the shipped source archive for web builds.
+
    **Benchmark gate.** Compare the release commit against the previous Ferrofin release with
    the interleaved A/B gate in [`gates/bench/gate.py`](gates/bench/gate.py). The gate measures Ferrofin
    only; Jellyfin is not part of it.
@@ -101,6 +104,7 @@ from.
    ```bash
    export FERROFIN_GATES_DIR=/srv/gates                    # the gates' output root: the corpus and every session (gates/lib.sh)
    python3 gates/playback/verify.py --out "$FERROFIN_GATES_DIR/playback-$(git rev-parse HEAD).json"
+   python3 gates/music/verify.py --out "$FERROFIN_GATES_DIR/music-$(git rev-parse HEAD).json"
    docker build -t ferrofin:vX.Y.Z-rc .                    # the frozen release commit
    docker pull ghcr.io/mangoleaf/ferrofin:vPREV            # the previous release
    python3 gates/bench/gate.py ab ghcr.io/mangoleaf/ferrofin:vPREV ferrofin:vX.Y.Z-rc

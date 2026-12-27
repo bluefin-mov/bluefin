@@ -29,7 +29,8 @@ private fun readSong(o: JSONObject, saved: Boolean = false): ExportSong? {
         (0 until a.length()).mapNotNull { (a.optJSONObject(it)?.opt("name") ?: a.opt(it)) as? String }
     } ?: listOfNotNull((t.opt("artistName") ?: t.opt("artist")) as? String)
     if (title.isBlank() || title.length > 256 || names.size !in 1..16 || names.any { it.isBlank() || it.length > 512 }) return null
-    return ExportSong(title.trim(), names, if (saved) t.getString("id") else "")
+    val id = if (saved) (t.opt("id") as? String)?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,128}")) } ?: return null else ""
+    return ExportSong(title.trim(), names, id)
 }
 
 internal fun parseMusicExport(text: String): List<ExportList> {
@@ -56,12 +57,12 @@ internal fun parseMusicExport(text: String): List<ExportList> {
             return fields + value.toString()
         }
         val header = fields(lines.first()).map { normalized(it) }
-        val t = header.indexOfFirst { it in listOf("title","name","track name","song") }
-        val a = header.indexOfFirst { it in listOf("artist","artists","artist name","artist name(s)") }
+        val t = header.indexOfFirst { it in listOf("title","name","track name","song","song title","track title") }
+        val a = header.indexOfFirst { it in listOf("artist","artists","artist name","artist name(s)","artist(s)") }
         require(t >= 0 && a >= 0)
         val songs = lines.drop(1).mapNotNull { line ->
             val cols = fields(line)
-            readSong(JSONObject().put("name", cols[t]).put("artists", JSONArray(cols[a].split(';'))))
+            if (maxOf(t,a) >= cols.size) null else readSong(JSONObject().put("name", cols[t]).put("artists", JSONArray(cols[a].split(';'))))
         }.take(3001).toList()
         require(songs.size in 1..3000)
         return listOf(ExportList("Imported playlist", songs))
@@ -89,11 +90,22 @@ internal fun matchMusicSong(song: ExportSong, results: JSONArray): ExportSong? {
     return choices.singleOrNull()?.let { song.copy(id = it.getString("Id")) }
 }
 
-private class PersonalLists(context: Context, owner: Account) {
+internal class PersonalLists(context: Context, owner: Account) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "music-" + owner.scope + ".json"))
     fun load(): List<ExportList> {
         if (!file.baseFile.exists()) return emptyList()
-        return JSONArray(String(file.readFully(), Charsets.UTF_8)).objects().map { list ->
+        val bytes=file.openRead().use { stream ->
+            val out=java.io.ByteArrayOutputStream()
+            val buffer=ByteArray(8192)
+            while(true) {
+                val n=stream.read(buffer)
+                if(n<0)break
+                require(n>0 && out.size()+n<=4*1024*1024) { "The saved playlist file is too large." }
+                out.write(buffer,0,n)
+            }
+            out.toByteArray()
+        }
+        return JSONArray(String(bytes, Charsets.UTF_8)).objects().map { list ->
             ExportList(list.getString("name"), list.getJSONArray("songs").objects().mapNotNull { readSong(it, true) })
         }
     }
@@ -172,7 +184,7 @@ private class PersonalLists(context: Context, owner: Account) {
             try { picker.launch(arrayOf("application/json", "text/*", "application/vnd.ms-excel")) }
             catch (_: android.content.ActivityNotFoundException) { notice = "No file picker is available on this device." }
         }) { Text("Import playlist") }
-        Text("Spotify JSON, CSV or tab-separated text. The file stays on this device. Only song titles are searched in your library.", style = MaterialTheme.typography.bodySmall)
+        Text("Playlist exports from Spotify, Apple Music and other services as JSON, CSV or tab-separated text. The file stays on this device. Only song titles are searched in your library.", style = MaterialTheme.typography.bodySmall)
         if (notice.isNotEmpty()) Text(notice)
         if (busy != null && ready) TextButton(onClick = { busy?.cancel() }) { Text("Cancel") }
         preview?.let { list ->
@@ -223,3 +235,8 @@ private class PersonalLists(context: Context, owner: Account) {
             dismissButton = { TextButton(onClick = { persist(saved - list) }, enabled = busy == null) { Text("Remove playlist") } })
     }
 }
+
+/** A saved match is a library selector, never an exporter-provided URL. */
+internal fun personalCarSongs(list: ExportList): List<LibraryItem> = list.songs.asSequence()
+    .filter { it.id.matches(Regex("[A-Za-z0-9_-]{1,128}")) && it.name.isNotBlank() }
+    .distinctBy { it.id }.take(3000).map { LibraryItem(it.id,it.name,"Audio") }.toList()

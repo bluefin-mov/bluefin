@@ -4,6 +4,9 @@ import Security
 struct MusicAssistantCapabilities: Codable, Sendable {
     let search: Bool
     let library: Bool
+    // Saved connections predate playlist support. Reconnect refreshes this.
+    var playlists: Bool?
+    var wholePlaylist: Bool?
     let players: Bool
     let queue: Bool
     let play: Bool
@@ -36,7 +39,33 @@ private struct MusicAssistantConnection: Codable, Sendable {
     }
 }
 
-struct MusicAssistantTrack: Decodable, Identifiable, Sendable {
+struct MusicAssistantPlaylist: Decodable, Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let dynamic: Bool
+    let available: Bool
+}
+
+struct MusicAssistantPlaylistPage: Decodable, Sendable {
+    let items: [MusicAssistantPlaylist]
+    let nextOffset: UInt64
+    let hasMore: Bool
+}
+
+/// The only part of an MA track admitted to the Bluefin matching operation.
+/// Album and version must survive the round trip to distinguish editions.
+struct MusicAssistantRecording: Codable, Equatable, Sendable {
+    let id: String
+    let title: String
+    let artists: [String]
+    let album: String?
+    let version: String?
+    let isrc: String?
+    let durationMs: UInt64?
+    let explicit: Bool?
+}
+
+struct MusicAssistantTrack: Decodable, Identifiable, Equatable, Sendable {
     let id: String
     let uri: String
     let title: String
@@ -45,12 +74,54 @@ struct MusicAssistantTrack: Decodable, Identifiable, Sendable {
     let duration: Double?
     let available: Bool
     let provider: String
+    let position: UInt64?
+    let match: MusicAssistantRecording?
 }
 
 struct MusicAssistantTrackPage: Decodable, Sendable {
     let items: [MusicAssistantTrack]
     let nextOffset: UInt64
     let hasMore: Bool
+}
+
+struct MusicAssistantReview {
+    // createPlaylist accepts a single batch of up to 200 library IDs.
+    static let limit = 200
+
+    static func append(_ page: MusicAssistantTrackPage, to entries: inout [MusicAssistantTrack]) throws {
+        let count = entries.count + page.items.count
+        guard count <= limit else {
+            throw BluefinError.message("Choose a playlist with up to 200 entries. Nothing was saved.")
+        }
+        guard page.items.count <= 50, page.nextOffset == UInt64(count),
+              page.hasMore == (page.items.count == 50),
+              page.items.enumerated().allSatisfy({ $0.element.position == UInt64(entries.count + $0.offset + 1) }) else {
+            throw BluefinError.message("Music Assistant returned an incomplete playlist.")
+        }
+        entries.append(contentsOf: page.items)
+    }
+
+    struct Match: Decodable, Sendable {
+        enum Kind: String, Decodable, Sendable { case matched, ambiguous, missing }
+        let kind: Kind
+        let id: String?
+    }
+
+    struct Row: Identifiable {
+        let track: MusicAssistantTrack
+        let result: Match
+        var id: String { track.id }
+    }
+
+    let playlist: MusicAssistantPlaylist
+    let rows: [Row]
+    var ids: [String] { rows.compactMap { $0.result.kind == .matched ? $0.result.id : nil } }
+    var ambiguous: Int { rows.filter { $0.result.kind == .ambiguous }.count }
+    var missing: Int { rows.count - ids.count - ambiguous }
+
+    func confirms(_ current: [MusicAssistantTrack]) -> Bool {
+        !ids.isEmpty && !playlist.dynamic && current == rows.map(\.track)
+    }
 }
 
 struct MusicAssistantPlayer: Decodable, Identifiable, Sendable {
@@ -95,6 +166,12 @@ struct MusicAssistantTrackSlot: Identifiable {
     @Published private(set) var players: [MusicAssistantPlayer] = []
     @Published private(set) var tracks: [MusicAssistantTrack] = []
     @Published private(set) var trackPages: [MusicAssistantTrackSlot] = []
+    @Published private(set) var playlists: MusicAssistantPlaylistPage?
+    @Published private(set) var playlistOffset: UInt64 = 0
+    @Published private(set) var selectedPlaylist: MusicAssistantPlaylist?
+    @Published private(set) var review: MusicAssistantReview?
+    @Published private(set) var transferProgress: String?
+    private let playlistPageSize: UInt64 = 25
     @Published private(set) var queue: MusicAssistantQueue?
     @Published private(set) var selectedPlayerId: String?
     @Published private(set) var ready = false
@@ -127,10 +204,22 @@ struct MusicAssistantTrackSlot: Identifiable {
     }
 
     var connected: Bool { connection != nil }
+    var isCurrentAccount: Bool {
+        guard let store, let owner, !store.signingOut, !store.preview,
+              accountGeneration == store.accountContext else { return false }
+        return store.session.map(NativeIntegrations.identity) == owner
+    }
     var selectedPlayer: MusicAssistantPlayer? {
         players.first { $0.id == selectedPlayerId && $0.available }
     }
     var canPlay: Bool { ready && !busy && selectedPlayer != nil && info?.capabilities.play == true }
+
+    #if os(iOS)
+    func openWebApp(_ open: @MainActor (String, Bool) -> Void) {
+        guard isCurrentAccount, ready, !busy, let connection else { return }
+        open(connection.info.server, connection.allowHttp)
+    }
+    #endif
 
     func attach(to store: LibraryStore) {
         detach()
@@ -181,18 +270,14 @@ struct MusicAssistantTrackSlot: Identifiable {
     }
 
     private func check(_ request: Request) throws {
-        guard !Task.isCancelled, requestID == request.id, owner == request.owner,
-              accountGeneration == request.generation, let store,
-              !store.signingOut, store.accountContext == request.generation, !store.preview,
-              store.session.map(NativeIntegrations.identity) == request.owner else {
+        guard !Task.isCancelled, isCurrentAccount, requestID == request.id,
+              owner == request.owner, accountGeneration == request.generation else {
             throw CancellationError()
         }
     }
 
     private func run(_ body: @escaping @MainActor (Request) async throws -> Void) {
-        guard !busy, pending == nil, let owner, let generation = accountGeneration,
-              let store, !store.signingOut, !store.preview, store.accountContext == generation,
-              store.session.map(NativeIntegrations.identity) == owner else { return }
+        guard !busy, pending == nil, isCurrentAccount, let owner, let generation = accountGeneration else { return }
         let request = Request(id: UUID(), owner: owner, generation: generation)
         requestID = request.id
         busy = true
@@ -204,6 +289,7 @@ struct MusicAssistantTrackSlot: Identifiable {
                 if self.requestID == request.id {
                     self.requestID = nil
                     self.pending = nil
+                    self.transferProgress = nil
                     self.busy = false
                     self.scheduleLibraryPage()
                 }
@@ -281,12 +367,12 @@ struct MusicAssistantTrackSlot: Identifiable {
     func disconnect() {
         guard !busy, let owner else { return }
         ready = false
+        resetLibraryWindow()
         do {
             try MusicAssistantVault.clear(owner: owner)
             connection = nil
             info = nil
             players = []
-            resetLibraryWindow()
             queue = nil
             selectedPlayerId = nil
             token = ""
@@ -325,6 +411,11 @@ struct MusicAssistantTrackSlot: Identifiable {
     }
 
     private func resetLibraryWindow() {
+        playlists = nil
+        playlistOffset = 0
+        selectedPlaylist = nil
+        review = nil
+        transferProgress = nil
         tracks = []
         trackPages = []
         visibleLibraryPages = [:]
@@ -384,6 +475,7 @@ struct MusicAssistantTrackSlot: Identifiable {
     }
 
     func libraryPageAppeared(_ offset: UInt64, index: Int) {
+        guard playlists == nil, !isSearch else { return }
         visibleLibraryPages[offset, default: 0] += 1
         touchLibraryPage(offset)
         if trackPages.first(where: { $0.offset == offset })?.items == nil {
@@ -416,7 +508,7 @@ struct MusicAssistantTrackSlot: Identifiable {
     }
 
     private func scheduleLibraryPage() {
-        guard !busy, pending == nil, ready, !isSearch, info?.capabilities.library == true else { return }
+        guard !busy, pending == nil, ready, playlists == nil, !isSearch, info?.capabilities.library == true else { return }
         let visibleMissing = visibleLibraryPages.keys.sorted().first { offset in
             offset != failedLibraryPage && trackPages.first(where: { $0.offset == offset })?.items == nil
         }
@@ -444,7 +536,7 @@ struct MusicAssistantTrackSlot: Identifiable {
         }
         let cached = Set(trackPages.filter { $0.items != nil }.map(\.offset))
         libraryPageRecency.removeAll { !cached.contains($0) }
-        if !isSearch { tracks = trackPages.compactMap(\.items).flatMap { $0 } }
+        if !isSearch, playlists == nil { tracks = trackPages.compactMap(\.items).flatMap { $0 } }
     }
 
     func search() {
@@ -463,6 +555,165 @@ struct MusicAssistantTrackSlot: Identifiable {
         }
     }
 
+    func showPlaylists(at start: UInt64 = 0) {
+        guard ready, info?.capabilities.playlists == true else { return }
+        run { [weak self] request in
+            guard let self else { return }
+            let page: MusicAssistantPlaylistPage = try await self.call("musicAssistantPlaylists", request,
+                fields: ["limit": self.playlistPageSize, "offset": start])
+            self.resetLibraryWindow()
+            self.playlists = page
+            self.playlistOffset = start
+        }
+    }
+
+    var previousPlaylists: UInt64 { playlistOffset - min(playlistOffset, playlistPageSize) }
+    var previousTracks: UInt64 { offset - min(offset, playlistPageSize) }
+
+    func closePlaylists() {
+        guard !busy else { return }
+        resetLibraryWindow()
+        if info?.capabilities.library == true { libraryPage() }
+    }
+
+    func showPlaylist(_ list: MusicAssistantPlaylist, at start: UInt64 = 0) {
+        guard ready, list.available, playlists?.items.contains(list) == true,
+              !list.dynamic || start == 0 else { return }
+        run { [weak self] request in
+            guard let self else { return }
+            let page: MusicAssistantTrackPage = try await self.call("musicAssistantPlaylistTracks", request,
+                fields: ["playlistId": list.id, "wholePlaylist": self.info?.capabilities.wholePlaylist == true, "limit": self.playlistPageSize, "offset": start])
+            self.review = nil
+            self.selectedPlaylist = list
+            self.tracks = page.items
+            self.offset = start
+            self.hasMore = page.hasMore && !list.dynamic
+            self.nextOffset = page.nextOffset
+        }
+    }
+
+    func backToPlaylists() {
+        guard !busy else { return }
+        selectedPlaylist = nil
+        review = nil
+        tracks = []
+        offset = 0
+        nextOffset = 0
+        hasMore = false
+        status = nil
+        problem = nil
+    }
+
+    private func snapshot(_ list: MusicAssistantPlaylist, _ request: Request) async throws -> [MusicAssistantTrack] {
+        // Recheck the saved server/user before matching and again before the
+        // single write. No Bluefin credentials are present on these requests.
+        let current: MusicAssistantInfo = try await call("musicAssistantConnect", request)
+        guard current.capabilities.playlists == true, !list.dynamic, selectedPlaylist == list else {
+            throw BluefinError.message("Reconnect Music Assistant and choose a fixed playlist.")
+        }
+        let visible: MusicAssistantPlaylistPage = try await call("musicAssistantPlaylists", request,
+            fields: ["limit": playlistPageSize, "offset": playlistOffset])
+        guard visible.items.contains(list) else {
+            throw BluefinError.message("The playlist changed or is no longer visible. Refresh your playlists.")
+        }
+        var entries: [MusicAssistantTrack] = []
+        while true {
+            let page: MusicAssistantTrackPage = try await call("musicAssistantPlaylistTracks", request,
+                fields: ["playlistId": list.id, "wholePlaylist": current.capabilities.wholePlaylist == true, "offset": entries.count, "limit": 50])
+            try MusicAssistantReview.append(page, to: &entries)
+            // An exact multiple of 50 needs the next, possibly empty, page.
+            if !page.hasMore { break }
+        }
+        guard !entries.isEmpty, !tracks.isEmpty,
+              entries.dropFirst(Int(offset)).prefix(Int(playlistPageSize)).elementsEqual(tracks) else {
+            throw BluefinError.message("The playlist changed. Open it again before reviewing.")
+        }
+        return entries
+    }
+
+    func reviewPlaylist() {
+        guard let list = selectedPlaylist, !list.dynamic, !tracks.isEmpty, review == nil else { return }
+        run { [weak self] request in
+            guard let self, let store = self.store else { return }
+            self.transferProgress = "Reading playlist…"
+            let entries = try await self.snapshot(list, request)
+            var rows: [MusicAssistantReview.Row] = []
+            for (index, track) in entries.enumerated() {
+                try self.check(request)
+                self.transferProgress = "Matching \(index + 1) of \(entries.count) in Bluefin…"
+                let match: MusicAssistantReview.Match
+                if let recording = track.match, track.available {
+                    let metadata = try JSONSerialization.jsonObject(with: JSONEncoder().encode(recording))
+                    match = try await store.authenticated("musicServicesLibraryMatch", fields: ["track": metadata])
+                    try self.check(request)
+                } else {
+                    match = .init(kind: .missing, id: nil)
+                }
+                rows.append(.init(track: track, result: match))
+            }
+            try self.check(request)
+            self.review = MusicAssistantReview(playlist: list, rows: rows)
+        }
+    }
+
+    func cancelReview() {
+        if busy {
+            guard transferProgress != nil, review == nil else { return }
+            pending?.cancel()
+        } else {
+            review = nil
+        }
+    }
+
+    private func alreadySaved(_ review: MusicAssistantReview, store: LibraryStore, request: Request) async throws -> Bool {
+        let name = review.playlist.title
+        let page = try await store.musicItems(type: "Playlist", query: name)
+        try check(request)
+        func canonical(_ id: String) -> String { id.lowercased().replacingOccurrences(of: "-", with: "") }
+        let ids = review.ids.map(canonical)
+        for item in page.Items where item.Type == "Playlist" && item.title.caseInsensitiveCompare(name) == .orderedSame {
+            let members: ItemPage = try await store.authenticated("musicItems",
+                fields: ["kind": "playlistItems", "playlistId": item.Id, "limit": MusicAssistantReview.limit])
+            try check(request)
+            if members.TotalRecordCount == ids.count, members.Items.map({ canonical($0.Id) }) == ids { return true }
+        }
+        return false
+    }
+
+    func saveReviewedPlaylist() {
+        guard let review, selectedPlaylist == review.playlist, !review.ids.isEmpty else { return }
+        run { [weak self] request in
+            guard let self, let store = self.store else { return }
+            self.transferProgress = "Verifying playlist…"
+            let entries = try await self.snapshot(review.playlist, request)
+            try self.check(request)
+            guard review.confirms(entries) else {
+                self.review = nil
+                throw BluefinError.message("The playlist changed. Review the new order before saving.")
+            }
+            let exists = try await self.alreadySaved(review, store: store, request: request)
+            try self.check(request)
+            if exists {
+                self.review = nil
+                self.status = "This playlist is already in Bluefin."
+                return
+            }
+            self.transferProgress = "Saving private playlist…"
+            struct Created: Decodable, Sendable { let Id: String }
+            do {
+                let _: Created = try await store.authenticated("createPlaylist",
+                    fields: ["name": review.playlist.title, "itemIds": review.ids])
+            } catch {
+                try self.check(request)
+                self.review = nil
+                throw BluefinError.message("Bluefin could not confirm the save. Check your playlists before trying again.")
+            }
+            try self.check(request)
+            self.review = nil
+            self.status = "Saved \(review.ids.count) songs in a private Bluefin playlist."
+        }
+    }
+
     private func loadQueue(_ request: Request) async throws {
         guard let player = selectedPlayer else { queue = nil; return }
         let result: MusicAssistantQueue = try await call("musicAssistantQueue", request, fields: ["playerId": player.id])
@@ -478,7 +729,7 @@ struct MusicAssistantTrackSlot: Identifiable {
     }
 
     func play(_ track: MusicAssistantTrack, mode: String) {
-        guard canPlay, track.available, tracks.contains(where: { $0.id == track.id }),
+        guard canPlay, track.available, tracks.contains(track),
               let player = selectedPlayer, ["play", "add"].contains(mode) else { return }
         run { [weak self] request in
             guard let self else { return }
@@ -504,10 +755,15 @@ struct MusicAssistantView: View {
     @EnvironmentObject private var store: LibraryStore
     @StateObject private var model = MusicAssistantModel()
     @ScaledMetric(relativeTo: .body) private var trackRowHeight: CGFloat = 140
+    private let openWeb: (@MainActor (String, Bool) -> Void)?
+
+    init(openWeb: (@MainActor (String, Bool) -> Void)? = nil) {
+        self.openWeb = openWeb
+    }
 
     var body: some View {
         BluefinForm {
-            if !model.accountAvailable {
+            if !model.accountAvailable || !model.isCurrentAccount {
                 Section { Text("Sign in to your bluefin account to save its Music Assistant connection.") }
             } else if !model.connected {
                 Section("Connect Music Assistant") {
@@ -526,23 +782,133 @@ struct MusicAssistantView: View {
                     if let info = model.info {
                         LabeledContentCompat("Account", value: info.username)
                         LabeledContentCompat("Server", value: info.name)
+                        #if os(iOS)
+                        if model.ready, let openWeb {
+                            Button("Open Music Assistant web app") { model.openWebApp(openWeb) }
+                            .disabled(model.busy)
+                            .accessibilityIdentifier("musicAssistantOpenWeb")
+                        }
+                        #endif
                     }
                     if !model.ready { Button("Reconnect") { model.reconnect() }.disabled(model.busy) }
                     Button("Disconnect Music Assistant") { model.disconnect() }.disabled(model.busy)
                 }
                 if model.ready {
                     players
-                    library
+                    if model.info?.capabilities.playlists == true { playlists }
+                    if model.playlists == nil { library }
                     if model.info?.capabilities.queue == true { queue }
                 }
             }
-            if model.busy { Section { ProgressView("Contacting Music Assistant") } }
-            if let status = model.status { Section { Text(status).foregroundStyle(.secondary) } }
-            if let problem = model.problem { Section { Text(problem).foregroundStyle(BluefinStyle.text) } }
+            if model.playlists == nil, model.isCurrentAccount { feedback }
         }
         .navigationTitle("Music Assistant")
         .task(id: store.accountContext) { model.attach(to: store) }
         .onDisappear { model.detach() }
+    }
+
+    @ViewBuilder private var feedback: some View {
+        if model.busy {
+            Section {
+                ProgressView(model.transferProgress ?? "Contacting Music Assistant")
+                if model.transferProgress != nil, model.review == nil {
+                    Button("Cancel matching") { model.cancelReview() }
+                }
+            }
+        }
+        if let status = model.status { Section { Text(status).foregroundStyle(.secondary) } }
+        if let problem = model.problem { Section { Text(problem).foregroundStyle(BluefinStyle.text) } }
+    }
+
+    @ViewBuilder private var playlists: some View {
+        Section("Playlists") {
+            if let page = model.playlists {
+                if model.selectedPlaylist != nil {
+                    Button("Back to playlists") { model.backToPlaylists() }.disabled(model.busy)
+                } else {
+                    Button("Refresh playlists") { model.showPlaylists(at: model.playlistOffset) }.disabled(model.busy)
+                }
+                Button("Back to music library") { model.closePlaylists() }.disabled(model.busy)
+                if model.selectedPlaylist == nil {
+                    if model.playlistOffset > 0 {
+                        Button("Previous playlists") { model.showPlaylists(at: model.previousPlaylists) }.disabled(model.busy)
+                    }
+                    ForEach(page.items) { list in
+                        Button { model.showPlaylist(list) } label: {
+                            HStack {
+                                Text(list.title)
+                                if !list.available { Text("Unavailable").foregroundStyle(.secondary) }
+                                else if list.dynamic { Text("Dynamic").foregroundStyle(.secondary) }
+                            }
+                        }.disabled(model.busy || !list.available)
+                    }
+                    if page.items.isEmpty {
+                        Text(model.playlistOffset == 0 ? "No playlists are visible to this account." : "End of playlists.")
+                            .foregroundStyle(.secondary)
+                    }
+                    if page.hasMore {
+                        Button("Next playlists") { model.showPlaylists(at: page.nextOffset) }.disabled(model.busy)
+                    }
+                }
+            } else {
+                Button("Browse playlists") { model.showPlaylists() }
+                    .disabled(model.busy).accessibilityIdentifier("musicAssistantPlaylists")
+            }
+        }
+        if model.playlists != nil { feedback }
+        if let review = model.review {
+            transferReview(review)
+        } else if let list = model.selectedPlaylist {
+            playlistTracks(list)
+        }
+    }
+
+    private func playlistTracks(_ list: MusicAssistantPlaylist) -> some View {
+        Section(list.title) {
+            if list.dynamic {
+                Text("This dynamic playlist changes on each request. Showing one sample for playback only.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if !model.tracks.isEmpty {
+                Text("Review up to 200 entries. Bluefin searches your signed-in library by song title. Only matched library items can be saved. No audio is copied.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Button("Review matches in Bluefin") { model.reviewPlaylist() }
+                    .disabled(model.busy).accessibilityIdentifier("musicAssistantReview")
+            }
+            if model.offset > 0 {
+                Button("Previous tracks") { model.showPlaylist(list, at: model.previousTracks) }.disabled(model.busy)
+            }
+            ForEach(model.tracks) { track in trackRow(track) }
+            if model.tracks.isEmpty {
+                Text(model.offset == 0 ? "No tracks in this playlist." : "End of playlist.").foregroundStyle(.secondary)
+            }
+            if model.hasMore {
+                Button("Next tracks") { model.showPlaylist(list, at: model.libraryCursor) }.disabled(model.busy)
+            }
+        }
+    }
+
+    private func transferReview(_ review: MusicAssistantReview) -> some View {
+        Section("Review \(review.playlist.title)") {
+            Text("\(review.ids.count) matched · \(review.missing) unavailable · \(review.ambiguous) ambiguous")
+            Text("Only the matched songs below will be saved in Bluefin, in playlist order, including repeats.")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button("Create private playlist in Bluefin") { model.saveReviewedPlaylist() }
+                .disabled(model.busy || review.ids.isEmpty).accessibilityIdentifier("musicAssistantSave")
+            Button("Cancel review") { model.cancelReview() }.disabled(model.busy)
+            ForEach(review.rows) { row in
+                VStack(alignment: .leading) {
+                    Text("\(row.track.position ?? 0). \(row.track.title)")
+                    if !row.track.artist.isEmpty { Text(row.track.artist).font(.subheadline) }
+                    if let edition = row.track.match?.version { Text(edition).font(.caption) }
+                    if let album = row.track.match?.album { Text(album).font(.caption).foregroundStyle(.secondary) }
+                    switch row.result.kind {
+                    case .matched: Text("Matched")
+                    case .ambiguous: Text("Skipped · Ambiguous match")
+                    case .missing: Text("Skipped · No available match")
+                    }
+                }
+            }
+        }
     }
 
     private var players: some View {
@@ -614,12 +980,16 @@ struct MusicAssistantView: View {
 
     private func trackRow(_ track: MusicAssistantTrack) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(track.title).font(.headline).lineLimit(2)
+            Text((track.position.map { "\($0). " } ?? "") + track.title).font(.headline).lineLimit(2)
             if !track.artist.isEmpty { Text(track.artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
             HStack {
                 Button("Play") { model.play(track, mode: "play") }
                 Button("Add to queue") { model.play(track, mode: "add") }
-            }.disabled(!model.canPlay || !track.available)
+            }
+            #if !os(tvOS)
+            .buttonStyle(.borderless)
+            #endif
+            .disabled(!model.canPlay || !track.available)
             if !track.available { Text("Unavailable in Music Assistant").font(.caption).foregroundStyle(.secondary) }
         }.padding(.vertical, 4).frame(height: trackRowHeight)
     }

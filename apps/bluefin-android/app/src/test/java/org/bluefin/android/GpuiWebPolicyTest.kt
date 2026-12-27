@@ -222,6 +222,8 @@ class GpuiWebPolicyTest {
             assertTrue("window === window.top && location.href === '${host.entry}'" in prefix)
             assertTrue("dataset.bluefinAndroid = 'true'" in prefix)
             assertTrue("window.addEventListener('bluefin-connect'" in prefix)
+            assertTrue("window.addEventListener('bluefin-remote'" in prefix)
+            assertTrue("location.href === '${host.entry}' && navigator.userActivation?.isActive) port.postMessage('remote')" in prefix)
             assertTrue("port.postMessage('')" in prefix)
             assertTrue("window.bluefinOpenYouTube" in prefix)
             assertTrue("!navigator.userActivation?.isActive" in prefix)

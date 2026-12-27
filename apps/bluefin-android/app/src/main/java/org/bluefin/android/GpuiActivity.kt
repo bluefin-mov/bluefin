@@ -63,9 +63,30 @@ class GpuiActivity : ComponentActivity() {
     private var exitUntil = 0L
     private var connecting = false
     private var youtube: ComposeView? = null
+    private var musicAssistant: ComposeView? = null
     private val reads = mutableMapOf<String, kotlinx.coroutines.Job>()
     private var highlights: kotlinx.coroutines.Job? = null
     private var gameFiles: ValueCallback<Array<Uri>>? = null
+    private var musicFiles: ValueCallback<Array<Uri>>? = null
+    private val pickMusic = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val callback = musicFiles ?: return@registerForActivityResult
+        lifecycleScope.launch {
+            val selected = withContext(Dispatchers.IO) {
+                if (uri?.scheme != "content") return@withContext null
+                try {
+                    val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
+                    contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
+                        if (!cursor.moveToFirst() || cursor.isNull(0) || cursor.isNull(1)) return@use null
+                        MusicPlaylistDocument.admit(uri.scheme, cursor.getString(0), cursor.getLong(1))?.let { uri }
+                    }
+                } catch (_: RuntimeException) { null }
+            }
+            if (musicFiles === callback) {
+                musicFiles = null
+                callback.onReceiveValue(if (ready && web?.url == policy.entry && selected != null) arrayOf(selected) else null)
+            }
+        }
+    }
     private val pickGames = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         val callback = gameFiles ?: return@registerForActivityResult
         lifecycleScope.launch {
@@ -107,7 +128,7 @@ class GpuiActivity : ComponentActivity() {
                 WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
             // Current WebViews expose system bars and cutouts through CSS
             // safe-area-inset-*. GPUI already positions controls inside them.
-            if (fullscreen != null || (webHandlesInsets && web != null && youtube == null)) {
+            if (fullscreen != null || (webHandlesInsets && web != null && youtube == null && musicAssistant == null)) {
                 view.setPadding(0, 0, 0, 0)
             } else {
                 view.setPadding(padding.left, padding.top, padding.right, padding.bottom)
@@ -181,7 +202,7 @@ class GpuiActivity : ComponentActivity() {
         connectPort = receiver
         receiver.setWebMessageCallback(object : WebMessagePort.WebMessageCallback() {
             override fun onMessage(port: WebMessagePort, message: WebMessage) {
-                if (web !== view || isFinishing || connecting || fullscreen != null || youtube != null ||
+                if (web !== view || isFinishing || connecting || fullscreen != null || youtube != null || musicAssistant != null ||
                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
                     view.url != policy.entry || !message.ports.isNullOrEmpty()) return
                 val payload = message.data ?: return
@@ -222,6 +243,10 @@ class GpuiActivity : ComponentActivity() {
                     showYouTube(view, url, route)
                     return
                 }
+                if (payload == "music-assistant") {
+                    showMusicAssistant(view)
+                    return
+                }
                 if (payload == "remote") {
                     connecting = true
                     connect.launch(Intent(this@GpuiActivity, RemoteActivity::class.java))
@@ -233,6 +258,31 @@ class GpuiActivity : ComponentActivity() {
             }
         })
         view.postWebMessage(WebMessage("", arrayOf(sender)), Uri.parse(policy.origin))
+    }
+
+    private fun showMusicAssistant(view: WebView) {
+        val core=BluefinRuntime.core(this)
+        if(core.account==null || core.cleanupPending) { message("Sign in to your Bluefin account first.");return }
+        view.evaluateJavascript("document.querySelectorAll('video,audio').forEach(m=>m.pause())",null)
+        view.onPause();view.visibility=View.GONE
+        val screen=ComposeView(this)
+        musicAssistant=screen
+        ViewCompat.requestApplyInsets(root)
+        screen.setContent {
+            MaterialTheme(colorScheme=bluefinColorScheme()) {
+                Surface(Modifier.fillMaxSize()) { NativeMusicAssistantScreen(core,::closeMusicAssistant) }
+            }
+        }
+        root.addView(screen,FrameLayout.LayoutParams(-1,-1));screen.requestFocus()
+    }
+
+    private fun closeMusicAssistant() {
+        val screen=musicAssistant?:return
+        musicAssistant=null
+        root.removeView(screen);screen.disposeComposition()
+        ViewCompat.requestApplyInsets(root)
+        web?.visibility=View.VISIBLE
+        if(!isFinishing && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) { web?.onResume();focusInput() }
     }
 
     // The provider never navigates the GPUI WebView and receives no message
@@ -346,10 +396,20 @@ class GpuiActivity : ComponentActivity() {
         }
         view.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
-                // Accept only the game picker of this session's local document.
+                // Only the packaged document can request these bounded pickers.
                 // Never retain URI permissions or enable general file URL access.
-                if (view !== web || !ready || view.url != policy.entry || gameFiles != null ||
-                    params.mode != FileChooserParams.MODE_OPEN_MULTIPLE || params.isCaptureEnabled) return false
+                if (view !== web || !ready || view.url != policy.entry || gameFiles != null || musicFiles != null || params.isCaptureEnabled) return false
+                if (params.mode == FileChooserParams.MODE_OPEN) {
+                    musicFiles = callback
+                    try { pickMusic.launch(arrayOf("*/*")) }
+                    catch (_: RuntimeException) {
+                        musicFiles = null
+                        callback.onReceiveValue(null)
+                        message("No playlist file picker available")
+                    }
+                    return true
+                }
+                if (params.mode != FileChooserParams.MODE_OPEN_MULTIPLE) return false
                 gameFiles = callback
                 try {
                     pickGames.launch(arrayOf("*/*"))
@@ -414,7 +474,7 @@ class GpuiActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val view = web
-        if (!ready || view == null || fullscreen != null || youtube != null) return super.dispatchKeyEvent(event)
+        if (!ready || view == null || fullscreen != null || youtube != null || musicAssistant != null) return super.dispatchKeyEvent(event)
         if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
             event.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
             val handled = super.dispatchKeyEvent(event)
@@ -451,6 +511,7 @@ class GpuiActivity : ComponentActivity() {
     }
 
     private fun back() {
+        if (musicAssistant != null) { closeMusicAssistant();return }
         if (youtube != null) { closeYouTube(); return }
         if (fullscreen != null) { hideFullscreen(); return }
         val now = SystemClock.elapsedRealtime()
@@ -473,7 +534,7 @@ class GpuiActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (youtube != null) return
+        if (youtube != null || musicAssistant != null) return
         web?.onResume()
         updateOutputVolume()
         focusInput()
@@ -486,6 +547,7 @@ class GpuiActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        // Keep the native MA form while its isolated provider Activity is open.
         closeYouTube()
         hideFullscreen()
         foregroundVideoReaders.finished(lease)
@@ -505,6 +567,9 @@ class GpuiActivity : ComponentActivity() {
         web = null
         gameFiles?.onReceiveValue(null)
         gameFiles = null
+        musicFiles?.onReceiveValue(null)
+        musicFiles = null
+        closeMusicAssistant()
         closeYouTube()
         reads.values.toList().forEach { it.cancel() }
         reads.clear()

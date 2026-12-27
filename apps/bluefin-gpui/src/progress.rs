@@ -210,41 +210,8 @@ fn completed_episodes_advance_without_losing_a_partial_episode() {
     assert!(fraction(&all[0]).is_none());
 }
 
-#[cfg(target_family = "wasm")]
-const STARS: &str = "bluefin.gpui.favoriteSongs";
-thread_local! {static FAVORITES:RefCell<Vec<String>>=RefCell::new(favorites());}
-fn favorites() -> Vec<String> {
-    #[cfg(target_family = "wasm")]
-    if let Some(ids) = super::host::store()
-        .ok()
-        .and_then(|s| s.get_item(STARS).ok().flatten())
-        .and_then(|v| serde_json::from_str(&v).ok())
-    {
-        return ids;
-    }
-    Vec::new()
-}
 pub(super) fn is_favorite(tile: &Tile) -> bool {
-    FAVORITES.with_borrow(|ids| ids.contains(&Key::new(tile).0))
-}
-pub(super) fn toggle_favorite(tile: &Tile) -> Result<bool, ()> {
-    let id = Key::new(tile).0;
-    FAVORITES.with_borrow_mut(|ids| {
-        let mut next = ids.clone();
-        let selected = !ids.contains(&id);
-        if selected {
-            next.push(id);
-        } else {
-            next.retain(|k| k != &id);
-        }
-        #[cfg(target_family = "wasm")]
-        super::host::store()
-            .map_err(|_| ())?
-            .set_item(STARS, &serde_json::to_string(&next).map_err(|_| ())?)
-            .map_err(|_| ())?;
-        *ids = next;
-        Ok(selected)
-    })
+    super::music_favorites::favorite(tile)
 }
 
 pub(super) fn recent<'a>(rows: &[&'a Tile]) -> Vec<&'a Tile> {
@@ -321,4 +288,103 @@ fn history_index_follows_newest_episode_removal_and_eviction() {
     assert_eq!(checkpoint(parent), None);
     assert_eq!(first.position(), 0);
     assert_eq!(recent(&[parent, &episode]).len(), 1);
+}
+
+#[cfg(all(test, feature = "render-tests", not(target_family = "wasm")))]
+#[test]
+fn music_view_scopes_repeated_ids_and_uses_one_effective_favorite() {
+    use crate::{Bluefin, instance, music_favorites, music_library::Lane};
+    use bluefin_universal::protocol::{Item, ItemUserData, Session};
+    use gpui::{HeadlessAppContext, prelude::*, px, size};
+    use uuid::Uuid;
+
+    let mut app = HeadlessAppContext::new(gpui_platform::bench_text_system());
+    let window = app
+        .open_window(size(px(390.), px(844.)), |w, cx| {
+            cx.new(|cx| {
+                let mut ui = Bluefin::new(w, cx);
+                ui.data_pending = false;
+                ui
+            })
+        })
+        .unwrap();
+    window
+        .update(&mut app, |ui, _, _| {
+            ui.items.clear();
+            ui.shelf = Shelf::Music;
+            ui.all_titles = true;
+            ui.music_lane = Lane::Favorites;
+            let id = Uuid::from_u128(23);
+            let issue =
+                |library: &mut instance::Library, base: &str, favorite: bool, when: &str| {
+                    library.session = Some(Session {
+                        user: Uuid::from_u128(20),
+                        token: "test-token".into(),
+                        base: base.parse().unwrap(),
+                    });
+                    let row = library
+                        .retain_match(
+                            Item {
+                                id,
+                                name: "Same title".into(),
+                                kind: "Audio".into(),
+                                user_data: Some(ItemUserData {
+                                    is_favorite: favorite,
+                                    last_played_date: Some(when.into()),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            Shelf::Music,
+                        )
+                        .unwrap();
+                    library.rows.push(row.clone());
+                    row
+                };
+            ui.on_device.local_source(true);
+            let device = issue(
+                &mut ui.on_device,
+                "http://127.0.0.1:19001/",
+                true,
+                "2026-03-01T12:00:00Z",
+            );
+            let linked = issue(
+                &mut ui.library,
+                "https://library.invalid/",
+                false,
+                "2026-03-02T12:00:00Z",
+            );
+            let sources = |ui: &Bluefin| {
+                ui.results()
+                    .iter()
+                    .map(|t| t.source.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(sources(ui), [instance::DEVICE]);
+            assert!(is_favorite(&device) && !is_favorite(&linked));
+            assert_eq!(ui.toggle_song_favorite(&linked), Ok(true));
+            assert_eq!(ui.results().len(), 2);
+            assert_eq!(ui.toggle_song_favorite(&device), Ok(false));
+            assert_eq!(sources(ui), [instance::LIBRARY]);
+            assert!(is_favorite(&linked) && !is_favorite(&device));
+            assert_eq!(
+                music_favorites::candidates(ui.library.session.as_ref().unwrap(), Lane::Favorites),
+                [id]
+            );
+            assert!(
+                music_favorites::candidates(
+                    ui.on_device.session.as_ref().unwrap(),
+                    Lane::Favorites
+                )
+                .is_empty()
+            );
+            ui.music_lane = Lane::Recent;
+            assert_eq!(sources(ui), [instance::LIBRARY, instance::DEVICE]);
+            ui.music_lane = Lane::Favorites;
+            ui.library.session.as_mut().unwrap().user = Uuid::from_u128(21);
+            assert!(ui.results().is_empty());
+            assert!(ui.toggle_song_favorite(&linked).is_err());
+            assert!(ui.library.play(&linked).is_err());
+        })
+        .unwrap();
 }

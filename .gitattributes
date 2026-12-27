@@ -5,3 +5,7 @@
 about.hbs text eol=lf
 # Preserve the exact bytes and whitespace of the original upstream notices.
 apps/bluefin-gpui/site/rust-notices.txt -text -whitespace
+
+# Preserve the exact Rust copyright document hashed by the Apple packaging gate.
+docs/legal/bluefin-clients/third-party/rust-1.101.0/COPYRIGHT-library.html -text -whitespace
+apps/bluefin-gpui/site/wasm-stdlib.txt -text -whitespace

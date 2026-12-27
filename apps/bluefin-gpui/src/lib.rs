@@ -22,7 +22,12 @@ mod live_probe;
 #[cfg(any(test, all(target_family = "wasm", feature = "static-site")))]
 mod local_media;
 mod mini;
+mod music_assistant;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod music_assistant_desktop;
 mod music_library;
+mod music_policy;
+mod music_favorites;
 mod music_services;
 mod player_layout;
 mod podcasts;
@@ -288,6 +293,10 @@ struct Bluefin {
     music: sing::Music,
     music_lane: music_library::Lane,
     music_import: music_library::ImportState,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    music_assistant: music_assistant_desktop::State,
+    #[cfg(target_family = "wasm")]
+    music_assistant: music_assistant::Dialog,
     player: Option<instance::Player>,
     playing: Option<Tile>,
     shuffle: shuffle::Queue,
@@ -309,6 +318,8 @@ impl Bluefin {
     fn new(w: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        Self::observe_remote_window(w, cx);
         let (preferences, error) = match host::preferences() {
             Ok(p) => (p, String::new()),
             Err(e) => (
@@ -425,6 +436,10 @@ impl Bluefin {
             music: Default::default(),
             music_lane: Default::default(),
             music_import: Default::default(),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            music_assistant: Default::default(),
+            #[cfg(target_family = "wasm")]
+            music_assistant: Default::default(),
             player: None,
             playing: None,
             shuffle: Default::default(),
@@ -526,6 +541,11 @@ impl Bluefin {
         self.reader = None;
         self.all_titles = shelf == Shelf::Music && (self.library.session.is_some()
             || self.on_device.session.is_some() || self.attached.connected || self.plex.server.is_some());
+        #[cfg(all(target_family="wasm", feature="static-site"))]
+        if shelf==Shelf::Music && !self.all_titles && self.files.rows.iter().any(shuffle::song) {
+            self.all_titles=true;
+            self.music_lane=music_library::Lane::Songs;
+        }
         self.category.clear();
         self.source.clear();
         self.query.clear();
@@ -758,7 +778,7 @@ impl Bluefin {
         }
     }
     // The browser has a library card entry before the public source toggles.
-    const FIRST_TOGGLE: usize = cfg!(all(target_family = "wasm", feature = "static-site")) as usize;
+    const FIRST_TOGGLE: usize = 1 + cfg!(all(target_family = "wasm", feature = "static-site")) as usize;
 
     fn save_sources(&mut self, next: Availability) {
         match host::save_sources(next.enabled, next.live, &next.country, &next.sources) {
@@ -1054,6 +1074,11 @@ impl Bluefin {
                         self.changed(cx);
                         return;
                     }
+                    if self.selected == first - 1 {
+                        self.open_music_assistant(w, cx);
+                        self.changed(cx);
+                        return;
+                    }
                     match self.selected - first {
                         0 => p.enabled = !p.enabled,
                         1 => p.live = !p.live,
@@ -1116,7 +1141,16 @@ impl Bluefin {
                 return;
             }
             let count = self.results().len();
+            let columns = self.music_columns(cinema::Stage::new(bounds.width.into(), bounds.height.into(), &nav));
             match key {
+                "right" if columns > 1 && self.selected + 1 < count => self.selected += 1,
+                "left" if columns > 1 && self.selected % columns != 0 => self.selected -= 1,
+                "up" if columns > 1 && self.selected < columns => self.in_menu = true,
+                "up" if columns > 1 => self.selected -= columns,
+                "down" if columns > 1 && (self.selected / columns + 1) * columns < count =>
+                    self.selected = (self.selected + columns).min(count - 1),
+                "down" if columns > 1 && self.has_library_page() => self.next_library_page(cx),
+                "down" if columns > 1 => return,
                 "escape" | "back" if self.parent.is_some() => {
                     self.up_folder();
                 }
@@ -1157,7 +1191,7 @@ impl Bluefin {
                 }
                 _ => return,
             }
-            self.scroll.scroll_to_item(self.selected + 1);
+            self.scroll.scroll_to_item(self.selected / columns + 1);
         }
         cx.stop_propagation();
         self.changed(cx);
@@ -1189,6 +1223,7 @@ impl Bluefin {
                     && !self.in_menu
                     && match id {
                         "library-cards" => self.selected == 0,
+                        "music-assistant-source" => self.selected == Self::FIRST_TOGGLE - 1,
                         "libraries-enabled" => self.selected == Self::FIRST_TOGGLE,
                         "live-enabled" => self.selected == Self::FIRST_TOGGLE + 1,
                         "country-none" => self.selected == Self::FIRST_TOGGLE + 2,
@@ -1451,7 +1486,9 @@ impl Bluefin {
             } else if cfg!(target_os = "tvos") {
                 "Search by voice or keyboard".to_owned()
             } else if self.shelf == Shelf::Music {
-                format!("Search {}", self.music_lane.name().to_lowercase())
+                if self.my_library() {
+                    format!("Search {}", self.music_lane.name().to_lowercase())
+                } else { "Search music".to_owned() }
             } else if self.shelf == Shelf::Radio {
                 "Station, call sign or frequency".to_owned()
             } else if self.shelf == Shelf::YouTube {
@@ -1659,7 +1696,11 @@ impl Bluefin {
                     this.changed(cx);
                 })),
         );
-        let free = if first == 0 { "Public libraries" } else { "Free collections" };
+        let page = page.child(
+            self.button("music-assistant-source", "Music Assistant", ink)
+                .on_click(cx.listener(|this, _, w, cx| this.open_music_assistant(w, cx))),
+        );
+        let free = if first == 1 { "Public libraries" } else { "Free collections" };
         let mut page = page
             .child(
                 self.button("libraries-enabled", free, ink)
@@ -2685,7 +2726,7 @@ impl Bluefin {
         }
         let filtered = home_tiles.unwrap_or_else(|| self.results());
         if self.shelf == Shelf::Music && self.parent.is_none() {
-            header = header.child(self.music_library_controls(ink,cx)).child(self.search_field(ink,cx));
+            header = header.child(self.music_library_controls(stage, ink, cx)).child(self.search_field(ink,cx));
         }
         if filtered.is_empty()
             && self.needs_library()
@@ -2694,7 +2735,8 @@ impl Bluefin {
         {
             return list.child(header).child(self.library_start(stage, ink, cx));
         }
-        if let Some(controls) = self.shuffle_bar(&filtered, ink, cx) {
+        if !(self.shelf == Shelf::Music && !self.my_library() && self.parent.is_none() && !self.television)
+            && let Some(controls) = self.shuffle_bar(&filtered, ink, cx) {
             header = header.child(controls);
         }
         if self.shelf == Shelf::Books
@@ -2931,7 +2973,7 @@ impl Bluefin {
                         this.changed(cx);
                     })),
             );
-            if let Some(i) = progress::continuation(&filtered)
+            if self.shelf != Shelf::Music && let Some(i) = progress::continuation(&filtered)
                 && let Some(next) = filtered
                     .get(i)
                     .filter(|t| t.action == Action::Play)
@@ -3111,6 +3153,9 @@ impl Bluefin {
                     ),
                 );
             }
+        }
+        if self.shelf == Shelf::Music && (self.my_library() || self.parent.is_some()) && !filtered.is_empty() {
+            return list.child(header).children(self.music_rows(&filtered, stage, ink, cx)).children(more_library);
         }
         let discovery = (!self.all_titles
             && self.shelf != Shelf::Search
@@ -3720,6 +3765,12 @@ impl Render for Bluefin {
             }
         }
         self.synchronize(cx);
+        #[cfg(target_family = "wasm")]
+        self.check_music_owner();
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(panel) = self.music_assistant_surface(w, cx) {
+            return panel;
+        }
         self.pairing_tick(w, cx);
         self.track_loading(cx);
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -4293,6 +4344,9 @@ fn capture_layouts() {
         ("source-options", 390., 844., false, Shelf::Settings),
         ("music", 1180., 760., false, Shelf::Music),
         ("music-phone", 390., 844., false, Shelf::Music),
+        ("music-library-phone-dark", 390., 844., false, Shelf::Music),
+        ("music-library-narrow-dark", 320., 640., false, Shelf::Music),
+        ("music-library-wide-dark", 1280., 720., false, Shelf::Music),
         ("all-books", 1180., 760., false, Shelf::Books),
         ("live", 1180., 760., false, Shelf::Live),
         ("guide", 1180., 760., false, Shelf::Guide),
@@ -4327,6 +4381,18 @@ fn capture_layouts() {
                     root.items = catalog::load(&root.preferences);
                     root.error.clear();
                     root.browse(shelf);
+                    if name.starts_with("music-library-") {
+                        root.all_titles = true;
+                        root.music_lane = music_library::Lane::Albums;
+                        root.library.rows = (1..=12).map(|i| {
+                            let item = serde_json::from_value(serde_json::json!({
+                                "Type": "MusicAlbum", "Name": format!("Collection {i}"),
+                                "Id": uuid::Uuid::from_u128(i), "AlbumArtist": "Sample artist"
+                            })).unwrap();
+                            instance::tile(&item, "Music".into(), Shelf::Music, None).unwrap()
+                        }).collect();
+                        assert_eq!(root.results().len(), 12);
+                    }
                     match name {
                         "games-puzzle" => root.launch_game(0, cx),
                         "games-bricks" => root.launch_game(1, cx),

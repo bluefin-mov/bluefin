@@ -152,11 +152,11 @@ fun PlaybackScreen(item: LibraryItem, model: LibraryModel, offline: Boolean = fa
         // Ancillary reads must not block the play request or create a second decoder.
         runCatching { guide.cues = cues(item,model.core.callOwned(owner,"mediaSegments",JSONObject().put("itemId",item.id))) }
         if (item.type == "Episode" && item.seriesId != null) runCatching {
-            val query = JSONObject().put("seriesId",item.seriesId).put("playerPage",true).put("limit",2).put("startItemId",item.id)
-            guide.next = following(item,model.core.callOwned(owner,"seriesEpisodes",query).items())
-            val seasonPage = JSONObject().put("seriesId",item.seriesId).put("seasonId",item.seasonId)
-                .put("playerPage",true).put("limit",200).put("startIndex",0)
-            guide.previous = preceding(item,model.core.callOwned(owner,"seriesEpisodes",seasonPage).items())
+            val query = JSONObject().put("seriesId", item.seriesId).put("playerPage", true)
+                .put("limit", 3).put("adjacentTo", item.id)
+            val window = model.core.callOwned(owner, "seriesEpisodes", query).items()
+            guide.previous = preceding(item, window)
+            guide.next = following(item, window)
         }
     }
     LaunchedEffect(item.id) {

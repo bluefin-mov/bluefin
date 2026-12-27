@@ -55,6 +55,9 @@ pub(super) fn direct(media: &HtmlVideoElement) -> bool {
 // Latch the route before assigning src or starting the library service.
 // This is independent of transient system fullscreen / PiP attributes.
 pub(super) fn prepare_player(media: &HtmlVideoElement, tile: &Tile) -> bool {
+    // The music queue publishes verified credits once its decoder is admitted.
+    #[cfg(feature = "static-site")]
+    television::flag(media, "data-bluefin-song", super::shuffle::song(tile));
     let direct = (tile.screen_media() || tile.shelf == Shelf::Radio)
         && !room_mode().use_rooms(|| rooms_ready().unwrap_or(false));
     if direct {

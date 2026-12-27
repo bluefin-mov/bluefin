@@ -99,10 +99,20 @@ enum PlayerEpisodes {
         return MediaItem.matchesID(series, candidate)
     }
 
-    static func next(after current: MediaItem, in rows: [MediaItem]) -> MediaItem? {
-        guard let index = rows.firstIndex(where: { MediaItem.matchesID($0.Id, current.Id) }),
-              rows.indices.contains(index + 1), belongs(rows[index + 1], to: current) else { return nil }
-        return rows[index + 1]
+    static func neighbors(of current: MediaItem, in rows: [MediaItem]) -> (previous: MediaItem?, next: MediaItem?) {
+        // Retain the server's positions. Filtering before indexing could
+        // silently jump over an invalid episode or a season boundary.
+        guard rows.count <= 3, !current.Id.isEmpty, current.Type == "Episode",
+              let series = current.SeriesId, !series.isEmpty,
+              Set(rows.map { MediaItem.identityKey($0.Id) }).count == rows.count,
+              let index = rows.firstIndex(where: { MediaItem.matchesID($0.Id, current.Id) }),
+              rows[index].Type == "Episode", let anchorSeries = rows[index].SeriesId,
+              MediaItem.matchesID(series, anchorSeries) else { return (nil, nil) }
+        func neighbor(at i: Int) -> MediaItem? {
+            guard rows.indices.contains(i), belongs(rows[i], to: current) else { return nil }
+            return rows[i]
+        }
+        return (neighbor(at: index - 1), neighbor(at: index + 1))
     }
 }
 

@@ -31,18 +31,15 @@ internal fun sameMedia(a: String?, b: String?): Boolean {
     return a == b || (a.length in setOf(32,36) && b.length in setOf(32,36) &&
         a.replace("-", "").matches(Regex("[0-9a-fA-F]{32}")) && a.replace("-", "").equals(b.replace("-", ""), true))
 }
-internal fun following(item: LibraryItem, rows: List<LibraryItem>): LibraryItem? {
+internal fun following(item: LibraryItem, rows: List<LibraryItem>) = neighbor(item, rows, 1)
+internal fun preceding(item: LibraryItem, rows: List<LibraryItem>) = neighbor(item, rows, -1)
+
+private fun neighbor(item: LibraryItem, rows: List<LibraryItem>, offset: Int): LibraryItem? {
+    if (rows.size > 3 || item.type != "Episode") return null
+    if (rows.indices.any { i -> (0 until i).any { j -> sameMedia(rows[i].id, rows[j].id) } }) return null
     val index = rows.indexOfFirst { sameMedia(it.id,item.id) }
-    if (index < 0 || item.type != "Episode") return null
-    if (rows[index].type != "Episode" || !sameMedia(item.seriesId,rows[index].seriesId)) return null
-    return rows.getOrNull(index + 1)?.takeIf {
-        it.type == "Episode" && it.id.isNotBlank() && !sameMedia(item.id,it.id) && sameMedia(item.seriesId,it.seriesId)
-    }
-}
-internal fun preceding(item: LibraryItem, rows: List<LibraryItem>): LibraryItem? {
-    val index = rows.indexOfFirst { sameMedia(it.id,item.id) }
-    if (index <= 0 || item.type != "Episode" || rows[index].type != "Episode" || !sameMedia(item.seriesId,rows[index].seriesId)) return null
-    return rows.getOrNull(index - 1)?.takeIf {
+    if (index < 0 || rows[index].type != "Episode" || !sameMedia(item.seriesId,rows[index].seriesId)) return null
+    return rows.getOrNull(index + offset)?.takeIf {
         it.type == "Episode" && it.id.isNotBlank() && !sameMedia(item.id,it.id) && sameMedia(item.seriesId,it.seriesId)
     }
 }

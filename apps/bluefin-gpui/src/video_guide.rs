@@ -193,6 +193,8 @@ pub(super) struct Guide {
     menu: browser_menu::Menu,
     #[cfg(target_family = "wasm")]
     selection: bluefin_universal::playback::Selection,
+    #[cfg(target_family = "wasm")]
+    edition: Option<String>,
     activity: Option<f64>,
     deadline: Option<f64>,
     owner: Weak<Mutex<Status>>,
@@ -457,7 +459,7 @@ impl Bluefin {
                 if kind=="Audio" { selection.audio=Some(index) } else { selection.subtitle=Some(index) }
                 selection.start_paused=state.paused;
                 selection.position=state.position;
-                service.send(Command::Play(Box::new(plan.item.clone()),selection,None));
+                service.play_edition(plan.item.clone(), selection, plan.media_source.clone());
                 self.open_panel(Panel::Closed,None,0,cx);
             }
             "close" => self.open_panel(Panel::Closed, None, 0, cx),
@@ -477,7 +479,11 @@ impl Bluefin {
                 let mut selection = self.video_guide.selection;
                 selection.position = if status.natural_completion { 0. } else { status.position };
                 selection.start_paused = false;
-                service.send(Command::Play(Box::new(item), selection, None));
+                if let Some(edition) = self.video_guide.edition.clone() {
+                    service.play_edition(item, selection, edition);
+                } else {
+                    service.send(Command::Play(Box::new(item), selection, None));
+                }
                 self.open_panel(Panel::Closed, None, 0, cx);
             }
             "previous" => {
@@ -893,6 +899,9 @@ impl Bluefin {
             && self.video_guide.item.as_ref().is_some_and(|item| item.id == plan.item.id)
         {
             self.video_guide.selection = plan.selection;
+            if !plan.live && self.video_guide.edition.as_deref() != Some(plan.media_source.as_str()) {
+                self.video_guide.edition = Some(plan.media_source.clone());
+            }
         }
         self.video_guide.poll();
         #[cfg(target_family="wasm")]

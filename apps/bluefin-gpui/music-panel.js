@@ -1,87 +1,20 @@
-// Only retain searchable metadata. Ignore provider identifiers, URLs, local
-// paths, contacts and listening history even if present in an account export.
-const clean = s => typeof s === 'string' ? s.trim() : ''
-function track(item) {
-  const t = item?.track ?? item
-  const title = clean(t?.trackName || t?.title || t?.name || t?.Name)
-  const source = t?.artists ?? t?.artistName ?? t?.artist ?? t?.Artist
-  const artists = [...new Set((Array.isArray(source) ? source : [source]).map(a => clean(a?.name || a)).filter(Boolean))]
-  const isrc = clean(t?.isrc || t?.ISRC).toUpperCase().replaceAll('-', '')
-  if (!title || !artists.length) return null
-  return {title,artists,...(/^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$/.test(isrc) ? {isrc} : {})}
-}
-function playlist(name, rows) {
-  if (!Array.isArray(rows)) throw Error('Choose a playlist export with songs and artists.')
-  const tracks = rows.map(track).filter(Boolean)
-  return {name:clean(name),tracks,skipped:rows.length-tracks.length}
-}
-function table(text) {
-  const first = text.split(/\r?\n/,1)[0]
-  const sep = first.includes('\t') ? '\t' : first.includes(',') ? ',' : ';'
-  const rows = []
-  let row = [], cell = '', quoted = false
-  for (let i=0;i<text.length;i++) {
-    const c = text[i]
-    if (c === '"') {
-      if (quoted && text[i+1] === '"') { cell += '"'; i++ }
-      else quoted = !quoted
-    } else if (!quoted && c === sep) { row.push(cell); cell='' }
-    else if (!quoted && (c === '\n' || c === '\r')) {
-      if (row.length || cell.trim()) rows.push([...row,cell])
-      row=[]; cell=''
-    } else cell+=c
-    if (row.length>256 || rows.length>10000) throw Error('Choose a smaller playlist file.')
-  }
-  if (quoted) throw Error('A quoted field is incomplete. Export the playlist again.')
-  if (cell.trim() || row.length) rows.push([...row,cell])
-  const columns = (rows.shift() || []).map(c=>c.toLowerCase().replace(/[^a-z]/g,''))
-  const title=columns.findIndex(c=>['name','trackname','title','tracktitle','song','songname'].includes(c))
-  const artist=columns.findIndex(c=>['artist','artists','artistname','artistnames','trackartist'].includes(c))
-  if (title<0 || artist<0) throw Error('Include column headings for Title and Artist.')
-  const isrc=columns.indexOf('isrc')
-  return rows.map(row=>({title:row[title],artists:row[artist]?.split(';'),isrc:row[isrc]}))
-}
-function appleXML(text) {
-  if (/<!ENTITY|<\?xml-stylesheet/i.test(text)) throw Error('Unsupported XML document.')
-  const file = new DOMParser().parseFromString(text.replace(/<!DOCTYPE[^>]+>/i,''),'application/xml')
-  if (file.documentElement.localName !== 'plist') throw Error('Choose an Apple Music playlist XML file.')
-  function fields(dict) {
-    const result=Object.create(null)
-    if (dict?.localName === 'dict') {
-      for(let k=dict.firstElementChild;k?.nextElementSibling;k=k.nextElementSibling.nextElementSibling) {
-        if(k.localName==='key') result[k.textContent]=k.nextElementSibling
-      }
-    }
-    return result
-  }
-  const root=fields(file.documentElement.firstElementChild)
-  const tracks=fields(root.Tracks)
-  return Array.from(root.Playlists?.children || [], entry=>{
-    const list=fields(entry)
-    const rows=Array.from(list['Playlist Items']?.children || [],ref=>{
-      const song=fields(tracks[fields(ref)['Track ID']?.textContent])
-      return {title:song.Name?.textContent, artist:song.Artist?.textContent}
-    })
-    return playlist(list.Name?.textContent,rows)
-  })
-}
-export function readPlaylists(text,name='Imported playlist') {
-  text=text.trim()
-  let lists
-  if (text.startsWith('<')) lists=appleXML(text)
-  else if (/^[\[{]/.test(text)) {
-    let data
-    try {data=JSON.parse(text)} catch {throw Error('Could not read this JSON export.')}
-    const entries=Array.isArray(data) ? [{tracks:data}] : data?.playlists ?? [data]
-    if (!Array.isArray(entries)) throw Error('Choose a playlist JSON file.')
-    lists=entries.map(p=>playlist(p?.name || name,p?.items ?? p?.tracks?.items ?? p?.tracks))
-  } else lists=[playlist(name,table(text))]
-  lists=lists.filter(l=>l.tracks.length)
-  if (!lists.length) throw Error('No songs with both title and artist were found.')
+// Parsing, identity checks and ordered track lists stay in Rust. The browser
+// presents summaries and returns only a selected position and edited name.
+const maxBytes = 8 * 1024 * 1024
+export async function readPlaylistFile(file, parse, current = () => true) {
+  if (!file.size || file.size > maxBytes) throw Error('Choose a nonempty export up to 8 MiB.')
+  let bytes
+  try { bytes = new Uint8Array(await file.arrayBuffer()) }
+  catch { throw Error('Could not read this playlist file.') }
+  if (!current()) return null
+  if (bytes.length !== file.size) throw Error('The playlist file changed. Choose it again.')
+  const fallback = file.name.replace(/\.[^.]+$/, '')
+  const {lists, error} = JSON.parse(parse(bytes, fallback))
+  if (error) throw Error(error)
   return lists
 }
 
-export function pickMusicPlaylist() {
+export function pickMusicPlaylist(parse) {
   if (document.getElementById('bf-music-picker')) return Promise.resolve(null)
   const box=document.createElement('dialog')
   box.id='bf-music-picker'
@@ -102,8 +35,8 @@ export function pickMusicPlaylist() {
     #bf-music-picker [hidden]{display:none!important}
   </style><form>
     <h2 id="bf-import-title">Import a playlist</h2>
-    <p>Choose Spotify playlist JSON, an Apple Music XML or text export, or a CSV with song titles and artists.</p>
-    <label>Playlist file<input type="file" accept=".csv,.tsv,.txt,.json,.xml" required></label>
+    <p>Choose a playlist export with song titles and artists. Supports Spotify JSON, Apple Music XML or text, CSV, TSV, XSPF, PLS and extended M3U. Links or IDs alone cannot be matched.</p>
+    <label>Playlist file<input type="file" accept=".csv,.tsv,.txt,.json,.xml,.xspf,.m3u,.m3u8,.pls" required></label>
     <label hidden>Playlist<select></select></label>
     <label hidden>Save as<input type="text" maxlength="200" required></label>
     <p role="status">Your file stays on this device. Bluefin searches your connected library by song title. Review matches before saving.</p>
@@ -111,40 +44,64 @@ export function pickMusicPlaylist() {
   </form>`
   const [file,name]=box.querySelectorAll('input'), select=box.querySelector('select')
   const status=box.querySelector('[role=status]'), submit=box.querySelector('[type=submit]')
-  let lists=[],generation=0
-  select.onchange=()=>{
-    const list=lists[select.selectedIndex]
-    name.value=list.name.slice(0,200)
-    name.parentElement.hidden=false
-    submit.disabled=list.tracks.length>3000
-    status.textContent=submit.disabled ? 'Choose a playlist with up to 3,000 songs.' :
-      list.tracks.length+' songs · '+list.skipped+' entries skipped. Only song titles are sent to your selected library for matching.'
+  let lists = [], generation = 0
+  name.oninput = () => {
+    const list = lists[select.selectedIndex]
+    const title = name.value.trim()
+    submit.disabled = true
+    if (!list) return
+    if (list.count > 3000) {
+      status.textContent = 'Choose a playlist with up to 3,000 songs.'
+    } else if (!title || [...title].length > 200 || new TextEncoder().encode(title).length > 256) {
+      status.textContent = 'Enter a playlist name up to 200 characters and 256 bytes.'
+    } else {
+      submit.disabled = false
+      const songs = list.count === 1 ? '1 song' : list.count + ' songs'
+      const skipped = list.skipped === 1 ? '1 entry' : list.skipped + ' entries'
+      status.textContent = songs + ' · ' + skipped +
+        ' skipped. Only song titles are sent to your selected library for matching.'
+    }
   }
-  file.onchange=async()=>{
-    const epoch=++generation, chosen=file.files[0]
-    lists=[];select.replaceChildren()
-    submit.disabled=select.parentElement.hidden=name.parentElement.hidden=true
+  select.onchange = () => {
+    const list = lists[select.selectedIndex]
+    if (!list) return
+    name.value = list.name
+    name.parentElement.hidden = false
+    name.oninput()
+  }
+  file.onchange = async () => {
+    const epoch = ++generation, chosen = file.files[0]
+    const current = () => epoch === generation && box.open
+    lists = []
+    select.replaceChildren()
+    submit.disabled = select.parentElement.hidden = name.parentElement.hidden = true
+    status.textContent = chosen ? 'Reading playlist on this device…' : 'Choose a playlist file.'
     if (!chosen) return
     try {
-      if (chosen.size>8*1024*1024) throw Error('Choose an export up to 8 MB.')
-      const bytes=new Uint8Array(await chosen.arrayBuffer())
-      if (epoch!==generation || !box.open) return
-      const encoding=bytes[0]===255 && bytes[1]===254 ? 'utf-16le' : bytes[0]===254 && bytes[1]===255 ? 'utf-16be' : 'utf-8'
-      lists=readPlaylists(new TextDecoder(encoding).decode(bytes),chosen.name.replace(/\.[^.]+$/,''))
-      lists.forEach((list,i)=>select.add(new Option(list.name+' · '+list.tracks.length,String(i))))
-      select.parentElement.hidden=lists.length===1
+      const result = await readPlaylistFile(chosen, parse, current)
+      if (!current() || !result) return
+      lists = result
+      lists.forEach((list, i) => select.add(new Option(list.name + ' · ' + list.count, String(i))))
+      select.parentElement.hidden = lists.length === 1
       select.onchange()
-    } catch(error) {status.textContent=error.message}
+    } catch (error) {
+      if (current()) status.textContent = error.message
+    }
   }
   for (const type of ['keydown','keyup','pointerdown','pointerup','click','wheel']) box.addEventListener(type,e=>e.stopPropagation())
-  return new Promise(resolve=>{
-    let result=null
-    box.onclose=()=>{box.remove();resolve(result)}
-    box.querySelector('[type=button]').onclick=()=>box.close()
-    box.querySelector('form').onsubmit=event=>{
+  return new Promise(resolve => {
+    let result = null
+    box.onclose = () => {
+      ++generation
+      box.remove()
+      resolve(result)
+    }
+    box.querySelector('[type=button]').onclick = () => box.close()
+    box.querySelector('form').onsubmit = event => {
       event.preventDefault()
-      if(submit.disabled||!name.value.trim()) return
-      result=JSON.stringify({name:name.value.trim(),tracks:lists[select.selectedIndex].tracks})
+      name.oninput()
+      if (submit.disabled || !box.open) return
+      result = JSON.stringify([select.selectedIndex, name.value.trim()])
       box.close()
     }
     document.body.append(box)

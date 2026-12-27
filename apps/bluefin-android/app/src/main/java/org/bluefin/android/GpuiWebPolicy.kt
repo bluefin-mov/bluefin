@@ -288,6 +288,11 @@ private fun connectHandler(policy: GpuiWebPolicy) = """
             return loading
           }
         }
+        window.addEventListener('bluefin-music-assistant', event => {
+          if (event.target !== window || event.constructor !== Event || 'detail' in event || !event.cancelable ||
+              location.href !== '${policy.entry}' || !navigator.userActivation?.isActive) return
+          try { port.postMessage('music-assistant'); event.preventDefault() } catch {}
+        })
         window.addEventListener('bluefin-remote', event => {
           if (event.target === window && event.constructor === Event && !('detail' in event) &&
               location.href === '${policy.entry}' && navigator.userActivation?.isActive) port.postMessage('remote')

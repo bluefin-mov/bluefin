@@ -33,6 +33,30 @@ struct EndFile {
     playlist_insert_id: i64,
     playlist_insert_num_entries: c_int,
 }
+// mpv_render_frame_info from render.h. The renderer can request an
+// initial clear or redraw before the first decoded frame is available.
+#[derive(Default)]
+#[repr(C)]
+struct RenderFrameInfo {
+    flags: u64,
+    target_time: i64,
+}
+impl RenderFrameInfo {
+    fn fresh(&self) -> bool {
+        const PRESENT: u64 = 1;
+        const REDRAW: u64 = 2;
+        const REPEAT: u64 = 4;
+        self.flags & (PRESENT | REDRAW | REPEAT) == PRESENT
+    }
+}
+
+#[test]
+fn only_new_remote_pictures_renew_input() {
+    let new_picture = |flags| RenderFrameInfo { flags, target_time: 0 }.fresh();
+    assert!([0, 2, 3, 5, 7, 11, 13].into_iter().all(|flags| !new_picture(flags)));
+    assert!([1, 9].into_iter().all(new_picture));
+}
+
 type Handle = *mut c_void;
 pub(crate) struct Api {
     _library: Library,
@@ -46,6 +70,7 @@ pub(crate) struct Api {
     request_log: unsafe extern "C" fn(Handle, *const c_char) -> c_int,
     destroy: unsafe extern "C" fn(Handle),
     pub render_create: unsafe extern "C" fn(*mut Handle, Handle, *mut Param) -> c_int,
+    render_info: unsafe extern "C" fn(Handle, Param) -> c_int,
     pub render_update: unsafe extern "C" fn(Handle) -> u64,
     pub render: unsafe extern "C" fn(Handle, *mut Param) -> c_int,
     pub render_free: unsafe extern "C" fn(Handle),
@@ -88,6 +113,7 @@ impl Api {
                     request_log: sym!("mpv_request_log_messages"),
                     destroy: sym!("mpv_terminate_destroy"),
                     render_create: sym!("mpv_render_context_create"),
+                    render_info: sym!("mpv_render_context_get_info"),
                     render_update: sym!("mpv_render_context_update"),
                     render: sym!("mpv_render_context_render"),
                     render_free: sym!("mpv_render_context_free"),
@@ -627,6 +653,17 @@ impl Decoder {
                                 buffer.clear();
                             }
                             if !buffer.is_empty() && (renderer_api.render_update)(render) & 1 != 0 {
+                                // Even redraws must be rendered. Only a new picture
+                                // can advance the live viewer or allow remote input.
+                                let fresh = !realtime || {
+                                    let mut info = RenderFrameInfo::default();
+                                    let next_frame = Param {
+                                        kind: 11, // MPV_RENDER_PARAM_NEXT_FRAME_INFO
+                                        data: std::ptr::from_mut(&mut info).cast(),
+                                    };
+                                    (renderer_api.render_info)(render, next_frame) >= 0
+                                        && info.fresh()
+                                };
                                 let mut params = [
                                     Param {
                                         kind: 17,
@@ -653,7 +690,8 @@ impl Decoder {
                                         data: std::ptr::null_mut(),
                                     },
                                 ];
-                                if (renderer_api.render)(render, params.as_mut_ptr()) >= 0 {
+                                if (renderer_api.render)(render, params.as_mut_ptr()) >= 0 && fresh
+                                {
                                     if realtime {
                                         render_state.lock().unwrap().video_decoded = true;
                                     }

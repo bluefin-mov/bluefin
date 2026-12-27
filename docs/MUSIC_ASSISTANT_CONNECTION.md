@@ -1,10 +1,29 @@
-# Music Assistant connection
+# Connect Music Assistant
 
-Bluefin's Apple app can connect a signed-in Bluefin account to an existing Music Assistant account. Open Settings, then Music Assistant, enter that server's HTTPS address and a token from the Music Assistant profile, and choose a player.
+Open **Music → Music Assistant** or choose **Music Assistant** in Sources. Connect to a server you control. If you need a server, see [Music Assistant installation](https://www.music-assistant.io/installation/). The optional connector works with an independently managed server. Each household retains its accounts, provider authorizations and speakers there.
 
-The connection exposes bounded track-library pages, library search, available players, the first 50 active-queue entries, explicit Play or Add actions, and supported pause/resume/previous/next/stop controls. It controls Music Assistant's existing players. It does not create a new audio player, extract stream URLs, fetch provider credentials, copy service audio, or synchronize a new group.
+1. Enter the HTTPS address where you sign in to Music Assistant. On the web, allow local network access if your browser asks. Use a private network or VPN for a private server.
+2. Sign in to Music Assistant with your own account. On versions that support it, **Full Music Assistant** opens the server’s own interface inside Bluefin. A server or identity provider may require its own top-level browser window.
+3. In Music Assistant, open **Settings → Profile → Long-lived access tokens** and create a token for Bluefin. Paste it only into the masked profile token field. A Bluefin passkey and a Music Assistant token serve different accounts.
+4. Choose **Connect**, then pick a player to control. Check which speaker or group is selected before playing or replacing its queue.
+5. To bring a playlist into Bluefin, choose a static playlist and review the proposed matches. Only confirmed entries are saved to the signed-in Bluefin library. An unavailable or ambiguous recording can require review. Repeated entries keep their positions. A later edit to the original playlist does not change a saved copy.
 
-## Account and transport boundaries
+To revoke access, delete the token in Music Assistant. Disconnect in Bluefin before changing servers or accounts. Renew expired tokens in Music Assistant.
+
+## What runs where
+
+The direct controls browse music, select an existing player, control its transport and inspect its queue. Music Assistant owns the actual output and synchronized groups. Use its own interface for provider enrollment and advanced settings. The exact controls depend on the client, account, server version and player. The app does not forward a subscription stream or provider credentials into the Bluefin player, Sing or a watch party.
+
+| Client | Connection and scope |
+| --- | --- |
+| Browser and portable web player | HTTPS identity check followed by authenticated WSS. The direct panel forgets the token on close. The sandboxed server interface owns its own sign-in. Browser policies may block embedding or local network access. |
+| Apple apps | Native command bridge and device Keychain. On iOS, the optional server view uses a separate nonpersistent website session. |
+| Android | Native command bridge and an account-bound encrypted credential protected by Android Keystore. Server management uses a separate same-origin view without the Bluefin bridge. |
+| Native desktop | Direct HTTPS connection with the token in memory while connected. Use the server’s own interface for administration. |
+
+The current native import review is limited to 200 entries. The web reader accepts up to 3,000 entries within the response and time limits. Destination limits still apply. A playlist outside the supported bounds must be split before import. Playlist matching transfers metadata, never audio. Only transfer material you are permitted to reuse.
+
+## Apple account and transport boundaries
 
 The app stores the connection in an account-specific, non-synchronizing, ThisDeviceOnly Keychain item available while the device is unlocked. The key is derived from the existing Bluefin server and user identity. The payload records that same owner. These credentials are independent of the Bluefin session and are not included in account exports, Watch synchronization, invitations, or model requests.
 
@@ -16,13 +35,14 @@ Library, player and playback requests are authenticated as the configured Music 
 
 ## Compatibility
 
-On connection, Rust reads /info, /auth/me and /api-docs/commands.json. It checks the known command names, supplied parameter names, and additional required parameters before enabling controls. A version with an incompatible schema does not get an invented fallback command. Command availability does not grant permission; the server can reject an action for the current user.
+On connection, the native Apple and Android bridge reads /info, /auth/me and /api-docs/commands.json. It checks the known command names, supplied parameter names, and additional required parameters before enabling controls. A version with an incompatible schema does not get an invented fallback command. The server can reject actions outside the current user’s permissions.
 
 HTTP POST /api returns the command result directly. This differs from Music Assistant's WebSocket result envelope.
 
 | Bluefin action | Upstream command |
 | --- | --- |
 | Library | music/tracks/library_items, limit and offset |
+| Playlists | music/playlists/library_items and music/playlists/playlist_tracks |
 | Search | music/search, track media type and library_only=true |
 | Players | players/all |
 | Active queue | player_queues/get_active_queue and player_queues/items |
@@ -31,13 +51,15 @@ HTTP POST /api returns the command result directly. This differs from Music Assi
 
 Pages contain at most 50 tracks, the UI requests 25, and player lists contain at most 200 entries. Queue display is limited to its first 50 entries. HTTP responses use the shared 8 MiB bound and 15-second timeout. The supported operations are fixed in Rust. Caller-controlled API commands, raw media URLs and broad player targets are refused.
 
-The initial implementation searches the current account's Music Assistant library. It does not perform cross-service catalog search, metadata export, provider enrollment, source copying, group creation, or stream forwarding.
+The native bridge checks whether the playlist command supports both limit and offset. Music Assistant 2.10.8 returns the full list over HTTP, so the client slices the bounded response locally. On the web the server may split this response into WebSocket messages. The adapter waits for the final message. Versions with paged commands use the advertised parameters.
+
+For browser connections the server must allow a credential-free cross-origin GET to `/info` and WebSocket upgrades at `/ws`. Keep TLS validation enabled. Only the HTTPS server chosen by the user is opened in the optional frame. Its title shows the destination. It receives no Bluefin credential or device permission. The browser adapter checks the server identity against the socket greeting before sending the token and closes the connection on a Bluefin owner change.
 
 ## Upstream provenance
 
 No Music Assistant, Home Assistant or proprietary Omnidia source was copied into this implementation. The adapter was independently written against inspected public API definitions.
 
-Observed on November 26, 2026:
+See the [current API guide](https://contributors.music-assistant.io/api/) and [server license](https://github.com/music-assistant/server/blob/dev/LICENSE). The original client review used these revisions on November 26, 2026.
 
 - Music Assistant server development revision 3f38952f01e670c1fa31874055dcff2ec4367a87, Apache-2.0: https://github.com/music-assistant/server/tree/3f38952f01e670c1fa31874055dcff2ec4367a87
 - Music Assistant models revision c522d3e970588a4b1b8a06f5f2fb41260f8dd961: https://github.com/music-assistant/models/tree/c522d3e970588a4b1b8a06f5f2fb41260f8dd961
@@ -59,7 +81,7 @@ Source-specific rights and entitlements still apply to playback. Cross-account s
 
 This source change includes Rust tests for request routing, selected-player commands, response minimization, schema incompatibility, bounds, account/server mismatch and error handling. Execution results must be attached to the exact compiled source through the existing qualification workflow. Source tests alone do not establish a device build or a live Music Assistant journey.
 
-Remaining product scope includes an actual account-to-search-to-speaker acceptance run, Apple builds and Keychain lifecycle checks, Music Assistant OAuth enrollment, live queue subscriptions, broader authorized media types, a Bluefin Sendspin player, and browser/other-platform adapters.
+Release testing should include a real account-to-speaker session with consent from the speaker owner. The direct connector uses profile tokens and explicit queue refresh. The authenticated server view supplies its own live updates when embedded.
 
 For synchronized audio, the candidate is Sendspin/sendspin-rs at 0db21ea08a341f21521fa28a6a88ba0c799df346, version 0.4.0, against Sendspin/spec at 2cfe19725e26087801985e1d47b31c437bb39099. The Rust repository remains labeled work in progress. Its declared MIT OR Apache-2.0 license, actual license files, protocol compatibility and physical timing must be checked before import. The current protocol's classical Noise channel does not establish Bluefin's post-quantum profile.
 

@@ -16,11 +16,23 @@ import java.net.URI
 // No imported profiles, intent payloads, redirects, credentials or arbitrary paths.
 internal fun remoteDestination(text: String): URI? {
     if (text.length !in 1..512 || !text.startsWith("https://")) return null
-    val url = runCatching { URI(text) }.getOrNull() ?: return null
-    val host = url.host ?: return null
-    if (url.userInfo != null || url.rawFragment != null || url.port == 0 || url.port > 65535 ||
+    val input = runCatching { URI(text) }.getOrNull() ?: return null
+    val host = input.host ?: return null
+    if (input.userInfo != null || input.rawFragment != null || input.port == 0 || input.port > 65535 ||
         host.endsWith(".") || host.equals("appassets.androidplatform.net", true) ||
-        url.rawAuthority != host + (if (url.port == -1) "" else ":" + url.port)) return null
+        input.rawAuthority != host + (if (input.port == -1) "" else ":" + input.port)) return null
+    // WebView folds case, omits the default port and interprets abbreviated
+    // or octal IPv4 addresses. Only approve unambiguous numeric addresses.
+    if (host.startsWith("[")) {
+        if ('%' in host) return null
+    } else {
+        val labels = host.split('.')
+        if (host.length > 253 || labels.any { it.length !in 1..63 || it.startsWith('-') || it.endsWith('-') }) return null
+        if (labels.last().matches(Regex("(?i)([0-9]+|0x[0-9a-f]*)")) &&
+            (labels.size != 4 || labels.any { it.toUByteOrNull()?.toString() != it })) return null
+    }
+    val authority = host.lowercase() + if (input.port == -1 || input.port == 443) "" else ":" + input.port
+    val url = URI("https://" + authority + input.rawPath + (input.rawQuery?.let { "?$it" } ?: ""))
     if (url.rawPath == "/remote.html" && url.rawQuery == null) return url
     if (url.rawPath != "/stream.html") return null
     val ids = Regex("""hostId=(0|[1-9]\d{0,9})&appId=(0|[1-9]\d{0,9})""").matchEntire(url.rawQuery ?: "") ?: return null
@@ -53,11 +65,12 @@ class RemoteActivity : ComponentActivity() {
         }
         setup()
     }
-    private fun setup() {
+    private fun setup(issue: String? = null) {
         val form = column()
         val pad = (24 * dp).toInt()
         form.setPadding(pad, pad, pad, pad)
         form.addView(label("Remote", 25f))
+        if (issue != null) form.addView(label(issue))
         form.addView(label("Use your own computer and a trusted viewer. Only transmit content you have permission to share. Respect service terms and capture restrictions."))
         val address = EditText(this).apply {
             hint = "https://desktop.example.org/remote.html"
@@ -77,9 +90,11 @@ class RemoteActivity : ComponentActivity() {
                 if (url == null) {
                     address.error = "Use HTTPS with /remote.html or /stream.html?hostId=1&appId=2"
                 } else {
+                    val mapping = url.query?.let { "Desktop " + it.replace("&", ", ") }
+                        ?: "Bluefin screen viewer"
                     android.app.AlertDialog.Builder(this@RemoteActivity)
-                        .setTitle("Connect to " + url.rawAuthority + "?")
-                        .setMessage("Verify this address before entering any credentials. This site can receive your keyboard and pointer input.")
+                        .setTitle("Connect to this computer?")
+                        .setMessage("${url.rawAuthority}\n$mapping\n\nVerify the address and mapping before entering credentials. This site can receive your keyboard and pointer input.")
                         .setNegativeButton("Cancel", null)
                         .setPositiveButton("Connect") { _, _ -> if (!isFinishing && lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) open(url) }
                         .show()
@@ -102,6 +117,7 @@ class RemoteActivity : ComponentActivity() {
         surface = web
         web.setBackgroundColor(Color.BLACK)
         web.isSaveEnabled = false
+        web.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         web.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -117,6 +133,11 @@ class RemoteActivity : ComponentActivity() {
             override fun onPermissionRequest(request: PermissionRequest) = request.deny()
         }
         web.webViewClient = object : WebViewClient() {
+            private fun failed(view: WebView) {
+                if (surface !== view || isFinishing) return
+                disconnect()
+                setup("Could not open the desktop. Check the address, network and HTTPS certificate.")
+            }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                 !request.isForMainFrame || request.url.toString() != url.toString()
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -126,10 +147,20 @@ class RemoteActivity : ComponentActivity() {
                 return WebResourceResponse("text/plain", "UTF-8", 403, "Blocked", emptyMap(), null)
             }
             override fun onPageStarted(view: WebView, location: String?, icon: android.graphics.Bitmap?) {
-                if (location != url.toString()) { disconnect(); finish() }
+                if (location != url.toString()) failed(view)
+            }
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                if (request.isForMainFrame) failed(view)
+            }
+            override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                if (request.isForMainFrame) failed(view)
             }
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                disconnect(); finish(); return true
+                if (surface === view) {
+                    disconnect(rendererGone = true)
+                    if (!isFinishing) setup("The desktop closed. Review the connection to try again.")
+                }
+                return true
             }
         }
         web.setDownloadListener { _, _, _, _, _ -> }
@@ -146,11 +177,11 @@ class RemoteActivity : ComponentActivity() {
             }
         }
     }
-    private fun disconnect() {
+    private fun disconnect(rendererGone: Boolean = false) {
         val web = surface ?: return
         surface = null
         (web.parent as? android.view.ViewGroup)?.removeView(web)
-        web.stopLoading()
+        if (!rendererGone) web.stopLoading()
         web.destroy()
         CookieManager.getInstance().removeAllCookies(null)
         WebStorage.getInstance().deleteAllData()

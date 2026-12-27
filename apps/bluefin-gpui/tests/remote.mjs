@@ -39,10 +39,18 @@ async function fixture() {
       meta.content = url
       return openRemote((input, event) => {
         window.eventLink = event
+        window.wakes = 0
+        window.readyLink = () => event('ready', '', () => { window.wakes++ })
         calls.push(input)
         if (!input) event('invite', code)
         return () => { window.stopped++ }
       }, hosted)
+    }
+    window.RTCPeerConnection = class extends RTCPeerConnection {
+      constructor(options) {
+        super(options)
+        window.peer = this
+      }
     }
     window.picks = 0
     Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: async options => {
@@ -84,12 +92,25 @@ async function pair(page) {
   await input.fill(invite)
   await click(page, 'Pair with viewer')
   assert.deepEqual(await page.evaluate(() => calls), [invite])
-  await page.evaluate(() => eventLink('ready'))
+  await page.evaluate(() => readyLink())
   assert.equal(await page.evaluate(() => picks), 0)
 }
+function pollAfterDeadline(page) {
+  return page.evaluate(() => {
+    const now = Date.now
+    Date.now = () => now() + 31000
+    try { return eventLink('poll') } finally { Date.now = now }
+  })
+}
 async function exchange(from, to) {
-  const packet = await from.waitForFunction(() => eventLink('poll'))
-  await to.evaluate(sdp => eventLink('signal', sdp), await packet.jsonValue())
+  await from.waitForFunction(() => wakes > 0)
+  const packet = await from.evaluate(() => eventLink('poll'))
+  assert(packet)
+  assert.deepEqual(await from.evaluate(() => {
+    peer.dispatchEvent(new Event('icegatheringstatechange'))
+    return [wakes, eventLink('poll')]
+  }), [1, ''])
+  await to.evaluate(sdp => eventLink('signal', sdp), packet)
 }
 try {
   const viewer = await fixture()
@@ -123,13 +144,19 @@ try {
       assert(await viewer.evaluate(() => openPanel()))
       await click(viewer, 'View a screen')
       assert.equal(await viewer.getByLabel('Viewer code').inputValue(), invite)
-      await viewer.evaluate(() => eventLink('ready'))
+      await viewer.evaluate(withSound => {
+        // Also exercise the fallback on browsers without frame callbacks.
+        if (withSound) delete HTMLVideoElement.prototype.requestVideoFrameCallback
+        readyLink()
+      }, withSound)
       if (withSound) await sender.getByRole('checkbox').check()
       await click(sender, 'Choose a screen')
       assert.equal(await sender.evaluate(() => options.audio), withSound)
       await exchange(sender, viewer)
       await exchange(viewer, sender)
       await viewer.waitForFunction(() => document.querySelector('video')?.currentTime > .1)
+      await viewer.getByText(/View only • Direct connection/).waitFor()
+      assert.equal(await pollAfterDeadline(viewer), '')
       assert.equal(await viewer.evaluate(() => document.querySelector('video').muted), true)
       if (withSound) {
         await click(viewer, 'Enable sound')
@@ -150,23 +177,60 @@ try {
       await sender.close()
     }
 
-    for (const mode of ['defer','deny']) {
+    // A successful handshake with only audio must not leave the viewer
+    // connected indefinitely. Negotiate a real video track but send no frames.
+    const audioOnly = await fixture()
+    const noPicture = await fixture()
+    await pair(audioOnly)
+    assert(await noPicture.evaluate(() => openPanel()))
+    await click(noPicture, 'View a screen')
+    await noPicture.evaluate(() => readyLink())
+    await audioOnly.getByRole('checkbox').check()
+    await click(audioOnly, 'Choose a screen')
+    await audioOnly.evaluate(() => peer.getSenders().find(s => s.track.kind === 'video').replaceTrack(null))
+    await exchange(audioOnly, noPicture)
+    await exchange(noPicture, audioOnly)
+    await noPicture.waitForFunction(() => peer.connectionState === 'connected')
+    assert(await noPicture.getByRole('button', { name:'Enable sound' }).isDisabled())
+    assert.equal(await pollAfterDeadline(noPicture), null)
+    assert.deepEqual(await noPicture.evaluate(() => [stopped, peer.connectionState, !!document.querySelector('video')]), [1, 'closed', false])
+    await audioOnly.evaluate(() => eventLink('ended'))
+    assert.equal(await audioOnly.evaluate(() => surface.active), false)
+    await noPicture.close()
+    await audioOnly.close()
+
+    // The picker may still be open or ICE gathering may finish after cancel.
+    for (const mode of ['defer','deny','gathering']) {
       const host = await fixture()
       await pair(host)
-      await host.evaluate(mode => { window[mode] = true }, mode)
+      await host.evaluate(mode => {
+        if (mode === 'gathering') {
+          Object.defineProperty(RTCPeerConnection.prototype, 'iceGatheringState', {
+            get: () => window.complete ? 'complete' : 'gathering',
+          })
+        } else window[mode] = true
+      }, mode)
       await click(host, 'Choose a screen')
       if (mode === 'defer') {
         await host.keyboard.press('Escape')
         await host.evaluate(() => release())
         await host.waitForFunction(() => !surface.active)
+      } else if (mode === 'gathering') {
+        await host.waitForFunction(() => peer.localDescription)
+        await host.evaluate(() => {
+          window.dispatchEvent(new Event('bluefin-lock'))
+          window.complete = true
+          peer.dispatchEvent(new Event('icegatheringstatechange'))
+        })
+        assert.equal(await host.evaluate(() => surface.active), false)
       } else await host.getByText(/No screen shared/).waitFor()
-      assert.equal(await host.evaluate(() => stopped), 1)
+      assert.deepEqual(await host.evaluate(() => [stopped, wakes, eventLink('poll')]), [1, 0, null])
       await host.close()
     }
     assert(await viewer.evaluate(() => openPanel()))
     await click(viewer, 'View a screen')
     await viewer.evaluate(() => {
-      eventLink('ready')
+      readyLink()
       eventLink('signal', 'm=application 9 UDP/DTLS/SCTP webrtc-datachannel')
     })
     assert.equal(await viewer.evaluate(() => stopped), 3)
@@ -177,7 +241,7 @@ try {
   await expired.evaluate(() => {
     const future = Date.now() + 121000
     Date.now = () => future
-    eventLink('ready')
+    readyLink()
   })
   assert.equal(await expired.evaluate(() => stopped), 1)
   await expired.getByText(/timed out/).waitFor()

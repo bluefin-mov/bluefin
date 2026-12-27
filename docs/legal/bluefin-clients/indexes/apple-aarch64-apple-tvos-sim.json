@@ -6,7 +6,7 @@
     "../first-party/LICENSE",
     "../first-party/README.md"
   ],
-  "standard_library_html": "../third-party/rust-1.99.1/COPYRIGHT-library.html",
+  "standard_library_html": "../third-party/rust-1.101.0/COPYRIGHT-library.html",
   "packages": [
     {
       "package": "bluefin-apple-core",

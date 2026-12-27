@@ -10,9 +10,10 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 mod filelists;
 mod xcode;
 const MANIFEST: &str = "bluefin-legal-manifest.json";
-const HTML: [&str; 2] = [
+const HTML: [&str; 3] = [
     "90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1",
     "5647be074c8edf7339fd863055923a8fc80bc5610a8d4661ec3b767b9d392c27",
+    "6ff267b906703be75054cd9148037ad347f3afa78f189108e60bd9933a0e3766",
 ];
 
 fn error(message: &str) -> Box<dyn std::error::Error> {

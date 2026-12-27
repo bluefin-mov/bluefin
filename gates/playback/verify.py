@@ -54,7 +54,7 @@ def function(path, name):
     return matches[0]
 
 
-def prove(folder, tool, command, files, expected, source):
+def prove(folder, tool, command, files, expected, source, *, name='bluefin-playback'):
     # Forge hashes compact JSON in declaration order, with sorted map keys.
     (folder / "source.sha256").write_text(source)
     files.append("source.sha256")
@@ -62,7 +62,7 @@ def prove(folder, tool, command, files, expected, source):
                     inputs={f: digest((folder / f).read_bytes()) for f in sorted(files)},
                     obligation=expected)
     step = dict(proof=contract, id='verify', argv=command, cwd=None, env={}, timeout_seconds=360)
-    workflow = dict(schema='omnidia-forge-local-ci/v1', name='bluefin-playback',
+    workflow = dict(schema='omnidia-forge-local-ci/v1', name=name,
                     workdir=str(folder), steps=[step])
     path = folder.parent / 'workflow.json'
     path.write_text(json.dumps(workflow))

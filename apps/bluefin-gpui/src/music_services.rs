@@ -2,99 +2,92 @@
 //! list of item identifiers go through the user's authenticated session.
 use super::*;
 
+#[cfg(not(target_os = "tvos"))]
+mod playlist;
+
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/music-panel.js")]
 extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name=pickMusicPlaylist)]
-    async fn pick_music_playlist() -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    async fn pick_music_playlist(
+        parse: &wasm_bindgen::JsValue,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+}
+
+#[cfg(target_family = "wasm")]
+async fn web_playlist() -> Result<Option<String>, String> {
+    use std::{cell::RefCell, rc::Rc};
+    use wasm_bindgen::closure::Closure;
+    // Keep the tracks in Rust. JS receives only playlist names and counts and
+    // returns the selected index and user-edited name.
+    let choices = Rc::new(RefCell::new(Vec::new()));
+    let pending = choices.clone();
+    let parse =
+        Closure::<dyn Fn(Vec<u8>, String) -> String>::new(move |bytes: Vec<u8>, name: String| {
+            let mut pending = pending.borrow_mut();
+            pending.clear();
+            match playlist::read(&bytes, &name) {
+                Ok(lists) => {
+                    let summaries: Vec<_> = lists
+                        .iter()
+                        .map(|list| {
+                            serde_json::json!({
+                                "name":list.name, "count":list.tracks.len(), "skipped":list.skipped
+                            })
+                        })
+                        .collect();
+                    *pending = lists;
+                    serde_json::json!({"lists": summaries}).to_string()
+                }
+                Err(error) => serde_json::json!({"error":error}).to_string(),
+            }
+        });
+    let picked = pick_music_playlist(parse.as_ref())
+        .await
+        .map_err(|_| "Could not open playlist importer.")?;
+    let Some(selected) = picked.as_string() else {
+        return Ok(None);
+    };
+    let (index, name): (usize, String) =
+        serde_json::from_str(&selected).map_err(|_| "Invalid playlist selection.")?;
+    let mut choices = choices.borrow_mut();
+    let list = choices
+        .get_mut(index)
+        .ok_or("Invalid playlist selection.")?;
+    list.name = name.trim().to_owned();
+    Ok(Some(playlist::encode(list)?))
 }
 
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 fn export_file(file: std::path::PathBuf) -> Result<Vec<(String, String)>, String> {
-    use bluefin_contract::music_services::*;
+    use bluefin_contract::music_services::MAX_EXPORT_BYTES;
     use std::io::Read;
     if !file
         .symlink_metadata()
-        .is_ok_and(|m| m.is_file() && m.len() <= MAX_IMPORT_BYTES as u64)
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_EXPORT_BYTES as u64)
     {
-        return Err("Choose a CSV or JSON playlist up to 1 MB.".into());
+        return Err("Choose a playlist file up to 8 MiB.".into());
     }
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     std::fs::File::open(&file)
-        .and_then(|f| {
-            f.take(MAX_IMPORT_BYTES as u64 + 1)
-                .read_to_string(&mut text)
-        })
+        .and_then(|f| f.take(MAX_EXPORT_BYTES as u64 + 1).read_to_end(&mut bytes))
         .map_err(|_| "Could not read playlist.")?;
-    let text = text.trim_start_matches('\u{feff}').to_owned();
-    if text.trim_start().starts_with('{') {
-        if let Some(choices) = spotify_lists(&text)? {
-            return Ok(choices);
-        }
-    }
-    let format = if text.trim_start().starts_with('{') {
-        ImportFormat::Json
-    } else {
-        ImportFormat::Csv
-    };
-    let mut list = import_playlist(&ImportRequest { format, text })?;
-    if format == ImportFormat::Csv {
-        list.name = file
-            .file_stem()
-            .and_then(|v| v.to_str())
-            .unwrap_or("Imported playlist")
-            .to_owned();
-    }
-    let data = serde_json::to_string(&list).map_err(|_| "Could not read playlist.")?;
-    Ok(vec![(list.name, data)])
-}
-
-#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-fn spotify_lists(text: &str) -> Result<Option<Vec<(String, String)>>, String> {
-    use serde_json::{Value, json};
-    let data: Value = serde_json::from_str(text).map_err(|_| "Invalid playlist JSON.")?;
-    let Some(lists) = data.get("playlists").and_then(Value::as_array) else {
-        return Ok(None);
-    };
+    let fallback = file
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .unwrap_or("Imported playlist");
+    let lists = playlist::read(&bytes, fallback)?;
     let mut choices = Vec::new();
     for list in lists {
-        let Some(rows) = list["items"].as_array() else {
-            continue;
-        };
-        let tracks: Vec<_> = rows
-            .iter()
-            .filter_map(|item| {
-                let song = &item["track"];
-                let title = song["trackName"].as_str()?.trim();
-                let artist = song["artistName"].as_str()?.trim();
-                (!title.is_empty() && !artist.is_empty())
-                    .then(|| json!({"title":title, "artists":[artist]}))
-            })
-            .collect();
-        if tracks.is_empty() {
-            continue;
-        }
-        let title = list["name"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Imported playlist");
-        let choice = format!("{} · {} songs", title, tracks.len());
-        choices.push((choice, json!({"name":title,"tracks":tracks}).to_string()));
+        let label = format!(
+            "{} · {} songs · {} skipped",
+            list.name,
+            list.tracks.len(),
+            list.skipped
+        );
+        choices.push((label, playlist::encode(&list)?));
     }
-    if choices.is_empty() {
-        return Err("No Spotify playlists with song titles and artists were found.".into());
-    }
-    Ok(Some(choices))
-}
-
-#[cfg(all(test, not(any(target_family = "wasm", target_os = "tvos"))))]
-#[test]
-fn desktop_keeps_spotify_lists_separate_and_drops_provider_identifiers() {
-    let lists = spotify_lists(r#"{"playlists":[{"name":"A","items":[{"track":{"trackName":"One","artistName":"B","trackUri":"omit"}}]},{"name":"B","items":[{"track":{"trackName":"Two","artistName":"A"}}]}]}"#).unwrap().unwrap();
-    assert_eq!(lists.len(), 2);
-    assert!(!lists[0].1.contains("omit"));
-    assert!(lists[1].1.contains("Two"));
+    Ok(choices)
 }
 
 impl Bluefin {
@@ -128,16 +121,14 @@ impl Bluefin {
                 files: true,
                 directories: false,
                 multiple: false,
-                prompt: Some("Import CSV or JSON playlist".into()),
+                prompt: Some("Import a playlist export".into()),
             });
             cx.spawn(async move |this, cx| {
                 #[cfg(target_family = "wasm")]
-                let result = match pick_music_playlist().await {
-                    Ok(value) => match value.as_string() {
-                        Some(text) => Ok(text),
-                        None => return,
-                    },
-                    Err(_) => Err(String::from("Could not open playlist importer.")),
+                let result = match web_playlist().await {
+                    Ok(Some(text)) => Ok(text),
+                    Ok(None) => return,
+                    Err(error) => Err(error),
                 };
                 #[cfg(not(target_family = "wasm"))]
                 let result = {

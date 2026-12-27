@@ -35,6 +35,10 @@ struct MusicServicesView: View {
                 #endif
             }
             Section("Your libraries") {
+                NavigationLink(destination: MusicAssistantHostView()) {
+                    MusicServiceLabel(title: "Music Assistant", subtitle: "Library, speakers and queue", symbol: "hifispeaker.2")
+                }
+                .accessibilityIdentifier("openMusicAssistant")
                 #if !os(tvOS)
                 NavigationLink(destination: DeviceMusicView()) { Label("Music on this device", systemImage: "internaldrive") }
                 #endif

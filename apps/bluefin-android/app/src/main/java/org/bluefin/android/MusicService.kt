@@ -228,9 +228,78 @@ class MusicService : MediaLibraryService() {
         .setMediaMetadata(MediaMetadata.Builder().setTitle(title).setIsBrowsable(true).setIsPlayable(false)
             .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED).build()).build()
 
-    private fun track(id: String, title: CharSequence?) = MediaItem.Builder().setMediaId(id)
-        .setMediaMetadata(MediaMetadata.Builder().setTitle(title?.take(256)).setIsBrowsable(false).setIsPlayable(true)
+    private fun track(id: String, title: CharSequence?, artist: CharSequence? = null, album: CharSequence? = null) = MediaItem.Builder().setMediaId(id)
+        .setMediaMetadata(MediaMetadata.Builder().setTitle(title?.take(256)).setArtist(artist?.take(512)).setAlbumTitle(album?.take(512)).setIsBrowsable(false).setIsPlayable(true)
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC).build()).build()
+
+    private data class CarPage(val items: List<MediaItem>, val total: Int)
+    private fun carFolder(owner: Account, value: CarMusicFolder, name: String): MediaItem = folder(browse.folder(owner,value,name),name)
+    private fun <T: Any> carWork(owner: Account, action: suspend () -> LibraryResult<T>): ListenableFuture<LibraryResult<T>> {
+        if (carQueries >= 2) return carError(SessionError.ERROR_UNKNOWN)
+        val result = SettableFuture.create<LibraryResult<T>>()
+        carQueries++
+        val job=scope.launch {
+            try {
+                val core=BluefinRuntime.core(this@MusicService)
+                if(core.account!=owner || core.cleanupPending) { result.set(LibraryResult.ofError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED));return@launch }
+                val reply=action()
+                result.set(if(core.account==owner && !core.cleanupPending) reply else LibraryResult.ofError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED))
+            } catch(error:CancellationException){ result.cancel(false);throw error }
+            catch(_:Exception){ result.set(LibraryResult.ofError(SessionError.ERROR_UNKNOWN)) }
+            finally { carQueries-- }
+        }
+        result.addListener({ if(result.isCancelled)job.cancel() },com.google.common.util.concurrent.MoreExecutors.directExecutor())
+        return result
+    }
+    private suspend fun carPage(owner: Account, node: CarMusicFolder, page: Int, requestedSize: Int, query: String? = null): CarPage {
+        val size=minOf(requestedSize,CarMusicLibrary.pageSize)
+        require(page>=0 && size>0)
+        fun static(rows:List<MediaItem>):CarPage {
+            val start=page.toLong()*size
+            return CarPage(if(start>=rows.size)emptyList()else rows.drop(start.toInt()).take(size),rows.size)
+        }
+        when(node){
+            CarMusicFolder.Home->return static(listOf(carFolder(owner,CarMusicFolder.Page(CarMusicCollection.RECENT),"Recently played"),carFolder(owner,CarMusicFolder.Page(CarMusicCollection.ADDED),"Recently added")))
+            CarMusicFolder.Library->return static(listOf(carFolder(owner,CarMusicFolder.Page(CarMusicCollection.SONGS),"Songs"),carFolder(owner,CarMusicFolder.Page(CarMusicCollection.ALBUMS),"Albums"),carFolder(owner,CarMusicFolder.Page(CarMusicCollection.ARTISTS),"Artists")))
+            CarMusicFolder.Playlists->return static(listOf(carFolder(owner,CarMusicFolder.Page(CarMusicCollection.SERVER_PLAYLISTS),"Library playlists"),carFolder(owner,CarMusicFolder.Imports,"Imported playlists")))
+            CarMusicFolder.Imports->{
+                val lists=withContext(Dispatchers.IO){PersonalLists(this@MusicService,owner).load()}.take(200)
+                check(BluefinRuntime.core(this).account==owner && !BluefinRuntime.core(this).cleanupPending)
+                return static(lists.map { list->carFolder(owner,CarMusicFolder.Personal(personalCarSongs(list)),list.name) })
+            }
+            is CarMusicFolder.Personal->{
+                val start=node.offset.toLong()+page.toLong()*size
+                require(start<=Int.MAX_VALUE-size)
+                val songs=node.songs.drop(start.toInt()).take(size)
+                val rows=browse.expose(owner,songs).map{(id,item)->track(id,item.name)}.toMutableList()
+                val next=start+songs.size
+                if(requestedSize>size && songs.isNotEmpty() && next<node.songs.size)rows.add(carFolder(owner,node.copy(offset=next.toInt()),"More songs"))
+                return CarPage(rows,node.songs.size)
+            }
+            is CarMusicFolder.Page->{
+                val fields=checkNotNull(carMusicQuery(node,page,requestedSize,query))
+                val reply=BluefinRuntime.core(this).callOwned(owner,"musicItems",fields)
+                check(BluefinRuntime.core(this).account==owner && !BluefinRuntime.core(this).cleanupPending)
+                val items=reply.items().take(size)
+                val total=reply.optInt("TotalRecordCount",items.size).coerceIn(items.size,1_000_000)
+                val records=reply.optJSONArray("Items")
+                val metadata=(0 until minOf(records?.length()?:0,size)).associate { i ->
+                    val row=records!!.getJSONObject(i)
+                    val artists=row.optJSONArray("Artists")
+                    row.optString("Id") to CarTrackInfo((0 until minOf(artists?.length()?:0,16)).mapNotNull{artists?.opt(it) as? String}.joinToString(", ").take(512).ifBlank{null},row.optString("Album").take(512).ifBlank{null})
+                }
+                val rows=when(node.kind){
+                    CarMusicCollection.ALBUMS->items.filter{it.type=="MusicAlbum"}.map{carFolder(owner,CarMusicFolder.Page(CarMusicCollection.ALBUM_SONGS,it.id),it.name)}
+                    CarMusicCollection.ARTISTS->items.filter{it.type=="MusicArtist"}.map{carFolder(owner,CarMusicFolder.Page(CarMusicCollection.ARTIST_SONGS,it.id),it.name)}
+                    CarMusicCollection.SERVER_PLAYLISTS->items.filter{it.type=="Playlist"}.map{carFolder(owner,CarMusicFolder.Page(CarMusicCollection.PLAYLIST_SONGS,it.id),it.name)}
+                    else->browse.expose(owner,items,metadata).map{(id,item)->val info=browse.select(owner,id)?.info;track(id,item.name,info?.artist,info?.album)}
+                }.toMutableList()
+                val next=fields.getInt("startIndex")+items.size
+                if(requestedSize>size && items.isNotEmpty() && next<total && query==null)rows.add(carFolder(owner,node.copy(offset=next),"More"))
+                return CarPage(rows,total)
+            }
+        }
+    }
 
     private fun carCallback() = object : MediaLibrarySession.Callback {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
@@ -250,6 +319,7 @@ class MusicService : MediaLibraryService() {
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon().add(stopCommand)
             if (car) sessionCommands.add(SessionCommand.COMMAND_CODE_LIBRARY_GET_LIBRARY_ROOT)
                 .add(SessionCommand.COMMAND_CODE_LIBRARY_GET_CHILDREN).add(SessionCommand.COMMAND_CODE_LIBRARY_GET_ITEM)
+                .add(SessionCommand.COMMAND_CODE_LIBRARY_SEARCH).add(SessionCommand.COMMAND_CODE_LIBRARY_GET_SEARCH_RESULT)
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(sessionCommands.build()).setAvailablePlayerCommands(playerCommands.build()).build()
         }
@@ -280,69 +350,86 @@ class MusicService : MediaLibraryService() {
             val core = BluefinRuntime.core(this@MusicService)
             val owner = core.account ?: return carError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
             if (core.cleanupPending) return carError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
-            if (params?.isOffline == true || params?.isRecent == true)
-                return Futures.immediateFuture(LibraryResult.ofItemList(emptyList(), params))
-            if (parentId == CAR_ROOT) {
-                val children = if (page == 0) listOf(folder(CAR_TRACKS, "Tracks")) else emptyList()
-                return Futures.immediateFuture(LibraryResult.ofItemList(children, params))
+            if (params?.isOffline == true) return Futures.immediateFuture(LibraryResult.ofItemList(emptyList(), params))
+            if(parentId==CAR_ROOT && params?.isRecent!=true) {
+                val roots=listOf(carFolder(owner,CarMusicFolder.Home,"Home"),carFolder(owner,CarMusicFolder.Library,"Library"),carFolder(owner,CarMusicFolder.Playlists,"Playlists"),carFolder(owner,CarMusicFolder.Page(CarMusicCollection.FAVORITES),"Favorites"))
+                val start=page.toLong()*pageSize
+                val rows=if(start>=roots.size)emptyList()else roots.drop(start.toInt()).take(pageSize)
+                return Futures.immediateFuture(LibraryResult.ofItemList(rows,params))
             }
-            val offset = when {
-                parentId == CAR_TRACKS -> 0
-                parentId.startsWith("$CAR_TRACKS/") -> parentId.substringAfter('/').toIntOrNull()
-                else -> null
+            val node=when {
+                parentId==CAR_ROOT && params?.isRecent==true->CarMusicFolder.Page(CarMusicCollection.RECENT)
+                parentId==CAR_TRACKS->CarMusicFolder.Page(CarMusicCollection.SONGS)
+                parentId.startsWith("$CAR_TRACKS/")->parentId.removePrefix("$CAR_TRACKS/").toIntOrNull()?.takeIf{it>=0}?.let{CarMusicFolder.Page(CarMusicCollection.SONGS,offset=it)}
+                else->browse.open(owner,parentId)
             } ?: return carError(SessionError.ERROR_BAD_VALUE)
-            val size = minOf(pageSize, CarMusicLibrary.pageSize)
-            val start = offset.toLong() + page.toLong() * size
-            if (offset < 0 || start > Int.MAX_VALUE - size) return carError(SessionError.ERROR_BAD_VALUE)
-            if (carQueries >= 2) return carError(SessionError.ERROR_UNKNOWN)
-            val result = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
-            carQueries++
-            val job = scope.launch {
-                try {
-                    val reply = core.callOwned(owner, "musicItems", JSONObject().put("kind", "songs")
-                        .put("startIndex", start.toInt()).put("limit", size))
-                    if (owner != core.account || core.cleanupPending) {
-                        result.set(LibraryResult.ofError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED))
-                        return@launch
-                    }
-                    val rows = reply.items().take(size)
-                    val media = browse.expose(owner, rows).map { (id, item) -> track(id, item.name) }.toMutableList()
-                    val next = start + rows.size
-                    if (pageSize > size && rows.isNotEmpty() && next < reply.optInt("TotalRecordCount"))
-                        media.add(folder("$CAR_TRACKS/$next", "More tracks"))
-                    result.set(LibraryResult.ofItemList(media, params))
-                } catch (error: CancellationException) {
-                    result.cancel(false)
-                    throw error
-                } catch (_: Exception) {
-                    result.set(LibraryResult.ofError(SessionError.ERROR_UNKNOWN))
-                } finally {
-                    carQueries--
-                }
+            return carWork(owner) { LibraryResult.ofItemList(carPage(owner,node,page,pageSize).items,params) }
+        }
+
+        override fun onSearch(session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String,
+            params: LibraryParams?): ListenableFuture<LibraryResult<Void>> {
+            if(!isAndroidAuto(browser))return carError(SessionError.ERROR_PERMISSION_DENIED)
+            val text=validCarMusicSearch(query)?:return carError(SessionError.ERROR_BAD_VALUE)
+            val core=BluefinRuntime.core(this@MusicService)
+            val owner=core.account?:return carError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
+            return carWork(owner) {
+                val page=carPage(owner,CarMusicFolder.Page(CarMusicCollection.SONGS),0,CarMusicLibrary.pageSize,text)
+                session.notifySearchResultChanged(browser,query,page.total,params)
+                LibraryResult.ofVoid()
             }
-            result.addListener({ if (result.isCancelled) job.cancel() }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
-            return result
+        }
+        override fun onGetSearchResult(session: MediaLibrarySession,browser:MediaSession.ControllerInfo,query:String,page:Int,pageSize:Int,
+            params:LibraryParams?):ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            if(!isAndroidAuto(browser))return carError(SessionError.ERROR_PERMISSION_DENIED)
+            val text=validCarMusicSearch(query)?:return carError(SessionError.ERROR_BAD_VALUE)
+            if(page<0 || pageSize<1)return carError(SessionError.ERROR_BAD_VALUE)
+            val core=BluefinRuntime.core(this@MusicService)
+            val owner=core.account?:return carError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
+            return carWork(owner){ LibraryResult.ofItemList(carPage(owner,CarMusicFolder.Page(CarMusicCollection.SONGS),page,pageSize,text).items,params) }
         }
 
         override fun onGetItem(session: MediaLibrarySession, browser: MediaSession.ControllerInfo,
             mediaId: String): ListenableFuture<LibraryResult<MediaItem>> {
             if (!isAndroidAuto(browser)) return carError(SessionError.ERROR_PERMISSION_DENIED)
+            if(mediaId==CAR_ROOT)return Futures.immediateFuture(LibraryResult.ofItem(folder(CAR_ROOT,"Bluefin"),null))
             val core = BluefinRuntime.core(this@MusicService)
+            browse.folderTitle(core.account,mediaId)?.takeUnless{core.cleanupPending}?.let{ return Futures.immediateFuture(LibraryResult.ofItem(folder(mediaId,it),null)) }
             val selection = browse.select(core.account, mediaId)?.takeUnless { core.cleanupPending }
                 ?: return carError(SessionError.ERROR_BAD_VALUE)
-            return Futures.immediateFuture(LibraryResult.ofItem(track(mediaId, selection.tracks[selection.index].name), null))
+            return Futures.immediateFuture(LibraryResult.ofItem(track(mediaId, selection.tracks[selection.index].name,selection.info.artist,selection.info.album), null))
         }
 
         override fun onSetMediaItems(session: MediaSession, controller: MediaSession.ControllerInfo,
             mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
             val item = mediaItems.singleOrNull()
+            val voice=item?.requestMetadata?.searchQuery
+            if(isAndroidAuto(controller) && item!=null && item.localConfiguration==null && item.requestMetadata.mediaUri==null && voice!=null){
+                val query=validCarMusicSearch(voice)?:return Futures.immediateFailedFuture(IllegalArgumentException("Enter a music search"))
+                val core=BluefinRuntime.core(this@MusicService)
+                val owner=core.account?.takeUnless{core.cleanupPending}?:return Futures.immediateFailedFuture(IllegalStateException("Sign in to your library"))
+                if(carQueries>=2)return Futures.immediateFailedFuture(IllegalStateException("Music search is busy"))
+                val result=SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+                carQueries++
+                val job=scope.launch {
+                    try {
+                        val page=carPage(owner,CarMusicFolder.Page(CarMusicCollection.SONGS),0,CarMusicLibrary.pageSize,query)
+                        check(core.account==owner&&!core.cleanupPending)
+                        val first=page.items.firstOrNull{it.mediaMetadata.isPlayable==true}?:error("No matching library songs")
+                        result.set(MediaSession.MediaItemsWithStartPosition(listOf(first),C.INDEX_UNSET,C.TIME_UNSET))
+                    }catch(cancel:CancellationException){result.cancel(false);throw cancel}
+                    catch(error:Exception){result.setException(error)}
+                    finally{carQueries--}
+                }
+                result.addListener({if(result.isCancelled)job.cancel()},com.google.common.util.concurrent.MoreExecutors.directExecutor())
+                return result
+            }
             if (!isAndroidAuto(controller) || item == null || item.localConfiguration != null ||
                 item.requestMetadata.mediaUri != null || item.requestMetadata.searchQuery != null)
                 return Futures.immediateFailedFuture(UnsupportedOperationException("Select a Bluefin library track"))
             val core = BluefinRuntime.core(this@MusicService)
             val selection = browse.select(core.account, item.mediaId)?.takeUnless { core.cleanupPending }
                 ?: return Futures.immediateFailedFuture(IllegalArgumentException("Track selection expired"))
-            val admitted = track(item.mediaId, selection.tracks[selection.index].name)
+            val admitted = track(item.mediaId, selection.tracks[selection.index].name,selection.info.artist,selection.info.album)
             return Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(listOf(admitted), C.INDEX_UNSET, C.TIME_UNSET))
         }
 

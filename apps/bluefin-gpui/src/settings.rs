@@ -1593,6 +1593,7 @@ impl Bluefin {
                         self.error = e;
                     }
                 }
+                self.reset_music_assistant();
                 self.library = Default::default();
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 Self::bind_storage_host(Some(&s));
@@ -1619,6 +1620,7 @@ impl Bluefin {
                 if let Err(e) = host::remember_connect(false) {
                     self.error = e;
                 }
+                self.reset_music_assistant();
                 self.library = Default::default();
                 if self.on_device.session.is_some() {
                     self.library = std::mem::take(&mut self.on_device);

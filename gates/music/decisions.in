@@ -1,0 +1,292 @@
+mod decision;
+mod music_policy;
+
+use decision::{Evidence, Selection, Selection::*, preferred, select};
+use music_policy::{Source, Source::*, favorite_visible, next_favorite, prefer};
+
+// Equality tokens model the results of normalization. For each optional
+// field, absent / present-equal / present-different are all reachable.
+struct Track {
+    title: u8,
+    artists: u8,
+    album: Option<&'static u8>,
+    version: Option<&'static u8>,
+    isrc: Option<&'static u8>,
+    duration_ms: Option<u64>,
+    explicit: Option<bool>,
+}
+
+fn arbitrary_track() -> Track {
+    let token = || match kani::any::<u8>() {
+        0 => None,
+        1 => Some(&0),
+        _ => Some(&1),
+    };
+    Track {
+        title: kani::any(),
+        artists: kani::any(),
+        album: token(),
+        version: token(),
+        isrc: token(),
+        duration_ms: kani::any(),
+        explicit: kani::any(),
+    }
+}
+
+mod library {
+    use super::{Evidence, Track, decision::evidence};
+    fn name(key: &u8) -> u8 {
+        *key
+    }
+    fn artists(track: &Track) -> u8 {
+        track.artists
+    }
+    fn isrc(key: &u8) -> u8 {
+        *key
+    }
+
+    // COMPARE
+}
+
+fn agrees<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
+    a.is_none() || b.is_none() || a == b
+}
+
+#[kani::proof]
+fn consistent_recording_evidence() {
+    let (a, b) = (arbitrary_track(), arbitrary_track());
+    let result = library::compare(&a, &b);
+    let duration = match (a.duration_ms, b.duration_ms) {
+        (Some(x), Some(y)) => x as u128 + 2000 >= y as u128 && y as u128 + 2000 >= x as u128,
+        _ => true,
+    };
+    let compatible = a.title == b.title
+        && a.artists == b.artists
+        && agrees(a.album, b.album)
+        && a.version == b.version
+        && agrees(a.explicit, b.explicit)
+        && agrees(a.isrc, b.isrc)
+        && duration;
+    let coded = a.isrc.is_some() && b.isrc.is_some();
+    assert!(
+        (result == Evidence::Recording) == (compatible && coded),
+        "recording requires agreement"
+    );
+    assert!(
+        (result == Evidence::Metadata) == (compatible && !coded),
+        "metadata requires agreement"
+    );
+    kani::cover!(
+        result == Evidence::Recording && a.duration_ms == Some(2001) && b.duration_ms == Some(1)
+    );
+    kani::cover!(result == Evidence::Metadata && a.isrc.is_some());
+    kani::cover!(
+        result == Evidence::Rejected && coded && a.isrc == b.isrc && a.version != b.version
+    );
+    kani::cover!(result == Evidence::Rejected && !duration && a.duration_ms == Some(u64::MAX));
+}
+
+fn summarize(count: u64, first: usize) -> Selection {
+    match count {
+        0 => Missing,
+        1 => Unique(first),
+        _ => Ambiguous,
+    }
+}
+
+#[kani::proof]
+fn selection_step() {
+    let (codes, names, exact, weak, index) = kani::any::<(u32, u32, usize, usize, usize)>();
+    let mut recording = summarize(codes as u64, exact);
+    let mut metadata = summarize(names as u64, weak);
+    let result = match kani::any::<u8>() {
+        0 => Evidence::Rejected,
+        1 => Evidence::Metadata,
+        _ => Evidence::Recording,
+    };
+    // SELECT
+    let expected = |count: u32, first: usize, eligible: bool| {
+        summarize(
+            count as u64 + eligible as u64,
+            if count == 0 { index } else { first },
+        )
+    };
+    assert!(
+        recording == expected(codes, exact, result == Evidence::Recording),
+        "exact match count changed"
+    );
+    assert!(
+        metadata == expected(names, weak, result == Evidence::Metadata),
+        "metadata count changed"
+    );
+    kani::cover!(recording == Missing && metadata == Missing);
+    kani::cover!(recording == Unique(index) && codes == 0);
+    kani::cover!(metadata == Unique(index) && names == 0);
+    kani::cover!(recording == Ambiguous && codes == 1);
+    kani::cover!(metadata == Ambiguous && names == 1);
+}
+
+#[kani::proof]
+fn prefer_recording() {
+    let (codes, names, exact, weak) = kani::any::<(u64, u64, usize, usize)>();
+    let best = preferred(summarize(codes, exact), summarize(names, weak));
+    assert!((best == Missing) == (codes == 0 && names == 0));
+    assert!(
+        (best == Ambiguous) == (codes > 1 || (codes == 0 && names > 1)),
+        "ambiguity cannot downgrade"
+    );
+    if let Unique(index) = best {
+        assert!(codes == 1 && index == exact || codes == 0 && names == 1 && index == weak);
+    }
+    kani::cover!(best == Missing);
+    kani::cover!(best == Ambiguous && codes > 1 && names == 1);
+    kani::cover!(best == Unique(exact) && names > 1);
+    kani::cover!(best == Unique(weak) && codes == 0);
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn merge_only_requested_components() {
+    // All four-node forests with parent[i] <= i, including a chain of depth three.
+    let pos = || (kani::any::<u8>() & 3) as usize;
+    let parents = [0, kani::any::<bool>() as usize, pos().min(2), pos()];
+    let (a, b, probe) = (pos(), pos(), pos());
+    let representative = |i: usize| parents[parents[parents[i]]];
+    let (left, right, original) = (representative(a), representative(b), representative(probe));
+    let joined = original == left || original == right;
+    let expected = if joined { left.min(right) } else { original };
+    let mut graph = Components {
+        parent: parents.to_vec(),
+    };
+    graph.join(a, b);
+    assert!(graph.parent.len() == 4 && graph.parent[probe] <= probe);
+    assert!(
+        graph.root(probe) == expected,
+        "union preserves all other components"
+    );
+    assert!(graph.parent[probe] == expected);
+    kani::cover!(left == right && joined);
+    kani::cover!(left != right && !joined);
+    kani::cover!(left != right && original != expected && probe != a && probe != b);
+}
+
+fn arbitrary_source() -> Option<Source> {
+    match kani::any::<u8>() {
+        0 => None,
+        1 => Some(AppleMusic),
+        2 => Some(Nas),
+        3 => Some(Device),
+        _ => Some(Other),
+    }
+}
+
+#[kani::proof]
+fn playable_source_preference() {
+    let (old, new) = (arbitrary_source(), arbitrary_source());
+    let replace = prefer(old, new);
+    let expected = match new {
+        None => false,
+        Some(AppleMusic) => old != Some(AppleMusic),
+        Some(Nas) => matches!(old, None | Some(Device | Other)),
+        Some(Device) => matches!(old, None | Some(Other)),
+        Some(Other) => old.is_none(),
+    };
+    assert!(replace == expected, "playable source priority changed");
+    kani::cover!(replace && old == Some(Nas) && new == Some(AppleMusic));
+    kani::cover!(replace && old == Some(Device) && new == Some(Nas));
+    kani::cover!(!replace && old == Some(Nas) && new.is_none());
+    kani::cover!(!replace && old.is_some() && old == new);
+}
+
+#[kani::proof]
+fn toggle_song_favorite() {
+    let (local, provider) = kani::any::<(Option<bool>, Option<bool>)>();
+    let before = favorite_visible(true, local, provider);
+    let after = next_favorite(local, provider);
+    assert!(
+        favorite_visible(true, after, provider) != before,
+        "toggle changes effective star"
+    );
+    assert!((after == Some(false)) == (before && provider == Some(true)));
+    let twice = next_favorite(after, provider);
+    assert!(favorite_visible(true, twice, provider) == before);
+    kani::cover!(local.is_none() && after == Some(false));
+    kani::cover!(local == Some(false) && after == Some(true));
+    kani::cover!(after.is_none() && provider.is_none());
+}
+
+#[kani::proof]
+fn positive_song_favorites() {
+    let (song, local, provider) = kani::any::<(bool, Option<bool>, Option<bool>)>();
+    let show = favorite_visible(song, local, provider);
+    assert!(
+        show == (song && (local == Some(true) || local.is_none() && provider == Some(true))),
+        "favorite requires positive evidence"
+    );
+    kani::cover!(show && local.is_none());
+    kani::cover!(show && provider == Some(false));
+    kani::cover!(!show && song && provider.is_none() && local.is_none());
+    kani::cover!(!show && !song && local == Some(true) && provider == Some(true));
+    kani::cover!(!show && song && local == Some(false) && provider == Some(true));
+}
+
+// Cardinality of the distinct values collected by the production projection.
+struct Distinct(usize);
+impl Distinct {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn conflict_across_component() {
+    let fields = kani::any::<[usize; 5]>();
+    let [titles, artists, versions, explicit, isrcs] = fields.map(Distinct);
+    let values = kani::any::<[u64; 3]>();
+    let size = (kani::any::<u8>() & 3) as usize;
+    let durations = &values[..size];
+    let conflict = COMPONENT_CONFLICT;
+    let mismatch =
+        fields[0] >= 2 || fields[1] >= 2 || fields[2] >= 2 || fields[3] >= 2 || fields[4] >= 2;
+    let far = |a: u64, b: u64| a.abs_diff(b) > 2000;
+    let apart = size >= 2 && far(values[0], values[1])
+        || size == 3 && (far(values[0], values[2]) || far(values[1], values[2]));
+    assert!(
+        conflict == (mismatch || apart),
+        "component must reject every contradiction"
+    );
+    kani::cover!(!conflict && size == 0);
+    kani::cover!(
+        conflict
+            && !mismatch
+            && size == 3
+            && !far(values[0], values[1])
+            && !far(values[1], values[2])
+    );
+    kani::cover!(conflict && size == 1 && fields[2] == 2);
+    kani::cover!(!conflict && size == 2 && values[0].abs_diff(values[1]) == 2000);
+}
+
+// The library and device branches of filter_music_lane compare opaque
+// account scopes. Every equality pattern is representable by small tokens.
+#[kani::proof]
+fn favorite_scope() {
+    let (server, local, row) = kani::any::<(Option<u8>, Option<u8>, Option<u8>)>();
+    let (library, device, scope) = (server.as_ref(), local.as_ref(), row.as_ref());
+    let is_server = kani::any::<bool>();
+    let visible = if is_server {
+        LIBRARY_SCOPE
+    } else {
+        DEVICE_SCOPE
+    };
+    let active = if is_server { server } else { local };
+    assert!(
+        visible == (row.is_some() && active == row),
+        "favorite requires the active scope"
+    );
+    kani::cover!(visible && is_server && local != row);
+    kani::cover!(visible && !is_server && server != row);
+    kani::cover!(!visible && row.is_some() && local == row && is_server);
+    kani::cover!(!visible && active.is_none() && row.is_none());
+}

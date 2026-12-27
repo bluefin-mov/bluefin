@@ -7,6 +7,20 @@ import org.junit.Test
 class PlayerGuideTest {
     private val item=LibraryItem("a","First","Episode",seriesId="s")
     private val next=item.copy(id="b",name="Second")
+    @Test fun adjacentWindowPreservesSeasonBoundariesAndLongRunningSeries() {
+        val prior = item.copy(id = "episode-215", seasonId = "one")
+        val current = item.copy(seasonId = "two")
+        val window = listOf(prior, current, next)
+        assertEquals(prior, preceding(current, window))
+        assertEquals(next, following(current, window))
+        assertNull(preceding(current, listOf(current, next)))
+        assertNull(following(current, listOf(prior, current)))
+        for (rows in listOf(listOf(prior, current, prior), listOf(prior, current.copy(type = "Movie"), next),
+            listOf(prior, current.copy(seriesId = "other"), next), listOf(prior, next))) {
+            assertNull(preceding(current, rows))
+            assertNull(following(current, rows))
+        }
+    }
     @Test fun followingRequiresConsecutiveEpisodesOfOneShow() {
         assertEquals(next,following(item,listOf(item,next)))
         assertNull(following(item,listOf(next,item)))

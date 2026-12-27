@@ -6,10 +6,14 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 type Key = (String, String);
+enum State {
+    Active,
+    PendingDelete,
+    Deleting,
+}
 struct Entry {
     bytes: u64,
-    cleanup: Option<SessionConnection>,
-    cleaning: bool,
+    state: State,
 }
 #[derive(Default)]
 struct Ledger {
@@ -40,8 +44,7 @@ impl Ledger {
             key,
             Entry {
                 bytes,
-                cleanup: None,
-                cleaning: false,
+                state: State::Active,
             },
         );
         true
@@ -69,12 +72,12 @@ impl Capacity {
                 retained: false,
             })
     }
-    pub(super) fn retain(mut self, host: SessionConnection) {
+    pub(super) fn retain(mut self) {
         // Poisoned accounting fails future admission. Never free uncertain work.
         self.retained = true;
         if let Ok(mut ledger) = ledger().lock() {
             if let Some(entry) = ledger.entries.get_mut(&self.key) {
-                entry.cleanup = Some(host);
+                entry.state = State::PendingDelete;
             }
         }
     }
@@ -88,8 +91,9 @@ impl Drop for Capacity {
         }
     }
 }
-/// Claim cleanup once, then perform I/O outside the ledger lock. Preserve the
-/// original account connection and generation even if a newer session exists.
+/// Claim each pending delete once, without retaining credentials across sign-out.
+/// The caller supplies a connection for the same pinned server and device.
+/// Its current account and the library's write grant are checked on every delete.
 pub(super) fn reconcile(host: &SessionConnection) -> Result<(), String> {
     let scope = host.download_scope();
     let jobs = {
@@ -98,24 +102,23 @@ pub(super) fn reconcile(host: &SessionConnection) -> Result<(), String> {
             .entries
             .iter_mut()
             .filter_map(|(key, entry)| {
-                if key.0 != scope || entry.cleaning {
+                if key.0 != scope || !matches!(entry.state, State::PendingDelete) {
                     return None;
                 }
-                let owner = entry.cleanup.as_ref()?.clone();
-                entry.cleaning = true;
-                Some((key.clone(), owner))
+                entry.state = State::Deleting;
+                Some(key.clone())
             })
             .collect::<Vec<_>>()
     };
-    for (key, owner) in jobs {
-        let deleted = owner
+    for key in jobs {
+        let deleted = host
             .operation(serde_json::json!({"op":"delete","id":key.1}), &[])
             .is_ok();
         let mut ledger = ledger().lock().map_err(|_| unavailable())?;
         if deleted {
             ledger.entries.remove(&key);
         } else if let Some(entry) = ledger.entries.get_mut(&key) {
-            entry.cleaning = false;
+            entry.state = State::PendingDelete;
         }
     }
     Ok(())

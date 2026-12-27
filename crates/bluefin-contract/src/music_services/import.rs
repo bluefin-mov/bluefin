@@ -24,6 +24,12 @@ pub struct ImportRequest {
 pub struct ImportResult {
     pub name: String,
     pub tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Deserialize)]
@@ -33,6 +39,8 @@ struct JsonTrack {
     id: Option<String>,
     title: String,
     artists: Vec<String>,
+    album: Option<String>,
+    version: Option<String>,
     #[serde(default)]
     isrc: Option<String>,
     #[serde(default)]
@@ -49,6 +57,8 @@ struct JsonPlaylist {
     #[serde(default)]
     name: Option<String>,
     tracks: Vec<JsonTrack>,
+    #[serde(default)]
+    skipped: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,7 +69,12 @@ enum CsvState {
     Closed,
 }
 
-fn records(text: &str) -> Result<Vec<Vec<String>>, &'static str> {
+pub(super) fn records(
+    text: &str,
+    delimiter: char,
+    max_columns: usize,
+    max_rows: usize,
+) -> Result<Vec<Vec<String>>, &'static str> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
@@ -74,9 +89,7 @@ fn records(text: &str) -> Result<Vec<Vec<String>>, &'static str> {
             match ch {
                 '"' => state = CsvState::Closed,
                 '\r' => {
-                    if chars.next() != Some('\n') {
-                        return Err("Invalid CSV line ending.");
-                    }
+                    chars.next_if_eq(&'\n');
                     field.push('\n');
                 }
                 _ => field.push(ch),
@@ -91,21 +104,21 @@ fn records(text: &str) -> Result<Vec<Vec<String>>, &'static str> {
                 state = CsvState::Quoted;
             }
             '"' => return Err("Unexpected quote in an unquoted CSV field."),
-            ',' => {
+            ch if ch == delimiter => {
                 row.push(std::mem::take(&mut field));
-                if row.len() >= 6 {
+                if row.len() >= max_columns {
                     return Err("Too many CSV columns.");
                 }
                 state = CsvState::Start;
             }
             '\r' | '\n' => {
-                if ch == '\r' && chars.next() != Some('\n') {
-                    return Err("Invalid CSV line ending.");
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
                 }
                 row.push(std::mem::take(&mut field));
                 rows.push(std::mem::take(&mut row));
-                if rows.len() > MAX_IMPORT_ITEMS + 1 {
-                    return Err("The playlist export exceeds 5000 items.");
+                if rows.len() > max_rows {
+                    return Err("Too many playlist rows.");
                 }
                 state = CsvState::Start;
                 ended_record = true;
@@ -128,8 +141,8 @@ fn records(text: &str) -> Result<Vec<Vec<String>>, &'static str> {
         row.push(field);
         rows.push(row);
     }
-    if rows.len() > MAX_IMPORT_ITEMS + 1 {
-        return Err("The playlist export exceeds 5000 items.");
+    if rows.len() > max_rows {
+        return Err("Too many playlist rows.");
     }
     Ok(rows)
 }
@@ -146,7 +159,7 @@ fn header(value: &str) -> Option<&'static str> {
 }
 
 fn csv(text: &str) -> Result<ImportResult, &'static str> {
-    let rows = records(text)?;
+    let rows = records(text, ',', 6, MAX_IMPORT_ITEMS + 1)?;
     let first = rows.first().ok_or("The playlist CSV needs a header.")?;
     let mut names = HashSet::new();
     let mut columns = Vec::new();
@@ -189,6 +202,8 @@ fn csv(text: &str) -> Result<ImportResult, &'static str> {
             id: format!("import-{index}"),
             title: row[title].clone(),
             artists: vec![row[artist].clone()],
+            album: album.map(|i| row[i].clone()).filter(|s| !s.is_empty()),
+            version: None,
             isrc: isrc.and_then(|i| (!row[i].trim().is_empty()).then(|| row[i].trim().to_owned())),
             duration_ms,
             explicit: None,
@@ -198,6 +213,7 @@ fn csv(text: &str) -> Result<ImportResult, &'static str> {
     Ok(ImportResult {
         name: "Imported playlist".into(),
         tracks,
+        skipped: 0,
     })
 }
 
@@ -216,10 +232,11 @@ pub fn import_playlist(request: &ImportRequest) -> Result<ImportResult, &'static
         ImportFormat::Json => {
             let value: JsonPlaylist =
                 serde_json::from_str(text).map_err(|_| "Invalid playlist JSON.")?;
-            if value.tracks.len() > MAX_IMPORT_ITEMS {
+            if value.tracks.len().saturating_add(value.skipped) > MAX_IMPORT_ITEMS {
                 return Err("The playlist export exceeds 5000 items.");
             }
             ImportResult {
+                skipped: value.skipped,
                 name: value.name.unwrap_or_else(|| "Imported playlist".into()),
                 tracks: value
                     .tracks
@@ -229,6 +246,8 @@ pub fn import_playlist(request: &ImportRequest) -> Result<ImportResult, &'static
                         id: track.id.unwrap_or_else(|| format!("import-{index}")),
                         title: track.title,
                         artists: track.artists,
+                        album: track.album,
+                        version: track.version,
                         isrc: track.isrc,
                         duration_ms: track.duration_ms,
                         explicit: track.explicit,

@@ -144,7 +144,7 @@ function pairedPage(s,handler,legacyWorker=false) {
  const begin=platform.indexOf('let meshMediaHandler;'),end=platform.indexOf('let lifecycleHandler;',begin);
  const worker={scriptURL:'https://client.example/media-worker.js'};
  let receive;
- const page=vm.createContext({URL,Headers,Response,ReadableStream,Uint8Array,ArrayBuffer,setTimeout,clearTimeout,
+ const page=vm.createContext({URL,Headers,Response,ReadableStream,Uint8Array,ArrayBuffer,AbortController,setTimeout,clearTimeout,
   navigator:{serviceWorker:{controller:worker,addEventListener:(name,fn)=>{receive=fn;}}},
   document:{baseURI:'https://client.example/',querySelector:()=>null}});
  vm.runInContext(platform.slice(begin,end).replace('export function setMeshMediaHandler','function setMeshMediaHandler'),page);
@@ -156,7 +156,7 @@ function pairedPage(s,handler,legacyWorker=false) {
   else if(legacyWorker===65536)data.transferChunkLimit=65536;
   receive({data,source:worker,ports});
  }});
- return {page,pulls:()=>replies};
+ return {page,pulls:()=>replies,active:()=>vm.runInContext('mediaStreams.size',page)};
 }
 function frames(lengths){
  let cursor=0,cancel=0,free=0,reads=0;
@@ -173,7 +173,7 @@ test('paired page batches wire frames without delaying the first frame or changi
  assert(source.state().reads<=33,'Read-ahead plus the consumed first frame stays bounded');
  const chunks=[first.value];for(;;){const r=await reader.read();if(r.done)break;chunks.push(r.value);}
  assert.equal(chunks.reduce((n,c)=>n+c.length,0),lengths.reduce((n,v)=>n+v,0));
- assert.deepEqual(chunks.map(c=>c.length),lengths);
+ assert.deepEqual(chunks.map(c=>c.length),[8192,262144,319]);
  const all=Buffer.concat(chunks.map(c=>Buffer.from(c)));
  let offset=0;for(let i=0;i<lengths.length;i++){
    assert(all.subarray(offset,offset+lengths[i]).every(x=>x===(i+1)%251));offset+=lengths[i];
@@ -192,9 +192,11 @@ test('cancel during read-ahead releases the reader without sending buffered medi
  await reader.cancel();
  for(let n=0;n<100&&!source.state().cancel;n++)await new Promise(resolve=>setTimeout(resolve,2));
  assert(source.state().cancel>0);
+ assert.equal(page.active(),1,'Pending read retains admission');
  unblock?.(new Uint8Array(8192));await pending;
  await new Promise(resolve=>setTimeout(resolve,10));
  assert.equal(source.state().free,1);assert.equal(page.pulls(),2);
+ assert.equal(page.active(),0);
  await s.message('a',{op:'clear'});
 });
 test('a paired frame exceeding the authenticated wire limit is still refused',async()=>{
@@ -266,7 +268,7 @@ test('paired video read-ahead stops at 256 KiB until the decoder consumes bytes'
    const first=await reader.read();assert.equal(first.value.length,8192);
    await new Promise(resolve=>setTimeout(resolve,5));
    assert.equal(source.state().reads,33,'Read-ahead replenishes only consumed bytes');
-   const second=await reader.read();assert.equal(second.value.length,8192);
+   const second=await reader.read();assert.equal(second.value.length,262144);
    await new Promise(resolve=>setTimeout(resolve,5));
    assert.equal(source.state().reads,65,'One decoder pull can transfer 32 buffered frames');
  } finally {
@@ -349,4 +351,65 @@ test('a paired progressive seek can outlive the ordinary header timeout, and can
  for(let i=0;i<100&&!stream.state().free;i++)await new Promise(resolve=>setTimeout(resolve,2));
  assert.equal(stream.state().free,1);
  await s.message('a',{op:'clear'});
+});
+
+test('an already aborted request never opens a paired stream',async()=>{
+ const s=setup(),ack=await pairedStart(s),cancel=new AbortController();
+ let opened=0;
+ pairedPage(s,async()=>{opened++;return frames([8192,8192,8192]);});
+ cancel.abort();
+ const response=await s.get('a',ack.route,{signal:cancel.signal});
+ const bytes=await response.arrayBuffer();
+ await s.message('a',{op:'clear'});
+ assert.deepEqual([response.status,bytes.byteLength,opened],[502,0,0]);
+});
+
+test('clearing a pending open aborts the source and keeps its slot until cleanup settles',async()=>{
+ const s=setup(),pending=[];
+ let entered;
+ const {page,active}=pairedPage(s,(_handle,_method,_url,_range,signal)=>new Promise((resolve,reject)=>{
+   pending.push({signal,release:()=>reject(Error('Canceled'))});
+   entered();
+ }));
+ try {
+   for(let i=0;i<9;i++) {
+     const ack=await pairedStart(s);
+     const start=new Promise(resolve=>{entered=resolve;});
+     const response=s.get('a',ack.route);
+     // Either an open entered the handler or admission refused it.
+     await Promise.race([start,response]);
+     await s.message('a',{op:'clear'});
+     assert.equal((await response).status,502);
+     await new Promise(resolve=>setImmediate(resolve));
+   }
+   assert.equal(pending.length,4);
+   for(let i=0;i<100 && !pending.every(op=>op.signal?.aborted);i++)await new Promise(resolve=>setTimeout(resolve,2));
+   assert(pending.every(op=>op.signal?.aborted));
+   assert.equal(active(),4);
+ } finally {
+   for(const op of pending)op.release();
+ }
+ for(let i=0;i<100 && active();i++)await new Promise(resolve=>setTimeout(resolve,2));
+ assert.equal(active(),0);
+ const ack=await pairedStart(s);
+ page.setMeshMediaHandler(async()=>frames([9]));
+ assert.equal((await (await s.get('a',ack.route)).arrayBuffer()).byteLength,9);
+ await s.message('a',{op:'clear'});
+});
+
+test('aborting an unread response releases its worker slot without another pull',async()=>{
+ const s=setup(),ack=await pairedStart(s),source=frames([8]);
+ pairedPage(s,async()=>source);
+ const cancel=new AbortController();
+ const response=await s.get('a',ack.route,{signal:cancel.signal});
+ try {
+   assert.equal(response.status,200);
+   cancel.abort();
+   for(let i=0;i<100&&!source.state().free;i++)await new Promise(resolve=>setTimeout(resolve,2));
+   assert.equal(source.state().free,1);
+   assert.equal(vm.runInContext('sessions.get("a").active.size',s.context),0);
+   await assert.rejects(()=>response.arrayBuffer());
+ } finally {
+   await s.message('a',{op:'clear'});
+ }
 });

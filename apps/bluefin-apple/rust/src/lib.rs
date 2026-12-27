@@ -1117,18 +1117,8 @@ pub fn call(v: &Value) -> Result<Value> {
         "musicAssistantConnect"
             | "musicAssistantPlayers"
             | "musicAssistantLibrary"
-            | "musicAssistantSearch"
-            | "musicAssistantQueue"
-            | "musicAssistantPlay"
-            | "musicAssistantControl"
-    ) {
-        return music_assistant::call(v, op);
-    }
-    if matches!(
-        op,
-        "musicAssistantConnect"
-            | "musicAssistantPlayers"
-            | "musicAssistantLibrary"
+            | "musicAssistantPlaylists"
+            | "musicAssistantPlaylistTracks"
             | "musicAssistantSearch"
             | "musicAssistantQueue"
             | "musicAssistantPlay"
@@ -1193,6 +1183,9 @@ pub fn call(v: &Value) -> Result<Value> {
     };
     if op == "musicServicesConfiguration" {
         return api.get(&["Bluefin", "MusicServices", "Configuration"], vec![]);
+    }
+    if op == "musicServicesLibraryMatch" {
+        return music_assistant::library_match(&api);
     }
     if op == "youtubeSearch" {
         let query = text(v, "query")?.trim();

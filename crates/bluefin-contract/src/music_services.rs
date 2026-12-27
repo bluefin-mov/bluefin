@@ -4,10 +4,19 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+mod decision;
+mod exports;
+pub use exports::{
+    MAX_EXPORT_BYTES, MAX_EXPORT_LISTS, MAX_EXPORT_ROWS, export_playlist, read_playlist_export,
+};
 mod import;
+mod library;
+#[cfg(test)]
+mod playlist_tests;
 pub use import::{
     ImportFormat, ImportRequest, ImportResult, MAX_IMPORT_BYTES, MAX_IMPORT_ITEMS, import_playlist,
 };
+pub use library::{LibraryMatch, RecordingKey, library_match, recording_key};
 
 pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CANDIDATES: usize = 50;
@@ -27,6 +36,10 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artists: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(default)]
     pub isrc: Option<String>,
     #[serde(default)]
@@ -97,11 +110,7 @@ fn valid_name(value: &str, max: usize) -> bool {
 /// Case and whitespace only. Punctuation, accents, scripts and version suffixes
 /// remain meaningful. Different Unicode normalizations require user review.
 fn name(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    crate::unified_music::identity_text(value)
 }
 
 fn artists(track: &Track) -> BTreeSet<String> {
@@ -127,6 +136,13 @@ fn validate(track: &Track) -> Result<(), &'static str> {
     }
     if !valid_name(&track.title, MAX_TITLE_BYTES) {
         return Err("Invalid music item title.");
+    }
+    if [track.album.as_deref(), track.version.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|text| !valid_name(text, MAX_TITLE_BYTES))
+    {
+        return Err("Invalid music edition metadata.");
     }
     if track.artists.is_empty()
         || track.artists.len() > MAX_ARTISTS
@@ -155,10 +171,7 @@ fn validate(track: &Track) -> Result<(), &'static str> {
 }
 
 fn compatible(source: &Track, candidate: &Track) -> bool {
-    name(&source.title) == name(&candidate.title)
-        && artists(source) == artists(candidate)
-        && !matches!((source.explicit, candidate.explicit), (Some(a), Some(b)) if a != b)
-        && !matches!((source.duration_ms, candidate.duration_ms), (Some(a), Some(b)) if a.abs_diff(b) > 2000)
+    library::compare(source, candidate) != decision::Evidence::Rejected
 }
 
 fn result(kind: MatchKind, candidates: Vec<&Track>, reason: &str) -> MatchResult {
@@ -309,6 +322,8 @@ mod tests {
             id: id.into(),
             title: "東京の夜".into(),
             artists: vec!["Björk".into()],
+            album: None,
+            version: None,
             isrc: Some("USAAA2600001".into()),
             duration_ms: Some(180_000),
             explicit: Some(false),

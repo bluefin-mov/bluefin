@@ -21,10 +21,13 @@ import java.security.MessageDigest
 class BluefinApplication : android.app.Application() {
     override fun onCreate() {
         super.onCreate()
-        if (android.os.Build.VERSION.SDK_INT >= 28 &&
-            android.app.Application.getProcessName() == "$packageName:remote") {
-            android.webkit.WebView.setDataDirectorySuffix("remote")
-            return
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            val profile=isolatedBluefinWebProfile(packageName,android.app.Application.getProcessName())
+            if(profile!=null) {
+                // MA chooses an account-bound profile from its non-exported Activity before creating a WebView.
+                if(profile=="remote")android.webkit.WebView.setDataDirectorySuffix(profile)
+                return
+            }
         }
         NativeCore.initialize(this)
     }

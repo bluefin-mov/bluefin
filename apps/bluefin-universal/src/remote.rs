@@ -4,7 +4,8 @@ use crate::mpv::{Decoder, Frame};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{sync::mpsc, time::Duration};
-use tokio::sync::{mpsc as queue, oneshot};
+use tokio::sync::{mpsc as queue, oneshot, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, protocol::WebSocketConfig,
 };
@@ -14,6 +15,13 @@ mod mux;
 type Result<T> = std::result::Result<T, &'static str>;
 // Allow a brief codec/device warm-up. Never accumulate unbounded latency.
 const MEDIA_QUEUE: usize = 64;
+const VIDEO_TIMEOUT: Duration = Duration::from_secs(12);
+// The decoder may take longer than an input gesture to drain a burst.
+// A stale tap must never be replayed once the video recovers.
+const INPUT_TIMEOUT: Duration = Duration::from_millis(100);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const NO_VIDEO: &str =
+    "No desktop video. Check the host display and the Sunshine connection to the gateway.";
 const INVALID: &str = "Paste the HTTPS Desktop stream link from your paired Moonlight Web gateway.";
 const LOST: &str = "Remote disconnected. Check the gateway and your network.";
 const SIGN_IN: &str = "Gateway sign-in failed. Check the username, password and HTTPS certificate.";
@@ -21,12 +29,45 @@ const SIGN_IN: &str = "Gateway sign-in failed. Check the username, password and 
 pub struct Session {
     host: String,
     decoder: Option<Decoder>,
-    prepared: mpsc::Receiver<Decoder>,
+    prepared: Option<mpsc::Receiver<Decoder>>,
     result: mpsc::Receiver<Result<()>>,
     // Dropping the sender cancels the entire I/O task, including a pending sign-in.
-    _stop: oneshot::Sender<()>,
-    keys: queue::Sender<Vec<Vec<u8>>>,
+    stop: Option<oneshot::Sender<()>>,
+    keys: queue::Sender<Action>,
+    displayed: watch::Sender<Option<Instant>>,
 }
+
+struct Action {
+    queued: Instant,
+    packets: Vec<Vec<u8>>,
+}
+
+impl Action {
+    fn new(packets: Vec<Vec<u8>>) -> Self {
+        Self {
+            queued: Instant::now(),
+            packets,
+        }
+    }
+}
+
+struct Input {
+    keys: queue::Receiver<Action>,
+    displayed: watch::Receiver<Option<Instant>>,
+}
+// Check both when queueing and when writing. Video may freeze or recover
+// while an action waits for the network.
+fn interactive(displayed: Option<Instant>) -> bool {
+    displayed.is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+}
+
+fn video_deadline(displayed: Option<Instant>) -> Result<Instant> {
+    displayed
+        .map(|last| last + VIDEO_TIMEOUT)
+        .filter(|deadline| *deadline > Instant::now())
+        .ok_or(NO_VIDEO)
+}
+
 pub struct Target {
     origin: String,
     host: u32,
@@ -34,9 +75,11 @@ pub struct Target {
 }
 impl Target {
     pub fn parse(text: &str) -> Result<Self> {
+        if text.len() > 512 {
+            return Err(INVALID);
+        }
         let u = Url::parse(text).map_err(|_| INVALID)?;
-        if text.len() > 512
-            || u.as_str() != text
+        if u.as_str() != text
             || u.scheme() != "https"
             || !u.username().is_empty()
             || u.password().is_some()
@@ -86,7 +129,12 @@ impl Session {
         let host = target.origin.clone();
         let (media, rx) = mpsc::sync_channel(MEDIA_QUEUE);
         let (stop, cancel) = oneshot::channel();
-        let (keys, input) = queue::channel(24);
+        let (keys, actions) = queue::channel(24);
+        let (displayed, progress) = watch::channel(None);
+        let input = Input {
+            keys: actions,
+            displayed: progress,
+        };
         let (done, result) = mpsc::sync_channel(1);
         let (ready, prepared) = mpsc::sync_channel(1);
         std::thread::Builder::new()
@@ -130,10 +178,11 @@ impl Session {
         Ok(Self {
             host,
             decoder: None,
-            prepared,
+            prepared: Some(prepared),
             result,
-            _stop: stop,
+            stop: Some(stop),
             keys,
+            displayed,
         })
     }
     pub fn host(&self) -> &str {
@@ -141,31 +190,54 @@ impl Session {
     }
 
     pub fn poll(&mut self, focused: bool) -> Result<Option<Frame>> {
-        if !focused {
-            return Err("Disconnected when the Bluefin window lost focus.");
+        if self.stop.is_none() {
+            return Err(LOST);
         }
+        let next = if focused {
+            self.next_frame()
+        } else {
+            Err("Disconnected when the Bluefin window lost focus.")
+        };
+        match &next {
+            Ok(Some(_)) => {
+                self.displayed.send_replace(Some(Instant::now()));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.displayed.send_replace(None);
+                self.stop.take();
+                self.prepared.take();
+                self.decoder.take();
+            }
+        }
+        next
+    }
+    fn next_frame(&mut self) -> Result<Option<Frame>> {
         match self.result.try_recv() {
             Ok(Err(m)) => return Err(m),
             Ok(Ok(())) | Err(mpsc::TryRecvError::Disconnected) => return Err(LOST),
             _ => {}
         }
         if self.decoder.is_none() {
-            self.decoder = self.prepared.try_recv().ok();
+            self.decoder = self.prepared.as_ref().and_then(|rx| rx.try_recv().ok());
         }
         let Some(decoder) = &self.decoder else {
             return Ok(None);
         };
-        if decoder.snapshot().failed {
+        let state = decoder.snapshot();
+        if state.failed || state.eof || state.stopped {
             return Err("The desktop video could not be decoded.");
         }
         Ok(decoder.frame())
     }
     pub fn key(&self, vk: u8, modifiers: u8) {
-        let _ = self.keys.try_send(tap(vk, modifiers));
+        if interactive(*self.displayed.borrow()) {
+            let _ = self.keys.try_send(Action::new(tap(vk, modifiers)));
+        }
     }
     pub fn click(&self, x: u16, y: u16) {
-        if x < 1280 && y < 720 {
-            let _ = self.keys.try_send(click(x, y));
+        if x < 1280 && y < 720 && interactive(*self.displayed.borrow()) {
+            let _ = self.keys.try_send(Action::new(click(x, y)));
         }
     }
 }
@@ -175,7 +247,7 @@ async fn stream(
     name: String,
     password: Zeroizing<String>,
     media: mpsc::SyncSender<Vec<u8>>,
-    input: queue::Receiver<Vec<Vec<u8>>>,
+    input: Input,
     logout: &mut Option<reqwest::RequestBuilder>,
 ) -> Result<()> {
     crate::prefer_hybrid_https();
@@ -236,26 +308,38 @@ async fn receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     mut ws: tokio_tungstenite::WebSocketStream<S>,
     target: Target,
     media: mpsc::SyncSender<Vec<u8>>,
-    mut input: queue::Receiver<Vec<Vec<u8>>>,
+    mut input: Input,
 ) -> Result<()> {
-    ws.send(target.request()).await.map_err(|_| LOST)?;
+    tokio::time::timeout(WRITE_TIMEOUT, ws.send(target.request()))
+        .await
+        .map_err(|_| LOST)?
+        .map_err(|_| LOST)?;
     let mut mux = mux::Mux::default();
-    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    let mut deadline = Instant::now() + Duration::from_secs(25);
     let mut started = None;
     loop {
         let packet = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return Err(if mux.samples == 0 {
-                "Timed out waiting for the desktop."
-            } else {
-                "No desktop video. Check the host display and the Sunshine connection to the gateway."
-            }),
-            keys = input.recv() => {
+            _ = tokio::time::sleep_until(deadline) => {
+                if mux.samples == 0 {
+                    return Err("Timed out waiting for the desktop.");
+                }
+                // Only a decoded frame consumed by the viewer extends the
+                // deadline. Check the latest timestamp once per interval.
+                deadline = video_deadline(*input.displayed.borrow())?;
+                continue;
+            }
+            keys = input.keys.recv() => {
                 let Some(keys) = keys else { return Ok(()) };
-                if started.is_some() {
-                    for key in keys {
-                        ws.feed(Message::Binary(key.into())).await.map_err(|_| LOST)?;
-                    }
-                    ws.flush().await.map_err(|_| LOST)?;
+                if started.is_some()
+                    && keys.queued.elapsed() < INPUT_TIMEOUT
+                    && interactive(*input.displayed.borrow())
+                {
+                    tokio::time::timeout(WRITE_TIMEOUT, async {
+                        for key in keys.packets {
+                            ws.feed(Message::Binary(key.into())).await?;
+                        }
+                        ws.flush().await
+                    }).await.map_err(|_| LOST)?.map_err(|_| LOST)?;
                 }
                 continue;
             }
@@ -282,9 +366,7 @@ async fn receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         .as_u64()
                         .filter(|v| matches!(v, 120 | 240 | 480 | 960 | 1920 | 2880))
                         .ok_or(LOST)?;
-                    // Audio and control can continue even when the host video
-                    // path has failed. Only a usable video frame renews this.
-                    deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+                    deadline = Instant::now() + VIDEO_TIMEOUT;
                 }
             }
             Message::Binary(data) => {
@@ -292,10 +374,11 @@ async fn receive<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     return Err(LOST);
                 }
                 if let Some(packet) = mux.packet(&data)? {
-                    if data[0] == 1 {
-                        deadline = tokio::time::Instant::now() + Duration::from_secs(12);
-                    }
-                    let first = started.get_or_insert_with(tokio::time::Instant::now);
+                    let first = started.get_or_insert_with(|| {
+                        let now = Instant::now();
+                        deadline = now + VIDEO_TIMEOUT;
+                        now
+                    });
                     enqueue(&media, packet, first.elapsed() < Duration::from_secs(2)).await?;
                 }
             }
@@ -313,8 +396,11 @@ async fn enqueue(
     mut packet: Vec<u8>,
     warming: bool,
 ) -> Result<()> {
-    let start = tokio::time::Instant::now();
-    let limit = Duration::from_millis(if warming { 1200 } else { 100 });
+    let start = Instant::now();
+    // A hardware decoder can take over a second to initialize and
+    // transient scheduling stalls can exceed 100 ms. Keep the same
+    // bounded queue and stop promptly if the decoder cannot catch up.
+    let limit = Duration::from_millis(if warming { 2500 } else { 300 });
     loop {
         match media.try_send(packet) {
             Ok(()) => return Ok(()),
@@ -376,6 +462,44 @@ mod tests {
             [0, 6, 2, 14, 0, 0, 0, 0, 10, 3, 0, 0, 0, 0, 37, 0, 0, 0, 0]
         );
     }
+    #[test]
+    fn focus_loss_cancels_even_if_the_caller_keeps_the_session() {
+        let (_ready, prepared) = mpsc::sync_channel(1);
+        let (_done, result) = mpsc::sync_channel(1);
+        let (stop, mut cancel) = oneshot::channel();
+        let (keys, mut input) = queue::channel(4);
+        let (displayed, progress) = watch::channel(None);
+        let mut session = Session {
+            host: String::new(),
+            decoder: None,
+            prepared: Some(prepared),
+            result,
+            stop: Some(stop),
+            keys,
+            displayed,
+        };
+        assert_eq!(video_deadline(*progress.borrow()), Err(NO_VIDEO));
+        session.key(13, 0);
+        session
+            .displayed
+            .send_replace(Some(Instant::now() - VIDEO_TIMEOUT));
+        assert_eq!(video_deadline(*progress.borrow()), Err(NO_VIDEO));
+        session.click(10, 10);
+        assert!(input.try_recv().is_err());
+
+        let now = Instant::now();
+        session.displayed.send_replace(Some(now));
+        assert_eq!(video_deadline(*progress.borrow()), Ok(now + VIDEO_TIMEOUT));
+        session.key(13, 0);
+        assert_eq!(input.try_recv().unwrap().packets, tap(13, 0));
+        assert!(session.poll(false).is_err());
+        assert_eq!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        assert!(progress.borrow().is_none());
+        assert!(session.poll(true).is_err());
+        session.click(10, 10);
+        assert!(input.try_recv().is_err());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn websocket_negotiates_media_and_delivers_ordered_input() {
         use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
@@ -385,7 +509,12 @@ mod tests {
         let target =
             Target::parse("https://desk.example.org/stream.html?hostId=3&appId=42").unwrap();
         let (media, packets) = mpsc::sync_channel(2);
-        let (keys, input) = queue::channel(2);
+        let (keys, actions) = queue::channel(2);
+        let (displayed, progress) = watch::channel(None);
+        let input = Input {
+            keys: actions,
+            displayed: progress,
+        };
         let task = tokio::spawn(receive(client, target, media, input));
         let request = gateway.next().await.unwrap().unwrap().into_text().unwrap();
         let request: Value = serde_json::from_str(&request).unwrap();
@@ -411,7 +540,7 @@ mod tests {
             gateway.next().await.unwrap().unwrap(),
             Message::Pong(_)
         ));
-        keys.send(tap(13, 0)).await.unwrap();
+        keys.send(Action::new(tap(13, 0))).await.unwrap();
         // Wait for the receiver to consume the tap before sending video.
         drop(keys.reserve_many(2).await.unwrap());
         gateway
@@ -446,7 +575,30 @@ mod tests {
                 .starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
         );
         assert!(packets.try_recv().unwrap().ends_with(&[0xf8, 0xff, 0xfe]));
-        keys.send(click(150, 260)).await.unwrap();
+        // A queued IDR alone is insufficient. Reject input until a frame
+        // reaches the viewer, and again while it is stale.
+        for last in [None, Some(Instant::now() - Duration::from_secs(2))] {
+            displayed.send_replace(last);
+            keys.send(Action::new(tap(13, 0))).await.unwrap();
+            drop(keys.reserve_many(2).await.unwrap());
+            gateway
+                .send(Message::Ping(Default::default()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                gateway.next().await.unwrap().unwrap(),
+                Message::Pong(_)
+            ));
+        }
+        displayed.send_replace(Some(Instant::now()));
+        // Even with fresh video, a tap held behind a decoder stall is stale.
+        keys.send(Action {
+            queued: Instant::now() - INPUT_TIMEOUT,
+            packets: tap(13, 0),
+        })
+        .await
+        .unwrap();
+        keys.send(Action::new(click(150, 260))).await.unwrap();
         for expected in click(150, 260) {
             assert_eq!(
                 gateway.next().await.unwrap().unwrap().into_data().as_ref(),
@@ -544,9 +696,9 @@ mod tests {
                 shown += 1;
             }
         }
-        assert!(shown > 30, "{shown} frames");
-        assert!(decoder.snapshot().video_decoded);
-        eprintln!("{shown} live frames presented to the GPUI consumer");
+        // Retire the decoder even when the throughput assertion fails. A
+        // panic before teardown can race libmpv when the test process exits.
+        let video_decoded = decoder.snapshot().video_decoded;
         drop(tx);
         decoder.stop();
         // Join the media teardown before the test executable unloads libmpv.
@@ -558,5 +710,8 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(shown > 30, "{shown} frames");
+        assert!(video_decoded);
+        eprintln!("{shown} live frames presented to the GPUI consumer");
     }
 }

@@ -140,12 +140,14 @@ def verify(site):
     require(actual == (APP / "site/web-licenses.txt").read_text(),
             "Dependencies or notices changed. Review --inventory output.")
     credits = (site / "font-notices.txt").read_bytes()
+    standard = (APP / "site/wasm-stdlib.txt").read_bytes()
+    require(standard and standard in credits, "Missing Wasm standard library notices")
     require(actual.encode() in credits, "Missing web dependency inventory in credits")
     notices = (APP / "site/rust-notices.txt").read_bytes()
     require(notices and credits.endswith(b"\n" + notices), "Missing Rust notices in credits")
     verify_notice_inputs()
     verify_package(site, tuple(CLIENT + "/site/" + name for name in (
-        "check-release.py", "web-licenses.txt", "rust-notices.py", "rust-notices.txt")))
+        "check-release.py", "wasm-stdlib.txt", "web-licenses.txt", "rust-notices.py", "rust-notices.txt")))
 
 
 def sri(data):

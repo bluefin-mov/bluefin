@@ -81,7 +81,8 @@ pub(super) fn tracks<'a>(rows: &[&'a Tile], parent: Option<&Tile>, skip: bool) -
             song(t)
                 && (t.source == attached::SOURCE) == native
                 && (!skip || !seasonal(t))
-                && seen.insert((&t.source, &t.id))
+                && (parent.is_some_and(|p| p.category == "Playlist")
+                    || seen.insert((&t.source, &t.id)))
         })
         .collect()
 }
@@ -184,31 +185,62 @@ impl Bluefin {
             return None;
         }
         let skip = self.preferences.skip_holidays;
-        let count = tracks(rows, self.parent.as_ref(), skip).len().min(LIMIT);
-        let labels = [
-            format!("Shuffle · {count}"),
-            if skip {
-                "Holiday songs off"
-            } else {
-                "Holiday songs on"
-            }
-            .into(),
-        ];
+        let first = rows.iter().position(|item| song(item))?;
+        let target = Target::from(rows[first]);
+        let play = div()
+            .id("music-play-all")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .h(px(44.))
+            .rounded(px(14.))
+            .cursor_pointer()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_sm()
+            .bg(rgba((PERIWINKLE << 8) | 59))
+            .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 90)))
+            .child("Play")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected = first;
+                this.select_target(&target, false, cx);
+                this.changed(cx);
+            }));
         Some(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(labels.into_iter().enumerate().map(|(i, label)| {
-                    self.button(["shuffle-play", "shuffle-holidays"][i], label, ink)
-                        .when(!self.in_menu && self.shuffle.focus == Some(i), |d| {
-                            d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.shuffle_action(i, cx);
-                            this.changed(cx);
-                        }))
-                })),
+            div().flex().gap_2().child(play).children(
+                ["Shuffle", if skip { "Holidays off" } else { "Holidays on" }]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        div()
+                            .id(["shuffle-play", "shuffle-holidays"][i])
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(44.))
+                            .rounded(px(14.))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if i == 0 {
+                                rgba((PERIWINKLE << 8) | 59)
+                            } else {
+                                rgba((ink << 8) | 16)
+                            })
+                            .hover(|d| d.bg(rgba((PERIWINKLE << 8) | 90)))
+                            .when(!self.in_menu && self.shuffle.focus == Some(i), |d| {
+                                d.bg(rgb(PERIWINKLE)).text_color(rgb(NAVY))
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.shuffle_action(i, cx);
+                                this.changed(cx);
+                            }))
+                    }),
+            ),
         )
     }
 

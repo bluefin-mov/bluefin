@@ -109,6 +109,49 @@ pub struct Session {
     pub user: Uuid,
 }
 
+impl Session {
+    /// Stable partition for device-local song IDs. A Connect API origin can
+    /// serve multiple libraries. Bind to the admitted endpoint, never a token.
+    pub fn music_scope(&self) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if self.user.is_nil() || self.token.is_empty() {
+            return None;
+        }
+        let mut hash = Sha256::new()
+            .chain_update(b"bluefin-music-v1")
+            .chain_update(self.user.as_bytes());
+        if crate::mesh::is_mesh(&self.token) {
+            hash.update(b"connect");
+            hash.update(crate::mesh::music_server(self)?);
+        } else {
+            // The desktop launcher's private server binds a new ephemeral
+            // port on each start. Its local owner UUID survives that change.
+            #[cfg(not(target_arch = "wasm32"))]
+            let local = self.base.scheme() == "http"
+                && self.base.host_str() == Some("127.0.0.1")
+                && self.base.path() == "/"
+                && std::env::var("BLUEFIN_LOCAL_URL")
+                    .ok()
+                    .and_then(|s| Url::parse(&s).ok())
+                    .as_ref()
+                    == Some(&self.base);
+            #[cfg(target_arch = "wasm32")]
+            let local = false;
+            hash.update(if local {
+                "launcher"
+            } else {
+                self.base.as_str()
+            });
+        }
+        Some(
+            hash.finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
+    }
+}
+
 pub fn server(input: &str) -> Result<Url> {
     let mut base = Url::parse(input).map_err(|_| "Enter an HTTPS server URL")?;
     if base.scheme() != "https"
@@ -535,12 +578,18 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artists: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_explicit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genres: Option<Vec<String>>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct ItemUserData {
     pub is_favorite: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_played_date: Option<String>,
     pub playback_position_ticks: u64,
     pub played_percentage: Option<f32>,
     pub played: bool,

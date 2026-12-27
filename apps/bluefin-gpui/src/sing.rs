@@ -9,6 +9,7 @@ use bluefin_universal::{
 use std::time::Duration;
 use uuid::Uuid;
 
+mod album_light;
 mod audio;
 pub(crate) use audio::karaoke_song;
 mod lrclib;
@@ -36,6 +37,8 @@ enum Control {
     Prepare,
     Cancel,
     Mic,
+    MicLevel(u8),
+    MicAdjust(i8),
     Center(u8),
     Lead(Option<u8>),
     Adjust(i8),
@@ -50,8 +53,12 @@ pub(super) struct Panel {
     can_prepare: bool,
     vocals: bool,
     center: u8,
+    #[cfg(target_family = "wasm")]
+    source_offset: std::rc::Rc<std::cell::Cell<f64>>,
     #[cfg(not(target_os = "tvos"))]
     slider: slider::Slider,
+    #[cfg(not(target_os = "tvos"))]
+    microphone_slider: slider::Slider,
     monitor: audio::Monitor,
     lyrics: lyrics::Lyrics,
     sources: lyric_sources::Sources,
@@ -77,11 +84,13 @@ impl Panel {
     // Dropping every outstanding job also retires late completions.
     fn next_track(&mut self) {
         let online = self.sources.online;
+        let mic_level = self.monitor.level();
         *self = Self {
             open: self.open,
             ..Self::default()
         };
         self.sources.online = online;
+        self.monitor.set_level(mic_level);
     }
 
     fn sync(&mut self, player: &instance::Player, state: &Output, cx: &mut Context<Bluefin>) {
@@ -101,6 +110,10 @@ impl Panel {
                 Ok(sing::load(&s, item, &source).await)
             }));
         }
+        // Progressive transcoded audio has a zero-based decoder clock. Lyrics
+        // retain the original source timeline, just like the main Sing view.
+        #[cfg(target_family = "wasm")]
+        self.source_offset.set(state.offset());
         if let Some(job) = &mut self.request {
             job.notify_on_completion(cx);
             if let Some(result) = job.poll() {
@@ -200,12 +213,7 @@ impl Panel {
             ));
             actions.push((
                 Control::Sing,
-                if self.open {
-                    "Close Karaoke"
-                } else {
-                    "Karaoke"
-                }
-                .to_owned(),
+                if self.open { "Close Sing" } else { "Sing" }.to_owned(),
             ));
         }
         if !self.open || state.status.finished {
@@ -230,7 +238,7 @@ impl Panel {
         if self.vocals || state.mix().is_some() {
             let level = state.mix().unwrap_or(100);
             for &n in if slider {
-                &[0, 50][..]
+                &[0][..]
             } else {
                 &[0, 25, 50, 75, 100][..]
             } {
@@ -254,7 +262,7 @@ impl Panel {
             actions.push((Control::Lead(None), "Original".into()));
         } else if state.center && !state.failed_center {
             for &level in if slider {
-                &[0, 50, 100][..]
+                &[0][..]
             } else {
                 &[0, 25, 50, 75, 100][..]
             } {
@@ -263,7 +271,11 @@ impl Panel {
                     if level == 0 {
                         "Original".into()
                     } else {
-                        format!("{level}%")
+                        if level == 100 {
+                            "Minimum".to_owned()
+                        } else {
+                            format!("{}%", 100 - level)
+                        }
                     },
                 ));
             }
@@ -273,6 +285,14 @@ impl Panel {
             && !state.status.busy
         {
             actions.push((Control::Mic, label.into()));
+        }
+        if !slider && self.monitor.active() {
+            if self.monitor.level() > 0 {
+                actions.push((Control::MicAdjust(-5), "Mic −5".into()));
+            }
+            if self.monitor.level() < 100 {
+                actions.push((Control::MicAdjust(5), "Mic +5".into()));
+            }
         }
         actions
     }
@@ -289,6 +309,9 @@ impl Panel {
         }
         if state.status.message.starts_with("This mix is unavailable") {
             return state.status.message.clone();
+        }
+        if self.monitor.pending() {
+            return "Starting microphone… Allow access when asked, or cancel.".into();
         }
         if self.monitor.failed() {
             return "Microphone unavailable. Check permissions and the input device.".into();
@@ -314,15 +337,16 @@ impl Panel {
         }
         if state.center {
             return if slider {
-                "Center reduction can also soften instruments.".into()
+                "Stereo reduction also softens centered instruments and retains some vocals. Separate vocal tracks give finer control.".into()
             } else {
                 "Reduce center · Also softens centered instruments".into()
             };
         }
         if self.lyrics.timed() {
-            return "Select a line to seek.".into();
+            return "Select a line to seek. Vocal adjustment is unavailable for this source."
+                .into();
         }
-        String::new()
+        "Vocal adjustment is unavailable for this source.".into()
     }
 }
 
@@ -338,11 +362,14 @@ impl Bluefin {
         panel.notice.clear();
         panel.focus = panel.focus.filter(|&focused| focused == command);
         let command = match (command, state.mix()) {
+            (Control::MicAdjust(delta), _) => {
+                Control::MicLevel(panel.monitor.level().saturating_add_signed(delta).min(100))
+            }
             (Control::Adjust(delta), level) if panel.vocals || level.is_some() => Control::Lead(
                 Some(level.unwrap_or(100).saturating_add_signed(delta).min(100)),
             ),
             (Control::Adjust(delta), None) if state.center => {
-                Control::Center(panel.center.saturating_add_signed(delta).min(100))
+                Control::Center(panel.center.saturating_add_signed(-delta).min(100))
             }
             _ => command,
         };
@@ -398,6 +425,9 @@ impl Bluefin {
             }
             Control::Mic if !state.status.paused && !state.status.busy => {
                 panel.monitor.toggle(player)
+            }
+            Control::MicLevel(level) if level <= 100 && panel.monitor.active() => {
+                panel.monitor.set_level(level);
             }
             Control::Center(n) if state.center && state.mix().is_none() && n <= 100 => {
                 if player.reduce_for(&state, n) {
@@ -477,10 +507,20 @@ impl Bluefin {
     ) -> Option<gpui::Div> {
         let state = self.music_output()?;
         self.prepare_music(&state, cx);
+        let animate =
+            w.is_window_active() && !state.status.paused && !state.status.busy && !state.ended();
+        self.music.light.update(
+            self.music.credits.cover.as_ref(),
+            animate,
+            motion::reduced(cx),
+        );
         let area = crate::visible_area(w).size;
         let compact = area.width < px(650.);
         let short = area.height < px(480.);
         let status = &state.status;
+        if self.sing.open && animate && !motion::reduced(cx) {
+            w.request_animation_frame();
+        }
         if !self.sing.open || state.ended() {
             if self.sing.open {
                 self.sing = Default::default();
@@ -536,7 +576,14 @@ impl Bluefin {
         panel
             .monitor
             .pulse(w.is_window_active() && !status.paused && !status.busy);
-        if !status.paused && (panel.lyrics.timed() || panel.monitor.active()) {
+        #[cfg(not(target_os = "tvos"))]
+        if !panel.monitor.active() {
+            panel.microphone_slider.preview = None;
+        }
+        if w.is_window_active()
+            && !status.paused
+            && (panel.lyrics.timed() || panel.monitor.active() || panel.monitor.pending())
+        {
             w.request_animation_frame();
         }
         let slider = !cfg!(target_os = "tvos") && !self.television && !short;
@@ -587,6 +634,9 @@ impl Bluefin {
             };
             let button = div()
                 .id(("sing-control", i))
+                .role(gpui::Role::Button)
+                .aria_label(label.clone())
+                .aria_selected(selected)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -601,7 +651,9 @@ impl Bluefin {
                 .border_color(rgba(0))
                 .map(material::player_button)
                 .when(selected, |d| d.bg(material::player_selected()))
-                .when(panel.focus == Some(command), |d| d.bg(material::player_focus()))
+                .when(panel.focus == Some(command), |d| {
+                    d.bg(material::player_focus())
+                })
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.sing_command(command, cx)));
             if i < 2 {
@@ -671,11 +723,8 @@ impl Bluefin {
             .rounded_xl()
             .p_2()
             .gap_2()
-            .bg(linear_gradient(
-                154.,
-                linear_color_stop(rgb(0x393f5d), 0.),
-                linear_color_stop(rgb(0x0c192b), 0.94),
-            ))
+            .overflow_hidden()
+            .child(self.music.light.background())
             .child(header)
             .child(body);
         if status.finished
@@ -703,6 +752,14 @@ impl Bluefin {
                 } else if state.center && !state.failed_center {
                     view = view.child(panel.slider.view(panel.center, false, cx));
                 }
+            }
+            #[cfg(not(target_os = "tvos"))]
+            if slider && panel.monitor.active() {
+                view = view.child(
+                    panel
+                        .microphone_slider
+                        .microphone(panel.monitor.level(), cx),
+                );
             }
             view = view.child(controls);
             if !short
@@ -738,6 +795,17 @@ mod acceptance;
 pub(super) struct Screen {
     lines: std::rc::Rc<Vec<bluefin_universal::sing::Line>>,
     times: Vec<(f64, usize)>,
+    offset: std::rc::Rc<std::cell::Cell<f64>>,
+    words: std::cell::RefCell<Vec<PaintWord>>,
+    word_row: std::cell::Cell<Option<usize>>,
+    ready: std::cell::Cell<bool>,
+}
+#[cfg(target_family = "wasm")]
+struct PaintWord {
+    start: f64,
+    end: f64,
+    element: web_sys::Element,
+    paint: u16,
 }
 #[cfg(target_family = "wasm")]
 impl Panel {
@@ -745,40 +813,189 @@ impl Panel {
         self.open && self.lyrics.timed()
     }
     pub(super) fn screen(&self) -> Option<Screen> {
-        self.has_screen().then(|| self.lyrics.screen())
+        self.has_screen()
+            .then(|| self.lyrics.screen(self.source_offset.clone()))
+    }
+}
+// Paint only the interval supplied by the lyric source, including backward seeks.
+#[cfg(any(test, target_family = "wasm"))]
+fn cue_paint(start: f64, end: f64, position: f64) -> u16 {
+    if !position.is_finite()
+        || !start.is_finite()
+        || !end.is_finite()
+        || end <= start
+        || position < start
+    {
+        0
+    } else if position >= end {
+        102
+    } else {
+        1 + (((position - start) / (end - start) * 100.) as u16).min(100)
     }
 }
 #[cfg(target_family = "wasm")]
 impl Screen {
     pub(super) fn update(&self, root: &web_sys::HtmlElement, position: f64) {
+        let position = position + self.offset.get();
         let count = self.times.partition_point(|(t, _)| *t <= position);
         let row = count.to_string();
-        if root.get_attribute("data-row").as_deref() == Some(&row) {
-            return;
-        }
-        let _ = root.set_attribute("data-row", &row);
         let index = count.checked_sub(1).map(|i| self.times[i].1);
-        for (tag, line) in [
-            ("span:first-child", index.and_then(|i| i.checked_sub(1))),
-            ("strong", index),
-            ("span:last-child", Some(index.map_or(0, |i| i + 1))),
-        ] {
-            if let Ok(Some(el)) = root.query_selector(&format!(".lyric-screen {tag}")) {
-                let text = line
-                    .and_then(|i| self.lines.get(i))
-                    .map_or("", |line| line.text.as_str());
-                if el.text_content().as_deref() != Some(text) {
-                    el.set_text_content(Some(text));
-                    let _ = el.set_attribute(
-                        "data-length",
-                        match text.chars().count() {
-                            0..=40 => "short",
-                            41..=74 => "medium",
-                            _ => "long",
-                        },
-                    );
+        let changed = !self.ready.get()
+            || self.word_row.get() != index
+            || root.get_attribute("data-row").as_deref() != Some(&row);
+        if changed {
+            let _ = root.set_attribute("data-row", &row);
+            for (tag, line) in [
+                ("span:first-child", index.and_then(|i| i.checked_sub(1))),
+                ("strong", index),
+                ("span:last-child", Some(index.map_or(0, |i| i + 1))),
+            ] {
+                if let Ok(Some(el)) = root.query_selector(&format!(".lyric-screen {tag}")) {
+                    let text = line
+                        .and_then(|i| self.lines.get(i))
+                        .map_or("", |line| line.text.as_str());
+                    if el.text_content().as_deref() != Some(text) {
+                        el.set_text_content(Some(text));
+                        let _ = el.set_attribute(
+                            "data-length",
+                            match text.chars().count() {
+                                0..=40 => "short",
+                                41..=74 => "medium",
+                                _ => "long",
+                            },
+                        );
+                    }
+                }
+            }
+            self.word_row.set(index);
+            self.ready.set(true);
+            self.words.borrow_mut().clear();
+            if let Some(document) = root.owner_document() {
+                for (selector, part) in [
+                    ("span:first-child", index.and_then(|i| i.checked_sub(1))),
+                    ("strong", index),
+                    ("span:last-child", Some(index.map_or(0, |i| i + 1))),
+                ] {
+                    let Some(line) = part.and_then(|i| self.lines.get(i)) else {
+                        continue;
+                    };
+                    if line.cues.is_empty() {
+                        continue;
+                    }
+                    let mut cursor = 0;
+                    let valid = line.cues.iter().all(|&(start, end, from, to)| {
+                        let good = start.is_finite()
+                            && end.is_finite()
+                            && end > start
+                            && from >= cursor
+                            && from < to
+                            && line.text.get(cursor..from).is_some()
+                            && line.text.get(from..to).is_some();
+                        cursor = to;
+                        good
+                    });
+                    if !valid {
+                        continue;
+                    }
+                    let Ok(Some(element)) =
+                        root.query_selector(&format!(".lyric-screen {selector}"))
+                    else {
+                        continue;
+                    };
+                    element.set_text_content(None);
+                    cursor = 0;
+                    for &(start, end, from, to) in &line.cues {
+                        if cursor < from {
+                            if let Ok(gap) = document.create_element("b") {
+                                gap.set_text_content(line.text.get(cursor..from));
+                                let _ =
+                                    gap.set_attribute("style", "font:inherit;white-space:pre-wrap");
+                                let _ = element.append_child(&gap);
+                            }
+                        }
+                        if let Ok(word) = document.create_element("b") {
+                            word.set_text_content(line.text.get(from..to));
+                            let _ = element.append_child(&word);
+                            self.words.borrow_mut().push(PaintWord {
+                                start,
+                                end,
+                                element: word,
+                                paint: u16::MAX,
+                            });
+                        }
+                        cursor = to;
+                    }
+                    if cursor < line.text.len() {
+                        if let Ok(tail) = document.create_element("b") {
+                            tail.set_text_content(line.text.get(cursor..));
+                            let _ =
+                                tail.set_attribute("style", "font:inherit;white-space:pre-wrap");
+                            let _ = element.append_child(&tail);
+                        }
+                    }
                 }
             }
         }
+        // Keep browser-shaped words intact. The only moving boundary comes
+        // from supplied cue intervals. Untimed lyrics retain plain text.
+        for word in self.words.borrow_mut().iter_mut() {
+            let paint = cue_paint(word.start, word.end, position);
+            if word.paint == paint {
+                continue;
+            }
+            word.paint = paint;
+            let base = "font:inherit;white-space:pre-wrap;text-shadow:none;";
+            let style = match paint {
+                0 => format!("{base}color:#bbc3d4"),
+                102 => format!("{base}color:white"),
+                n => format!(
+                    "{base}color:transparent;background:linear-gradient(90deg,#{:06x} {}%,#bbc3d4 {}%);background-clip:text;-webkit-background-clip:text",
+                    PERIWINKLE,
+                    n - 1,
+                    n - 1
+                ),
+            };
+            let _ = word.element.set_attribute("style", &style);
+        }
+    }
+}
+
+#[cfg(test)]
+mod experience_tests {
+    use super::*;
+    #[test]
+    fn room_words_follow_actual_cues_and_rewind() {
+        for (position, expected) in [(3., 102), (2.5, 51), (2., 1), (1., 0)] {
+            assert_eq!(cue_paint(2., 3., position), expected);
+        }
+        assert_eq!(cue_paint(2., 3., f64::NAN), 0);
+        assert_eq!(cue_paint(3., 2., 2.5), 0);
+        assert_eq!(cue_paint(2., f64::INFINITY, 2.5), 0);
+    }
+    #[test]
+    fn vocal_slider_has_clear_endpoints_without_duplicate_presets() {
+        let mut panel = Panel::default();
+        panel.open = true;
+        panel.vocals = true;
+        let mut output = Output::default();
+        output.status.duration = 180.;
+        let actions = panel.controls(&output, true);
+        let lead: Vec<_> = actions
+            .iter()
+            .filter_map(|(c, _)| {
+                if let Control::Lead(v) = c {
+                    Some(*v)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(lead, vec![Some(0), None]);
+        assert!(!actions.iter().any(|(c, _)| matches!(c, Control::Center(_))));
+        panel.vocals = false;
+        output.center = true;
+        assert!(panel.detail(&output, true).contains("centered instruments"));
+        output.center = false;
+        assert!(panel.detail(&output, true).contains("unavailable"));
     }
 }

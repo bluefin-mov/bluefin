@@ -158,6 +158,7 @@ pub struct Library {
     view: Option<(Shelf, String, Option<String>, Option<i64>)>,
     loading: Option<instance::Job<Value>>,
     playing: Option<instance::Job<Value>>,
+    song_change: Option<(String, String, bool, instance::Job<Value>)>,
     play_keys: Vec<String>,
     tuning_channel: bool,
     next: Option<usize>,
@@ -167,7 +168,8 @@ pub struct Library {
 pub(super) fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
     let field = |name: &str| row[name].as_str().unwrap_or_default().to_owned();
     let id = uuid::Uuid::parse_str(row["key"].as_str()?)
-        .ok()?
+        .ok()
+        .filter(|id| !id.is_nil())?
         .to_string();
     let kind = field("kind");
     let (shelf, action) = match kind.as_str() {
@@ -203,6 +205,29 @@ pub(super) fn decode(row: &Value, parent: &Option<String>) -> Option<Tile> {
             if kind == "Audio" {
                 if field("download") == "audio" {
                     plan["audioDownload"] = json!(true);
+                }
+                if let Some(flag) = row["favorite"]
+                    .as_bool()
+                    .or_else(|| field("favorite").parse().ok())
+                {
+                    plan["favorite"] = flag.into();
+                }
+                if let Ok(at) = chrono::DateTime::parse_from_rfc3339(&field("playedAt")) {
+                    plan["playedAt"] = at.timestamp_millis().into();
+                }
+                let music_id = field("musicId");
+                if row["source"] == "personalLibrary"
+                    && music_id.len() == 64
+                    && music_id.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    plan["musicId"] = music_id.into();
+                    plan["source"] = "personalLibrary".into();
+                    let apple = field("appleMusicId");
+                    if apple.bytes().all(|c| c.is_ascii_digit())
+                        && apple.parse::<u64>().is_ok_and(|id| id > 0)
+                    {
+                        plan["appleMusicId"] = apple.into();
+                    }
                 }
                 plan["album"] = json!(field("album"));
                 plan["genres"] = json!(field("genres").split('|').collect::<Vec<_>>());
@@ -243,6 +268,56 @@ impl Library {
             *t = updated;
             true
         });
+    }
+
+    pub(super) fn toggle_song_favorite(&mut self, tile: &Tile) -> Result<bool, ()> {
+        if !available() || !self.connected || self.song_change.is_some() || tile.source != SOURCE {
+            return Err(());
+        }
+        let row = self
+            .rows
+            .iter()
+            .find(|r| r.id == tile.id && r.plan == tile.plan && super::shuffle::song(r))
+            .ok_or(())?;
+        let music_id = row.plan["musicId"].as_str().ok_or(())?.to_owned();
+        let value = !row.plan["favorite"].as_bool().ok_or(())?;
+        let input = json!({"op":"favorite", "key":row.id, "value":value});
+        self.error.clear();
+        self.song_change = Some((
+            row.id.clone(),
+            music_id,
+            value,
+            instance::run(request(input)),
+        ));
+        Ok(value)
+    }
+
+    fn finish_song_change(
+        &mut self,
+        key: &str,
+        music_id: &str,
+        value: bool,
+        reply: Result<Value, String>,
+    ) {
+        // A host handle belongs to one presentation. Repeated playlist
+        // occurrences have distinct handles but one scoped recording ID.
+        if !self.connected
+            || !self
+                .rows
+                .iter()
+                .any(|r| r.id == key && r.plan["musicId"] == music_id)
+        {
+            return;
+        }
+        if !reply.is_ok_and(|r| r["favorite"] == value) {
+            self.error = "Could not confirm the favorite change.".into();
+            return;
+        }
+        for row in &mut self.rows {
+            if row.plan["musicId"] == music_id {
+                row.plan["favorite"] = value.into();
+            }
+        }
     }
 
     pub fn has_more(&self) -> bool {
@@ -334,6 +409,7 @@ impl Library {
     }
     pub fn retry(&mut self) {
         self.play_keys.clear();
+        self.song_change = None;
         self.loading = None;
         self.view = None;
         self.rows.clear();
@@ -433,15 +509,19 @@ impl Library {
                 self.connected = page["connected"] == true;
                 if !self.connected {
                     self.play_keys.clear();
+                    self.song_change = None;
                     self.rows.clear();
                 } else {
                     if self.settling {
                         self.reconcile_home(items);
                     }
                     let mut known: HashSet<_> = self.rows.iter().map(|t| t.id.clone()).collect();
+                    let playlist = parent.is_some_and(|p| p.category == "Playlist");
                     let parent = self.view.as_ref().and_then(|v| v.2.clone());
+                    let music = shelf == Shelf::Music && parent.is_none();
                     for item in items {
-                        if item["favorite"] == "true"
+                        if item["kind"] == "TvChannel"
+                            && item["favorite"] == "true"
                             && let Some(key) = item["key"].as_str()
                         {
                             self.favorites.insert(key.to_owned());
@@ -454,8 +534,25 @@ impl Library {
                         items
                             .iter()
                             .take(if shelf == Shelf::Sports { 400 } else { 160 })
-                            .filter_map(|r| decode(r, &parent))
-                            .filter(|t| known.insert(t.id.clone())),
+                            .filter_map(|r| {
+                                let mut t = decode(r, &parent)?;
+                                if music
+                                    && t.category == "Audio"
+                                    && t.plan["playedAt"].is_null()
+                                    && query.starts_with("music:Recently played|")
+                                {
+                                    // Older hosts return an already filtered IsPlayed page.
+                                    t.plan["playedAt"] = 0.into();
+                                }
+                                Some(t)
+                            })
+                            .filter(|t| {
+                                if playlist {
+                                    t.category == "Audio"
+                                } else {
+                                    known.insert(t.id.clone())
+                                }
+                            }),
                     );
                     self.next = page["next"]
                         .as_u64()
@@ -469,6 +566,14 @@ impl Library {
                 self.error = "Refresh failed.".into();
             }
         }
+        if let Some((_, _, _, job)) = &mut self.song_change {
+            job.notify_on_completion(cx);
+            if let Some(reply) = job.poll()
+                && let Some((key, music_id, value, _)) = self.song_change.take()
+            {
+                self.finish_song_change(&key, &music_id, value, reply);
+            }
+        }
         for job in [&mut self.loading, &mut self.playing].into_iter().flatten() {
             job.notify_on_completion(cx);
         }
@@ -478,6 +583,42 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn music_favorite_requires_current_host_confirmation_and_updates_repeated_occurrences() {
+        let music_id = "a".repeat(64);
+        let song = |music_id: &str| {
+            decode(
+                &json!({
+                    "key":uuid::Uuid::new_v4(), "kind":"Audio", "source":"personalLibrary",
+                    "musicId":music_id, "favorite":"false", "appleMusicId":"12345",
+                    "playedAt":"2026-04-12T11:20:30Z"
+                }),
+                &None,
+            )
+            .unwrap()
+        };
+        let mut page = Library::default();
+        page.connected = true;
+        page.rows = vec![song(&music_id), song(&music_id), song(&"b".repeat(64))];
+        let key = page.rows[0].id.clone();
+        assert_eq!(page.rows[0].plan["appleMusicId"], "12345");
+        assert!(page.rows[0].plan["playedAt"].as_i64().is_some());
+        page.finish_song_change(&key, &music_id, true, Ok(json!({"favorite":false})));
+        assert!(page.rows.iter().all(|r| r.plan["favorite"] == false));
+        page.finish_song_change(&key, &music_id, true, Ok(json!({"favorite":true})));
+        assert!(
+            page.rows[..2]
+                .iter()
+                .all(|t| crate::progress::is_favorite(t))
+        );
+        assert!(!crate::progress::is_favorite(&page.rows[2]));
+        page.rows[0].plan["musicId"] = "c".repeat(64).into();
+        page.finish_song_change(&key, &music_id, false, Ok(json!({"favorite":false})));
+        assert!(crate::progress::is_favorite(&page.rows[1]));
+        page.connected = false;
+        assert!(page.toggle_song_favorite(&page.rows[1].clone()).is_err());
+    }
+
     #[test]
     fn retry_drops_revoked_playback_and_background_refresh_never_replays() {
         let mut page = Library::default();

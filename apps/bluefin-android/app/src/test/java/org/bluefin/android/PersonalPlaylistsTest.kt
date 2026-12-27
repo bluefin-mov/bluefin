@@ -15,6 +15,12 @@ class PersonalPlaylistsTest {
         result.put(result.getJSONObject(0))
         assertNull(matchMusicSong(track, result))
     }
+    @Test fun providerTablesShareReviewableMetadataAndSkipIncompleteRows() {
+        val apple=parseMusicExport("Name\tArtist\tLocation\nA\tB\thttps://provider.invalid/file\nIncomplete").single().songs.single()
+        assertEquals("A",apple.name);assertEquals("",apple.id)
+        val generic=parseMusicExport("Song Title,Artist(s)\nC,D").single().songs.single()
+        assertEquals("C",generic.name);assertEquals(listOf("D"),generic.artists)
+    }
     @Test fun tablesKeepFields() {
         assertEquals("A, B", parseMusicExport("Title,Artist\n\"A, B\",C").single().songs.single().name)
         assertEquals(listOf("C"), parseMusicExport("Name\tArtist\tLocation\rA\tC\tignore").single().songs.single().artists)

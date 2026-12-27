@@ -13,6 +13,7 @@ pub(super) struct Slider {
 pub(super) enum Purpose {
     Lead,
     Center,
+    Microphone,
     Seek,
     Recording,
 }
@@ -21,6 +22,7 @@ impl Purpose {
     fn slider(self, ui: &mut Bluefin) -> &mut Slider {
         match self {
             Self::Seek | Self::Recording => &mut ui.music.seek,
+            Self::Microphone => &mut ui.sing.microphone_slider,
             _ => &mut ui.sing.slider,
         }
     }
@@ -34,7 +36,8 @@ impl Purpose {
             let level = (fraction * 100.).round() as u8;
             match self {
                 Self::Lead => ui.sing_command(Control::Lead(Some(level)), cx),
-                Self::Center => ui.sing_command(Control::Center(level), cx),
+                Self::Center => ui.sing_command(Control::Center(100 - level), cx),
+                Self::Microphone => ui.sing_command(Control::MicLevel(level), cx),
                 Self::Recording => ui.recording_seek(|_, duration| duration * f64::from(fraction)),
                 Self::Seek => ui.music_seek(|out| out.status.duration * f64::from(fraction)),
             }
@@ -52,23 +55,47 @@ impl Slider {
         Some(((x - track.origin.x) / track.size.width).clamp(0., 1.))
     }
 
-    pub(super) fn view(&self, level: u8, lead: bool, cx: &Context<Bluefin>) -> gpui::Div {
-        let level = self.preview.unwrap_or(f32::from(level) / 100.);
-        let purpose = if lead { Purpose::Lead } else { Purpose::Center };
+    pub(super) fn microphone(&self, level: u8, cx: &Context<Bluefin>) -> gpui::Div {
+        let fraction = self.preview.unwrap_or(f32::from(level) / 100.);
         div()
             .flex()
             .items_center()
             .gap_2()
             .px_2()
             .text_sm()
-            .child(if lead { "Lead vocal" } else { "Reduce center" })
-            .child(self.bar(level, purpose, cx))
+            .child("Microphone")
+            .child(self.bar(fraction, Purpose::Microphone, cx))
             .child(
                 div()
                     .w(px(44.))
                     .text_right()
-                    .child(format!("{:.0}%", level * 100.)),
+                    .child(format!("{:.0}%", fraction * 100.)),
             )
+    }
+
+    pub(super) fn view(&self, level: u8, lead: bool, cx: &Context<Bluefin>) -> gpui::Div {
+        let level = self
+            .preview
+            .unwrap_or(f32::from(if lead { level } else { 100 - level }) / 100.);
+        let purpose = if lead { Purpose::Lead } else { Purpose::Center };
+        let shown = if !lead && level <= 0. {
+            "Minimum".to_owned()
+        } else {
+            format!("{:.0}%", level * 100.)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .text_sm()
+            .child(if lead {
+                "Lead vocals"
+            } else {
+                "Vocals · stereo reduction"
+            })
+            .child(self.bar(level, purpose, cx))
+            .child(div().w(px(56.)).text_right().child(shown))
     }
 
     pub(super) fn bar(&self, level: f32, purpose: Purpose, cx: &Context<Bluefin>) -> gpui::Div {
@@ -141,7 +168,13 @@ impl Slider {
                     .h(px(6.))
                     .rounded_full()
                     .bg(rgba(material::PLAYER_TRACK))
-                    .child(div().h_full().w(fraction).rounded_full().bg(rgb(PERIWINKLE)))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(fraction)
+                            .rounded_full()
+                            .bg(rgb(PERIWINKLE)),
+                    )
                     .child(
                         div()
                             .absolute()

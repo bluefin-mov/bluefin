@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -34,11 +35,18 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -58,6 +66,11 @@ import androidx.compose.ui.unit.dp
     val context = LocalContext.current
     val address = remember(account?.server) { account?.server?.let(::musicServicesAddress) }
     var show by remember(account) { mutableStateOf(false) }
+    var assistant by remember(account) { mutableStateOf(false) }
+    if(assistant && account!=null) androidx.compose.ui.window.Dialog(
+        onDismissRequest={assistant=false},properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)) {
+        androidx.compose.material3.Surface(Modifier.fillMaxSize()) { NativeMusicAssistantScreen(BluefinRuntime.core(context)) { assistant=false } }
+    }
     var failure by remember(account) { mutableStateOf<String?>(null) }
     MusicAction("Music services", account != null) { show = true }
     if (show) AlertDialog(
@@ -65,8 +78,9 @@ import androidx.compose.ui.unit.dp
         title = { Text("Music services") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Your self-hosted server may offer additional music services. Sign in separately in that browser.")
-                Text("This opens a web page. It does not connect those accounts to Android playback.")
+                Button(enabled=account!=null,onClick={show=false;assistant=true}) { Text("Music Assistant") }
+                Text("Music Assistant opens inside Bluefin with native, account-bound library, player and playlist controls.")
+                Text("Other services can open your self-hosted server in a separate browser. That browser sign-in does not connect those accounts to Android playback.")
                 if (television) Text("If this TV has no browser, open this address on your phone or computer.")
                 if (address == null) Text("Music services needs an HTTPS bluefin server address.")
                 else SelectionContainer { Text(address, style = MaterialTheme.typography.bodySmall) }
@@ -89,6 +103,8 @@ import androidx.compose.ui.unit.dp
 @Composable internal fun UnifiedMusicScreen(model: LibraryModel, television: Boolean, open: (LibraryItem) -> Unit) {
     val account = model.core.account ?: return
     val library = remember(model, account) { model.localMusicLibrary() }
+    var personal by remember(account) { mutableStateOf<CarMusicCollection?>(null) }
+    personal?.let { kind -> PersonalMusicCollection(model,account,kind,open) { personal=null } }
     DisposableEffect(library) {
         library.resume()
         onDispose { library.pause() }
@@ -98,6 +114,10 @@ import androidx.compose.ui.unit.dp
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Your music", style = MaterialTheme.typography.headlineMedium)
                 Text("Your server library, organized on this device.", style = MaterialTheme.typography.bodyMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MusicAction("Recently played") { personal=CarMusicCollection.RECENT }
+                    MusicAction("Favorites") { personal=CarMusicCollection.FAVORITES }
+                }
                 PersonalPlaylists(model, account)
                 MusicServicesHandoff(account, television)
                 OutlinedTextField(
@@ -177,4 +197,73 @@ import androidx.compose.ui.unit.dp
         }
         item { Spacer(Modifier.height(if (television) 24.dp else 12.dp)) }
     }
+}
+
+@Composable private fun PersonalMusicCollection(model: LibraryModel, owner: Account, kind: CarMusicCollection,
+    open: (LibraryItem) -> Unit, dismiss: () -> Unit) {
+    var start by remember(owner,kind) { mutableStateOf(0) }
+    var rows by remember(owner,kind) { mutableStateOf(emptyList<LibraryItem>()) }
+    var total by remember(owner,kind) { mutableStateOf(0) }
+    var artistNames by remember(owner,kind) { mutableStateOf(emptyMap<String,String>()) }
+    var favoriteIds by remember(owner,kind) { mutableStateOf(emptySet<String>()) }
+    var busy by remember(owner,kind) { mutableStateOf(false) }
+    var revision by remember(owner,kind) { mutableStateOf(0) }
+    var error by remember(owner,kind) { mutableStateOf<String?>(null) }
+    val scope=rememberCoroutineScope()
+    val context=LocalContext.current
+    LaunchedEffect(owner,kind,start,revision) {
+        busy=true;error=null;rows=emptyList()
+        try {
+            val request=checkNotNull(carMusicQuery(CarMusicFolder.Page(kind,offset=start),0,50))
+            val result=model.core.callOwned(owner,"musicItems",request)
+            if(model.core.account==owner) {
+                rows=result.items().filter{it.audio && it.id.isNotBlank()}.distinctBy{it.id}.take(50)
+                total=result.optInt("TotalRecordCount",rows.size).coerceAtLeast(0)
+                val records=result.optJSONArray("Items")
+                artistNames=(0 until minOf(records?.length()?:0,50)).associate { i->
+                    val row=records!!.getJSONObject(i);val artists=row.optJSONArray("Artists")
+                    row.optString("Id") to (0 until minOf(artists?.length()?:0,16)).mapNotNull{artists?.opt(it) as? String}.joinToString(", ").take(512)
+                }
+                favoriteIds=(0 until (records?.length()?:0)).mapNotNull{ i->records?.optJSONObject(i)?.takeIf{it.optJSONObject("UserData")?.optBoolean("IsFavorite")==true}?.optString("Id")}.toSet()
+            }
+        } catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
+        catch(_:Exception){error="Music could not be loaded. Check your library connection."}
+        finally{busy=false}
+    }
+    AlertDialog(onDismissRequest=dismiss,title={Text(if(kind==CarMusicCollection.FAVORITES)"Favorites" else "Recently played")},
+        text={ Column(Modifier.heightIn(max=400.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            if(busy)LinearProgressIndicator(Modifier.fillMaxWidth())
+            error?.let{Text(it,color=MaterialTheme.colorScheme.error)}
+            if(rows.isEmpty()&&!busy&&error==null)Text(if(kind==CarMusicCollection.FAVORITES)"No favorite songs yet." else "No recently played songs.")
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                MusicAction("Play",rows.isNotEmpty()&&!busy) {
+                    if(model.core.account==owner)runCatching{MusicService.start(context,rows,false,model.irohConfig())}.onFailure{error="Music could not start. Check your library connection."}
+                }
+                MusicAction("Shuffle",rows.isNotEmpty()&&!busy) {
+                    if(model.core.account==owner)runCatching{MusicService.start(context,rows.shuffled(),false,model.irohConfig())}.onFailure{error="Music could not start. Check your library connection."}
+                }
+            }
+            LazyColumn(Modifier.weight(1f,fill=false)) { items(rows,key={it.id}) { song-> Row(verticalAlignment=Alignment.CenterVertically) {
+                TextButton(modifier=Modifier.weight(1f),onClick={if(model.core.account==owner)open(song)}) { Column {
+                    Text(song.name,style=MaterialTheme.typography.bodyMedium)
+                    artistNames[song.id]?.takeIf{it.isNotBlank()}?.let{Text(it,style=MaterialTheme.typography.bodySmall,maxLines=1)}
+                } }
+                androidx.compose.material3.IconButton(modifier=Modifier.semantics{contentDescription=if(song.id in favoriteIds)"Remove ${song.name} from Favorites" else "Add ${song.name} to Favorites"},enabled=!busy,onClick={ scope.launch {
+                    busy=true
+                    try {
+                        val desired=song.id !in favoriteIds
+                        model.core.callOwned(owner,"favorite",JSONObject().put("itemId",song.id).put("favorite",desired))
+                        favoriteIds=if(desired)favoriteIds+song.id else favoriteIds-song.id
+                        if(kind==CarMusicCollection.FAVORITES)revision++
+                    }
+                    catch(cancel:kotlinx.coroutines.CancellationException){throw cancel}
+                    catch(_:Exception){error="Favorite update could not be confirmed. Refresh and try again."}
+                    finally{busy=false}
+                } }) {Text(if(song.id in favoriteIds)"♥" else "♡",color=if(song.id in favoriteIds)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)}
+            } } }
+            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                if(start>0)MusicAction("Previous",!busy){start=maxOf(0,start-50)}
+                if(start+50<total)MusicAction("Next",!busy){start+=50}
+            }
+        }},confirmButton={TextButton(onClick=dismiss){Text("Done")}})
 }

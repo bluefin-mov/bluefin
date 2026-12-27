@@ -62,6 +62,7 @@ GATE_SCRIPTS = gates/lib.sh gates/isolation.sh gates/run gates/verify/run.sh gat
 GATE_TESTS = gates/tests gates/verify/tests gates/adoption/tests gates/parity/tests gates/roundtrip/tests
 
 test-gates-offline:
+	python3 -B gates/music/test_verify.py
 	shellcheck -x $(GATE_SCRIPTS)
 	shellcheck -x -s bash $(wildcard $(addsuffix /*.bats,$(GATE_TESTS)))
 	bats $(GATE_TESTS)

@@ -51,10 +51,14 @@ fn follow_times(lines: &[Line]) -> Vec<(f64, usize)> {
 
 impl Lyrics {
     #[cfg(target_family = "wasm")]
-    pub(super) fn screen(&self) -> super::Screen {
+    pub(super) fn screen(&self, offset: Rc<std::cell::Cell<f64>>) -> super::Screen {
         super::Screen {
             lines: self.lines.clone(),
             times: self.times.clone(),
+            offset,
+            words: Default::default(),
+            word_row: Default::default(),
+            ready: Default::default(),
         }
     }
     pub fn replace(&mut self, lines: Vec<Line>, cx: &mut Context<Bluefin>) {

@@ -528,6 +528,7 @@ dependencies = [
  "js-sys",
  "libc",
  "libloading",
+ "memchr",
  "mesh-connect",
  "n0-future",
  "raw-window-handle",

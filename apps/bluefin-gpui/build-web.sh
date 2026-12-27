@@ -109,6 +109,10 @@ PYTHON
     node site/package.mjs "$stage"
 fi
 if [[ ${2:-} != --static-site ]]; then
+    for notice in wasm-stdlib.txt web-licenses.txt rust-notices.txt; do
+        printf '\n' >> "$stage/font-notices.txt"
+        cat "site/$notice" >> "$stage/font-notices.txt"
+    done
     cp remote.html remote-entry.js "$stage/"
 fi
 mv "$stage" "$dest"

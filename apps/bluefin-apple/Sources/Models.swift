@@ -268,6 +268,7 @@ struct LiveProgram: Codable, Hashable, Identifiable {
 }
 
 struct UserData: Codable, Hashable {
+    var LastPlayedDate: String?
     var PlaybackPositionTicks: Int64?
     var Played: Bool?
     var IsFavorite: Bool?

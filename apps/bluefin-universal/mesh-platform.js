@@ -469,15 +469,14 @@ navigator.serviceWorker?.addEventListener('message', async event => {
       || typeof message.range !== 'string') {
     port.postMessage({type:'error'});port.close();return;
   }
-  const operation = {};
+  const operation = new AbortController();
   mediaStreams.add(operation);
   const meter=document.querySelector?.('#media')?.__bluefinTransfer;
   const measured=meter && typeof message.generation==='string' && meter.generation===message.generation;
   if (measured) meter.measured=true;
   const chunkLimit=[65536,262144].includes(message.transferChunkLimit)?message.transferChunkLimit:8192;
   const batched=chunkLimit>8192;
-  const vectors=chunkLimit===262144 && message.transferFrames===true;
-  let stream,reading=false,closed=false,idle,first=true,ended=false;
+  let stream,opening=true,reading=false,closed=false,idle,first=true,ended=false;
   // A decoder pull crosses two browser contexts. Keep a bounded window of
   // authenticated video frames ready while that round trip is in progress.
   // This also lets a slow consumer exert backpressure before a whole response
@@ -485,13 +484,19 @@ navigator.serviceWorker?.addEventListener('message', async event => {
   const ready=[];const readAheadLimit=262144;
   let buffered=0,filling=false,wake,readError;
   const release = () => {
-    if (closed && !reading && !filling && stream) {stream.free();stream=undefined;}
+    // Keep the slot until the open or read has actually unwound. A canceled
+    // request can still deliver a stream that needs to be disposed of.
+    if (!closed || opening || reading || filling) return;
+    stream?.free();stream=undefined;
+    mediaStreams.delete(operation);
   };
   const notify = () => {const waiting=wake;wake=undefined;waiting?.();};
   const finish = () => {
-    clearTimeout(idle);closed=true;stream?.cancel();
-    ready.length=0;buffered=0;notify();release();
-    mediaStreams.delete(operation);port.close();
+    if (closed) return;
+    clearTimeout(idle);closed=true;
+    if (opening) operation.abort();
+    stream?.cancel();
+    ready.length=0;buffered=0;notify();release();port.close();
   };
   const validate = bytes => {
     if (!(bytes instanceof Uint8Array)||bytes.byteLength===0||bytes.byteLength>8192)
@@ -549,24 +554,17 @@ navigator.serviceWorker?.addEventListener('message', async event => {
       }
       first=false;
       if(!size){port.postMessage({type:'end'});finish();return;}
-      // Each current Wasm frame owns a whole buffer. Transfer up to 32
-      // buffers in one message without allocating a second media payload.
-      // Never transfer bytes adjacent to a partial view.
-      const whole=chunks.every(c=>c.byteOffset===0 && c.byteLength===c.buffer.byteLength);
-      const transfer=vectors && whole && chunks.length>1;
-      const copying=!whole || (!transfer && chunks.length>1);
+      // One transferred buffer means one decoder read, even for 32 frames.
+      // A single whole frame needs no copy. Never expose adjacent view bytes.
+      const copying=chunks.length>1 || chunks[0].byteOffset!==0 || size!==chunks[0].buffer.byteLength;
       if (measured && meter.generation===message.generation) {
         meter.bytes+=size;
         meter.wasmCopyBytes=(meter.wasmCopyBytes||0)+size;
         if (copying) meter.batchCopyBytes=(meter.batchCopyBytes||0)+size;
       }
-      if (transfer) {
-        port.postMessage({type:'frames',chunks},chunks.map(c=>c.buffer));
-      } else {
-        const bytes=copying?new Uint8Array(size):chunks[0];
-        if(copying){let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}}
-        port.postMessage({type:'chunk',bytes},[bytes.buffer]);
-      }
+      const bytes=copying?new Uint8Array(size):chunks[0];
+      if(copying){let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}}
+      port.postMessage({type:'chunk',bytes},[bytes.buffer]);
       arm();
     } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
     finally {
@@ -576,12 +574,13 @@ navigator.serviceWorker?.addEventListener('message', async event => {
   };
   arm();
   try {
-    stream=await meshMediaHandler(message.handle,message.method,message.url,message.range);
-    if (closed) {stream.cancel();stream.free();stream=undefined;return;}
+    stream=await meshMediaHandler(message.handle,message.method,message.url,message.range,operation.signal);
+    if (closed) {stream.cancel();return;}
     const head=JSON.parse(stream.head());
     port.postMessage({type:'head',status:head.status,headers:head.headers,...(batched?{transferChunkLimit:chunkLimit}:{})});arm();
     if (message.method==='GET' && head.status>=200 && head.status<300 && ![204,205].includes(head.status)) fill();
   } catch (_) {if(!closed)port.postMessage({type:'error'});finish();}
+  finally {opening=false;release();}
 });
 
 let lifecycleHandler;

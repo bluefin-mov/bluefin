@@ -45,18 +45,26 @@ fn start(code: String, callback: Function) -> JsValue {
             let Ok(channel) = link.channel().await else {
                 return;
             };
-            if event("ready", "").is_err() {
+            // Keep the closure alive only for this channel. A permit also
+            // covers a description published while a heartbeat is in flight.
+            let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+            let notify = wake.clone();
+            let ready = Closure::<dyn Fn()>::new(move || notify.notify_one());
+            if callback
+                .call3(&JsValue::NULL, &"ready".into(), &"".into(), ready.as_ref())
+                .is_err()
+            {
                 return;
             }
             let mut received = false;
             channel
-                .run(
+                .run_screen(
                     || {
                         let message = event("poll", "").ok()?.as_string()?;
                         if message.is_empty() {
-                            Some((vec![0], 350))
+                            Some(vec![0])
                         } else {
-                            Some((message.into_bytes(), 350))
+                            Some(message.into_bytes())
                         }
                     },
                     |frame| {
@@ -69,6 +77,7 @@ fn start(code: String, callback: Function) -> JsValue {
                         received = true;
                         std::str::from_utf8(frame).is_ok_and(|s| event("signal", s).is_ok())
                     },
+                    wake,
                 )
                 .await;
         };

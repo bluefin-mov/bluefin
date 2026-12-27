@@ -419,6 +419,65 @@ extension GPUIWebHostTests {
         XCTAssertEqual(rows.first?["key"],initialKey)
     }
 
+    func testMusicAssistantCannotOpenForAnAbsentPreviewOrRetiredAccount() async throws {
+        let store = LibraryStore(loadSession: { nil }, clearSession: {})
+        let library = GPUILibrary(store)
+        let opened = XCTNSNotificationExpectation(name: Notification.Name("BluefinOpenMusicAssistant"), object: store)
+        opened.isInverted = true
+        for request in [#"{"op":"musicAssistant"}"#, #"{"op":"musicAssistant","server":"https://example.invalid"}"#] {
+            do {
+                _ = try await library.respond(Data(request.utf8))
+                XCTFail("A renderer opened Music Assistant without an authorized account")
+            } catch {}
+        }
+        store.preview = true
+        do {
+            _ = try await library.respond(Data(#"{"op":"musicAssistant"}"#.utf8))
+            XCTFail("Preview opened a private Music Assistant presentation")
+        } catch {}
+        library.close()
+        do {
+            _ = try await library.respond(Data(#"{"op":"musicAssistant"}"#.utf8))
+            XCTFail("A retired presentation opened Music Assistant")
+        } catch {}
+        await fulfillment(of: [opened], timeout: 0.05)
+    }
+
+    func testAudioMetadataIsScopedAndFavoritesRequireAuthorizedIssuedAudio() async throws {
+        let store = LibraryStore(loadSession: { nil }, clearSession: {})
+        store.preview = true
+        var audio = MediaItem(Id: "never-export-this-audio-id", Name: "A song", Type: "Audio")
+        audio.UserData = UserData(LastPlayedDate: "2026-12-27T04:00:00.123Z", IsFavorite: true)
+        audio.ProviderIds = ["AppleMusic": "123", "token": "never-export-this-secret"]
+        store.home = HomePage(resume: [audio], latest: [], nextUp: [])
+        let library = GPUILibrary(store)
+        let reply = try await library.respond(Data(#"{"op":"page","shelf":"Home","start":0,"query":""}"#.utf8))
+        let rows = try XCTUnwrap((JSONSerialization.jsonObject(with: reply.data) as? [String: Any])?["items"] as? [[String: String]])
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(row["favorite"], "true")
+        XCTAssertEqual(row["playedAt"], "2026-12-27T04:00:00Z")
+        XCTAssertEqual(row["appleMusicId"], "123")
+        XCTAssertEqual(row["musicId"]?.count, 64)
+        XCTAssertFalse(String(decoding: reply.data, as: UTF8.self).contains("never-export"))
+        let key = try XCTUnwrap(row["key"])
+        for request: [String: Any] in [
+            ["op": "favorite", "key": key, "value": false], // Preview has no authenticated account.
+            ["op": "favorite", "key": UUID().uuidString, "value": true],
+            ["op": "favorite", "key": key, "value": "true"]
+        ] {
+            do {
+                _ = try await library.respond(JSONSerialization.data(withJSONObject: request))
+                XCTFail("An unauthorized favorite mutation was accepted")
+            } catch {}
+        }
+        XCTAssertTrue(store.home.resume.first?.UserData?.IsFavorite == true)
+        library.close()
+        do {
+            _ = try await library.respond(JSONSerialization.data(withJSONObject: ["op": "favorite", "key": key, "value": false]))
+            XCTFail("A closed presentation mutated favorites")
+        } catch {}
+    }
+
     func testProjectedLibraryRejectsUnissuedKeysExpiredAccountsAndArbitraryActions() async throws {
         let store = LibraryStore(loadSession: { nil }, clearSession: {})
         store.preview = true

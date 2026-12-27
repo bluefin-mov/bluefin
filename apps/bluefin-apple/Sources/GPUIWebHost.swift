@@ -1,14 +1,16 @@
+import SwiftUI
+
 #if os(iOS)
 import AVFAudio
 import Combine
 import CryptoKit
-import SwiftUI
 import WebKit
 
 struct GPUIHost: View {
     var primary = false
     @State private var showingSettings = false
     @State private var showingMusic = false
+    @State private var showingAssistant = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var scheme
@@ -41,7 +43,7 @@ struct GPUIHost: View {
                 Button("Try Again") { failed = false }.buttonStyle(.borderedProminent)
                 Spacer()
             } else {
-                GPUIWebView(active: scenePhase == .active && !showingRemote && !showingConnect && !showingSettings && !showingMusic && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
+                GPUIWebView(active: scenePhase == .active && !showingRemote && !showingConnect && !showingSettings && !showingMusic && !showingAssistant && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
                             onYouTube: { youtube = Destination(url:$0) },
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
@@ -59,6 +61,22 @@ struct GPUIHost: View {
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("BluefinOpenMusicLibrary"))) { message in
             guard let owner = message.object as? LibraryStore, owner === store, scenePhase == .active else { return }
             showingMusic = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("BluefinOpenMusicAssistant"))) { message in
+            guard let owner = message.object as? LibraryStore, owner === store,
+                  scenePhase == .active, !showingMusic else { return }
+            showingAssistant = true
+        }
+        .onChange(of: store.accountContext) { _ in showingAssistant = false }
+        .sheet(isPresented: $showingAssistant) {
+            BluefinNavigation {
+                MusicAssistantHostView()
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showingAssistant = false }
+                        }
+                    }
+            }.environmentObject(store).tint(BluefinStyle.accent)
         }
         .sheet(isPresented: $showingMusic) {
             BluefinNavigation {
@@ -572,5 +590,152 @@ private struct GPUIWebView: UIViewRepresentable {
         onFailure()
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { onFailure() }
+}
+#endif
+
+/// Only the inspected Music Assistant origin is eligible for this presentation.
+/// This view has its own ephemeral login and no GPUI bridge or Bluefin cookies.
+struct MusicAssistantHostView: View {
+    #if os(iOS)
+    @EnvironmentObject private var store: LibraryStore
+    @State private var page: AssistantPage?
+    @State private var invalidAddress = false
+    #endif
+    var body: some View {
+        #if os(iOS)
+        MusicAssistantView { server, allowLocal in
+            guard let destination = AssistantPage(server: server, allowLocal: allowLocal, account: store.accountContext) else {
+                invalidAddress = true
+                return
+            }
+            page = destination
+        }
+        .onChange(of: store.accountContext) { _ in page = nil }
+        .onChange(of: store.signingOut) { if $0 { page = nil } }
+        .onChange(of: store.session) { if $0 == nil { page = nil } }
+        .sheet(item: $page) { selected in
+            BluefinNavigation {
+                AssistantBrowser(page: selected)
+                    .navigationTitle(selected.url.host ?? "Music Assistant")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { page = nil }
+                        }
+                    }
+            }
+        }
+        .alert("Check your Music Assistant address", isPresented: $invalidAddress) {
+            Button("OK", role: .cancel) {}
+        }
+        #else
+        MusicAssistantView()
+        #endif
+    }
+}
+
+#if os(iOS)
+import WebKit
+
+private struct AssistantBrowser: View {
+    let page: AssistantPage
+    @State private var failed = false
+    var body: some View {
+        if failed {
+            VStack(spacing: 18) {
+                Text("Music Assistant couldn’t open").font(.headline)
+                Text("Check the server and its address. Sign-ins that leave this server must be completed in Music Assistant.")
+                    .multilineTextAlignment(.center)
+                Button("Try again") { failed = false }
+            }.padding()
+        } else {
+            AssistantBrowserContent(page: page, failed: $failed).id(page.id)
+        }
+    }
+}
+
+@MainActor private struct AssistantBrowserContent: UIViewRepresentable {
+    @EnvironmentObject private var store: LibraryStore
+    let page: AssistantPage
+    @Binding var failed: Bool
+
+    func makeCoordinator() -> Delegate {
+        Delegate(page, $failed) { [weak store] in
+            guard let store, !store.signingOut, !store.preview, store.session != nil else { return nil }
+            return store.accountContext
+        }
+    }
+    func makeUIView(context: Context) -> WKWebView {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let web = WKWebView(frame: .zero, configuration: configuration)
+        web.navigationDelegate = context.coordinator
+        web.uiDelegate = context.coordinator
+        web.allowsBackForwardNavigationGestures = true
+        guard context.coordinator.permits(page.url) else {
+            context.coordinator.invalidate(web)
+            return web
+        }
+        web.load(URLRequest(url: page.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15))
+        return web
+    }
+    func updateUIView(_ view: WKWebView, context: Context) {
+        if !context.coordinator.permits(page.url) { context.coordinator.invalidate(view) }
+    }
+    static func dismantleUIView(_ view: WKWebView, coordinator: Delegate) {
+        coordinator.invalidate(view)
+    }
+
+    @MainActor final class Delegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+        let page: AssistantPage
+        let failed: Binding<Bool>
+        private let currentAccount: @MainActor () -> UUID?
+        private var retired = false
+        init(_ page: AssistantPage, _ failed: Binding<Bool>, currentAccount: @escaping @MainActor @Sendable () -> UUID?) {
+            self.page = page
+            self.failed = failed
+            self.currentAccount = currentAccount
+        }
+        func permits(_ candidate: URL?) -> Bool {
+            !retired && page.permits(candidate, account: currentAccount())
+        }
+        func invalidate(_ web: WKWebView) {
+            guard !retired else { return }
+            retired = true
+            web.navigationDelegate = nil
+            web.uiDelegate = nil
+            web.stopLoading()
+            web.pauseAllMediaPlayback()
+            web.loadHTMLString("<!doctype html>", baseURL: nil)
+            web.isHidden = true
+        }
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+            let allow = action.targetFrame != nil && permits(action.request.url)
+            decisionHandler(allow ? .allow : .cancel)
+            if !allow && action.targetFrame?.isMainFrame == true { failed.wrappedValue = true }
+        }
+        func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                     decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+            let allow = response.canShowMIMEType && permits(response.response.url)
+                && (response.response as? HTTPURLResponse).map { (200...399).contains($0.statusCode) } == true
+            decisionHandler(allow ? .allow : .cancel)
+            if !allow && response.isForMainFrame { failed.wrappedValue = true }
+        }
+        func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                     initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                     decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
+            decisionHandler(.deny)
+        }
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if (error as NSError).code != NSURLErrorCancelled { failed.wrappedValue = true }
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            if (error as NSError).code != NSURLErrorCancelled { failed.wrappedValue = true }
+        }
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failed.wrappedValue = true }
+    }
 }
 #endif

@@ -22,12 +22,12 @@ function setup(getUserMedia, load = async () => {}, state = 'running') {
       else this.targets.clear();
     }
   }
-  class AudioContext {
+  class AudioContext extends EventTarget {
     state = state;
     destination = {};
     currentTime = 0;
     get audioWorklet() { return {addModule: load}; }
-    createGain() { return Object.assign(new Node(), {gain: {}}); }
+    createGain() { context.audioContext=this;const node=Object.assign(new Node(), {gain: {}});context.lastGain=node;return node; }
     createMediaElementSource() {
       context.count++;
       context.output = this.destination;
@@ -58,7 +58,7 @@ function setup(getUserMedia, load = async () => {}, state = 'running') {
   }
   devices.getUserMedia = getUserMedia;
   const api = runInNewContext(script.replaceAll('export ', '').replace('import.meta.url', '"sing-audio.js"') +
-    '\n;({mic_start, mic_stop, mic_state, can_reduce, failed_center, reduce})', {
+    '\n;({mic_start, mic_stop, mic_state, mic_level, mic_set_level, can_reduce, failed_center, reduce})', {
       document, navigator: {mediaDevices: devices}, location: {origin: 'https://bluefin.test'}, URL,
       AudioContext, AudioWorkletNode, AudioWorkletProcessor: class {},
       registerProcessor: (_, type) => { Processor = type; },
@@ -214,4 +214,35 @@ test('route changes stop monitoring and no microphone starts for paused media', 
   video.paused = true;
   await api.mic_start(video);
   assert.equal(context.captures, 1);
+});
+
+test('microphone volume is bounded and zero mutes only the monitor', async () => {
+  const input=Object.assign(new EventTarget(),{stop(){}});
+  const {api,video,context}=setup(async()=>({getTracks:()=>[input],getAudioTracks:()=>[input]}));
+  assert.equal(api.mic_level(),12);
+  for(const invalid of [NaN,Infinity,-1,101])assert.equal(api.mic_set_level(invalid),false);
+  assert.equal(api.mic_set_level(37),true);await api.mic_start(video);
+  assert.equal(context.lastGain.gain.value,.37);assert.equal(api.mic_state(),2);
+  api.mic_set_level(0);assert.equal(context.lastGain.gain.value,0);
+  assert.equal(context.count,0,'monitor must not intercept the original playback audio');
+  api.mic_stop();assert.equal(api.mic_state(),0);
+});
+test('permission result for a retired player owner stops capture before connecting', async () => {
+  let finish,stopped=0;const input=Object.assign(new EventTarget(),{stop(){stopped++}});
+  const {api,video,context}=setup(()=>new Promise(resolve=>finish=resolve));
+  const pending=api.mic_start(video);await flush();assert.equal(api.mic_state(),1);
+  video.__bluefinOutputOwner={};finish({getTracks:()=>[input],getAudioTracks:()=>[input]});
+  await pending;assert.equal(stopped,1);assert.equal(context.captures,0);assert.equal(api.mic_state(),0);
+});
+test('suspended output is reported as a microphone failure before capture', async () => {
+  const {api,video,context}=setup(async()=>{throw Error('must not capture')},async()=>{},'suspended');
+  await api.mic_start(video);assert.equal(api.mic_state(),-1);assert.equal(context.captures,0);
+});
+
+test('an interrupted monitor context releases capture and reports failure', async()=>{
+  let stopped=0;const input=Object.assign(new EventTarget(),{stop(){stopped++}});
+  const {api,video,context}=setup(async()=>({getTracks:()=>[input],getAudioTracks:()=>[input]}));
+  await api.mic_start(video);assert.equal(api.mic_state(),2);
+  context.audioContext.state='suspended';context.audioContext.dispatchEvent(new Event('statechange'));
+  assert.equal(api.mic_state(),-1);assert.equal(stopped,1);
 });

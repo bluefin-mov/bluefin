@@ -387,6 +387,16 @@ pub async fn negotiate(
     selection: Selection,
     platform: Platform,
 ) -> Result<Plan> {
+    negotiate_edition(session, item, selection, platform, None).await
+}
+
+pub(crate) async fn negotiate_edition(
+    session: &Session,
+    item: Item,
+    selection: Selection,
+    platform: Platform,
+    edition: Option<&str>,
+) -> Result<Plan> {
     if !item.playable() {
         return Err("Select a movie, episode, track or live channel".into());
     }
@@ -450,7 +460,9 @@ pub async fn negotiate(
         request["BluefinTrackPreferences"] = json!(preferences);
     }
     // The server applies stream indices only for a named media source.
-    if selection.audio.is_some() || selection.subtitle.is_some() {
+    if let Some(edition) = edition {
+        request["MediaSourceId"] = json!(edition);
+    } else if selection.audio.is_some() || selection.subtitle.is_some() {
         request["MediaSourceId"] = json!(item.id.simple().to_string());
     }
     if matches!(item.kind.as_str(), "Movie" | "Episode" | "Video") {
@@ -489,7 +501,8 @@ pub async fn negotiate(
         && selection.audio.is_none() && selection.subtitle.is_none()
         && let Some(sources) = info["MediaSources"].as_array().filter(|s| s.len() <= 32)
         && info["BluefinReadOnly"] != true
-        && let Some(source) = preferred_source(sources, &item, selection)
+        && let Some(source) = edition_sources(sources, edition)
+            .and_then(|sources| preferred_source(sources, &item, selection))
         && source["LiveStreamId"].is_null()
         && let Some(streams) = source["MediaStreams"].as_array().filter(|t| t.len() <= 256)
     {
@@ -509,11 +522,12 @@ pub async fn negotiate(
             if audio.is_none_or(|i|valid("Audio",i)) && (subtitle == -1 || valid("Subtitle",subtitle)) {
                 release_info(session, &info).await?;
                 let chosen = Selection { audio:audio.map(|i|i as i32),subtitle:Some(subtitle as i32),..selection };
-                return Box::pin(negotiate(session,item,chosen,platform)).await;
+                let source_id = id(source, "Id")?;
+                return Box::pin(negotiate_edition(session, item, chosen, platform, Some(&source_id))).await;
             }
         }
     }
-    match plan(session, item, selection, &info) {
+    match plan_edition(session, item, selection, &info, edition) {
         Ok(plan) => {
             // AutoOpenLiveStream may prepare more than one source. Release only
             // unselected live resources, retaining the chosen transcode session.
@@ -598,7 +612,26 @@ fn preferred_source<'a>(sources: &'a [Value], item: &Item, selection: Selection)
     sources.iter().find(|s| (!force && s["SupportsDirectPlay"] == true) || s["TranscodingUrl"].is_string())
 }
 
+// Some compatible servers return every edition even when one was named.
+// Never apply another edition's stream numbers to the first response row.
+fn edition_sources<'a>(sources: &'a [Value], edition: Option<&str>) -> Option<&'a [Value]> {
+    let Some(edition) = edition else { return Some(sources) };
+    sources.iter()
+        .find(|source| source["Id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(edition)))
+        .map(std::slice::from_ref)
+}
+
 pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -> Result<Plan> {
+    plan_edition(session, item, selection, info, None)
+}
+
+fn plan_edition(
+    session: &Session,
+    item: Item,
+    selection: Selection,
+    info: &Value,
+    edition: Option<&str>,
+) -> Result<Plan> {
     if info.get("ErrorCode").is_some_and(|v| !v.is_null()) {
         return Err("Server could not prepare playback".into());
     }
@@ -607,6 +640,7 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         .as_array()
         .filter(|s| s.len() <= 32)
         .ok_or("Missing or excessive media sources")?;
+    let sources = edition_sources(sources, edition).ok_or("Selected edition is no longer available")?;
     // A read grant can lack a server-side conversion target. Fetch only the
     // negotiated item's static bytes. Never use a server-supplied file path.
     let eligible = crate::mesh::is_mesh(&session.token) && item.kind != "TvChannel";
@@ -682,6 +716,16 @@ pub fn plan(session: &Session, item: Item, selection: Selection, info: &Value) -
         for track in tracks.iter_mut().filter(|t| t.kind == "Audio") {
             track.is_default = Some(i64::from(track.index) == index);
         }
+    }
+    // For a converted movie the server may have selected a dub even when
+    // the client sent no explicit index. Preserve it across caption changes.
+    let mut selection = selection;
+    if method == PlaybackMethod::Transcode && !live && item.kind != "Audio"
+        && selection.audio.is_none()
+    {
+        selection.audio = tracks.iter()
+            .find(|t| t.kind == "Audio" && t.is_default == Some(true) && (0..=1024).contains(&t.index))
+            .map(|t| t.index);
     }
     for (kind, selected) in [("Audio", selection.audio), ("Subtitle", selection.subtitle)] {
         if let Some(index) = selected
@@ -1120,6 +1164,38 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn negotiation_keeps_automatic_dub_when_captions_change() {
+        let id = uuid::Uuid::from_u128(42);
+        let session = Session {
+            base: Url::parse("https://example.test/").unwrap(),
+            token: String::new(),
+            user: uuid::Uuid::nil(),
+        };
+        let item = Item { id, kind: "Movie".into(), ..Default::default() };
+        let info = json!({"PlaySessionId":"play","MediaSources":[{
+            "Id":"alternate","TranscodingUrl":format!("/Videos/{id}/master.m3u8"),
+            "DefaultAudioStreamIndex":2, "DefaultSubtitleStreamIndex":-1,
+            "MediaStreams":[{"Type":"Audio","Index":1,"IsDefault":true},
+                {"Type":"Audio","Index":2},{"Type":"Subtitle","Index":3}]
+        }]});
+        let initial = plan(&session, item.clone(), Selection::default(), &info).unwrap();
+        assert_eq!(initial.selection.audio, Some(2));
+        let chosen = Selection {subtitle: Some(3), ..initial.selection};
+        let mut reordered = info.clone();
+        let mut other = info["MediaSources"][0].clone();
+        other["Id"] = json!("other");
+        other["DefaultAudioStreamIndex"] = json!(1);
+        reordered["MediaSources"].as_array_mut().unwrap().insert(0, other);
+        let source = Some(initial.media_source.as_str());
+        let changed = plan_edition(&session, item.clone(), chosen, &reordered, source).unwrap();
+        assert_eq!(changed.media_source, "alternate");
+        assert_eq!(changed.selection.audio, Some(2));
+        assert_eq!(changed.selection.subtitle, Some(3));
+        reordered["MediaSources"].as_array_mut().unwrap().pop();
+        assert!(plan_edition(&session, item, chosen, &reordered, source).is_err());
+    }
+
     #[test]
     fn full_hls_and_progressive_audio_have_distinct_timelines() {
         let hls =

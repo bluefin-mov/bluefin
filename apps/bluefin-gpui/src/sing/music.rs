@@ -4,6 +4,10 @@
 use super::*;
 use bluefin_universal::protocol::{self, Item};
 
+#[cfg(target_family = "wasm")]
+#[path = "../music_session.rs"]
+mod media_session;
+
 struct Dock {
     player: instance::Player,
     tile: Tile,
@@ -16,6 +20,7 @@ struct Track {
     id: String,
     title: String,
     album: Option<String>,
+    provider_favorite: Option<bool>,
 }
 
 impl From<&Tile> for Track {
@@ -24,6 +29,7 @@ impl From<&Tile> for Track {
             id: tile.id.clone(),
             title: tile.title.clone(),
             album: tile.plan["album"].as_str().map(str::to_owned),
+            provider_favorite: tile.plan["favorite"].as_bool(),
         }
     }
 }
@@ -94,10 +100,13 @@ async fn credits(
 
 #[derive(Default)]
 pub(crate) struct Music {
+    #[cfg(target_family = "wasm")]
+    system: media_session::Session,
     pub(super) glass: bool,
     dock: Option<Box<Dock>>,
     pub(crate) receiver: usize,
     pub(super) jacket: listening::Sleeve,
+    pub(super) light: album_light::Light,
     #[cfg(not(target_os = "tvos"))]
     pub(crate) album_drag: Option<(Option<u64>, gpui::Point<gpui::Pixels>)>,
     list: Vec<Track>,
@@ -108,6 +117,7 @@ pub(crate) struct Music {
     pub(super) info: bool,
     pub(super) up_next: bool,
     pub(super) favorite: bool,
+    play_recorded: bool,
     pub(super) focus: Option<Button>,
     pub(super) credits: Credits,
     #[cfg(not(target_os = "tvos"))]
@@ -201,7 +211,7 @@ impl Music {
         Some(&self.list[*next].title)
     }
 
-    pub(super) fn queue(&mut self, tile: &Tile, rows: &[&Tile], pending: &[surface::Target]) {
+    pub(super) fn queue(&mut self, tile: &Tile, rows: &[&Tile], pending: &[surface::Target], occurrence: usize) {
         // Import a shelf shuffle in exactly its existing order. Cross-source
         // selections stay with the shelf's resolver and its account checks.
         let upcoming = pending
@@ -228,7 +238,8 @@ impl Music {
         self.index = self
             .list
             .iter()
-            .position(|t| t.id == tile.id)
+            .enumerate().filter(|(_,t)| t.id == tile.id)
+            .nth(if self.shuffled {0}else{occurrence}).map(|(i,_)|i)
             .unwrap_or_else(|| {
                 self.list.insert(0, Track::from(tile));
                 0
@@ -259,7 +270,10 @@ impl Music {
     }
 
     fn load(&mut self, player: &instance::Player, tile: &Tile, cover: Option<Arc<RenderImage>>) {
+        #[cfg(target_family = "wasm")]
+        self.system.clear();
         self.favorite = super::super::progress::is_favorite(tile);
+        self.play_recorded = false;
         self.up_next = false;
         self.metadata = match player {
             #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -343,7 +357,9 @@ impl Music {
 impl Bluefin {
     #[cfg(not(target_os = "tvos"))]
     pub(crate) fn scrubbing(&self) -> bool {
-        self.music.seek.preview.is_some() || self.sing.slider.preview.is_some()
+        self.music.seek.preview.is_some()
+            || self.sing.slider.preview.is_some()
+            || self.sing.microphone_slider.preview.is_some()
     }
 
     #[cfg(not(target_os = "tvos"))]
@@ -556,16 +572,28 @@ impl Bluefin {
                 self.playing.as_ref().unwrap(),
             )
         };
+        // Record the first moving decoder clock once, including docked play.
+        let started = !self.music.play_recorded && !state.status.busy && !state.status.paused
+            && !state.ended() && state.status.position > 0.
+            && (matches!(player, instance::Player::Public(_)) || state.status.plan.is_some());
+        if started {
+            self.remember_music_play(player, tile);
+        }
+        self.music.favorite = crate::progress::is_favorite(tile);
         if self.music.list.is_empty() {
-            let rows: Vec<_> = self
-                .results()
-                .into_iter()
+            let all = self.results();
+            let rows: Vec<_> = all.iter().copied()
                 .filter(|t| t.source == tile.source)
                 .collect();
             let songs =
                 shuffle::tracks(&rows, self.parent.as_ref(), self.preferences.skip_holidays);
             let mut music = Music::default();
-            music.queue(tile, &songs, &self.shuffle.pending);
+            // The same recording may occur several times in a playlist.
+            let occurrence = if self.parent.as_ref().is_some_and(|p|p.category == "Playlist")
+                && all.get(self.selected).is_some_and(|t|t.id == tile.id && t.source == tile.source) {
+                all[..self.selected].iter().filter(|t|t.id == tile.id && t.source == tile.source).count()
+            } else {0};
+            music.queue(tile, &songs, &self.shuffle.pending, occurrence);
             music.load(player, tile, self.artwork(tile));
             if music.shuffled {
                 self.shuffle.pending.clear();
@@ -575,10 +603,13 @@ impl Bluefin {
         } else if self.music.credits.cover.is_none() {
             self.music.credits.cover = self.artwork(tile);
         }
+        self.music.play_recorded |= started;
         if state.status.plan.is_some() || (!state.status.message.is_empty() && !state.status.busy) {
             self.music.switching = false;
         }
         self.music.poll(cx);
+        #[cfg(target_family = "wasm")]
+        self.sync_music_session(state, cx);
         if !state.status.finished && !state.status.natural_completion {
             self.music.refresh(cx);
         }
@@ -600,7 +631,8 @@ impl Bluefin {
                 next.id = track.id.clone();
                 next.title = track.title.clone();
                 next.subtitle.clear();
-                next.plan = serde_json::json!({"album":track.album});
+                next.plan = serde_json::json!({"album":track.album,
+                    "musicScope":tile.plan["musicScope"],"favorite":track.provider_favorite});
                 // Re-negotiate with the original account even when a new
                 // browse page has evicted this album's displayed rows.
                 let item = Item {
@@ -729,17 +761,14 @@ impl Bluefin {
                 self.music.info = false;
                 self.music.up_next = !self.music.up_next;
             }
-            Button::Favorite => {
-                if let Some(tile) = self.playing.as_ref() {
-                    match crate::progress::toggle_favorite(tile) {
-                        Ok(value) => {
-                            self.music.favorite = value;
-                            self.music.notice.clear();
-                        }
-                        Err(()) => self.music.notice = "Unable to save favorite".into(),
-                    }
+            Button::Favorite => match self.toggle_music_favorite() {
+                Ok(value) => {
+                    self.music.favorite = value;
+                    self.music.notice.clear();
+                    self.changed(cx);
                 }
-            }
+                Err(()) => self.music.notice = "Unable to save favorite".into(),
+            },
         }
         if docked && !matches!(button, Button::Expand | Button::Stop) {
             self.dock_music();

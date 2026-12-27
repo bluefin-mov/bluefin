@@ -31,7 +31,25 @@ final class PlaybackGuideTests: XCTestCase {
         let b = MediaItem(Id: "two", Type: "Episode", SeriesId: "series", ParentIndexNumber: 2)
         var c = b
         c.SeriesId = "different"
-        XCTAssertEqual(PlayerEpisodes.next(after: a, in: [a,b]), b)
-        for list in [[a,a],[a,c],[b],[b,a],[]] { XCTAssertNil(PlayerEpisodes.next(after: a, in: list)) }
+        let first = PlayerEpisodes.neighbors(of: a, in: [a,b])
+        XCTAssertNil(first.previous)
+        XCTAssertEqual(first.next, b)
+        let last = PlayerEpisodes.neighbors(of: b, in: [a,b])
+        XCTAssertEqual(last.previous, a)
+        XCTAssertNil(last.next)
+        let previous = MediaItem(Id: "previous", Type: "Episode", SeriesId: "series", IndexNumber: 215)
+        let middle = PlayerEpisodes.neighbors(of: a, in: [previous,a,b])
+        XCTAssertEqual(middle.previous, previous)
+        XCTAssertEqual(middle.next, b)
+        var movie = a
+        movie.Type = "Movie"
+        var unrelated = a
+        unrelated.SeriesId = "different"
+        for list in [[a,a],[a,c],[b],[b,a,b],[movie,b],[unrelated,b],[]] {
+            let result = PlayerEpisodes.neighbors(of: a, in: list)
+            XCTAssertNil(result.previous)
+            XCTAssertNil(result.next)
+        }
+        XCTAssertNil(PlayerEpisodes.neighbors(of: a, in: [c,a]).previous)
     }
 }

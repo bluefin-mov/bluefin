@@ -353,6 +353,16 @@ import CryptoKit
         XCTAssertThrowsError(try queue(Array(repeating: first, count: 161)))
     }
 
+    func testGPUIPlaylistCanRepeatATrackWithDistinctIssuedOccurrences() throws {
+        let first = UUID(), repeatOccurrence = UUID()
+        let issued = [first: MediaItem(Id: "same-track", Name: "First occurrence", Type: "Audio", PlaylistItemId: "first"),
+            repeatOccurrence: MediaItem(Id: "same-track", Name: "Repeated occurrence", Type: "Audio", PlaylistItemId: "second")]
+        let result = try XCTUnwrap(GPUILibrary.shuffleQueue(["key": first.uuidString,
+            "shuffle": [first.uuidString, repeatOccurrence.uuidString]], issued: issued))
+        XCTAssertEqual(result.map(\.Id), ["same-track", "same-track"])
+        XCTAssertEqual(result.map(\.PlaylistItemId), ["first", "second"])
+    }
+
     func testGPUIPrivateVideoStartup() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let original = scene.windows.first(where: \.isKeyWindow)
