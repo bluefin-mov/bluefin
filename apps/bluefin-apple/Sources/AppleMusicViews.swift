@@ -1376,6 +1376,7 @@ private struct AppleMusicPlayerContent: View {
         return nil
     }
     var body: some View {
+        #if os(tvOS)
         GeometryReader { geometry in
             VStack(spacing: 12) {
                 playerHeader
@@ -1395,12 +1396,37 @@ private struct AppleMusicPlayerContent: View {
             .padding(.horizontal, 24).padding(.bottom, 12)
             .frame(maxWidth: 1060).frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .backgroundPreferenceValue(DisplayedMusicArtworkKey.self) { displayed in
+        .backgroundPreferenceValue(DisplayedMusicArtworkKey.self, atmosphere)
+        #else
+        VStack(spacing: 0) {
+            playerHeader.padding(.horizontal, 18)
+            if showingLyrics || showingQueue {
+                GeometryReader { region in
+                    let fit = NowPlayingLayout(viewport: region.size, largeText: typeSize.isAccessibilitySize)
+                    let layout = fit.wide ? AnyLayout(HStackLayout(spacing: 22)) : AnyLayout(VStackLayout(spacing: 12))
+                    layout {
+                        playerPage(coverSize: fit.coverSize)
+                        ViewThatFits(in: .vertical) {
+                            playerControls.fixedSize(horizontal: false, vertical: true)
+                            ScrollView { playerControls }
+                        }.frame(maxWidth: 520)
+                    }
+                }.padding(.horizontal, 18).padding(.vertical, 6)
+            } else {
+                FittedMusicPage {
+                    GeometryReader { art in playerPage(coverSize: min(art.size.width, art.size.height)) }
+                } controls: { playerControls }
+            }
+        }
+        .backgroundPreferenceValue(DisplayedMusicArtworkKey.self, atmosphere)
+        .collapseNowPlayingOnSwipe { dismiss() }
+        #endif
+    }
+
+    private func atmosphere(_ displayed: DisplayedMusicArtwork?) -> some View {
             NowPlayingAtmosphere(playing: state.playbackStatus == .playing,
                 artwork: model.contentIsCurrent(model.contentEpoch) && displayed?.identity == atmosphereIdentity
                     ? displayed?.image : nil)
-        }
-        .collapseNowPlayingOnSwipe { dismiss() }
     }
 
     private var playerHeader: some View {
@@ -1448,7 +1474,7 @@ private struct AppleMusicPlayerContent: View {
                 }.accessibilityIdentifier("appleMusicPlayingNext")
             }
         } else {
-            ScrollView {
+            Group {
                 let artwork = currentSong?.artwork ?? queue.currentEntry?.artwork
                 let pixels = min(1_400, max(1, Int(coverSize * displayScale)))
                 if let url = artwork?.url(width: pixels, height: pixels) {
@@ -1495,10 +1521,10 @@ private struct AppleMusicPlayerContent: View {
     }
 
     private var playerControls: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             if !showingQueue {
-                Text(queue.currentEntry?.title ?? "Apple Music").font(.title2.bold())
-                if let subtitle = queue.currentEntry?.subtitle { Text(subtitle).foregroundStyle(.secondary) }
+                Text(queue.currentEntry?.title ?? "Apple Music").font(.title2.bold()).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                if let subtitle = queue.currentEntry?.subtitle { Text(subtitle).foregroundStyle(.secondary).lineLimit(typeSize.isAccessibilitySize ? nil : 1) }
             }
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 let duration = max(1, currentSong?.duration ?? 1)

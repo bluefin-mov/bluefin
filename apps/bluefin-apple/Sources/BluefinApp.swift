@@ -2774,7 +2774,7 @@ struct LibrarySourcePicker: View {
     }
 }
 
-private struct LibraryMiniPlayer: View {
+struct LibraryMiniPlayer: View {
     @EnvironmentObject private var store: LibraryStore
     var nativeAccessory = false
 

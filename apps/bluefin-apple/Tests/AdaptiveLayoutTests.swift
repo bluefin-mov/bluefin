@@ -23,6 +23,54 @@ import SwiftUI
     }
 
     #if os(iOS)
+    func testPlayerFitsMeasuredControlsAndReservesArtwork() {
+        for viewport in [CGSize(width: 284, height: 495), CGSize(width: 357, height: 665),
+                         CGSize(width: 394, height: 762), CGSize(width: 618, height: 275),
+                         CGSize(width: 730, height: 335), CGSize(width: 930, height: 680)] {
+            let fit = NowPlayingFit(viewport: viewport, largeText: false)
+            let height: CGFloat = fit.wide ? 256 : 344
+            let result = fit.frames(controlsHeight: height)
+            XCTAssertFalse(result.cover.intersects(result.controls))
+            XCTAssertEqual(result.controls.height, height)
+            XCTAssertEqual(result.cover.width, result.cover.height)
+            XCTAssertGreaterThanOrEqual(result.cover.width, 72)
+            for rect in [result.cover, result.controls] {
+                XCTAssertGreaterThanOrEqual(rect.minX, 0)
+                XCTAssertGreaterThanOrEqual(rect.minY, 0)
+                XCTAssertLessThanOrEqual(rect.maxX, viewport.width + 0.5)
+                XCTAssertLessThanOrEqual(rect.maxY, viewport.height + 0.5)
+            }
+        }
+        let accessible = NowPlayingFit(viewport: CGSize(width: 310, height: 494), largeText: true)
+        XCTAssertEqual(accessible.frames(controlsHeight: 720).controls.height, 720)
+        XCTAssertGreaterThan(accessible.frames(controlsHeight: 720).height, 494)
+    }
+
+    func testSharedCatalogKeepsNativeMusicDockAfterCollapse() async throws {
+        let store = LibraryStore()
+        store.explore()
+        let controller = try PlaybackController(item: .previewAudio, url: XCTUnwrap(MediaItem.previewAudio.previewURL), plan: nil, session: nil)
+        defer { controller.stop() }
+        store.playback = controller
+        store.musicQueue = [.previewAudio, .previewAudio]
+        store.musicIndex = 1
+        let host = UIHostingController(rootView: NativeMusicDock(bottom: 84, height: .constant(0)).environmentObject(store))
+        for expanded in [true, false, true, false] {
+            store.musicExpanded = expanded
+            let fitted = host.sizeThatFits(in: CGSize(width: 320, height: 640))
+            XCTAssertLessThanOrEqual(fitted.width, 320.5)
+            XCTAssertGreaterThan(fitted.height, 84 + 44)
+            XCTAssertLessThan(fitted.height, 190)
+            XCTAssertTrue(store.playback === controller)
+            XCTAssertEqual(store.musicIndex, 1)
+        }
+        XCTAssertNil(NativeMusicDock.placement(-2))
+        XCTAssertNil(NativeMusicDock.placement(Int.max))
+        XCTAssertEqual(NativeMusicDock.placement(-1), -1)
+        XCTAssertEqual(NativeMusicDock.placement(0), 0)
+        XCTAssertEqual(NativeMusicDock.placement(84), 84)
+    }
+
     func testNowPlayingCollapseNeedsAnIntentionalDownwardSwipe() {
         XCTAssertTrue(NowPlayingSwipe.shouldCollapse(CGSize(width: 12, height: 68)))
         XCTAssertFalse(NowPlayingSwipe.shouldCollapse(CGSize(width: 78, height: 30)))

@@ -10,6 +10,8 @@ struct GPUIHost: View {
     var primary = false
     @State private var showingSettings = false
     @State private var showingMusic = false
+    @State private var dockHeight = 0
+    @State private var dockBottom = NativeMusicDock.defaultBottom
     @State private var showingAssistant = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -43,7 +45,7 @@ struct GPUIHost: View {
                 Button("Try Again") { failed = false }.buttonStyle(.borderedProminent)
                 Spacer()
             } else {
-                GPUIWebView(active: scenePhase == .active && !showingRemote && !showingConnect && !showingSettings && !showingMusic && !showingAssistant && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
+                GPUIWebView(dockHeight: dockHeight, onDockPlacement: { dockBottom = $0 }, active: scenePhase == .active && !showingRemote && !showingConnect && !showingSettings && !showingMusic && !showingAssistant && youtube == nil && (store.playback == nil || store.roomMinimized || (store.playback?.item.Type == "Audio" && !store.musicExpanded)), store: store, onNative: leave,
                             onYouTube: { youtube = Destination(url:$0) },
                             onFailure: { failed = true },
                             onPublisher: { if !showingConnect { publisher = $0 } },
@@ -67,7 +69,11 @@ struct GPUIHost: View {
                   scenePhase == .active, !showingMusic else { return }
             showingAssistant = true
         }
-        .onChange(of: store.accountContext) { _ in showingAssistant = false }
+        .onChange(of: store.accountContext) { _ in
+            showingAssistant = false
+            showingMusic = false
+            dockBottom = NativeMusicDock.defaultBottom
+        }
         .sheet(isPresented: $showingAssistant) {
             BluefinNavigation {
                 MusicAssistantHostView()
@@ -78,15 +84,30 @@ struct GPUIHost: View {
                     }
             }.environmentObject(store).tint(BluefinStyle.accent)
         }
-        .sheet(isPresented: $showingMusic) {
-            BluefinNavigation {
-                MusicHubView(startInLibrary: true)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { showingMusic = false }
+        // Keep the library and dock under the same presentation owner. A
+        // separate sheet here blocks the root Now Playing and device covers.
+        .accessibilityHidden(showingMusic)
+        .overlay {
+            if showingMusic {
+                BluefinNavigation {
+                    MusicHubView(startInLibrary: true)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("Done") { showingMusic = false }
+                            }
                         }
-                    }
-            }.environmentObject(store).tint(BluefinStyle.accent)
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    Color.clear.frame(height: CGFloat(dockHeight)).allowsHitTesting(false)
+                }
+                .background(BluefinStyle.background.ignoresSafeArea())
+                .tint(BluefinStyle.accent)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if primary {
+                NativeMusicDock(bottom: showingMusic ? 0 : dockBottom, height: $dockHeight)
+            }
         }
         .sheet(isPresented: $showingSettings) {
             BluefinNavigation {
@@ -121,7 +142,34 @@ struct GPUIHost: View {
     }
 }
 
+/// The native player owns playback even when the shared catalog owns navigation.
+/// Measure the actual accessory (including Dynamic Type), never the space below it.
+struct NativeMusicDock: View {
+    static let defaultBottom = 84
+    var bottom: Int
+    @Binding var height: Int
+    @EnvironmentObject private var store: LibraryStore
+
+    static func placement(_ value: Int) -> Int? {
+        (-1...160).contains(value) ? value : nil
+    }
+
+    var body: some View {
+        let hidden = bottom < 0 || (store.playback != nil && store.playback?.item.Type != "Audio")
+        LibraryMiniPlayer()
+            .frame(maxWidth: 604)
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: Int.self) { Int(ceil($0.size.height)) } action: { height = $0 }
+            .opacity(hidden ? 0 : 1)
+            .allowsHitTesting(!hidden)
+            .accessibilityHidden(hidden)
+            .padding(.bottom, CGFloat(max(0, bottom - 5)))
+    }
+}
+
 private struct GPUIWebView: UIViewRepresentable {
+    let dockHeight: Int
+    let onDockPlacement: (Int) -> Void
     let active: Bool
     let store: LibraryStore
     let onNative: () -> Void
@@ -132,13 +180,14 @@ private struct GPUIWebView: UIViewRepresentable {
     let onRemote: () -> Void
 
     func makeCoordinator() -> GPUIWebSession {
-        GPUIWebSession(onFailure: onFailure, onPublisher: onPublisher, onConnect: onConnect, library: GPUILibrary(store), onYouTube: onYouTube, onNative: onNative, onRemote: onRemote)
+        GPUIWebSession(onFailure: onFailure, onPublisher: onPublisher, onConnect: onConnect, library: GPUILibrary(store), onYouTube: onYouTube, onNative: onNative, onRemote: onRemote, onDockPlacement: onDockPlacement)
     }
 
     func makeUIView(context: Context) -> WKWebView { context.coordinator.makeView() }
 
     func updateUIView(_ view: WKWebView, context: Context) {
         context.coordinator.active = active
+        context.coordinator.setDockHeight(dockHeight, in: view)
         if !active { view.pauseAllMediaPlayback() }
     }
 
@@ -204,8 +253,7 @@ private struct GPUIWebView: UIViewRepresentable {
     ]
 
     static func permitsPublisher(_ url: URL) -> Bool {
-        if ["https://apps.apple.com/app/id6499539433", "https://apps.apple.com/app/id6496972903",
-            "https://apps.apple.com/app/id1000551566", "https://apps.apple.com/app/id1246969117",
+        if ["https://apps.apple.com/app/id1000551566", "https://apps.apple.com/app/id1246969117",
             "https://docs.lizardbyte.dev/projects/sunshine/latest/", "https://bluefin.mov/#games"].contains(url.absoluteString) { return true }
         if GPUILibrary.publisherAllowed(url) { return true }
         if url.host == "en.wikipedia.org" {
@@ -244,6 +292,16 @@ private struct GPUIWebView: UIViewRepresentable {
     private let onRemote: () -> Void
     private let onConnect: () -> Void
     private let library: GPUILibrary?
+    private let onDockPlacement: (Int) -> Void
+    private var dockHeight = 0
+
+    func setDockHeight(_ height: Int, in view: WKWebView, force: Bool = false) {
+        guard force || dockHeight != height else { return }
+        dockHeight = height
+        guard view.url == entry else { return }
+        view.evaluateJavaScript("window.__bluefinNativeDockHeight = \(height); window.dispatchEvent(new Event('resize')); void 0")
+    }
+
     private let onYouTube: (URL) -> Void
     private let onNative: () -> Void
     private var roomObservation: AnyCancellable?
@@ -255,7 +313,8 @@ private struct GPUIWebView: UIViewRepresentable {
     init(onFailure: @escaping () -> Void, onPublisher: @escaping (URL) -> Void,
          onConnect: @escaping () -> Void, library: GPUILibrary? = nil,
          onYouTube: @escaping (URL) -> Void = { _ in }, onNative: @escaping () -> Void = {},
-         onRemote: @escaping () -> Void = {}) {
+         onRemote: @escaping () -> Void = {}, onDockPlacement: @escaping (Int) -> Void = { _ in }) {
+        self.onDockPlacement = onDockPlacement
         self.onRemote = onRemote
         self.onNative = onNative
         self.library = library
@@ -361,6 +420,7 @@ private struct GPUIWebView: UIViewRepresentable {
         configuration.setURLSchemeHandler(self, forURLScheme: Self.scheme)
         let controller = configuration.userContentController
         controller.add(self, contentWorld: .defaultClient, name: Self.connectHandler)
+        controller.add(self, contentWorld: .page, name: "bluefinDock")
         controller.addScriptMessageHandler(self, contentWorld: .page, name: "bluefinGames")
         controller.addUserScript(WKUserScript(source: Self.connectScript, injectionTime: .atDocumentStart,
                                               forMainFrameOnly: true, in: .defaultClient))
@@ -369,6 +429,10 @@ private struct GPUIWebView: UIViewRepresentable {
             controller.addUserScript(WKUserScript(source: Self.preferenceScript(.standard),
                                                   injectionTime: .atDocumentStart, forMainFrameOnly: true))
             let endpoints = """
+            window.addEventListener('bluefin-dock-placement', () => {
+                const bottom = window.__bluefinNativeDockBottom
+                if (Number.isInteger(bottom)) window.webkit.messageHandlers.bluefinDock.postMessage(bottom)
+            })
             window.bluefinYouTubeHighlights = () => window.webkit.messageHandlers.bluefinPage.postMessage('{"op":"highlights"}')
             window.bluefinOpenYouTube = url => {
                 window.webkit.messageHandlers.bluefinPage.postMessage(JSON.stringify({op:"youtube",url})).catch(()=>{})
@@ -395,6 +459,7 @@ private struct GPUIWebView: UIViewRepresentable {
         active = false
         gameFiles.cancel()
         view.configuration.userContentController.removeScriptMessageHandler(forName: "bluefinGames", contentWorld: .page)
+        view.configuration.userContentController.removeScriptMessageHandler(forName: "bluefinDock", contentWorld: .page)
         roomObservation = nil
         modeObservation = nil
         gameDisplayObservation = nil
@@ -417,6 +482,14 @@ private struct GPUIWebView: UIViewRepresentable {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         let frame = message.frameInfo
         let origin = frame.securityOrigin
+        if message.name == "bluefinDock" {
+            guard message.world == .page, frame.isMainFrame, frame.request.url == entry,
+                  message.webView?.url == entry, origin.protocol == Self.scheme,
+                  origin.host == root.host, origin.port == 0,
+                  let value = message.body as? Int, let bottom = NativeMusicDock.placement(value) else { return }
+            onDockPlacement(bottom)
+            return
+        }
         guard message.name == Self.connectHandler, message.world == .defaultClient,
               permitsConnect(isMainFrame: frame.isMainFrame, frameURL: frame.request.url, documentURL: message.webView?.url),
               origin.protocol == Self.scheme, origin.host == root.host, origin.port == 0 else { return }
@@ -545,6 +618,7 @@ private struct GPUIWebView: UIViewRepresentable {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard active, webView.url == entry else { return }
+        setDockHeight(dockHeight, in: webView, force: true)
         // iOS reports capture (including mirroring) without identifying the
         // receiver. Don't infer AirPlay video from an audio route.
         gameDisplayObservation = NotificationCenter.default.publisher(for: UIScreen.capturedDidChangeNotification)

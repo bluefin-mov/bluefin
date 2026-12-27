@@ -924,35 +924,27 @@ private struct DeviceMusicPlayer: View {
     @State private var showingLyrics = false
     private var duration: Double { max(1, Double(player.item.RunTimeTicks ?? 0) / 10_000_000) }
     var body: some View {
-        GeometryReader { geometry in
-            ScrollView {
-                VStack(spacing: 24) {
-                    HStack {
-                        Button { dismiss() } label: { Image(systemName: "chevron.down").frame(width: 44, height: 44) }
-                            .accessibilityLabel("Close Now Playing")
-                        Spacer()
-                        Text("NOW PLAYING").font(.caption.weight(.semibold)).tracking(2).foregroundStyle(.secondary)
-                        Spacer()
-                        Button { model.stopPlayback(player); dismiss() } label: { Image(systemName: "stop.fill").frame(width: 44, height: 44) }
-                            .accessibilityLabel("Stop playback")
-                    }
-                    let layout = NowPlayingLayout(viewport: geometry.size, largeText: typeSize.isAccessibilitySize)
-                    if layout.wide {
-                        HStack(alignment: .top, spacing: 30) {
-                            cover.frame(width: layout.coverSize, height: layout.coverSize)
-                            controls.frame(maxWidth: 520)
-                        }
-                    } else {
-                        cover.frame(width: layout.coverSize, height: layout.coverSize)
-                        controls.frame(maxWidth: 520)
-                    }
-                    if showingLyrics && !player.isSharedSong {
-                        PublicLyricsView(request: PublicLyricsRequest(item: player.item),
-                            context: store.accountContext, position: { player.lyricPositionSeconds },
-                            onSeek: { player.seek(seconds: $0) })
-                            .id(player.id).frame(maxWidth: 820)
-                    }
-                }.padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: 1100).frame(maxWidth: .infinity)
+        VStack(spacing: 0) {
+            HStack {
+                Button { dismiss() } label: { Image(systemName: "chevron.down").frame(width: 44, height: 44) }
+                    .accessibilityLabel("Close Now Playing")
+                Spacer()
+                Text("NOW PLAYING").font(.caption.weight(.semibold)).tracking(2).foregroundStyle(.secondary)
+                Spacer()
+                Button { model.stopPlayback(player); dismiss() } label: { Image(systemName: "stop.fill").frame(width: 44, height: 44) }
+                    .accessibilityLabel("Stop playback")
+            }
+            .padding(.horizontal, 18)
+            if showingLyrics && !player.isSharedSong {
+                ScrollView {
+                    PublicLyricsView(request: PublicLyricsRequest(item: player.item),
+                        context: store.accountContext, position: { player.lyricPositionSeconds },
+                        onSeek: { player.seek(seconds: $0) })
+                        .id(player.id).frame(maxWidth: 820).padding()
+                }
+                Button("Hide lyrics") { showingLyrics = false }.frame(minHeight: 44)
+            } else {
+                FittedMusicPage { cover } controls: { controls }
             }
         }.background(BluefinBackground())
             .collapseNowPlayingOnSwipe { dismiss() }
@@ -960,8 +952,8 @@ private struct DeviceMusicPlayer: View {
     private var cover: some View { MusicCover(item: player.item, radius: 18).aspectRatio(1, contentMode: .fit) }
     @ViewBuilder private var controls: some View {
         if player.isSharedSong {
-            VStack(alignment: .leading, spacing: 16) {
-                Text(player.item.title).font(.title.bold())
+            VStack(alignment: .leading, spacing: 6) {
+                Text(player.item.title).font(.title2.bold()).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
                 Text("Shared song").font(.title3).foregroundStyle(.secondary)
                 SharedSongControls(playback: player)
                 if let failure = player.failure { Text(failure).font(.callout).foregroundStyle(.secondary) }
@@ -971,9 +963,9 @@ private struct DeviceMusicPlayer: View {
         }
     }
     private var localControls: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(player.item.title).font(.title.bold())
-            Text("On this device").font(.title3).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(player.item.title).font(.title2.bold()).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+            Text("On this device").font(.subheadline).foregroundStyle(.secondary)
             Slider(value: Binding(get: { min(duration, player.positionSeconds) }, set: { player.seek(seconds: $0) }), in: 0...duration)
                 .accessibilityLabel("Playback position").tint(BluefinStyle.brand)
             HStack { Text(musicTime(player.positionSeconds)); Spacer(); Text(musicTime(duration)) }
@@ -1002,7 +994,7 @@ private struct DeviceMusicPlayer: View {
             MusicVolumeControl().frame(height: 40)
             #endif
             Button { showingLyrics.toggle() } label: {
-                Label(showingLyrics ? "Hide lyrics" : "Lyrics", systemImage: "quote.bubble")
+                Label("Lyrics", systemImage: "quote.bubble").frame(minHeight: 44)
             }.accessibilityValue(showingLyrics ? "Expanded" : "Collapsed")
             if let failure = player.failure { Text(failure).font(.callout).foregroundStyle(.secondary) }
             if let problem = model.problem { Text(problem).font(.callout).foregroundStyle(.secondary) }

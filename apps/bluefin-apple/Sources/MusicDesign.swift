@@ -202,6 +202,75 @@ struct NowPlayingLayout {
     }
 }
 
+#if !os(tvOS)
+/// The header is outside this viewport. Measure transport and metadata first
+/// and give the artwork the remaining space. A large type size or error text
+/// can still make the content scroll, without moving the dismiss button.
+struct NowPlayingFit: Layout {
+    let viewport: CGSize
+    let largeText: Bool
+
+    struct Frames {
+        let cover: CGRect
+        let controls: CGRect
+        var height: CGFloat { max(cover.maxY, controls.maxY) }
+    }
+
+    var wide: Bool { NowPlayingLayout(viewport: viewport, largeText: largeText).wide }
+    var gap: CGFloat { wide ? 24 : (viewport.height < 640 ? 10 : 20) }
+    var artLimit: CGFloat {
+        if wide { return max(1, min(410, viewport.width * 0.39, viewport.height, viewport.width - 288 - gap)) }
+        return max(1, min(410, viewport.width))
+    }
+    var controlsWidth: CGFloat {
+        max(1, min(520, viewport.width - (wide ? artLimit + gap : 0)))
+    }
+    func frames(controlsHeight: CGFloat) -> Frames {
+        let h = max(0, controlsHeight)
+        let side = wide ? artLimit : min(artLimit, max(largeText ? 96 : 72, viewport.height - gap - h))
+        let left = max(0, (viewport.width - (wide ? side + gap + controlsWidth : side)) / 2)
+        let y = max(0, (viewport.height - (wide ? side : side + gap + h)) / 2)
+        let cover = CGRect(x: left, y: y, width: side, height: side)
+        return Frames(cover: cover, controls: CGRect(
+            x: wide ? cover.maxX + gap : (viewport.width - controlsWidth) / 2,
+            y: wide ? max(0, (viewport.height - h) / 2) : cover.maxY + gap,
+            width: controlsWidth, height: h))
+    }
+
+    private func measure(_ subviews: Subviews) -> Frames {
+        frames(controlsHeight: subviews[1].sizeThatFits(.init(width: controlsWidth, height: nil)).height)
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        CGSize(width: viewport.width, height: max(viewport.height, measure(subviews).height))
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let fitted = measure(subviews)
+        for (view, frame) in zip(subviews, [fitted.cover, fitted.controls]) {
+            view.place(at: CGPoint(x: bounds.minX + frame.midX, y: bounds.minY + frame.midY),
+                       anchor: .center, proposal: ProposedViewSize(frame.size))
+        }
+    }
+}
+
+struct FittedMusicPage<Artwork: View, Controls: View>: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ViewBuilder let artwork: () -> Artwork
+    @ViewBuilder let controls: () -> Controls
+
+    var body: some View {
+        GeometryReader { region in
+            ScrollView {
+                NowPlayingFit(viewport: region.size, largeText: typeSize.isAccessibilitySize) {
+                    artwork().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    controls().frame(maxWidth: .infinity)
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }.padding(.horizontal, 18).padding(.vertical, 6)
+    }
+}
+#endif
+
 extension View {
     @ViewBuilder func collapseNowPlayingOnSwipe(perform collapse: @escaping () -> Void) -> some View {
         #if os(iOS)
@@ -263,6 +332,7 @@ private struct NowPlayingCollapsePan: UIViewRepresentable {
         private weak var marker: Marker?
         private let pan = UIPanGestureRecognizer()
         private var collapsed = false
+        private weak var scrollView: UIScrollView?
 
         init(collapse: @escaping () -> Void) {
             self.collapse = collapse
@@ -305,11 +375,23 @@ private struct NowPlayingCollapsePan: UIViewRepresentable {
 
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard let marker, marker.window != nil else { return false }
+            scrollView = nil
+            var view = touch.view
+            while let next = view {
+                if let scroll = next as? UIScrollView {
+                    scrollView = scroll
+                    break
+                }
+                view = next.superview
+            }
             return marker.bounds.contains(touch.location(in: marker))
         }
 
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             guard let pan = recognizer as? UIPanGestureRecognizer else { return false }
+            if let scrollView, scrollView.contentOffset.y > -scrollView.adjustedContentInset.top + 1 {
+                return false
+            }
             let velocity = pan.velocity(in: pan.view)
             return velocity.y > 1.5 * abs(velocity.x)
         }

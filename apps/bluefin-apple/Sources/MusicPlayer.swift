@@ -400,9 +400,9 @@ struct MusicMiniPlayer: View {
                         Text(playback.item.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                         Text(playback.item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Spacer()
-                }
-            }.buttonStyle(.plain).accessibilityLabel("Now playing, \(playback.item.title)")
+                    Spacer(minLength: 0)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("Now playing, \(playback.item.title)").accessibilityIdentifier("expandMusicPlayer")
             HStack(spacing: 16) {
                 if textSize.isAccessibilitySize { Spacer(minLength: 0) }
                 Button { playback.toggle() } label: { Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").font(.title3).frame(width: 44, height: 44) }
@@ -455,6 +455,7 @@ struct MusicPlayer: View {
     @State private var integrationsVisible = false
     @State private var favorite = false
     @State private var favoriteBusy = false
+    @State private var helpVisible = false
     @State private var problem: String?
     private var atmosphereIdentity: String {
         "\(store.accountContext)/\(playback.item.Id)/\(playback.freeLibraryItem?.artworkURL?.absoluteString ?? "")"
@@ -464,16 +465,22 @@ struct MusicPlayer: View {
     var body: some View {
         GeometryReader { geometry in
             VStack(spacing: 0) {
-                playerHeader.padding(.horizontal, 20).padding(.vertical, 12)
+                playerHeader.padding(.horizontal, 18).padding(.vertical, geometry.size.height < 500 ? 2 : 8)
                 if lyricsVisible {
                     lyricLayout(size: geometry.size)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
+                    #if os(tvOS)
                     ScrollView {
-                        playerLayout(size: geometry.size)
+                        HStack(alignment: .center, spacing: 70) { cover.frame(maxWidth: 600); controls.frame(maxWidth: 650) }
                             .padding(.horizontal, 28).padding(.top, 18).padding(.bottom, 24)
                             .frame(maxWidth: .infinity)
                     }
+                    #else
+                    FittedMusicPage { cover } controls: {
+                        transport(compact: geometry.size.height < 690 && !dynamicTypeSize.isAccessibilitySize)
+                    }
+                    #endif
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -487,6 +494,9 @@ struct MusicPlayer: View {
         .onChange(of: playback.isFavorite) { favorite = $0 }
         .sheet(isPresented: $queueVisible) { queue.environmentObject(store) }
         .sheet(isPresented: $addToPlaylist) { MusicPlaylistPicker(items: [playback.item]).environmentObject(store) }
+        .sheet(isPresented: $helpVisible) {
+            BluefinNavigation { Form { assistance }.navigationTitle("Playback status") }
+        }
         .sheet(isPresented: $qualityVisible) { AudioQualityView(playback: playback) }
         .sheet(isPresented: $roomVisible) {
             BluefinNavigation {
@@ -552,31 +562,22 @@ struct MusicPlayer: View {
     private var headerMenu: some View {
         Menu {
             Button { addToPlaylist = true } label: { Label("Add to playlist", systemImage: "music.note.list") }
+            #if !os(tvOS)
+            if playback.audioSourceStream != nil || playback.karaoke != nil {
+                Button { qualityVisible = true } label: { Label("Audio quality", systemImage: "waveform") }
+            }
+            if store.session != nil, !store.preview {
+                Button { roomVisible = true } label: {
+                    Label(rooms.listening ? "Listening room" : "Listen together", systemImage: "person.2")
+                }
+            }
+            if LocalAssistanceAvailability.isAvailable && store.signedIn {
+                Button { helpVisible = true } label: { Label("Playback status", systemImage: "info.circle") }
+            }
+            #endif
             Button { integrationsVisible = true } label: { Label("Sharing and apps", systemImage: "square.and.arrow.up") }
         } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
             .modifier(BluefinGlassSurface(cornerRadius: 22)).accessibilityLabel("More music actions")
-    }
-    @ViewBuilder private func playerLayout(size: CGSize) -> some View {
-        #if os(tvOS)
-        HStack(alignment: .center, spacing: 70) { cover.frame(maxWidth: 600); controls.frame(maxWidth: 650) }
-        #else
-        let metrics = NowPlayingLayout(viewport: size, largeText: dynamicTypeSize.isAccessibilitySize)
-        let wide = metrics.wide
-        let artworkSize = metrics.coverSize
-        if #available(iOS 16, *) {
-            let layout = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 36)) : AnyLayout(VStackLayout(spacing: 30))
-            layout { cover.frame(width: artworkSize, height: artworkSize); controls.frame(maxWidth: 520) }
-                .frame(maxWidth: wide ? 1100 : 520)
-        } else {
-            Group {
-                if wide {
-                    HStack(alignment: .top, spacing: 28) { cover.frame(width: artworkSize, height: artworkSize); controls.frame(maxWidth: 520) }
-                } else {
-                    VStack(spacing: 24) { cover.frame(width: artworkSize, height: artworkSize); controls }
-                }
-            }.frame(maxWidth: wide ? 1100 : 520)
-        }
-        #endif
     }
     private var cover: some View {
         Group {
@@ -585,15 +586,21 @@ struct MusicPlayer: View {
             } else { Artwork(item: playback.item, atmosphereIdentity: atmosphereIdentity) }
         }.id(atmosphereIdentity).aspectRatio(1, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)).shadow(color: BluefinStyle.deepNavy.opacity(0.12), radius: 20, y: 12)
     }
-    private var controls: some View {
-        VStack(spacing: 14) {
-            VStack(spacing: 8) {
-                Text(playback.item.title).font(.title.bold()).fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("nowPlayingTitle")
-                Text(playback.item.subtitle).font(.title3).foregroundStyle(.secondary)
+    private var controls: some View { transport(compact: false) }
+    private func transport(compact: Bool) -> some View {
+        VStack(spacing: compact ? 3 : 12) {
+            VStack(spacing: compact ? 1 : 4) {
+                Text(playback.item.title).font(compact ? .headline : .title2.bold())
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : (compact ? 1 : 2))
+                    .accessibilityIdentifier("nowPlayingTitle")
+                if !playback.item.subtitle.isEmpty {
+                    Text(playback.item.subtitle).font(compact ? .subheadline : .body).foregroundStyle(.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                }
             }.multilineTextAlignment(.center).frame(maxWidth: .infinity)
-            if playback.audioSourceStream != nil || playback.karaoke != nil { qualityBadge }
+            if (!compact || !playback.isLibraryPlayback) && (playback.audioSourceStream != nil || playback.karaoke != nil) { qualityBadge }
             if (playback.item.RunTimeTicks ?? 0) > 0 {
-            VStack(spacing: 8) {
+            VStack(spacing: compact ? 0 : 6) {
                 #if os(iOS)
                 Slider(value: Binding(get: { min(duration, playback.positionSeconds) }, set: { playback.seek(seconds: $0) }), in: 0...duration).accessibilityLabel("Playback position")
                 #else
@@ -618,7 +625,7 @@ struct MusicPlayer: View {
                     }.accessibilityLabel("Shuffle").accessibilityValue(store.musicShuffled ? "On" : "Off").frame(maxWidth: .infinity)
                     Button { Task { await store.skipMusic(-1) } } label: { Image(systemName: "backward.fill").font(.title).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Previous track").disabled(store.startingPlayback || (store.musicRepeat != .all && (playback.roomControlID == nil || store.musicRepeat != .one) && store.musicIndex <= 0 && (playback.roomControlID == nil || playback.positionSeconds <= 3))).frame(maxWidth: .infinity)
                 }
-                Button { playback.toggle() } label: { Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").font(.system(size: 42)).frame(width: 70, height: 70) }.accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
+                Button { playback.toggle() } label: { Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").font(.system(size: compact ? 32 : 42)).frame(width: 64, height: compact ? 50 : 66) }.accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
                 if hasQueue {
                     Button { Task { await store.skipMusic(1) } } label: { Image(systemName: "forward.fill").font(.title).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Next track").disabled(store.startingPlayback || (store.musicRepeat != .all && (playback.roomControlID == nil || store.musicRepeat != .one) && store.musicIndex + 1 >= store.musicQueue.count)).frame(maxWidth: .infinity)
                     Button { store.cycleMusicRepeat() } label: {
@@ -662,10 +669,11 @@ struct MusicPlayer: View {
             #if os(iOS)
             HStack(spacing: 12) {
                 Image(systemName: "speaker.fill").foregroundStyle(.secondary).accessibilityHidden(true)
-                MusicVolumeControl().frame(minHeight: 44)
+                MusicVolumeControl().frame(height: 44)
                 Image(systemName: "speaker.wave.3.fill").foregroundStyle(.secondary).accessibilityHidden(true)
             }
             #endif
+            #if os(tvOS)
             if playback.isLibraryPlayback, store.session != nil, !store.preview {
                 Button { roomVisible = true } label: {
                     Label(rooms.listening ? "Listening room" : "Listen together", systemImage: "person.2")
@@ -675,11 +683,23 @@ struct MusicPlayer: View {
                     if let failure = rooms.failure { Text(failure).font(.footnote).foregroundStyle(.secondary) }
                 }
             }
+            #else
+            if rooms.listening, playback.isLibraryPlayback {
+                Button("Listening room") { roomVisible = true }
+                Text("Playback and queue changes apply to everyone in this room.").font(.caption).foregroundStyle(.secondary)
+                if let failure = rooms.failure { Text(failure).font(.footnote).foregroundStyle(.secondary) }
+            }
+            #endif
             if let failure = playback.failure { Text(failure).font(.callout).foregroundStyle(BluefinStyle.text) }
             if let failure = playback.reportingFailure { Text(failure).font(.footnote).foregroundStyle(BluefinStyle.secondaryText) }
-            LocalAssistancePlayback(status: playback.failure != nil ? .failed : playback.isBuffering ? .buffering : playback.isStopped ? .stopped : playback.isPlaying ? .playing : .paused,
-                context: store.accountContext)
+            #if os(tvOS)
+            assistance
+            #endif
         }
+    }
+    private var assistance: some View {
+        LocalAssistancePlayback(status: playback.failure != nil ? .failed : playback.isBuffering ? .buffering : playback.isStopped ? .stopped : playback.isPlaying ? .playing : .paused,
+            context: store.accountContext)
     }
     private var qualityBadge: some View {
         Button { qualityVisible = true } label: {
