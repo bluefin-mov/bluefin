@@ -25,14 +25,25 @@ import UIKit
         for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
             XCUIDevice.shared.orientation = orientation
             XCTAssertTrue(mini.waitForExistence(timeout: 20))
+            let window = app.windows.firstMatch
+            let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                let frame = window.frame
+                return !frame.isEmpty && (frame.width > frame.height) == (orientation == .landscapeLeft)
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 10), .completed)
+            let screen = window.frame
+            XCTAssertTrue(screen.contains(mini.frame))
             XCTAssertTrue(mini.isHittable)
-            attach(app, phase: "Dock \(orientation.rawValue)")
+            attach(app, phase: "Dock \(orientation.rawValue)", fullScreen: true)
             mini.tap()
             XCTAssertTrue(title.waitForExistence(timeout: 10))
             XCTAssertEqual(title.label, "Original audio check")
             XCTAssertTrue(app.buttons["Close Now Playing"].isHittable)
             XCTAssertTrue(app.buttons["musicPlayPause"].isHittable)
-            attach(app, phase: "Now Playing \(orientation.rawValue)")
+            for element in [title, app.buttons["Close Now Playing"], app.buttons["musicPlayPause"]] {
+                XCTAssertTrue(screen.contains(element.frame), "Player control \(element.frame) outside \(screen)")
+            }
+            attach(app, phase: "Now Playing \(orientation.rawValue)", fullScreen: true)
             let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.3))
             start.press(forDuration: 0.08, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.77)))
             XCTAssertTrue(mini.waitForExistence(timeout: 10))
@@ -175,8 +186,9 @@ import UIKit
                       "The production player must not overlap visible native navigation", file: file, line: line)
     }
 
-    private func attach(_ app: XCUIApplication, phase: String) {
-        let screenshot = XCTAttachment(screenshot: app.screenshot())
+    private func attach(_ app: XCUIApplication, phase: String, fullScreen: Bool = false) {
+        // Cropping to the app during rotation can use the previous orientation's bounds.
+        let screenshot = XCTAttachment(screenshot: fullScreen ? XCUIScreen.main.screenshot() : app.screenshot())
         screenshot.name = "LibraryTabs \(phase) actual screen"
         screenshot.lifetime = .keepAlways
         add(screenshot)
