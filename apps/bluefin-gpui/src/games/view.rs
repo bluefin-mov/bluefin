@@ -97,6 +97,33 @@ fn cover(index: usize, s: f32) -> gpui::Div {
             0x08253e,
             "M18 55h28l-4-24H22zM16 31h32M23 30V16h18v14M17 16h30L32 4zM14 21l-9-3M50 21l9-3M22 41h20",
         ),
+        MAKER => (
+            0x5870c5,
+            0x16485b,
+            "M9 7h46v50H9zM18 47V17h21v10H28v10h17V17M28 47h27",
+        ),
+        i if (EXTRAS..MAKER).contains(&i) => [
+            (
+                0x276153,
+                0x103353,
+                "M32 8a18 18 0 0 0-10 33v7h20v-7A18 18 0 0 0 32 8M25 55h14M32 39V26M25 22l7 6 7-6",
+            ),
+            (
+                0x236ab1,
+                0x29325d,
+                "M6 6h52v52H6zM15 49h.1M26 38h.1M37 27h.1M48 16h.1M12 52l40-40M16 22h.1M45 46h.1",
+            ),
+            (
+                0x764475,
+                0x352443,
+                "M12 55V9l36 10-36 9M5 55h54M35 46l10-14 10 14z",
+            ),
+            (
+                0xa45732,
+                0x512d50,
+                "M9 9h19v19H9zM36 9h19v19H36zM9 36h19v19H9zM37 45h17M48 39l6 6-6 6",
+            ),
+        ][i - EXTRAS],
         i if (PARTIES..BUILTINS).contains(&i) => (
             0xb13c74,
             0x49228a,
@@ -211,6 +238,16 @@ impl Bluefin {
             )
         }
         header = header.child(text(controls, 14., secondary));
+        if g.group == Group::Emulators {
+            let label = if cfg!(target_os = "tvos") {
+                "Play the Retro shelf here or open a separate emulator on Apple TV."
+            } else if cfg!(target_family = "wasm") {
+                "NES and CHIP-8 run here. For other systems, install a separate app and open your game there."
+            } else {
+                "NES, Game Boy, Game Boy Color and CHIP-8 run here. For other systems, install an emulator and set it as the default app for that file type."
+            };
+            header = header.child(text(label, 16., ink));
+        }
         let mut tabs = div().flex().flex_wrap().gap_1().mt_1();
         for (id, (group, label)) in Group::TABS.into_iter().enumerate() {
             let active = group == g.group;
@@ -312,6 +349,8 @@ impl Bluefin {
                     let mode=match id{
                         0 if !g.saved.is_null()=>"Resume",
                         1|9=>"2 players here",
+                        i if i==EXTRAS+1=>"Solo or 2 players",
+                        MAKER=>"Create and play",
                         i if i==CLASSICS+4=>"2 players here",
                         2 if CONNECT=>"Solo or invite phones",
                         7|8 if CONNECT=>"2 players here or online",
@@ -327,9 +366,9 @@ impl Bluefin {
                 Row::Phone=>("Use a CHIP-8 file on your phone".into(),"Scan a code, choose a .ch8 file on your phone and play it on this screen. Keep the phone page open.".into(),"Phone and your own game file required".into()),
                 Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Choose .ch8 games or your installed Steam app manifests (.acf)."}else if cfg!(target_family="wasm"){"Choose your own .ch8 files to play here."}else{"Choose CHIP-8, NES, emulator files, Steam manifests or Moonlight shortcuts."}.into(),"Use only games you have permission to play".into()),
+                Row::Files=>("Add game files".into(),if shelf::browser_desktop(){"Play .nes, .ch8 or .bluefin-level files here. Add .acf for Steam."}else if cfg!(target_family="wasm"){"Play your own .nes, .ch8 or .bluefin-level files here."}else{"Play NES, Game Boy, Game Boy Color, CHIP-8 or a .bluefin-level here. Other systems use your default emulator."}.into(),"Use only games you have permission to play".into()),
                 #[cfg(not(target_os="tvos"))]
-                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .ch8 games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .ch8 games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
+                Row::Folder=>("Add a folder".into(),if shelf::browser_desktop(){"Select a folder of .nes, .ch8 or .bluefin-level games or Steam’s steamapps folder. Files stay here."}else if cfg!(target_family="wasm"){"Choose a folder of .nes, .ch8 or .bluefin-level games. Files stay on your device."}else{"Scan a ROM library, mounted NAS share or Steam library including subfolders."}.into(),"Up to 5,000 games  ·  This session".into()),
                 #[cfg(not(any(target_os="tvos",target_family="wasm")))]
                 Row::Remember=>if g.library.remembered{("Forget remembered folder".into(),"Stop loading it on future launches. Games stay available until you close Bluefin.".into(),"This device only".into())}else{("Remember this folder".into(),"Add a folder first, then choose this to reload its games automatically.".into(),"This device only".into())},
                 Row::Page(n)=>(if n<g.offset{"Previous games"}else{"More games"}.into(),format!("Page {} of {}",n/shelf::PAGE+1,g.personal.len().div_ceil(shelf::PAGE)),String::new()),
@@ -452,7 +491,9 @@ impl Bluefin {
                             .bg(rgb(0x8eafcc)),
                     )
                 }
-                row = row.child(lane)
+                row = row.child(lane.id(("reef-lane", y * 5 + x)).cursor_pointer().on_click(
+                    cx.listener(move |app, _, _, cx| app.game_key(&format!("lane-{x}"), cx)),
+                ))
             }
             grid = grid.child(row)
         }
@@ -468,7 +509,9 @@ impl Bluefin {
                     if r.lost {
                         "Retry"
                     } else if r.running {
-                        "Hold"
+                        "Pause"
+                    } else if r.score > 0 {
+                        "Resume"
                     } else {
                         "Start"
                     },
@@ -595,7 +638,7 @@ impl Bluefin {
             .when(cfg!(target_family = "wasm"), |d| d.font_family("Inter"))
             .pt(area.origin.y)
             .pl(area.origin.x);
-        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        #[cfg(not(target_os = "tvos"))]
         if matches!(play, Play::Nes(_)) {
             root = root.on_key_up(cx.listener(|app, event: &gpui::KeyUpEvent, _, _| {
                 if let Some(Play::Nes(game)) = &mut app.games.play {
@@ -615,6 +658,56 @@ impl Bluefin {
             .flex_none()
             .px_3()
             .py_2();
+        if g.guiding {
+            let controls = if tv {
+                "Use the direction ring. Press the center to select. Back opens Menu."
+            } else if g.pad.status & 128 != 0 {
+                "Use the D-pad and the bottom face button to select. Back opens Menu."
+            } else if search_input::touch_first() {
+                "Tap the board or the labeled controls. Tap Menu to pause."
+            } else {
+                "Use the arrow keys. Enter selects. Escape opens Menu."
+            };
+            let size = if tv {
+                23.
+            } else if tight {
+                15.
+            } else {
+                17.
+            };
+            let mut guide = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .flex_none()
+                .my_auto()
+                .w(px((width - 48.).clamp(220., 580.)))
+                .child(text("How to play", size, MINT))
+                .child(text(title, size * 1.45, WHITE).font_weight(FontWeight::BOLD))
+                .child(text(g.instructions(), size, WHITE));
+            if !matches!(play, Play::Maker(_))
+                && g.index != MAKER
+                && !matches!(play, Play::Display)
+                && g.index < BUILTINS
+                && (g.index < CLASSICS || g.index >= PARTIES)
+            {
+                guide = guide.child(text(controls, size - 1., MUTED));
+            }
+            if g.can_invite() && g.room.is_none() {
+                guide = guide.child(text(
+                    "To play together, open Menu and choose Invite.",
+                    size - 1.,
+                    MINT,
+                ));
+            }
+            return root.child(content.child(guide.child(action(
+                "guide-done",
+                "Return to game",
+                true,
+                "enter",
+                cx,
+            ))));
+        }
         if let Some(i) = g.pause {
             let mut menu = div()
                 .flex()
@@ -627,6 +720,13 @@ impl Bluefin {
                     text("Paused", if tight { 22. } else { 30. }, WHITE)
                         .font_weight(FontWeight::BOLD),
                 );
+            if !g.notice.is_empty() {
+                menu = menu.child(
+                    text(g.notice.clone(), 15., MINT)
+                        .max_w(px((width - 48.).min(400.)))
+                        .text_center(),
+                );
+            }
             for (j, name) in g.options().into_iter().enumerate() {
                 menu = menu.child(
                     div()
@@ -642,16 +742,20 @@ impl Bluefin {
                         .cursor_pointer()
                         .child(text(name, 18., if i == j { NAVY } else { WHITE }))
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.games.pause_action(j);
+                            app.game_option(j, cx);
                             cx.notify();
                         })),
                 );
             }
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            if matches!(play, Play::Nes(_)) {
+            #[cfg(not(target_os = "tvos"))]
+            if let Play::Nes(game) = play {
                 menu = menu
                     .child(text(
-                        "TetaNES 1.0.0  ·  Last console resumes this session",
+                        if game.system() == "NES" {
+                            "TetaNES 1.0.0 · Session only"
+                        } else {
+                            "vibe-emu-core 0.1.0 · Session only"
+                        },
                         14.,
                         MINT,
                     ))
@@ -661,7 +765,7 @@ impl Bluefin {
                             .w(px((width - 48.).clamp(220., 600.)))
                             .max_h(px(110.))
                             .overflow_y_scroll()
-                            .child(text(include_str!("TETANES-LICENSE-MIT"), 13., MUTED)),
+                            .child(text(game.notices(), 13., MUTED)),
                     );
             }
             if let Play::Chip(_) = play
@@ -739,9 +843,12 @@ impl Bluefin {
             );
         }
         let (status, help) = match play {
-            Play::Setup(_) | Play::Table(_) | Play::Party(_) | Play::Arcade(_) => {
-                (String::new(), "")
-            }
+            Play::Maker(_)
+            | Play::Extra(_)
+            | Play::Setup(_)
+            | Play::Table(_)
+            | Play::Party(_)
+            | Play::Arcade(_) => (String::new(), ""),
             Play::Chip(_) if (CLASSICS..PARTIES).contains(&g.index) => (
                 format!("{}  ·  CC0", collection::author(g.index - CLASSICS)),
                 collection::help(g.index - CLASSICS),
@@ -770,7 +877,7 @@ impl Bluefin {
                 if g.sharing() {
                     "Slower pace for screen sharing"
                 } else {
-                    "Aim for the gap nearest your fin."
+                    "Select to start or pause. Tap a lane or use Left and Right to reach the next gap."
                 },
             ),
             Play::Quiz(q) => (
@@ -802,20 +909,21 @@ impl Bluefin {
                 .into(),
                 "Tap a key or press 0–9 and A–F.",
             ),
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            #[cfg(not(target_os = "tvos"))]
             Play::Nes(game) => (
                 if game.sound() {
-                    "NES".into()
+                    game.system().into()
                 } else {
-                    "NES  ·  Audio unavailable".into()
+                    format!("{}  ·  Audio unavailable", game.system())
                 },
-                if g.pad.status & 128 != 0 {
+                if search_input::touch_first() {
+                    "Hold the buttons to play. Start begins the game."
+                } else if g.pad.status & 128 != 0 {
                     "D-pad to move  ·  A / B  ·  Start / Select  ·  Y for menu"
                 } else {
                     "Arrows to move  ·  X / Z for A / B  ·  Enter to start  ·  Space to select  ·  Esc for menu"
                 },
             ),
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Play::External => (
                 "Open another app?".into(),
@@ -836,6 +944,15 @@ impl Bluefin {
                     .font_weight(FontWeight::BOLD)
                     .truncate(),
             )
+            .when(!tv && g.has_help(), |row| {
+                row.child(action(
+                    "game-help",
+                    if width < 440. { "Help" } else { "How to play" },
+                    false,
+                    "how-to",
+                    cx,
+                ))
+            })
             .child(action(
                 "game-menu",
                 if matches!(play, Play::Table(_)) && g.can_invite() && g.room.is_none() {
@@ -872,6 +989,8 @@ impl Bluefin {
         let inner_height = (height - 78.).max(165.);
         body = match play {
             Play::Setup(_) => unreachable!(),
+            Play::Maker(m) => body.child(m.view(inner_width, inner_height, cx)),
+            Play::Extra(m) => body.child(m.view(inner_width, inner_height, cx)),
             Play::Arcade(a) => body.child(a.view(inner_width, inner_height, g.cursor, cx)),
             Play::Table(t) => body.child(t.view(inner_width, inner_height, g.cursor, cx)),
             Play::Party(p) => {
@@ -931,18 +1050,34 @@ impl Bluefin {
                 }
                 body.child(panel.child(self.game_grid(keys, cx)))
             }
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Play::Nes(_) => {
-                let h = (height - if tight { 123. } else { 154. })
-                    .min((width - 32.) * 240. / 256.)
-                    .max(120.);
-                if let Some(frame) = &g.image {
-                    body.child(img(frame.clone()).w(px(h * 256. / 240.)).h(px(h)))
+            #[cfg(not(target_os = "tvos"))]
+            Play::Nes(game) => {
+                let controls = search_input::touch_first()
+                    || cfg!(target_family = "wasm") && g.pad.status & 128 == 0;
+                let ratio = if game.system() == "NES" {
+                    256. / 240.
                 } else {
-                    body
+                    160. / 144.
+                };
+                let horizontal = controls && width > 600. && height < 570.;
+                let h = (height
+                    - if tight { 121. } else { 165. }
+                    - if controls && !horizontal { 158. } else { 0. })
+                .min((width - if horizontal { 306. } else { 32. }) / ratio)
+                .max(100.);
+                let mut panel = div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .when(!horizontal, |d| d.flex_col());
+                if let Some(frame) = &g.image {
+                    panel = panel.child(img(frame.clone()).w(px(h * ratio)).h(px(h)))
                 }
+                if controls {
+                    panel = panel.child(console_pad(cx))
+                }
+                body.child(panel)
             }
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Play::External => body
                 .child(text(g.rows[g.index].description.clone(), 18., WHITE))
@@ -958,8 +1093,8 @@ impl Bluefin {
                     _ => "Player 2 wins",
                 },
                 Play::Chip(_) => "Stopped. Check CHIP-8 compatibility.",
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                Play::Nes(_) => "Program stopped. Open your emulator from Menu.",
+                #[cfg(not(target_os = "tvos"))]
+                Play::Nes(_) => "Program stopped. Check game compatibility.",
                 _ => "End of run",
             };
             body = body.child(text(msg, 18., MINT));
@@ -995,4 +1130,73 @@ impl Bluefin {
         root = root.child(content.child(stage));
         root
     }
+}
+
+impl Games {
+    fn has_help(&self) -> bool {
+        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        if matches!(self.play, Some(Play::External)) {
+            return false;
+        }
+        true
+    }
+}
+
+#[cfg(not(target_os = "tvos"))]
+fn console_pad(cx: &mut Context<Bluefin>) -> gpui::Div {
+    let mut panel = div().flex().flex_col().items_center().gap_1();
+    for row in [
+        vec![("↑", "up"), ("Start", "enter"), ("Select", "space")],
+        vec![
+            ("←", "left"),
+            ("↓", "down"),
+            ("→", "right"),
+            ("B", "z"),
+            ("A", "x"),
+        ],
+    ] {
+        let mut strip = div().flex().gap_1();
+        for (label, key) in row {
+            strip = strip.child(
+                div()
+                    .id(key)
+                    .min_w(px(48.))
+                    .px_2()
+                    .h(px(48.))
+                    .rounded(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(if key == "x" || key == "z" {
+                        0x216964
+                    } else {
+                        PANEL
+                    }))
+                    .child(text(label, 19., WHITE))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |app, _, _, cx| app.game_key(key, cx)),
+                    )
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |app, _, _, _| {
+                            if let Some(Play::Nes(game)) = &mut app.games.play {
+                                game.key(key, false)
+                            }
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |app, _, _, _| {
+                            if let Some(Play::Nes(game)) = &mut app.games.play {
+                                game.key(key, false)
+                            }
+                        }),
+                    ),
+            )
+        }
+        panel = panel.child(strip);
+    }
+    panel
 }

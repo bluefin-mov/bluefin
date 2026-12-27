@@ -1015,6 +1015,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "vibe-emu-core",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -9318,6 +9319,12 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vibe-emu-core"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eacf46e09fbbd47fb45229995fb44c9ade8a260ae45d5b3699e64a1a7142c505"
 
 [[package]]
 name = "vswhom"

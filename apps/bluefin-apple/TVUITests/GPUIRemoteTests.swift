@@ -192,6 +192,37 @@ import XCTest
         expect("Home page menu-0")
     }
 
+    func testGamesGuideAndMaker() {
+        launch()
+        press(.down, 6)
+        press(.select)
+        expect("Games page game-0")
+        press(.down, 5)
+        expect("Games page game-5")
+        press(.select)
+        press(.right)
+        press(.select)
+        press(.menu)
+        expect("Games page game-paused-0")
+        press(.down, 2)
+        press(.select)
+        expect("Games page game-paused-2")
+        press(.select)
+        expect("Games page game-cell-0")
+        press(.menu, 2)
+        expect("Games page game-5")
+        press(.down, 4)
+        expect("Games page game-9")
+        press(.select)
+        press(.menu)
+        press(.down, 2)
+        press(.select)
+        expect("Games page game-cell-0")
+        press(.right)
+        press(.menu, 2)
+        expect("Games page game-9")
+    }
+
     func testBeaconSprintWithRemote() {
         launch()
         press(.down, 6)

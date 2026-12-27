@@ -1,7 +1,36 @@
-//! Desktop player for a bounded subset of iNES. TetaNES owns CPU, PPU,
+//! Shared local console player. TetaNES owns NES CPU, PPU,
 //! APU and mapper behavior. No path, external save or device goes to the core.
 use super::*;
+#[cfg(not(target_family = "wasm"))]
 use bluefin_universal::gamepad::GameAudio;
+#[cfg(not(target_family = "wasm"))]
+use vibe_emu_core::{
+    Cartridge, GameBoy, Model,
+    audio_queue::AudioConsumer,
+    gameboy::{Button, Buttons, FrameSource, RunStop},
+};
+#[cfg(target_family = "wasm")]
+struct GameAudio;
+#[cfg(target_family = "wasm")]
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/game-controls.js")]
+extern "C" {
+    fn consoleAudio() -> bool;
+    fn consoleSamples(samples: &[f32]);
+    fn silenceConsole();
+}
+#[cfg(target_family = "wasm")]
+impl GameAudio {
+    fn new() -> Option<Self> {
+        consoleAudio().then_some(Self)
+    }
+    fn queue(&self, samples: &[f32]) {
+        consoleSamples(samples)
+    }
+    fn clear(&self) {
+        silenceConsole()
+    }
+}
+
 use tetanes_core::{input::JoypadBtn, prelude::*, video::VideoFilter};
 
 pub fn supported(bytes: &[u8]) -> bool {
@@ -44,8 +73,13 @@ const BUTTONS: [(u32, JoypadBtn); 8] = [
     (2048, JoypadBtn::Select),
     (1024, JoypadBtn::Start),
 ];
+enum Hardware {
+    Nes(Box<ControlDeck>),
+    #[cfg(not(target_family = "wasm"))]
+    Handheld(Box<GameBoy>, AudioConsumer, bool),
+}
 pub struct Console {
-    deck: ControlDeck,
+    hardware: Hardware,
     audio: Option<GameAudio>,
     step: f64,
     elapsed: f64,
@@ -72,8 +106,60 @@ impl Console {
         } else {
             1000. / 50.007
         };
-        Some(Box::new(Self {
-            deck,
+        Some(Self::from_hardware(Hardware::Nes(Box::new(deck)), step))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    pub fn handheld(data: Vec<u8>) -> Option<Box<Self>> {
+        if !(32768..=8388608).contains(&data.len())
+            || data[0x148] > 8
+            || data.len() != (32768usize << data[0x148])
+            || data[0x149] > 5
+            || !matches!(data[0x147],0..=3|5|6|8|9|0x0f..=0x13|0x19..=0x1e)
+        {
+            return None;
+        }
+        let cart = Cartridge::try_from_bytes(data).ok()?;
+        let color = cart.supports_cgb();
+        let model = if color {
+            Model::Cgb(Default::default())
+        } else {
+            Model::default()
+        };
+        let mut gb = Box::new(GameBoy::with_cartridge(model, cart, None).ok()?);
+        let audio = gb.enable_audio(48000);
+        Some(Self::from_hardware(
+            Hardware::Handheld(gb, audio, color),
+            1000. * 70224. / 4194304.,
+        ))
+    }
+    pub fn system(&self) -> &'static str {
+        match &self.hardware {
+            Hardware::Nes(_) => "NES",
+            #[cfg(not(target_family = "wasm"))]
+            Hardware::Handheld(_, _, color) => {
+                if *color {
+                    "Game Boy Color"
+                } else {
+                    "Game Boy"
+                }
+            }
+        }
+    }
+    pub fn notices(&self) -> &'static str {
+        match &self.hardware {
+            Hardware::Nes(_) => include_str!("TETANES-LICENSE-MIT"),
+            #[cfg(not(target_family = "wasm"))]
+            Hardware::Handheld(..) => concat!(
+                "vibe-emu-core 0.1.0\n",
+                include_str!("VIBE-LICENSE-MIT"),
+                "\nSameBoy\n",
+                include_str!("SAMEBOY-LICENSE")
+            ),
+        }
+    }
+    fn from_hardware(hardware: Hardware, step: f64) -> Box<Self> {
+        Box::new(Self {
+            hardware,
             audio: None,
             step,
             elapsed: step,
@@ -81,7 +167,7 @@ impl Console {
             pulses: 0,
             blocked: 0,
             stopped: false,
-        }))
+        })
     }
     pub fn resume(&mut self, pad: u32) {
         self.blocked = pad;
@@ -132,25 +218,115 @@ impl Console {
         self.elapsed %= self.step;
         for _ in 0..frames {
             let held = (pad & !self.blocked) | self.keyboard | std::mem::take(&mut self.pulses);
-            let input = self.deck.joypad_mut(Player::One);
-            for (bit, button) in BUTTONS {
-                input.set_button(button, held & bit != 0)
-            }
-            if self.deck.clock_frame().is_err() {
-                self.stopped = true;
-                self.silence();
-                return None;
-            }
-            if let Some(audio) = &self.audio {
-                audio.queue(self.deck.audio_samples())
+            match &mut self.hardware {
+                Hardware::Nes(deck) => {
+                    let input = deck.joypad_mut(Player::One);
+                    for (bit, button) in BUTTONS {
+                        input.set_button(button, held & bit != 0)
+                    }
+                    if deck.clock_frame().is_err() {
+                        self.stopped = true;
+                        self.silence();
+                        return None;
+                    }
+                    if let Some(audio) = &self.audio {
+                        audio.queue(deck.audio_samples())
+                    }
+                }
+                #[cfg(not(target_family = "wasm"))]
+                Hardware::Handheld(gb, samples, _) => {
+                    let mut buttons = Buttons::default();
+                    for ((bit, _), button) in BUTTONS.into_iter().zip([
+                        Button::Up,
+                        Button::Down,
+                        Button::Left,
+                        Button::Right,
+                        Button::A,
+                        Button::B,
+                        Button::Select,
+                        Button::Start,
+                    ]) {
+                        buttons = buttons.with(button, held & bit != 0);
+                    }
+                    gb.set_buttons(vibe_emu_core::gameboy::Player::One, buttons);
+                    if gb.run_until_frame(70224).stop == RunStop::Fault {
+                        self.stopped = true;
+                        self.silence();
+                        return None;
+                    }
+                    let mut mono = [0f32; 1024];
+                    let mut n = 0;
+                    while n < mono.len() {
+                        let Some((l, r)) = samples.pop_stereo() else {
+                            break;
+                        };
+                        mono[n] = (l as f32 + r as f32) / 65536.;
+                        n += 1;
+                    }
+                    if let Some(audio) = &self.audio {
+                        audio.queue(&mono[..n])
+                    }
+                }
             }
         }
-        let frame = image::RgbaImage::from_raw(256, 240, self.deck.frame_buffer().to_vec())?;
+        let frame = match &mut self.hardware {
+            Hardware::Nes(deck) => {
+                image::RgbaImage::from_raw(256, 240, deck.frame_buffer().to_vec())?
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Hardware::Handheld(gb, ..) => {
+                let mut bytes = Vec::with_capacity(160 * 144 * 4);
+                for &p in gb.frame(FrameSource::Lcd).rows().flatten() {
+                    bytes.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, 255])
+                }
+                image::RgbaImage::from_raw(160, 144, bytes)?
+            }
+        };
         Some(image_for(frame))
     }
 }
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    impl super::Console {
+        fn deck(&self) -> &super::ControlDeck {
+            let super::Hardware::Nes(deck) = &self.hardware else {
+                panic!()
+            };
+            deck
+        }
+    }
+    #[test]
+    fn homebrew_handheld_frames_without_boot_firmware() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                for flag in [0, 0x80] {
+                    let mut rom = vec![0; 32768];
+                    rom[0x100..0x102].copy_from_slice(&[0x18, 0xfe]);
+                    rom[0x143] = flag;
+                    let mut game = Console::handheld(rom.clone()).unwrap();
+                    assert_eq!(
+                        game.system(),
+                        if flag == 0 {
+                            "Game Boy"
+                        } else {
+                            "Game Boy Color"
+                        }
+                    );
+                    assert_eq!(
+                        game.tick(0., 0).unwrap().as_bytes(0).unwrap().len(),
+                        160 * 144 * 4
+                    );
+                    assert!(game.tick(17., 16 | 4).is_some());
+                    assert!(game.notices().contains("Lior Halphon"));
+                    rom[0x148] = 255;
+                    assert!(Console::handheld(rom).is_none());
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
     use super::*;
     // Original NROM test. Strobe the joypad and store the A button in zero-page RAM.
     fn fixture() -> Vec<u8> {
@@ -207,18 +383,18 @@ mod tests {
         game.resume(16);
         let frame = game.tick(0., 16).unwrap();
         assert_eq!(frame.as_bytes(0).unwrap().len(), 256 * 240 * 4);
-        assert_eq!(game.deck.wram()[0] & 1, 0);
-        assert!(!game.deck.audio_samples().is_empty());
+        assert_eq!(game.deck().wram()[0] & 1, 0);
+        assert!(!game.deck().audio_samples().is_empty());
         assert!(game.tick(0., 0).is_none());
         for pad in [16, 16, 0] {
             game.tick(17., pad).unwrap();
-            assert_eq!(game.deck.wram()[0] & 1, u8::from(pad != 0));
+            assert_eq!(game.deck().wram()[0] & 1, u8::from(pad != 0));
         }
         game.key("x", true);
         game.key("x", false);
         game.tick(17., 0).unwrap();
-        assert_eq!(game.deck.wram()[0] & 1, 1);
+        assert_eq!(game.deck().wram()[0] & 1, 1);
         game.tick(17., 0).unwrap();
-        assert_eq!(game.deck.wram()[0] & 1, 0);
+        assert_eq!(game.deck().wram()[0] & 1, 0);
     }
 }

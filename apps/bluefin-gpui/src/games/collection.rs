@@ -76,7 +76,7 @@ pub(super) fn help(i: usize) -> &'static str {
     [
         "Move with arrows. Select picks up or drops a crate. Reset restarts a puzzle. Select advances dialogs.",
         "Move with arrows. Select starts the game or haunts a trespasser.",
-        "Left and Right steer. Select starts or advances the title.",
+        "Steer with all four directions. Stay inside the tunnel and avoid the walls.",
         "Left means greater, Select means equal, Right means less. Select advances dialogs.",
         "Pass the controls each turn. Left/Right adjust angle, Up/Down adjust power, Select fires.",
         "Use the pattern keypad to change your camouflage. F checks your match or continues. Arrows move the keypad focus and Select presses it.",
@@ -162,7 +162,7 @@ pub(super) fn controls_at(i: usize, cursor: usize, cx: &mut Context<Bluefin>) ->
         }
         return out;
     }
-    if matches!(i, 0 | 1 | 4 | 6) {
+    if matches!(i, 0 | 1 | 2 | 4 | 6) {
         out = out.child(button(if i == 4 { "Power +" } else { "Up" }, "up", cx))
     }
     let mut row = div().flex().gap_1();
@@ -182,8 +182,12 @@ pub(super) fn controls_at(i: usize, cursor: usize, cx: &mut Context<Bluefin>) ->
             "Equal / Start"
         } else if i == 4 {
             "Fire"
-        } else if i <= 1 {
-            "Action / Start"
+        } else if i == 0 {
+            "Lift / drop"
+        } else if i == 1 {
+            "Haunt"
+        } else if i == 2 {
+            "Climb"
         } else {
             "Start"
         },
@@ -202,7 +206,7 @@ pub(super) fn controls_at(i: usize, cursor: usize, cx: &mut Context<Bluefin>) ->
         cx,
     ));
     out = out.child(row);
-    if matches!(i, 0 | 1 | 4 | 6) {
+    if matches!(i, 0 | 1 | 2 | 4 | 6) {
         out = out.child(button(if i == 4 { "Power −" } else { "Down" }, "down", cx))
     }
     if i == 0 {

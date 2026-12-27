@@ -51,10 +51,10 @@ def stage(work):
     lines = []
     desktop_profile = False
     for line in manifest.splitlines():
-        # tvOS uses native video and has no desktop .nes importer.
+        # tvOS has no local cartridge picker or desktop audio backend.
         if line.startswith("["):
-            desktop_profile = line == "[profile.dev.package.tetanes-core]"
-        if desktop_profile or line.startswith("tetanes-core = ") or '"desktop-remote"' in line:
+            desktop_profile = line in ("[profile.dev.package.tetanes-core]", "[profile.dev.package.vibe-emu-core]")
+        if desktop_profile or line.startswith(("tetanes-core = ", "vibe-emu-core = ")) or '"desktop-remote"' in line:
             continue
         # The tvOS crate uses GPUI 0.3 and has no browser or Linux patches.
         if line.startswith(('mhr-gpui = ', 'mhr-gpui-web = ', 'mhr-gpui-wgpu = ')):

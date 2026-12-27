@@ -107,29 +107,51 @@ impl Arcade {
         _cursor: usize,
         cx: &mut Context<Bluefin>,
     ) -> gpui::Div {
-        let (status, instruction, over, active) = match &self.game {
+        let (status, instruction, _over, active) = match &self.game {
             Game::Sprint(d) => return d.view(width, height, cx),
             Game::Break(b) => (
                 format!(
                     "Level {}    {} points    {} lives",
                     b.level, b.score, b.lives
                 ),
-                "Slide to aim your paddle. Catch the glowing powerups.",
+                "Left / Right moves the paddle. Select serves or pauses. On touch screens, drag the paddle. Bounce off its edges to aim. Green widens it, blue slows the ball, pink adds a life.",
                 b.over,
                 b.active,
             ),
             Game::Trail(t) => (
                 format!("{} pearls    {} / 320 cells", t.score, t.body.len()),
-                "Collect pearls. Keep your trail clear of itself and the walls.",
+                "Directions steer your trail. Select starts, pauses or resumes. Collect gold pearls. Avoid the walls and your own trail. You cannot turn straight back.",
                 t.over,
                 t.active,
             ),
             Game::Catch(c) => (
-                format!("{} points    {} lives", c.score, c.lives),
-                "Catch gold stars. Dodge purple rocks. Every missed star costs a life.",
-                c.over,
+                format!(
+                    "Wave {} / 5    {} / 6 stars    {} points    {} lives",
+                    c.wave, c.caught, c.score, c.lives
+                ),
+                "Left / Right moves the basket. Select starts or pauses. On touch screens, drag the basket. Catch six gold stars per wave. Avoid purple rocks. A missed star costs a life.",
+                c.over || (c.cleared && c.wave == 5),
                 c.active,
             ),
+        };
+        let (banner, start_label) = match &self.game {
+            Game::Sprint(_) => unreachable!(),
+            Game::Break(b) if b.over => ("Out of lives", "Play again"),
+            Game::Trail(t) if t.over && t.body.len() == 320 => {
+                ("Every pearl collected!", "Play again")
+            }
+            Game::Trail(t) if t.over => ("Trail ended", "Play again"),
+            Game::Catch(c) if c.cleared && c.wave == 5 => {
+                ("All five waves complete!", "Play again")
+            }
+            Game::Catch(c) if c.over => ("Out of lives", "Play again"),
+            Game::Catch(c) if c.cleared => ("Wave complete", "Next wave"),
+            Game::Break(b) if b.paused => ("Paused", "Resume"),
+            Game::Trail(t) if t.paused => ("Paused", "Resume"),
+            Game::Catch(c) if c.paused => ("Paused", "Resume"),
+            Game::Break(_) if !active => ("Move the paddle, then serve", "Serve"),
+            _ if !active => ("Select Start when ready", "Start"),
+            _ => ("", "Pause"),
         };
         let trail = matches!(self.game, Game::Trail(_));
         let available = (height - 230.).max(130.);
@@ -255,20 +277,12 @@ impl Arcade {
                     .items_center()
                     .justify_center()
                     .child(
-                        text(
-                            if over {
-                                "Run complete"
-                            } else {
-                                "Ready when you are"
-                            },
-                            (w * 0.065).clamp(16., 25.),
-                            WHITE,
-                        )
-                        .font_weight(FontWeight::BOLD)
-                        .px_3()
-                        .py_2()
-                        .rounded_full()
-                        .bg(rgba(0x071d30dc)),
+                        text(banner, (w * 0.065).clamp(16., 25.), WHITE)
+                            .font_weight(FontWeight::BOLD)
+                            .px_3()
+                            .py_2()
+                            .rounded_full()
+                            .bg(rgba(0x071d30dc)),
                     ),
             );
         }
@@ -348,19 +362,7 @@ impl Arcade {
             .justify_center()
             .gap_2()
             .child(action("arcade-left", "Left", false, "left", cx))
-            .child(action(
-                "arcade-start",
-                if over {
-                    "Play again"
-                } else if active {
-                    "Hold"
-                } else {
-                    "Start"
-                },
-                true,
-                "enter",
-                cx,
-            ))
+            .child(action("arcade-start", start_label, true, "enter", cx))
             .child(action("arcade-right", "Right", false, "right", cx));
         let mut out = div()
             .flex()
@@ -368,7 +370,11 @@ impl Arcade {
             .items_center()
             .gap_2()
             .flex_none()
-            .child(text(status, 16., MINT))
+            .child(
+                text(status, 16., MINT)
+                    .max_w(px((width - 32.).max(180.)))
+                    .text_center(),
+            )
             .child(field)
             .child(controls);
         if trail {

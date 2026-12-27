@@ -25,6 +25,7 @@ pub(super) struct Breaker {
     pub level: u32,
     pub lives: u8,
     pub active: bool,
+    pub paused: bool,
     pub over: bool,
     pub wide: f64,
     pub slow: f64,
@@ -52,6 +53,7 @@ impl Breaker {
             level: 1,
             lives: 3,
             active: false,
+            paused: false,
             over: false,
             wide: 0.,
             slow: 0.,
@@ -77,7 +79,11 @@ impl Breaker {
             }
         }
         self.drops.clear();
+        self.wide = 0.;
+        self.slow = 0.;
+        self.accumulator = 0.;
         self.active = false;
+        self.paused = false;
         self.x = self.paddle;
         self.y = 122.;
         self.vx = 20.;
@@ -87,7 +93,7 @@ impl Breaker {
         if self.wide > 0. { 15. } else { 10. }
     }
     pub fn steer(&mut self, d: f64) {
-        self.target = (self.target + d).clamp(self.half(), 100. - self.half())
+        self.point((self.target + d) / 100.)
     }
     pub fn point(&mut self, f: f64) {
         self.target = (f * 100.).clamp(self.half(), 100. - self.half());
@@ -101,6 +107,7 @@ impl Breaker {
             *self = Self::new(self.random)
         }
         self.active = !self.active;
+        self.paused = !self.active;
         self.accumulator = 0.
     }
     pub fn tick(&mut self, ms: f64, buttons: u32) {
@@ -201,6 +208,7 @@ impl Breaker {
             self.lives = self.lives.saturating_sub(1);
             self.over = self.lives == 0;
             self.active = false;
+            self.paused = false;
             self.x = self.paddle;
             self.y = 122.;
             self.vy = -self.vy.abs();
@@ -221,6 +229,7 @@ pub(super) struct Trail {
     next: (i32, i32),
     pub score: u32,
     pub active: bool,
+    pub paused: bool,
     pub over: bool,
     random: u64,
     elapsed: f64,
@@ -234,6 +243,7 @@ impl Trail {
             next: (1, 0),
             score: 0,
             active: false,
+            paused: false,
             over: false,
             random: seed,
             elapsed: 0.,
@@ -263,6 +273,7 @@ impl Trail {
             *self = Self::new(self.random)
         }
         self.active = !self.active;
+        self.paused = !self.active;
         self.elapsed = 0.
     }
     pub fn tick(&mut self, ms: f64) {
@@ -300,8 +311,12 @@ pub(super) struct Catcher {
     pub score: u32,
     pub lives: u8,
     pub active: bool,
+    pub paused: bool,
     pub over: bool,
     pub time: f64,
+    pub wave: u8,
+    pub caught: u8,
+    pub cleared: bool,
     spawn: f64,
     random: u64,
 }
@@ -314,26 +329,40 @@ impl Catcher {
             score: 0,
             lives: 3,
             active: false,
+            paused: false,
             over: false,
             time: 0.,
+            wave: 1,
+            caught: 0,
+            cleared: false,
             spawn: 0.,
             random: seed,
         }
     }
     pub fn start(&mut self) {
-        if self.over {
+        if self.over || (self.cleared && self.wave == 5) {
             *self = Self::new(self.random)
+        } else if self.cleared {
+            self.wave += 1;
+            self.caught = 0;
+            self.cleared = false;
+            self.drops.clear();
+            self.spawn = 0.;
         }
-        self.active = !self.active
+        self.active = !self.active;
+        self.paused = !self.active
     }
     pub fn steer(&mut self, d: f64) {
         self.target = (self.target + d).clamp(7., 93.)
     }
     pub fn point(&mut self, f: f64) {
-        self.target = (f * 100.).clamp(7., 93.)
+        self.target = (f * 100.).clamp(7., 93.);
+        if !self.active {
+            self.x = self.target;
+        }
     }
     pub fn tick(&mut self, ms: f64, buttons: u32) {
-        if !self.active {
+        if !self.active || self.over || self.cleared {
             return;
         }
         let dt = ms.clamp(0., 50.) / 1000.;
@@ -363,7 +392,8 @@ impl Catcher {
             d.y += (31. + (self.time * 0.65).min(45.)) * dt;
             if old < 126. && d.y >= 126. && (d.x - self.x).abs() < 9. {
                 if d.kind == 0 {
-                    self.score += 10
+                    self.score += 10;
+                    self.caught += 1
                 } else {
                     self.lives = self.lives.saturating_sub(1)
                 }
@@ -374,6 +404,12 @@ impl Catcher {
             }
         }
         self.drops.retain(|d| d.y < 150.);
+        if self.caught >= 6 && self.lives > 0 {
+            self.cleared = true;
+            self.active = false;
+            self.paused = false;
+            self.drops.clear();
+        }
         if self.lives == 0 {
             self.over = true;
             self.active = false
@@ -472,6 +508,72 @@ mod tests {
         }];
         c.tick(50., 0);
         assert_eq!(c.lives, 2)
+    }
+    #[test]
+    fn paddle_can_be_positioned_before_serving_and_pause_freezes_play() {
+        let mut b = Breaker::new(3);
+        b.steer(-10.);
+        assert_eq!((b.paddle, b.x), (40., 40.));
+        b.start();
+        b.tick(50., 0);
+        b.start();
+        assert!(b.paused && !b.active);
+        let p = (b.x, b.y, b.lives);
+        b.tick(100., 8);
+        assert_eq!((b.x, b.y, b.lives), p);
+        b.start();
+        assert!(b.active && !b.paused);
+        b.tick(50., 0);
+        assert_ne!((b.x, b.y), (p.0, p.1));
+    }
+    #[test]
+    fn six_catches_complete_a_wave_and_next_wave_retains_progress() {
+        let mut c = Catcher::new(4);
+        c.start();
+        for _ in 0..6 {
+            c.drops = vec![Drop {
+                x: c.x,
+                y: 125.,
+                kind: 0,
+            }];
+            c.tick(50., 0);
+        }
+        assert!(c.cleared && !c.active && !c.over);
+        assert_eq!((c.wave, c.caught, c.score, c.lives), (1, 6, 60, 3));
+        c.tick(50., 0);
+        assert_eq!(c.caught, 6);
+        c.start();
+        assert!(c.active && !c.cleared);
+        assert_eq!((c.wave, c.caught, c.score, c.lives), (2, 0, 60, 3));
+        c.wave = 5;
+        c.caught = 5;
+        c.drops = vec![Drop {
+            x: c.x,
+            y: 125.,
+            kind: 0,
+        }];
+        c.tick(50., 0);
+        assert!(c.cleared && !c.active);
+        c.start();
+        assert_eq!((c.wave, c.caught, c.score, c.lives), (1, 0, 0, 3));
+        assert!(c.active && !c.cleared);
+    }
+    #[test]
+    fn catcher_pause_does_not_lose_stars_or_lives() {
+        let mut c = Catcher::new(4);
+        c.start();
+        c.drops = vec![Drop {
+            x: 10.,
+            y: 142.9,
+            kind: 0,
+        }];
+        c.start();
+        c.tick(50., 0);
+        assert!(c.paused);
+        assert_eq!(c.lives, 3);
+        c.start();
+        c.tick(50., 0);
+        assert_eq!(c.lives, 2);
     }
     #[test]
     fn identical_seeds_produce_identical_levels() {

@@ -29,6 +29,7 @@ base64 v0.22.1 | MIT OR Apache-2.0 | 72b3254f16251a8381aa12e40e3c4d2f0199f8c6508
 base64 v0.23.1 | MIT OR Apache-2.0 | ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5
 base64ct v1.8.3 | Apache-2.0 OR MIT | 2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06
 binary-merge v0.1.2 | MIT OR Apache-2.0 | 597bb81c80a54b6a4381b23faba8d7774b144c94cbd1d6fe3f1329bd776554ab
+bincode v2.0.1 | MIT | 36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740
 bit-set v0.8.0 | Apache-2.0 OR MIT | 08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3
 bit-set v0.9.1 | Apache-2.0 OR MIT | 34ddef2995421ab6a5c779542c81ee77c115206f4ad9d5a8e05f4ff49716a3dd
 bit-vec v0.8.0 | Apache-2.0 OR MIT | 5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7
@@ -95,6 +96,8 @@ derive_more v2.1.1 | MIT | d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c73
 diatomic-waker v0.2.3 | MIT OR Apache-2.0 | ab03c107fafeb3ee9f5925686dbb7a73bc76e3932abb0d2b365cb64b169cf04c
 digest v0.10.7 | MIT OR Apache-2.0 | 9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292
 digest v0.11.3 | MIT OR Apache-2.0 | f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2
+dirs v6.0.0 | MIT OR Apache-2.0 | c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e
+dirs-sys v0.5.0 | MIT OR Apache-2.0 | e01a3366d27ee9890022452ee61b2b63a67e6f13f58900b651ff5665f0bb1fab
 dyn-clone v1.0.20 | MIT OR Apache-2.0 | d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555
 ecdsa v0.17.1 | Apache-2.0 OR MIT | b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53
 ed25519 v3.0.0 | Apache-2.0 OR MIT | 29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a
@@ -265,6 +268,7 @@ num_enum v0.7.6 | BSD-3-Clause OR MIT OR Apache-2.0 | 5d0bca838442ec211fa11de3a8
 object v0.40.0 | Apache-2.0 OR MIT | dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c
 oid-registry v0.8.1 | MIT OR Apache-2.0 | 12f40cff3dde1b6087cc5d5f5d4d65712f34016a03ed60e9c08dcc392736b5b7
 once_cell v1.21.4 | MIT OR Apache-2.0 | 9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50
+option-ext v0.2.0 | MPL-2.0 | 04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d
 p256 v0.14.0 | Apache-2.0 OR MIT | d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a
 p384 v0.14.0 | Apache-2.0 OR MIT | d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f
 papaya v0.2.5 | MIT | da2442474a9404698c42509b8967f437249dbc7b50493e83020333d3943ec0ae
@@ -323,6 +327,8 @@ resvg v0.46.0 | Apache-2.0 OR MIT | b563218631706d614e23059436526d005b50ab5f2d50
 rfc6979 v0.6.0 | Apache-2.0 OR MIT | b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b
 rgb v0.8.53 | MIT | 47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4
 ring v0.17.14 | Apache-2.0 AND ISC | a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7
+rmp v0.8.15 | MIT | 4ba8be72d372b2c9b35542551678538b562e7cf86c3315773cae48dfbfe7790c
+rmp-serde v1.3.1 | MIT | 72f81bee8c8ef9b577d1681a70ebbc962c232461e397b22c208c43c04b67a155
 roxmltree v0.21.3 | MIT OR Apache-2.0 | 4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a
 rqrr v0.11.0 | (MIT OR Apache-2.0) AND ISC | 8d084c50c5cfa397a081850da329566c8667b0b6c4e81da16abff1fef27de93b
 rsa v0.10.0 | MIT OR Apache-2.0 | 23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699
@@ -383,6 +389,7 @@ swash v0.2.10 | Apache-2.0 OR MIT | 6c2499c2d826531388872b2268718aed907a39bd785a
 sync_wrapper v1.0.3 | Apache-2.0 | 38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb
 sys-locale v0.3.2 | MIT OR Apache-2.0 | 8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4
 taffy v0.13.0 | MIT | c034e05f6ee85a12daa63863c2245797715075c70649947aa0da54f3f2ab1d0f
+tetanes-core v1.0.0 | MIT OR Apache-2.0 | 36cc59c9090c75eb9fe4e80c8e7148143d4a2d2c3139af85627f25da2f46b38b
 thiserror v1.0.69 | MIT OR Apache-2.0 | b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52
 thiserror v2.0.21 | MIT OR Apache-2.0 | 09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e
 thread_local v1.1.10 | MIT OR Apache-2.0 | 1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070
@@ -418,6 +425,7 @@ unicode-vo v0.1.0 | MIT/Apache-2.0 | b1d386ff53b415b7fe27b50bb44679e2cc466027269
 unicode-width v0.2.3 | MIT OR Apache-2.0 | ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557
 universal-hash v0.6.1 | MIT OR Apache-2.0 | f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96
 untrusted v0.9.0 | ISC | 8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1
+unty v0.0.4 | MIT OR Apache-2.0 | 6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae
 url v2.5.9 | MIT OR Apache-2.0 | f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a
 usvg v0.46.0 | Apache-2.0 OR MIT | e419dff010bb12512b0ae9e3d2f318dfbdf0167fde7eb05465134d4e8756076f
 utf8_iter v1.1.0 | Apache-2.0 OR MIT | af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0

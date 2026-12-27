@@ -185,7 +185,8 @@ private struct GPUIWebView: UIViewRepresentable {
     ]
 
     static func permitsPublisher(_ url: URL) -> Bool {
-        if ["https://apps.apple.com/app/id1000551566", "https://apps.apple.com/app/id1246969117",
+        if ["https://apps.apple.com/app/id6499539433", "https://apps.apple.com/app/id6496972903",
+            "https://apps.apple.com/app/id1000551566", "https://apps.apple.com/app/id1246969117",
             "https://docs.lizardbyte.dev/projects/sunshine/latest/", "https://bluefin.mov/#games"].contains(url.absoluteString) { return true }
         if GPUILibrary.publisherAllowed(url) { return true }
         if url.host == "en.wikipedia.org" {

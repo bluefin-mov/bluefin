@@ -251,6 +251,8 @@ impl Quiz {
                 a * b + c
             }
             _ => {
+                // Keep the result positive, including the smallest operands.
+                let b = b.min(a + c - 1);
                 self.question = format!("({c} + {a}) − {b}");
                 a + c - b
             }
@@ -314,6 +316,19 @@ mod tests {
             }
         }
         assert_eq!((g.score, g.seen), ([0, 8], u16::MAX));
+    }
+    #[test]
+    fn quiz_answers_are_unique_and_do_not_underflow() {
+        for seed in 0..1024 {
+            let mut q = Quiz::new(seed);
+            for _ in 0..8 {
+                let mut choices = q.choices;
+                choices.sort();
+                assert!(choices.windows(2).all(|pair| pair[0] < pair[1]));
+                assert!((1..=200).contains(&q.choices[q.correct]));
+                q.next();
+            }
+        }
     }
     #[test]
     fn fair_courses_and_quiz() {

@@ -5,6 +5,11 @@ pub(super) mod moonlight;
 use moonlight::Moonlight;
 
 pub enum Personal {
+    Level(String),
+    #[cfg(target_family = "wasm")]
+    WebNes(Vec<u8>),
+    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    Handheld(std::path::PathBuf),
     Chip(Vec<u8>),
     #[cfg(target_family = "wasm")]
     WebSteam(u32),
@@ -16,6 +21,43 @@ pub enum Personal {
     Nes(std::path::PathBuf),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     Emulator(std::path::PathBuf),
+}
+#[cfg(not(target_os = "tvos"))]
+impl Personal {
+    pub(super) fn console(&self) -> bool {
+        match self {
+            #[cfg(target_family = "wasm")]
+            Self::WebNes(_) => true,
+            #[cfg(not(target_family = "wasm"))]
+            Self::Nes(_) | Self::Handheld(_) => true,
+            _ => false,
+        }
+    }
+    pub(super) fn load_console(&self) -> Option<Box<nes::Console>> {
+        match self {
+            #[cfg(target_family = "wasm")]
+            Self::WebNes(data) => nes::Console::new(data),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Nes(path) => nes::Console::new(&load_nes(path)?),
+            #[cfg(not(target_family = "wasm"))]
+            Self::Handheld(path) => {
+                use std::io::Read;
+                const MAX: u64 = 8 * 1024 * 1024;
+                let meta = path.symlink_metadata().ok()?;
+                if !meta.is_file() || meta.len() > MAX {
+                    return None;
+                }
+                let mut data = Vec::new();
+                std::fs::File::open(path)
+                    .ok()?
+                    .take(MAX + 1)
+                    .read_to_end(&mut data)
+                    .ok()?;
+                nes::Console::handheld(data)
+            }
+            _ => None,
+        }
+    }
 }
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 fn steam_id(input: &str) -> Option<u32> {
@@ -36,7 +78,7 @@ fn read(path: std::path::PathBuf) -> Option<(String, Personal)> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     let mut name = path.file_stem()?.to_str()?.to_owned();
     let game = match ext.as_str() {
-        "ch8" | "url" | "acf" | "bluefin-game" => {
+        "ch8" | "url" | "acf" | "bluefin-game" | "bluefin-level" => {
             let limit = if ext == "ch8" { chip::LIMIT } else { 65536 };
             if meta.len() > limit as u64 {
                 return None;
@@ -52,6 +94,7 @@ fn read(path: std::path::PathBuf) -> Option<(String, Personal)> {
             }
             match ext.as_str() {
                 "ch8" if data.len() >= 2 => Personal::Chip(data),
+                "bluefin-level" => Personal::Level(maker::Maker::parse(&data)?.encode()),
                 "bluefin-game" => {
                     let (title, profile) = Moonlight::parse(&data)?;
                     name = title;
@@ -97,11 +140,12 @@ fn read(path: std::path::PathBuf) -> Option<(String, Personal)> {
                 Personal::Emulator(path)
             }
         }
-        "gb" | "gbc" | "gba" | "sfc" | "smc" | "n64" | "z64" | "v64" | "gen" | "md" | "sms"
-        | "gg" | "nds" | "pce" | "iso" | "cue" | "bin" | "chd" | "cso" | "pbp" | "gdi" | "m3u"
-        | "zip" | "7z" | "3ds" | "cia" | "wbfs" | "rvz" | "gcm" | "wad" | "dol" => {
-            Personal::Emulator(path)
-        }
+        "gb" | "gbc" => Personal::Handheld(path),
+        "rom" | "a26" | "a52" | "a78" | "lnx" | "ngp" | "ngc" | "ws" | "wsc" | "sg" | "32x"
+        | "smd" | "sgx" | "fds" | "unf" | "unif" | "vb" | "d64" | "adf" | "mx1" | "mx2" | "gba"
+        | "sfc" | "smc" | "n64" | "z64" | "v64" | "gen" | "md" | "sms" | "gg" | "nds" | "pce"
+        | "iso" | "cue" | "bin" | "chd" | "cso" | "pbp" | "gdi" | "m3u" | "zip" | "7z" | "3ds"
+        | "cia" | "wbfs" | "rvz" | "gcm" | "wad" | "dol" => Personal::Emulator(path),
         _ => return None,
     };
     Some((name, game))
@@ -127,6 +171,9 @@ impl Games {
                 .any(|(i, existing)| match (existing, &game) {
                     #[cfg(target_family = "wasm")]
                     (Personal::WebSteam(a), Personal::WebSteam(b)) => a == b,
+                    (Personal::Level(a), Personal::Level(b)) => a == b,
+                    #[cfg(target_family = "wasm")]
+                    (Personal::WebNes(a), Personal::WebNes(b)) => a == b,
                     (Personal::Chip(a), Personal::Chip(b)) => {
                         self.rows[BUILTINS + i].title == title && a == b
                     }
@@ -134,8 +181,8 @@ impl Games {
                     (Personal::Steam(a), Personal::Steam(b)) => a == b,
                     #[cfg(not(target_family = "wasm"))]
                     (
-                        Personal::Nes(a) | Personal::Emulator(a),
-                        Personal::Nes(b) | Personal::Emulator(b),
+                        Personal::Nes(a) | Personal::Handheld(a) | Personal::Emulator(a),
+                        Personal::Nes(b) | Personal::Handheld(b) | Personal::Emulator(b),
                     ) => a == b,
                     _ => false,
                 });
@@ -143,6 +190,33 @@ impl Games {
             return;
         }
         let hint = match &game {
+            Personal::Level(_) => {
+                "Collect every gem and reach the exit. Edit to make your own version."
+            }
+            #[cfg(target_family = "wasm")]
+            Personal::WebNes(bytes) => {
+                if self
+                    .personal
+                    .iter()
+                    .filter_map(|p| {
+                        if let Personal::WebNes(b) = p {
+                            Some(b.len())
+                        } else {
+                            None
+                        }
+                    })
+                    .sum::<usize>()
+                    + bytes.len()
+                    > 64 * 1024 * 1024
+                {
+                    return;
+                }
+                "NES  ·  Runs here for this session"
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Personal::Handheld(_) => {
+                "Play here with a controller or keyboard. Open in your emulator for persistent saves."
+            }
             #[cfg(target_family = "wasm")]
             Personal::WebSteam(_) => "Opens the Steam client installed on this computer",
             Personal::Chip(_) if CONNECT => "CHIP-8  ·  Hex keypad  ·  Optional phone control",
@@ -186,6 +260,20 @@ fn browser_game(pair: wasm_bindgen::JsValue) -> Option<(String, Personal)> {
             .then(|| (name, Personal::WebSteam(id as u32)));
     }
     let bytes = js_sys::Uint8Array::new(&data);
+    match pair.get(2).as_string().as_deref() {
+        Some("level") if bytes.length() <= 4096 => {
+            return Some((
+                name,
+                Personal::Level(maker::Maker::parse(&bytes.to_vec())?.encode()),
+            ));
+        }
+        Some("nes") if bytes.length() <= 2097168 => {
+            let data = bytes.to_vec();
+            return nes::supported(&data).then_some((name, Personal::WebNes(data)));
+        }
+        Some(_) => return None,
+        None => {}
+    }
     (2..=chip::LIMIT as u32)
         .contains(&bytes.length())
         .then(|| (name, Personal::Chip(bytes.to_vec())))
@@ -455,7 +543,7 @@ impl Bluefin {
                 }
                 let count = g.personal.len() - before;
                 g.notice = if count == 0 {
-                    "Choose a supported file. Up to 5,000 personal games per session.".into()
+                    if cfg!(target_family="wasm") {"No new games. Choose a playable .bluefin-level, .ch8 or supported .nes file. NES limit 64 MB per session."}else{"No new games. Choose a level, supported ROM or game shortcut."}.into()
                 } else {
                     format!("Added {count} for this session")
                 };
@@ -498,6 +586,29 @@ fn import_accepts_supported_local_data_without_launching_anything() {
     };
     assert!(matches!(fixture("sample.ch8",&[0x12,0]),Some((_,Personal::Chip(v))) if v==[0x12,0]));
     assert!(fixture("sample.ch8", &[0; chip::LIMIT + 1]).is_none());
+    for ext in ["gb", "GBC"] {
+        assert!(matches!(
+            fixture(&format!("sample.{ext}"), &[0; 32768]),
+            Some((_, Personal::Handheld(_)))
+        ));
+    }
+    for ext in [
+        "rom", "sfc", "lnx", "a26", "wsc", "d64", "iso", "rvz", "gba",
+    ] {
+        assert!(matches!(
+            fixture(&format!("game.{ext}"), b"local"),
+            Some((_, Personal::Emulator(_)))
+        ));
+    }
+    assert!(fixture("unknown.exe", b"unknown").is_none());
+    assert!(fixture("bad.bluefin-level", br#"{"command":"run"}"#).is_none());
+    assert!(matches!(
+        fixture(
+            "maze.bluefin-level",
+            maker::Maker::new().encode().as_bytes()
+        ),
+        Some((_, Personal::Level(_)))
+    ));
     assert!(
         matches!(fixture("appmanifest_42.acf",b"\"AppState\"\n{\n\"appid\"  \"42\"\n\"name\" \"Local\"\n}"),Some((title,Personal::Steam(42))) if title=="Local")
     );

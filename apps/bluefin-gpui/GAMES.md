@@ -2,17 +2,21 @@
 
 [Open Games](https://bluefin.mov/#games) and unlock your profile as usual. On a compact screen use **More → Games**. The default TV sidebar puts Games after Sports. Existing explicit reordering is preserved. Games and personal imports stay out of media Search.
 
-Choose **All**, **2 players**, **Party**, **Retro**, **My games** or **PC play**. On TV or with a keyboard, Right cycles through these categories, Up and Down move between titles, and Select or Enter opens one. Left goes back to the sidebar. During play, Back or Escape opens the game menu. A second Back exits. On a touch screen use the buttons or tap a square.
+Choose **All**, **2 players**, **Party**, **Retro**, **My games**, **PC play** or **Emulators**. On TV or with a keyboard, Right cycles through these categories, Up and Down move between titles, and Select or Enter opens one. Left goes back to the sidebar. During play, Back or Escape opens the game menu. A second Back exits. On a touch screen use the buttons or tap a square. Open **Menu → How to play** for the current goal, controls and tips. On phones and computers the header also has a Help button. Return to the same position with Select or Back.
 
 ## Included games
 
-The TV, native desktop and public web hosts include all 20 titles. Eighteen can run without an internet connection after loading. The two party rooms need Bluefin Connect and two to four guest phones. On a packaged phone or NAS client, choose **Party → Host a party on the web** to open the web host.
+TV, native desktop and public web include 24 games and Game Maker. After loading, 22 games and Game Maker can run offline. The two party rooms need Bluefin Connect and two to four guest phones. On a packaged phone or NAS client, choose **Party → Host a party on the web** to open the web host.
 
 | Game | How to play |
 | --- | --- |
 | Lightwell | Rotate pipes until all tiles connect to the lamp. The board resumes locally. |
 | Beacon Sprint | Carry the mail to 12 lighthouses. Pick Left or Right to keep running and Down to stop. Use Select, Jump, Up or Space to leap. Jump against a wall to kick away, or collect a blue updraft to jump again in midair. Avoid red drones. Press Jump after finishing to advance. Your next route saves locally. |
-| Prism Break | Move or drag the paddle to bounce the ball through bricks. Catch powerups and clear the board. |
+| Prism Break | Aim with Left or Right before serving. Select serves or pauses. Drag the paddle to aim rebounds and catch powerups. |
+| Harbor Lights | Switch on every lamp. Select flips that lamp and its direct neighbors. Solve a board to advance. |
+| Signal Four | Choose a column and drop a counter. Line up four. Play against the computer or switch to two players before the first move. |
+| Treasure Sweep | Find the safe tiles. Numbers count nearby reefs. Switch to Mark below the grid to flag reefs. |
+| Cargo Shift | Slide a neighboring tile into the gap. Sort 1 to 15 with the gap last. |
 | Chess | Select a piece and its destination. Castle by choosing the king's destination. Choose among four promotions. |
 | Checkers | Capture whenever possible. Continue jumps with the same piece. Reach the last rank to become a king. |
 | Signal Siege | Pass the controls and look away during the other player's turn. Capture the beacon while avoiding reefs. A scout can beat an admiral. |
@@ -20,9 +24,9 @@ The TV, native desktop and public web hosts include all 20 titles. Eighteen can 
 | Common Ground | Guess which choice the group will prefer. Each majority vote earns a point. |
 | Soundings | Solve eight short sums alone or invite up to four phone players. |
 | Current Runner | Collect pearls and avoid crossing your own growing trail. |
-| Star Catch | Catch the stars and avoid rocks. |
+| Star Catch | Catch six stars per wave and dodge rocks. Keep your lives through all five waves. |
 | Tide Pairs | Pass the controls after a miss. Match two cards to keep your turn. |
-| Reef Run | Start, then steer through the next gap. Your best score stays on the device. |
+| Reef Run | Start, then tap a lane or steer with Left and Right to the nearest opening. Your best score stays on the device. |
 
 **Retro** contains seven playable community games. Each loads with its own controls and timing. Select the game for instructions. Use the game menu for a fresh start.
 
@@ -30,7 +34,7 @@ The TV, native desktop and public web hosts include all 20 titles. Eighteen can 
 | --- | --- | --- |
 | Cave Explorer | John Earnest | Move crates and explore the caves. Select picks up crates. The menu can reset a puzzle. |
 | Glitch Ghost | Jackie Kircher | Guide visitors with a ghost and solve the graveyard puzzles. |
-| Flight Runner | TodPunk | Keep a plane inside a narrow course. |
+| Flight Runner | TodPunk | Move in four directions to stay inside the tunnel. |
 | Knumber Knower | John Earnest | Compare the top number with the bottom one before time runs out. |
 | Tank! | Rectus | Take turns adjusting trajectory and power, then fire. |
 | Masquer8 | Chromatophore | Use the keypad to match the background pattern. F checks your work. |
@@ -51,26 +55,44 @@ Screen mirroring is a device setting. Bluefin does not start AirPlay or receive 
 
 The invitation is private. Anyone with it can take an open seat. Scores belong to seats. Guests need no account or library pairing. Leaving the game closes its room. Connect uses temporary endpoints, the configured relays and a dedicated game service. The guest page removes the invitation fragment on arrival. This protocol carries game state and bounded input. It cannot transfer game files, open apps, browse a library or execute shell commands. Relays can observe connection metadata. Congestion can increase delay.
 
+## Make and share a game
+
+Open **Game Maker** under All or My games. Choose a square. Tap or press Select to cycle through floor, wall, gem, start and exit. Use the arrow keys or direction ring to move the cursor. Move below the board to reach Play or use **Menu → Play test**. Walk over all the gems and reach the exit. The editor checks that every gem and the exit are reachable.
+
+The main editor keeps one local draft, including unfinished boards. Use **Menu → Save in My games** to keep up to 24 distinct playable mazes on this device. Use **Menu → Export level** where file sharing or downloads are available. Send the file yourself. The recipient can use **My games → Add game files** and select the file to play or edit a copy. TV uses local saves. There is no public upload service or automatic sharing.
+
+A .bluefin-level file is a UTF-8 JSON document up to 4,096 bytes. This example is playable. Use a title of up to 48 characters and eight rows of eight cells. A period is floor, # is wall, * is a gem, S is the start and E is the exit. The reader accepts only these fields and never evaluates code.
+
+```json
+{"version":1,"kind":"bluefin-maze","title":"Pier walk","rows":["S...#..*","###.#.#.","....#.#.","*####.#.","......#.","##.####.","...*....","#######E"]}
+```
+
+For a programmable game on a computer, **My games → Make a CHIP-8 game** opens [Octo](https://johnearnest.github.io/Octo/) in a separate browser. Target classic CHIP-8, select **Save .ch8**, then import the file. Share only games and assets you have the right to distribute.
+
 ## My games
 
 Use **My games → Add game files** or **Add a folder** where offered. Desktop scans nested game and Steam libraries up to 12 levels deep, 200,000 inspected entries and 5,000 games. It skips symbolic links and imports no executables. Select a Steam library or steamapps folder to find manifests. You can also select a mounted NAS share or the output folder of your own library manager. Configure acquisition and verify rights at the source. Bluefin has no built-in archive scraper, indexer or automatic download queue.
 
-Desktop browsers can import local CHIP-8 files and matching Steam appmanifest files. In a browser with directory selection, choose a folder containing these files. A game launch requires confirming the displayed title and Steam ID. Files stay on the device. The library shows up to 48 games per page. On native desktop **Remember this folder** stores one path locally and reloads the folder when you next open Games. **Forget remembered folder** stops future scans. Other imports last for the session.
+Web, NAS and packaged browser clients with a file picker accept .ch8, supported .nes and .bluefin-level files. NES images are capped at 64 MiB per session. Desktop browsers also accept matching Steam appmanifest files. In a browser with directory selection, choose a folder containing these files. A game launch requires confirming the displayed title and Steam ID. Files stay on the device. The library shows up to 48 games per page. On native desktop **Remember this folder** stores one path locally and reloads the folder when you next open Games. **Forget remembered folder** stops future scans. Other imports last for the session.
 
 - Classic CHIP-8 programs use the .ch8 extension, with 2 to 3,584 bytes. The interpreter runs locally, with a hex keypad, 60 Hz timers, a bounded instruction budget, clipped sprites and a visual sound indicator. Unsupported instructions or invalid memory access stop the game. No SCHIP or XO-CHIP extensions or BIOS are included.
-- On desktop, supported iNES files (.nes) can play directly in Bluefin. The core accepts a bounded subset of standard headers for mappers 0, 1, 2, 3, 4 and 7. Other .nes files can still be opened by the system emulator. Individual titles may need special accessories, timing or hardware.
+- On native desktop and browser clients, supported iNES files (.nes) can play directly in Bluefin. The core accepts a bounded subset of standard headers for mappers 0, 1, 2, 3, 4 and 7. Other .nes files can still be opened through the system association on native desktop. Individual titles may need special accessories, timing or hardware.
 - On desktop, choose Steam appmanifest files (.acf) or Steam game shortcuts (.url). Bluefin parses only a numeric application ID for launch. Confirm **Open** to hand off to the Steam client. Steam handles accounts, installation, entitlement and game-specific controls.
-- For a desktop emulator, associate the file type with your emulator in the operating system. Select .gb, .gbc, .gba, .nes, .sfc, .smc, .n64, .z64, .gen, .sms, .gg, .nds or .pce files. Confirm **Open** to use that association. Bluefin cannot verify an external application's controller requirements, save format or compatibility.
+- Native desktop also plays .gb and .gbc cartridges from 32 KiB to 8 MiB with conventional header sizes and supported ROM-only, MBC1, MBC2, MBC3 and MBC5 variants. Session progress ends when you replace the suspended console or close Bluefin. Use an external emulator for battery saves.
+- **Emulators** opens the appropriate official download or store page after confirmation. Options vary by device and include [RetroArch](https://www.retroarch.com/?page=platforms), [mGBA](https://mgba.io/downloads.html), [PPSSPP](https://www.ppsspp.org/download/) and [Dolphin](https://dolphin-emu.org/download/). On phones and TV open other formats in the separate app. Bluefin does not download or load native plug-ins.
+- For a desktop emulator, associate the file type with your emulator in the operating system. Select .gb, .gbc, .gba, .nes, .sfc, .smc, .n64, .z64, .gen, .sms, .gg, .nds .pce, .rom, .a26, .lnx, .wsc, .d64, .iso, .chd, .rvz and other recognized cartridge or disc formats. Confirm **Open** to use that association. Bluefin cannot verify an external application's controller requirements, save format or compatibility.
 
-## Desktop NES player
+## Console controls
 
-Use the arrow keys to move, X for A, Z for B, Enter for Start, Space for Select and Escape for the menu. A mapped controller uses the D-pad or left stick, south and east face buttons, Start and Select. The north button opens the menu. Use **Menu → Open in emulator** and confirm the handoff to use the system association instead. Exiting suspends the last console in memory until another console replaces it or the app exits. Use your external emulator for persistent saves. The built-in console does not read or overwrite save files.
+Use the arrow keys to move, X for A, Z for B, Enter for Start, Space for Select and Escape for the menu. A mapped controller uses the D-pad or left stick, south and east face buttons, Start and Select. The north button opens the menu. On a touch screen hold the labeled directions or buttons. On native desktop use **Menu → Open in emulator** and confirm the handoff to use the system association instead. Exiting suspends the last console in memory until another console replaces it or the app exits. Use your external emulator for persistent saves. The built-in console does not read or overwrite save files.
 
 Bluefin uses [TetaNES core 1.0.0](https://docs.rs/tetanes-core/1.0.0/tetanes_core/) from [upstream revision 515b40f](https://github.com/lukexor/tetanes/tree/515b40f50af02a0399aac0efc02f86c80e7bf015/tetanes-core) under its [MIT license](src/games/TETANES-LICENSE-MIT). The pause screen includes the license notice. Only the runtime library is linked. The application supplies local bytes through an in-memory reader, with the core’s SRAM directory disabled. A bounded clock advances up to two frames per draw. SDL2 queues mono 48 kHz audio when available. The player continues silently if the optional audio device cannot open.
 
+Desktop handheld support uses [vibe-emu-core 0.1.0](https://github.com/vulcandth/vibeEmu/tree/bfc97d9c36a8dff017ac1f71a12100d0c59c312f/crates/vibe-emu-core) without its filesystem state store. [MIT](src/games/VIBE-LICENSE-MIT) and [SameBoy Expat](src/games/SAMEBOY-LICENSE) notices are included in the pause screen. Bluefin passes only cartridge bytes and uses no external boot firmware.
+
 ## Distribution and source
 
-The original Bluefin games use in-house rules, prompts and generated graphics. Chess uses the MIT-licensed [cozy-chess 0.3.4](https://github.com/analog-hors/cozy-chess) rules engine. The [MIT notice](src/games/table/COZY-CHESS-LICENSE-MIT) is also available in its pause screen. The native NES player uses the separately credited MIT core above.
+The original Bluefin games use in-house rules, prompts and generated graphics. Chess uses the MIT-licensed [cozy-chess 0.3.4](https://github.com/analog-hors/cozy-chess) rules engine. The [MIT notice](src/games/table/COZY-CHESS-LICENSE-MIT) is also available in its pause screen. The NES player uses the separately credited MIT core above.
 
 The seven selected CHIP-8 games come from the [CHIP-8 Community Archive](https://github.com/JohnEarnest/chip8Archive/tree/761e3ffc63f43e6a849e80714122feff2afca208) under its [CC0 grant](src/games/collection/ARCHIVE-LICENSE.md#licensing). The [inventory](src/games/collection/PROVENANCE.json) identifies each file, author, revision and checksum. The source distribution includes their [Octo programs](src/games/collection/source) and exact program bytes. There is no automatic ingestion from the archive. CC0 covers only rights the contributor controls. Store review and third-party rights remain separate checks. No commercial ROMs, BIOS images, Steam content, bundled streaming clients or soundtracks are supplied.
 
@@ -104,6 +126,7 @@ cargo test --locked --features render-tests --lib
 node tests/static-browser.mjs /path/to/new/output
 node tests/game-room.mjs /path/to/new/output
 node --test tests/game-controls.mjs
+node tests/games-library.mjs /path/to/new/output
 node tests/party-guest.mjs
 ```
 

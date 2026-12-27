@@ -3,6 +3,9 @@ use super::*;
 mod arcade;
 mod boards;
 mod collection;
+mod extras;
+mod guide;
+mod maker;
 mod party;
 mod shelf;
 mod table;
@@ -11,7 +14,7 @@ mod chip;
 mod import;
 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
 mod library;
-#[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+#[cfg(not(target_os = "tvos"))]
 mod nes;
 mod room;
 mod view;
@@ -20,7 +23,9 @@ use import::Personal;
 use serde_json::{Value, json};
 
 const BEACON: usize = 10;
-const CLASSICS: usize = BEACON + 1;
+const EXTRAS: usize = BEACON + 1;
+const MAKER: usize = EXTRAS + extras::TITLES.len();
+const CLASSICS: usize = MAKER + 1;
 const PARTIES: usize = CLASSICS + collection::CATALOG.len();
 const BUILTINS: usize = PARTIES + if CONNECT { 2 } else { 0 };
 const CONNECT: bool = cfg!(not(target_family = "wasm")) || cfg!(feature = "static-site");
@@ -48,7 +53,7 @@ fn display(frame: [u8; 256]) -> Arc<RenderImage> {
     }
     Arc::new(RenderImage::new([image::Frame::new(out)]))
 }
-const CATALOG: [(&str, &str, &str); CLASSICS] = [
+const CATALOG: [(&str, &str, &str); EXTRAS] = [
     (
         "lightwell",
         "Lightwell",
@@ -143,6 +148,8 @@ fn tile(id: &str, title: &str, hint: &str) -> Tile {
 }
 
 enum Play {
+    Extra(Box<extras::Extra>),
+    Maker(Box<maker::Maker>),
     Arcade(Box<arcade::Arcade>),
     Table(Box<table::Table>),
     Party(Box<party::Party>),
@@ -155,7 +162,7 @@ enum Play {
     Chip(Box<chip::Machine>),
     #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
     External,
-    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    #[cfg(not(target_os = "tvos"))]
     Nes(Box<nes::Console>),
 }
 #[derive(Default)]
@@ -228,6 +235,9 @@ pub(super) struct Games {
     index: usize,
     cursor: usize,
     pause: Option<usize>,
+    guiding: bool,
+    draft: String,
+    levels: Vec<String>,
     group: Group,
     offset: usize,
     pad: Pad,
@@ -236,7 +246,7 @@ pub(super) struct Games {
     image: Option<Arc<RenderImage>>,
     uploaded: Option<Arc<RenderImage>>,
     invitation: Option<Arc<RenderImage>>,
-    #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+    #[cfg(not(target_os = "tvos"))]
     suspended: Option<(usize, Box<nes::Console>)>,
     saved: Value,
     best: u32,
@@ -252,13 +262,40 @@ impl Default for Games {
         };
         let beacon_stage = serde_json::from_value(saved[2].clone()).unwrap_or_default();
         let best = serde_json::from_value(saved[1].clone()).unwrap_or_default();
+        let draft = saved[3]
+            .as_str()
+            .and_then(|d| maker::Maker::draft(d.as_bytes()))
+            .map(|m| m.encode())
+            .unwrap_or_default();
+        let levels: Vec<String> = saved[4]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(24)
+            .filter_map(|v| maker::Maker::parse(v.as_str()?.as_bytes()).map(|m| m.encode()))
+            .collect();
         let saved = Light::load(&saved[0]).map_or(Value::Null, |board| board.save());
-        Self {
+        let mut games = Self {
             rows: CATALOG
                 .iter()
-                .chain(collection::CATALOG.iter())
-                .chain(PARTY.iter().take(BUILTINS - PARTIES))
                 .map(|(id, title, hint)| tile(id, title, hint))
+                .chain(
+                    extras::TITLES
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (name, hint, _))| tile(&format!("puzzle-{i}"), name, hint)),
+                )
+                .chain([tile(
+                    "maker",
+                    "Game Maker",
+                    "Build a maze, hide gems and challenge a friend to escape.",
+                )])
+                .chain(
+                    collection::CATALOG
+                        .iter()
+                        .chain(PARTY.iter().take(BUILTINS - PARTIES))
+                        .map(|(id, title, hint)| tile(id, title, hint)),
+                )
                 .collect(),
             personal: Vec::new(),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
@@ -267,6 +304,9 @@ impl Default for Games {
             index: 0,
             cursor: 0,
             pause: None,
+            guiding: false,
+            draft,
+            levels,
             group: Group::All,
             offset: 0,
             pad: Default::default(),
@@ -275,13 +315,18 @@ impl Default for Games {
             image: None,
             uploaded: None,
             invitation: None,
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            #[cfg(not(target_os = "tvos"))]
             suspended: None,
             saved,
             best,
             beacon_stage,
             notice: String::new(),
+        };
+        for (i, data) in games.levels.clone().into_iter().enumerate() {
+            let m = maker::Maker::parse(data.as_bytes()).unwrap();
+            games.add_level(i, m.title(), data);
         }
+        games
     }
 }
 impl Games {
@@ -289,6 +334,11 @@ impl Games {
         match &self.personal[index - BUILTINS] {
             #[cfg(target_family = "wasm")]
             Personal::WebSteam(id) => return format!("Steam required  ·  App {id}"),
+            Personal::Level(_) => "Your maze  ·  Play or edit",
+            #[cfg(target_family = "wasm")]
+            Personal::WebNes(_) => "Play here  ·  Touch, keyboard or controller",
+            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            Personal::Handheld(_) => "Game Boy or Game Boy Color  ·  Session only",
             Personal::Chip(_) => "Play here  ·  No controller required",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Steam(_) => "Steam required  ·  Controls vary by game",
@@ -344,10 +394,11 @@ impl Games {
     // several seconds. Only a local simulation can fall behind its clock.
     fn simulating(&self) -> bool {
         match &self.play {
+            Some(Play::Extra(game)) => game.running(),
             Some(Play::Arcade(game)) => game.running(),
             Some(Play::Chip(vm)) => !vm.stopped,
             Some(Play::Run(run)) => run.running && !run.lost,
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(game)) => !game.stopped,
             _ => false,
         }
@@ -355,14 +406,14 @@ impl Games {
     fn time_sensitive(&self) -> bool {
         match self.play.as_ref() {
             Some(Play::Chip(_) | Play::Run(_) | Play::Display | Play::Arcade(_)) => true,
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(_)) => true,
             _ => false,
         }
     }
     fn pause(&mut self) {
         self.pause = Some(0);
-        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        #[cfg(not(target_os = "tvos"))]
         if let Some(Play::Nes(game)) = &mut self.play {
             game.silence()
         }
@@ -380,7 +431,15 @@ impl Games {
         self.play.is_some()
     }
     fn persist(&mut self) {
-        if !cfg!(test) && !host::save_game(json!([self.saved, self.best, self.beacon_stage])) {
+        if !cfg!(test)
+            && !host::save_game(json!([
+                self.saved,
+                self.best,
+                self.beacon_stage,
+                self.draft,
+                self.levels
+            ]))
+        {
             self.notice = "Progress available in this session only".into()
         }
     }
@@ -392,7 +451,7 @@ impl Games {
         }
     }
     pub(super) fn leave(&mut self) {
-        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        #[cfg(not(target_os = "tvos"))]
         if let Some(Play::Nes(mut game)) = self.play.take() {
             game.suspend();
             if !game.stopped {
@@ -403,6 +462,7 @@ impl Games {
         self.image = None;
         self.room = None;
         self.pause = None;
+        self.guiding = false;
         self.last = 0.;
         #[cfg(target_family = "wasm")]
         playing(false);
@@ -436,6 +496,19 @@ impl Games {
         if matches!(self.play, Some(Play::Nes(_))) {
             items.push("Open in emulator")
         }
+        if let Some(Play::Maker(m)) = &self.play {
+            items.push(if m.editing() {
+                "Play test"
+            } else {
+                "Edit maze"
+            });
+            if m.solvable() {
+                items.push("Save in My games");
+                #[cfg(not(target_os = "tvos"))]
+                items.push("Export level");
+            }
+        }
+        items.push("How to play");
         items.push("Exit game");
         items
     }
@@ -469,6 +542,10 @@ impl Games {
                 self.cursor = if index == 9 { 0 } else { 52 };
                 Play::Table(Box::new(table::Table::new(index - 7, seed().into())))
             }
+            i if i < MAKER => Play::Extra(Box::new(extras::Extra::new(i - EXTRAS))),
+            MAKER => Play::Maker(Box::new(
+                maker::Maker::draft(self.draft.as_bytes()).unwrap_or_else(maker::Maker::new),
+            )),
             i if i < PARTIES => Play::Chip(collection::start(i - CLASSICS)),
             i if i < BUILTINS => {
                 let game = party::Party::new(i - PARTIES, seed().into());
@@ -480,6 +557,13 @@ impl Games {
             _ => match self.personal.get(index - BUILTINS) {
                 #[cfg(target_family = "wasm")]
                 Some(Personal::WebSteam(id)) => Play::Setup(shelf::Route::LocalSteam(*id)),
+                Some(Personal::Level(data)) => {
+                    let Some(mut m) = maker::Maker::parse(data.as_bytes()) else {
+                        return;
+                    };
+                    m.play();
+                    Play::Maker(Box::new(m))
+                }
                 Some(Personal::Chip(data)) => {
                     self.cursor = 5;
                     let Some(vm) = chip::Machine::new(data) else {
@@ -487,23 +571,29 @@ impl Games {
                     };
                     Play::Chip(Box::new(vm))
                 }
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-                Some(Personal::Nes(path)) => {
-                    let previous =
-                        if !restart && self.suspended.as_ref().is_some_and(|(i, _)| *i == index) {
-                            self.suspended.take().map(|(_, c)| c)
-                        } else {
-                            None
-                        };
-                    let Some(mut game) = previous.or_else(|| {
-                        import::load_nes(path).and_then(|data| nes::Console::new(&data))
-                    }) else {
-                        self.play = Some(Play::External);
+                #[cfg(not(target_os = "tvos"))]
+                Some(personal) if personal.console() => {
+                    let cached = (!restart
+                        && self.suspended.as_ref().is_some_and(|(i, _)| *i == index))
+                    .then(|| self.suspended.take().unwrap().1);
+                    let Some(mut game) = cached.or_else(|| personal.load_console()) else {
+                        #[cfg(not(target_family = "wasm"))]
+                        {
+                            self.play = Some(Play::External);
+                        }
+                        #[cfg(target_family = "wasm")]
+                        {
+                            self.notice =
+                                "Couldn’t load this cartridge. Choose a supported iNES file."
+                                    .into();
+                        }
                         return;
                     };
                     game.resume(self.pad.status);
                     Play::Nes(game)
                 }
+                #[cfg(target_family = "wasm")]
+                Some(Personal::WebNes(_)) => unreachable!(),
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 Some(_) => Play::External,
                 None => return,
@@ -515,8 +605,19 @@ impl Games {
             return;
         };
         self.pause = None;
+        self.guiding = false;
         self.last = 0.;
         match label {
+            "How to play" => {
+                self.pause = Some(n);
+                self.guiding = true;
+            }
+            "Edit maze" | "Play test" => {
+                if let Some(Play::Maker(m)) = &mut self.play {
+                    m.key("maker-toggle")
+                }
+            }
+            "Save in My games" => self.save_level(),
             "Restart" => {
                 self.room = None;
                 self.start(self.index, true)
@@ -526,7 +627,7 @@ impl Games {
                 self.leave();
                 self.play = Some(Play::External);
             }
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            #[cfg(not(target_os = "tvos"))]
             "Resume" => {
                 if let Some(Play::Nes(console)) = &mut self.play {
                     console.resume(self.pad.status)
@@ -576,7 +677,7 @@ impl Games {
             Some(Play::Quiz(g)) => g.revealed && g.round == 8,
             Some(Play::Run(g)) => g.lost,
             Some(Play::Chip(g)) => g.stopped,
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(g)) => g.stopped,
             _ => false,
         }
@@ -604,7 +705,7 @@ impl Games {
         }
         let sharing = self.sharing();
         match self.play.as_mut() {
-            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            #[cfg(not(target_os = "tvos"))]
             Some(Play::Nes(game)) => {
                 if let Some(frame) = game.tick(delta, self.pad.status) {
                     self.image = Some(frame)
@@ -615,6 +716,7 @@ impl Games {
                     self.image = frame.map(display);
                 }
             }
+            Some(Play::Extra(game)) => game.tick(delta),
             Some(Play::Arcade(game)) => {
                 game.tick(delta, self.pad.status);
                 if let Some(next) = game.next_beacon_stage()
@@ -721,12 +823,20 @@ impl Bluefin {
                 return;
             }
             self.scroll.scroll_to_item(self.selected + 1);
+        } else if g.guiding {
+            if back || select {
+                g.guiding = false;
+                g.pause_action(0);
+            }
+        } else if key == "how-to" {
+            g.pause();
+            g.guiding = true;
         } else if let Some(i) = g.pause {
             let n = g.options().len();
             if back {
                 g.leave()
             } else if select {
-                g.pause_action(i)
+                self.game_option(i, cx)
             } else if let Some(d) = direction {
                 g.pause = Some((i + if d % 2 == 0 { n - 1 } else { 1 }) % n)
             }
@@ -752,6 +862,17 @@ impl Bluefin {
         } else {
             match g.play.as_mut().unwrap() {
                 Play::Setup(_) => unreachable!(),
+                Play::Extra(game) => game.key(key),
+                Play::Maker(m) => {
+                    m.key(key);
+                    if g.index == MAKER && m.editing() {
+                        let data = m.encode();
+                        if g.draft != data {
+                            g.draft = data;
+                            g.persist()
+                        }
+                    }
+                }
                 Play::Arcade(game) => game.key(key, &mut g.cursor),
                 Play::Table(game) => {
                     if g.room.is_none()
@@ -786,6 +907,12 @@ impl Bluefin {
                     if select {
                         g.last = 0.;
                         run.running = !run.running
+                    } else if let Some(lane) = key
+                        .strip_prefix("lane-")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|i| *i < 5)
+                    {
+                        run.lane = lane;
                     } else if key == "left" || key == "a" {
                         run.lane = run.lane.saturating_sub(1)
                     } else if key == "right" || key == "d" {
@@ -805,7 +932,8 @@ impl Bluefin {
                             q.reveal([0; 4])
                         }
                     } else if let Some(d) = direction {
-                        g.cursor = (g.cursor + if d % 2 == 0 { 3 } else { 1 }) % 4;
+                        // Match the 2×2 layout instead of rotating through a flat list.
+                        g.cursor ^= if d < 2 { 2 } else { 1 };
                         if q.host.is_some() {
                             q.host = Some(g.cursor)
                         }
@@ -838,17 +966,16 @@ impl Bluefin {
                         vm.press(k as u8)
                     }
                 }
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+                #[cfg(not(target_os = "tvos"))]
                 Play::Nes(game) => game.key(key, true),
-                #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 Play::External => {
                     if select {
                         match &g.personal[g.index - BUILTINS] {
                             Personal::Steam(id) => cx.open_url(&format!("steam://rungameid/{id}")),
-                            Personal::Nes(path) | Personal::Emulator(path) => {
-                                cx.open_with_system(path)
-                            }
+                            Personal::Nes(path)
+                            | Personal::Handheld(path)
+                            | Personal::Emulator(path) => cx.open_with_system(path),
                             Personal::Moonlight(profile) => {
                                 if let Err(message) = profile.launch() {
                                     g.notice = message.into()
@@ -880,7 +1007,7 @@ impl Bluefin {
         if status & 512 != 0 && self.games.pad.status & 512 == 0
             || self.games.pad.status & 128 != 0 && status & 128 == 0
         {
-            if self.games.time_sensitive() {
+            if self.games.time_sensitive() && self.games.pause.is_none() {
                 self.games.pause()
             }
         }
@@ -892,7 +1019,7 @@ impl Bluefin {
         let old_status = self.games.pad.status;
         #[allow(unused_mut)]
         let mut key = self.games.pad.edge(status, now);
-        #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+        #[cfg(not(target_os = "tvos"))]
         if self.games.pause.is_none() && matches!(self.games.play, Some(Play::Nes(_))) {
             key = (status & 8192 != 0 && old_status & 8192 == 0).then_some("escape")
         }

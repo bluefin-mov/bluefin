@@ -25,16 +25,20 @@ function chooseChips(folder) {
     input.type = 'file'
     input.multiple = true
     const desktop = gamePlatform() === 3
-    input.accept = desktop ? '.ch8,.acf' : '.ch8'
+    input.accept = '.ch8,.nes,.bluefin-level' + (desktop ? ',.acf' : '')
     if (folder) input.webkitdirectory = true
     input.oncancel = () => reject(new Error('Cancelled'))
     input.onchange = async () => {
       const games = []
+      let cartridgeBytes = 0
       const files = input.files ?? []
       for (let i = 0; i < Math.min(files.length, 200000) && games.length < 5000; i++) {
         const file = files[i]
         const steam = desktop && /^appmanifest_[0-9]+\.acf$/i.test(file.name)
-        if ((!steam && !/\.ch8$/i.test(file.name)) || /[\/\\]/.test(file.name) || file.size < 2 || file.size > (steam ? 65536 : 3584)) continue
+        const type = /\.bluefin-level$/i.test(file.name) ? 'level' : /\.nes$/i.test(file.name) ? 'nes' : /\.ch8$/i.test(file.name) ? 'chip' : ''
+        if ((!steam && !type) || /[\/\\]/.test(file.name) || file.size < 2) continue
+        const limit = steam ? 65536 : type === 'level' ? 4096 : type === 'nes' ? 2097168 : 3584
+        if (file.size > limit || (type === 'nes' && cartridgeBytes + file.size > 64 * 1024 * 1024)) continue
         const relative = folder ? file.webkitRelativePath || file.name : file.name
         const parts = relative.split('/')
         if (parts.length > 14 || parts.some(p => p === '..' || p === '.' || !p) || relative.includes('\\') || relative.length > 4096) continue
@@ -45,8 +49,10 @@ function chooseChips(folder) {
             continue
           }
           const bytes = new Uint8Array(await file.arrayBuffer())
-          if (bytes.length < 2 || bytes.length > 3584) continue
-          games.push([file.name.slice(0, -4), bytes])
+          if (bytes.length !== file.size) continue
+          if (type === 'nes') cartridgeBytes += bytes.length
+          const name = file.name.slice(0, file.name.lastIndexOf('.'))
+          games.push(type === 'chip' ? [name, bytes] : [name, bytes, type])
         } catch {}
       }
       resolve(games)
@@ -107,4 +113,53 @@ export function controllers() {
 
 export function playing(active) {
   window.bluefinPlayingGame = active
+}
+
+// One user-initiated download. No server, file path, or embedded program.
+export function exportMaze(data) {
+  if (typeof data !== 'string' || data.length > 4096) return false
+  try {
+    const file = new File([data], 'maze.bluefin-level', {type:'application/octet-stream'})
+    if (navigator.canShare?.({files:[file]})) {
+      navigator.share({files:[file]}).catch(() => {})
+      return true
+    }
+    if (!/^https?:$/.test(window.location.protocol)) return false
+    const url = URL.createObjectURL(file)
+    const link = document.createElement('a')
+    link.download = file.name
+    link.href = url
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 30000)
+    return true
+  } catch { return false }
+}
+
+// Keep at most a few video frames queued. Silence immediately on pause or exit.
+let context, nextSample = 0
+const voices = new Set()
+export function consoleAudio() {
+  try {
+    context ??= new AudioContext({latencyHint:'interactive'})
+    if (context.state !== 'running') context.resume().catch(() => {})
+    return true
+  } catch { return false }
+}
+export function consoleSamples(samples) {
+  if (context?.state !== 'running' || !samples.length || nextSample > context.currentTime + 0.080) return
+  const buffer = context.createBuffer(1, samples.length, 48000)
+  buffer.copyToChannel(samples, 0)
+  const source = context.createBufferSource()
+  source.buffer = buffer
+  source.connect(context.destination)
+  voices.add(source)
+  source.onended = () => voices.delete(source)
+  nextSample = Math.max(nextSample, context.currentTime + 0.004)
+  source.start(nextSample)
+  nextSample += buffer.duration
+}
+export function silenceConsole() {
+  for (const voice of voices) voice.stop()
+  voices.clear()
+  nextSample = 0
 }

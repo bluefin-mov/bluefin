@@ -122,3 +122,31 @@ test('only matching numeric Steam app manifests are accepted, without launching 
     assert.equal(parse('appmanifest_'+id+'.acf',id),undefined)
   assert.equal(parse('appmanifest_43.acf','42'),undefined)
 })
+
+test('cartridges and mazes keep their type and bounds across a folder selection', async () => {
+  const {input,result}=picker([file('demo.NeS',24592), file('large.nes',2097169),
+    file('maze.bluefin-level',220),file('huge.bluefin-level',4097),file('run.exe',50),
+    file('bad.nes',480,'a/../bad.nes'),file('a.ch8',8)], true)
+  assert.match(input.accept,/\.nes/)
+  assert.match(input.accept,/\.bluefin-level/)
+  assert.deepEqual(Array.from(await result, ([name,data,kind])=>[name,data.length,kind]),
+    [['demo',24592,'nes'],['maze',220,'level'],['a',8,undefined]])
+})
+test('a single selection never reads more than 64 MiB of cartridges', async () => {
+  let reads=0
+  const files=Array.from({length:40}, (_,i)=>({...file(i+'.nes',2097152),
+    arrayBuffer:async()=>{reads++;return new Uint8Array(2097152).buffer}}))
+  assert.equal((await picker(files).result).length,32)
+  assert.equal(reads,32)
+})
+test('export never opens links in the level or requires a network request', () => {
+  const c=harness(), clicks=[]
+  c.File=class { constructor(data,name){this.data=data;this.name=name} }
+  c.URL={createObjectURL:file=>{assert.equal(file.name,'maze.bluefin-level');return 'blob:local'},revokeObjectURL(){}}
+  c.setTimeout=fn=>fn()
+  c.window.location={protocol:'https:'}
+  c.document.createElement=()=>({click(){clicks.push([this.download,this.href])}})
+  assert.equal(vm.runInContext("exportMaze('test')",c),true)
+  assert.equal(vm.runInContext("exportMaze('a'.repeat(4097))",c),false)
+  assert.deepEqual(clicks,[['maze.bluefin-level','blob:local']])
+})
