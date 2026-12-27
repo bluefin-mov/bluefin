@@ -17,7 +17,16 @@ import UIKit
     init() {
         #if DEBUG && os(iOS) && targetEnvironment(simulator)
         let initialStore: LibraryStore
-        if let port = GuideNavigationFixture.port {
+        if ProcessInfo.processInfo.arguments.contains("--bluefin-ui-music-dock") {
+            initialStore = LibraryStore(loadSession: { nil })
+            initialStore.explore()
+            if let url = MediaItem.previewAudio.previewURL,
+               let track = try? PlaybackController(item: .previewAudio, url: url, plan: nil, session: nil) {
+                initialStore.musicQueue = [.previewAudio, .previewAudio]
+                initialStore.musicIndex = 1
+                initialStore.playback = track
+            }
+        } else if let port = GuideNavigationFixture.port {
             initialStore = GuideNavigationFixture.makeStore(port: port)
         } else if #available(iOS 17, *), LibraryNavigationUITestFixture.requested {
             initialStore = LibraryNavigationUITestFixture.makeStore()

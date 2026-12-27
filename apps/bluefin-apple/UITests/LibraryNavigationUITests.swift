@@ -14,6 +14,36 @@ import UIKit
         try super.tearDownWithError()
     }
 
+    func testNowPlayingCollapsesAndReopensFromSharedCatalog() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        application = app
+        app.launchArguments = ["--bluefin-ui-music-dock", "-bluefin.appearance", "2"]
+        app.launch()
+        let mini = app.buttons["expandMusicPlayer"]
+        let title = app.staticTexts["nowPlayingTitle"]
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            XCUIDevice.shared.orientation = orientation
+            XCTAssertTrue(mini.waitForExistence(timeout: 20))
+            XCTAssertTrue(mini.isHittable)
+            attach(app, phase: "Dock \(orientation.rawValue)")
+            mini.tap()
+            XCTAssertTrue(title.waitForExistence(timeout: 10))
+            XCTAssertEqual(title.label, "Original audio check")
+            XCTAssertTrue(app.buttons["Close Now Playing"].isHittable)
+            XCTAssertTrue(app.buttons["musicPlayPause"].isHittable)
+            attach(app, phase: "Now Playing \(orientation.rawValue)")
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.3))
+            start.press(forDuration: 0.08, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.77)))
+            XCTAssertTrue(mini.waitForExistence(timeout: 10))
+            mini.tap()
+            XCTAssertTrue(title.waitForExistence(timeout: 10))
+            XCTAssertEqual(title.label, "Original audio check")
+            app.buttons["Close Now Playing"].tap()
+            XCTAssertTrue(mini.waitForExistence(timeout: 10))
+        }
+    }
+
     func testSelectedGlassInBothAppearances() {
         continueAfterFailure = false
         for (name, mode) in [("Light", "1"), ("Dark", "2")] {

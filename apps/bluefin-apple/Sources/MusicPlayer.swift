@@ -626,6 +626,7 @@ struct MusicPlayer: View {
                     Button { Task { await store.skipMusic(-1) } } label: { Image(systemName: "backward.fill").font(.title).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Previous track").disabled(store.startingPlayback || (store.musicRepeat != .all && (playback.roomControlID == nil || store.musicRepeat != .one) && store.musicIndex <= 0 && (playback.roomControlID == nil || playback.positionSeconds <= 3))).frame(maxWidth: .infinity)
                 }
                 Button { playback.toggle() } label: { Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill").font(.system(size: compact ? 32 : 42)).frame(width: 64, height: compact ? 50 : 66) }.accessibilityLabel(playback.isPlaying ? "Pause" : "Play")
+                    .accessibilityIdentifier("musicPlayPause")
                 if hasQueue {
                     Button { Task { await store.skipMusic(1) } } label: { Image(systemName: "forward.fill").font(.title).frame(minWidth: 44, minHeight: 44) }.accessibilityLabel("Next track").disabled(store.startingPlayback || (store.musicRepeat != .all && (playback.roomControlID == nil || store.musicRepeat != .one) && store.musicIndex + 1 >= store.musicQueue.count)).frame(maxWidth: .infinity)
                     Button { store.cycleMusicRepeat() } label: {

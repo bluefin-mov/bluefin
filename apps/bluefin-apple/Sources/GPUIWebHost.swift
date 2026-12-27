@@ -155,7 +155,7 @@ struct NativeMusicDock: View {
     }
 
     var body: some View {
-        let hidden = bottom < 0 || (store.playback != nil && store.playback?.item.Type != "Audio")
+        let hidden = bottom < 0 || store.musicExpanded || (store.playback != nil && store.playback?.item.Type != "Audio")
         LibraryMiniPlayer()
             .frame(maxWidth: 604)
             .fixedSize(horizontal: false, vertical: true)
