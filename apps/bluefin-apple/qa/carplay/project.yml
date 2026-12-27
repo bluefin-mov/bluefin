@@ -1,0 +1,41 @@
+name: CarPlayPreview
+options:
+  deploymentTarget:
+    iOS: "18.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: ["$(inherited)", BLUEFIN_CARPLAY, BLUEFIN_CARPLAY_PREVIEW]
+    SUPPORTED_PLATFORMS: iphonesimulator
+    SUPPORTS_MACCATALYST: NO
+    GENERATE_INFOPLIST_FILE: YES
+targets:
+  CarPlayPreview:
+    type: application
+    platform: iOS
+    sources:
+      - CarPlayPreview.swift
+      - ../../Sources/CarPlayMusicPolicy.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.bluefin.CarPlayPreview
+        INFOPLIST_KEY_CFBundleDisplayName: Bluefin Preview
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+  CarPlayPreviewTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - ../../Tests/CarPlayMusicPolicyTests.swift
+    dependencies:
+      - target: CarPlayPreview
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.bluefin.CarPlayPreviewTests
+schemes:
+  CarPlayPreview:
+    build:
+      targets:
+        CarPlayPreview: all
+    test:
+      targets: [CarPlayPreviewTests]

@@ -98,18 +98,16 @@ import MusicKit
         let favorites = message("Favorites", detail: "Loading favorite songs")
         let library = libraryTemplate()
         let radio = message("Radio", detail: "Loading your radio channels")
-        home.tabTitle = "Home"; home.tabImage = UIImage(systemName: "house.fill")
-        favorites.tabTitle = "Favorites"; favorites.tabImage = UIImage(systemName: "star.fill")
-        library.tabTitle = "Library"; library.tabImage = UIImage(systemName: "music.note.list")
-        radio.tabTitle = "Radio"; radio.tabImage = UIImage(systemName: "dot.radiowaves.left.and.right")
-        var tabs: [CPTemplate] = [home, favorites, library, radio]
+        let video: CPListTemplate?
         if videoSupported {
-            let video = list("Video", items: (store.home.resume + store.home.latest).filter {
+            video = list("Video", items: (store.home.resume + store.home.latest).filter {
                 ["Movie", "Episode", "Video", "TvChannel"].contains($0.Type ?? "")
             }, kind: .video)
-            video.tabTitle = "Video"; video.tabImage = UIImage(systemName: "play.tv")
-            tabs.append(video)
+        } else {
+            video = nil
         }
+        let tabs = CarPlayMusicTemplates.tabs(home: home, favorites: favorites, library: library,
+                                             radio: radio, video: video)
         controller.setRootTemplate(CPTabBarTemplate(templates: tabs), animated: false, completion: nil)
         load(title: "Recently added", type: "Audio", sort: "DateCreated", descending: true, into: home)
         load(title: "Favorite songs", type: "Audio", favorites: true, into: favorites)
@@ -118,32 +116,26 @@ import MusicKit
     }
 
     private func libraryTemplate() -> CPListTemplate {
-        var rows = [
-            ("Playlists", "Playlist", "music.note.list"),
-            ("Artists", "MusicArtist", "music.mic"),
-            ("Albums", "MusicAlbum", "square.stack"),
-            ("Songs", "Audio", "music.note"),
-        ].map { title, type, symbol -> CPListItem in
-            let row = CPListItem(text: title, detailText: nil, image: UIImage(systemName: symbol))
-            row.accessoryType = .disclosureIndicator
-            row.handler = { [weak self] _, complete in
-                self?.open(title: title, type: type); complete()
-            }
-            return row
+        guard let store = NativeIntegrations.shared.store else {
+            return message("Open Bluefin", detail: "Sign in on your iPhone to connect your library.")
         }
-        if NativeIntegrations.shared.store?.session == nil { rows.removeAll() }
-        if #available(iOS 16.0, *), let store = NativeIntegrations.shared.store {
-            let apple = CPListItem(text: "Apple Music", detailText: store.appleMusic.connected ? "Your library, downloads and imported playlists" : "Connect in Music services on your iPhone", image: UIImage(systemName: "music.note"))
-            apple.accessoryType = .disclosureIndicator
-            apple.handler = { [weak self, weak store] _, complete in
-                defer { complete() }
-                guard let self, let store else { return }
+        let context = store.accountContext, expected = generation
+        return CarPlayMusicTemplates.library(.bluefin(signedIn: store.session != nil,
+                                                      appleConnected: store.appleMusic.connected)) {
+            [weak self, weak store] destination in
+            guard let self, let store, self.current(store, context, expected) else { return }
+            let title = destination.rawValue
+            switch destination {
+            case .appleMusic:
                 if store.appleMusic.connected { self.openAppleLibrary() }
                 else { self.controller?.pushTemplate(self.message("Connect Apple Music", detail: "Use Music services in Bluefin on your iPhone to authorize your library."), animated: true, completion: nil) }
+            case .playlists: self.open(title: title, type: "Playlist")
+            case .artists: self.open(title: title, type: "MusicArtist")
+            case .albums: self.open(title: title, type: "MusicAlbum")
+            case .songs: self.open(title: title, type: "Audio")
+            case .downloads: break // Only offered in the Apple Music library.
             }
-            rows.insert(apple, at: 0)
         }
-        return CPListTemplate(title: "Library", sections: [CPListSection(items: rows)])
     }
 
     private func open(title: String, type: String, parent: MediaItem? = nil) {
@@ -215,26 +207,28 @@ import MusicKit
     }
 
     private func rows(_ items: [MediaItem], kind: PlaybackKind) -> [CPListItem] {
-        items.prefix(60).map { item in
+        let expected = generation
+        return items.prefix(60).enumerated().map { offset, item in
             let row = CPListItem(text: item.title, detailText: item.subtitle,
                 image: UIImage(systemName: item.isContainer ? "square.stack" : kind == .radio ? "radio" : "music.note"))
             if item.isContainer && kind == .music {
                 row.accessoryType = .disclosureIndicator
                 row.handler = { [weak self] _, complete in
-                    self?.open(title: item.title, type: item.Type == "MusicArtist" ? "MusicAlbum" : "Audio", parent: item)
-                    complete()
+                    defer { complete() }
+                    guard let self, self.generation == expected else { return }
+                    self.open(title: item.title, type: item.Type == "MusicArtist" ? "MusicAlbum" : "Audio", parent: item)
                 }
             } else {
                 if kind == .video, #available(iOS 26.4, *), let carSession { BluefinCarPlayVideo.configure(row, item: item, session: carSession) }
                 row.handler = { [weak self] _, complete in
-                    guard let self else { complete(); return }
+                    guard let self, self.generation == expected else { complete(); return }
                     self.enqueueCarPlayWork(completion: complete) { [weak self] store, context, generation in
                         guard let self, self.current(store, context, generation),
                               kind != .video || self.videoSupported else { return }
                         if kind == .music {
-                            let tracks = items.filter { $0.Type == "Audio" }
-                            guard let index = tracks.firstIndex(where: { $0.Id == item.Id }) else { return }
-                            await store.playMusic(tracks, at: index)
+                            guard let index = CarPlayQueueSelection.audioIndex(in: items, selected: offset,
+                                isAudio: { $0.Type == "Audio" }) else { return }
+                            await store.playMusic(items.filter { $0.Type == "Audio" }, at: index)
                         } else { await store.play(item) }
                         guard !Task.isCancelled, self.current(store, context, generation),
                               store.playback?.item.Id == item.Id else { return }
@@ -380,29 +374,24 @@ import MusicKit
                 return
             }
             let snapshot = store.musicQueue
-            let ids = snapshot.map { $0.Id + "\u{0}" + ($0.PlaylistItemId ?? "") }
-            let rows = snapshot.enumerated().filter { $0.offset >= max(0, store.musicIndex) }
-                .prefix(CPListTemplate.maximumItemCount).map { index, item -> CPListItem in
-                    let row = CPListItem(text: item.title, detailText: item.subtitle)
-                    row.isPlaying = index == store.musicIndex
-                    let context = store.accountContext
-                    row.handler = { [weak self, weak store] _, complete in
-                        guard let self, let store else { complete(); return }
-                        self.enqueueCarPlayWork(completion: complete) { [weak self] store, currentContext, generation in
-                            guard let self, context == currentContext, self.current(store, context, generation),
-                                  let selected = CarPlayQueueSelection.index(snapshot: ids, current: store.musicQueue.map { $0.Id + "\u{0}" + ($0.PlaylistItemId ?? "") }, selected: index) else { return }
-                            // Retain queue history, duplicate occurrences, shuffle and repeat state.
-                            if let room = store.roomMusic, room.ownsMusic(store) {
-                                guard let occurrence = NativeRoomID.parse(item.PlaylistItemId ?? "") else { return }
-                                await room.performMusic(.select(occurrence)).value
-                            } else {
-                                await store.play(store.musicQueue[selected], fromBeginning: true, queueIndex: selected)
-                            }
-                        }
+            let context = store.accountContext, expected = self.generation
+            let next = CarPlayMusicTemplates.playingNext(snapshot, current: store.musicIndex,
+                identity: { $0.Id + "\u{0}" + ($0.PlaylistItemId ?? "") },
+                label: { ($0.title, $0.subtitle) }) { [weak self, weak store] resolve, complete in
+                guard let self, let store, self.current(store, context, expected) else { complete(); return }
+                self.enqueueCarPlayWork(completion: complete) { [weak self] store, currentContext, generation in
+                    guard let self, context == currentContext, self.current(store, context, generation),
+                          let selected = resolve(store.musicQueue) else { return }
+                    let item = store.musicQueue[selected]
+                    if let room = store.roomMusic, room.ownsMusic(store) {
+                        guard let occurrence = NativeRoomID.parse(item.PlaylistItemId ?? "") else { return }
+                        await room.performMusic(.select(occurrence)).value
+                    } else {
+                        await store.play(item, fromBeginning: true, queueIndex: selected)
                     }
-                    return row
                 }
-            controller.pushTemplate(CPListTemplate(title: "Playing Next", sections: [CPListSection(items: rows)]), animated: true, completion: nil)
+            }
+            controller.pushTemplate(next, animated: true, completion: nil)
         }
     }
     private func showAppleNowPlaying() {
@@ -424,26 +413,26 @@ import MusicKit
 
     @available(iOS 16.0, *)
     private func openAppleLibrary() {
-        let categories: [(String, String)] = [("Playlists", "music.note.list"), ("Artists", "music.mic"),
-            ("Albums", "square.stack"), ("Songs", "music.note"), ("Downloaded songs", "arrow.down.circle")]
-        let rows = categories.map { title, symbol -> CPListItem in
-            let row = CPListItem(text: title, detailText: title == "Playlists" ? "Includes playlists imported into Apple Music" : nil, image: UIImage(systemName: symbol))
-            row.accessoryType = .disclosureIndicator
-            row.handler = { [weak self] _, complete in self?.openAppleCategory(title); complete() }
-            return row
+        let expected = generation
+        let library = CarPlayMusicTemplates.library(.appleMusic) { [weak self] destination in
+            guard let self, self.generation == expected else { return }
+            self.openAppleCategory(destination)
         }
-        controller?.pushTemplate(CPListTemplate(title: "Apple Music", sections: [CPListSection(items: rows)]), animated: true, completion: nil)
+        controller?.pushTemplate(library, animated: true, completion: nil)
     }
 
     @available(iOS 16.0, *)
-    private func openAppleCategory(_ title: String) {
+    private func openAppleCategory(_ category: CarPlayMusicTemplates.Destination) {
+        guard category != .appleMusic else { return }
+        let title = category.rawValue
         let template = message(title, detail: "Loading your Apple Music library")
         controller?.pushTemplate(template, animated: true, completion: nil)
-        switch title {
-        case "Playlists": appleLibraryPage(MusicKit.Playlist.self, title: title, into: template)
-        case "Artists": appleLibraryPage(MusicKit.Artist.self, title: title, into: template)
-        case "Albums": appleLibraryPage(MusicKit.Album.self, title: title, into: template)
-        default: appleLibraryPage(MusicKit.Song.self, title: title, downloaded: title == "Downloaded songs", into: template)
+        switch category {
+        case .playlists: appleLibraryPage(MusicKit.Playlist.self, title: title, into: template)
+        case .artists: appleLibraryPage(MusicKit.Artist.self, title: title, into: template)
+        case .albums: appleLibraryPage(MusicKit.Album.self, title: title, into: template)
+        case .songs, .downloads: appleLibraryPage(MusicKit.Song.self, title: title, downloaded: category == .downloads, into: template)
+        case .appleMusic: break
         }
     }
 

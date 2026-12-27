@@ -13,6 +13,39 @@ Disconnecting Apple Music, changing the Bluefin account or disconnecting CarPlay
 invalidates pending work. Playlist transfer and provider authorization remain on
 the phone; CarPlay never starts an authorization prompt while driving.
 
+## Test before approval
+
+Run **Bluefin Preview** on an iPhone simulator with Xcode and XcodeGen.
+From `apps/bluefin-apple`, set `IOS_SIMULATOR_ID` to an available iOS 18+
+simulator's UDID. Run the following commands.
+
+```sh
+cd qa/carplay
+xcodegen generate
+xcodebuild -scheme CarPlayPreview \
+  -destination "platform=iOS Simulator,id=$IOS_SIMULATOR_ID" test
+open CarPlayPreview.xcodeproj
+```
+
+In Xcode, run the CarPlayPreview scheme on the same simulator. The SwiftUI
+view reads the shared CarPlay SDK tabs and lists and invokes their row
+handlers. The host uses local sample metadata. It has no CarPlay scene,
+production delegate, network requests, audio playback or account access.
+It needs no Bluefin player build, provisioning profile or Apple Music login.
+
+- In Library, open Apple Music and browse Downloaded songs. Use the account
+  menu in the top right to try disconnected and signed-out states.
+- From the initial Playing Next list, select the second Sea Glass. The
+  position changes from 2 of 5 to 4 of 5. Reopen the list to check that
+  history is hidden. Choose a song from Home to start a fresh sample queue.
+- The shared XCTest suite checks tab and category order, row completions,
+  duplicate occurrences, hidden history and stale queue selection.
+
+This exercises template construction and selection on iOS. A connected
+iPhone with the approved entitlement is still needed to verify the real
+CarPlay scene, system layout, focus, driving restrictions and playback in a
+vehicle or Apple's connected-phone CarPlay Simulator.
+
 ## Opt-in build and provisioning
 
 1. Request Apple's CarPlay Audio App entitlement for the existing app identifier.
