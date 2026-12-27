@@ -1,0 +1,38 @@
+mod display {
+    // PRODUCTION_DISPLAY
+
+    fn any_display() -> Bounds {
+        let raw = Bounds::new(kani::any(), kani::any(), kani::any(), kani::any());
+        kani::assume(raw.is_ok());
+        raw.unwrap()
+    }
+
+    // No assumptions about ordering, negative coordinates, monitor overlap,
+    // or the provenance of a serialized display selection.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn exact_display() {
+        let a = any_display();
+        let b = any_display();
+        let specified: bool = kani::any();
+        let wanted = specified.then(|| any_display());
+        let outputs = [a,b];
+        let count: usize = kani::any();
+        kani::assume(count <= 2);
+        let answer = select(wanted, &outputs[..count]);
+        let disjoint = a.x + a.width <= b.x || a.y + a.height <= b.y
+            || b.x + b.width <= a.x || b.y + b.height <= a.y;
+        let explicit = (count == 1 && wanted == Some(a)) ||
+            (count == 2 && disjoint && (wanted == Some(a) || wanted == Some(b)));
+        let implicit = !specified && count == 1 && a.x == 0 && a.y == 0;
+        assert!(answer.is_ok() == (explicit || implicit), "admit exactly one unambiguous selected display");
+        if let Ok(chosen) = answer {
+            assert!(chosen == wanted.unwrap_or(a), "monitor selection cannot change the target");
+        }
+        kani::cover!(answer.is_ok() && count == 2 && wanted == Some(b) && b.x < 0);
+        kani::cover!(answer.is_ok() && implicit);
+        kani::cover!(answer.is_err() && count == 2 && !disjoint && wanted == Some(b));
+        kani::cover!(answer.is_err() && count == 1 && specified);
+        kani::cover!(answer.is_err() && count == 0);
+    }
+}

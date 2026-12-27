@@ -7,14 +7,19 @@ desktop permissions, including opening applications, changing settings and
 deleting files. Stop sharing before entering passwords or opening private
 information. A library invitation cannot authorize a Remote session.
 
-## Set up the sharing computer once
+## Optional browser extension setup
+
+The Bluefin desktop app includes its own controls. Skip these setup steps
+when using that app. The following instructions cover the alternative
+browser extension only.
 
 Use the official Bluefin desktop download's Remote folder or the matching
 source tree in apps/bluefin-gpui/desktop/host. Keep it in a private directory
 you control. This preview requires a current Rust toolchain, Python 3.9+
 and a desktop Chrome or Chromium installation that permits local extensions.
 Use one active display. Linux requires X11 with XTest, XKB, RandR 1.5 and
-Zenity or xmessage. On macOS the helper needs permission to post events in
+a confirmation prompt. Bluefin can draw its own prompt without Zenity or
+xmessage. On macOS the helper needs permission to post events in
 Accessibility settings. Windows respects application privilege boundaries.
 Wayland, multiple monitors and mobile hosts are unsupported.
 

@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process'
 import {readFileSync} from 'node:fs'
 import {join} from 'node:path'
 export async function runNativeControl(api) {
-  const {fresh,authenticators,personalPrf,linkDevices,pairLinked,passed,button,clean,reopen,fixtureDir,stage}=api
+  const {appControl,fresh,authenticators,personalPrf,linkDevices,pairLinked,passed,button,clean,reopen,fixtureDir,stage}=api
   assert.equal(process.env.BLUEFIN_SYNTHETIC_DESKTOP,'1')
   async function until(test,message,timeout=15000){
     const end=Date.now()+timeout
@@ -16,6 +16,13 @@ export async function runNativeControl(api) {
   const x11=(...args)=>execFileSync('/bin/python3',[join(fixtureDir,'x11.py'),...args],{env:{...process.env,DISPLAY:':91'},encoding:'utf8',timeout:5000})
   const events=()=>readFileSync(join(fixtureDir,'control-events.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(x=>JSON.parse(x))
   async function confirm(allow){
+    if (appControl) {
+      await until(()=>JSON.parse(x11('windows')).some(([,n])=>n==='Bluefin Remote'),'No screen picker')
+      x11('focus','Bluefin Remote')
+      x11('key','0xff09')
+      x11('key','0xff0d')
+      await new Promise(r=>setTimeout(r,500))
+    }
     await until(()=>JSON.parse(x11('windows')).some(([,n])=>n==='Bluefin Remote'),'No native confirmation')
     if(allow)x11('confirm','allow')
     else{x11('focus','Bluefin Remote');x11('key','0xff0d')}
@@ -25,14 +32,14 @@ export async function runNativeControl(api) {
   const a=authenticators.get(viewer)
   const {credentials}=await a.cdp.send('WebAuthn.getCredentials',{authenticatorId:a.authenticatorId})
   assert.equal(credentials.length,1)
-  stage('control host sign-in with real extension')
+  stage(appControl ? 'bundled Bluefin sign-in' : 'control host sign-in with real extension')
   const sender=await fresh(false,credentials,personalPrf.get(viewer))
   const b=authenticators.get(sender)
   const other=await b.cdp.send('WebAuthn.getCredentials',{authenticatorId:b.authenticatorId})
   assert(other.credentials.length===1 && other.credentials[0].credentialId===credentials[0].credentialId)
   await linkDevices(viewer,sender)
   await pairLinked(viewer,sender)
-  passed('real extension host and viewer linked by device-only Connect and personal passkey proofs')
+  passed((appControl ? 'bundled desktop' : 'real extension') + ' host and viewer linked by device-only Connect and personal passkey proofs')
   stage('explicit host control permission')
   await sender.getByLabel('Allow keyboard and mouse',{exact:false}).check({timeout:20000})
   await button(sender,'Choose a screen').click()

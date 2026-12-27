@@ -197,8 +197,8 @@ Connect routes the session to the saved peer. Both ends need the same
 passkey-derived proof before exchanging WebRTC descriptions. A library grant,
 a device link alone or an invitation to a room cannot authorize viewing.
 Screen sharing defaults to view only. For keyboard and mouse control,
-[set up the optional Rust host](desktop/host/README.md) on the sharing
-computer. Check **Allow keyboard and mouse**, choose the entire display
+use the [bundled Bluefin app](desktop/APP.md) on the sharing computer.
+The [browser extension](desktop/host/README.md) is an alternative. Check **Allow keyboard and mouse**, choose the entire display
 and approve the local prompt. The viewer can then choose **Take control**.
 Press Escape to release control. Stop sharing to end access. Control grants
 access to applications and files across the whole desktop. Stay present.

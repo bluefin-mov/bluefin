@@ -91,3 +91,17 @@ additional input listener. All these implementation files are bound in the
 receipt. Their source checks complement browser and native runtime tests;
 they do not prove browser APIs, native consent dialogs, OS scheduling, display
 configuration or physical input delivery.
+
+## Desktop display selection
+
+The monitor harness uses the production Bounds and select implementation.
+It checks zero, one or two outputs with arbitrary valid 32-bit coordinates
+and sizes. A supplied selection must match an active rectangle exactly.
+Overlapping outputs are refused. Without a selection only one output at
+the origin can be used. Five cover points include a negative origin,
+overlap, stale selection, the implicit single output and an empty layout.
+Two negative checks remove monitor membership and overlap rejection.
+
+The receipt binds the desktop app, native helper and Wayland portal adapter
+sources. The monitor proof does not cover OS metadata accuracy, larger
+layouts, permission dialogs, JavaScript execution or input delivery.

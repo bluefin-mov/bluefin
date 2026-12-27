@@ -1,14 +1,31 @@
+use super::{Bounds, absolute, select};
 use std::mem::{size_of, zeroed};
-use windows_sys::Win32::UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*};
+use windows_sys::Win32::{
+    Foundation::{POINT, RECT},
+    Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+#[derive(PartialEq, Eq)]
+struct Geometry {
+    target: Bounds,
+    virtual_screen: Bounds,
+    monitors: Vec<(usize, [u16; 32], u32, Bounds)>,
+}
 pub struct Desktop {
-    geometry: (i32, i32, i32, i32),
+    geometry: Geometry,
 }
 impl Desktop {
-    pub fn open() -> Result<Self, ()> {
-        let geometry = geometry()?;
-        let text:Vec<u16>="Allow Bluefin Remote to control this entire monitor for this session? Only allow while you are present. Close the session to stop control.\0".encode_utf16().collect();
+    pub fn open(requested: Option<Bounds>) -> Result<Self, ()> {
+        // The picker supplies physical pixels, including on mixed-DPI desktops.
+        if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } == 0
+        {
+            return Err(());
+        }
+        let geometry = geometry(requested)?;
+        let text: Vec<u16> = geometry.target.prompt().encode_utf16().chain([0]).collect();
         let title: Vec<u16> = "Bluefin Remote\0".encode_utf16().collect();
-        // All pointers reference live NUL-terminated literals. No elevation or
+        // All pointers reference live NUL-terminated strings. No elevation or
         // input-desktop switch is requested. SendInput respects UIPI.
         let answer = unsafe {
             MessageBoxW(
@@ -18,19 +35,20 @@ impl Desktop {
                 MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SYSTEMMODAL,
             )
         };
-        if answer != IDYES || geometry != self::geometry()? {
+        if answer != IDYES || geometry != self::geometry(requested)? {
             return Err(());
         }
         Ok(Self { geometry })
     }
     pub fn valid(&self) -> bool {
-        geometry().is_ok_and(|g| g == self.geometry)
+        geometry(Some(self.geometry.target)).is_ok_and(|g| g == self.geometry)
+    }
+    pub fn pointer_on_monitor(&self) -> bool {
+        let mut p = POINT::default();
+        unsafe { GetPhysicalCursorPos(&mut p) != 0 && self.geometry.target.contains(p.x, p.y) }
     }
     pub fn key(&mut self, usage: u8, down: bool) -> Result<(), ()> {
         let scan = scan(usage).ok_or(())?;
-        if down && !self.valid() {
-            return Err(());
-        }
         let mut input: INPUT = unsafe { zeroed() };
         input.r#type = INPUT_KEYBOARD;
         input.Anonymous.ki = KEYBDINPUT {
@@ -49,9 +67,6 @@ impl Desktop {
         submit(input)
     }
     pub fn button(&mut self, button: u8, down: bool) -> Result<(), ()> {
-        if down && !self.valid() {
-            return Err(());
-        }
         let flags = match (button, down) {
             (0, true) => MOUSEEVENTF_LEFTDOWN,
             (0, false) => MOUSEEVENTF_LEFTUP,
@@ -64,18 +79,17 @@ impl Desktop {
         mouse(0, 0, 0, flags)
     }
     pub fn motion(&mut self, x: u16, y: u16) -> Result<(), ()> {
-        if !self.valid() {
-            return Err(());
-        }
+        let (px, py) = self.geometry.target.point(x, y);
+        let screen = self.geometry.virtual_screen;
         mouse(
-            i32::from(x),
-            i32::from(y),
+            absolute(px, screen.x, screen.width)?,
+            absolute(py, screen.y, screen.height)?,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         )
     }
     pub fn wheel(&mut self, steps: i8) -> Result<(), ()> {
-        if !self.valid() || steps.unsigned_abs() > 8 {
+        if steps.unsigned_abs() > 8 {
             return Err(());
         }
         if steps == 0 {
@@ -84,23 +98,68 @@ impl Desktop {
         mouse(0, 0, (-i32::from(steps) * 120) as u32, MOUSEEVENTF_WHEEL)
     }
 }
-fn geometry() -> Result<(i32, i32, i32, i32), ()> {
-    // Read-only system metrics. Multiple displays are unsupported.
-    unsafe {
-        if GetSystemMetrics(SM_CMONITORS) != 1 {
-            return Err(());
-        }
-        let g = (
+fn geometry(requested: Option<Bounds>) -> Result<Geometry, ()> {
+    // EnumDisplayMonitors invokes this callback synchronously. Pass only the
+    // caller's live Vec pointer and keep OS handles as opaque identity values.
+    unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: isize) -> i32 {
+        let handles = unsafe { &mut *(data as *mut Vec<HMONITOR>) };
+        handles.push(monitor);
+        1
+    }
+    let mut handles = Vec::<HMONITOR>::new();
+    let data = (&raw mut handles) as isize;
+    if unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(collect), data) }
+        == 0
+        || handles.len() as i32 != unsafe { GetSystemMetrics(SM_CMONITORS) }
+    {
+        return Err(());
+    }
+    let screen = unsafe {
+        Bounds::new(
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        );
-        if g.2 <= 0 || g.3 <= 0 {
+        )?
+    };
+    if screen.width > 65536 || screen.height > 65536 {
+        return Err(());
+    }
+    let mut monitors = Vec::new();
+    let mut bounds = Vec::new();
+    for handle in handles {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(handle, &mut info.monitorInfo) } == 0 {
             return Err(());
         }
-        Ok(g)
+        let r = info.monitorInfo.rcMonitor;
+        let rect = Bounds::new(
+            r.left,
+            r.top,
+            r.right.checked_sub(r.left).ok_or(())?,
+            r.bottom.checked_sub(r.top).ok_or(())?,
+        )?;
+        if !screen.contains(r.left, r.top) || !screen.contains(r.right - 1, r.bottom - 1) {
+            return Err(());
+        }
+        bounds.push(rect);
+        monitors.push((
+            handle as usize,
+            info.szDevice,
+            info.monitorInfo.dwFlags,
+            rect,
+        ));
     }
+    let target = select(requested, &bounds)?;
+    if requested.is_none() && target != screen {
+        return Err(());
+    }
+    Ok(Geometry {
+        target,
+        virtual_screen: screen,
+        monitors,
+    })
 }
 fn submit(input: INPUT) -> Result<(), ()> {
     // Correct union variant and INPUT size are established by the constructors.

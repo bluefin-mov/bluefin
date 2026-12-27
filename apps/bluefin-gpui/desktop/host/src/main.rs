@@ -1,9 +1,9 @@
 //! One browser-owned, locally approved desktop session. No socket, credentials,
 //! remote commands, file transfer or persisted pairing on the input path.
 mod platform;
-mod protocol;
+pub mod protocol;
 
-use platform::Desktop;
+use platform::{Bounds, Desktop};
 use protocol::{Action, Held, decode};
 use std::{
     io::{self, Read, Write},
@@ -60,11 +60,23 @@ fn reply(message: &[u8; 3]) -> io::Result<()> {
     out.flush()
 }
 
-trait Input {
+pub(crate) trait Input {
+    fn valid(&self) -> bool;
+    fn accepts(&self, _action: &Action) -> bool {
+        self.valid()
+    }
     fn dispatch(&mut self, action: &Action) -> Result<(), ()>;
 }
 
 impl Input for Desktop {
+    fn valid(&self) -> bool {
+        Desktop::valid(self)
+    }
+    fn accepts(&self, action: &Action) -> bool {
+        self.valid()
+            && (!matches!(action, Action::Button(_, true) | Action::Wheel(_))
+                || self.pointer_on_monitor())
+    }
     fn dispatch(&mut self, action: &Action) -> Result<(), ()> {
         match *action {
             Action::Key(key, down) => self.key(key, down),
@@ -130,10 +142,26 @@ impl<D: Input> Drop for Session<D> {
     }
 }
 
-fn main() {
-    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(EXTENSION)) {
-        return;
+// Only the desktop picker may identify a monitor. Chromium passes its own
+// platform arguments after the extension origin, never monitor coordinates.
+fn launch(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Bounds>, ()> {
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(EXTENSION) => Ok(None),
+        Some("bluefin-desktop/1") => {
+            let raw = args.next().ok_or(())?;
+            if args.next().is_some() {
+                return Err(());
+            }
+            Bounds::parse(raw.to_str().ok_or(())?).map(Some)
+        }
+        _ => Err(()),
     }
+}
+
+fn main() {
+    let Ok(requested) = launch(std::env::args_os().skip(1)) else {
+        return;
+    };
     // The extension limits a browser profile to one port. Keep a second
     // profile using this installation from starting a concurrent grant.
     let Ok(installation) = std::env::current_exe().and_then(std::fs::File::open) else {
@@ -142,15 +170,18 @@ fn main() {
     if installation.try_lock().is_err() {
         return;
     }
-    let Ok(desktop) = Desktop::open() else {
+    let Ok(desktop) = Desktop::open(requested) else {
         return;
     };
+    run(desktop);
+}
+
+pub(crate) fn run<D: Input>(desktop: D) {
     let mut session = Session {
         desktop,
         held: Held::default(),
     };
     let (tx, rx) = mpsc::sync_channel(32);
-    let mut checked = Instant::now();
     if reply(b"[6]").is_err() {
         return;
     }
@@ -169,17 +200,22 @@ fn main() {
         closed.store(true, Ordering::Release);
     });
     let mut last = Instant::now();
-    while let Ok((sent, action)) = rx.recv_timeout(LEASE) {
-        if last.elapsed() >= LEASE || sent.elapsed() > Duration::from_millis(500) {
-            break;
-        }
-        if checked.elapsed() >= Duration::from_millis(250) {
-            if !session.desktop.valid() {
-                break;
+    loop {
+        // Revoke even while a button is held and the pipe is quiet.
+        let (sent, action) = match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(frame) => frame,
+            Err(mpsc::RecvTimeoutError::Timeout)
+                if last.elapsed() < LEASE && session.desktop.valid() =>
+            {
+                continue;
             }
-            checked = Instant::now();
-        }
-        if retired.load(Ordering::Acquire) {
+            Err(_) => break,
+        };
+        if !session.desktop.accepts(&action)
+            || last.elapsed() >= LEASE
+            || sent.elapsed() > Duration::from_millis(500)
+            || retired.load(Ordering::Acquire)
+        {
             break;
         }
         if session.apply(action).is_err() || reply(b"[0]").is_err() {
@@ -192,6 +228,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_picker_requires_one_canonical_monitor() {
+        let parse = |args: &[&str]| launch(args.iter().map(Into::into));
+        let app = "bluefin-desktop/1";
+        assert_eq!(parse(&[EXTENSION, "--parent-window=0"]), Ok(None));
+        assert_eq!(
+            parse(&[app, "-800,0,800,600"]),
+            Ok(Some(Bounds::new(-800, 0, 800, 600).unwrap()))
+        );
+        for bad in [
+            "",
+            "0,0,800",
+            "0,0,800,600,",
+            "+1,0,800,600",
+            "-0,0,800,600",
+            " 0,0,800,600",
+            "00,0,800,600",
+            "0,0,-1,600",
+            "0,0,800,0",
+            "2147483647,0,2,1",
+            "0,-2147483649,1,1",
+            "0,1,1,2147483647",
+        ] {
+            assert!(parse(&[app, bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&[app]).is_err());
+        assert!(parse(&[app, "0,0,800,600", "extra"]).is_err());
+        assert!(parse(&["bluefin-desktop/2", "0,0,800,600"]).is_err());
+        assert!(parse(&[]).is_err());
+    }
+
     #[test]
     fn canonical_frames_only() {
         for frame in [
@@ -227,6 +294,9 @@ mod tests {
         fail: bool,
     }
     impl Input for &mut Mock {
+        fn valid(&self) -> bool {
+            true
+        }
         fn dispatch(&mut self, action: &Action) -> Result<(), ()> {
             if std::mem::take(&mut self.fail) {
                 return Err(());

@@ -1,0 +1,20 @@
+Bluefin desktop preview 0.1.0
+
+Bluefin is distributed under the GNU General Public License version 3.
+Download Bluefin-Source.tar.gz alongside this ZIP. For the app, native
+helpers, build scripts and instructions, open apps/bluefin-gpui/desktop/
+in that archive and see distribution/README.md. The app loads the hosted
+Bluefin service at https://bluefin.mov/ and requires a network connection.
+
+The resources directory (Bluefin.app/Contents/Resources on macOS) contains
+LICENSE.txt, the JavaScript app and the native helper. In notices/host
+you will find the Rust standard library and applicable dependency notices.
+See notices/electron/LICENSE and notices/electron/LICENSES.chromium.html
+for the bundled runtime and its third-party components.
+
+The runtime is based on Electron 45.8.2. The packager changes its flags
+and branding. Build inputs and source revisions for Chromium, Node and
+their dependencies are recorded in Electron's DEPS file.
+https://github.com/electron/electron/tree/v45.8.2
+https://github.com/electron/electron/blob/v45.8.2/DEPS
+https://www.electronjs.org/docs/latest/development/build-instructions-gn

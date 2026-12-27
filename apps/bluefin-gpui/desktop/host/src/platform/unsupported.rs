@@ -1,7 +1,10 @@
 pub struct Desktop;
 impl Desktop {
-    pub fn open() -> Result<Self, ()> {
+    pub fn open(_: Option<super::Bounds>) -> Result<Self, ()> {
         Err(())
+    }
+    pub fn pointer_on_monitor(&self) -> bool {
+        false
     }
     pub fn valid(&self) -> bool {
         false

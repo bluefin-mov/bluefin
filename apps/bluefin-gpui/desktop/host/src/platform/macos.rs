@@ -1,3 +1,4 @@
+use super::{Bounds, select};
 use std::{
     ffi::{c_int, c_void},
     process::{Command, Stdio},
@@ -24,6 +25,7 @@ struct Rect {
 unsafe extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
     fn CGGetActiveDisplayList(max: u32, list: *mut u32, count: *mut u32) -> c_int;
+    fn CGDisplayIsInMirrorSet(display: u32) -> u32;
     fn CGDisplayBounds(display: u32) -> Rect;
     fn CGEventCreateKeyboardEvent(source: *const c_void, key: u16, down: bool) -> *mut c_void;
     fn CGEventCreateMouseEvent(
@@ -43,46 +45,61 @@ unsafe extern "C" {
     fn CGEventPost(tap: u32, event: *const c_void);
     fn CFRelease(value: *const c_void);
 }
+#[derive(PartialEq, Eq)]
+struct Geometry {
+    target: Bounds,
+    displays: Vec<(u32, Bounds)>,
+}
 pub struct Desktop {
-    display: u32,
-    width: f64,
-    height: f64,
+    geometry: Geometry,
     buttons: [bool; 3],
 }
 impl Desktop {
-    pub fn open() -> Result<Self, ()> {
-        // macOS must already grant Post Event access through System Settings.
-        // This adapter never changes that grant or requests an elevated helper.
+    pub fn open(requested: Option<Bounds>) -> Result<Self, ()> {
+        // Never change or request a grant to post events.
         if !unsafe { CGPreflightPostEventAccess() } {
             return Err(());
         }
-        let (display, width, height) = geometry()?;
-        let status=Command::new("/usr/bin/osascript").args(["-e", "display dialog \"Allow Bluefin Remote to control this entire monitor for this session? Only allow while you are present. Close the session to stop control.\" with title \"Bluefin Remote\" buttons {\"Cancel\", \"Allow\"} default button \"Cancel\" cancel button \"Cancel\" giving up after 60", "-e", "if button returned of result is not \"Allow\" then error number -128"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map_err(|_|())?;
-        if !status.success() || geometry()? != (display, width, height) {
+        let geometry = geometry(requested)?;
+        // Pass display text as data, separate from the AppleScript.
+        let status = Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv",
+                   "-e", r#"display dialog (item 1 of argv) with title "Bluefin Remote" buttons {"Cancel", "Allow"} default button "Cancel" cancel button "Cancel" giving up after 60"#,
+                   "-e", r#"if button returned of result is not "Allow" then error number -128"#,
+                   "-e", "end run"])
+            .arg(geometry.target.prompt())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status().map_err(|_| ())?;
+        let desktop = Self {
+            geometry,
+            buttons: [false; 3],
+        };
+        if !status.success() || !desktop.valid() {
             return Err(());
         }
-        Ok(Self {
-            display,
-            width,
-            height,
-            buttons: [false; 3],
-        })
+        Ok(desktop)
     }
     pub fn valid(&self) -> bool {
         (unsafe { CGPreflightPostEventAccess() })
-            && geometry().is_ok_and(|g| g == (self.display, self.width, self.height))
+            && geometry(Some(self.geometry.target)).is_ok_and(|g| g == self.geometry)
+    }
+    pub fn pointer_on_monitor(&self) -> bool {
+        position().is_ok_and(|p| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && self
+                    .geometry
+                    .target
+                    .contains(p.x.floor() as i32, p.y.floor() as i32)
+        })
     }
     pub fn key(&mut self, usage: u8, down: bool) -> Result<(), ()> {
         let code = keycode(usage).ok_or(())?;
-        if down && !self.valid() {
-            return Err(());
-        }
         post(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), code, down) })
     }
     pub fn button(&mut self, button: u8, down: bool) -> Result<(), ()> {
-        if down && !self.valid() {
-            return Err(());
-        }
         let (cg_button, kind) = match (button, down) {
             (0, true) => (0, 1),
             (0, false) => (0, 2),
@@ -97,12 +114,10 @@ impl Desktop {
         Ok(())
     }
     pub fn motion(&mut self, x: u16, y: u16) -> Result<(), ()> {
-        if !self.valid() {
-            return Err(());
-        }
+        let (x, y) = self.geometry.target.point(x, y);
         let point = Point {
-            x: f64::from(x) * (self.width - 1.0) / 65535.0,
-            y: f64::from(y) * (self.height - 1.0) / 65535.0,
+            x: f64::from(x),
+            y: f64::from(y),
         };
         let (kind, button) = if self.buttons[0] {
             (6, 0)
@@ -116,7 +131,7 @@ impl Desktop {
         post(unsafe { CGEventCreateMouseEvent(std::ptr::null(), kind, point, button) })
     }
     pub fn wheel(&mut self, steps: i8) -> Result<(), ()> {
-        if !self.valid() || steps.unsigned_abs() > 8 {
+        if steps.unsigned_abs() > 8 {
             return Err(());
         }
         if steps == 0 {
@@ -125,24 +140,39 @@ impl Desktop {
         post(unsafe { CGEventCreateScrollWheelEvent(std::ptr::null(), 1, 1, -i32::from(steps)) })
     }
 }
-fn geometry() -> Result<(u32, f64, f64), ()> {
-    let mut displays = [0u32; 2];
-    let mut count = 0;
-    // Fixed-size writable array and count pointer, followed by bounds validation.
-    if unsafe { CGGetActiveDisplayList(2, displays.as_mut_ptr(), &mut count) } != 0 || count != 1 {
-        return Err(());
+fn geometry(requested: Option<Bounds>) -> Result<Geometry, ()> {
+    fn integer(n: f64) -> Result<i32, ()> {
+        let i = n as i32;
+        (n == f64::from(i)).then_some(i).ok_or(())
     }
-    let rect = unsafe { CGDisplayBounds(displays[0]) };
-    if rect.origin.x != 0.0
-        || rect.origin.y != 0.0
-        || !rect.size.width.is_finite()
-        || !rect.size.height.is_finite()
-        || rect.size.width < 1.0
-        || rect.size.height < 1.0
+    // Leave one sentinel slot so a truncated result cannot be accepted.
+    let mut ids = [0u32; 33];
+    let mut count = 0;
+    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } != 0
+        || count as usize >= ids.len()
     {
         return Err(());
     }
-    Ok((displays[0], rect.size.width, rect.size.height))
+    let mut displays = Vec::new();
+    let mut bounds = Vec::new();
+    for &id in &ids[..count as usize] {
+        if id == 0 || unsafe { CGDisplayIsInMirrorSet(id) } != 0 {
+            return Err(());
+        }
+        let r = unsafe { CGDisplayBounds(id) };
+        let rect = Bounds::new(
+            integer(r.origin.x)?,
+            integer(r.origin.y)?,
+            integer(r.size.width)?,
+            integer(r.size.height)?,
+        )?;
+        bounds.push(rect);
+        displays.push((id, rect));
+    }
+    Ok(Geometry {
+        target: select(requested, &bounds)?,
+        displays,
+    })
 }
 fn position() -> Result<Point, ()> {
     let e = unsafe { CGEventCreate(std::ptr::null()) };

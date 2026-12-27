@@ -1,4 +1,4 @@
-use super::{key_name, pixel};
+use super::{Bounds, key_name, select};
 use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -15,10 +15,10 @@ use x11rb::{
 
 #[derive(Clone, PartialEq, Eq)]
 struct Geometry {
-    width: u16,
-    height: u16,
-    monitor: u32,
-    outputs: Vec<u32>,
+    target: Bounds,
+    screen: Bounds,
+    timestamp: u32,
+    monitors: Vec<(u32, u32, bool, Bounds)>,
 }
 pub struct Desktop {
     connection: RustConnection,
@@ -27,7 +27,7 @@ pub struct Desktop {
     keys: [u8; 256],
 }
 impl Desktop {
-    pub fn open() -> Result<Self, ()> {
+    pub fn open(requested: Option<Bounds>) -> Result<Self, ()> {
         if std::env::var_os("WAYLAND_DISPLAY").is_some()
             || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland")
         {
@@ -80,9 +80,14 @@ impl Desktop {
         {
             return Err(());
         }
-        let geometry = geometry(&connection, root)?;
+        let geometry = geometry(&connection, root, requested)?;
         let keys = keys(&connection)?;
-        if !confirm() {
+        let approved = if requested.is_some() {
+            dialog(geometry.target, &geometry.target.prompt()).map_err(|_| ())?
+        } else {
+            confirm(geometry.target)?
+        };
+        if !approved {
             return Err(());
         }
         let desktop = Self {
@@ -97,14 +102,27 @@ impl Desktop {
         Ok(desktop)
     }
     pub fn valid(&self) -> bool {
-        geometry(&self.connection, self.root).is_ok_and(|g| g == self.geometry)
+        geometry(&self.connection, self.root, Some(self.geometry.target))
+            .is_ok_and(|g| g == self.geometry)
+    }
+    pub fn pointer_on_monitor(&self) -> bool {
+        let Ok(cookie) = self.connection.query_pointer(self.root) else {
+            return false;
+        };
+        cookie.reply().is_ok_and(|p| {
+            p.same_screen
+                && self
+                    .geometry
+                    .target
+                    .contains(p.root_x.into(), p.root_y.into())
+        })
     }
     pub fn key(&mut self, usage: u8, down: bool) -> Result<(), ()> {
         if key_name(usage).is_none() {
             return Err(());
         }
         let keycode = self.keys[usage as usize];
-        if keycode == 0 || down && (!self.valid() || keys(&self.connection)? != self.keys) {
+        if keycode == 0 || down && keys(&self.connection)? != self.keys {
             return Err(());
         }
         self.event(
@@ -125,9 +143,6 @@ impl Desktop {
             2 => 3,
             _ => return Err(()),
         };
-        if down && !self.valid() {
-            return Err(());
-        }
         self.event(
             if down {
                 xproto::BUTTON_PRESS_EVENT
@@ -140,18 +155,16 @@ impl Desktop {
         )
     }
     pub fn motion(&mut self, x: u16, y: u16) -> Result<(), ()> {
-        if !self.valid() {
-            return Err(());
-        }
+        let (x, y) = self.geometry.target.point(x, y);
         self.event(
             xproto::MOTION_NOTIFY_EVENT,
             0,
-            pixel(x, self.geometry.width)?,
-            pixel(y, self.geometry.height)?,
+            x.try_into().map_err(|_| ())?,
+            y.try_into().map_err(|_| ())?,
         )
     }
     pub fn wheel(&mut self, steps: i8) -> Result<(), ()> {
-        if !self.valid() || steps.unsigned_abs() > 8 {
+        if steps.unsigned_abs() > 8 {
             return Err(());
         }
         let button = if steps > 0 { 5 } else { 4 };
@@ -169,36 +182,44 @@ impl Desktop {
         self.connection.flush().map_err(|_| ())
     }
 }
-fn geometry(c: &RustConnection, root: u32) -> Result<Geometry, ()> {
+fn geometry(c: &RustConnection, root: u32, requested: Option<Bounds>) -> Result<Geometry, ()> {
     let root_geo = c
         .get_geometry(root)
         .map_err(|_| ())?
         .reply()
         .map_err(|_| ())?;
-    let monitors = randr::get_monitors(c, root, true)
+    let screen = Bounds::new(0, 0, root_geo.width.into(), root_geo.height.into())?;
+    if screen.width > i16::MAX.into() || screen.height > i16::MAX.into() {
+        return Err(());
+    }
+    let active = randr::get_monitors(c, root, true)
         .map_err(|_| ())?
         .reply()
-        .map_err(|_| ())?
-        .monitors;
-    if monitors.len() != 1 {
+        .map_err(|_| ())?;
+    let mut monitors = Vec::new();
+    let mut bounds = Vec::new();
+    for m in active.monitors {
+        let [output] = m.outputs[..] else {
+            return Err(());
+        };
+        let rect = Bounds::new(m.x.into(), m.y.into(), m.width.into(), m.height.into())?;
+        if !screen.contains(rect.x, rect.y)
+            || !screen.contains(rect.x + rect.width - 1, rect.y + rect.height - 1)
+        {
+            return Err(());
+        }
+        monitors.push((m.name, output, m.primary, rect));
+        bounds.push(rect);
+    }
+    let target = select(requested, &bounds)?;
+    if requested.is_none() && target != screen {
         return Err(());
     }
-    let m = &monitors[0];
-    if m.outputs.len() != 1
-        || m.x != 0
-        || m.y != 0
-        || m.width != root_geo.width
-        || m.height != root_geo.height
-    {
-        return Err(());
-    }
-    pixel(0, m.width)?;
-    pixel(0, m.height)?;
     Ok(Geometry {
-        width: m.width,
-        height: m.height,
-        monitor: m.name,
-        outputs: m.outputs.clone(),
+        target,
+        screen,
+        timestamp: active.timestamp,
+        monitors,
     })
 }
 fn keys(c: &RustConnection) -> Result<[u8; 256], ()> {
@@ -220,8 +241,9 @@ fn keys(c: &RustConnection) -> Result<[u8; 256], ()> {
     }
     Ok(map)
 }
-fn confirm() -> bool {
-    let text = "Allow Bluefin Remote to control this entire monitor for this session? Only allow this while you are present. Close the session to stop control.";
+fn confirm(target: Bounds) -> Result<bool, ()> {
+    let prompt = target.prompt();
+    let text = prompt.as_str();
     for (program, args) in [
         (
             "zenity",
@@ -261,8 +283,9 @@ fn confirm() -> bool {
                 loop {
                     match child.try_wait() {
                         Ok(Some(status)) => {
-                            return status.code()
-                                == Some(if program == "xmessage" { 42 } else { 0 });
+                            return Ok(
+                                status.code() == Some(if program == "xmessage" { 42 } else { 0 })
+                            );
                         }
                         Ok(None) if Instant::now() < until => {
                             std::thread::sleep(Duration::from_millis(20))
@@ -270,14 +293,118 @@ fn confirm() -> bool {
                         _ => {
                             let _ = child.kill();
                             let _ = child.wait();
-                            return false;
+                            return Ok(false);
                         }
                     }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return false,
+            Err(_) => return Ok(false),
         }
     }
-    false
+    dialog(target, text).map_err(|_| ())
+}
+
+// A minimal X11 fallback for installations without a desktop dialog utility.
+// Use a separate connection so all dialog resources retire before the grant.
+fn dialog(target: Bounds, text: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    use x11rb::{
+        protocol::{Event, xproto::*},
+        wrapper::ConnectionExt as _,
+    };
+    let (c, index) = x11rb::connect(None)?;
+    let screen = &c.setup().roots[index];
+    let win = c.generate_id()?;
+    let cancel = c.generate_id()?;
+    let allow = c.generate_id()?;
+    let gc = c.generate_id()?;
+    let font = c.generate_id()?;
+    c.open_font(font, b"fixed")?.check()?;
+    let aux = CreateWindowAux::new()
+        .background_pixel(screen.white_pixel)
+        .border_pixel(screen.black_pixel)
+        .event_mask(
+            EventMask::EXPOSURE
+                | EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::KEY_PRESS,
+        );
+    c.create_window(
+        screen.root_depth,
+        win,
+        screen.root,
+        (target.x + (target.width - 520).max(0) / 2).try_into()?,
+        (target.y + (target.height - 168).max(0) / 2).try_into()?,
+        520,
+        168,
+        1,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &aux,
+    )?
+    .check()?;
+    c.change_property8(
+        PropMode::REPLACE,
+        win,
+        AtomEnum::WM_NAME,
+        AtomEnum::STRING,
+        b"Bluefin Remote",
+    )?
+    .check()?;
+    c.create_gc(
+        gc,
+        win,
+        &CreateGCAux::new()
+            .foreground(screen.black_pixel)
+            .background(screen.white_pixel)
+            .font(font),
+    )?
+    .check()?;
+    for (button, x) in [(cancel, 296), (allow, 406)] {
+        c.create_window(
+            screen.root_depth,
+            button,
+            win,
+            x,
+            118,
+            94,
+            32,
+            1,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &aux,
+        )?
+        .check()?;
+        c.map_window(button)?.check()?;
+    }
+    c.map_window(win)?.check()?;
+    let until = Instant::now() + Duration::from_secs(60);
+    let mut armed = false;
+    while Instant::now() < until {
+        match c.poll_for_event()? {
+            Some(Event::Expose(_)) => {
+                for (i, line) in text.lines().enumerate() {
+                    c.image_text8(win, gc, 18, 26 + 22 * i as i16, line.as_bytes())?
+                        .check()?;
+                }
+                c.image_text8(cancel, gc, 29, 20, b"Cancel")?.check()?;
+                c.image_text8(allow, gc, 32, 20, b"Allow")?.check()?;
+            }
+            Some(Event::ButtonPress(e)) => {
+                armed = e.event == allow && e.detail == 1 && e.response_type == BUTTON_PRESS_EVENT;
+            }
+            Some(Event::ButtonRelease(e)) => {
+                return Ok(armed
+                    && e.event == allow
+                    && e.detail == 1
+                    && e.response_type == BUTTON_RELEASE_EVENT
+                    && (0..94).contains(&e.event_x)
+                    && (0..32).contains(&e.event_y));
+            }
+            Some(Event::KeyPress(_) | Event::ClientMessage(_)) => return Ok(false),
+            Some(_) => (),
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    Ok(false)
 }

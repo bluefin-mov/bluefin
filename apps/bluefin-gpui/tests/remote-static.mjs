@@ -21,7 +21,8 @@ assert(process.argv[2], 'Expected a static site directory or --live')
 const root = live ? null : resolve(process.argv[2])
 const receiver = process.argv[3] === '--receiver'
 const desktop = process.argv[3] === '--desktop'
-const controlMode = process.argv[3] === '--control'
+const appControl = process.argv[3] === '--app-control'
+const controlMode = appControl || process.argv[3] === '--control'
 const fixtureDir = process.env.BLUEFIN_CONTROL_FIXTURE
 let hostContext
 let hostUsed = false
@@ -71,8 +72,22 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
   const contextOptions = {
     serviceWorkers: controlMode ? 'allow' : 'block', viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true, reducedMotion: 'reduce', colorScheme: 'dark'
   }
-  let context
-  if(controlMode && credentials.length && !hostUsed) {
+  let context, desktopPage
+  if (appControl && credentials.length && !hostUsed) {
+    hostUsed = true
+    const executablePath = process.env.BLUEFIN_DESKTOP_APP
+    assert(executablePath && resolve(executablePath) === executablePath && existsSync(executablePath))
+    const profile = mkdtempSync(join(fixtureDir,'app-profile-'))
+    hostContext = context = await chromium.launchPersistentContext(profile, {
+      ...contextOptions, executablePath, headless:false, ignoreDefaultArgs:true,
+      env:{...process.env, DISPLAY:':91'},
+      args:['--remote-debugging-pipe','--user-data-dir='+profile],
+    })
+    desktopPage = context.pages()[0] || await context.waitForEvent('page', {timeout:10000})
+    await desktopPage.waitForLoadState('domcontentloaded')
+    assert(await desktopPage.evaluate(() => typeof bluefinDesktop === 'object' &&
+      typeof require === 'undefined' && typeof process === 'undefined'))
+  } else if(controlMode && credentials.length && !hostUsed) {
     hostUsed = true
     const extension=fileURLToPath(new URL('../desktop/host/extension',import.meta.url))
     const profile=mkdtempSync(join(fixtureDir,'host-profile-'))
@@ -193,7 +208,7 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
       return stream
     }})
   }, {secondPrf, allowFirstFallback:credentials.length > 0, realCapture:controlMode})
-  const page = await context.newPage()
+  const page = desktopPage || await context.newPage()
   personalPrf.set(page, secondPrf)
   page.setDefaultTimeout(30000)
   page.on('pageerror', () => errors++)
@@ -697,7 +712,7 @@ async function run() {
 }
 
 try {
-  if (controlMode) await runNativeControl({fresh,authenticators,personalPrf,linkDevices,pairLinked,passed,button,clean,reopen,fixtureDir,stage:v=>{stage=v;console.error('control stage',v)}})
+  if (controlMode) await runNativeControl({appControl,fresh,authenticators,personalPrf,linkDevices,pairLinked,passed,button,clean,reopen,fixtureDir,stage:v=>{stage=v;console.error('control stage',v)}})
   else if (desktop) await control()
   else await run()
   stage = 'request destinations and runtime errors'

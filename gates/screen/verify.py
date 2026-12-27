@@ -34,8 +34,14 @@ HOST = PROTOCOL.with_name("main.rs")
 EXTENSION = PROTOCOL.parents[1] / "extension/host.js"
 MANIFEST = EXTENSION.with_name("manifest.json")
 PLATFORM = (PROTOCOL.with_name("platform.rs"), *(PROTOCOL.parent / "platform" / name for name in ("linux.rs", "macos.rs", "windows.rs")))
-FILES = (*PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
-COVERS = dict(control_frame_is_exact_and_bounded=10, **{"protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+DISPLAY = HERE / "display.in"
+APP = PROTOCOL.parents[2] / "app"
+WAYLAND = APP.parent / "wayland"
+SHELL = (APP / "main.cjs", APP / "policy.cjs", APP / "preload.cjs", APP / "package.json",
+         WAYLAND / "src/main.rs", WAYLAND / "src/output.rs", WAYLAND / "Cargo.lock", WAYLAND / "Cargo.toml",
+         PROTOCOL.parents[1] / "Cargo.lock", PROTOCOL.parents[1] / "Cargo.toml")
+FILES = (DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
+COVERS = dict(control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
 COVERS = dict(sorted(COVERS.items()))
 PROTOCOL_FAULTS = (
     ("control_frame_is_exact_and_bounded", "[0] => Action::Pulse", "[0, ..] => Action::Pulse", "native input needs exact width kind and bounded payload"),
@@ -67,6 +73,10 @@ LINKED_FAULTS = (
      "authority always checks exact live identity certificate and revocation"),
 )
 FAULTS = (
+    ("display::exact_display", "!monitors.contains(&target)", "false",
+     "admit exactly one unambiguous selected display"),
+    ("display::exact_display", "a.overlaps(*b)", "false",
+     "admit exactly one unambiguous selected display"),
     ("linked_callbacks_observe_retirement", "!state.load(std::sync::atomic::Ordering::Acquire)", "true",
      "linked callbacks require an unretired channel"),
     ("linked_personal_passkeys_both_required", "self.phase == LinkedProofPhase::Ready", "self.phase != LinkedProofPhase::Closed",
@@ -136,13 +146,24 @@ def control_boundary(inputs, media, ui):
     ):
         require(fragment in extension, f"Missing native-messaging ownership boundary {fragment}")
     for fragment in (
-        "std::env::args_os().nth(1)", "Some(std::ffi::OsStr::new(EXTENSION))", "Desktop::open()",
+        "launch(std::env::args_os().skip(1))", "Some(EXTENSION) => Ok(None)", 'Some("bluefin-desktop/1")',
+        "Desktop::open(requested)", "Bounds::parse(raw.to_str().ok_or(())?).map(Some)",
         "const MAX_JSON: usize = 21", "mpsc::sync_channel(32)", "sent.elapsed() > Duration::from_millis(500)",
         "io::stdin().lock()", "io::stdout().lock()", "Drop for Session<D>", "let _ = self.release();",
         "installation.try_lock().is_err()", "tx.try_send((Instant::now(), message)).is_err()",
         "closed.store(true, Ordering::Release)", "retired.load(Ordering::Acquire)",
     ):
         require(fragment in native, f"Missing bounded attended host lifetime {fragment}")
+    shell = inputs[APP / "main.cjs"].decode()
+    for fragment in (
+        "app.enableSandbox()", "contextIsolation: true", "nodeIntegration: false", "webSecurity: true",
+        "frame === web.mainFrame", "e.sender === web && trusted(e.senderFrame)",
+        "!firstParty(securityOrigin) || !userGesture", "cancelId:0, defaultId:0",
+        "grant.ticket !== ticket || grant.frame !== frame", "performance.now() >= grant.until",
+        "spawn(helper, [protocol, grant.rect]", "run.frame !== e.senderFrame || run.ticket !== ticket",
+        "run.replies.send(data)", "web.on('render-process-gone', stop)",
+    ):
+        require(fragment in shell, f"Missing attended desktop boundary {fragment}")
     require("TcpListener" not in native and "UdpSocket" not in native,
             "Input must not expose an additional network listener")
 
@@ -229,6 +250,13 @@ def run(out, archive):
     require(ROOT not in out.parents and not out.exists(), "Expected a new external receipt file")
     inputs = read_inputs()
     source = production(inputs) + "\n" + inputs[LINKED_HARNESS].decode() + "\n" + inputs[CONTROL].decode()
+    # Extract the actual constructor, rectangle and selection logic without
+    # linking the platform FFI or making assumptions about monitor ordering.
+    platform = inputs[PLATFORM[0]].decode()
+    bounds, = re.findall(r"(?s)(#\[derive\(Debug, Clone, Copy, PartialEq, Eq\)\]\npub struct Bounds .*?\nfn select\(.*?\n\})", platform)
+    display = inputs[DISPLAY].decode()
+    require(display.count("// PRODUCTION_DISPLAY") == 1, "Missing monitor selection proof boundary")
+    source += "\n" + display.replace("// PRODUCTION_DISPLAY", bounds)
     sources = {str(p.relative_to(ROOT)): forge.digest(inputs[p]) for p in sorted(inputs)}
     report = dict(sources=sources, proofs=[], counterexamples=[])
     tools = forge.check_tools()
