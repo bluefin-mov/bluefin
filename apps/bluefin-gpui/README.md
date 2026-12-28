@@ -211,7 +211,8 @@ Press Escape to release control. Stop sharing to end access. Control grants
 access to applications and files across the whole desktop. Stay present.
 
 **Host this desktop** in the installed app keeps one approved display available
-to linked devices using the same personal passkey for up to one hour. Keep
+to linked devices using the same personal passkey. Choose one hour (default)
+or eight hours before selecting a display. Keep
 Bluefin unlocked and visible. Each new viewer must authenticate. The viewer
 can choose **Take control** after its first desktop picture. Disconnecting
 releases held input and ends transmission. The host stays ready until you

@@ -239,7 +239,9 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
     assert.equal(await page.evaluate(() => screenTest.picks), 0)
     return page
   }
-  await page.goto(origin)
+  const fromApp = !result.build && !controlMode
+  await page.goto(fromApp ? origin + '/#remote' : origin)
+  if (fromApp) assert.equal(await page.locator('#gate').count(), 1)
   const build = await page.evaluate(() => new URL([...document.scripts].find(s => s.src.endsWith('/boot.js')).src).pathname.split('/')[2])
   assert.match(build, /^[a-f0-9]{24}$/)
   if (result.build) assert.equal(build, result.build)
@@ -282,7 +284,12 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
     result[key] = hash
   }
   await page.waitForTimeout(1400)
-  await remoteShelf(page)
+  if (fromApp) {
+    assert.equal(new URL(page.url()).hash, '')
+    assert.equal(await page.locator('#bf-remote[open], #connect-dialog[open]').count(), 0)
+    assert.equal(await page.evaluate(() => screenTest.picks), 0)
+    remoteChoices.set(page, 0)
+  } else await remoteShelf(page)
   return page
 }
 

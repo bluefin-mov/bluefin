@@ -487,6 +487,12 @@ impl Bluefin {
             == Some(true)
         {
             root.browse(Shelf::Games);
+        } else if js_sys::Reflect::get(&js_sys::global(), &"bluefinOpenRemote".into())
+            .ok()
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            root.browse(Shelf::Remote);
         }
         root.launch_invitation();
         root

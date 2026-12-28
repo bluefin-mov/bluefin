@@ -15,7 +15,7 @@ const errors = [], requests = []
 
 async function fixture(native = false) {
   const origin = native ? 'https://bluefin.mov' : testOrigin
-  const page = await browser.newPage({ reducedMotion: 'reduce', viewport: {width:390, height:760} })
+  const page = await browser.newPage({ hasTouch:true, reducedMotion: 'reduce', viewport: {width:390, height:760} })
   page.setDefaultTimeout(6000)
   page.on('pageerror', e => errors.push(e.message))
   await page.route('**/*', route => {
@@ -379,6 +379,7 @@ try {
           window.bluefinDesktop = window.chrome.runtime
           window.closedHost = beginHost(() => false)
         })
+        if (prepare === 'extended') await page.getByLabel('Allow 8 hours instead of 1 hour').check()
         await click(page, 'Choose display and allow control')
         return page
       }
@@ -418,15 +419,23 @@ try {
     }), ['Mac','Linked device',1,'Linked device','Mac'])
     await names.close()
 
-    for (const reason of ['expired','lock','unapproved']) {
-      const prepared = await host('monitor',true)
+    for (const reason of ['expired','extended','lock','unapproved']) {
+      const prepared = await host('monitor',reason === 'extended' ? 'extended' : true)
       if (reason !== 'unapproved') {
         await prepared.evaluate(() => approve())
         await prepared.locator('#bf-hosting').waitFor()
       }
-      await prepared.evaluate(reason => {
-        if (reason === 'expired') {
+      if (reason === 'extended') {
+        await prepared.evaluate(() => {
           const future = Date.now() + 3600001
+          Date.now = () => future
+        })
+        await prepared.getByText(/Desktop ready .* 420 min left/).waitFor()
+        assert(await prepared.evaluate(() => surface.active))
+      }
+      await prepared.evaluate(reason => {
+        if (reason === 'expired' || reason === 'extended') {
+          const future = Date.now() + (reason === 'extended' ? 7 : 1) * 3600000 + 1
           Date.now = () => future
         } else {
           window.dispatchEvent(new Event('bluefin-lock'))
@@ -480,6 +489,30 @@ try {
       assert(await drain(controller,desktop))
       await desktop.waitForFunction(() => framesSent.filter(f => f[0]===1).length === 2)
       await controller.keyboard.up('b')
+      const tap = name => controller.getByRole('button', {name, exact:true}).tap()
+      await tap('Take control')
+      await controller.mouse.move(x-50, y)
+      await controller.mouse.move(x, y, {steps:40})
+      await tap('Keys')
+      await controller.getByRole('button', {name:'D', exact:true}).evaluate(b => b.click())
+      await tap('Shift')
+      await tap('A')
+      await tap('Enter')
+      await tap('Right click')
+      await tap('Scroll down')
+      await tap('Release control')
+      assert.equal(await controller.getByRole('button', {name:'Keys'}).count(), 0)
+      assert(await drain(controller,desktop))
+      const touched = await desktop.evaluate(() => {
+        const sent = framesSent.filter(f => f[0])
+        return sent.slice(sent.findLastIndex((f,i) => f[0] === 1 && i !== sent.length - 1) + 1)
+      })
+      // Heartbeats can divide the movement into multiple runs. Each run
+      // must retain its final coordinates, with no loss of following edges.
+      const path = touched.filter(f => f[0] === 4)
+      assert(path.length > 0 && path.length < 41)
+      assert(Math.abs(path.at(-1)[1]*256+path.at(-1)[2]-32768)<512)
+      assert.deepEqual(touched.slice(path.length),[[2,225,1],[2,4,1],[2,4,0],[2,225,0],[2,40,1],[2,40,0],[3,2,1],[3,2,0],[5,11],[1]])
       await click(controller,'Take control')
       await controller.evaluate(() => { window.retired = true })
       await controller.keyboard.press('c')

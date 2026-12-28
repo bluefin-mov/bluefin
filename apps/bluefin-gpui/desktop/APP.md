@@ -34,7 +34,8 @@ or override the permissions of the operating system.
 Select **Host this desktop** in Remote on the installed computer. Choose the
 display and approve control locally while present. The hosting indicator
 counts down the remaining time. Your linked devices can connect one at a time
-for up to an hour. Every connection uses a fresh personal passkey proof.
+for one hour by default. For longer sessions, select eight hours before
+choosing the display. Every connection uses a fresh personal passkey proof.
 No system audio goes to these viewers. The app retains local capture and the
 input helper while waiting. Disconnecting a viewer releases held input and
 stops transmitting. Choose **Stop hosting** to release the display and end

@@ -873,7 +873,7 @@ impl Settings {
             Page::Remote => {
                 #[cfg(target_family = "wasm")]
                 if pairing::native_handoff() {
-                    rows.push(Row::action("Desktop gateway", "Use a paired Moonlight Web desktop", Op::OpenRemote));
+                    rows.push(Row::action("Bluefin Remote", "Personal devices and optional desktop gateway", Op::OpenRemote));
                 } else if remote::personal() {
                     let targets = bluefin_universal::connect::RemoteTarget::saved();
                     let names: Vec<_> = targets.iter().map(|device| remote::name(&device.display_key())).collect();
@@ -893,7 +893,7 @@ impl Settings {
                     }
                     #[cfg(feature = "static-site")]
                     if !targets.is_empty() && remote::host_available() {
-                        rows.push(Row::action("Host this desktop", "Allow your linked devices for one hour", Op::HostDesktop));
+                        rows.push(Row::action("Host this desktop", "Allow your devices for 1 or 8 hours", Op::HostDesktop));
                     }
                     rows.push(Row::action("Link a device", "Bluefin Connect", Op::LinkRemote));
                     if cfg!(feature = "static-site") || remote::gateway_available() {

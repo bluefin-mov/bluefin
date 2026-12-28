@@ -177,8 +177,12 @@ export function beginHost(includes) {
     prompt.id = 'bf-remote'
     element('style', styles, prompt)
     const panel = element('section', '', prompt)
-    element('strong', 'Host this desktop for one hour', panel)
+    element('strong', 'Host this desktop', panel)
     const text = element('p', 'Your linked devices with this personal passkey can reconnect and control apps on the selected display without asking again. Stay present. Audio stays off.', panel)
+    const label = element('label', '', panel)
+    const extended = element('input', '', label)
+    extended.type = 'checkbox'
+    label.append(' Allow 8 hours instead of 1 hour')
     const cancel = element('button', 'Cancel', panel)
     const start = element('button', 'Choose display and allow control', panel)
     start.className = 'primary'
@@ -270,6 +274,9 @@ export function beginHost(includes) {
     start.onclick = async event => {
       if (!event.isTrusted || start.disabled || document.hidden || !live()) return
       start.disabled = true
+      // Snapshot the local choice before the first asynchronous OS prompt.
+      const duration = (extended.checked ? 8 : 1) * 3600000
+      extended.disabled = true
       try {
         const selected = await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:60,max:60}},audio:false})
         if (!live()) { selected.getTracks().forEach(t => t.stop()); return stop() }
@@ -282,8 +289,8 @@ export function beginHost(includes) {
         port.onDisconnect.addListener(failed)
         port.onMessage.addListener(value => {
           if (value !== 'approved' || armed || !live() || !wholeMonitor(display)) return stop()
-          until = Date.now() + 3600000
-          limit = performance.now() + 3600000
+          until = Date.now() + duration
+          limit = performance.now() + duration
           armed = true
           prompt.close()
           prompt.remove()
@@ -321,13 +328,79 @@ function bindDesktop(player, toggle, escape, status, send) {
   /** @type {HTMLElement} */
   const target = player
   player.tabIndex = 0
+  // A touch viewer has no hardware keyboard or wheel. Keep focus on the
+  // picture and emit the same bounded physical usages as a hardware key.
+  const footer = status.parentElement
+  if (!footer) throw Error('Missing control bar')
+  const show = element('button', 'Keys', footer)
+  show.hidden = true
+  const pad = element('div', '', footer)
+  pad.className = 'keypad'
+  pad.hidden = true
+  const shift = element('button', 'Shift', pad)
+  function resetPad() {
+    shift.setAttribute('aria-pressed', 'false')
+    show.setAttribute('aria-expanded', 'false')
+    pad.hidden = true
+  }
+  resetPad()
+  /** @param {HTMLButtonElement} b @param {()=>void} action */
+  function tool(b, action) {
+    b.onpointerdown = e => e.preventDefault()
+    b.onmousedown = e => e.preventDefault()
+    b.onclick = e => {
+      if (!focused || signal.aborted || !e.isTrusted || document.hidden ||
+          document.activeElement !== player || !personalRemoteAvailable()) return
+      action()
+    }
+  }
+  tool(show, () => {
+    if (!pad.hidden) return resetPad()
+    pad.hidden = false
+    show.setAttribute('aria-expanded', 'true')
+  })
+  tool(shift, () => shift.setAttribute('aria-pressed', String(shift.getAttribute('aria-pressed') !== 'true')))
+  /** @param {string} name @param {string} code */
+  function softKey(name, code) {
+    const usage = usages.get(code)
+    if (!usage) throw Error('Unknown keyboard usage')
+    tool(element('button', name, pad), () => {
+      if (keys.has(usage)) return
+      const shifted = shift.getAttribute('aria-pressed') === 'true' && !keys.has(225) && !keys.has(229)
+      if (shifted) send([2,225,1])
+      send([2,usage,1])
+      send([2,usage,0])
+      if (shifted) send([2,225,0])
+      shift.setAttribute('aria-pressed', 'false')
+    })
+  }
+  for (const digit of '1234567890') softKey(digit, 'Digit' + digit)
+  for (const letter of 'QWERTYUIOPASDFGHJKL') softKey(letter, 'Key' + letter)
+  softKey('⌫', 'Backspace')
+  pad.append(shift)
+  for (const letter of 'ZXCVBNM') softKey(letter, 'Key' + letter)
+  softKey(',', 'Comma')
+  softKey('.', 'Period')
+  for (const key of ['Tab', 'Space', 'Enter']) softKey(key, key)
+  softKey('←', 'ArrowLeft')
+  softKey('↑', 'ArrowUp')
+  softKey('↓', 'ArrowDown')
+  softKey('→', 'ArrowRight')
+  tool(element('button', 'Right click', pad), () => {
+    if (buttons.size) return
+    send([3,2,1])
+    send([3,2,0])
+  })
+  tool(element('button', 'Scroll up', pad), () => send([5,5]))
+  tool(element('button', 'Scroll down', pad), () => send([5,11]))
   function release() {
     if (!focused) return
     focused = false
     keys.clear()
     buttons.clear()
     toggle.textContent = 'Take control'
-    escape.hidden = true
+    escape.hidden = show.hidden = true
+    resetPad()
     status.textContent = 'View only • Control available'
     player.style.touchAction = ''
     send([1])
@@ -340,18 +413,16 @@ function bindDesktop(player, toggle, escape, status, send) {
     focused = true
     player.style.touchAction = 'none'
     toggle.textContent = 'Release control'
-    escape.hidden = false
+    escape.hidden = show.hidden = false
     status.textContent = 'Controlling desktop • Esc releases control'
   }
   escape.hidden = true
-  escape.onclick = e => {
-    if (!focused || !e.isTrusted || signal.aborted) return
+  tool(escape, () => {
     send([2,41,1])
     send([2,41,0])
-    player.focus()
-  }
-  // Clicking these buttons must not cause blur before their action runs.
-  for (const b of [toggle,escape]) b.onmousedown = e => e.preventDefault()
+  })
+  // Keep the picture focused until the release action itself runs.
+  toggle.onpointerdown = toggle.onmousedown = e => e.preventDefault()
   window.addEventListener('blur', release, {signal})
   target.addEventListener('blur', release, {signal})
   target.addEventListener('pointercancel', release, {signal})
@@ -441,6 +512,13 @@ const styles = [
   '#bf-remote.wide header,#bf-remote.wide footer{padding:6px 16px;font-size:14px}',
   '#bf-remote.wide strong{min-width:0;overflow-wrap:anywhere;flex:1}',
   '#bf-remote.wide button{padding:8px 12px}',
+  '#bf-remote.wide footer:has(.keypad){padding:6px 8px;gap:6px}',
+  '#bf-remote .keypad:not([hidden]){display:grid;width:100%;max-width:40rem;margin:auto;grid-template-columns:repeat(10,1fr);gap:3px;max-height:42dvh;overflow:auto}',
+  '#bf-remote .keypad button{padding:0;font-size:14px;border-radius:7px;min-height:38px;touch-action:manipulation}',
+  '#bf-remote .keypad button[aria-pressed=true]{background:#bacdff;color:#071828}',
+  '#bf-remote .keypad button:nth-child(41),#bf-remote .keypad button:nth-child(43){grid-column:span 2}',
+  '#bf-remote .keypad button:nth-child(42),#bf-remote .keypad button:nth-last-child(-n+3){grid-column:span 3}',
+  '@media(max-width:500px){#bf-remote.wide footer p{font-size:12px}#bf-remote.wide footer:has(.keypad) button{font-size:12px}}',
   '@media(max-height:480px){#bf-remote.wide footer p{display:none}#bf-remote.wide footer:not(:has(button)){display:none}}',
   '#bf-remote iframe,#bf-remote video,#bf-remote.wide canvas{display:block;width:100%;height:100%;border:0;object-fit:contain}',
 ].join('\n')
@@ -666,10 +744,23 @@ export function openRemote(start, hosted, review, mode, key) {
   /** @param {Uint8Array} frame */
   function enqueue(frame) {
     if (done) return
-    if (!linked || !personalRemoteAvailable() || queue.length >= 32 ||
-        frame.byteLength > 2097152 || backlog + frame.byteLength > 3145728) return unavailable()
+    if (!linked || !personalRemoteAvailable()) return unavailable()
+    // Collapse only adjacent, unsent absolute motion. Never skip a button
+    // edge, key, scroll, heartbeat or release, even during a long drag.
+    const last = queue[queue.length - 1]
+    if (frame[0] === 4 && frame[1] === 4 && last?.[0] === 4 && last[1] === 4 &&
+        last.length === frame.length) {
+      queue[queue.length - 1] = frame
+      return
+    }
+    if (queue.length >= 32 || frame.byteLength > 2097152 ||
+        backlog + frame.byteLength > 3145728) return unavailable()
     backlog += frame.byteLength
-    queue.push(frame)
+    // Application acknowledgments don't depend on preview pixels. Keep
+    // acknowledgments FIFO and leave all video dependencies in order.
+    const preview = frame[0] === 7 || frame[0] === 8 ? queue.findIndex(item => item[0] === 9) : -1
+    if (preview < 0) queue.push(frame)
+    else queue.splice(preview, 0, frame)
     wake?.()
   }
   /** @param {number[]} frame */

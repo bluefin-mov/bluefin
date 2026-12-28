@@ -94,6 +94,8 @@ globalThis.bluefinStopStream = stopStream
 
 // Remember only the fixed destination while the normal passkey gate runs.
 globalThis.bluefinOpenGames = location.hash === '#games'
+// Native clients can request the device list, never a target or a grant.
+globalThis.bluefinOpenRemote = !location.search && location.hash === '#remote'
 let invitation = ''
 if (location.hash.startsWith('#bluefin-connect=')) {
   invitation = location.hash.slice('#bluefin-connect='.length)
