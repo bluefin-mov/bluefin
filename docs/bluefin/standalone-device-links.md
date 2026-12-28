@@ -138,11 +138,18 @@ recipient needs a separate approval from the library owner. An introduction
 can help route traffic. A guest cannot re-share that library.
 
 For an unattended installation, select a non-administrator media account with
-remote access in `BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT`. Limit that account's
-visible folders before sharing it. The installation owner sends a JSON command
-to `BLUEFIN_LOCAL_CONNECT_SOCKET` and half-closes the write side. Send
-`grantLibrary` with the original linked peer's `endpoint` byte array. The
-legacy `shareLibrary` alias now performs that same scoped operation. Neither
+remote access in `BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT`. The installation
+owner sends a JSON command to `BLUEFIN_LOCAL_CONNECT_SOCKET` and half-closes
+the write side. Use `listLibraries` to list eligible movie, TV and music
+collections. Choose one `folderId` and pass it to `grantLibrary` with the
+original linked peer's `endpoint` byte array. The HTTP DeviceAccess preview
+returns the same `libraries` choices. Approval accepts the same `folderId`.
+Omitting it is allowed only with exactly one eligible choice. A legacy
+blocked-folder policy must first be converted to an explicit allow list.
+An empty selection, private photos, unknown collection types and unlisted
+folders cannot be granted. Withdraw and reissue to change the selection.
+
+The legacy `shareLibrary` alias performs the same scoped operation. Neither
 command produces a device enrollment invitation. Automatic sharing is
 disabled. Reapprove each previously automatic recipient individually.
 
@@ -247,18 +254,13 @@ the account approval flow. Sharing a library gives a different person their own
 viewer. The library can authorize requests and encrypted storage separately.
 Removing a link withdraws that route to the library.
 
-On an owner-managed library, use **Connect settings → Access → Mark as my device**
-only for your own directly linked hardware. This gives the device access to your
-history, Continue Watching, favorites and preferences. Share the library with
-friends without marking their devices as yours. A browser that already has
-another passkey cannot be moved into your account with this switch.
-
-An owner can connect a browser through another device. When its sealed
-library connection and verified passkey both match the library owner, it
-uses the owner's permissions on that host. The introducing device still
-has to be linked, and disabling resources or withdrawing access still takes
-effect. A different passkey keeps its own profile. Forwarding an invitation
-does not forward owner privileges.
+**Add to storage group** groups direct devices for local resource controls.
+This action leaves their accounts, profiles, watch histories and individual
+library selections unchanged. The storage administrator must present a direct
+session, a matching verified key and a current command signature for the
+administrator verifier pinned independently by the operator. An introduction
+never grants storage administration. Use separate account enrollment to add
+a personal device.
 
 On Apple devices, an update checks for the same saved connection under the
 original app identifier. It keeps the device key and pending sign-outs
@@ -281,14 +283,14 @@ python3 scripts/bluefin-link-account.py
 ```
 
 Use `--socket` with the service's socket path if the environment variable is
-only set inside the service. The check is read-only. The second command issues
-a five-minute library invitation. Keep it private. Open **Connect** in your
-unlocked browser, enter the invitation, open the library and choose **Connect
-settings**. Confirm **LINK** in the terminal only if you just connected that
-browser. Reopen the library to load your profile. If you stop before confirming,
-remove the device in Connect to withdraw any library access already granted.
+only set inside the service. The check is read-only. The second command
+issues a five-minute connection invitation. Keep it private. Enter the
+invitation on the intended device, verify the link, choose one library by
+number and type **SHARE** to approve it. Press Return to keep connectivity
+alone. A second new peer cancels the grant. No owner profile, account
+membership, remote control or private files are shared. A saved approval
+can finish delivery after the other device reconnects.
 
-First-time enrollment needs a fresh direct connection and a signed account
-check. It cannot replace an existing account or transfer a viewer's history.
-The installer contains no account credentials. Your passkey stays with your
-authenticator.
+Old `linkAccount` requests cannot promote a viewer. A user's passkey may
+restore their own viewer within the same scope. Enrollment, storage policy
+and library sharing are separate operations.

@@ -392,6 +392,19 @@ impl ServerConfigurationManager for Config {
         Ok(())
     }
 }
+const MOVIES: Uuid = Uuid::from_bytes([0xab; 16]);
+
+async fn seed_collection(db: &Database, id: Uuid, kind: &str) {
+    sqlx::query(
+        "INSERT INTO BaseItems(Id,Name,Type,Data,IsFolder,IsInMixedFolder,IsLocked,IsMovie,IsRepeat,IsSeries,IsVirtualItem)
+         VALUES(?,?,'MediaBrowser.Controller.Entities.CollectionFolder',?,1,0,0,0,0,0,0)",
+    )
+    .bind(guid_to_db(id))
+    .bind(kind)
+    .bind(json!({"CollectionType":kind}).to_string())
+    .execute(db.writer()).await.unwrap();
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     state: AppState,

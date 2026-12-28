@@ -9,6 +9,8 @@ async fn stream_fixture() -> (Fixture, DeviceIdentity, String, MeshAuthorization
         .await
         .unwrap();
     let user = Uuid::parse_str(&user.id).unwrap();
+    seed_collection(&f.db, MOVIES, "movies").await;
+    policy(&f, user, PermissionKind::EnableAllFolders, true).await;
     let device = DeviceIdentity::from_seed([37; 32]).unwrap();
     let session = hex(&[38; 32]);
     let mut tx = f.db.writer().begin().await.unwrap();
@@ -50,11 +52,11 @@ async fn delegated(
     parent: Option<&str>,
 ) {
     let nonce = digest(session.as_bytes());
-    sqlx::query("INSERT INTO BluefinDeviceAccess(Id,RegisterRequestId,RegisterRequestHash,AuthorityId,AuthorityGeneration,DevicePublicKey,DeviceLabel,ShortCode,Created,Expires,State,UserId,ApprovalRequestId,ApprovedExpires,SessionId,ResolveRequestId,ResolveRequestHash,ParentSessionId) VALUES(?1,?2,?3,?4,1,?5,'Stream child',?14,?6,?7,'consumed',?8,?9,?7,?10,?11,?12,?13)")
+    sqlx::query("INSERT INTO BluefinDeviceAccess(Id,RegisterRequestId,RegisterRequestHash,AuthorityId,AuthorityGeneration,DevicePublicKey,DeviceLabel,ShortCode,Created,Expires,State,UserId,ApprovalRequestId,ApprovedExpires,SessionId,ResolveRequestId,ResolveRequestHash,ParentSessionId,FolderId) VALUES(?1,?2,?3,?4,1,?5,'Stream child',?14,?6,?7,'consumed',?8,?9,?7,?10,?11,?12,?13,?15)")
         .bind(nonce.to_vec()).bind(nonce.to_vec()).bind(nonce.to_vec()).bind(f.service.authority.to_vec())
         .bind(device.public_key()).bind(now()).bind(now()+SESSION_MS).bind(guid_to_db(owner))
         .bind(nonce.to_vec()).bind(session).bind(nonce.to_vec()).bind(nonce.to_vec()).bind(parent)
-        .bind(hex(&nonce[..4]).to_ascii_uppercase())
+        .bind(hex(&nonce[..4]).to_ascii_uppercase()).bind(guid_to_db(MOVIES))
         .execute(f.db.writer()).await.unwrap();
 }
 
@@ -205,12 +207,14 @@ async fn media_stream_auth_checks_parent_revocation_expiry_and_account() {
             .unwrap();
         tx.commit().await.unwrap();
         delegated(&f, &device, &session, auth.library_user, Some(&parent)).await;
-        sqlx::query("INSERT INTO BluefinSessionViewers(SessionId,ViewerId) VALUES(?,?)")
-            .bind(&session)
-            .bind(guid_to_db(auth.library_user))
-            .execute(f.db.writer())
+        let viewer = f
+            .service
+            .session_viewer(&f.state, &session, auth.library_user)
             .await
+            .unwrap()
             .unwrap();
+        assert_ne!(viewer.user, auth.library_user);
+        mesh_test_bearer(&f, &session).await;
         // A captured account session cannot be used after changing to a share.
         assert!(
             f.service
@@ -277,22 +281,19 @@ async fn media_stream_auth_checks_parent_revocation_expiry_and_account() {
 #[tokio::test]
 async fn media_stream_auth_preserves_viewer_scope_and_current_permissions() {
     let (f, device, session, mut auth) = stream_fixture().await;
+    delegated(&f, &device, &session, auth.library_user, None).await;
     let viewer = f
-        .state
-        .users
-        .create_signup_user("stream-viewer", "Viewer synthetic password")
+        .service
+        .session_viewer(&f.state, &session, auth.library_user)
+        .await
+        .unwrap()
+        .unwrap()
+        .user;
+    sqlx::query("UPDATE BluefinSessionViewers SET CanRequest=1,CanStore=1 WHERE SessionId=?")
+        .bind(&session)
+        .execute(f.db.writer())
         .await
         .unwrap();
-    let viewer = Uuid::parse_str(&viewer.id).unwrap();
-    delegated(&f, &device, &session, auth.library_user, None).await;
-    sqlx::query(
-        "INSERT INTO BluefinSessionViewers(SessionId,ViewerId,CanRequest,CanStore) VALUES(?,?,1,1)",
-    )
-    .bind(&session)
-    .bind(guid_to_db(viewer))
-    .execute(f.db.writer())
-    .await
-    .unwrap();
     // A device originally admitted as the owner cannot switch profile midstream.
     assert!(
         f.service

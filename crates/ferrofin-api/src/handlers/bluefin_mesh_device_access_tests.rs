@@ -4,6 +4,29 @@ use super::*;
 const PREVIEW: &str = "/Bluefin/Accounts/Mesh/DeviceAccess/Preview";
 const APPROVE: &str = "/Bluefin/Accounts/Mesh/DeviceAccess/Approve";
 
+// A new signup intentionally has no folders. Grant the sponsor access
+// explicitly, without changing signup defaults or the guest's permissions.
+async fn media_account(f: &Fixture, name: &str) -> Uuid {
+    let user = account(f, name).await;
+    if !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM BaseItems WHERE Id=?)")
+        .bind(guid_to_db(MOVIES))
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap()
+    {
+        seed_collection(&f.db, MOVIES, "movies").await;
+    }
+    let empty = f.service.local_folder_choices(user).await.unwrap();
+    assert_eq!(empty["libraries"], json!([]));
+    sqlx::query("UPDATE Permissions SET Value=1 WHERE UserId=? AND Kind=?")
+        .bind(guid_to_db(user))
+        .bind(i32::from(PermissionKind::EnableAllFolders))
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    user
+}
+
 fn register_request(id: u8, label: &str) -> Value {
     json!({"version":1,"body":{
         "type":"device_access_register",
@@ -160,7 +183,7 @@ async fn mesh_device_access_registration_is_short_durable_and_bound_to_one_reque
 #[tokio::test]
 async fn mesh_device_access_approval_survives_both_clients_closing_and_server_restart() {
     let mut f = Fixture::file_backed().await;
-    let user = account(&f, "durable_access_owner").await;
+    let user = media_account(&f, "durable_access_owner").await;
     let device = DeviceIdentity::from_seed([204; 32]).unwrap();
     let request = registered(&f, &device, 205).await;
     let code = request["body"]["short_code"].as_str().unwrap();
@@ -240,7 +263,7 @@ async fn mesh_device_access_approval_survives_both_clients_closing_and_server_re
 #[tokio::test]
 async fn mesh_device_access_uses_real_pq_identity_and_rejects_a_copied_registration() {
     let wire = Wire::with_native_profile(false).await;
-    let user = account(&wire.f, "wire_access_owner").await;
+    let user = media_account(&wire.f, "wire_access_owner").await;
     let device = DeviceIdentity::from_seed([208; 32]).unwrap();
     let other = DeviceIdentity::from_seed([209; 32]).unwrap();
     let client = PqcEndpoint::client(&device).await.unwrap();
@@ -279,8 +302,8 @@ async fn mesh_device_access_uses_real_pq_identity_and_rejects_a_copied_registrat
 #[tokio::test]
 async fn mesh_device_access_only_approves_the_authenticated_account_and_exact_recipient() {
     let f = Fixture::new().await;
-    let user = account(&f, "approve_access_owner").await;
-    let other_user = account(&f, "approve_access_other").await;
+    let user = media_account(&f, "approve_access_owner").await;
+    let other_user = media_account(&f, "approve_access_other").await;
     let device = DeviceIdentity::from_seed([213; 32]).unwrap();
     let other_device = DeviceIdentity::from_seed([214; 32]).unwrap();
     let registration = registered(&f, &device, 215).await;
@@ -350,7 +373,7 @@ async fn mesh_device_access_only_approves_the_authenticated_account_and_exact_re
 #[tokio::test]
 async fn mesh_device_access_expiry_policy_and_revocation_cannot_remint_a_grant() {
     let f = Fixture::new().await;
-    let user = account(&f, "access_policy_owner").await;
+    let user = media_account(&f, "access_policy_owner").await;
     let device = DeviceIdentity::from_seed([217; 32]).unwrap();
     let expired = registered(&f, &device, 218).await;
     approved_access(&f, &device, user, &expired, 219).await;
@@ -428,7 +451,7 @@ async fn mesh_device_access_grant_and_receipt_commit_atomically() {
         "CREATE TRIGGER RefuseDeviceAccess BEFORE INSERT ON BluefinMeshReceipts BEGIN SELECT RAISE(ABORT,'synthetic access failure'); END",
     ] {
         let f = Fixture::new().await;
-        let user = account(&f, "access_atomic_owner").await;
+        let user = media_account(&f, "access_atomic_owner").await;
         let device = DeviceIdentity::from_seed([222; 32]).unwrap();
         let registration = registered(&f, &device, 223).await;
         approved_access(&f, &device, user, &registration, 224).await;
@@ -594,8 +617,10 @@ async fn mesh_device_access_paired_handoff_opens_library_after_authorizer_closes
 
     let mut f = Fixture::new().await;
     let (server, address) = configure_real_mesh_router(&mut f).await;
-    let user = account(&f, "paired_library_owner").await;
-    let library = Arc::new(AccessLibraryFixture { user: Default::default() });
+    let user = media_account(&f, "paired_library_owner").await;
+    let library = Arc::new(AccessLibraryFixture {
+        user: Default::default(),
+    });
     let mut inner = (*f.state).clone();
     inner.user_views = library.clone();
     inner.dto = library.clone();
@@ -795,7 +820,7 @@ async fn mesh_device_access_nas_pairing_commits_selected_account_approval_before
     };
     tokio::time::timeout(std::time::Duration::from_secs(45), async {
         let f = Fixture::new().await;
-        let user = account(&f, "selected_nas_library_owner").await;
+        let user = media_account(&f, "selected_nas_library_owner").await;
         let state = f.state.clone().with_mesh_accounts(f.service.clone());
         let issuer = DeviceIdentity::from_seed([101; 32]).unwrap();
         let receiver = DeviceIdentity::from_seed([102; 32]).unwrap();
@@ -983,8 +1008,8 @@ async fn mesh_device_access_nas_pairing_commits_selected_account_approval_before
 async fn mesh_device_access_nas_handoff_does_not_switch_to_a_new_local_account() {
     use crate::handlers::bluefin_device_links;
     let f = Fixture::new().await;
-    let original = account(&f, "original_local_owner").await;
-    let changed = account(&f, "replacement_local_owner").await;
+    let original = media_account(&f, "original_local_owner").await;
+    let changed = media_account(&f, "replacement_local_owner").await;
     let state = f.state.clone().with_mesh_accounts(f.service.clone());
     let issuer = DeviceIdentity::from_seed([106; 32]).unwrap();
     let links = bluefin_device_links::Service::open(
@@ -1036,8 +1061,8 @@ async fn mesh_device_access_nas_handoff_does_not_switch_to_a_new_local_account()
 async fn mesh_device_access_withdrawal_wins_before_approval_and_revokes_consumed_grants() {
     const WITHDRAW: &str = "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw";
     let f = Fixture::new().await;
-    let owner = account(&f, "withdrawal_owner").await;
-    let other = account(&f, "withdrawal_other").await;
+    let owner = media_account(&f, "withdrawal_owner").await;
+    let other = media_account(&f, "withdrawal_other").await;
     for (key, stage) in [(141u8, 0), (151u8, 1), (161u8, 2)] {
         let device = DeviceIdentity::from_seed([key; 32]).unwrap();
         let registered = registered(&f, &device, key).await;
@@ -1111,7 +1136,7 @@ async fn mesh_device_access_nas_first_snapshot_and_original_consent_commit_toget
     use bluefin_mesh_connect::native::device_link::DeviceLinkHost;
     for claimant in [false, true] {
         let f = Fixture::new().await;
-        let user = account(&f, "atomic_local_consent").await;
+        let user = media_account(&f, "atomic_local_consent").await;
         let state = f.state.clone().with_mesh_accounts(f.service.clone());
         let identity = DeviceIdentity::from_seed([171 + u8::from(claimant); 32]).unwrap();
         let links = bluefin_device_links::Service::open(
@@ -1168,7 +1193,7 @@ async fn mesh_device_access_nas_restarts_with_superseded_approval_cancellation()
     use crate::handlers::bluefin_device_links;
     use bluefin_mesh_connect::library_link::RegistrationNotice;
     let f = Fixture::new().await;
-    let user = account(&f, "superseded_local_consent").await;
+    let user = media_account(&f, "superseded_local_consent").await;
     let state = f.state.clone().with_mesh_accounts(f.service.clone());
     let identity = DeviceIdentity::from_seed([174; 32]).unwrap();
     let receiver = DeviceIdentity::from_seed([175; 32]).unwrap();
@@ -1270,7 +1295,7 @@ async fn mesh_device_access_nas_restarts_with_superseded_approval_cancellation()
 async fn mesh_device_access_closing_unconfirmed_nas_code_clears_unbound_library_work() {
     use crate::handlers::bluefin_device_links;
     let f = Fixture::new().await;
-    let user = account(&f, "canceled_local_consent").await;
+    let user = media_account(&f, "canceled_local_consent").await;
     let identity = DeviceIdentity::from_seed([184; 32]).unwrap();
     let links = bluefin_device_links::Service::open(
         f.db.clone(),
@@ -1330,8 +1355,8 @@ async fn mesh_device_access_closing_unconfirmed_nas_code_clears_unbound_library_
 #[tokio::test]
 async fn mesh_device_access_onward_grant_is_read_only_and_revoked_with_parent() {
     let f = Fixture::new().await;
-    let user = account(&f, "delegated_access_owner").await;
-    let phone = DeviceIdentity::from_seed([21;32]).unwrap();
+    let user = media_account(&f, "delegated_access_owner").await;
+    let phone = DeviceIdentity::from_seed([21; 32]).unwrap();
     // An independently enrolled device can approve a share. A library
     // viewer cannot substitute a library handoff for that enrollment.
     let invitation = f.service.issue(&f.state, InviteIntent::DeviceConnect, Some(user), 120)
@@ -1379,7 +1404,7 @@ async fn mesh_device_access_onward_grant_is_read_only_and_revoked_with_parent() 
 async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_route() {
     let mut f = Fixture::new().await;
     let (server, address) = configure_real_mesh_router(&mut f).await;
-    let owner = account(&f, "library_user").await;
+    let owner = media_account(&f, "library_user").await;
     let device = DeviceIdentity::from_seed([190; 32]).unwrap();
     let request = registered(&f, &device, 191).await;
     approved_access(&f, &device, owner, &request, 192).await;
@@ -1504,31 +1529,16 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
             .await
             .is_err()
     );
-    assert_eq!(
-        f.service.local_profiles(owner, Some(label)).await.unwrap()["linked"],
-        true
-    );
-    assert!(
-        f.service
-            .session_viewer(&f.state, session, owner)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM Devices WHERE DeviceId=?")
-        .bind(format!("bluefin-mesh:{session}"))
-        .fetch_one(f.db.pool())
+    assert!(f.service.local_profiles(owner, Some(label)).await.is_err());
+    let restored = f
+        .service
+        .session_viewer(&f.state, session, owner)
         .await
+        .unwrap()
         .unwrap();
-    assert_eq!(left, 0);
-    let revoked: bool = sqlx::query_scalar("SELECT Revoked FROM BluefinMeshSessions WHERE Id=?")
-        .bind(session)
-        .fetch_one(f.db.pool())
-        .await
-        .unwrap();
-    assert!(!revoked);
-    // A second owner device can arrive through a phone. An unrelated
-    // viewer on the same route cannot inherit the phone's permissions.
+    assert_ne!(restored.user, owner);
+    assert_eq!(guid_to_db(restored.user), principal);
+    // A verified passkey and an introduction do not enlarge a share.
     let phone = paired_peer(&DeviceIdentity::from_seed([194; 32]).unwrap());
     let mut via_phone = profile.clone();
     via_phone["peers"] = json!([phone]);
@@ -1542,17 +1552,32 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
         }
     };
     set_profile(via_phone.clone()).await;
-    assert!(!f.service.library_read_only(session).await.unwrap());
+    assert!(f.service.library_read_only(session).await.unwrap());
     sqlx::query("UPDATE BluefinSessionViewers SET VerifiedKey=NULL WHERE SessionId=?")
         .bind(session).execute(f.db.writer()).await.unwrap();
-    assert!(f.service.library_read_only(session).await.unwrap());
     f.service.prove_viewer(session, &device.public_key(), &verifier).await.unwrap();
-    assert!(!f.service.library_read_only(session).await.unwrap());
-    sqlx::query("UPDATE BluefinPasskeyViewers SET ViewerId=? WHERE Verifier=?")
-        .bind(&principal).bind(verifier.as_slice()).execute(f.db.writer()).await.unwrap();
     assert!(f.service.library_read_only(session).await.unwrap());
     sqlx::query("UPDATE BluefinPasskeyViewers SET ViewerId=? WHERE Verifier=?")
-        .bind(guid_to_db(owner)).bind(verifier.as_slice()).execute(f.db.writer()).await.unwrap();
+        .bind(guid_to_db(owner))
+        .bind(verifier.as_slice())
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    assert!(
+        f.service
+            .prove_viewer(session, &device.public_key(), &verifier)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.service
+            .session_viewer(&f.state, session, owner)
+            .await
+            .unwrap()
+            .unwrap()
+            .user,
+        restored.user
+    );
     via_phone["library_handoffs"][0]["resources"] = json!(false);
     set_profile(via_phone.clone()).await;
     assert!(f.service.library_read_only(session).await.unwrap());
@@ -1562,4 +1587,187 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
     client.close().await;
     stop.send(true).unwrap();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn mesh_device_access_exact_collection_survives_restart_and_cannot_expand() {
+    let mut f = Fixture::file_backed().await;
+    let owner = media_account(&f, "collection_sponsor").await;
+    let implicit =
+        json!({"registrationId":"test","requestId":"test","recipientFingerprint":"test"});
+    let (reviewed, frozen) = f
+        .service
+        .review_folder(owner, &serde_json::to_vec(&implicit).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(reviewed["folderId"], json!(MOVIES));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&frozen).unwrap()["folderId"],
+        json!(MOVIES)
+    );
+    let music = Uuid::from_bytes([0xac; 16]);
+    let photos = Uuid::from_bytes([0xad; 16]);
+    seed_collection(&f.db, music, "music").await;
+    seed_collection(&f.db, photos, "photos").await;
+    let device = DeviceIdentity::from_seed([171; 32]).unwrap();
+    let registration = registered(&f, &device, 172).await;
+    let app = router(&f, Some(auth(&f, owner, false).await));
+    let (status, preview) = post_json(
+        app.clone(),
+        PREVIEW,
+        json!({"shortCode":registration["body"]["short_code"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["libraries"].as_array().unwrap().len(), 2);
+    assert!(!preview.to_string().contains("photos"));
+    let mut body = approval_input(&registration, &device, 173);
+    for invalid in [None, Some(photos), Some(Uuid::new_v4()), Some(Uuid::nil())] {
+        body["folderId"] = json!(invalid);
+        assert!(
+            !post_json(app.clone(), APPROVE, body.clone())
+                .await
+                .0
+                .is_success()
+        );
+    }
+    body["folderId"] = json!(music);
+    let granted = post_json(app.clone(), APPROVE, body.clone()).await;
+    assert_eq!(granted.0, StatusCode::OK, "{}", granted.1);
+    assert_eq!(granted.1["folderId"], guid_to_db(music));
+    body["folderId"] = json!(MOVIES);
+    assert!(!post_json(app.clone(), APPROVE, body).await.0.is_success());
+    drop(app);
+    assert!(
+        sqlx::query("UPDATE BluefinDeviceAccess SET FolderId=? WHERE Id=?")
+            .bind(guid_to_db(MOVIES))
+            .bind(registration_id(&registration))
+            .execute(f.db.writer())
+            .await
+            .is_err()
+    );
+    reopened(&mut f).await;
+    let peer = device.public_key();
+    let resolve = resolve_request(&registration, 174);
+    let result = f
+        .service
+        .handle(&f.state, &peer, resolve.clone())
+        .await
+        .unwrap();
+    let session = result["body"]["session"]["id"].as_str().unwrap();
+    let viewer = f
+        .service
+        .session_viewer(&f.state, session, owner)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(viewer.user, owner);
+    let user = f
+        .state
+        .users
+        .get_user_by_id(viewer.user)
+        .await
+        .unwrap()
+        .unwrap();
+    let policy = f
+        .state
+        .users
+        .get_user_dto(&user, None)
+        .await
+        .unwrap()
+        .policy
+        .unwrap();
+    assert_eq!(policy.enabled_folders, vec![music]);
+    assert!(
+        !policy.enable_all_folders && !policy.enable_all_channels && !policy.enable_live_tv_access
+    );
+    // Exercise the production visibility engine, including direct item IDs.
+    let items = Arc::new(ferrofin_core::item_repository::FerrofinItemRepository::new(
+        f.db.clone(),
+        Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new()),
+    ));
+    let visibility = ferrofin_core::item_visibility::ItemVisibility::new(
+        f.db.clone(),
+        items,
+        Arc::new(ferrofin_core::localization_manager::LocalizationManager::new("US")),
+        f.directory.path().to_string_lossy().into_owned(),
+    );
+    for (parent, allowed) in [
+        (Some(music), true),
+        (Some(MOVIES), false),
+        (Some(photos), false),
+        (None, false),
+    ] {
+        let item = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO BaseItems(Id,ParentId,Name,Type,IsFolder,IsInMixedFolder,IsLocked,IsMovie,IsRepeat,IsSeries,IsVirtualItem)
+             VALUES(?,?,'Synthetic','MediaBrowser.Controller.Entities.Audio.Audio',0,0,0,0,0,0,0)",
+        ).bind(guid_to_db(item)).bind(parent.map(guid_to_db))
+         .execute(f.db.writer()).await.unwrap();
+        assert_eq!(
+            visibility
+                .visible_item(item, &user)
+                .await
+                .unwrap()
+                .is_some(),
+            allowed
+        );
+    }
+    mesh_test_bearer(&f, session).await;
+    let admitted = f
+        .service
+        .authorization(&f.state, &peer, session, "test")
+        .await
+        .unwrap();
+    f.service
+        .authorize_stream_part(&peer, session, &admitted)
+        .await
+        .unwrap();
+    for principal in [owner, viewer.user] {
+        let broad = principal == owner;
+        sqlx::query("UPDATE Permissions SET Value=? WHERE UserId=? AND Kind=16")
+            .bind(!broad)
+            .bind(guid_to_db(principal))
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        assert!(
+            f.service
+                .authorization(&f.state, &peer, session, "test")
+                .await
+                .is_err()
+        );
+        assert!(
+            f.service
+                .authorize_stream_part(&peer, session, &admitted)
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE Permissions SET Value=? WHERE UserId=? AND Kind=16")
+            .bind(broad)
+            .bind(guid_to_db(principal))
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM BaseItems WHERE Id=?")
+        .bind(guid_to_db(music))
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    seed_collection(&f.db, music, "music").await;
+    assert!(
+        f.service
+            .authorize_stream_part(&peer, session, &admitted)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.service
+            .authorization(&f.state, &peer, session, "test")
+            .await
+            .is_err()
+    );
+    let replay = f.service.handle(&f.state, &peer, resolve).await.unwrap();
+    assert_eq!(replay["body"]["state"], "denied");
 }

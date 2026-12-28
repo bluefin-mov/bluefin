@@ -127,14 +127,6 @@ impl Service {
                     COALESCE(json_extract(h.value,'$.automatic'),0)) AS removed,
                     json_extract(h.value,'$.withdrawn') AS withdrawn,
                     json_extract(h.value,'$.introducedBy') IS NOT NULL AS introduced,
-                    (a.ParentSessionId IS NULL AND json_extract(h.value,'$.approved')=1 AND EXISTS (
-                       SELECT 1 FROM BluefinMeshSessions s
-                       JOIN BluefinSessionViewers v ON v.SessionId=s.Id AND v.ViewerId=s.UserId
-                       JOIN BluefinPasskeyLibraries b ON b.SessionId=s.Id AND b.Verifier=v.VerifiedKey
-                       JOIN BluefinPasskeyViewers p ON p.LibraryId=s.UserId
-                            AND p.ViewerId=s.UserId AND p.Verifier=b.Verifier
-                       WHERE s.Id=a.SessionId AND s.Revoked=0 AND s.Expires>?2
-                    )) IS TRUE AS verified_owner,
                     COALESCE(json_extract(h.value,'$.resources'),0) AS resources,
                     json_extract(d.Peers,'$.mesh_paused') AS paused,
                     EXISTS (SELECT 1 FROM json_each(d.Peers,'$.peers') p
@@ -144,18 +136,19 @@ impl Service {
              JOIN json_each(d.Peers,'$.library_handoffs') h
                ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
              WHERE a.SessionId=?1 AND a.State='consumed'
-             UNION ALL SELECT 1,0,0,1,0,0,0,1 FROM BluefinDeviceAccess
-             WHERE SessionId=?1 AND State='consumed' ORDER BY fallback LIMIT 1"
-        ).bind(session).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?;
+             UNION ALL SELECT 1,0,0,1,0,0,1 FROM BluefinDeviceAccess
+             WHERE SessionId=?1 AND State='consumed' ORDER BY fallback LIMIT 1",
+        )
+        .bind(session)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(storage)?;
         let Some(row) = row else { return Ok(false) };
         if row.get::<bool,_>("removed") || row.get::<bool,_>("withdrawn")
             || row.get::<Option<bool>,_>("paused").unwrap_or(false) || !row.get::<bool,_>("linked") {
             return Err(failed());
         }
-        // An introduction is not an owner credential. Only this grant's sealed
-        // and verified owner account can use the same permissions as a direct link.
-        let other = row.get::<bool, _>("introduced") && !row.get::<bool, _>("verified_owner");
-        Ok(other || !row.get::<bool, _>("resources"))
+        Ok(row.get::<bool, _>("introduced") || !row.get::<bool, _>("resources"))
     }
 }
 enum Ceremony {
@@ -2022,6 +2015,9 @@ impl Service {
         self.account_allowed(state, user).await?;
         let library_user = user;
         let viewer = self.session_viewer(state, session_id, user).await?;
+        if row.get::<bool, _>("shared") != viewer.is_some() {
+            return Err(failed());
+        }
         let user = viewer.map_or(user, |v| v.user);
         let device_id: String = row.get("DeviceId");
         let token:Option<String>=sqlx::query_scalar("SELECT AccessToken FROM Devices WHERE DeviceId=? AND lower(UserId)=lower(?) ORDER BY Id LIMIT 1")

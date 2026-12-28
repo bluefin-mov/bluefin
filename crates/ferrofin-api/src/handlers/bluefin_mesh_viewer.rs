@@ -19,20 +19,31 @@ impl Service {
         library: Uuid,
     ) -> Result<Option<Viewer>, ApiError> {
         let row = sqlx::query(
-            "SELECT v.SessionId, v.ViewerId, v.CanRequest, v.CanStore
-             FROM BluefinSharedSessions a LEFT JOIN BluefinSessionViewers v ON v.SessionId=a.SessionId
-             WHERE a.SessionId=?",
-        ).bind(session).fetch_optional(self.db.pool()).await.map_err(storage)?;
+            "SELECT v.SessionId, v.ViewerId, v.CanRequest, v.CanStore,
+                    f.FolderId, x.ViewerId IS NOT NULL AS scoped
+             FROM BluefinDeviceAccess a
+             LEFT JOIN BluefinSessionViewers v ON v.SessionId=a.SessionId
+             LEFT JOIN BluefinEligibleFolders f ON f.UserId=a.UserId AND f.FolderId=a.FolderId
+             LEFT JOIN BluefinScopedViewers x ON x.SessionId=a.SessionId
+             WHERE a.SessionId=? AND a.State='consumed'",
+        )
+        .bind(session)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(storage)?;
         // Account sign-in already authenticates a viewer directly.
         let Some(row) = row else { return Ok(None) };
+        let folder = row
+            .get::<Option<String>, _>("FolderId")
+            .and_then(|id| Uuid::parse_str(&id).ok())
+            .ok_or_else(failed)?;
         if row.get::<Option<String>, _>("SessionId").is_some() {
             let user = row
                 .get::<Option<String>, _>("ViewerId")
                 .and_then(|v| Uuid::parse_str(&v).ok())
                 .ok_or_else(failed)?;
-            // Explicitly linked devices belonging to the library user.
-            if user == library && !row.get::<bool, _>("CanRequest") {
-                return Ok(None);
+            if user == library || !row.get::<bool, _>("scoped") {
+                return Err(failed());
             }
             self.account_allowed(state, user).await?;
             return Ok(Some(Viewer {
@@ -56,6 +67,12 @@ impl Service {
             .await?
             .policy
             .ok_or_else(failed)?;
+        policy.enable_all_folders = false;
+        policy.enabled_folders = vec![folder];
+        policy.blocked_media_folders = None;
+        policy.enable_all_channels = false;
+        policy.enabled_channels.clear();
+        policy.enable_live_tv_access = false;
         policy.is_administrator = false;
         policy.is_hidden = true;
         policy.enable_shared_device_control = false;
@@ -81,10 +98,22 @@ impl Service {
         state.users.update_policy(user, &policy).await?;
         let count = sqlx::query(
             "INSERT INTO BluefinSessionViewers (SessionId,ViewerId)
-             SELECT Id,? FROM BluefinMeshSessions WHERE Id=? AND UserId=? AND Revoked=0 AND Expires>?",
-        ).bind(guid_to_db(user)).bind(session).bind(guid_to_db(library)).bind(now())
-          .execute(self.db.writer()).await.map_err(storage)?.rows_affected();
-        if count != 1 {
+             SELECT s.Id,? FROM BluefinMeshSessions s
+             JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.UserId=s.UserId
+             JOIN BluefinEligibleFolders f ON f.UserId=s.UserId AND f.FolderId=a.FolderId
+             WHERE s.Id=? AND s.UserId=? AND s.Revoked=0 AND s.Expires>?",
+        )
+        .bind(guid_to_db(user))
+        .bind(session)
+        .bind(guid_to_db(library))
+        .bind(now())
+        .execute(self.db.writer())
+        .await
+        .map_err(storage)?
+        .rows_affected();
+        if count != 1 || !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM BluefinScopedViewers WHERE SessionId=? AND ViewerId=?)"
+        ).bind(session).bind(guid_to_db(user)).fetch_one(self.db.pool()).await.map_err(storage)? {
             return Err(failed());
         }
         Ok(Some(Viewer {
@@ -142,10 +171,13 @@ impl Service {
         {
             return Err(failed());
         }
-        // Only the operating system owner can enroll the library's account.
-        // An unsigned offer or new browser cannot take it over.
+        // A passkey may restore a viewer with the same scope. It cannot
+        // switch to the sponsor or attach a different collection.
         if known.is_none() && (current == library || stored.is_none()) {
             return Ok(());
+        }
+        if known.as_ref() == Some(&library) || current == library {
+            return Err(failed());
         }
         let user = known.as_ref().unwrap_or(&current);
         if *user != current && (existing.is_some() || current == library) {
@@ -165,6 +197,17 @@ impl Service {
         sqlx::query("UPDATE BluefinSessionViewers SET ViewerId=?,VerifiedKey=?,VerifiedAt=? WHERE SessionId=?")
             .bind(user).bind(key.as_slice()).bind(now()).bind(session)
             .execute(&mut *tx).await.map_err(storage)?;
+        if !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM BluefinScopedViewers WHERE SessionId=? AND ViewerId=?)",
+        )
+        .bind(session)
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?
+        {
+            return Err(failed());
+        }
         tx.commit().await.map_err(storage)?;
         Ok(())
     }
@@ -200,45 +243,19 @@ impl Service {
         ).bind(now()).bind(&account).bind(now()-300_000)
           .fetch_all(&mut *tx).await.map_err(storage)?;
         let mut profiles = Vec::new();
-        let mut matched = false;
+        // Legacy LinkAccount commands cannot turn a handoff into account
+        // membership. Enroll the device through the account ceremony.
+        if confirm.is_some() {
+            return Err(failed());
+        }
         for r in rows {
             let key: Vec<u8> = r.get("VerifiedKey");
-            let session: String = r.get("Id");
             let alias = hex(&Sha256::new()
                 .chain_update(b"bluefin/access-label/v1")
                 .chain_update(library.as_bytes())
                 .chain_update(&key)
                 .finalize()[..6]);
             let current: String = r.get("ViewerId");
-            if confirm == Some(alias.as_str()) {
-                if matched || current == account {
-                    return Err(failed());
-                }
-                if let Some(operator) = managed_storage::owner_pin()?
-                    && operator != hex(&key)
-                {
-                    return Err(failed());
-                }
-                // Never transfer an established account, or replace a
-                // different owner. This is a first-run enrollment only.
-                let count = sqlx::query("UPDATE BluefinPasskeyViewers SET ViewerId=?1
-                    WHERE LibraryId=?1 AND Verifier=?2 AND ViewerId=?3
-                    AND NOT EXISTS(SELECT 1 FROM BluefinPasskeyViewers WHERE LibraryId=?1 AND ViewerId=?1)
-                    AND NOT EXISTS(SELECT 1 FROM UserData WHERE UserId=?3)
-                    AND NOT EXISTS(SELECT 1 FROM BluefinSessionViewers WHERE ViewerId=?3 AND SessionId!=?4)")
-                    .bind(&account).bind(&key).bind(&current).bind(&session)
-                    .execute(&mut *tx).await.map_err(storage)?.rows_affected();
-                if count != 1 {
-                    return Err(failed());
-                }
-                sqlx::query("UPDATE BluefinSessionViewers SET ViewerId=? WHERE SessionId=?")
-                    .bind(&account)
-                    .bind(&session)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(storage)?;
-                matched = true;
-            }
             let endpoint: [u8; 32] =
                 serde_json::from_str(&r.get::<String, _>("endpoint")).map_err(storage)?;
             profiles.push(
@@ -246,71 +263,7 @@ impl Service {
                 "verified":r.get::<i64,_>("VerifiedAt"),"owner":current==account}),
             );
         }
-        if confirm.is_some() && !matched {
-            return Err(failed());
-        }
         tx.commit().await.map_err(storage)?;
-        Ok(json!({"profiles":profiles,"linked":matched}))
-    }
-}
-
-// "Mark as my device" requires the pinned owner's signed command. Only
-// personal hardware without another verified account may be attached.
-impl Service {
-    pub(super) async fn enroll_viewer(
-        &self,
-        library: Uuid,
-        registration: &str,
-        enabled: bool,
-    ) -> Result<(), ApiError> {
-        let _gate = self.gate.lock().await;
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(storage)?;
-        self.live_tx(&mut tx).await?;
-        let library = guid_to_db(library);
-        let session: String = sqlx::query_scalar(
-            "SELECT s.Id FROM BluefinDeviceAccess a JOIN BluefinMeshSessions s ON a.SessionId=s.Id
-             JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h
-               ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
-             WHERE s.UserId=? AND s.Revoked=0 AND s.Expires>? AND lower(hex(a.Id))=?
-               AND a.ParentSessionId IS NULL AND a.State='consumed'
-               AND json_extract(h.value,'$.introducedBy') IS NULL
-               AND json_extract(h.value,'$.removed')=0 AND json_extract(h.value,'$.withdrawn')=0
-               AND NOT EXISTS(SELECT 1 FROM BluefinPasskeyLibraries b WHERE b.SessionId=s.Id)
-               AND NOT EXISTS(SELECT 1 FROM BluefinSessionViewers v WHERE v.SessionId=s.Id
-                  AND (v.VerifiedKey IS NOT NULL OR v.CanRequest=1 OR v.CanStore=1))",
-        )
-        .bind(&library)
-        .bind(now())
-        .bind(registration)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(storage)?
-        .ok_or_else(failed)?;
-        if enabled {
-            sqlx::query(
-                "INSERT INTO BluefinSessionViewers(SessionId,ViewerId) VALUES(?,?)
-                ON CONFLICT(SessionId) DO UPDATE SET ViewerId=excluded.ViewerId",
-            )
-            .bind(&session)
-            .bind(&library)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage)?;
-        } else {
-            // The next access provisions an empty viewer before a token can be minted.
-            sqlx::query("DELETE FROM BluefinSessionViewers WHERE SessionId=? AND ViewerId=?")
-                .bind(&session)
-                .bind(&library)
-                .execute(&mut *tx)
-                .await
-                .map_err(storage)?;
-        }
-        tx.commit().await.map_err(storage)?;
-        Ok(())
+        Ok(json!({"profiles":profiles,"linked":false}))
     }
 }

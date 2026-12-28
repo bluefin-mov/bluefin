@@ -83,10 +83,96 @@ fn access_reply(
 fn approval_reply(row: &SqliteRow) -> Value {
     json!({
         "state":"approved",
+        "folderId":row.get::<Option<String>, _>("FolderId"),
         "registrationId":hex(&row.get::<Vec<u8>, _>("Id")),
         "recipientFingerprint":hex(&digest(&row.get::<Vec<u8>, _>("DevicePublicKey"))),
         "expiresAtUnixMs":row.get::<Option<i64>, _>("ApprovedExpires").unwrap_or_else(|| row.get("Expires"))
     })
+}
+
+// The database owns the eligible set. Never take the caller's library name,
+// route or claim of access as evidence. Resolve under the writer transaction
+// again at approval, including retries of a journalled handoff.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FolderChoice {
+    folder_id: Uuid,
+    name: Option<String>,
+    collection_type: String,
+}
+
+async fn folder_choices(
+    db: &mut sqlx::SqliteConnection,
+    user: Uuid,
+) -> Result<Vec<FolderChoice>, ApiError> {
+    let rows = sqlx::query(
+        "SELECT FolderId,Name,CollectionType FROM BluefinEligibleFolders
+         WHERE UserId=? ORDER BY Name,FolderId",
+    )
+    .bind(guid_to_db(user))
+    .fetch_all(db)
+    .await
+    .map_err(storage)?;
+    rows.into_iter()
+        .map(|row| {
+            let folder_id =
+                Uuid::parse_str(&row.get::<String, _>("FolderId")).map_err(|_| failed())?;
+            if folder_id.is_nil() {
+                return Err(failed());
+            }
+            Ok(FolderChoice {
+                folder_id,
+                name: row.get("Name"),
+                collection_type: row.get("CollectionType"),
+            })
+        })
+        .collect()
+}
+
+async fn select_folder(
+    db: &mut sqlx::SqliteConnection,
+    user: Uuid,
+    choice: Option<Uuid>,
+) -> Result<FolderChoice, ApiError> {
+    let mut folders = folder_choices(db, user).await?;
+    let selected = match choice {
+        Some(id) => folders.into_iter().find(|f| f.folder_id == id),
+        None if folders.len() == 1 => folders.pop(),
+        None => None,
+    };
+    selected.ok_or_else(|| {
+        ApiError::Forbidden("Choose one available movie, TV or music library.".into())
+    })
+}
+
+impl Service {
+    pub(crate) async fn local_folder_choices(&self, user: Uuid) -> Result<Value, ApiError> {
+        let mut db = self.db.pool().acquire().await.map_err(storage)?;
+        Ok(json!({"libraries":folder_choices(&mut db, user).await?}))
+    }
+
+    pub(crate) async fn local_folder_selection(
+        &self,
+        user: Uuid,
+        choice: Option<Uuid>,
+    ) -> Result<Uuid, ApiError> {
+        let mut db = self.db.pool().acquire().await.map_err(storage)?;
+        Ok(select_folder(&mut db, user, choice).await?.folder_id)
+    }
+
+    // Freeze even an unambiguous implicit selection before native review.
+    // The reviewed body, replay digest and eventual approval must agree.
+    pub(crate) async fn review_folder(
+        &self,
+        user: Uuid,
+        body: &[u8],
+    ) -> Result<(Value, Vec<u8>), ApiError> {
+        let mut input: ApproveInput = serde_json::from_slice(body).map_err(|_| failed())?;
+        let mut db = self.db.pool().acquire().await.map_err(storage)?;
+        let folder = select_folder(&mut db, user, input.folder_id).await?;
+        input.folder_id = Some(folder.folder_id);
+        Ok((json!(folder), serde_json::to_vec(&input).map_err(storage)?))
+    }
 }
 
 impl Service {
@@ -281,6 +367,8 @@ impl Service {
             let active: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM BluefinMeshSessions
                  WHERE Id=?1 AND DevicePublicKey=?2 AND UserId=?3 AND Revoked=0 AND Expires>?4
+                 AND EXISTS (SELECT 1 FROM BluefinDeviceAccess a JOIN BluefinEligibleFolders f
+                   ON f.UserId=a.UserId AND f.FolderId=a.FolderId WHERE a.SessionId=?1)
                  AND NOT EXISTS (SELECT 1 FROM BluefinDeviceAccess a WHERE a.SessionId=?1
                   AND a.ParentSessionId IS NOT NULL AND (a.ApprovedExpires<=?4 OR NOT EXISTS (
                     SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=a.ParentSessionId
@@ -349,6 +437,8 @@ impl Service {
              SET State='consumed',SessionId=?,ResolveRequestId=?,ResolveRequestHash=?
              WHERE Id=? AND State='approved' AND UserId=? AND DevicePublicKey=? AND ApprovedExpires>?
                AND AuthorityId=? AND AuthorityGeneration=?
+               AND EXISTS (SELECT 1 FROM BluefinEligibleFolders f
+                 WHERE f.UserId=BluefinDeviceAccess.UserId AND f.FolderId=BluefinDeviceAccess.FolderId)
                AND (ParentSessionId IS NULL OR EXISTS (
                  SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=BluefinDeviceAccess.ParentSessionId
                  AND p.UserId=BluefinDeviceAccess.UserId AND p.Revoked=0 AND p.Expires>=?
@@ -422,6 +512,7 @@ impl Service {
         user: Uuid,
         notice: &bluefin_mesh_connect::library_link::RegistrationNotice,
         approval_request: &str,
+        folder_id: Option<Uuid>,
     ) -> Result<(), ApiError> {
         let expected = self.local_library_route(state, user).await?;
         if notice.route.route_id != expected.route_id {
@@ -441,6 +532,7 @@ impl Service {
             user,
             None,
             ApproveInput {
+                folder_id: Some(folder_id.ok_or_else(failed)?),
                 registration_id: notice.registration_id.clone(),
                 request_id: approval_request.to_owned(),
                 recipient_fingerprint: notice.recipient_fingerprint.clone(),
@@ -476,6 +568,7 @@ impl Service {
             state,
             user,
             ApproveInput {
+                folder_id: None,
                 registration_id: notice.registration_id.clone(),
                 request_id: approval_request.to_owned(),
                 recipient_fingerprint: notice.recipient_fingerprint.clone(),
@@ -543,6 +636,7 @@ impl Service {
         Ok(json!({
             "registrationId":hex(&row.get::<Vec<u8>, _>("Id")),
             "recipientFingerprint":hex(&digest(&row.get::<Vec<u8>, _>("DevicePublicKey"))),
+            "libraries":self.local_folder_choices(user).await?["libraries"],
             "deviceLabel":row.get::<String, _>("DeviceLabel"),
             "expiresAtUnixMs":row.get::<i64, _>("Expires")
         }))
@@ -680,8 +774,14 @@ impl Service {
                 .fetch_optional(&mut *tx).await.map_err(storage)?.ok_or_else(failed)?;
             approved_expires = approved_expires.min(end);
         }
+        let folder = guid_to_db(
+            select_folder(&mut tx, user, input.folder_id)
+                .await?
+                .folder_id,
+        );
         let saved_state: String = row.get("State");
         if matches!(saved_state.as_str(), "approved" | "consumed")
+            && row.get::<Option<String>, _>("FolderId").as_deref() == Some(folder.as_str())
             && row.get::<Option<String>, _>("ParentSessionId").as_deref() == parent
             && row.get::<Option<String>, _>("UserId").as_deref() == Some(own.as_str())
             && row
@@ -707,12 +807,12 @@ impl Service {
             return Err(failed());
         }
         let changed = sqlx::query(
-            "UPDATE BluefinDeviceAccess SET State='approved',UserId=?,ApprovalRequestId=?,ApprovedExpires=?,ParentSessionId=?
+            "UPDATE BluefinDeviceAccess SET State='approved',UserId=?,ApprovalRequestId=?,ApprovedExpires=?,ParentSessionId=?,FolderId=?
              WHERE Id=? AND State='pending' AND Expires>?
                AND NOT EXISTS(SELECT 1 FROM Permissions WHERE UserId=? AND Kind=? AND Value!=0)
                AND EXISTS(SELECT 1 FROM Permissions WHERE UserId=? AND Kind=? AND Value!=0)",
         )
-        .bind(&own).bind(operation.to_vec()).bind(approved_expires).bind(parent).bind(registration.to_vec()).bind(now())
+        .bind(&own).bind(operation.to_vec()).bind(approved_expires).bind(parent).bind(&folder).bind(registration.to_vec()).bind(now())
         .bind(&own).bind(i32::from(PermissionKind::IsDisabled))
         .bind(&own).bind(i32::from(PermissionKind::EnableRemoteAccess))
         .execute(&mut *tx).await.map_err(storage)?.rows_affected();
@@ -736,9 +836,10 @@ struct PreviewInput {
     short_code: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ApproveInput {
+    folder_id: Option<Uuid>,
     registration_id: String,
     request_id: String,
     recipient_fingerprint: String,

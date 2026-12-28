@@ -13,7 +13,7 @@ link = module["link"]
 
 
 class AccountLink(unittest.TestCase):
-    def attempt(self, confirmation, extra=False):
+    def attempt(self, answers, extra=False):
         contacted = []
         self.calls = []
 
@@ -26,16 +26,18 @@ class AccountLink(unittest.TestCase):
                 if extra:
                     contacted.append({"endpoint_id": [2] * 32})
                 return {"code": "fixture"}
-            if action == "accountLinks":
-                return {"profiles": [
-                    {"endpoint": p["endpoint_id"], "owner": False, "account": "profile"}
-                    for p in contacted
+            if action == "listLibraries":
+                return {"libraries": [
+                    {"folderId": str(uuid.UUID(int=i)), "name": name, "collectionType": kind}
+                    for i, name, kind in [(1, "Movies","movies"), (2, "Music","music")]
                 ]}
-            self.assertEqual((action, data), ("linkAccount", {"account": "profile"}))
-            return {"linked": True}
+            self.assertEqual((action, data), ("grantLibrary", {
+                "endpoint": [1] * 32, "folderId": str(uuid.UUID(int=2))
+            }))
+            return {"libraryPending": True}
 
-        with contextlib.redirect_stdout(io.StringIO()), patch("builtins.input", return_value=confirmation):
-            link(control)
+        with contextlib.redirect_stdout(io.StringIO()), patch("builtins.input", side_effect=answers):
+            return link(control)
 
     def test_review_requires_exact_confirmation(self):
         identifier = str(uuid.uuid4())
@@ -58,14 +60,17 @@ class AccountLink(unittest.TestCase):
                                  if command.endswith(identifier) else [])
 
     def test_explicit_confirmation(self):
-        self.attempt("LINK")
-        self.assertEqual(self.calls[-1][0], "linkAccount")
+        self.assertTrue(self.attempt(["2", "SHARE"]))
+        self.assertEqual(self.calls[-1][0], "grantLibrary")
 
     def test_no_implicit_approval(self):
-        for approval, extra in [("", False), ("LINK", True)]:
+        for answers in [[""], ["2", ""], ["2", "LINK"]]:
+            self.assertFalse(self.attempt(answers))
+            self.assertFalse(any(action == "grantLibrary" for action, _ in self.calls))
+        for answers, extra in [(["3"], False), ([], True)]:
             with self.assertRaises(ValueError):
-                self.attempt(approval, extra)
-            self.assertTrue(all(action != "linkAccount" for action, _ in self.calls))
+                self.attempt(answers, extra)
+            self.assertFalse(any(action == "grantLibrary" for action, _ in self.calls))
 
 
 if __name__ == "__main__":

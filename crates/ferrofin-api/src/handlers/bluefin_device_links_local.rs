@@ -58,10 +58,15 @@ enum LibraryCommand {
     LinkAccount {
         account: String,
     },
+    ListLibraries,
     ShareLibrary {
+        #[serde(rename = "folderId")]
+        folder_id: Option<Uuid>,
         endpoint: [u8; 32],
     },
     GrantLibrary {
+        #[serde(rename = "folderId")]
+        folder_id: Option<Uuid>,
         endpoint: [u8; 32],
     },
     AutoShareLibrary {
@@ -188,15 +193,25 @@ impl LocalControl {
                 .set_direct_resources(state, self.media_account, enabled, endpoint)
                 .await
                 .map(Reply::View),
+            Request::Library(LibraryCommand::ListLibraries) => service
+                .library_choices(state, self.media_account)
+                .await
+                .map(Reply::LocalProfiles),
             Request::Library(LibraryCommand::AutoShareLibrary { enabled }) => service
-                .set_library_sharing(state, self.media_account, enabled, None)
+                .set_library_sharing(state, self.media_account, enabled, None, None)
                 .await
                 .map(Reply::View),
             Request::Library(
-                LibraryCommand::GrantLibrary { endpoint }
-                | LibraryCommand::ShareLibrary { endpoint },
+                LibraryCommand::GrantLibrary {
+                    endpoint,
+                    folder_id,
+                }
+                | LibraryCommand::ShareLibrary {
+                    endpoint,
+                    folder_id,
+                },
             ) => service
-                .set_library_sharing(state, self.media_account, true, Some(endpoint))
+                .set_library_sharing(state, self.media_account, true, Some(endpoint), folder_id)
                 .await
                 .map(Reply::View),
         };

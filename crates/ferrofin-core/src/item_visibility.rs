@@ -857,6 +857,10 @@ impl ItemVisibility {
             }
         }
         let mut context = Context {
+            viewer_folder: match user {
+                Some(user) => repository::viewer_folder(&self.db, &user.id).await?,
+                None => None,
+            },
             service: self,
             user,
             rows,
@@ -1005,6 +1009,7 @@ struct Context<'a> {
     /// For a rating-limited user, each playlist's member test from
     /// [`ItemVisibility::parental_members`].
     parental_members: HashMap<Uuid, Result<bool, ServiceError>>,
+    viewer_folder: Option<Uuid>,
     permissions: HashMap<i32, bool>,
     preferences: HashMap<i32, Vec<String>>,
 }
@@ -1235,6 +1240,14 @@ impl Context<'_> {
         let user = self
             .user
             .ok_or_else(|| ServiceError::backend("missing visibility user"))?;
+        // The requested item needs a positive collection match. Ancestors
+        // such as the aggregate root still receive their normal policy check.
+        if !skip_allowed
+            && let Some(folder) = self.viewer_folder
+            && (!self.folder_allowed(folder, false) || !self.libraries(item)?.contains(&folder))
+        {
+            return Ok(false);
+        }
         if self.shared_playlist(item) {
             let shared = if let Some(allowed) = self.playlists.get(&id) {
                 *allowed

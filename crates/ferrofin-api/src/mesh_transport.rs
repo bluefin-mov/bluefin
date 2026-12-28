@@ -808,7 +808,12 @@ async fn forward(
         }
     }
     let uri = match authorization.viewer {
-        Some(viewer) => viewer.route(&mut control.request, &uri)?,
+        Some(viewer) => {
+            viewer
+                .check_items(state, &uri, &control.request.body)
+                .await?;
+            viewer.route(&mut control.request, &uri)?
+        }
         None => uri,
     };
     let mut request = forwarded_request(control.request, method, &uri, &authorization, origin)?;

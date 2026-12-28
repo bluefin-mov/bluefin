@@ -78,11 +78,13 @@ def run(out, archive=None):
         cmd = [tools['java'], '-cp', 'tla2tools.jar', 'tlc2.TLC', '-workers', '1',
                '-cleanup', '-metadir', 'meta', '-config', 'Connect.cfg', 'Connect.tla']
         tlc = forge.prove(t, tools['forge'], cmd, ['Connect.cfg', 'Connect.tla', 'tla2tools.jar'],
-                          dict(kind='tlc', states=2984), binding, name='bluefin-connect')
-        for before, after in [(r'x \in Libraries', r'x \in All'),
+                          dict(kind='tlc', states=7056), binding, name='bluefin-connect')
+        for before, after in [(r'Share(x) == /\ x \in Libraries', r'Share(x) == /\ x \in All'),
                               (r'approved /\ ~paired', '~paired'),
-                              (r'/\ p[1] = epoch /\ p[2] \in rights' + '\n', '\n')]:
+                              (r'/\ p[1] = epoch[p[2]] /\ p[2] \in rights' + '\n', '\n')]:
             forge.reject(t, cmd, 'Connect.tla', before, after, 'Invariant Safe is violated', 12)
+        forge.reject(t, cmd, 'Connect.tla', r"live' = {p \in live : p[2] # x}",
+                     "live' = {}", 'Action property Independent is violated', 13)
     forge.require(snapshot() == sources and forge.check_tools() == tools, 'Inputs changed')
     if archive:
         forge.require(archive_hash == forge.digest(archive.read_bytes()), 'Source archive changed')

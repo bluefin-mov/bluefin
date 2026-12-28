@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Link a headless library to a passkey using its private local control socket."""
+"""Pair a new device and optionally share one library from this headless host."""
 import argparse
 import json
 import os
@@ -36,36 +36,42 @@ def link(call):
     before = call("status")
     if before.get("issuing") or before.get("pendingPhase"):
         raise ValueError("Finish the existing Connect invitation first.")
-    if any(row["owner"] for row in call("accountLinks")["profiles"]):
-        raise ValueError("The account is already linked.")
+    libraries = call("listLibraries")["libraries"]
+    if not libraries:
+        raise ValueError("No shareable libraries. Check the media account and folder permissions.")
     invitation = call("issue", lifetimeSeconds=300)
     if not invitation.get("code"):
         raise ValueError("No invitation available. Check Connect on the server.")
-    print("Unlock Bluefin with your passkey on a phone or computer.")
+    print("Open Bluefin on the device you want to connect.")
     print("Open Connect, enter this private invitation and choose Connect.")
     print(invitation["code"], flush=True)
-    print("Open the shared library, then open Connect settings to verify your passkey.")
-    print("Only continue if you just paired your own browser.")
+    print("Pairing alone shares nothing. Remote access requires separate approval.")
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         added = endpoints(call("status")) - endpoints(before)
         if len(added) > 1:
-            raise ValueError("More than one device linked. No account assigned.")
+            raise ValueError("More than one device linked. No library shared.")
         if added:
-            profiles = [p for p in call("accountLinks")["profiles"] if tuple(p["endpoint"]) in added]
-            if len(profiles) == 1:
-                profile = profiles[0]
-                if profile["owner"]:
-                    return
-                label = profile["account"]
-                answer = input(f"Share your watch history and preferences with the new browser ({label})? Type LINK to confirm. ")
-                if answer != "LINK":
-                    raise ValueError("Account unchanged. Remove the device in Connect to withdraw library access.")
-                if call("linkAccount", account=label).get("linked"):
-                    return
-                raise ValueError("The account link was not confirmed.")
+            peer, = added
+            print("Check the newly linked device before continuing.")
+            for number, folder in enumerate(libraries, 1):
+                print(number, json.dumps(folder["name"], ensure_ascii=True), folder["collectionType"])
+            choice = input("Choose one library number or press Return to leave the device connected only. ").strip()
+            if not choice:
+                return False
+            if choice not in {str(i) for i in range(1, len(libraries) + 1)}:
+                raise ValueError("Invalid choice. No library shared.")
+            folder = libraries[int(choice) - 1]
+            folder_id = str(uuid.UUID(folder["folderId"]))
+            label = json.dumps(folder["name"], ensure_ascii=True)
+            if input(f"Share {label} with this device? Type SHARE to confirm. ") != "SHARE":
+                return False
+            if endpoints(call("status")) - endpoints(before) != {peer}:
+                raise ValueError("The linked device changed. No library shared.")
+            call("grantLibrary", endpoint=list(peer), folderId=folder_id)
+            return True
         time.sleep(2)
-    raise ValueError("Verification timed out. No account assigned. Check linked devices in Connect.")
+    raise ValueError("Pairing timed out. No library shared.")
 
 
 def review(call):
@@ -111,11 +117,10 @@ def main():
         review(call)
     elif args.check:
         call("status")
-        call("accountLinks")
-        print("Account linking is available.")
+        count = len(call("listLibraries")["libraries"])
+        print(f"{count} libraries available for sharing.")
     else:
-        link(call)
-        print("Account linked. Reopen your library in Bluefin.")
+        print("Library approval saved." if link(call) else "Device paired. No library shared.")
 
 
 if __name__ == "__main__":

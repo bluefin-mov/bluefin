@@ -269,7 +269,7 @@ fn details(template: &str, path: &str, body: &[u8]) -> Result<Value, ApiError> {
     }
     if template.contains("/DeviceAccess/") {
         return Ok(
-            json!({"registration":identifier("registrationId"),"recipient":identifier("recipientFingerprint")}),
+            json!({"registration":identifier("registrationId"),"folder":identifier("folderId"),"recipient":identifier("recipientFingerprint")}),
         );
     }
     Ok(Value::Null)
@@ -329,13 +329,23 @@ pub(crate) async fn enforce(
     if user.is_nil() || auth.is_api_key {
         return Err(denied());
     }
-    let bytes = to_bytes(body, limit)
+    let mut bytes = to_bytes(body, limit)
         .await
         .map_err(|_| ApiError::BadRequest("Invalid approval request.".into()))?;
     let mut summary = match removals {
         Some(targets) => json!({"devices":targets}),
         None => details(&template, parts.uri.path(), &bytes)?,
     };
+    if template == "/Bluefin/Accounts/Mesh/DeviceAccess/Approve" {
+        let (folder, approved_body) = state
+            .mesh_accounts()
+            .ok_or_else(unavailable)?
+            .review_folder(user, &bytes)
+            .await?;
+        summary["folder"] = folder;
+        bytes = approved_body.into();
+        parts.headers.remove(header::CONTENT_LENGTH);
+    }
     if devices {
         use super::Command;
         use bluefin_mesh_connect::mesh_protocols::Command as Protocol;

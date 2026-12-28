@@ -94,10 +94,6 @@ struct Policy {
     #[serde(deserialize_with = "read_quota")]
     quota: u64,
 }
-pub(super) fn owner_pin() -> Result<Option<String>, ApiError> {
-    if std::env::var_os("BLUEFIN_MANAGED_STORAGE").is_none() { return Ok(None); }
-    Policy::load().map(|(p,_)| Some(p.verifier))
-}
 
 fn viewer_space(user: Uuid) -> String {
     hex(&Sha256::new().chain_update(b"bluefin/storage/viewer/1").chain_update(user.as_bytes()).finalize())
@@ -419,7 +415,10 @@ impl Service {
             let auth = self.authorization(state, peer, &r.session, origin).await?;
             let read_only = self.library_read_only(&r.session).await?;
             let row=sqlx::query("SELECT s.UserId, json_extract(h.value,'$.introducedBy') IS NULL AS direct,
-             EXISTS(SELECT 1 FROM BluefinPasskeyLibraries b WHERE b.SessionId=s.Id AND lower(hex(b.Verifier))=?2) AS bound
+             EXISTS(SELECT 1 FROM BluefinPasskeyLibraries b
+               JOIN BluefinSessionViewers v ON v.SessionId=b.SessionId AND v.VerifiedKey=b.Verifier
+               JOIN BluefinScopedViewers x ON x.SessionId=v.SessionId AND x.ViewerId=v.ViewerId
+               WHERE b.SessionId=s.Id AND lower(hex(b.Verifier))=?2) AS bound
              FROM BluefinMeshSessions s JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
              JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h
              ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
@@ -428,7 +427,12 @@ impl Service {
             if Uuid::parse_str(&row.get::<String, _>("UserId")).ok() != Some(policy.account) {
                 return Err(failed());
             }
-            let owner = admin && row.get::<bool, _>("bound") && auth.viewer.is_none_or(|v| v.user == policy.account);
+            // This service has its own operator pin. A verified, directly
+            // bound storage administrator still uses a scoped media viewer.
+            let owner = admin
+                && row.get::<bool, _>("direct")
+                && row.get::<bool, _>("bound")
+                && auth.viewer.is_some_and(|v| v.library == policy.account && v.user != policy.account);
             let personal = if signed && let Some(v) = auth.viewer
                 && v.storage  {
                 let confirmed:bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM BluefinSessionViewers
@@ -506,8 +510,8 @@ impl Service {
                     .find(|d| d["direct"] == true && d["device"] == device && d["active"] == true)
                     .ok_or_else(failed)?;
                 let path = member_path(&root, &policy, entry)?;
-                let enrollment = entry["enrollment"].as_str().ok_or_else(failed)?;
-                self.enroll_viewer(policy.account, enrollment, enabled).await?;
+                // This action enrolls storage only. It cannot change the
+                // viewer, account membership or media scope.
                 if enabled {
                     if !path.exists() {
                         write_new(&path, b"1").map_err(storage)?

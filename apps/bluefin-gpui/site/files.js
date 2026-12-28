@@ -736,9 +736,9 @@ function linkedSettings(dialog,destination,sections,explainDestination) {
       if (owned.length) {
         for (const enabled of [false,true]) {
           if (owned.every(d=>['storage','compute','requests'].every(key=>(d.rules?.[key] ?? d.enabled)===enabled))) continue
-          const label=enabled?'Allow resources on my devices':'Make my devices read only'
+          const label=enabled?'Allow resources for the storage group':'Make the storage group read only'
           button(defaults,label,async()=>{
-            if (window.confirm(label+'? This affects '+owned.length+' enrolled devices on this library.'))
+            if (window.confirm(label+'? This affects '+owned.length+' devices in this group.'))
               await refresh({op:'ownedResources',enabled})
           })
         }
@@ -750,7 +750,7 @@ function linkedSettings(dialog,destination,sections,explainDestination) {
         const label = document.createElement('strong')
         label.textContent = identityLabel(host,d)
         card.append(label)
-        add(card,'p',(d.direct?(d.owned?'Your device':'Direct link'):'Linked through another device')+' · '+accessState(d))
+        add(card,'p',(d.direct?(d.owned?'Storage group member':'Direct link'):'Linked through another device')+' · '+accessState(d))
         const actions = document.createElement('div')
         if (d.registration && d.active) {
           const details = document.createElement('details')
@@ -838,8 +838,8 @@ function linkedSettings(dialog,destination,sections,explainDestination) {
           const prompt = (allServices?'Disable':'Enable')+' storage, requests, recording and conversion for '+name+'? This resets individual service choices.'
           if (window.confirm(prompt)) await refresh({op:'resources',enabled:!allServices,device:d.device})
         })
-        if (d.active) button(actions,d.owned?'Remove from my devices':'Mark as my device',async()=>{
-          if (window.confirm((d.owned?'Remove the owner link for ':'Link this authenticated device to your owner profile only if you recognize it. ')+name+'? This keeps the existing storage permissions.'))
+        if (d.active) button(actions,d.owned?'Remove from storage group':'Add to storage group',async()=>{
+          if (window.confirm((d.owned?'Remove the storage group membership for ':'Add this device to your storage group only if you recognize it. ')+name+'? This leaves account membership, library access and existing storage permissions unchanged.'))
             await refresh({op:'enroll',device:d.device,enabled:!d.owned})
         })
       }

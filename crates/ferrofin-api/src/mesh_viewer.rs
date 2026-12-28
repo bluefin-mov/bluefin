@@ -5,6 +5,102 @@ use crate::handlers::bluefin_mesh_accounts::viewer::Viewer;
 use uuid::Uuid;
 
 impl Viewer {
+    // Catalog queries use the narrowed account policy. Check explicit item
+    // references before dispatch as well, including images, playback reports
+    // and signed playback requests which use different router handlers.
+    fn references(uri: &Uri, body: &[u8]) -> Result<Vec<Uuid>, ApiError> {
+        let path = uri.path().to_ascii_lowercase();
+        let parts: Vec<_> = path[1..].split('/').collect();
+        let item = match parts.as_slice() {
+            ["livetv", ..] | ["videos", "activeencodings"] | ["playlists", ..] => {
+                return Err(denied());
+            }
+            [
+                "users",
+                _,
+                "items" | "playeditems" | "favoriteitems",
+                id,
+                ..,
+            ]
+            | [
+                "items" | "shows" | "videos" | "audio" | "useritems" | "userplayeditems"
+                | "userfavoriteitems",
+                id,
+                ..,
+            ] => Uuid::parse_str(id).ok(),
+            _ => None,
+        };
+        let mut ids: Vec<_> = item.into_iter().collect();
+        let mut add = |key: &str, value: &str| -> Result<(), ApiError> {
+            let key = key.to_ascii_lowercase();
+            if !matches!(
+                key.as_str(),
+                "parentid"
+                    | "itemid"
+                    | "ids"
+                    | "seriesid"
+                    | "seasonid"
+                    | "startitemid"
+                    | "adjacentto"
+                    | "mediasourceid"
+            ) {
+                return Ok(());
+            }
+            for part in value.split(',') {
+                let id = Uuid::parse_str(part).map_err(|_| denied())?;
+                if id.is_nil() || (key == "mediasourceid" && item.is_some_and(|v| v != id)) {
+                    return Err(denied());
+                }
+                if !ids.contains(&id) {
+                    if ids.len() >= 32 {
+                        return Err(denied());
+                    }
+                    ids.push(id);
+                }
+            }
+            Ok(())
+        };
+        for (key, value) in url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()) {
+            add(&key, &value)?;
+        }
+        if !body.is_empty()
+            && (path.ends_with("/playbackinfo") || path.starts_with("/sessions/playing"))
+        {
+            let value: Value = serde_json::from_slice(body).map_err(|_| malformed())?;
+            for (key, value) in value.as_object().ok_or_else(malformed)? {
+                if !value.is_null()
+                    && (key.eq_ignore_ascii_case("itemId")
+                        || key.eq_ignore_ascii_case("mediaSourceId"))
+                {
+                    add(key, value.as_str().ok_or_else(denied)?)?;
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    pub(super) async fn check_items(
+        self,
+        state: &AppState,
+        uri: &Uri,
+        body: &[u8],
+    ) -> Result<(), ApiError> {
+        let ids = Self::references(uri, body)?;
+        if !ids.is_empty() {
+            let viewer = state
+                .users
+                .get_user_by_id(self.user)
+                .await?
+                .ok_or_else(denied)?;
+            for id in ids {
+                crate::handlers::items::require_visible_item(state, id, Some(&viewer))
+                    .await
+                    .map_err(|_| denied())?;
+            }
+        }
+        Ok(())
+    }
+
     fn resolve(self, id: &str) -> Result<String, ApiError> {
         let parsed = Uuid::parse_str(id).map_err(|_| denied())?;
         if parsed != self.library && parsed != self.user {
@@ -113,6 +209,38 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mesh_viewer_checks_explicit_references_even_for_signed_playback() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let stream = |source| {
+            format!("/Videos/{first}/stream?Static=true&MediaSourceId={source}")
+                .parse::<Uri>()
+                .unwrap()
+        };
+        assert_eq!(
+            Viewer::references(&stream(first), &[]).unwrap(),
+            vec![first]
+        );
+        assert!(Viewer::references(&stream(second), &[]).is_err());
+        assert!(Viewer::references(&"/LiveTv/Channels".parse().unwrap(), &[]).is_err());
+        let playback = format!("/Items/{first}/PlaybackInfo").parse().unwrap();
+        assert!(
+            Viewer::references(
+                &playback,
+                json!({"MediaSourceId":second}).to_string().as_bytes()
+            )
+            .is_err()
+        );
+        let catalog = format!("/Items?ParentId={first}&Ids={second}")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            Viewer::references(&catalog, &[]).unwrap(),
+            vec![first, second]
+        );
+    }
+
     #[test]
     fn personal_routes_never_select_another_user_or_grant_library_management() {
         let mut v = Viewer {

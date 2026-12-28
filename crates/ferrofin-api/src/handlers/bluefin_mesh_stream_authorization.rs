@@ -40,10 +40,11 @@ impl Service {
                   AND (shared.SessionId IS NOT NULL)=?12
                   AND authority.LiveEpoch=?4 AND s.UserId=?5 AND s.DeviceId=?11
                   AND EXISTS (SELECT 1 FROM path WHERE parent IS NULL)
-                  AND ((?6 IS NULL AND (shared.SessionId IS NULL OR
-                         (v.ViewerId=s.UserId AND v.CanRequest=0)))
+                  AND ((?6 IS NULL AND shared.SessionId IS NULL)
                     OR (?6 IS NOT NULL AND shared.SessionId IS NOT NULL
-                        AND v.ViewerId=?6 AND v.CanRequest=?7 AND v.CanStore=?8))
+                        AND v.ViewerId=?6 AND v.CanRequest=?7 AND v.CanStore=?8
+                        AND EXISTS (SELECT 1 FROM BluefinScopedViewers x
+                          WHERE x.SessionId=s.Id AND x.ViewerId=?6)))
                   AND EXISTS (SELECT 1 FROM Permissions p
                     WHERE p.UserId=owner.Id AND p.Kind=?9 AND p.Value!=0)
                   AND NOT EXISTS (SELECT 1 FROM Permissions p

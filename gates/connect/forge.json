@@ -1,0 +1,18 @@
+{
+  "schema": "omnidia-forge-local-ci/v1",
+  "name": "bluefin-connect",
+  "workdir": ".",
+  "steps": [
+    {"id":"revision","argv":["git","rev-parse","HEAD","HEAD^{tree}"]},
+    {"id":"clean","argv":["git","diff","--quiet","HEAD","--"]},
+    {"id":"producer","argv":["forge","version"]},
+    {"id":"toolchain","argv":["rustc","-vV"]},
+    {"id":"connect-proof","argv":["bash","-ec","python3 -B gates/connect/verify.py --out \"${BLUEFIN_RECEIPTS:?}/connect.json\""],"timeout_seconds":900},
+    {"id":"migration","env":{"CARGO_TARGET_DIR":"target/db-checks","CARGO_PROFILE_TEST_DEBUG":"0"},"argv":["cargo","test","--locked","-p","ferrofin-db","--test","migration_immutability","--test","migration_versions","--test","bluefin_library_folders"],"timeout_seconds":1200},
+    {"id":"scoped-library","env":{"TMPDIR":"/tmp","CARGO_TARGET_DIR":"target/bluefin-ci","CARGO_PROFILE_TEST_DEBUG":"0"},"argv":["cargo","test","--locked","-p","ferrofin-api","--lib","--","mesh_device_access","mesh_shared_viewer","media_stream_auth","mesh_viewer","bluefin_device_links::local::tests","managed_storage::tests","--test-threads=3"],"timeout_seconds":3600},
+    {"id":"connect","env":{"CARGO_TARGET_DIR":"target/ci-connect","CARGO_PROFILE_TEST_DEBUG":"0"},"argv":["cargo","test","--locked","-p","mesh-connect","--features","native-account,mesh-protocols,update-host","--lib","--test","update_host","--","--test-threads=1"],"timeout_seconds":2400},
+    {"id":"headless","argv":["python3","-B","scripts/test_bluefin_link_account.py"]},
+    {"id":"browser","argv":["node","--test","crates/ferrofin-api/tests/bluefin_native_review.test.mjs","crates/ferrofin-api/tests/bluefin_device_approval_page.test.mjs"]},
+    {"id":"clean-after","argv":["git","diff","--quiet","HEAD","--"]}
+  ]
+}

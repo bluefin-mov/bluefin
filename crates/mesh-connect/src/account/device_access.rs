@@ -77,23 +77,17 @@ pub(super) fn call(v: &Value, operation: &str) -> Result<Value> {
         "meshDeviceAccessApprove" | "meshDeviceAccessPreview"
     ) {
         let config = mesh_connection::Config::from_request(v)?;
-        let (path, body) = if matches!(
-            operation,
-            "meshDeviceAccessApprove" | "meshDeviceAccessWithdraw"
-        ) {
+        let (path, body) = if operation == "meshDeviceAccessApprove" {
             id(v, "requestId")?;
             id(v, "registrationId")?;
             id(v, "recipientFingerprint")?;
-            (
-                if operation == "meshDeviceAccessWithdraw" {
-                    "/Bluefin/Accounts/Mesh/DeviceAccess/Withdraw"
-                } else {
-                    "/Bluefin/Accounts/Mesh/DeviceAccess/Approve"
-                },
-                json!({
+            let mut body = json!({
                 "requestId":v["requestId"],"registrationId":v["registrationId"],
-                "recipientFingerprint":v["recipientFingerprint"]}),
-            )
+                "recipientFingerprint":v["recipientFingerprint"]});
+            if let Some(folder) = v.get("folderId") {
+                body["folderId"] = folder.clone();
+            }
+            ("/Bluefin/Accounts/Mesh/DeviceAccess/Approve", body)
         } else {
             let code = crate::library_link::normalize_short_code(text(v, "shortCode")?)
                 .map_err(|_| invalid())?;

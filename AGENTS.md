@@ -10,6 +10,15 @@ Use the request to fill in what matters for this task. A short request is enough
 
 Carry the task through implementation and verification. Diagnose failures, correct the cause, and rerun the affected checks. Continue independent work when a dependency is unavailable. Ask only when a missing decision or authorization changes what can be delivered. Report results and remaining gaps with the tested build and environment.
 
+## Forge
+
+Use the latest published main revision of [Omnidia Forge](https://github.com/omnidia-dev/omnidia-forge)
+for Bluefin CI, GitHub integration and provenance. Verify its native executable
+against the repository checksum. Review a new binary before changing a proof
+pin. Use the single Forge executable for provider sign-in and CI. Keep state,
+login material and full signed evidence outside the public checkout.
+See the [Connect workflow](gates/connect/README.md).
+
 ## Verification by scope
 
 | Change | Evidence |

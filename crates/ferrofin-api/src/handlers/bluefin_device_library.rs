@@ -5,6 +5,7 @@ use bluefin_mesh_connect::native::library_link::LibraryLinkHost;
 use uuid::Uuid;
 
 pub(super) struct LibraryConsent {
+    folder_id: Uuid,
     account: Uuid,
     route: LibraryRoute,
 }
@@ -19,6 +20,8 @@ struct SupersededApproval {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct LibraryHandoff {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_id: Option<Uuid>,
     operation: [u8; 16],
     account: Uuid,
     route: LibraryRoute,
@@ -54,6 +57,7 @@ impl LibraryHandoff {
         automatic: bool,
     ) -> Self {
         Self {
+            folder_id: None,
             operation: new_request(),
             account,
             route,
@@ -206,6 +210,7 @@ impl Service {
         let mut next = owner.library_handoffs.clone();
         if let Some(saved) = next.iter().find(|item| item.operation == operation) {
             if saved.removed
+                || saved.folder_id != Some(consent.folder_id)
                 || saved.account != consent.account
                 || saved.route.route_id != consent.route.route_id
             {
@@ -214,6 +219,7 @@ impl Service {
         } else {
             next.retain(|item| !item.removed || !item.withdrawn || !item.superseded.is_empty());
             next.push(LibraryHandoff {
+                folder_id: Some(consent.folder_id),
                 operation,
                 account: consent.account,
                 route: consent.route.clone(),
@@ -428,13 +434,28 @@ impl Service {
     }
     // Never accept an account or route supplied by a connecting device.
     // The same-UID control socket owns this choice, scoped to the selected
-    // non-administrator account. Turning it off stops new and pending grants.
+    // non-administrator account.
+    pub(super) async fn library_choices(
+        &self,
+        state: &AppState,
+        account: Option<Uuid>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let account = account.ok_or_else(unavailable)?;
+        self.shareable_route(state, account).await?;
+        state
+            .mesh_accounts()
+            .ok_or_else(unavailable)?
+            .local_folder_choices(account)
+            .await
+    }
+
     pub(super) async fn set_library_sharing(
         &self,
         state: &AppState,
         selected: Option<Uuid>,
         enabled: bool,
         endpoint: Option<[u8; 32]>,
+        folder: Option<Uuid>,
     ) -> Result<Snapshot, ApiError> {
         let mut owner = self.owner.lock().await;
         let mut next = owner.library_handoffs.clone();
@@ -450,11 +471,24 @@ impl Service {
                     .copied()
                     .find(|p| p.endpoint_id == id)
                     .ok_or_else(unavailable)?;
-                if !next
+                let folder = state
+                    .mesh_accounts()
+                    .ok_or_else(unavailable)?
+                    .local_folder_selection(account, folder)
+                    .await?;
+                if let Some(prior) = next
                     .iter()
-                    .any(|h| !h.removed && h.account == account && h.peer == Some(peer))
+                    .find(|h| !h.removed && h.account == account && h.peer == Some(peer))
                 {
-                    next.push(LibraryHandoff::linked(account, route, peer, None, false));
+                    if prior.folder_id != Some(folder) {
+                        return Err(ApiError::Conflict(
+                            "Withdraw the previous library before changing it.".into(),
+                        ));
+                    }
+                } else {
+                    let mut grant = LibraryHandoff::linked(account, route, peer, None, false);
+                    grant.folder_id = Some(folder);
+                    next.push(grant);
                 }
             } else {
                 return Err(ApiError::Forbidden("Choose one linked device to share this library.".into()));
@@ -616,7 +650,7 @@ impl Service {
         // Proximity, a peer introduction and an old global setting cannot
         // create a permission. Retire legacy implicit shares at the owner.
         for h in &mut next {
-            if h.automatic && !h.removed {
+            if (h.automatic || (h.folder_id.is_none() && !h.approved)) && !h.removed {
                 h.removed = true;
                 changed = true;
             }
@@ -641,11 +675,7 @@ impl Service {
                 changed = true;
                 continue;
             }
-            let eligible = if handoff.automatic {
-                self.shareable_route(state, handoff.account).await
-            } else {
-                accounts.local_library_route(state, handoff.account).await
-            };
+            let eligible = self.shareable_route(state, handoff.account).await;
             match eligible {
                 Ok(route) if route.route_id == handoff.route.route_id => (),
                 Ok(_) | Err(ApiError::Unauthorized(_) | ApiError::Forbidden(_)) => {
@@ -818,7 +848,13 @@ impl Service {
                 continue;
             };
             match accounts
-                .approve_local_library_handoff(state, saved.account, notice, request)
+                .approve_local_library_handoff(
+                    state,
+                    saved.account,
+                    notice,
+                    request,
+                    saved.folder_id,
+                )
                 .await
             {
                 Ok(()) => {
@@ -850,6 +886,11 @@ pub(super) async fn operate_with_library(
     account: Uuid,
     command: Command,
 ) -> Result<Snapshot, ApiError> {
+    let folder_id = state
+        .mesh_accounts()
+        .ok_or_else(unavailable)?
+        .local_folder_selection(account, None)
+        .await?;
     let route = state
         .mesh_accounts()
         .ok_or_else(unavailable)?
@@ -874,7 +915,15 @@ pub(super) async fn operate_with_library(
             }
         }
         service
-            .execute_scoped(&mut owner, command, Some(LibraryConsent { account, route }))
+            .execute_scoped(
+                &mut owner,
+                command,
+                Some(LibraryConsent {
+                    account,
+                    route,
+                    folder_id,
+                }),
+            )
             .await?;
         service.publish(&owner)
     })

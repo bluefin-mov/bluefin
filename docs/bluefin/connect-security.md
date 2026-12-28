@@ -26,6 +26,14 @@ checklist below remains open wherever the evidence is narrower.
   consumed DeviceAccess registration as a share. Give guests distinct viewer
   state, deny administrative, download and unlisted routes, cap child lifetime
   and recheck the live parent on use. Keep account sign-in separate.
+- [x] Bind NAS handoffs to a single ordinary movie, TV or music collection in
+  migration 0073. Pin the selection before the local journal or native review
+  commits. Recheck the sponsor and viewer at admission and during streaming.
+  Keep storage membership and viewer recognition separate from ownership.
+- [x] Require a fresh native host decision for the HTTP trust changes listed
+  in [the operator guide](post-quantum-trust.md). Bind that decision to the
+  authenticated requester, session and action. Verify signed update inventories
+  and staged transfers separately from OS installation.
 - [x] Add 21 sealed operation types in seven services. Check exact account,
   installation, resource, operation, generation and lifetime in the common
   Rust predicate. Compile-fail tests reject substitution. Exercise three
@@ -153,10 +161,14 @@ checklist below remains open wherever the evidence is narrower.
 screens use version 5. Earlier peers cannot use those channels. Re-pairing
 does not authorize media. Reissue any previous automatic share explicitly.
 The server retires automatic handoffs and global resource defaults. Valid
-explicit shares remain subject to live parent checks and expiry. A NAS
-library selection currently represents a configured non-administrator
-library account. If that account can see several folders, selecting it
-does not isolate a single movie, music or TV folder.
+explicit shares remain subject to live parent checks and expiry. A NAS grant
+now records one collection. See [the folder selection procedure](standalone-device-links.md#first-sign-in-for-a-headless-library).
+An existing grant survives migration only when the sponsor has one explicitly
+enabled eligible folder and any assigned viewer has a matching restricted
+policy. Reapprove broad, ambiguous or owner-linked shares. A single collection
+in an unrestricted catalog is insufficient proof of past consent. The local
+journal supports one active selection per sponsor and peer. Multi-library
+selection on all client surfaces remains open.
 
 Back up the identity records and wrapping keys before the upgrade. Keep the
 copies separate, private and recoverable. Test restore before discarding any
@@ -197,10 +209,16 @@ against an independently trusted checkpoint before enabling restored access.
   exercises the new identity, session, grant, media and transport checks.
   Use the same locked crate with `browser,mesh-protocols` and the
   `wasm32-unknown-unknown` target to check browser compilation.
-- `gates/connect/verify.py` checks the real grant predicate with six reachability
-  conditions and the TLA+ model with 2,984 distinct states. Seven deliberately
-  incorrect variants were rejected. The model has two library resources and
-  two withdrawal epochs. It abstracts cryptography and local consent. It does
+- [Forge CI](../../gates/connect/README.md) verifies the source revision,
+  migration, scoped NAS behavior, typed authority and native release tests.
+  Keep the signed local evidence private. A GitHub status can point to its
+  statement digest.
+- `gates/connect/verify.py` checks the Rust grant and trust predicates with
+  six and five reachability conditions respectively. The TLA+ model explored
+  7,056 distinct states. Fourteen deliberately incorrect variants were rejected.
+  The model has two libraries with independent withdrawal epochs. It checks
+  that delayed delivery cannot restore withdrawn access and withdrawing one
+  library preserves other live streams. It abstracts cryptography and local consent. It does
   not model the operating system, an actual distributed ledger or the full UI.
   The existing screen, playback and Remote verification suites ran separately.
 - On the development x86-64 host, the optimized `gates/connect/bench.rs` run
@@ -209,7 +227,7 @@ against an independently trusted checkpoint before enabling restored access.
   A separate local protected video fixture delivered 600 synthetic 720p frames
   and 60 reverse inputs in about 10 seconds (59.97 frames/s). These measurements
   cannot predict physical devices, real capture or relayed networks.
-- The Linux host ran 210 Connect unit tests, 169 selected NAS/API tests,
+- The earlier Linux baseline ran 210 Connect unit tests, 169 selected NAS/API tests,
   513 GPUI tests, 180 universal desktop tests, four endpoint tests and six
   migration checks successfully. The Android test runner passed 57 tests for
   handoff, music and link coordination. The Android ARM64 Rust/JNI adapter

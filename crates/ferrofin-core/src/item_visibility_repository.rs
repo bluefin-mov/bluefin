@@ -7,6 +7,30 @@ use uuid::Uuid;
 
 use crate::{db_error::db_err, item_type_lookup::stored_type_name};
 
+/// Shared viewers require positive membership in their selected collection,
+/// even for lookups by item id that skip normal browse filtering.
+pub(crate) async fn viewer_folder(
+    db: &Database,
+    user_id: &str,
+) -> Result<Option<Uuid>, ServiceError> {
+    let ids: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT DISTINCT a.FolderId FROM BluefinSessionViewers v
+         JOIN BluefinDeviceAccess a ON a.SessionId=v.SessionId
+         WHERE v.ViewerId=? AND v.ViewerId!=a.UserId LIMIT 2",
+    )
+    .bind(user_id)
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)?;
+    match ids.as_slice() {
+        [] => Ok(None),
+        [Some(id)] => Uuid::parse_str(id)
+            .map(Some)
+            .map_err(ServiceError::backend_source),
+        _ => Err(ServiceError::backend("ambiguous library scope")),
+    }
+}
+
 /// The user's `Permissions` rows, from the cross-request policy cache ([`Database::user_policy`]).
 pub(crate) async fn permissions(
     db: &Database,
