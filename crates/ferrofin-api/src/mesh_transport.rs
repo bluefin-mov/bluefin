@@ -75,6 +75,18 @@ fn transport(_: bluefin_mesh_connect::Error) -> ApiError {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields, tag = "type")]
+enum LanRequest {
+    #[serde(rename = "lan_path_v1")]
+    Offer {
+        session_id: String,
+        binding: [u8; 32],
+        source: String,
+        offer: String,
+    },
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlEnvelope {
     version: u16,
@@ -156,6 +168,7 @@ pub async fn run(
     let mut jobs = JoinSet::new();
     let mut returns = JoinSet::new();
     if let Some(owner) = state.mesh_accounts().cloned() {
+        owner.observe_listener(&endpoint);
         returns.spawn(owner.library_return_loop(state.clone(), stop.clone()));
     }
     let mut joined = 0;
@@ -221,7 +234,29 @@ async fn serve_connection(
             .get("body")
             .and_then(|v| v.get("type"))
             .and_then(Value::as_str);
-        if kind == Some("managed_storage") {
+        if kind == Some("lan_path_v1") {
+            let request: bluefin_mesh_connect::protocol::Envelope<LanRequest> =
+                serde_json::from_value(request).map_err(|_| malformed())?;
+            request.require_version().map_err(|_| denied())?;
+            let LanRequest::Offer { session_id, binding, source, offer } = request.body;
+            if binding != connection.binding() || source != connection.remote_endpoint() {
+                return Err(denied());
+            }
+            let admitted = service.authorization(&state, &peer, &session_id, &origin).await?;
+            // The signaling stream owns the LAN socket for its entire lifetime.
+            // Each application request still undergoes ordinary grant checks.
+            let path = connection.serve_browser_path(&source, &offer);
+            tokio::pin!(path);
+            loop {
+                tokio::select! {
+                    result = &mut path => return result.map_err(transport),
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {
+                        require_network(&state)?;
+                        service.authorize_stream_part(&peer, &session_id, &admitted).await?;
+                    }
+                }
+            }
+        } else if kind == Some("managed_storage") {
             use crate::handlers::bluefin_mesh_accounts::managed_storage;
             let request: bluefin_mesh_connect::protocol::Envelope<managed_storage::Command> =
                 serde_json::from_value(request).map_err(|_| malformed())?;
@@ -790,6 +825,9 @@ async fn forward(
         .any(|(_, value)| value.contains(authorization.token.expose()))
     {
         return Err(denied());
+    }
+    if advertise {
+        headers.push(("x-bluefin-lan-path".into(), "1".into()));
     }
     if advertise && pin.is_some() {
         headers.push((PLAYBACK_HEADER.into(), "1".into()));

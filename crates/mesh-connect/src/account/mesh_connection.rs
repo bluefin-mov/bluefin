@@ -154,7 +154,10 @@ async fn exchange_once(
         identity,
         relay_policy,
         server,
-        "onboarding",
+        match message["body"]["type"].as_str() {
+            Some("device_access_register" | "device_access_resolve") => pool::LIBRARY_ENROLLMENT,
+            _ => "onboarding",
+        },
         generation,
         false,
     )

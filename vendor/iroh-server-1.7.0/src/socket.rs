@@ -1,3 +1,4 @@
+// Modified for Bluefin authenticated custom path updates. See BLUEFIN-UPDATE.txt.
 //! Implements a socket that can change its communication path while in use, actively searching for the best way to communicate.
 //! Modified for Bluefin's server-only fixed-path policy; see BLUEFIN-SERVER-PATCH.txt.
 //!
@@ -1338,6 +1339,15 @@ impl EndpointInner {
         match reply {
             Ok(()) => Ok(Ok(self.mapped_addrs.endpoint_addrs.get(&remote_id))),
             Err(err) => Ok(Err(err)),
+        }
+    }
+
+    #[cfg(feature = "unstable-custom-transports")]
+    pub(crate) async fn custom_path_changed(
+        &self, id: EndpointId, addr: iroh_base::CustomAddr, available: bool,
+    ) {
+        if let Some(tx) = self.remote_actors.get(&id) {
+            let _ = tx.send(RemoteStateMessage::CustomPath(addr, available)).await;
         }
     }
 

@@ -1,3 +1,4 @@
+// Modified for Bluefin authenticated custom path updates. See BLUEFIN-UPDATE.txt.
 //! The [`Endpoint`] allows establishing connections to other iroh endpoints.
 //!
 //! The [`Endpoint`] is the main API interface to manage a local iroh endpoint.  It allows
@@ -1715,6 +1716,16 @@ impl Endpoint {
             return None;
         }
         self.inner.remote_info(endpoint_id).await
+    }
+
+    /// Signal availability of a private, out-of-band custom datagram route.
+    /// Only existing multipath connections can use it. No discovery or dial.
+    /// Noq still validates the path before it can carry application traffic.
+    #[cfg(feature = "unstable-custom-transports")]
+    pub async fn custom_path_changed(
+        &self, remote: EndpointId, addr: iroh_base::CustomAddr, available: bool,
+    ) {
+        self.inner.custom_path_changed(remote, addr, available).await;
     }
 
     // # Methods for less common state updates.

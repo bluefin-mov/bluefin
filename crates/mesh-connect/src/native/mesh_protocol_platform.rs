@@ -28,9 +28,8 @@ pub(super) async fn start_endpoint(
 ) -> Result<PqcEndpoint> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // Standalone protocols can remain available through a genuine direct
-        // route while a configured relay is recovering. Account invitations
-        // retain the stricter PqcEndpoint::server registration contract.
+        // A standalone peer can publish configured relay hints while
+        // registration and direct interface discovery are both pending.
         let endpoint = PqcEndpoint::bind_server(identity, bind, relays, service).await?;
         if let Err(error) = endpoint.ready_peer_address().await {
             endpoint.close().await;

@@ -15,6 +15,7 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
 
+pub(super) const LIBRARY_ENROLLMENT: &str = "library-enrollment";
 const MAX_DEVICES: usize = 4;
 const MAX_ACCOUNT_OWNERS: usize = 1024;
 const MAX_CHANNELS: usize = 12;
@@ -452,7 +453,7 @@ impl Lease {
                 entry
                     .channel
                     .as_ref()
-                    .is_some_and(|channel| !channel.is_closed() && !channel.retry_direct())
+                    .is_some_and(|channel| !channel.is_closed())
                     && entry.completed.elapsed() < IDLE_REUSE
             });
             if !self.owner.retired.load(Ordering::Acquire) && idle.len() < MAX_IDLE {
@@ -491,13 +492,14 @@ pub(crate) async fn acquire(
         return Err(Failure::Retired);
     }
     let peer = Peer::new(address, scope);
+    let mut saved = None;
     if reuse {
         let mut idle = owner.idle.lock().map_err(|_| Failure::Retired)?;
         idle.retain(|entry| {
             entry
                 .channel
                 .as_ref()
-                .is_some_and(|channel| !channel.is_closed() && !channel.retry_direct())
+                .is_some_and(|channel| !channel.is_closed())
                 && entry.completed.elapsed() < IDLE_REUSE
         });
         if let Some(index) = idle.iter().rposition(|entry| entry.peer == peer) {
@@ -505,12 +507,16 @@ pub(crate) async fn acquire(
             // wrapper rather than copying an authenticated stream.
             let entry = idle.swap_remove(index);
             drop(idle);
-            return Ok(Lease {
-                owner,
-                peer,
-                channel: Some(take_idle(entry)),
-                _permit: permit,
-            });
+            let channel = take_idle(entry);
+            if !channel.retry_direct() {
+                return Ok(Lease {
+                    owner,
+                    peer,
+                    channel: Some(channel),
+                    _permit: permit,
+                });
+            }
+            saved = Some(channel);
         }
     }
     let endpoint = owner.endpoint(identity).await?;
@@ -528,9 +534,20 @@ pub(crate) async fn acquire(
             if !owner.current() {
                 return Err(Failure::Retired);
             }
-            let mut channel = match super::super::library_link::network_for(&address) {
-                Some(network) => network.connect(&endpoint, &address).await?,
-                None => endpoint.connect_server(&address).await?,
+            let enrollment =
+                (peer.scope == LIBRARY_ENROLLMENT).then(|| endpoint.certificate_sha256());
+            let network = super::super::library_link::network_for(&address, enrollment);
+            if let Some(channel) = &mut saved {
+                channel
+                    .upgrade_library_path(&endpoint, &address, network.as_ref())
+                    .await?;
+            }
+            let mut channel = match saved.filter(|c| !c.is_closed()) {
+                Some(channel) => channel,
+                None => match network {
+                    Some(network) => network.connect(&endpoint, &address).await?,
+                    None => endpoint.connect_server(&address).await?,
+                },
             };
             if !owner.current() {
                 channel.abort();

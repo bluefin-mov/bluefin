@@ -388,7 +388,7 @@ impl Service {
         self.account_allowed(state, user).await?;
         crate::mesh_transport::require_network(state)?;
         bluefin_mesh_connect::library_link::LibraryRoute::new(
-            self.address.clone(),
+            self.current_address(),
             user.simple().to_string(),
             "Library".into(),
         )

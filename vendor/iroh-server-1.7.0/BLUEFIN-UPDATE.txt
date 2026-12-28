@@ -7,6 +7,8 @@ License MIT OR Apache-2.0
 
 Keep fixed paths for streams with address-specific grants and the bounded relay recovery signal. The other BLUEFIN files describe the prior ports. Retain the MIT and Apache license texts and the BSD notice.
 
+Bluefin also signals the arrival and departure of an authenticated custom transport to existing multipath client connections. The normal Noq path validation and selection still apply. Fixed-path grants are unchanged.
+
 The patch set was ported from Bluefin's modified iroh 1.4.2. Files differing from the published crate include this notice.
 
 - BLUEFIN-RELAY-RECOVERY.txt
@@ -15,6 +17,7 @@ The patch set was ported from Bluefin's modified iroh 1.4.2. Files differing fro
 - BLUEFIN-UPDATE.txt
 - LICENSE-APACHE
 - LICENSE-MIT
+- src/endpoint.rs
 - src/endpoint/quic.rs
 - src/socket.rs
 - src/socket/remote_map/remote_state.rs

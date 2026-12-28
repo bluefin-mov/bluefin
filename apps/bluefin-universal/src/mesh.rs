@@ -516,7 +516,15 @@ async fn exchange_once(
     server: &ServerAddress,
     message: &Value,
 ) -> mesh_connect::Result<Value> {
-    let mut connection = endpoint.connect_server(server).await?;
+    let network = match message["body"]["type"].as_str() {
+        Some("device_access_register" | "device_access_resolve") => library_links::network()
+            .filter(|n| n.knows(server) || n.offered_to(server, endpoint.certificate_sha256())),
+        _ => None,
+    };
+    let mut connection = match network {
+        Some(network) => network.connect(endpoint, server).await?,
+        None => endpoint.connect_server(server).await?,
+    };
     let result = async {
         connection.send(message).await?;
         connection.receive().await
@@ -1066,7 +1074,15 @@ fn validate_descriptor(value: &Descriptor) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum LanPath {
+    Unknown,
+    Running,
+    RetryAt(u64),
+}
+
 struct Connected {
+    lan: Cell<LanPath>,
     saved: Saved,
     descriptor: Descriptor,
     endpoint: PqcEndpoint,
@@ -1131,6 +1147,7 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
         owner
     });
     let connected = Rc::new(Connected {
+        lan: Cell::new(LanPath::Unknown),
         saved,
         descriptor,
         endpoint,
@@ -1325,14 +1342,24 @@ async fn acquire_connection(
     let now = now_ms().map_err(RequestFailure::Transport)?;
     loop {
         let saved = session.idle.borrow_mut().pop();
-        let Some(saved) = saved else {
+        let Some(mut saved) = saved else {
             break;
         };
-        if !saved.connection.is_closed()
-            && !saved.connection.retry_direct()
-            && now.saturating_sub(saved.completed) < 25_000
-        {
-            return Ok(saved.connection);
+        if !saved.connection.is_closed() && now.saturating_sub(saved.completed) < 25_000 {
+            if saved.connection.forwarded() || saved.connection.retry_direct() {
+                saved.connection
+                    .upgrade_library_path(
+                        &session.endpoint,
+                        &session.descriptor.server,
+                        library_links::network().as_ref(),
+                    )
+                    .await
+                    .map_err(RequestFailure::Transport)?;
+                ensure_transport(session)?;
+            }
+            if !saved.connection.is_closed() {
+                return Ok(saved.connection);
+            }
         }
     }
     let target = &session.descriptor.server;
@@ -1755,6 +1782,35 @@ fn wire_mode(headers: &mut Vec<(String, String)>) -> std::result::Result<Respons
     Ok(encoding)
 }
 
+// A normal reply from the current, pinned library advertises support.
+// Signaling has its own bounded channel. No application request is replayed
+// or held up waiting for ICE, and an old server receives no new messages.
+fn try_lan_path(session: &Connected) {
+    let Ok(now) = now_ms() else { return };
+    match session.lan.get() {
+        LanPath::Running => return,
+        LanPath::RetryAt(at) if now < at => return,
+        _ => {}
+    }
+    let handle = format!("{HANDLE_PREFIX}{}", session.descriptor.id);
+    let Ok(active) = connected(&handle) else { return };
+    if !std::ptr::eq(active.as_ref(), session) || ensure_transport(session).is_err() {
+        return;
+    }
+    session.lan.set(LanPath::Running);
+    wasm_bindgen_futures::spawn_local(async move {
+        let target = &active.descriptor;
+        if ensure_transport(&active).is_err() {return;}
+        let status = active.endpoint.run_browser_path(&target.server, &target.id).await;
+        if let Ok(now) = now_ms() {
+            // A previously open path can be retried promptly after a Wi-Fi
+            // change. Unreachable networks get a longer quiet period.
+            let delay = if status.is_ok() { 1500 } else { 60_000 };
+            active.lan.set(LanPath::RetryAt(now.saturating_add(delay)));
+        }
+    });
+}
+
 async fn open_request_once(
     session: &Connected,
     method: &str,
@@ -1825,7 +1881,12 @@ async fn open_request_once(
     if !media && method == "GET" {
         session.owner_playback.set(head.headers.iter().any(|(k,v)| k == PLAYBACK_HEADER && v == "1"));
     }
-    head.headers.retain(|(k,_)| k != PLAYBACK_HEADER);
+    if !media && method == "GET" && (200..300).contains(&head.status)
+        && head.headers.iter().any(|(k,v)| k == "x-bluefin-lan-path" && v == "1")
+    {
+        try_lan_path(session);
+    }
+    head.headers.retain(|(k,_)| k != PLAYBACK_HEADER && k != "x-bluefin-lan-path");
     Ok((connection, head.status, head.headers))
 }
 async fn open_request(
@@ -1962,6 +2023,9 @@ async fn recover_connection(
         return "blocked";
     }
     if changed {
+        if let LanPath::RetryAt(_) = session.lan.get() {
+            session.lan.set(LanPath::RetryAt(0));
+        }
         session.payload_rate.replace(Default::default());
         session.idle.borrow_mut().clear();
         session.endpoint.network_change().await;

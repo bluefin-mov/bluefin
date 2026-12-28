@@ -5,12 +5,12 @@ use super::super::{QuicIo, TlsConnector, TlsStream, handshake_error, tls};
 use super::*;
 use crate::library_link::{hex, valid_id};
 #[cfg(target_arch = "wasm32")]
-use n0_future::time::Instant;
+use n0_future::time::{Instant, sleep};
 use sha2::{Digest, Sha256};
 use std::task::Poll;
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(not(target_arch = "wasm32"))]
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 
 const OPEN: &str = "bluefin/library-forward/1/";
 const ACCOUNT: &str = "bluefin/connect/1";
@@ -24,28 +24,50 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Pipe for T {}
 #[cfg(target_arch = "wasm32")]
 impl<T: AsyncRead + AsyncWrite + Unpin> Pipe for T {}
 
+pub(in super::super) struct ForwardAuthorization {
+    host: Neighborhood,
+    peer: Peer,
+}
+impl ForwardAuthorization {
+    fn active(&self) -> bool {
+        self.host.0.upgrade().is_some_and(|s| {
+            s.lock()
+                .is_ok_and(|state| state.neighbors.member(self.peer))
+        })
+    }
+}
+
 pub(in super::super) enum Wire {
     // Private while the original socket moves into the inner TLS connector.
     Handshaking,
-    Direct(TlsStream<QuicIo>),
+    Direct(TlsStream<QuicIo>, Instant),
     Forwarded(
         Box<tokio_rustls::client::TlsStream<TlsStream<QuicIo>>>,
         Instant,
+        ForwardAuthorization,
     ),
 }
 impl Wire {
+    pub(in super::super) fn authorized(&self) -> bool {
+        !matches!(self, Self::Forwarded(_, _, lease) if !lease.active())
+    }
+
+    pub(in super::super) fn direct(io: TlsStream<QuicIo>) -> Self {
+        Self::Direct(io, Instant::now())
+    }
+
     pub(in super::super) fn io(&mut self) -> &mut dyn Pipe {
         match self {
             Self::Handshaking => unreachable!("unpublished channel"),
-            Self::Direct(io) => io,
-            Self::Forwarded(io, _) => io.as_mut(),
+            Self::Direct(io, _) => io,
+            Self::Forwarded(io, ..) => io.as_mut(),
         }
     }
     pub(in super::super) fn quic(&self) -> &QuicIo {
         match self {
             Self::Handshaking => unreachable!("unpublished channel"),
-            Self::Direct(io) => io.get_ref().0,
-            Self::Forwarded(io, _) => io.get_ref().0.get_ref().0,
+            Self::Direct(io, _) => io.get_ref().0,
+            Self::Forwarded(io, ..) => io.get_ref().0.get_ref().0,
         }
     }
 }
@@ -60,7 +82,10 @@ impl PqcConnection {
         if !binary {
             return match data {
                 Some(v) => self.send(&response_chunk(v)).await,
-                None => self.send(&serde_json::json!({"version":1,"body":{"type":"response_end"}})).await,
+                None => {
+                    self.send(&serde_json::json!({"version":1,"body":{"type":"response_end"}}))
+                        .await
+                }
             };
         }
         let mut frame = Vec::with_capacity(1 + data.map_or(0, <[u8]>::len));
@@ -70,7 +95,7 @@ impl PqcConnection {
     }
 
     pub async fn receive_response_part(&mut self, binary: bool) -> Result<Option<Vec<u8>>> {
-        use crate::protocol::{Envelope, ResponsePart, RESPONSE_CHUNK_BYTES};
+        use crate::protocol::{Envelope, RESPONSE_CHUNK_BYTES, ResponsePart};
         if !binary {
             return self.receive::<Envelope<ResponsePart>>().await?.into_chunk();
         }
@@ -116,9 +141,61 @@ impl PqcConnection {
     pub fn forwarded(&self) -> bool {
         matches!(self.stream, Wire::Forwarded(..))
     }
-    /// Only retire between requests. A healthy active stream keeps flowing.
+    /// Called only between requests. Iroh upgrades a live direct channel
+    /// in place, but switching to or from a forwarding peer needs a new one.
     pub fn retry_direct(&self) -> bool {
-        matches!(&self.stream, Wire::Forwarded(_,at) if at.elapsed() > Duration::from_secs(15))
+        match &self.stream {
+            Wire::Direct(_, _) if super::super::direct_selected(&self.outer) => false,
+            Wire::Forwarded(_, at, _) | Wire::Direct(_, at) => {
+                at.elapsed() >= Duration::from_secs(15)
+            }
+            Wire::Handshaking => false,
+        }
+    }
+
+    /// Reconsider an idle, fully consumed session. Keep its authenticated
+    /// transport until a better one is ready. No application bytes are replayed.
+    pub async fn upgrade_library_path(
+        &mut self,
+        client: &PqcEndpoint,
+        target: &ServerAddress,
+        network: Option<&LibraryNetwork>,
+    ) -> Result<()> {
+        #[cfg(target_arch = "wasm32")]
+        let upgraded = self.forwarded()
+            && iroh::EndpointId::from_bytes(&target.endpoint_id)
+                .is_ok_and(|id| client.lease.rtc().active(id));
+        #[cfg(not(target_arch = "wasm32"))]
+        let upgraded = false;
+        if target.service != ACCOUNT || (!upgraded && !self.retry_direct()) {
+            return Ok(());
+        }
+        client.relay_policy.permits(target)?;
+        let next = match &mut self.stream {
+            Wire::Forwarded(_, at, _) => {
+                *at = Instant::now();
+                match timeout(PREFERENCE_WINDOW, client.connect_server(target)).await {
+                    Ok(Ok(channel)) => Some(channel),
+                    Ok(Err(Error::Network | Error::Timeout | Error::Closed)) | Err(_) => None,
+                    Ok(Err(e)) => return Err(e),
+                }
+            }
+            Wire::Direct(_, at) => {
+                *at = Instant::now();
+                let Some(network) = network else {
+                    return Ok(());
+                };
+                network.direct_peer(client, target).await
+            }
+            Wire::Handshaking => unreachable!("unpublished channel"),
+        };
+        if let Some(channel) = next
+            && super::super::direct_selected(&channel.outer)
+            && (self.forwarded() || !super::super::direct_selected(&self.outer))
+        {
+            *self = channel;
+        }
+        Ok(())
     }
 }
 
@@ -153,10 +230,37 @@ const BUDGET: u8 = 64;
 #[derive(Default)]
 pub(super) struct Routing {
     seen: Vec<(String, Instant)>,
-    hints: Vec<(Peer, ServerAddress, Instant)>,
+    hints: Vec<RouteHint>,
 }
+
+const HINT_LIFETIME: Duration = Duration::from_secs(180);
+
+struct RouteHint {
+    peer: Peer,
+    address: ServerAddress,
+    observed: Instant,
+    direct: bool,
+    enrollment: [u8; 32],
+    offered: Vec<String>,
+}
+
+impl State {
+    pub(super) fn prune_hints(&mut self) {
+        self.forwarding.hints.retain(|hint| {
+            hint.observed.elapsed() < HINT_LIFETIME && self.neighbors.member(hint.peer)
+        });
+    }
+}
+
 impl Neighborhood {
-    pub(super) fn learn_route(&self, peer: Peer, address: ServerAddress) {
+    pub(super) fn learn_route(
+        &self,
+        peer: Peer,
+        address: ServerAddress,
+        direct: bool,
+        enrollment: [u8; 32],
+        offered: &[LibraryRoute],
+    ) {
         let Some(shared) = self.0.upgrade() else {
             return;
         };
@@ -166,17 +270,37 @@ impl Neighborhood {
             && address.server_certificate_sha256 == peer.certificate_sha256
             && address.service == SERVICE
         {
-            s.forwarding
-                .hints
-                .retain(|(p, _, at)| *p != peer && at.elapsed() < Duration::from_secs(180));
+            s.prune_hints();
+            s.forwarding.hints.retain(|hint| hint.peer != peer);
             if s.forwarding.hints.len() < MAX_PEERS {
-                s.forwarding.hints.push((peer, address, Instant::now()));
+                s.forwarding.hints.push(RouteHint {
+                    peer,
+                    address,
+                    observed: Instant::now(),
+                    direct,
+                    enrollment,
+                    offered: offered
+                        .iter()
+                        .map(|route| route.server_address.identity())
+                        .collect(),
+                });
             }
         }
     }
 }
-fn candidates(s: &State, exclude: [u8; 32], relays: &[String]) -> Vec<(Peer, ServerAddress)> {
-    s.neighbors
+struct Candidate {
+    peer: Peer,
+    address: ServerAddress,
+    direct: bool,
+}
+
+fn has_ip_hint(address: &ServerAddress) -> bool {
+    !cfg!(target_arch = "wasm32") && !address.direct_addresses.is_empty()
+}
+
+fn candidates(s: &State, exclude: [u8; 32], relays: &[String]) -> Vec<Candidate> {
+    let mut routes: Vec<_> = s
+        .neighbors
         .members()
         .into_iter()
         .filter(|p| p.endpoint_id != exclude && p.endpoint_id != s.own.endpoint_id)
@@ -188,21 +312,32 @@ fn candidates(s: &State, exclude: [u8; 32], relays: &[String]) -> Vec<(Peer, Ser
                 relay_urls: relays.to_vec(),
                 direct_addresses: vec![],
             };
-            if let Some((_, a, _)) = s
+            let mut direct = false;
+            if let Some(hint) = s
                 .forwarding
                 .hints
                 .iter()
-                .find(|(peer, _, at)| *peer == p && at.elapsed() < Duration::from_secs(180))
+                .find(|hint| hint.peer == p && hint.observed.elapsed() < HINT_LIFETIME)
             {
+                let a = &hint.address;
+                direct = hint.direct || has_ip_hint(a);
                 address.direct_addresses.clone_from(&a.direct_addresses);
                 if !a.relay_urls.is_empty() {
                     address.relay_urls.clone_from(&a.relay_urls);
                 }
             }
-            (!address.relay_urls.is_empty() || !address.direct_addresses.is_empty())
-                .then_some((p, address))
+            (!address.relay_urls.is_empty() || !address.direct_addresses.is_empty()).then_some(
+                Candidate {
+                    peer: p,
+                    address,
+                    direct,
+                },
+            )
         })
-        .collect()
+        .collect();
+    // Preserve contact order within each group, including verified neighbors.
+    routes.sort_by_key(|p| !p.direct);
+    routes
 }
 pub(super) enum Request {
     Original(String),
@@ -250,67 +385,153 @@ async fn exit(listener: &PqcEndpoint, target: &ServerAddress) -> Result<Leg> {
     let (send, recv) = outer.open_bi().await.map_err(|_| Error::Network)?;
     Ok(Leg::Exit(outer, tokio::io::join(recv, send)))
 }
-async fn onward(
-    listener: &PqcEndpoint,
-    route: Option<&ServerAddress>,
-    peers: &[(Peer, ServerAddress)],
-    nonce: &str,
-    goal: &str,
-    budget: u8,
-) -> Result<Leg> {
-    let mut direct = route.map(|r| Box::pin(exit(listener, r)));
-    let remaining = usize::from(budget - 1);
-    let count = remaining.min(peers.len());
-    let mut attempts = peers
-        .iter()
-        .take(count)
-        .enumerate()
-        .map(|(i, (peer, address))| {
-            // Split the entire remaining search budget between branches.
-            let allowance = remaining / count + usize::from(i < remaining % count);
-            Box::pin(async move {
-                #[cfg(target_arch = "wasm32")]
-                use n0_future::time::sleep;
-                #[cfg(not(target_arch = "wasm32"))]
-                use tokio::time::sleep;
-                sleep(Duration::from_millis(
-                    if route.is_some() { 350 } else { 0 } + 120 * i as u64,
-                ))
-                .await;
-                let mut next = listener.connect_server(address).await?;
-                next.send(&format!("{NEXT}{nonce}/{goal}/{allowance}"))
-                    .await?;
-                if !next.receive::<bool>().await? {
-                    return Err(Error::Network);
-                }
-                Ok::<_, Error>(Leg::Via(*peer, Box::new(next)))
-            })
-        })
+// Delay only the fallback dials. A relay is useful for traversal and as a
+// last resort, but winning the TLS handshake does not make it a direct path.
+const HEAD_START: Duration = Duration::from_millis(450);
+const PREFERENCE_WINDOW: Duration = Duration::from_millis(1200);
+
+async fn prefer_direct<T>(
+    target: Option<impl Future<Output = Result<T>>>,
+    peers: impl Iterator<Item = (bool, impl Future<Output = Result<T>>)>,
+    direct: impl Fn(&T) -> bool,
+    closed: impl Fn(&T) -> bool,
+) -> Result<T> {
+    let mut target = target.map(Box::pin);
+    let mut peers = peers
+        .map(|(hint, f)| (hint, Box::pin(f)))
         .collect::<Vec<_>>();
+    let mut deadline = std::pin::pin!(sleep(PREFERENCE_WINDOW));
+    let mut fallback = None;
+    let mut failure = Error::Network;
     std::future::poll_fn(|cx| {
-        if let Some(f) = &mut direct
-            && let Poll::Ready(out) = f.as_mut().poll(cx)
+        if let Some(f) = &mut target
+            && let Poll::Ready(result) = f.as_mut().poll(cx)
         {
-            match out {
-                Ok(leg) => return Poll::Ready(Ok(leg)),
-                Err(_) => direct = None,
+            target = None;
+            match result {
+                Ok(channel) => fallback = Some(channel),
+                Err(e @ (Error::Network | Error::Timeout | Error::Closed)) => failure = e,
+                Err(e) => return Poll::Ready(Err(e)),
             }
         }
+        // An established relay can upgrade in place while the peers dial.
+        if fallback.as_ref().is_some_and(&closed) {
+            fallback = None;
+        }
+        if fallback.as_ref().is_some_and(&direct) {
+            return Poll::Ready(Ok(fallback.take().unwrap()));
+        }
         let mut i = 0;
-        while i < attempts.len() {
-            match attempts[i].as_mut().poll(cx) {
-                Poll::Ready(Ok(leg)) => return Poll::Ready(Ok(leg)),
-                Poll::Ready(Err(_)) => drop(attempts.swap_remove(i)),
+        while i < peers.len() {
+            if fallback.is_some() && !peers[i].0 {
+                i += 1;
+                continue;
+            }
+            match peers[i].1.as_mut().poll(cx) {
+                Poll::Ready(result) => {
+                    drop(peers.swap_remove(i));
+                    if let Ok(channel) = result
+                        && !closed(&channel)
+                    {
+                        if direct(&channel) {
+                            return Poll::Ready(Ok(channel));
+                        }
+                        fallback.get_or_insert(channel);
+                    }
+                }
                 Poll::Pending => i += 1,
             }
         }
-        if direct.is_none() && attempts.is_empty() {
-            Poll::Ready(Err(Error::Network))
+        if fallback.is_some()
+            && (!peers.iter().any(|p| p.0) || deadline.as_mut().poll(cx).is_ready())
+        {
+            return Poll::Ready(Ok(fallback.take().unwrap()));
+        }
+        if target.is_none() && peers.is_empty() {
+            Poll::Ready(Err(std::mem::replace(&mut failure, Error::Network)))
         } else {
             Poll::Pending
         }
     })
     .await
+}
+
+async fn delay_target(endpoint: &PqcEndpoint, target: &ServerAddress, peers: &[Candidate]) -> bool {
+    if has_ip_hint(target) || !peers.iter().any(|p| p.direct) {
+        return false;
+    }
+    // The descriptor may list only a relay after a successful hole punch.
+    let Ok(id) = iroh::EndpointId::from_bytes(&target.endpoint_id) else {
+        return false;
+    };
+    #[cfg(target_arch = "wasm32")]
+    if endpoint.lease.rtc().active(id) {
+        return false;
+    }
+    !endpoint.endpoint.remote_info(id).await.is_some_and(|info| {
+        info.addrs().any(|a| {
+            !a.addr().is_relay() && matches!(a.usage(), iroh::endpoint::TransportAddrUsage::Active)
+        })
+    })
+}
+
+async fn stagger(first: bool, i: usize) {
+    let delay =
+        Duration::from_millis(150 * i as u64) + if first { Duration::ZERO } else { HEAD_START };
+    if !delay.is_zero() {
+        sleep(delay).await;
+    }
+}
+
+async fn onward(
+    listener: &PqcEndpoint,
+    route: Option<&ServerAddress>,
+    peers: &[Candidate],
+    nonce: &str,
+    goal: &str,
+    budget: u8,
+) -> Result<Leg> {
+    let remaining = usize::from(budget - 1);
+    let count = remaining.min(peers.len());
+    let peers = &peers[..count];
+    let delay = match route {
+        Some(r) => delay_target(listener, r, peers).await,
+        None => false,
+    };
+    let target = route.map(|r| async move {
+        stagger(!delay, 0).await;
+        exit(listener, r).await
+    });
+    let attempts = peers.iter().enumerate().map(|(i, peer)| {
+        // Split the entire remaining search budget between branches.
+        let allowance = remaining / count + usize::from(i < remaining % count);
+        (peer.direct, async move {
+            stagger(route.is_none() || (delay && peer.direct), i).await;
+            let mut next = listener.connect_server(&peer.address).await?;
+            next.send(&format!("{NEXT}{nonce}/{goal}/{allowance}"))
+                .await?;
+            if !next.receive::<bool>().await? {
+                return Err(Error::Network);
+            }
+            Ok(Leg::Via(peer.peer, Box::new(next)))
+        })
+    });
+    prefer_direct(
+        target,
+        attempts,
+        |leg| super::super::direct_selected(leg.outer()),
+        |leg| leg.outer().close_reason().is_some(),
+    )
+    .await
+}
+
+impl Leg {
+    fn outer(&self) -> &iroh::endpoint::Connection {
+        match self {
+            Self::Exit(outer, _) => outer,
+            Self::Via(_, channel) => &channel.outer,
+        }
+    }
 }
 
 pub(super) async fn carry(
@@ -394,7 +615,7 @@ pub(super) async fn carry(
 }
 #[cfg(target_arch = "wasm32")]
 fn destination(listener: &PqcEndpoint, address: &ServerAddress) -> Result<iroh::EndpointAddr> {
-    listener.relay_policy.peer(address)
+    listener.destination(address)
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn destination(listener: &PqcEndpoint, address: &ServerAddress) -> Result<iroh::EndpointAddr> {
@@ -422,18 +643,44 @@ impl LibraryNetwork {
         })
     }
 
+    /// The receiver may need its paired device to reach the library before
+    /// it has a session. This transient offer is never an exit or a grant.
+    pub fn offered_to(&self, target: &ServerAddress, enrollment: [u8; 32]) -> bool {
+        let identity = target.identity();
+        self.state.upgrade().is_some_and(|s| {
+            s.lock().is_ok_and(|s| {
+                s.forwarding.hints.iter().any(|hint| {
+                    hint.enrollment == enrollment
+                        && hint.observed.elapsed() < HINT_LIFETIME
+                        && s.neighbors.member(hint.peer)
+                        && hint.offered.contains(&identity)
+                })
+            })
+        })
+    }
+
     async fn via(
         &self,
         client: &PqcEndpoint,
         target: &ServerAddress,
         peer: &ServerAddress,
     ) -> Result<PqcConnection> {
+        let lease = ForwardAuthorization {
+            host: Neighborhood(self.state.clone()),
+            peer: Peer {
+                endpoint_id: peer.endpoint_id,
+                certificate_sha256: peer.server_certificate_sha256,
+            },
+        };
         let mut hop = self.endpoint.connect_server(peer).await?;
+        if !lease.active() {
+            return Err(Error::Closed);
+        }
         hop.send(&format!("{OPEN}{}", target.identity())).await?;
         if !hop.receive::<bool>().await? {
             return Err(Error::Authentication);
         }
-        let Wire::Direct(stream) = std::mem::replace(&mut hop.stream, Wire::Handshaking) else {
+        let Wire::Direct(stream, _) = std::mem::replace(&mut hop.stream, Wire::Handshaking) else {
             return Err(Error::InvalidFields);
         };
         let config = tls::client(&client.identity, target.server_certificate_sha256, ACCOUNT)?;
@@ -455,26 +702,15 @@ impl LibraryNetwork {
             .1
             .export_keying_material([0; 32], tls::EXPORTER_LABEL, Some(ACCOUNT.as_bytes()))
             .map_err(|_| Error::Authentication)?;
-        hop.stream = Wire::Forwarded(Box::new(stream), Instant::now());
-        if client.is_closed() || self.endpoint.is_closed() {
+        hop.stream = Wire::Forwarded(Box::new(stream), Instant::now(), lease);
+        if client.is_closed() || self.endpoint.is_closed() || hop.is_closed() {
             return Err(Error::Closed);
         }
         Ok(hop)
     }
 
-    /// Give the direct path a short head start. The first fully authenticated
-    /// connection wins. Dropping the other futures cancels unneeded attempts.
-    pub async fn connect(
-        &self,
-        client: &PqcEndpoint,
-        target: &ServerAddress,
-    ) -> Result<PqcConnection> {
-        if target.service != ACCOUNT || client.is_closed() || self.endpoint.is_closed() {
-            return client.connect_server(target).await;
-        }
-        client.relay_policy.permits(target)?;
-        let addresses: Vec<_> = self
-            .state
+    fn peers(&self, target: &ServerAddress) -> Vec<Candidate> {
+        self.state
             .upgrade()
             .and_then(|s| {
                 s.lock()
@@ -482,63 +718,87 @@ impl LibraryNetwork {
                     .map(|s| candidates(&s, target.endpoint_id, &self.relays))
             })
             .unwrap_or_default()
-            .into_iter()
-            .map(|(_, a)| a)
-            .collect();
-        if addresses.is_empty() {
+    }
+
+    pub async fn connect(
+        &self,
+        client: &PqcEndpoint,
+        target: &ServerAddress,
+    ) -> Result<PqcConnection> {
+        // This entry point is exclusively for library traffic. Remote and
+        // other services must use their own proof and admission paths.
+        if target.service != ACCOUNT {
+            return Err(Error::ServiceMismatch);
+        }
+        if client.is_closed() || self.endpoint.is_closed() {
             return client.connect_server(target).await;
         }
-        self.race(client, target, &addresses).await
+        client.relay_policy.permits(target)?;
+        let peers = self.peers(target);
+        if peers.is_empty() {
+            return client.connect_server(target).await;
+        }
+        self.race(client, target, &peers).await
+    }
+
+    async fn direct_peer(
+        &self,
+        client: &PqcEndpoint,
+        target: &ServerAddress,
+    ) -> Option<PqcConnection> {
+        let peers = self.peers(target);
+        let attempts = peers
+            .iter()
+            .filter(|p| p.direct)
+            .enumerate()
+            .map(|(i, peer)| {
+                (true, async move {
+                    stagger(true, i).await;
+                    self.via(client, target, &peer.address).await
+                })
+            });
+        timeout(
+            PREFERENCE_WINDOW,
+            prefer_direct(
+                None::<std::future::Ready<_>>,
+                attempts,
+                |c| super::super::direct_selected(&c.outer),
+                PqcConnection::is_closed,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()
     }
 
     async fn race(
         &self,
         client: &PqcEndpoint,
         target: &ServerAddress,
-        peers: &[ServerAddress],
+        peers: &[Candidate],
     ) -> Result<PqcConnection> {
-        let mut direct = Some(Box::pin(client.connect_server(target)));
-        let mut attempts = peers
-            .iter()
-            .enumerate()
-            .map(|(i, peer)| {
-                Box::pin(async move {
-                    #[cfg(target_arch = "wasm32")]
-                    use n0_future::time::sleep;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    use tokio::time::sleep;
-                    sleep(Duration::from_millis(450 + 200 * i as u64)).await;
-                    timeout(Duration::from_secs(12), self.via(client, target, peer)).await
-                })
+        let delay = delay_target(client, target, peers).await;
+        let library = async {
+            stagger(!delay, 0).await;
+            client.connect_server(target).await
+        };
+        let attempts = peers.iter().enumerate().map(|(i, peer)| {
+            (peer.direct, async move {
+                stagger(delay && peer.direct, i).await;
+                timeout(
+                    Duration::from_secs(12),
+                    self.via(client, target, &peer.address),
+                )
+                .await
+                .map_err(|_| Error::Timeout)?
             })
-            .collect::<Vec<_>>();
-        let mut failure = Error::Network;
-        std::future::poll_fn(|cx| {
-            if let Some(f) = &mut direct
-                && let Poll::Ready(result) = f.as_mut().poll(cx)
-            {
-                match result {
-                    Err(e @ (Error::Network | Error::Timeout | Error::Closed)) => {
-                        failure = e;
-                        direct = None;
-                    }
-                    other => return Poll::Ready(other),
-                }
-            }
-            let mut i = 0;
-            while i < attempts.len() {
-                match attempts[i].as_mut().poll(cx) {
-                    Poll::Ready(Ok(Ok(channel))) => return Poll::Ready(Ok(channel)),
-                    Poll::Ready(_) => drop(attempts.swap_remove(i)),
-                    Poll::Pending => i += 1,
-                }
-            }
-            if direct.is_none() && attempts.is_empty() {
-                Poll::Ready(Err(std::mem::replace(&mut failure, Error::Network)))
-            } else {
-                Poll::Pending
-            }
-        })
+        });
+        prefer_direct(
+            Some(library),
+            attempts,
+            |c| super::super::direct_selected(&c.outer),
+            PqcConnection::is_closed,
+        )
         .await
     }
 }
@@ -565,6 +825,251 @@ mod tests {
         .unwrap()
     }
     #[tokio::test]
+    async fn relay_is_a_backup_for_a_direct_peer_but_not_another_relay() {
+        use std::future::ready;
+        let selected = |path: &&str| *path != "relay";
+        let open = |_: &&str| false;
+        let peer = async {
+            tokio::task::yield_now().await;
+            Ok("peer")
+        };
+        assert_eq!(
+            prefer_direct(
+                Some(ready(Ok("relay"))),
+                [(true, peer)].into_iter(),
+                selected,
+                open
+            )
+            .await
+            .unwrap(),
+            "peer"
+        );
+        for (target, hint) in [("library", true), ("relay", false)] {
+            let unused = async { panic!("no speculative peer dial needed") };
+            assert_eq!(
+                prefer_direct(
+                    Some(ready(Ok(target))),
+                    [(hint, unused)].into_iter(),
+                    selected,
+                    open
+                )
+                .await
+                .unwrap(),
+                target
+            );
+        }
+        let offline = ready(Err(Error::Network));
+        assert_eq!(
+            prefer_direct(
+                Some(ready(Ok("relay"))),
+                [(true, offline)].into_iter(),
+                selected,
+                open
+            )
+            .await
+            .unwrap(),
+            "relay"
+        );
+        assert!(matches!(
+            prefer_direct(
+                Some(ready(Err(Error::Authentication))),
+                [(true, ready(Ok("peer")))].into_iter(),
+                selected,
+                open
+            )
+            .await,
+            Err(Error::Authentication)
+        ));
+    }
+
+    #[tokio::test]
+    async fn library_network_never_dials_remote_or_accepts_it_as_a_transit_destination() {
+        let host = device().await;
+        let network = host.network();
+        let viewer = PqcEndpoint::client(&DeviceIdentity::generate().unwrap())
+            .await
+            .unwrap();
+        let mut library = host.address().clone();
+        library.service = ACCOUNT.into();
+        let route =
+            LibraryRoute::new(library.clone(), "media".into(), "Test library".into()).unwrap();
+        host.routing_libraries(vec![route.clone()]).unwrap();
+        for service in ["bluefin/screen-linked/1", "bluefin/screen/1"] {
+            let mut remote = route.clone();
+            remote.server_address.service = service.into();
+            assert!(!network.knows(&remote.server_address));
+            assert!(matches!(
+                network.connect(&viewer, &remote.server_address).await,
+                Err(Error::ServiceMismatch)
+            ));
+            assert!(host.routing_libraries(vec![remote]).is_err());
+            assert!(network.knows(&library));
+        }
+    }
+
+    #[tokio::test]
+    async fn received_offers_route_only_the_bound_enrollment_and_never_become_transit() {
+        let pairing = DeviceIdentity::generate().unwrap();
+        let enrollment = DeviceIdentity::generate().unwrap();
+        let host = device().await;
+        let receiver = LibraryLinkHost::start_scoped(
+            &pairing,
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            vec![pin(&host)],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let library = PqcEndpoint::server(
+            &DeviceIdentity::generate().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            ACCOUNT,
+        )
+        .await
+        .unwrap();
+        let mut address = library.server_address().unwrap();
+        let route =
+            LibraryRoute::new(address.clone(), "media".into(), "Test library".into()).unwrap();
+        host.routing_libraries(vec![route.clone()]).unwrap();
+        host.configure_scoped(
+            vec![pin(&receiver)],
+            vec![PeerLibraryRoutes {
+                peer: pin(&receiver),
+                routes: vec![route],
+            }],
+        )
+        .unwrap();
+        host.confirmed_devices(&[pin(&receiver)]).unwrap();
+        receiver.confirmed_devices(&[pin(&host)]).unwrap();
+        let network = receiver.network();
+        let key = enrollment.certificate_sha256();
+        assert!(!network.offered_to(&address, key));
+        exchange_in_network(
+            &pairing,
+            &enrollment,
+            RelayPolicy::direct_only(),
+            pin(&host),
+            host.address().clone(),
+            vec![],
+            vec![],
+            Some(receiver.neighborhood()),
+        )
+        .await
+        .unwrap();
+        assert!(network.offered_to(&address, key));
+        assert!(!network.knows(&address));
+        assert!(!network.offered_to(&address, pairing.certificate_sha256()));
+        let mut substitute = address.clone();
+        substitute.server_certificate_sha256 = [3; 32];
+        assert!(!network.offered_to(&substitute, key));
+        // The original server routes are stale on the receiver. The offering
+        // peer has a live route and cannot substitute its own enrollment key.
+        address.direct_addresses = vec!["127.0.0.1:1".parse().unwrap()];
+        assert!(network.offered_to(&address, key));
+        let viewer = PqcEndpoint::client(&enrollment).await.unwrap();
+        let (server, client) = timeout(Duration::from_secs(12), async {
+            tokio::join!(library.accept(), network.connect(&viewer, &address))
+        })
+        .await
+        .unwrap();
+        let server = server.unwrap();
+        let client = client.unwrap();
+        assert!(client.forwarded());
+        assert_eq!(server.peer_device().unwrap().certificate_sha256(), key);
+        assert_eq!(server.binding(), client.binding());
+        receiver.confirmed_devices(&[]).unwrap();
+        receiver.confirmed_devices(&[pin(&host)]).unwrap();
+        assert!(!network.offered_to(&address, key));
+    }
+
+    #[tokio::test]
+    async fn local_withdrawal_closes_the_forwarded_route_and_idle_upgrade_keeps_the_original_pin() {
+        let caller = device().await;
+        let hop = device().await;
+        for (from, to) in [(&caller, &hop), (&hop, &caller)] {
+            from.configure_scoped(vec![pin(to)], vec![]).unwrap();
+            from.confirmed_devices(&[pin(to)]).unwrap();
+            from.neighborhood()
+                .learn_route(pin(to), to.address().clone(), true, [0; 32], &[]);
+        }
+        let library = PqcEndpoint::server(
+            &DeviceIdentity::generate().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            ACCOUNT,
+        )
+        .await
+        .unwrap();
+        let target = library.server_address().unwrap();
+        hop.routing_libraries(vec![
+            LibraryRoute::new(target.clone(), "media".into(), "Test library".into()).unwrap(),
+        ])
+        .unwrap();
+        let key = DeviceIdentity::generate().unwrap();
+        let viewer = PqcEndpoint::client(&key).await.unwrap();
+        let network = caller.network();
+        let remote = async {
+            let revoked = library.accept().await.unwrap();
+            let mut forwarded = library.accept().await.unwrap();
+            assert_eq!(forwarded.receive::<u32>().await.unwrap(), 1);
+            forwarded.send(&forwarded.binding()).await.unwrap();
+            let mut direct = library.accept().await.unwrap();
+            assert_eq!(direct.peer_device().unwrap().public_key(), key.public_key());
+            assert_eq!(direct.receive::<u32>().await.unwrap(), 2);
+            direct.send(&direct.binding()).await.unwrap();
+            let _ = direct.receive::<bool>().await;
+            drop(revoked);
+        };
+        let local = async {
+            let mut revoked = network.via(&viewer, &target, hop.address()).await.unwrap();
+            caller.confirmed_devices(&[]).unwrap();
+            assert!(revoked.is_closed());
+            assert!(matches!(revoked.send(&0u32).await, Err(Error::Closed)));
+            assert!(network.peers(&target).is_empty());
+            caller.confirmed_devices(&[pin(&hop)]).unwrap();
+            let mut channel = network.via(&viewer, &target, hop.address()).await.unwrap();
+            let original = channel.binding();
+            let expire = |c: &mut PqcConnection| {
+                let Wire::Forwarded(_, at, _) = &mut c.stream else {
+                    panic!("expected peer")
+                };
+                *at -= Duration::from_secs(16);
+            };
+            let mut unavailable = target.clone();
+            unavailable.direct_addresses = vec!["127.0.0.1:1".parse().unwrap()];
+            expire(&mut channel);
+            channel
+                .upgrade_library_path(&viewer, &unavailable, Some(&network))
+                .await
+                .unwrap();
+            assert!(channel.forwarded());
+            assert_eq!(original, channel.binding());
+            channel.send(&1u32).await.unwrap();
+            assert_eq!(channel.receive::<[u8; 32]>().await.unwrap(), original);
+            expire(&mut channel);
+            channel
+                .upgrade_library_path(&viewer, &target, Some(&network))
+                .await
+                .unwrap();
+            assert!(!channel.forwarded());
+            assert_ne!(original, channel.binding());
+            channel.send(&2u32).await.unwrap();
+            assert_eq!(
+                channel.receive::<[u8; 32]>().await.unwrap(),
+                channel.binding()
+            );
+            channel.send(&true).await.unwrap();
+        };
+        timeout(Duration::from_secs(15), async {
+            tokio::join!(remote, local);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn blind_relays_chain_without_grants_and_stop_on_revocation() {
         let nodes = [
             device().await,
@@ -581,9 +1086,13 @@ mod tests {
             nodes[i].configure_scoped(peers.clone(), vec![]).unwrap();
             nodes[i].confirmed_devices(&peers).unwrap();
             for j in edges {
-                nodes[i]
-                    .neighborhood()
-                    .learn_route(pin(&nodes[j]), nodes[j].address().clone());
+                nodes[i].neighborhood().learn_route(
+                    pin(&nodes[j]),
+                    nodes[j].address().clone(),
+                    true,
+                    [0; 32],
+                    &[],
+                );
             }
         }
         let key = DeviceIdentity::generate().unwrap();
@@ -699,8 +1208,16 @@ mod tests {
                 .listener_endpoint_id()
                 .unwrap();
             bad.direct_addresses = unavailable.direct_addresses.clone();
+            let peer = |address: ServerAddress| Candidate {
+                peer: Peer {
+                    endpoint_id: address.endpoint_id,
+                    certificate_sha256: address.server_certificate_sha256,
+                },
+                address,
+                direct: true,
+            };
             let mut c = network
-                .race(&viewer, &unavailable, &[bad, peers[0].clone()])
+                .race(&viewer, &unavailable, &[peer(bad), peer(peers[0].clone())])
                 .await
                 .unwrap();
             assert!(c.forwarded());
@@ -713,7 +1230,10 @@ mod tests {
                     .unwrap()
                     .is_err()
             );
-            let mut next = network.race(&viewer, &target, &peers).await.unwrap();
+            let mut next = network
+                .race(&viewer, &target, &[peer(peers[0].clone())])
+                .await
+                .unwrap();
             assert!(!next.forwarded());
             next.send(&1u32).await.unwrap();
             assert_eq!(next.receive::<[u8; 32]>().await.unwrap(), next.binding());

@@ -150,6 +150,16 @@ fn desktop_library_lost_register_reply_reuses_persisted_identity_and_request() {
     );
 }
 #[test]
+fn desktop_library_forgetting_last_peer_retires_listener_even_without_pending_work() {
+    let (mut store, mut port, mut context) = fixture(true);
+    store.value = serde_json::to_value(Journal::default()).unwrap();
+    context.peers.clear();
+    context.routes.clear();
+    advance(&mut store, &mut port, &context).unwrap();
+    assert_eq!(*port.events.lock().unwrap(), ["meshLibraryLinkStop"]);
+}
+
+#[test]
 fn desktop_library_forgotten_peer_cannot_resume_or_adopt_pending_access() {
     let (mut store, mut port, mut context) = fixture(true);
     context.peers.clear();
@@ -320,6 +330,7 @@ impl Port for Scoped {
         match operation {
             "meshLibraryLinkStop" => Ok(json!({})),
             "meshLibraryLinkListen" => {
+                assert_eq!(input["routingLibraries"], json!([self.route]));
                 if self.scope == "replacement" {
                     assert_eq!(input["offers"], json!([]));
                 }

@@ -693,6 +693,12 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
         && !journal.handoffs.pending()
         && !journal.approvals.iter().any(|approval| !approval.withdrawn)
     {
+        // The last paired device may have just been removed.
+        port.call(
+            "meshLibraryLinkStop",
+            json!({"pairingSeed":pairing_seed.as_str()}),
+            None,
+        )?;
         return Ok(view(&journal, ""));
     }
     let account = port.current_account()?;
@@ -757,9 +763,19 @@ fn advance<S: Store, P: Port>(store: &mut S, port: &mut P, context: &Context) ->
             )?;
             (vec![], vec![])
         } else {
+            // Only current and connected saved libraries are local destinations.
+            // Captured approval credentials never grant transit or a new offer.
+            let mut seen = std::collections::BTreeSet::new();
+            let routing = available_accounts
+                .iter()
+                .map(|account| &account.route)
+                .filter(|route| seen.insert(&route.route_id))
+                .take(mesh_connect::library_link::MAX_ROUTES)
+                .collect::<Vec<_>>();
             port.call(
                 "meshLibraryLinkListen",
-                json!({"pairingSeed":pairing_seed.as_str(),"peers":context.peers,"confirmedPeers":confirmed,"offers":offers}),
+                json!({"pairingSeed":pairing_seed.as_str(),"peers":context.peers,
+                    "confirmedPeers":confirmed,"offers":offers,"routingLibraries":routing}),
                 None,
             )?;
             let status = port.call(

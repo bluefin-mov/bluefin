@@ -12,7 +12,7 @@ use axum::{
     extract::{Path, State},
     routing::{get, post},
 };
-use bluefin_mesh_connect::native::verify_device_signature;
+use bluefin_mesh_connect::native::{DirectRoutes, PqcEndpoint, verify_device_signature};
 use bluefin_mesh_connect::protocol::{Envelope, FinishRejectionReason, Request, Response};
 use bluefin_mesh_connect::{
     ConnectInvite, InviteIntent, QrAppearance, QrRenderer, QrTheme, ServerAddress,
@@ -263,6 +263,7 @@ fn credential_state(username: &str, provider: &str, password_hash: Option<&str>)
 pub struct Service {
     db: Database,
     address: ServerAddress,
+    direct_routes: std::sync::OnceLock<DirectRoutes>,
     authority: [u8; 32],
     epoch: [u8; 32],
     generation: u64,
@@ -401,6 +402,7 @@ impl Service {
         Ok(Arc::new(Self {
             db,
             address,
+            direct_routes: std::sync::OnceLock::new(),
             authority,
             epoch,
             generation,
@@ -421,10 +423,29 @@ impl Service {
             finish_precheck: std::sync::Mutex::new(None),
         }))
     }
-    /// Returns the live mesh owner address pinned into this authority's invitations.
+    /// Returns the startup descriptor used for public directory provisioning.
     pub fn address(&self) -> &ServerAddress {
         &self.address
     }
+    pub(crate) fn observe_listener(&self, endpoint: &PqcEndpoint) {
+        if let Ok(routes) = endpoint.direct_routes(&self.address) {
+            let _ = self.direct_routes.set(routes);
+        }
+    }
+
+    // Reflected addresses may arrive after startup and interfaces may change.
+    // Refresh only direct hints in new private descriptors. Existing signed
+    // codes, saved receipts, pins and the configured relay policy stay intact.
+    fn current_address(&self) -> ServerAddress {
+        let mut address = self.address.clone();
+        if let Some(direct) = self.direct_routes.get().and_then(DirectRoutes::current)
+            && (!direct.is_empty() || !address.relay_urls.is_empty())
+        {
+            address.direct_addresses = direct;
+        }
+        address
+    }
+
     async fn live(&self) -> Result<(), ApiError> {
         let current: Option<Vec<u8>> =
             sqlx::query_scalar("SELECT LiveEpoch FROM BluefinMeshAuthority WHERE Id=1")
@@ -580,6 +601,7 @@ impl Service {
                 "This device request is expiring. Ask the device for a new one.".into(),
             ));
         }
+        let address = self.current_address();
         let invite = ConnectInvite {
             authority_id: self.authority,
             authority_generation: self.generation,
@@ -592,8 +614,8 @@ impl Service {
             service: SERVICE.into(),
             intent,
             account_hint: hint,
-            relay_urls: self.address.relay_urls.clone(),
-            direct_addresses: self.address.direct_addresses.clone(),
+            relay_urls: address.relay_urls,
+            direct_addresses: address.direct_addresses,
         };
         let code = invite.to_code().map_err(|_| failed())?;
         let response = self.invitation_presentation(&invite, &code, presentation)?;
@@ -1738,7 +1760,7 @@ impl Service {
                 self.session_descriptor(&outcome, user, &username, created + SESSION_MS)
             }
             (None, None) => {
-                json!({"kind":"signup","handle":outcome,"state":"pending","server":self.address})
+                json!({"kind":"signup","handle":outcome,"state":"pending","server":self.current_address()})
             }
             _ => return Err(failed()),
         };
@@ -1870,7 +1892,7 @@ impl Service {
     }
     fn session_descriptor(&self, id: &str, user: Uuid, username: &str, expires: i64) -> Value {
         json!({"kind":"session","id":id,"userId":user.simple().to_string(),"username":username,
-            "expiresAtUnixMs":expires,"server":self.address,"apiOrigin":self.origin,"authentication":"mldsa65-device"})
+            "expiresAtUnixMs":expires,"server":self.current_address(),"apiOrigin":self.origin,"authentication":"mldsa65-device"})
     }
     async fn insert_session(
         &self,

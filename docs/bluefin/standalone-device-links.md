@@ -1,6 +1,6 @@
 # Standalone browser device links
 
-Connect opens the installation's own fin and one-use device code. It does not require a media-server account. The browser uses the shared `bluefin/device-link/2` state machine, strict mutually authenticated PQ TLS, and the trusted application's approved relay policy. Browsers require a registered relay because they have no direct UDP route. Native devices retain their direct-route option when a relay is unavailable.
+Connect opens the installation's own fin and one-use device code. It does not require a media-server account. The browser uses the shared `bluefin/device-link/2` state machine, strict mutually authenticated PQ TLS, and the trusted application's approved relay policy. Browsers use a registered relay for initial pairing. A paired browser can then [upgrade library traffic to a local data channel](browser-mesh.md). Native devices retain their direct-route option when a relay is unavailable.
 
 The standalone identity and claim journal have a separate storage namespace from library accounts. Remembered devices use a non-extractable AES-GCM key in IndexedDB and an exclusive Web Lock for the lifetime of the stable endpoint. A second tab cannot take over that identity. The user can choose a temporary installation instead. Opening ordinary public catalog pages does not open this journal.
 
