@@ -70,6 +70,8 @@ def check(commit):
     forge = trusted_forge()
     folder = Path(os.environ["BLUEFIN_FORGE_RECEIPTS"]).resolve(strict=True)
     github = Path(os.environ.get("BLUEFIN_GITHUB_CHECKOUT", ROOT))
+    require(pin("BLUEFIN_FORGE_PUBLIC_KEY") != pin("BLUEFIN_APPLE_FORGE_PUBLIC_KEY"),
+            "Use independent Linux and Apple producers")
     digests = []
     for name, prefix, definition, evidence in [
         ("bluefin-connect", "BLUEFIN_FORGE", "forge.json", "run.prov"),
@@ -84,6 +86,8 @@ def check(commit):
         current = json.loads(command(forge, "--ephemeral", "ci", "check", "gates/connect/" + definition))
         require(current["definition_sha256"] == workflow, "Workflow differs from protected pin for " + name)
         digests.append(verify(forge, receipt, commit, key, workflow, github, name))
+    require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),
+            "Release checkout changed during verification")
     return digests
 
 

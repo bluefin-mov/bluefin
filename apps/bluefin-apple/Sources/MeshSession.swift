@@ -640,7 +640,7 @@ enum MeshSessionVault {
         let clear = try JSONEncoder().encode(saved)
         guard clear.count <= 65536 else { throw BluefinError.message("The saved device connection is too large.") }
         let key = try query(saved.sessionId)
-        let data = try BluefinCredentialProtection.protect(clear, query: query(reference))
+        let data = try BluefinCredentialProtection.protect(clear, query: key)
         let status = SecItemUpdate(key as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var request = key

@@ -85,7 +85,7 @@ checklist below remains open wherever the evidence is narrower.
   original profile after locking. Protect persistent profiles separately.
 - [x] Use Secure Enclave wrapping when available for Apple Connect Keychain
   records. Exercise synthetic legacy reads, two fresh writes, slot binding,
-  limits and tamper rejection on an M4. Type-check the helper for iOS and tvOS.
+  limits and tamper rejection on an M4. Type-check the app sources for iOS and tvOS.
   Request StrongBox on capable Android devices when creating the vault key.
 - [x] Require separate signed Linux and Apple Forge evidence for the same
   revision in the release workflows, web signing and Apple package preparation.

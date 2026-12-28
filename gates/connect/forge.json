@@ -10,7 +10,7 @@
     {"id":"packaged-browser","argv":["bash","gates/connect/browser.sh"],"timeout_seconds":3600},
     {"id":"connect-proof","argv":["bash","-ec","python3 -B gates/connect/verify.py --out \"${BLUEFIN_RECEIPTS:?}/connect.json\" --source-archive \"$BLUEFIN_RECEIPTS\"/site/assets/*/source.tar.gz"],"timeout_seconds":900},
     {"id":"migration","env":{"CARGO_TARGET_DIR":"target/db-checks","CARGO_PROFILE_TEST_DEBUG":"0"},"argv":["cargo","test","--locked","-p","ferrofin-db","--test","migration_immutability","--test","migration_versions","--test","bluefin_library_folders"],"timeout_seconds":1200},
-    {"id":"scoped-library","env":{"TMPDIR":"/tmp","CARGO_TARGET_DIR":"target/bluefin-ci","CARGO_PROFILE_TEST_DEBUG":"0"},"argv":["cargo","test","--locked","-p","ferrofin-api","--lib","--","mesh_device_access","mesh_shared_viewer","media_stream_auth","mesh_viewer","bluefin_device_links","managed_storage::tests","--test-threads=3"],"timeout_seconds":3600},
+    {"id":"scoped-library","env":{"TMPDIR":"/tmp","CARGO_TARGET_DIR":"target/bluefin-ci","CARGO_PROFILE_TEST_DEBUG":"0"},"argv":["cargo","test","--locked","-p","ferrofin-api","--lib","--","mesh_","media_stream_auth","bluefin_device_links","native_review","managed_storage","--test-threads=5"],"timeout_seconds":3600},
     {"id":"connect","env":{"CARGO_TARGET_DIR":"target/ci-connect","CARGO_PROFILE_TEST_DEBUG":"0"},"argv":["cargo","test","--locked","-p","mesh-connect","--features","native-account,mesh-protocols,update-host","--lib","--test","update_host","--","--test-threads=1"],"timeout_seconds":2400},
     {"id":"headless","argv":["python3","-B","scripts/test_bluefin_link_account.py"]},
     {"id":"browser","argv":["node","--test","crates/ferrofin-api/tests/bluefin_native_review.test.mjs","crates/ferrofin-api/tests/bluefin_device_approval_page.test.mjs"]},
@@ -19,6 +19,7 @@
     {"id":"types","argv":["bash","-ec","CARGO_TARGET_DIR=target/ci-connect CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p mesh-connect --features native-account,mesh-protocols,update-host --doc"],"timeout_seconds":1200},
     {"id":"authorization","argv":["bash","-ec","rustc --edition=2024 -O -D warnings gates/connect/bench.rs -o \"${BLUEFIN_RECEIPTS:?}/bench\"; \"$BLUEFIN_RECEIPTS/bench\""],"timeout_seconds":1200},
     {"id":"privacy","argv":["bash","-ec","rustc --edition=2024 -D warnings gates/public-source/main.rs -o \"${BLUEFIN_RECEIPTS:?}/privacy\"; \"$BLUEFIN_RECEIPTS/privacy\" ."],"timeout_seconds":1200},
+    {"id":"platforms","argv":["bash","gates/connect/platforms.sh"],"timeout_seconds":5400},
     {"id":"release-gate","argv":["bash","-ec","python3 -B gates/connect/test_release.py"],"timeout_seconds":1200},
     {"id":"clean-after","argv":["bash","-ec","test -z \"$(git status --porcelain)\""]}
   ]

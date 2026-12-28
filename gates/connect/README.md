@@ -48,13 +48,24 @@ separate rustup and Playwright directories. The workflow also runs the
 screen and Remote proofs, migration tests, negative release checks and
 the public-source scan. Keep the checkout clean throughout both runs.
 
+The platform step requires the GPUI Linux development libraries, the
+`wasm32-unknown-unknown` and `aarch64-linux-android` Rust targets, Android
+SDK and NDK, a JDK 17 Gradle installation and an offline Gradle cache.
+Supply `ANDROID_HOME`, `ANDROID_NDK_HOME` and `BLUEFIN_ANDROID_JNI` for the
+existing three-ABI Gradle prebuild check. If necessary set `BLUEFIN_GRADLE`
+to the Gradle executable, `BLUEFIN_JAVA_HOME` to the Android JDK and
+`BLUEFIN_DESKTOP_LIBS` to the development library directory. The JVM tests
+and ARM64 Rust check do not exercise packaged native code on a phone.
+
 On an independent Apple Silicon host with a working Secure Enclave, use
 the same Forge revision's checksum-verified `bin/aarch64-apple-darwin/omnidia-forge`
 as `forge`. Use Xcode with iOS and tvOS SDKs and Rust 2024 support. Repeat
 the producer setup with its own state and identity. Run the same commands
 using `gates/connect/apple.json` and export `apple.prov`. The test uses
 disposable values and never requires a production credential. The SDK
-checks cover the wrapping helper. Test signed apps on actual devices separately.
+checks type-check both applications with their bridging header and the
+platform SDKs, without linking the native archives or optional AetherEngine.
+Test signed apps on actual devices separately.
 
 Provision the protected release worker outside the source checkout. Set
 `BLUEFIN_FORGE_CHECKOUT` to a trusted checkout of the latest Forge main.
