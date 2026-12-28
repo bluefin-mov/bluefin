@@ -1,0 +1,12 @@
+# Bluefin, 2026-12-27. Standalone subset of jgenesis. See ../README.md.
+[package]
+name = "dsp"
+version = "0.15.1"
+license = "GPL-3.0-only"
+publish = false
+edition = "2024"
+
+[dependencies]
+bincode = { version = "2" }
+log = { version = "0.4" }
+num = { version = "0.4" }

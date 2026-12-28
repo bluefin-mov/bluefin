@@ -38,6 +38,10 @@ enum GPUIGameFileRules {
             case "sc8", "sch8": kind = "schip"; limit = 3584
             case "nes": kind = "nes"; limit = 2097168
             case "gb", "gbc": kind = "handheld"; limit = 8388608
+            case "sms": kind = "sms"; limit = 4194304
+            case "gg": kind = "gamegear"; limit = 4194304
+            case "sg", "sg1000": kind = "sg1000"; limit = 4194304
+            case "pce": kind = "pce"; limit = 4194304
             case "bluefin-level": kind = "level"; limit = 4096
             default: throw URLError(.unsupportedURL)
             }

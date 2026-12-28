@@ -1,4 +1,5 @@
 import XCTest
+import CoreGraphics
 import MusicKit
 #if os(tvOS)
 @testable import BluefinTV
@@ -7,13 +8,28 @@ import MusicKit
 #endif
 
 final class AppleMusicConnectionTests: XCTestCase {
-    func testMusicOpensToListenWithAllSectionsAvailable() {
-        XCTAssertEqual(MusicDestination.initial, .listen)
-        #if os(iOS)
+    func testMusicOpensToUnifiedLibraryWithAllSectionsAvailable() {
+        XCTAssertEqual(MusicDestination.initial, .library)
         XCTAssertEqual(MusicDestination.allCases.map(\.rawValue), ["Home", "New", "Radio", "Library", "Search"])
-        #else
-        XCTAssertEqual(MusicDestination.allCases, [.listen, .discover, .library, .search])
-        #endif
+    }
+
+    func testLibraryAlbumGridUsesTwoPhoneColumnsAndFitsWiderSurfaces() {
+        let phone = MusicAlbumGridLayout(width: 390)
+        XCTAssertEqual(phone.columns, 2)
+        for width in [CGFloat(390), 768, 1024, 1920] {
+            let grid = MusicAlbumGridLayout(width: width)
+            XCTAssertGreaterThanOrEqual(grid.columns, 2)
+            XCTAssertGreaterThan(grid.artworkWidth, 0)
+            let occupied = CGFloat(grid.columns) * grid.artworkWidth + CGFloat(grid.columns - 1) * grid.gap
+            XCTAssertLessThanOrEqual(occupied, width - 2 * grid.inset)
+        }
+        XCTAssertGreaterThan(MusicAlbumGridLayout(width: 1920).columns, 2)
+    }
+
+    func testMusicTrackCanUseKnownInheritedAlbumWithoutImageTag() {
+        let song = MediaItem(Id: "song", Type: "Audio", ParentPrimaryImageItemId: "album")
+        XCTAssertEqual(ArtworkPlan.sources(for: song, backdrop: false),
+                       [ArtworkSource(id: "album", kind: "Primary", tag: nil)])
     }
 
     func testLateConsentCannotReconnectAfterDisconnect() throws {

@@ -1,0 +1,27 @@
+# Bluefin, 2026-12-27. Standalone subset of jgenesis. See ../README.md.
+[package]
+name = "smsgg-core"
+version = "0.15.1"
+license = "GPL-3.0-only"
+publish = false
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+dsp = { path = "../dsp" }
+jgenesis-proc-macros = { path = "../jgenesis-proc-macros" }
+jgenesis-common = { path = "../jgenesis-common" }
+
+smsgg-config = { path = "../smsgg-config" }
+
+z80-emu = { path = "../z80-emu", features = ["bincode"] }
+
+ti-sn76489 = { path = "../ti-sn76489" }
+ym-opll = { path = "../ym-opll" }
+
+bincode = { version = "2" }
+crc = { version = "3" }
+log = { version = "0.4" }
+thiserror = { version = "2" }
+tinyvec = { version = "1" }

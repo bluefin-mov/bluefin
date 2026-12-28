@@ -44,7 +44,7 @@ def stage(work):
     # dependencies or build-std on other Cargo workspaces.
     project = work / 'src/apps/bluefin-gpui'
     project.mkdir(parents=True)
-    for name in ('src', 'assets', '../bluefin-universal', '../bluefin-apple', '../../crates',
+    for name in ('src', 'assets', 'vendor', '../bluefin-universal', '../bluefin-apple', '../../crates',
                  '../../vendor', '../../Cargo.toml'):
         (project / name).symlink_to((APP / name).resolve())
     manifest = (APP / 'Cargo.toml').read_text()

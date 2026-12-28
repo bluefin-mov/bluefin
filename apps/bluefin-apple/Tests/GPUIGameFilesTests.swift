@@ -12,7 +12,7 @@ final class GPUIGameFilesTests: XCTestCase {
         }
     }
     func testGameFormatsAndBounds() throws {
-        for (ext,kind,limit) in [("ch8","chip",3584),("sc8","schip",3584),("sch8","schip",3584),("nes","nes",2097168),("gb","handheld",8388608),("gbc","handheld",8388608),("bluefin-level","level",4096)] {
+        for (ext,kind,limit) in [("ch8","chip",3584),("sc8","schip",3584),("sch8","schip",3584),("nes","nes",2097168),("gb","handheld",8388608),("gbc","handheld",8388608),("sms","sms",4194304),("gg","gamegear",4194304),("sg","sg1000",4194304),("SG1000","sg1000",4194304),("pce","pce",4194304),("bluefin-level","level",4096)] {
             let data = try JSONSerialization.data(withJSONObject:["version":1,"games":[["title":"Example","url":"game."+ext,"sha256":String(repeating:"0",count:64)]]])
             let record = try XCTUnwrap(GPUIGameFileRules.records(data,base:base).first)
             XCTAssertEqual(record.kind,kind); XCTAssertEqual(record.limit,limit)

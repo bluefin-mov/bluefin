@@ -27,6 +27,19 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(len(json.loads(path.read_text())['games']), 3)
             with self.assertRaises(ValueError): publish(root / 'example.sc8', 'bad', True)
             self.assertFalse(list(root.glob('*.tmp')))
+    def test_sega_and_pc_engine_sources_deduplicate_aliases_and_bound_reads(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for ext in ('SMS', 'gg', 'sg', 'SG1000', 'pce'):
+                (root / ('game.' + ext)).write_bytes(bytes([0, 1]))
+            games = json.loads(build(root)[1])['games']
+            self.assertEqual(len(games), 4)
+            self.assertEqual({'.sg' if Path(g['url']).suffix.lower() == '.sg1000' else Path(g['url']).suffix.lower() for g in games}, {'.sms', '.gg', '.sg', '.pce'})
+            for ext in ('sms', 'gg', 'sg', 'sg1000', 'pce'):
+                file = root / ('oversized.' + ext)
+                file.write_bytes(bytes(4194305))
+                with self.assertRaises(ValueError): build(root)
+                file.unlink()
     def test_relative_links_percent_encoding_checksums_and_exact_copies(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

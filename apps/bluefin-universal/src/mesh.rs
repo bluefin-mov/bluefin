@@ -43,6 +43,7 @@ extern "C" {
     async fn recent_art(
         digest: &str,
         data: Option<js_sys::Uint8Array>,
+        large: bool,
     ) -> std::result::Result<JsValue, JsValue>;
 }
 
@@ -65,7 +66,7 @@ pub async fn saved_art(
         .finalize();
     let key = library_links::hex(&digest);
     let bytes = data.as_deref().map(js_sys::Uint8Array::from);
-    let result = recent_art(&key, bytes).await.ok()?;
+    let result = recent_art(&key, bytes, matches!(variant, "feature" | "logo" | "still")).await.ok()?;
     let image = result.dyn_into::<js_sys::Uint8Array>().ok()?;
     ensure_current(&session).await.ok()?;
     ensure_transport(&session).ok()?;
@@ -1074,6 +1075,8 @@ struct Connected {
     blocked: Cell<bool>,
     closing: Cell<bool>,
     active: Cell<usize>,
+    active_art: Cell<usize>,
+    last_art: Cell<bool>,
     waiting: RefCell<Vec<(u64, usize, std::task::Waker)>>,
     next_waiter: Cell<u64>,
     received: Cell<u64>,
@@ -1136,6 +1139,8 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
         blocked: Cell::new(false),
         closing: Cell::new(false),
         active: Cell::new(0),
+        active_art: Cell::new(0),
+        last_art: Cell::new(false),
         waiting: RefCell::default(),
         next_waiter: Cell::new(0),
         received: Cell::new(0),
@@ -1396,12 +1401,25 @@ async fn retry_read(session: &Connected) -> std::result::Result<(), RequestFailu
     ensure_current(session).await.map_err(RequestFailure::Local)
 }
 
-// Retain the six-stream limit. Artwork may occupy at most three slots,
-// library requests four, leaving two for playback even on a slow relay.
-// Waking is event-driven: a cancelled page must not leave a queued read.
+// Non-media work shares four slots, preserving two for playback. Artwork
+// counts its own three-slot bound instead of treating catalog work as images.
 const ART_SLOTS: usize = 3;
 const CATALOG_SLOTS: usize = 4;
 const MEDIA_SLOTS: usize = 6;
+
+fn can_admit(active: usize, artwork: usize, purpose: usize) -> bool {
+    if purpose == MEDIA_SLOTS { return active < MEDIA_SLOTS; }
+    active < CATALOG_SLOTS && (purpose != ART_SLOTS || artwork < ART_SLOTS)
+}
+fn next_admission(active: usize, artwork: usize, last_art: bool, pending: &[(u64, usize)]) -> Option<u64> {
+    let eligible = |purpose| can_admit(active, artwork, purpose);
+    // Playback can use its reserves immediately. Visible art and catalog
+    // alternate, retaining FIFO within each class under sustained traffic.
+    let preferred = if last_art { CATALOG_SLOTS } else { ART_SLOTS };
+    [MEDIA_SLOTS, preferred, if last_art { ART_SLOTS } else { CATALOG_SLOTS }]
+        .into_iter().find_map(|purpose| pending.iter()
+            .find(|(_, kind)| *kind == purpose && eligible(*kind)).map(|(id,_)|*id))
+}
 
 struct Waiting<'a>(&'a Connected, u64);
 impl Drop for Waiting<'_> {
@@ -1414,31 +1432,35 @@ impl Drop for Waiting<'_> {
     }
 }
 fn wake_next(session: &Connected) {
-    let wake = session
-        .waiting
-        .borrow()
-        .iter()
-        .find(|(_, limit, _)| session.active.get() < *limit)
-        .map(|(_, _, w)| w.clone());
+    let queue = session.waiting.borrow();
+    let pending: Vec<_> = queue.iter().map(|(id,kind,_)|(*id,*kind)).collect();
+    let next = next_admission(session.active.get(), session.active_art.get(), session.last_art.get(), &pending);
+    let wake = queue.iter().find(|(id,_,_)|Some(*id)==next).map(|(_,_,w)|w.clone());
+    drop(queue);
     if let Some(w) = wake {
         w.wake();
     }
 }
-struct Permit(Rc<Connected>);
+struct Permit(Rc<Connected>, usize);
 impl Permit {
     fn acquire(session: Rc<Connected>) -> Result<Self> {
+        Self::acquire_for(session, MEDIA_SLOTS)
+    }
+    fn acquire_for(session: Rc<Connected>, purpose: usize) -> Result<Self> {
         ensure_owner(&session)?;
-        if session.active.get() >= MEDIA_SLOTS {
+        if !can_admit(session.active.get(), session.active_art.get(), purpose) {
             return Err("No free connection slot.".into());
         }
         session.active.set(session.active.get() + 1);
-        Ok(Self(session))
+        if purpose == ART_SLOTS { session.active_art.set(session.active_art.get() + 1); }
+        if purpose != MEDIA_SLOTS { session.last_art.set(purpose == ART_SLOTS); }
+        Ok(Self(session, purpose))
     }
     async fn wait(session: &Rc<Connected>, limit: usize) -> Result<Self> {
         use std::task::Poll;
         ensure_owner(session)?;
-        if session.active.get() < limit && session.waiting.borrow().is_empty() {
-            return Self::acquire(session.clone());
+        if can_admit(session.active.get(), session.active_art.get(), limit) && session.waiting.borrow().is_empty() {
+            return Self::acquire_for(session.clone(), limit);
         }
         if session.waiting.borrow().len() >= 32 {
             return Err("Too many pending library requests.".into());
@@ -1456,12 +1478,9 @@ impl Permit {
             } else {
                 queue.push((id, limit, cx.waker().clone()));
             }
-            if queue
-                .iter()
-                .find(|(_, cap, _)| session.active.get() < *cap)
-                .is_some_and(|r| r.0 == id)
-            {
-                Poll::Ready(Self::acquire(session.clone()))
+            let pending: Vec<_> = queue.iter().map(|(id,kind,_)|(*id,*kind)).collect();
+            if next_admission(session.active.get(), session.active_art.get(), session.last_art.get(), &pending) == Some(id) {
+                Poll::Ready(Self::acquire_for(session.clone(), limit))
             } else {
                 Poll::Pending
             }
@@ -1474,6 +1493,7 @@ impl Permit {
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.active.set(self.0.active.get().saturating_sub(1));
+        if self.1 == ART_SLOTS { self.0.active_art.set(self.0.active_art.get().saturating_sub(1)); }
         wake_next(&self.0);
     }
 }
@@ -2530,4 +2550,28 @@ pub fn qr_image(
 extern "C" {
     #[wasm_bindgen(catch, js_name = copyMeshCode)]
     pub async fn copy_code(value: &str) -> std::result::Result<JsValue, JsValue>;
+}
+
+#[cfg(test)]
+mod artwork_admission_tests {
+    use super::*;
+    #[test]
+    fn home_catalog_reads_leave_a_visible_artwork_slot_and_two_media_reserves() {
+        assert!(can_admit(3, 0, ART_SLOTS));
+        assert!(!can_admit(3, 3, ART_SLOTS));
+        for purpose in [ART_SLOTS, CATALOG_SLOTS] { assert!(!can_admit(4, 1, purpose)); }
+        assert!(can_admit(4, 1, MEDIA_SLOTS));
+        assert!(can_admit(5, 1, MEDIA_SLOTS));
+        assert!(!can_admit(6, 1, MEDIA_SLOTS));
+    }
+    #[test]
+    fn sustained_catalog_traffic_alternates_with_artwork_and_preserves_fifo() {
+        let queue = [(1,CATALOG_SLOTS),(2,ART_SLOTS),(3,CATALOG_SLOTS),(4,ART_SLOTS)];
+        assert_eq!(next_admission(3,0,false,&queue),Some(2));
+        assert_eq!(next_admission(3,1,true,&queue),Some(1));
+        assert_eq!(next_admission(3,3,false,&queue),Some(1));
+        let queue = [(1,ART_SLOTS),(2,CATALOG_SLOTS),(3,MEDIA_SLOTS)];
+        assert_eq!(next_admission(4,1,false,&queue),Some(3));
+        assert_eq!(next_admission(6,1,false,&queue),None);
+    }
 }

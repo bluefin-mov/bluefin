@@ -353,7 +353,7 @@ import SwiftUI
         XCTAssertNil(searchField(), "The field must be absent on entry")
 
         if #available(iOS 18, *) {
-            let list = try XCTUnwrap(find(UICollectionView.self, in: window) { $0.bounds.height > 100 })
+            let list = try XCTUnwrap(find(UIScrollView.self, in: window) { $0.bounds.height > 100 && $0.isScrollEnabled })
             list.setContentOffset(CGPoint(x: 0, y: -list.adjustedContentInset.top - 70), animated: false)
             try await settle()
             let field = try XCTUnwrap(searchField(), "Pulling past the top must reveal the field")

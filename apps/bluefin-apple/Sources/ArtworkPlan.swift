@@ -89,7 +89,8 @@ enum ArtworkPlan {
             // the known album once instead of probing the song's absent cover.
             append(item.AlbumId, "Primary", item.AlbumPrimaryImageTag, allowUntagged: true)
         }
-        append(item.ParentPrimaryImageItemId, "Primary", item.ParentPrimaryImageTag)
+        append(item.ParentPrimaryImageItemId, "Primary", item.ParentPrimaryImageTag,
+               allowUntagged: item.Type == "Audio" || item.Type == "MusicAlbum")
         if result.isEmpty { append(item.Id, "Primary", nil, allowUntagged: true) }
         return result
     }

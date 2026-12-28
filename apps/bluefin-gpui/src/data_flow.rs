@@ -1,6 +1,6 @@
 //! Reconcile sources when a user command or a completed job changes the model.
 //! Scroll, hover, momentum and player frames reuse the last committed data.
-use super::{Bluefin, Context, Shelf, Sort, Tile, catalog, editions, host, instance, plex_source};
+use super::{Bluefin, MusicSection, music_library, Context, Shelf, Sort, Tile, catalog, editions, host, instance, plex_source};
 
 #[derive(Default)]
 pub(super) struct LoadClock {
@@ -188,6 +188,20 @@ impl Bluefin {
         cx.notify();
     }
 
+    fn music_term(&self, term: &str) -> String {
+        if self.shelf != Shelf::Music || self.parent.is_some() {
+            return term.to_owned();
+        }
+        if term.is_empty() && self.music_lane == music_library::Lane::Albums
+            && matches!(self.music_page, music_library::Page::Library | music_library::Page::Discover) {
+            return String::new();
+        }
+        if term.is_empty() && self.music_section == MusicSection::Home {
+            return "music:Home|".into();
+        }
+        self.music_lane.term(term)
+    }
+
     pub(super) fn synchronize(&mut self, cx: &mut Context<Self>) {
         if !std::mem::take(&mut self.data_pending) {
             return;
@@ -203,7 +217,7 @@ impl Bluefin {
         self.sports_tick(cx);
         let sports_at = self.sports_start();
         let term = self.library_term();
-        let attached_term = if self.shelf == Shelf::Music && self.parent.is_none() { self.music_lane.term(&term) } else { term.clone() };
+        let attached_term = self.music_term(&term);
         self.attached.update(
             self.shelf,
             &attached_term,
@@ -266,7 +280,7 @@ impl Bluefin {
         {
             self.plex.notify_on_completion(cx);
         }
-        let music_term = if self.shelf == Shelf::Music && self.parent.is_none() { self.music_lane.term(&term) } else { term.clone() };
+        let music_term = self.music_term(&term);
         for (source, library) in [
             (instance::LIBRARY, &mut self.library),
             (instance::DEVICE, &mut self.on_device),

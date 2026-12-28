@@ -86,6 +86,10 @@ LYON = {
 IROH = "21eba9a79aacee3542db5ca2e820c8414e36f26f"
 TERMINAL = "1283c0f5b99a2961673249fa77c6b986efb5086c"
 UPSTREAM = {
+    "ed4ad631f22b05055c21a3a4127eb7cf6d75bb62": ("akhilles/crc-catalog", {
+        "LICENSES/Apache-2.0.txt": "d3cdb764b98283ee7c3a3cea8d374e2a2957322374378d1f3263f4d512741fc3",
+        "LICENSES/MIT.txt": "5ef8fcfb6cccec8fcae043c834099a60c8b7406408db576e026d2b7e67dc5cf5",
+    }),
     "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969": ("AccessKit/accesskit", {
         "AUTHORS": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
         "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",

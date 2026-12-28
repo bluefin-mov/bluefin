@@ -134,7 +134,7 @@ try{
   // All choices stay on this page, with a playable first row and Back to the system list.
   const documents = ctx.pages().length
   const location = page.url()
-  for (const system of ['nes','gb','gbc','chip','super']) {
+  for (const system of ['nes','gb','gbc','chip','super','sms','gg','sg','pce']) {
     await key('Enter')
     await snap('system-'+system)
     await game()
@@ -144,9 +144,9 @@ try{
     await key('ArrowLeft')
     assert.equal(ctx.pages().length,documents)
     assert.equal(page.url(),location)
-    if(system!=='super')await key('ArrowDown')
+    if(system!=='pce')await key('ArrowDown')
   }
-  await key('ArrowUp',4)
+  await key('ArrowUp',8)
   await key('Enter')
   await key('ArrowDown')
   // Original iNES cartridge. Wait for the PPU, then set a blue backdrop.

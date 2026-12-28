@@ -574,7 +574,7 @@ impl Bluefin {
         self.music_page = music_library::Page::Library;
         self.music_section = MusicSection::Library;
         self.apple_music.catalog = false;
-        self.music_lane = music_library::Lane::Songs;
+        self.music_lane = music_library::Lane::Albums;
         self.category.clear();
         self.source.clear();
         self.query.clear();
@@ -2447,8 +2447,18 @@ impl Bluefin {
                 .hover(|d| d.bg(rgba((ink << 8) | 34)))
                 .active(|d| d.opacity(0.72))
         };
+        if self.music_navigation_active() {
+            tools = tools
+                .child(tool("choose-files")
+                    .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round"/></svg>"#)
+                        .size(px(23.)).text_color(rgb(ink)))
+                    .on_click(cx.listener(|this,_,_,cx| {
+                        if this.shelf != Shelf::Music { this.browse(Shelf::Music); }
+                        this.transfer_music(cx);
+                    })));
+        }
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
-        {
+        if !self.music_navigation_active() {
             tools = tools.child(tool("choose-files")
                 .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" stroke="black" stroke-width="2.5" stroke-linecap="round"/></svg>"#)
                     .size(px(23.)).text_color(rgb(ink)))
@@ -2878,11 +2888,14 @@ impl Bluefin {
         if self.shelf == Shelf::Music && self.parent.is_none() {
             match self.music_page {
                 music_library::Page::Transfer => return list.child(header),
-                music_library::Page::Library if !self.searching && self.query.is_empty() => {
+                music_library::Page::Library | music_library::Page::Discover
+                    if !self.searching && self.query.is_empty() => {
                     if !filtered.is_empty() {
-                        header = header.child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).child("Songs"));
+                        header = header.child(div().pt_2().text_size(px(23.)).line_height(px(29.)).font_weight(FontWeight::BOLD)
+                            .child(if self.music_section == MusicSection::New { "New in Your Library" } else { "Recently Added" }));
                     }
                 }
+                _ if self.music_section == MusicSection::Home && !self.television => {}
                 _ => header = header.child(self.search_field(ink,cx)),
             }
         }
@@ -2893,7 +2906,9 @@ impl Bluefin {
         {
             return list.child(header).child(self.library_start(stage, ink, cx));
         }
-        if !(self.shelf == Shelf::Music && !self.my_library() && self.parent.is_none() && !self.television)
+        if !(self.shelf == Shelf::Music && self.parent.is_none() &&
+            !(self.television && !self.my_library()) &&
+            (self.music_page != music_library::Page::Collection || self.music_section != MusicSection::Library))
             && let Some(controls) = self.shuffle_bar(&filtered, ink, cx) {
             header = header.child(controls);
         }
@@ -3253,6 +3268,14 @@ impl Bluefin {
                 );
             }
         }
+        if self.shelf == Shelf::Music && self.parent.is_none() && !self.television {
+            if self.music_section == MusicSection::Search && !self.searching && self.query.is_empty() && !self.apple_music.catalog {
+                return list.child(header).child(self.music_categories(stage,cx));
+            }
+            if self.music_section == MusicSection::Home && !filtered.is_empty() {
+                return list.child(header).child(self.music_features(&filtered,stage,ink,cx));
+            }
+        }
         if self.shelf == Shelf::Music && (self.my_library() || self.parent.is_some()) && !filtered.is_empty() {
             return list.child(header).children(self.music_rows(&filtered, stage, ink, cx)).children(more_library);
         }
@@ -3326,8 +3349,7 @@ impl Bluefin {
                     .when(no_source, |d| d.child(
                         self.button("library-sources", "Manage sources", ink)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.browse(Shelf::Sources);
-                                this.changed(cx);
+                                this.transfer_music(cx);
                             })),
                     ));
             }
@@ -3976,6 +3998,12 @@ impl Bluefin {
             self.television,
         );
         self.strip.apply(&mut nav, &self.order);
+        let music_chrome = self.music_navigation_active();
+        if music_chrome {
+            nav.side = false;
+            nav.top = false;
+            nav.compact = size.width < px(790.) || size.height < px(540.);
+        }
         #[cfg(target_os = "tvos")]
         self.sidebar.apply(&mut nav);
         let expanded_guide =
@@ -4161,7 +4189,7 @@ impl Bluefin {
         let root = root.when(!floating, |d| d.pb(padding + bottom + native_dock));
         // The first 50pt are the Home controls with a 12pt gap. Put their
         // clearance in the scrolling content so the viewport reaches the top.
-        let toolbar = self.browse_header() && !expanded_guide;
+        let toolbar = (self.browse_header() || music_chrome) && !expanded_guide;
         let portrait = size.width < px(580.);
         let wide_home = self.shelf == Shelf::Home && self.parent.is_none() && !portrait;
         let top_inset = if floating { padding + area.origin.y } else { px(0.) };
@@ -4183,9 +4211,11 @@ impl Bluefin {
                 .gap_0()
                 .child(self.with_mini_player(guide, mini_inset, w, cx));
         }
-        let menu = self
-            .nav(&nav, if full { material::PAPER } else { ink }, w, cx)
-            .into_any_element();
+        let menu = if music_chrome {
+            self.music_bottom_navigation(cx).into_any_element()
+        } else {
+            self.nav(&nav, if full { material::PAPER } else { ink }, w, cx).into_any_element()
+        };
         let page = if self
             .detail
             .as_ref()
@@ -4225,7 +4255,7 @@ impl Bluefin {
             };
             let mark = (1. - offset / 52.).clamp(0., 1.);
             let home = self.shelf == Shelf::Home && self.parent.is_none();
-            let label = stage.width >= 710. || (stage.width >= 346. && portrait);
+            let label = stage.width >= 710. || (stage.width >= 346. && portrait && !music_chrome);
             let bar = div()
                 .absolute()
                 .top(top_inset)
@@ -4235,13 +4265,28 @@ impl Bluefin {
                 .items_center()
                 .justify_end()
                 .gap_2()
+                .when(music_chrome, |d| d.child(
+                    div().id("music-back").relative().flex_none().size(px(44.)).rounded_full()
+                        .flex().items_center().justify_center().cursor_pointer()
+                        .bg(rgba((ink << 8) | 12)).hover(|d| d.bg(rgba((ink << 8) | 24)))
+                        .child(gpui::svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m15 4-8 8 8 8" fill="none" stroke="black" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#)
+                            .size(px(21.)).text_color(rgb(ink)))
+                        .on_click(cx.listener(|this,_,_,cx| this.music_back(cx)))
+                ))
                 .when(home && portrait, |d| {
                     d.child(self.home_bar(stage, true, ink, cx).flex_1().min_w_0().opacity(mark))
                 })
                 .when(!home, |d| {
                     d.child(div().flex_1().min_w_0().truncate().opacity(mark)
-                        .text_size(px(if compact { 24. } else { 30. }))
-                        .font_weight(FontWeight::BOLD).child(self.browse_title().to_owned()))
+                        .text_size(px(if music_chrome {
+                            // Keep the three 44pt controls and the back button at their
+                            // normal size. Fit the Library label to the space between.
+                            let available = f32::from(size.width) - 248.;
+                            (available / 4.).clamp(17., if size.height < px(540.) { 30. } else { 34. })
+                        } else if compact { 24. } else { 30. }))
+                        .font_weight(FontWeight::BOLD).child(if music_chrome {
+                            self.detail.as_ref().map(|t|t.title.clone()).unwrap_or_else(||self.browse_title().to_owned())
+                        } else { self.browse_title().to_owned() }))
                 })
                 .child(self.browse_tools(label, ink, cx));
             div()
@@ -4322,7 +4367,8 @@ impl Bluefin {
             };
             // Scroll to the canvas edge. The bar floats above the content but
             // reserves enough trailing space to reach the very last control.
-            let x = padding + ((size.width - padding * 2. - px(580.)) * 0.5).max(px(0.));
+            let nav_limit = if music_chrome { 460. } else { 580. };
+            let x = padding + ((size.width - padding * 2. - px(nav_limit)) * 0.5).max(px(0.));
             root.flex_col().child(page).child(
                 div()
                     .absolute()
@@ -4330,7 +4376,7 @@ impl Bluefin {
                     .right(x + w.viewport_size().width - area.right())
                     .bottom(bottom + padding)
                     .rounded_full()
-                    .when(!self.preferences.glass, |d| d.bg(rgb(canvas)))
+                    .when(!self.preferences.glass && !music_chrome, |d| d.bg(rgb(canvas)))
                     .occlude()
                     .child(menu),
             )
@@ -4485,6 +4531,9 @@ fn capture_layouts() {
         ("music", 1180., 760., false, Shelf::Music),
         ("music-transfer-dark", 390., 844., false, Shelf::Music),
         ("music-phone", 390., 844., false, Shelf::Music),
+        ("music-landing-phone-dark", 390., 844., false, Shelf::Music),
+        ("music-landing-wide-dark", 1280., 720., false, Shelf::Music),
+        ("music-landing-landscape-dark", 844., 390., false, Shelf::Music),
         ("music-library-phone-dark", 390., 844., false, Shelf::Music),
         ("music-library-glass-dark", 390., 844., false, Shelf::Music),
         ("music-library-scroll-glass-dark", 390., 844., false, Shelf::Music),
@@ -4531,9 +4580,9 @@ fn capture_layouts() {
                     if name == "music-transfer-dark" {
                         root.music_page = music_library::Page::Transfer;
                     }
-                    if name.starts_with("music-library-") {
+                    if name.starts_with("music-library-") || name.starts_with("music-landing-") {
                         root.all_titles = true;
-                        root.music_page = music_library::Page::Collection;
+                        if name.starts_with("music-library-") { root.music_page = music_library::Page::Collection; }
                         root.music_lane = music_library::Lane::Albums;
                         root.library.rows = (1..=12).map(|i| {
                             let item = serde_json::from_value(serde_json::json!({
@@ -4542,6 +4591,14 @@ fn capture_layouts() {
                             })).unwrap();
                             instance::tile(&item, "Music".into(), Shelf::Music, None).unwrap()
                         }).collect();
+                        if name.starts_with("music-landing-") {
+                            // Distinct test pixels exercise the actual thumbnail renderer.
+                            for n in 1..=12 {
+                                let swatch = image::RgbaImage::from_fn(128,128,|x,y|
+                                    image::Rgba([(x+21*n) as u8,(y+31*n) as u8, (x+y+100) as u8,255]));
+                                root.library.seed_cover(uuid::Uuid::from_u128(n.into()),image_for(swatch));
+                            }
+                        }
                         assert_eq!(root.results().len(), 12);
                     }
                     match name {

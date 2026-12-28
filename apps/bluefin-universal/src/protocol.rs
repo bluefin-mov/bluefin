@@ -18,7 +18,7 @@ impl ArtworkError {
             200..=299 => None,
             401 => Some(Self::Unauthorized),
             403 => Some(Self::Denied),
-            404 => Some(Self::Missing),
+            404 | 410 => Some(Self::Missing),
             400 | 413 | 415 | 422 => Some(Self::Invalid),
             _ => Some(Self::Retryable("Artwork is unavailable".into())),
         }
@@ -531,6 +531,10 @@ impl DeviceSignIn {
     }
 }
 
+fn nullable_image_tags<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<std::collections::BTreeMap<String, String>, D::Error> {
+    Ok(Option::<std::collections::BTreeMap<String, String>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct Item {
@@ -575,6 +579,16 @@ pub struct Item {
     pub can_download: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_primary_image_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_primary_image_item_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "nullable_image_tags", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub image_tags: std::collections::BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artists: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -902,6 +916,42 @@ pub async fn card_artwork(
         .map_err(|e| e.to_string())
 }
 
+/// Songs without their own tagged cover inherit their verified album artwork.
+/// This identity also shares one decoded image and one in-flight request among
+/// the album and its songs. Titles and filenames never establish identity.
+pub fn card_artwork_id(item: &Item) -> Uuid {
+    music_artwork_ids(item).into_iter().next().unwrap_or(item.id)
+}
+
+fn music_artwork_ids(item: &Item) -> Vec<Uuid> {
+    let mut ids = vec![item.id];
+    if item.kind == "Audio" {
+        if let Some(album) = item.album_id.filter(|id| !id.is_nil()).or(item.parent_primary_image_item_id).filter(|id| !id.is_nil() && *id != item.id) {
+            if item.image_tags.get("Primary").is_some_and(|tag| !tag.is_empty()) {
+                ids.push(album);
+            } else { ids = vec![album]; }
+        }
+    }
+    ids
+}
+
+/// Only confirmed absence permits trying another known same-library image.
+/// Authorization, backoff and transport failures stay terminal.
+pub async fn item_card_artwork(session: &Session, item: &Item, wide: bool, poster: bool) -> Result<Vec<u8>> {
+    if !matches!(item.kind.as_str(), "Audio" | "MusicAlbum" | "MusicArtist" | "Playlist") {
+        return card_artwork(session, item.id, wide, poster).await;
+    }
+    let mut missing = ArtworkError::Missing;
+    for id in music_artwork_ids(item) {
+        match image_bytes(session, id, ImageKind::Card).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(ArtworkError::Missing) => { missing = ArtworkError::Missing; }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err(missing.to_string())
+}
+
 // A closed set of same-library image paths, shared by native and web
 // transports. Title artwork must preserve transparency end to end.
 #[derive(Clone, Copy)]
@@ -1068,4 +1118,57 @@ async fn image_bytes(
             .and_then(|status| ArtworkError::status(status as u16))
             .unwrap_or_else(|| ArtworkError::Retryable("Artwork unavailable".into()))
     })
+}
+
+
+#[cfg(test)]
+mod music_artwork_tests {
+    use super::*;
+    #[test]
+    fn nas_music_metadata_preserves_album_cover_identity_and_never_matches_titles() {
+        let song=Uuid::from_u128(31); let album=Uuid::from_u128(32);
+        let mut item: Item=serde_json::from_value(json!({"Id":song,"Type":"Audio","AlbumId":album,
+            "AlbumPrimaryImageTag":"revision","ImageTags":{},"Name":"Shared title"})).unwrap();
+        let nullable: Item = serde_json::from_value(json!({"Id":song,"Type":"Audio","AlbumId":album,"ImageTags":null})).unwrap();
+        assert_eq!(card_artwork_id(&nullable),album);
+        let inherited: Item = serde_json::from_value(json!({"Id":song,"Type":"Audio","AlbumId":Uuid::nil(),"ParentPrimaryImageItemId":album})).unwrap();
+        assert_eq!(card_artwork_id(&inherited),album);
+        assert_eq!(item.album_primary_image_tag.as_deref(),Some("revision"));
+        assert_eq!(music_artwork_ids(&item),[album]);
+        assert_eq!(card_artwork_id(&item),album);
+        item.image_tags.insert("Primary".into(),"own-version".into());
+        assert_eq!(music_artwork_ids(&item),[song,album]);
+        item.album_id=None; item.image_tags.clear();
+        assert_eq!(music_artwork_ids(&item),[song]);
+        let again: Item=serde_json::from_value(serde_json::to_value(&item).unwrap()).unwrap();
+        assert_eq!(card_artwork_id(&again),song);
+    }
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn tagged_song_cover_falls_back_to_its_album_only_after_confirmed_absence() {
+        for status in [401u16,403,404,410] {
+            let server=tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let base=Url::parse(&format!("http://{}/",server.server_addr())).unwrap();
+            let song=Uuid::from_u128(41); let album=Uuid::from_u128(42);
+            let task=std::thread::spawn(move || {
+                let count=if matches!(status,404|410){2}else{1};
+                for index in 0..count {
+                    let request=server.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+                    let id=if index==0 {song}else{album};
+                    assert!(request.url().starts_with(&format!("/Items/{}/Images/Primary?",id.simple())));
+                    assert!(request.url().contains("maxWidth=384"));
+                    assert!(request.headers().iter().any(|h|h.field.equiv("Authorization")));
+                    request.respond(tiny_http::Response::from_data(b"synthetic-raster".to_vec())
+                        .with_status_code(if index==0 {status}else{200})).unwrap();
+                }
+            });
+            let session=Session{base,token:"synthetic-token".into(),user:Uuid::from_u128(43)};
+            let mut item=Item{id:song,kind:"Audio".into(),album_id:Some(album),..Default::default()};
+            item.image_tags.insert("Primary".into(),"revision".into());
+            let result=tokio::runtime::Runtime::new().unwrap().block_on(item_card_artwork(&session,&item,false,false));
+            task.join().unwrap();
+            if matches!(status,404|410){assert_eq!(result.unwrap(),b"synthetic-raster");}
+            else {assert!(result.unwrap_err().contains("not authorized"));}
+        }
+    }
 }

@@ -543,3 +543,75 @@ mod tests {
         }
     }
 }
+
+impl Bluefin {
+    pub(super) fn music_navigation_active(&self) -> bool {
+        !cfg!(target_os = "tvos") && !self.television
+            && (self.shelf == Shelf::Music
+                || self.shelf == Shelf::Radio && self.music_section == MusicSection::Radio)
+    }
+
+    pub(super) fn music_back(&mut self, cx: &mut Context<Self>) {
+        if self.detail.is_some() {
+            self.close_detail();
+        } else if self.parent.is_some()
+            || self.music_page == music_library::Page::Transfer
+            || self.music_page == music_library::Page::Collection && self.music_section == MusicSection::Library
+        {
+            self.parent = None;
+            self.music_home(cx);
+        } else {
+            self.browse(Shelf::Home);
+        }
+        self.changed(cx);
+    }
+
+    pub(super) fn music_bottom_navigation(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let accent = 0xabb8ff;
+        let glass = || div().absolute().inset_0().rounded_full()
+            .child(material::navigation(34., material::PAPER))
+            .bg(rgba(0x252529b8))
+            .border_1().border_color(rgba(0xffffff22));
+        let mut tabs = div().id("music-bottom-tabs").relative().flex().flex_1().min_w_0()
+            .items_center().h(px(66.)).p(px(5.)).rounded_full()
+            .child(glass());
+        for (id, section, title, path) in [
+            ("music-tab-home", MusicSection::Home, "Home", "M3 10.5 12 3l9 7.5M5 9v11h5v-6h4v6h5V9"),
+            ("music-tab-new", MusicSection::New, "New", "M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 14h7v7h-7Z"),
+            ("music-tab-radio", MusicSection::Radio, "Radio", "M12 10v11M8 21h8M9 7a4 4 0 0 0 0 6M15 7a4 4 0 0 1 0 6M6 4a8 8 0 0 0 0 12M18 4a8 8 0 0 1 0 12"),
+            ("music-tab-library", MusicSection::Library, "Library", "M4 4h3v16H4ZM10 4h3v16h-3ZM16 4l3-1 4 16-3 1Z"),
+        ] {
+            let selected = self.music_section == section;
+            let color = if selected { accent } else { 0xeaeaec };
+            let icon = gpui::svg().data(format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{path}" fill="none" stroke="black" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>"#).as_bytes());
+            tabs = tabs.child(div().id(id).relative().flex().flex_1().min_w_0().h(px(56.))
+                .items_center().justify_center().cursor_pointer()
+                .child(div().relative().w_full().max_w(px(90.)).h(px(54.)).rounded_full().flex().flex_col()
+                    .items_center().justify_center().gap(px(3.))
+                    .when(selected, |d| d.bg(rgba(0xffffff20)).border_1().border_color(rgba(0xffffff12)))
+                    .hover(|d| d.bg(rgba(0xffffff18)))
+                    .child(icon.size(px(23.)).text_color(rgb(color)))
+                    .child(div().text_size(px(10.)).line_height(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD).text_color(rgb(color)).child(title)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.parent = None;
+                    this.close_detail();
+                    this.select_music_section(section, cx);
+                })));
+        }
+        let selected = self.music_section == MusicSection::Search;
+        let search = div().id("music-tab-search").relative().flex_none().size(px(66.))
+            .rounded_full().cursor_pointer()
+            .child(glass()).flex().items_center().justify_center()
+            .when(selected, |d| d.child(div().absolute().top(px(6.)).bottom(px(6.)).left(px(6.)).right(px(6.)).rounded_full().bg(rgba(0xffffff20))))
+            .child(nav_icon(Shelf::Search).relative().size(px(25.))
+                .text_color(rgb(if selected { accent } else { 0xeaeaec })))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.parent = None;
+                this.close_detail();
+                this.select_music_section(MusicSection::Search, cx);
+            }));
+        div().id("music-bottom-navigation").flex().w_full().h(px(66.)).items_center().gap(px(10.))
+            .child(tabs).child(search)
+    }
+}

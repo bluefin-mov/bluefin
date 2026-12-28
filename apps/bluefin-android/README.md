@@ -89,7 +89,7 @@ app. Device testing is still required for rendering, IME, TV focus and playback.
 
 ## Play a local game
 
-In **Games → Emulators**, select NES, Game Boy, Game Boy Color, CHIP-8 or Super-CHIP. The first game on each page runs in the app. In **Games → My games → Add game files**, choose a supported .nes, .gb, .gbc, .ch8, .sc8, .sch8 or .bluefin-level file. Use files you have permission to play. The system picker passes up to 64 selections to this session. The shared player checks their contents. Choose **Add game source** for an HTTPS collection. Remembering the address and opting into automatic updates are separate actions on each device.
+In **Games → Emulators**, select NES, Game Boy, Game Boy Color, Master System, Game Gear, SG-1000, PC Engine, CHIP-8 or Super-CHIP. The first game on each page runs in the app. In **Games → My games → Add game files**, choose a supported .nes, .gb, .gbc, .sms, .gg, .sg, .sg1000, .pce, .ch8, .sc8, .sch8 or .bluefin-level file. Use files you have permission to play. The system picker passes up to 64 selections to this session. The shared player checks their contents. Choose **Add game source** for an HTTPS collection. Remembering the address and opting into automatic updates are separate actions on each device.
 
 On the Android app, the D-pad steers a cartridge game. Press X for NES A, Y for NES B, Select for NES Select, A for Start, and B for the pause menu. You can also use the labeled buttons on the screen. See the [Games guide](../bluefin-gpui/GAMES.md) for supported cartridges, controls and the level format.
 

@@ -317,7 +317,11 @@ fn save(tile: &Tile, time: Option<i64>) -> Result<(), ()> {
 impl Bluefin {
     pub(super) fn filter_music_lane(&self, rows: &mut Vec<&Tile>) {
         let lane = self.music_lane;
-        rows.retain(|t| lane.accepts(t));
+        // Library can receive tracks when a provider has no album index.
+        let include_tracks = lane == Lane::Albums
+            && self.query.is_empty()
+            && matches!(self.music_page, super::music_library::Page::Library | super::music_library::Page::Discover);
+        rows.retain(|t| lane.accepts(t) || (include_tracks && Lane::Songs.accepts(t)));
         if !matches!(lane, Lane::Favorites | Lane::Recent) {
             return;
         }

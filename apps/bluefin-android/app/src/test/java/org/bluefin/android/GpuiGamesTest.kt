@@ -22,6 +22,19 @@ class GpuiGamesTest {
         assertNotEquals(gameDigest(address.toByteArray()), gameDigest((address + "2").toByteArray()))
         assertThrows(Exception::class.java) { gpuiGamePlan(URI(address), manifest("demo.sc8.exe")) }
     }
+    @Test fun segaAndPcEngineFilesKeepTheirSystemAndBoundedInput() {
+        for ((ext, kind) in listOf("SMS" to "sms", "gg" to "gamegear", "sg" to "sg1000", "SG1000" to "sg1000", "pce" to "pce")) {
+            val entry = gpuiGamePlan(URI(address), manifest("game.$ext")).single()
+            assertEquals(kind, entry.kind)
+            assertEquals(4194304, entry.limit)
+            assertTrue(gpuiGameFile("x.$ext", 2))
+            assertTrue(gpuiGameFile("game.$ext", 4194304))
+            assertFalse(gpuiGameFile("game.$ext", 4194305))
+            assertFalse(gpuiGameFile("game.$ext", 1))
+            assertFalse(gpuiGameFile("game.$ext.exe", 100))
+            assertThrows(Exception::class.java) { gpuiGamePlan(URI(address), manifest("game.$ext.exe")) }
+        }
+    }
     @Test fun addressesRequireHttpsWithoutAmbientCredentials() {
         assertNotNull(gpuiGameSourceAddress(address))
         assertNotNull(gpuiGameSourceAddress("https://library.local:8443/games.bluefin-games"))

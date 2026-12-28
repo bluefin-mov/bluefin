@@ -296,12 +296,14 @@ export async function recentMeshHome(scope, rows) {
 // cache, signal a journal change or include them in a recovery backup.
 // Bind the full library/item/variant digest and timestamp as authenticated
 // data. A collision in the fixed slot table is an ordinary miss.
-const artLimit = 160 * 1024
-async function artSlot(owner, digest, data) {
+// Bound storage by image class. A large backdrop must never evict a grid
+// thumbnail. Only the authenticated renderer requests the large class.
+async function artSlot(owner, digest, data, large) {
+  const artLimit = (large ? 768 : 160) * 1024
   const db = await database()
   const active = () => storageMode === 'persistent' && profile() === owner
   if (!active()) return
-  const slot = 'art-' + (parseInt(digest.slice(0,4),16) % 96)
+  const slot = (large ? 'hero-art-' : 'art-') + (parseInt(digest.slice(0,4),16) % (large ? 12 : 256))
   const params = (iv,at) => ({name:'AES-GCM',iv,
     additionalData:new TextEncoder().encode('bluefin-recent-art-v1|' + digest + '|' + at)})
   const now = Date.now()
@@ -320,12 +322,12 @@ async function artSlot(owner, digest, data) {
   if (active()) return new Uint8Array(result)
 }
 
-export async function recentMeshArt(digest, data) {
+export async function recentMeshArt(digest, data, large = false) {
   const owner = profile()
   if (storageMode !== 'persistent' || !owner?.libraryKey || owner.temporary || !/^[a-f0-9]{64}$/.test(digest)) return
   let timer
   try {
-    const work = artSlot(owner,digest,data)
+    const work = artSlot(owner,digest,data,large === true)
     if (data !== undefined) return await work
     return await Promise.race([work,new Promise(resolve => {timer=setTimeout(resolve,100)})])
   } catch { /* unavailable, expired or replaced */ }

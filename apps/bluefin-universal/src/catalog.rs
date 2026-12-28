@@ -81,6 +81,11 @@ impl Request {
                 "Overview,RunTimeTicks,SeriesName,SeriesId,SeasonId,ParentId,ProviderIds,CanDownload".into(),
             ),
         ];
+        if types.split(',').any(|kind| matches!(kind, "Audio" | "MusicAlbum" | "MusicArtist" | "Playlist")) {
+            if let Some((_, fields)) = query.iter_mut().find(|(key, _)| *key == "Fields") {
+                fields.push_str(",Genres");
+            }
+        }
         if !types.is_empty() {
             query.push(("IncludeItemTypes", types.into()));
         }
@@ -615,14 +620,24 @@ pub async fn home_with_progress(session: &Session, ready: impl Fn(&str, &[Item])
     // and let the other reads reuse these connections.
     let (resume, next, latest, recommendations) =
         if cfg!(target_arch = "wasm32") && crate::mesh::is_mesh(&session.token) {
-            let resume = resume.await;
-            if let Err(e) = &resume
-                && access_denied(e)
-            {
-                return Err(e.clone());
-            }
-            let (next, latest) = futures_util::join!(next, latest);
-            (resume, next, latest, suggestions.await)
+            // Start recommendations beside the first visible shelf, then
+            // overlap the other two shelves. At most three catalog reads run,
+            // leaving one ordinary slot for visible art and two for media.
+            let shelves = async {
+                let resume = resume.await;
+                if let Err(e) = &resume
+                    && access_denied(e)
+                {
+                    return Err(e.clone());
+                }
+                let (next, latest) = futures_util::join!(next, latest);
+                Ok((resume, next, latest))
+            };
+            let (shelves, recommendations) = futures_util::try_join!(
+                shelves, async { Ok::<_, String>(suggestions.await) }
+            )?;
+            let (resume, next, latest) = shelves;
+            (resume, next, latest, recommendations)
         } else {
             futures_util::join!(resume, next, latest, suggestions)
         };
@@ -946,6 +961,36 @@ mod tests {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod http_tests {
     use super::*;
+    #[test]
+    fn home_publishes_a_real_shelf_before_recommendations_finish() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = url::Url::parse(&format!("http://{}/", server.server_addr())).unwrap();
+        let (progress, published) = std::sync::mpsc::channel::<(String, usize)>();
+        let worker = std::thread::spawn(move || {
+            let mut suggestions = None;
+            for _ in 0..4 {
+                let request = server.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+                if request.url().starts_with("/Bluefin/Home/Recommendations") {
+                    suggestions = Some(request);
+                } else {
+                    let row = json!({"Id":Uuid::from_u128(1),"Name":"Disposable movie","Type":"Movie"});
+                    request.respond(tiny_http::Response::from_string(json!({"Items":[row]}).to_string())).unwrap();
+                }
+            }
+            // Completion of a slow recommendation read cannot gate real cards.
+            let (title, count) = published.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            assert!(!title.is_empty());
+            assert_eq!(count, 1);
+            suggestions.unwrap().respond(tiny_http::Response::from_string(
+                json!({"recommendations":[],"searchHistorySupported":false}).to_string())).unwrap();
+        });
+        let session = Session { base, token:"catalog-test".into(), user:Uuid::from_u128(1) };
+        let result = tokio::runtime::Runtime::new().unwrap().block_on(home_with_progress(&session,
+            move |title,items| { let _ = progress.send((title.to_owned(),items.len())); }));
+        assert_eq!(result.unwrap().shelves.len(), 3);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn only_http_404_retries_the_legacy_recommendation_route() {
         for status in [404, 403, 503] {

@@ -60,3 +60,4 @@ if __name__ == "__main__":
     for target in targets:
         check(target)
     subprocess.check_call(["python3", "-B", "scripts/game-runtime-notices.py", "--check"], cwd=ROOT)
+    subprocess.check_call(["python3", "-B", "scripts/test_game_runtime_notices.py"], cwd=ROOT)

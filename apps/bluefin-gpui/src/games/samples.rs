@@ -1,4 +1,7 @@
 mod handheld;
+mod hucard;
+mod sega;
+use cartridge::Kind;
 mod nes;
 
 use super::*;
@@ -11,18 +14,24 @@ pub(super) enum System {
     Color,
     Chip,
     SuperChip,
+    Cart(Kind),
 }
 
 impl System {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 9] = [
         Self::Nes,
         Self::GameBoy,
         Self::Color,
         Self::Chip,
         Self::SuperChip,
+        Self::Cart(Kind::MasterSystem),
+        Self::Cart(Kind::GameGear),
+        Self::Cart(Kind::Sg1000),
+        Self::Cart(Kind::PcEngine),
     ];
     pub fn name(self) -> &'static str {
         match self {
+            Self::Cart(k) => k.name(),
             Self::Nes => "NES",
             Self::GameBoy => "Game Boy",
             Self::Color => "Game Boy Color",
@@ -32,6 +41,7 @@ impl System {
     }
     pub fn files(self) -> &'static str {
         match self {
+            Self::Cart(k) => k.files(),
             Self::Nes => "Supported .nes cartridges",
             Self::GameBoy => "Original .gb cartridges",
             Self::Color => "Color and dual-mode .gbc cartridges",
@@ -50,6 +60,10 @@ impl System {
     pub fn example(self) -> Option<(&'static str, &'static str)> {
         Some(match self {
             Self::Chip => return None,
+            Self::Cart(Kind::PcEngine) => (hucard::NAME, hucard::TIP),
+            Self::Cart(Kind::GameGear) => ("Star Quay Pocket", sega::TIP),
+            Self::Cart(Kind::Sg1000) => ("Star Quay Classic", sega::TIP),
+            Self::Cart(Kind::MasterSystem) => (sega::NAME, sega::TIP),
             Self::Nes => (nes::NAME, nes::TIP),
             Self::GameBoy => (handheld::NAME, handheld::TIP),
             Self::Color => ("Harbor Catch Color", handheld::TIP),
@@ -62,6 +76,9 @@ impl System {
     fn profile(game: &Personal) -> Option<Self> {
         Some(match game {
             Personal::MemoryNes(_) => Self::Nes,
+            Personal::MemoryCart(kind, _) => Self::Cart(*kind),
+            #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
+            Personal::Cart(kind, _) => Self::Cart(*kind),
             Personal::MemoryHandheld(bytes) => {
                 if matches!(bytes.get(0x143), Some(0x80 | 0xc0)) {
                     Self::Color
@@ -148,6 +165,13 @@ impl Games {
             return;
         }
         let game = match system {
+            System::Cart(kind) => Personal::MemoryCart(
+                kind,
+                match kind {
+                    Kind::PcEngine => hucard::cartridge(),
+                    _ => sega::cartridge(kind == Kind::GameGear, kind == Kind::Sg1000),
+                },
+            ),
             System::Nes => Personal::MemoryNes(nes::cartridge()),
             System::GameBoy | System::Color => {
                 Personal::MemoryHandheld(handheld::cartridge(system == System::Color))
@@ -219,7 +243,7 @@ mod tests {
         }
     }
     #[test]
-    fn profiles_separate_classic_and_super_and_both_handheld_modes() {
+    fn profiles_deduplicate_aliases_but_keep_systems_separate() {
         let mut g = Games::default();
         for (ext, b) in [
             ("chip", vec![0x12, 0]),
@@ -229,13 +253,80 @@ mod tests {
             ("gb", handheld::cartridge(false)),
             ("gbc", handheld::cartridge(true)),
             ("nes", nes::cartridge()),
+            ("sms", sega::cartridge(false, false)),
+            ("gg", sega::cartridge(true, false)),
+            ("gamegear", sega::cartridge(true, false)),
+            ("sg", sega::cartridge(false, true)),
+            ("sg1000", sega::cartridge(false, true)),
+            ("pce", hucard::cartridge()),
         ] {
             g.add(ext.into(), Games::parse_bytes(ext, b).unwrap());
         }
-        assert_eq!(g.personal.len(), 5);
+        assert_eq!(g.personal.len(), System::ALL.len());
         for s in System::ALL {
             assert_eq!(g.games_for(s).count(), 1, "{s:?}");
         }
         assert!(Games::parse_bytes("schip", vec![0; chip::LIMIT + 1]).is_none());
+    }
+
+    #[test]
+    fn imported_cartridges_render_accept_input_and_produce_timed_audio() {
+        for (kind, rom, dimensions) in [
+            (
+                Kind::MasterSystem,
+                sega::cartridge(false, false),
+                (256, 192),
+            ),
+            (Kind::GameGear, sega::cartridge(true, false), (160, 144)),
+            (Kind::Sg1000, sega::cartridge(false, true), (256, 192)),
+            (Kind::PcEngine, hucard::cartridge(), (256, 224)),
+        ] {
+            for len in [0, 512, rom.len() - 1, cartridge::LIMIT + 1] {
+                assert!(!kind.accepts(len));
+            }
+            let mut player = cartridge::Player::new(kind, rom).unwrap();
+            let mut audio = 0;
+            // The Sega boot program clears VRAM before drawing the first catcher.
+            for _ in 0..24 {
+                player.frame(0).unwrap();
+                audio += player.sound.0.len();
+            }
+            assert_eq!(
+                (player.video.width, player.video.height),
+                dimensions,
+                "{kind:?}"
+            );
+            assert!((15.0..18.0).contains(&player.video.step_ms));
+            assert!((17_000..21_000).contains(&audio), "{kind:?} {audio}");
+            let before = player.video.pixels.clone();
+            for _ in 0..8 {
+                player
+                    .frame(if kind == Kind::PcEngine { 16 } else { 4 })
+                    .unwrap();
+            }
+            let pixels = player.video.pixels.chunks_exact(4);
+            if kind == Kind::PcEngine {
+                assert!(
+                    pixels
+                        .into_iter()
+                        .any(|c| c[0] > 180 && c[1] < 100 && c[2] < 100),
+                    "miss flashes red"
+                );
+            } else {
+                let cyan = if kind == Kind::Sg1000 {
+                    [66, 235, 245]
+                } else {
+                    [0, 255, 255]
+                };
+                let x = |bytes: &[u8]| {
+                    bytes.chunks_exact(4).position(|c| c[..3] == cyan).unwrap()
+                        % dimensions.0 as usize
+                };
+                assert!(
+                    x(&player.video.pixels) < x(&before),
+                    "{kind:?} left moves the catcher"
+                );
+            }
+        }
     }
 }
