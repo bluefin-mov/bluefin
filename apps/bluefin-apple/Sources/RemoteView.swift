@@ -3,6 +3,14 @@ import Foundation
 #if !os(tvOS)
 import WebKit
 #endif
+#if os(iOS) && !targetEnvironment(macCatalyst)
+import SafariServices
+#endif
+
+/// Public navigation only. The browser owns the passkey and linked devices.
+enum PersonalRemote {
+    static let url = URL(string: "https://bluefin.mov/#remote")!
+}
 
 struct RemoteDestination: Identifiable {
     let url: URL
@@ -19,7 +27,7 @@ struct RemoteDestination: Identifiable {
         guard address.utf8.count <= 512,
               address.range(of: #"^https://[a-zA-Z0-9.-]+(?::[1-9][0-9]{0,4})?/(stream\.html\?hostId=(0|[1-9][0-9]{0,9})&appId=(0|[1-9][0-9]{0,9}))\z"#, options: .regularExpression) != nil,
               var parts = URLComponents(string: address), let host = parts.host?.lowercased(),
-              host.utf8.count <= 253, (parts.port ?? 443) <= 65535,
+              host != PersonalRemote.url.host, host.utf8.count <= 253, (parts.port ?? 443) <= 65535,
               parts.url?.absoluteString == address else { return nil }
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
         guard let last = labels.last, labels.allSatisfy({
@@ -154,6 +162,141 @@ struct RemoteVideoPacket {
 struct RemoteView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
+    #if !os(tvOS)
+    @Environment(\.openURL) private var openURL
+    @State private var notice = ""
+    #endif
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+    @State private var safari = RemoteSafariAnchor.Presenter()
+    #endif
+
+    var body: some View {
+        ScrollView {
+            #if os(tvOS)
+            HStack(alignment: .top, spacing: 56) {
+                BluefinQrCode(text: PersonalRemote.url.absoluteString, maximumArtworkWidth: 320)
+                    .frame(width: 360)
+                    .accessibilityIdentifier("personalRemoteQR")
+                    .focusSection()
+                choices.focusSection()
+            }
+            .frame(maxWidth: 1360).padding(40)
+            .onExitCommand { dismiss() }
+            #else
+            choices.frame(maxWidth: 600).padding(24)
+            #endif
+        }
+    }
+
+    private var choices: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Remote").font(.largeTitle.bold())
+            Label("Your devices", systemImage: "key.fill")
+                .font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            #if os(tvOS)
+            Text("Scan with your phone’s camera or open this link on a computer. Personal Remote runs on that device. Apple TV has no web browser.")
+            Text(verbatim: PersonalRemote.url.absoluteString).font(.headline)
+            #endif
+            Text("Unlock bluefin.mov on both devices with the same personal passkey. Choose your device in Remote. If it’s missing, link it in Connect.")
+            #if !os(tvOS)
+            browserActions
+            #endif
+            Divider()
+            Text("Optional gateway").font(.headline).accessibilityAddTraits(.isHeader)
+            #if os(tvOS)
+            Text("To view a desktop on this TV, use your own paired Moonlight Web gateway and its separate account.")
+            #else
+            Text("Already have a paired Moonlight Web gateway? It uses a separate account.")
+                .foregroundStyle(.secondary)
+            #endif
+            NavigationLink {
+                RemoteGatewayView()
+            } label: {
+                Label("Use Moonlight Web", systemImage: "desktopcomputer")
+            }
+            .bluefinActionStyle()
+            .accessibilityIdentifier("openRemoteGateway")
+            Button("Done") { dismiss() }.bluefinActionStyle()
+        }
+    }
+
+    #if !os(tvOS)
+    @ViewBuilder private var browserActions: some View {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        Button {
+            guard phase == .active else { return }
+            notice = safari.open() ? "" : "Couldn’t open Remote here. Try your default browser."
+        } label: {
+            Label("Open personal Remote", systemImage: "safari")
+        }
+        .bluefinActionStyle(primary: true)
+        .background(RemoteSafariAnchor(presenter: safari))
+        .accessibilityIdentifier("openPersonalRemote")
+        #endif
+        Button {
+            guard phase == .active else { return }
+            notice = ""
+            openURL(PersonalRemote.url) { accepted in
+                if !accepted { notice = "Couldn’t open the browser. Paste the link into Safari." }
+            }
+        } label: {
+            Label("Open in default browser", systemImage: "arrow.up.right.square")
+        }
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        .bluefinActionStyle()
+        #else
+        .bluefinActionStyle(primary: true)
+        #endif
+        .accessibilityIdentifier("openRemoteInBrowser")
+        Text("Already linked in Safari? Paste this link into the Safari profile you used to link your devices.")
+            .font(.subheadline).foregroundStyle(.secondary)
+        Text(verbatim: PersonalRemote.url.absoluteString).textSelection(.enabled)
+        #if os(iOS) || os(visionOS)
+        Button {
+            guard phase == .active else { return }
+            UIPasteboard.general.setItems([["public.utf8-plain-text": PersonalRemote.url.absoluteString]],
+                                          options: [.localOnly: true])
+            notice = "Link copied for Safari."
+        } label: {
+            Label("Copy link for Safari", systemImage: "doc.on.doc")
+        }
+        .accessibilityIdentifier("copyPersonalRemote")
+        #endif
+        if !notice.isEmpty { Text(notice).font(.callout) }
+    }
+    #endif
+}
+
+#if os(iOS) && !targetEnvironment(macCatalyst)
+// Only the anchor is a child of SwiftUI. Present Safari itself modally in
+// this window, with its standard origin display and dismissal controls.
+private struct RemoteSafariAnchor: UIViewControllerRepresentable {
+    @MainActor final class Presenter {
+        weak var anchor: UIViewController?
+
+        func open() -> Bool {
+            guard let anchor, anchor.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
+                  anchor.presentedViewController == nil else { return false }
+            let browser = SFSafariViewController(url: PersonalRemote.url)
+            anchor.present(browser, animated: true)
+            return browser.presentingViewController != nil
+        }
+    }
+
+    let presenter: Presenter
+    func makeUIViewController(context: Context) -> UIViewController {
+        let anchor = UIViewController()
+        anchor.view.backgroundColor = .clear
+        presenter.anchor = anchor
+        return anchor
+    }
+    func updateUIViewController(_ controller: UIViewController, context: Context) {}
+}
+#endif
+
+private struct RemoteGatewayView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var phase
     @State private var address = ""
     @State private var destination: RemoteDestination?
     @State private var issue = ""
@@ -185,8 +328,8 @@ struct RemoteView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        Text("Remote").font(.largeTitle.bold())
-                        Text("For linked Bluefin devices, open bluefin.mov in a passkey-enabled browser and unlock the same personal passkey on both devices. Choose your device in Connect, then Remote. This separate gateway option uses your own computer. Respect service terms and capture restrictions.")
+                        Text("Moonlight Web gateway").font(.largeTitle.bold())
+                        Text("Use a dedicated gateway account for your own computer. Respect service terms and capture restrictions.")
                         #if os(tvOS)
                         Text("Paste your paired Moonlight Web Desktop link. Enable WebSocket transport and stereo audio on your private gateway.")
                         #else
@@ -222,7 +365,7 @@ struct RemoteView: View {
                             pendingReview = target.id
                             review = target
                         }.accessibilityIdentifier("reviewRemote")
-                        Button("Done") { dismiss() }
+                        Button("Back to Remote") { dismiss() }
                     }.padding().frame(maxWidth: 860)
                 }
             }

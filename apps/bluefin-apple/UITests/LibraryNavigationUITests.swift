@@ -192,6 +192,50 @@ import UIKit
         }
     }
 
+    func testRemoteOffersPersonalDevicesBeforeGatewayReview() {
+        continueAfterFailure = false
+        XCUIDevice.shared.orientation = .portrait
+        let app = XCUIApplication()
+        application = app
+        app.launchArguments = ["--bluefin-ui-library-navigation", "-bluefin.tabOrder", "1,2,3,4,5,0"]
+        app.launch()
+        let back = app.buttons["backToMore"]
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        back.tap()
+        XCTAssertTrue(app.buttons["editTabs"].waitForExistence(timeout: 10))
+
+        // The fixture uses large accessibility text. Scroll within More and
+        // the sheet without opening a website or contacting a gateway.
+        func reveal(_ button: XCUIElement) {
+            for _ in 0..<6 {
+                if button.exists && button.isHittable { return }
+                app.swipeUp()
+            }
+            XCTAssertTrue(button.isHittable)
+        }
+        let remote = app.buttons["more-remote"]
+        reveal(remote)
+        remote.tap()
+        let personal = app.buttons["openPersonalRemote"]
+        let gateway = app.buttons["openRemoteGateway"]
+        let review = app.buttons["reviewRemote"]
+        XCTAssertTrue(personal.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["openRemoteInBrowser"].exists)
+        XCTAssertTrue(app.buttons["copyPersonalRemote"].exists)
+        XCTAssertLessThan(personal.frame.minY, gateway.frame.minY)
+        XCTAssertFalse(review.exists)
+        reveal(gateway)
+        gateway.tap()
+        XCTAssertTrue(review.waitForExistence(timeout: 5))
+        XCTAssertFalse(personal.exists)
+        XCTAssertFalse(app.buttons["disconnectRemote"].exists)
+        let returnToRemote = app.buttons["Back to Remote"]
+        reveal(returnToRemote)
+        returnToRemote.tap()
+        XCTAssertTrue(personal.waitForExistence(timeout: 5))
+        XCTAssertFalse(review.exists)
+    }
+
     func testOverflowAndExpandedMoreKeepTheProductionFallbackPlayer() throws {
         continueAfterFailure = false
         XCUIDevice.shared.orientation = .portrait

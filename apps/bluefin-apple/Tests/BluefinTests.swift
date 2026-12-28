@@ -80,6 +80,7 @@ final class BluefinTests: XCTestCase {
         XCTAssertEqual(BluefinQrCode.scanPayload(invitation), invitation)
         XCTAssertEqual(BluefinQrCode.scanPayload(link), link.replacingOccurrences(of: "-", with: ""))
         let cases: [(name: String, payload: String, widths: [Int])] = [
+            ("personal-remote", PersonalRemote.url.absoluteString, [320, 640]),
             ("server", "https://bluefin.test/web/bluefin/", [320]),
             ("passkey", "https://bluefin.test/Bluefin/Accounts/Passkey#0123456789abcdef0123456789abcdef", [320]),
             ("mesh-passkey", "https://bluefin.test/Bluefin/Accounts/Mesh/Passkey#\(challenge).\(secret)", [320, 640, 960]),

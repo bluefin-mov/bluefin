@@ -452,9 +452,28 @@ user data, keys and installed services.
 
 ## Remote on linked devices
 
-Open bluefin.mov in a passkey-enabled browser and unlock the same personal
-passkey on both devices. Choose the linked device in Connect, then Remote.
-The separate native gateway viewer accepts only a paired Moonlight Web Desktop
-HTTPS link with the exact path `/stream.html?hostId=1&appId=2` and your own IDs.
-The old `/remote.html` receiver has been retired. Native gateway credentials do
-not authorize integrated Connect screen sharing.
+Choose **Remote** in More or Settings. On iPhone and iPad, **Open personal
+Remote** presents the website in Safari Services. **Open in default browser**
+is also available and is the primary action on Mac Catalyst. If your devices
+are already linked in a Safari profile, choose **Copy link for Safari** and
+paste the link into that profile. The in-app browser can have different site
+data. On Apple TV, scan the QR code with a phone camera or type the address
+on another device. The personal session runs on that other device.
+
+All these actions use only [the public Remote link](https://bluefin.mov/#remote).
+Unlock bluefin.mov with the same personal passkey on both devices, then
+select a linked device in Remote. Use Connect in that browser profile to link
+a missing device. The native library sign-in cannot grant desktop access.
+
+**Use Moonlight Web** opens a separate gateway viewer, including on Apple TV.
+Use your own paired gateway and an HTTPS Desktop link with the exact path
+`/stream.html?hostId=1&appId=2` and your own IDs. The gateway cannot use
+the bluefin.mov host. Review the address and mapping before connecting.
+Apple TV requires gateway credentials, WebSocket transport and stereo audio.
+The old `/remote.html` receiver has been retired.
+
+Run `RemoteDestinationTests` and
+`BluefinTests/testBrandedPasskeyQrUsesStandardAppleScannerAtDisplaySize` in
+the iOS and tvOS host test targets. Check that opening Remote alone starts
+no browser or gateway session, dismissing Safari returns to Remote, and
+cancelling a gateway review or leaving the app requires a fresh review.

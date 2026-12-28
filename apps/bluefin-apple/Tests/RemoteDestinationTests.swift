@@ -8,6 +8,25 @@ import AVFoundation
 #endif
 
 final class RemoteDestinationTests: XCTestCase {
+    @MainActor func testPersonalRemoteOpensOnlyThePublicRoute() {
+        let url = PersonalRemote.url
+        XCTAssertEqual(url.absoluteString, "https://bluefin.mov/#remote")
+        XCTAssertNil(url.user)
+        XCTAssertNil(url.password)
+        XCTAssertNil(url.query)
+        XCTAssertEqual(BluefinQrCode.scanPayload(url.absoluteString), url.absoluteString)
+        XCTAssertNil(BluefinQrCode.browserInvitation(url.absoluteString))
+        XCTAssertNil(RemoteDestination(url.absoluteString))
+    }
+
+    func testGatewayCannotSendSignInOrStreamIDsToPersonalRemote() {
+        let stream = "/stream.html?hostId=1&appId=2"
+        for authority in ["bluefin.mov", "BLUEFIN.MOV:443", "bluefin.mov:8443"] {
+            XCTAssertNil(RemoteDestination("https://" + authority + stream))
+        }
+        XCTAssertNotNil(RemoteDestination("https://desk.example.org" + stream))
+    }
+
     func testConsentCannotSurviveCancellationOrReconnectionToTheSameURL() throws {
         let link = "https://desk.example.org/stream.html?hostId=1&appId=2"
         let first = try XCTUnwrap(RemoteDestination(link))
