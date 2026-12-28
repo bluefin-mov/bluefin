@@ -1,7 +1,8 @@
 // Original Z80 homebrew. Every instruction, tile and glyph is generated here.
 // The SG-1000 uses Graphics I. SMS and Game Gear use their native mode 4.
 pub(crate) const NAME: &str = "Star Quay";
-pub(crate) const TIP: &str = "Move left and right to catch five falling gold stars. Three misses ends the round. Press A to play again.";
+pub(crate) const TIP: &str =
+    "Move left or right to catch five stars. Press A to retry after three misses.";
 
 pub(crate) fn cartridge(game_gear: bool, sg1000: bool) -> Vec<u8> {
     struct Program {

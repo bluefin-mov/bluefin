@@ -350,6 +350,13 @@ impl Default for Games {
         games
     }
 }
+#[cfg(target_family = "wasm")]
+use crate::host::android_tv;
+#[cfg(not(target_family = "wasm"))]
+fn android_tv() -> bool {
+    false
+}
+
 impl Games {
     fn personal_status(&self, index: usize) -> String {
         match &self.personal[index - BUILTINS] {
@@ -357,7 +364,7 @@ impl Games {
             Personal::WebSteam(id) => return format!("Steam required  ·  App {id}"),
             Personal::Level(_) => "Your maze  ·  Play or edit",
             Personal::MemoryNes(_) | Personal::MemoryHandheld(_) | Personal::MemoryCart(..)
-                if cfg!(target_os = "tvos") =>
+                if cfg!(target_os = "tvos") || android_tv() =>
             {
                 "Game controller required"
             }

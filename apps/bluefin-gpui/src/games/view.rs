@@ -1,5 +1,9 @@
 use super::*;
 
+// Android keeps A and B as Enter and Back. GpuiActivity sends X and Y
+// through the cartridge's keyboard path for independent action buttons.
+const ANDROID_TV_PAD: &str = "Controller required  ·  D-pad to move  ·  X / Y for A / B  ·  A for Start  ·  B for Menu";
+
 pub(super) const MINT: u32 = 0x85f2cc;
 pub(super) const WHITE: u32 = 0xf3f8ff;
 pub(super) const MUTED: u32 = 0xb5c9de;
@@ -213,9 +217,8 @@ impl Bluefin {
     ) -> impl IntoElement + use<> {
         let g = &self.games;
         let wide = width > 660.;
-        let touch = search_input::touch_first();
-        // Sidebar vs top bar is a layout choice on Apple TV.
-        let tv = cfg!(target_os = "tvos") || self.television;
+        let tv = cfg!(target_os = "tvos") || android_tv();
+        let touch = !tv && search_input::touch_first();
         let primary = if tv {
             "Remote"
         } else if touch {
@@ -225,8 +228,10 @@ impl Bluefin {
         };
         let controls: String = if g.pad.status & 128 != 0 {
             format!("{primary}  +  Controller connected")
-        } else if tv {
+        } else if cfg!(target_os = "tvos") {
             format!("{BUILTINS} games   ·   Siri Remote ready   ·   Right changes category")
+        } else if tv {
+            format!("{} games + Game Maker   ·   TV remote ready   ·   Right changes category", BUILTINS - 1)
         } else {
             format!(
                 "{} games + Game Maker   ·   {primary} or controller",
@@ -360,7 +365,7 @@ impl Bluefin {
                 }
                 Row::Game(id)=>{
                     let t=&g.rows[id];
-                    let input=if tv {"Siri Remote or controller"}else if touch {"Touch or controller"}else{"Keyboard or controller"};
+                    let input=if cfg!(target_os="tvos") {"Siri Remote or controller"}else if tv {"TV remote or controller"}else if touch {"Touch or controller"}else{"Keyboard or controller"};
                     let mode=match id{
                         0 if !g.saved.is_null()=>"Resume",
                         1|9=>"2 players here",
@@ -643,7 +648,8 @@ impl Bluefin {
         let g = &self.games;
         let area = visible_area(w);
         let (width, height): (f32, f32) = (area.size.width.into(), area.size.height.into());
-        let tv = cfg!(target_os = "tvos") || self.television;
+        let android_tv = android_tv();
+        let tv = cfg!(target_os = "tvos") || android_tv || self.television;
         let tight = height < 490.;
         let side = width > 680. && width > height;
         let size = ((width - 44.) / 4.)
@@ -716,6 +722,9 @@ impl Bluefin {
                 .child(text("How to play", size, MINT))
                 .child(text(title, size * 1.45, WHITE).font_weight(FontWeight::BOLD))
                 .child(text(g.instructions(), size, WHITE));
+            if android_tv && matches!(play, Play::Nes(_)) {
+                guide = guide.child(text(ANDROID_TV_PAD, size - 1., MINT));
+            }
             if !matches!(play, Play::Maker(_))
                 && g.index != MAKER
                 && !matches!(play, Play::Display)
@@ -896,6 +905,8 @@ impl Bluefin {
                 format!("{} gates   ·   Best {}", b.score, g.best),
                 if g.sharing() {
                     "Slower pace for screen sharing"
+                } else if tv {
+                    "Select starts or pauses. Move left or right to reach the next gap."
                 } else {
                     "Select to start or pause. Tap a lane or use Left and Right to reach the next gap."
                 },
@@ -920,23 +931,27 @@ impl Bluefin {
                 "Bluefin Connect".into(),
                 "Choose a CHIP-8 game on your phone. Keep the page open.",
             ),
-            Play::Chip(b) => (
-                (if b.sound > 0 {
-                    "CHIP-8  ·  Pulse"
+            Play::Chip(b) => {
+                let profile = if b.is_super() { "Super-CHIP" } else { "CHIP-8" };
+                let hint = if tv && g.current_example().is_some() {
+                    "Select 5 to start. Select 5 again when the square is inside the frame."
+                } else if tv {
+                    "Move to a key and press Select. Back opens Menu."
                 } else {
-                    "CHIP-8"
-                })
-                .into(),
-                "Tap a key or press 0–9 and A–F.",
-            ),
+                    "Tap a key or press 0–9 and A–F."
+                };
+                (if b.sound > 0 { format!("{profile}  ·  Pulse") } else { profile.into() }, hint)
+            }
             Play::Nes(game) => (
                 if game.sound() {
                     game.system().into()
                 } else {
                     format!("{}  ·  Audio unavailable", game.system())
                 },
-                if search_input::touch_first() {
-                    game.controls()
+                if android_tv {
+                    ANDROID_TV_PAD
+                } else if search_input::touch_first() {
+                    g.current_example().map_or_else(|| game.controls(), |(_, tip)| tip)
                 } else if g.pad.status & 128 != 0 {
                     "D-pad to move  ·  A / B  ·  Start / Select  ·  Y for menu"
                 } else {
@@ -1070,8 +1085,8 @@ impl Bluefin {
                 body.child(panel.child(self.game_grid(keys, cx)))
             }
             Play::Nes(game) => {
-                let controls = search_input::touch_first()
-                    || cfg!(target_family = "wasm") && g.pad.status & 128 == 0;
+                let controls = !android_tv && (search_input::touch_first()
+                    || cfg!(target_family = "wasm") && g.pad.status & 128 == 0);
                 let ratio = game.aspect();
                 let horizontal = controls && width > 600. && height < 570.;
                 let h = (height

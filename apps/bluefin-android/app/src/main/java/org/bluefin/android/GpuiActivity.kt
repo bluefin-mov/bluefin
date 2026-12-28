@@ -186,7 +186,7 @@ class GpuiActivity : ComponentActivity() {
                     if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) continue
                     if (++checks >= 120) { unavailable(); break }
                     if (view.url != policy.entry) continue
-                    view.evaluateJavascript(STARTUP) { state ->
+                    view.evaluateJavascript(policy.startupProbe) { state ->
                         if (web === view && !isFinishing && !ready) when (state) {
                             "1" -> {
                                 if (view.url != policy.entry) return@evaluateJavascript
@@ -200,7 +200,10 @@ class GpuiActivity : ComponentActivity() {
                                 ready = true
                                 focusInput()
                             }
-                            "-1" -> unavailable()
+                            "-1", "-2", "-3" -> {
+                                android.util.Log.w("BluefinGPUI", "Packaged player initialization failed ($state)")
+                                unavailable()
+                            }
                         }
                     }
                 }
@@ -624,12 +627,6 @@ class GpuiActivity : ComponentActivity() {
     }
 
     private companion object {
-        const val STARTUP = """(() => {
-          if (!window.isSecureContext || !window.WebAssembly ||
-              document.querySelector('#status')?.textContent.includes('could not start') ||
-              document.querySelector('body > p')?.textContent.includes('Failed to initialize browser graphics')) return -1
-          return document.querySelector('body > canvas') && document.querySelector('body > textarea') ? 1 : 0
-        })()"""
         const val ESCAPE = """(() => {
           const game = window.bluefinPlayingGame === true
           const input = document.querySelector('textarea')

@@ -1,7 +1,8 @@
 // Original NROM game generated from a small symbolic 6502 assembler.
 // All machine code, graphics and palette data are part of this source.
 pub(crate) const NAME: &str = "Signal Lane";
-pub(crate) const TIP: &str = "Press A when the white marker is below the gold bar. Green wins, red misses. Press Start to try again.";
+pub(crate) const TIP: &str =
+    "Press A when white is under gold. Green wins. Start resets.";
 
 pub(crate) fn cartridge() -> Vec<u8> {
     struct Program {

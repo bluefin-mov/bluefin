@@ -113,6 +113,17 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
     val entry = base + GpuiRoute.INDEX.file
     val worker = base + GpuiRoute.WORKER.file
 
+    // WebView.url can already report the destination while evaluateJavascript
+    // still runs in its initial blank document. Only the packaged page can
+    // report success or failure. The Activity still bounds the total wait.
+    val startupProbe = """(() => {
+      if (window !== window.top || location.href !== '$entry' || document.readyState === 'loading') return 0
+      if (!window.isSecureContext || !window.WebAssembly) return -1
+      if (document.querySelector('#status')?.textContent.includes('could not start')) return -2
+      if (document.querySelector('body > p')?.textContent.includes('Failed to initialize browser graphics')) return -3
+      return document.querySelector('body > canvas') && document.querySelector('body > textarea') ? 1 : 0
+    })()"""
+
     fun acceptsConnect(page: String?, data: String?, hasPorts: Boolean) =
         page == entry && data == "" && !hasPorts
 

@@ -2,7 +2,7 @@
 //! No third-party program, logo, font, art or audio is embedded.
 pub(crate) const NAME: &str = "Harbor Catch";
 pub(crate) const TIP: &str =
-    "Move Left or Right under the gem, then press A. Catch five. A restarts after winning.";
+    "Move under the gem and press A. Catch five. Press A to replay.";
 
 struct Program {
     bytes: Vec<u8>,

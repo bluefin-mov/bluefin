@@ -14,6 +14,9 @@ impl Games {
                 return "Choose Floor, Wall, Gem, Start or Exit, then tap squares to paint. With a remote, directions move the outline and Select paints. Move below the board to choose a tool, then down again for Play test, Save, Share, Undo and Redo. Place one Start, one Exit and at least one gem with paths between them. Walk over every gem before reaching Exit. Save keeps a playable copy in My games. Share exports a level where available. Keyboard U undoes and R redoes.";
             }
             Some(Play::Nes(_)) => {
+                if android_tv() {
+                    return "Pair a game controller in TV settings. Press Select for the console's Select button. Progress lasts for this session.";
+                }
                 #[cfg(target_os = "tvos")]
                 return "Connect a Bluetooth controller in Apple TV Settings before playing a cartridge. Use the D-pad or left stick to move, A and B for game actions, Options for Select and Menu for Start. Press Y or the Siri Remote Back button to pause. Progress lasts for this session.";
                 #[cfg(not(target_os = "tvos"))]
