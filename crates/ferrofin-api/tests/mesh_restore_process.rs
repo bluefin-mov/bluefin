@@ -143,18 +143,17 @@ impl Process {
     }
 
     async fn start_with_native_profile(root: &Path, relays: &[String], native: bool) -> Self {
-        Self::start_with_controls(root, relays, native, false, None).await
+        Self::start_with_controls(root, relays, native, None).await
     }
 
     async fn start_with_local_owner(root: &Path, media_account: Option<uuid::Uuid>) -> Self {
-        Self::start_with_controls(root, &[], false, true, media_account).await
+        Self::start_with_controls(root, &[], false, media_account).await
     }
 
     async fn start_with_controls(
         root: &Path,
         relays: &[String],
         native: bool,
-        local_owner: bool,
         media_account: Option<uuid::Uuid>,
     ) -> Self {
         let executable = candidate();
@@ -216,7 +215,7 @@ impl Process {
             .env("BLUEFIN_MESH_CONNECT_CONFIG", mesh_config)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        if local_owner {
+        {
             let directory = root.join("local-owner");
             std::fs::create_dir_all(&directory).unwrap();
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -313,20 +312,81 @@ impl Process {
     }
 }
 
-async fn issue(
-    client: &Client,
-    base: &str,
-    admin: &str,
-    intent: &str,
-    user: Option<&str>,
-) -> ConnectInvite {
-    let value = expect_http(
+// Exercise the same native approval boundary as a headless installation.
+// The socket belongs only to this disposable child. Match both the exact
+// HTTP bytes and the displayed decision before authorizing one retry.
+async fn reviewed(
+    context: &HttpContext<'_>,
+    method: &str,
+    path: &str,
+    body: Value,
+    action: &str,
+    expected: u16,
+) -> Value {
+    let HttpContext {
+        root,
         client,
         base,
+        admin,
+    } = *context;
+    let prompt = expect_http(client, base, method, path, admin, body.clone(), 428).await;
+    approve_fixture(root, method, path, &body, action, prompt).await;
+    let result = expect_http(client, base, method, path, admin, body, expected).await;
+    assert_review_consumed(root).await;
+    result
+}
+
+async fn approve_fixture(
+    root: &Path,
+    method: &str,
+    path: &str,
+    body: &Value,
+    action: &str,
+    prompt: Value,
+) {
+    assert_eq!(prompt["code"], "native_approval_required");
+    assert_eq!(prompt["action"], action);
+    let id = uuid::Uuid::parse_str(prompt["id"].as_str().unwrap()).unwrap();
+    let inbox = local_owner::local(root, json!({"action":"pendingApprovals"})).await;
+    let [entry] = inbox.as_array().unwrap().as_slice() else {
+        panic!("expected exactly one synthetic native review")
+    };
+    assert_eq!(entry["id"], json!(id));
+    assert_eq!(entry["action"], action);
+    assert_eq!(entry["approved"], false);
+    let bytes = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).unwrap()
+    };
+    let mut hash = Sha256::new();
+    for part in [method.as_bytes(), path.as_bytes(), b"", bytes.as_slice()] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    let mut digest = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(&mut digest, "{byte:02x}").unwrap();
+    }
+    assert_eq!(entry["requestDigest"], digest);
+    let decision = local_owner::local(root, json!({"action":"approveRequest","id":id})).await;
+    assert_eq!(decision["approved"], true);
+}
+
+async fn assert_review_consumed(root: &Path) {
+    assert_eq!(
+        local_owner::local(root, json!({"action":"pendingApprovals"})).await,
+        json!([])
+    );
+}
+
+async fn issue(context: &HttpContext<'_>, intent: &str, user: Option<&str>) -> ConnectInvite {
+    let value = reviewed(
+        context,
         "POST",
         "/Bluefin/Accounts/Mesh/Invite",
-        admin,
         json!({"intent":intent,"accountId":user,"lifetimeSeconds":600}),
+        "Issue an invitation",
         200,
     )
     .await;
@@ -762,7 +822,7 @@ struct RestoreSnapshot {
     sentinel: String,
 }
 
-async fn restore_admin(client: &Client, process: &Process) -> Value {
+async fn restore_admin(root: &Path, client: &Client, process: &Process) -> Value {
     let base = process.base.as_str();
     let public = expect_http(
         client,
@@ -777,13 +837,17 @@ async fn restore_admin(client: &Client, process: &Process) -> Value {
     assert_eq!(public["ServerName"], process.name);
     let authentication = authenticate_admin(client, base).await;
     let admin = authentication["AccessToken"].as_str().unwrap();
-    expect_http(
-        client,
-        base,
+    reviewed(
+        &HttpContext {
+            root,
+            client,
+            base,
+            admin,
+        },
         "PUT",
         "/Bluefin/Accounts/Settings",
-        admin,
         json!({"allowSignups":true,"meshSignupApproval":"manual"}),
+        "Change account settings",
         204,
     )
     .await;
@@ -796,23 +860,16 @@ async fn approve_pending_pairing(
     address: &ServerAddress,
     paired: &Pairing,
 ) -> Value {
-    let HttpContext {
-        client,
-        base,
-        admin,
-        ..
-    } = *context;
     assert_eq!(paired.receipt["body"]["session"]["state"], "pending");
     let handle = paired.receipt["body"]["session"]["handle"]
         .as_str()
         .unwrap();
-    expect_http(
-        client,
-        base,
+    reviewed(
+        context,
         "POST",
         &format!("/Bluefin/Accounts/Mesh/Requests/{handle}/Approve"),
-        admin,
         Value::Null,
+        "Approve signup",
         200,
     )
     .await;
@@ -847,7 +904,7 @@ async fn save_restore_snapshot(
         .unwrap();
     database.close().await.unwrap();
     expect_http(client, base, "GET", "/Users/Me", &bearer, Value::Null, 401).await;
-    let unused = issue(client, base, admin, "login", Some(user)).await;
+    let unused = issue(context, "login", Some(user)).await;
     let manifest = expect_http(
         client,
         base,
@@ -997,13 +1054,7 @@ async fn sign_in_second_native(
     user: &str,
     session: &str,
 ) -> Pairing {
-    let HttpContext {
-        client,
-        base,
-        admin,
-        ..
-    } = *context;
-    let second_invitation = issue(client, base, admin, "login", Some(user)).await;
+    let second_invitation = issue(context, "login", Some(user)).await;
     let signed_in = pair_native(
         second_endpoint,
         address,
@@ -1160,6 +1211,7 @@ async fn enroll_approved_receiver(
 }
 
 async fn approve_second_receiver(
+    root: &Path,
     endpoint: &PqcEndpoint,
     address: &ServerAddress,
     session: &str,
@@ -1175,18 +1227,17 @@ async fn approve_second_receiver(
         session,
         "/Bluefin/Accounts/Mesh/DeviceRequest/Preview",
         json!({"code":second_code}),
+        200,
     )
     .await;
     assert_eq!(second_preview["deviceLabel"], "Actual receiver TV");
-    let second_approved = mesh_post_json(
-        endpoint,
-        address,
-        session,
-        "/Bluefin/Accounts/Mesh/Invite",
-        json!({"intent":"device_approval","deviceRequest":second_code,
-            "lifetimeSeconds":300,"includeImages":false}),
-    )
-    .await;
+    let path = "/Bluefin/Accounts/Mesh/Invite";
+    let body = json!({"intent":"device_approval","deviceRequest":second_code,
+            "lifetimeSeconds":300,"includeImages":false});
+    let prompt = mesh_post_json(endpoint, address, session, path, body.clone(), 428).await;
+    approve_fixture(root, "POST", path, &body, "Issue an invitation", prompt).await;
+    let second_approved = mesh_post_json(endpoint, address, session, path, body, 200).await;
+    assert_review_consumed(root).await;
     let second_invitation = approval_invite(&second_approved, &second_request);
     let second_enroll = device_enroll(&second_invitation, 110, "Actual receiver TV");
     let second_receipt = rpc(second_endpoint, address, &second_enroll).await;
@@ -1239,7 +1290,7 @@ async fn actual_binary_restore_retires_old_mesh_authority() {
     let relays = restore_relays();
     let mut process = Process::start(root, &relays).await;
     let base = process.base.clone();
-    let authentication = restore_admin(&client, &process).await;
+    let authentication = restore_admin(root, &client, &process).await;
     let admin = authentication["AccessToken"].as_str().unwrap();
     let context = HttpContext {
         root,
@@ -1247,7 +1298,7 @@ async fn actual_binary_restore_retires_old_mesh_authority() {
         base: &base,
         admin,
     };
-    let invitation = issue(&client, &base, admin, "signup", None).await;
+    let invitation = issue(&context, "signup", None).await;
     let (address, device, mut endpoint) = restore_device_and_endpoint(&invitation, &relays).await;
     let mut authenticator = SoftPasskey::new(true);
     let paired = pair(
@@ -1289,7 +1340,7 @@ async fn actual_binary_restore_retires_old_mesh_authority() {
 
     // Authenticate to the restarted owner before testing denial: a dead
     // listener or failed handshake cannot masquerade as revoked authority.
-    let login = issue(&client, &base, admin, "login", Some(user)).await;
+    let login = issue(&context, "login", Some(user)).await;
     let current_address = login.server_address();
     assert_eq!(current_address.endpoint_id, address.endpoint_id);
     assert_eq!(
@@ -1534,7 +1585,7 @@ async fn actual_binary_native_connect_enrolls_and_recovers_over_pq() {
     };
     assert_password_only_account(root).await;
 
-    let invitation = issue(&client, &base, admin, "login", Some(user)).await;
+    let invitation = issue(&context, "login", Some(user)).await;
     let mut address = invitation.server_address();
     if !relays.is_empty() {
         assert_eq!(address.relay_urls, relays);
@@ -1667,6 +1718,7 @@ async fn mesh_post_json(
     session: &str,
     path: &str,
     body: Value,
+    expected: u16,
 ) -> Value {
     let mut connection = endpoint.connect_server(address).await.unwrap();
     let request = json!({"version":1,"body":{
@@ -1678,7 +1730,7 @@ async fn mesh_post_json(
     connection.send(&request).await.unwrap();
     let head: Value = connection.receive().await.unwrap();
     assert_eq!(head["body"]["type"], "response_head");
-    assert_eq!(head["body"]["status"], 200, "{path}: {head}");
+    assert_eq!(head["body"]["status"], expected, "{path}");
     let mut bytes = Vec::new();
     let mut ended = false;
     for _ in 0..128 {
@@ -1724,14 +1776,13 @@ async fn actual_binary_device_approval_enrolls_and_recovers_without_passkey_prof
     let request = device_request(&device, "Actual receiver phone");
     let code = request.to_code().unwrap();
     assert_device_request_preview(&context, &code).await;
-    let approved = expect_http(
-        &client,
-        &base,
+    let approved = reviewed(
+        &context,
         "POST",
         "/Bluefin/Accounts/Mesh/Invite",
-        admin,
         json!({"intent":"device_approval","deviceRequest":code,
             "lifetimeSeconds":300,"includeImages":false}),
+        "Issue an invitation",
         200,
     )
     .await;
@@ -1740,12 +1791,13 @@ async fn actual_binary_device_approval_enrolls_and_recovers_without_passkey_prof
     let (enroll, receipt) = enroll_approved_receiver(&endpoint, &address, &invitation, user).await;
     let session = receipt["body"]["session"]["id"].as_str().unwrap();
 
-    // A connected device can preview and explicitly approve the next device
+    // A connected device previews and requests independent native approval
     // over the same authenticated tunnel. No HTTP token or server URL crosses
     // into the receiving device's request or enrollment protocol.
     let second_device = DeviceIdentity::generate().unwrap();
     let second_endpoint = PqcEndpoint::client(&second_device).await.unwrap();
     let (second_enroll, second_receipt) = approve_second_receiver(
+        root,
         &endpoint,
         &address,
         session,

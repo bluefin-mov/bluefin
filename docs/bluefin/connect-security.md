@@ -87,6 +87,12 @@ checklist below remains open wherever the evidence is narrower.
   records. Exercise synthetic legacy reads, two fresh writes, slot binding,
   limits and tamper rejection on an M4. Type-check the app sources for iOS and tvOS.
   Request StrongBox on capable Android devices when creating the vault key.
+- [x] Run five loopback process tests against the server built from this
+  source. Verify a separate native approval for invitations requested over
+  HTTP and over a live PQ channel. Test device enrollment with no passkey
+  profile, native authentication, restore, peer restart, independent library
+  identity and denial of administrator sharing. These tests use disposable
+  local accounts. The initial server administrator uses a synthetic password.
 - [x] Require separate signed Linux and Apple Forge evidence for the same
   revision in the release workflows, web signing and Apple package preparation.
   Check producer, workflow, logs and revision. Reject missing or partial records.
@@ -275,13 +281,16 @@ against an independently trusted checkpoint before enabling restored access.
   GPUI tests, 180 desktop tests and 584 Android JVM tests passed. The Android
   ARM64 JNI and WASM checks passed. The M4 exercised only synthetic credentials.
   No physical Android, iPhone, TV or NAS installation is certified by these runs.
+- The separate native integration suite passed 69 tests. Three approval
+  fixtures previously raced for the server's one delivery permit. Running
+  those fixtures one at a time retains the live limit and protocol deadlines.
 - In a concurrent run the relay notification burst fixture missed its
   two-second deadline. An isolated rerun passed. The CI job runs the timing
   fixtures serially without increasing their deadlines.
 - The client-boundary scanner stops on the existing Apple game-file adapter
-  on both this checkout and upstream `d26425e7e`. Apple device tests, the
-  installed candidate-process fixtures, the full browser handoff and deployed
-  infrastructure remain unqualified. A green local test is not a release.
+  on both this checkout and upstream `d26425e7e`. The separate native release
+  build, Apple device tests, full browser handoff and deployed infrastructure
+  remain unqualified. A green local test is not a release.
 
 ## Receiver and custody inventory
 

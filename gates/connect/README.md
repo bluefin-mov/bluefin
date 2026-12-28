@@ -48,6 +48,14 @@ separate rustup and Playwright directories. The workflow also runs the
 screen and Remote proofs, migration tests, negative release checks and
 the public-source scan. Keep the checkout clean throughout both runs.
 
+The server step builds the current server, retains its SHA-256 and checks
+the executable before and after five separate process tests. Provide local
+`ffmpeg` and `ffprobe` or set `BLUEFIN_TEST_FFMPEG` and `BLUEFIN_TEST_FFPROBE`.
+Each fixture uses its own synthetic identities, short-lived database and
+private host socket. The tests require an outstanding native decision and
+match its action, comparison ID and request digest before one retry.
+The direct loopback tests do not qualify a deployed relay.
+
 The platform step requires the GPUI Linux development libraries, the
 `wasm32-unknown-unknown` and `aarch64-linux-android` Rust targets, Android
 SDK and NDK, a JDK 17 Gradle installation and an offline Gradle cache.

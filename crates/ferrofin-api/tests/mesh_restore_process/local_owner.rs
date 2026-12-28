@@ -28,7 +28,7 @@ async fn local_bytes(root: &Path, request: Value) -> Vec<u8> {
     .expect("local owner command must complete within its bound")
 }
 
-async fn local(root: &Path, request: Value) -> Value {
+pub(super) async fn local(root: &Path, request: Value) -> Value {
     serde_json::from_slice(&local_bytes(root, request).await).unwrap()
 }
 
@@ -168,10 +168,15 @@ async fn actual_binary_local_owner_shares_only_selected_existing_library_with_li
     // library. Enrollment uses a separate authenticated account ceremony.
     share_denied(root, endpoint_id).await;
     assert_eq!(counts(root).await, initial);
-    let enrolled = expect_http(
-        &client, &base, "POST", "/Bluefin/Accounts/Mesh/Invite", admin,
-        json!({"intent":"device_connect","accountId":user,"lifetimeSeconds":120,"includeImages":false}), 200
-    ).await;
+    let enrolled = reviewed(
+        &context,
+        "POST",
+        "/Bluefin/Accounts/Mesh/Invite",
+        json!({"intent":"device_connect","accountId":user,"lifetimeSeconds":120,"includeImages":false}),
+        "Issue an invitation",
+        200,
+    )
+    .await;
     let invite = ConnectInvite::parse(enrolled["code"].as_str().unwrap()).unwrap();
     assert_eq!(invite.intent, InviteIntent::DeviceConnect);
     assert_eq!(invite.service, "bluefin/connect/1");
@@ -210,6 +215,6 @@ async fn actual_binary_local_owner_shares_only_selected_existing_library_with_li
     endpoint.close().await;
     process.stop_after_lifetimes(&client, admin, 2).await;
     eprintln!(
-        "actual-binary local owner passed: private Unix control; no selected/invalid/remote-disabled account and unknown/removed peer rejected; no synthesized principal/session; explicit one-use native library enrollment; exact retry; restart"
+        "actual-binary local owner passed: private Unix control; no selected/invalid/remote-disabled account and unknown/removed peer rejected; no synthesized principal/session; explicit one-use native device enrollment; exact retry; restart"
     );
 }

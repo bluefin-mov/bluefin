@@ -785,8 +785,13 @@ async fn mesh_device_connect_concurrent_keys_cannot_share_one_owner_capability()
     assert_eq!(counts(&f).await, (0, 1, 1));
 }
 
+// These independent fixtures share the production process-wide, one-slot
+// delivery limit. Keep their loopback owners from competing for that slot.
+static RETURN_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn mesh_automatic_approval_return_saves_then_enrolls_the_same_key_over_real_pq() {
+    let _delivery = RETURN_FIXTURE.lock().await;
     use bluefin_mesh_connect::native::approval_return::{ApprovalReturnHost, ReceiveState};
     let wire = Wire::with_native_profile(false).await;
     let user = account(&wire.f, "automatic_return_owner").await;
@@ -879,6 +884,7 @@ async fn mesh_automatic_approval_return_saves_then_enrolls_the_same_key_over_rea
 
 #[tokio::test]
 async fn mesh_automatic_return_rejects_unrelated_account_request_intent_and_api_keys() {
+    let _delivery = RETURN_FIXTURE.lock().await;
     use bluefin_mesh_connect::native::approval_return::{ApprovalReturnHost, ReceiveState};
     let f = Fixture::new().await;
     let user = account(&f, "return_owner").await;
@@ -958,6 +964,7 @@ async fn mesh_automatic_return_rejects_unrelated_account_request_intent_and_api_
 
 #[tokio::test]
 async fn mesh_automatic_approval_grants_the_key_and_may_return_through_its_second_live_request() {
+    let _delivery = RETURN_FIXTURE.lock().await;
     use bluefin_mesh_connect::native::approval_return::{ApprovalReturnHost, ReceiveState};
     let f = Fixture::new().await;
     let user = account(&f, "second_request_owner").await;

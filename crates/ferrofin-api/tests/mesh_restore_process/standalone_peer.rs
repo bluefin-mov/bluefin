@@ -118,7 +118,7 @@ async fn actual_binary_standalone_pairing_preserves_library_identity_and_require
     };
     let original_key = std::fs::read(root.join("identity/key")).unwrap();
     let original_hash = Sha256::digest(&original_key);
-    let library_before = issue(&client, &base, admin, "login", Some(user)).await;
+    let library_before = issue(&context, "login", Some(user)).await;
     assert_eq!(library_before.service, "bluefin/connect/1");
     assert!(original_key.starts_with(b"BFCV\x01"));
     let peer_identity = root_identity.standalone_peer_identity().unwrap();
@@ -134,13 +134,12 @@ async fn actual_binary_standalone_pairing_preserves_library_identity_and_require
     let mut expected = Vec::new();
     for (seed, request) in [(81, [81; 16]), (82, [82; 16])] {
         let receiver = DeviceIdentity::from_seed([seed; 32]).unwrap();
-        let view = expect_http(
-            &client,
-            &base,
+        let view = reviewed(
+            &context,
             "POST",
             "/Bluefin/Connect/Devices",
-            admin,
             json!({"action":"issue","lifetimeSeconds":300}),
+            "Issue a pairing code",
             200,
         )
         .await;
@@ -190,7 +189,7 @@ async fn actual_binary_standalone_pairing_preserves_library_identity_and_require
         installed_peers(&client, &base, admin, expected.len()).await,
         expected
     );
-    let library_after = issue(&client, &base, admin, "login", Some(user)).await;
+    let library_after = issue(&context, "login", Some(user)).await;
     assert_eq!(library_after.endpoint_id, library_before.endpoint_id);
     assert_eq!(
         library_after.server_certificate_sha256,
@@ -205,13 +204,12 @@ async fn actual_binary_standalone_pairing_preserves_library_identity_and_require
         Sha256::digest(std::fs::read(root.join("identity/key")).unwrap()),
         original_hash
     );
-    expect_http(
-        &client,
-        &base,
+    reviewed(
+        &context,
         "POST",
         "/Bluefin/Connect/Devices",
-        admin,
         json!({"action":"remove","endpoint":expected[0].endpoint_id}),
+        "Remove a peer",
         200,
     )
     .await;
