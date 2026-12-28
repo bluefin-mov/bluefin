@@ -187,12 +187,15 @@ A second credential for the same account cannot authorize this session.
 
 1. Open **Remote**. If the device is missing, choose **Link a device** once
    and approve it in Bluefin Connect. A device-only link is sufficient.
-2. Choose **View** on the device you want to reach. An unlocked, visible
+2. Choose the device. Opening Remote checks the linked devices over Connect.
+   Recognized devices show a platform such as Mac or iPhone. Choose **Rename**
+   during a call to save a private nickname on this player. An unlocked, visible
    compatible Bluefin app answers automatically. The same personal passkey
    allows Home, Movies, Series, Music and Play / Pause without a second
-   prompt. A notice on the receiving device lets you disconnect. These
+   prompt. Compatible clients also show the live Bluefin interface. This
+   contains the app canvas only. A notice lets you disconnect. These
    buttons cannot enter text, open Settings or choose a capture target.
-3. To send a picture, select **Choose a screen** on the sending computer and
+3. To share other apps, select **Choose a screen** on the sending computer and
    confirm the window or display. Check private windows and notifications first.
 4. Audio is optional, subject to browser support, and starts muted. Use
    **Disconnect** or your browser’s stop control to finish.
@@ -206,7 +209,16 @@ The [browser extension](desktop/host/README.md) is an alternative. Check **Allow
 and approve the local prompt. The viewer can then choose **Take control**.
 Press Escape to release control. Stop sharing to end access. Control grants
 access to applications and files across the whole desktop. Stay present.
-This preview requires two compatible screen protocol v3 clients. Video,
+
+**Host this desktop** in the installed app keeps one approved display available
+to linked devices using the same personal passkey for up to one hour. Keep
+Bluefin unlocked and visible. Each new viewer must authenticate. The viewer
+can choose **Take control** after its first desktop picture. Disconnecting
+releases held input and ends transmission. The host stays ready until you
+choose **Stop hosting**, lock Bluefin, or the session expires. Stay present.
+This mode keeps the local capture and helper open between calls. Audio is off.
+
+This preview requires two compatible screen protocol v4 clients. Video,
 optional audio and approved input share a passkey-bound Connect stream.
 Browser iroh uses relays that see connection metadata and traffic volume.
 The public relays are intended for testing. Sharing video also needs Chromium
@@ -218,7 +230,7 @@ locking Bluefin or losing the connection ends the session.
 **Optional Moonlight gateway** uses Sunshine and a separately installed,
 trusted Moonlight Web gateway. Linked-device control works independently.
 
-**Control my computer** in the static browser build opens a separate review.
+**Moonlight Web** in the static browser build opens a separate review.
 Pair Sunshine and test Desktop at your gateway first. Paste its complete
 HTTPS Desktop URL, such as
 `https://desk.home.example.org/stream.html?hostId=1&appId=2`.

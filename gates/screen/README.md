@@ -115,3 +115,11 @@ Two negative checks remove monitor membership and overlap rejection.
 The receipt binds the desktop app, native helper and Wayland portal adapter
 sources. The monitor proof does not cover OS metadata accuracy, larger
 layouts, permission dialogs, JavaScript execution or input delivery.
+
+Protocol v4 checks the complete two-byte device introduction domain. Discovery
+cannot decode as a request for live media. The media model distinguishes app
+pictures from desktop pictures. Even after a valid app key frame, the desktop
+grant has to clear picture readiness before input can be accepted. The gate
+also checks the source integration of journal retirement, monitor selection,
+ownership and both deadlines. These source checks do not model JavaScript
+timers, OS permission dialogs, keyboard focus or device behavior.

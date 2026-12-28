@@ -44,7 +44,7 @@ async function fixture(native = false) {
         window.readyLink = () => event('ready', '', () => { window.wakes++ }, () => !window.retired)
         calls.push(mode)
         return () => { window.stopped++ }
-      }, hosted, review, mode, 'Bluefin a1b2c3d4')
+      }, hosted, review, mode, 'a1b2c3d4'.repeat(16))
     }
     window.RTCPeerConnection = class extends RTCPeerConnection {
       constructor(options) {
@@ -346,7 +346,7 @@ try {
     assert.doesNotMatch(recovery, /\bcode\b|invitation/i)
   }
   if (engine === 'chromium') {
-    async function host(surface = 'monitor') {
+    async function host(surface = 'monitor', prepare = false) {
       const page = await fixture(true)
       await page.evaluate(surface => {
         const original = navigator.mediaDevices.getDisplayMedia
@@ -372,6 +372,16 @@ try {
           }
         }})
       },surface)
+      if (prepare) {
+        await page.evaluate(async () => {
+          const {beginHost, hostAvailable} = await import('/remote.js')
+          if (hostAvailable()) throw Error('Ordinary extension exposed hosting')
+          window.bluefinDesktop = window.chrome.runtime
+          window.closedHost = beginHost(() => false)
+        })
+        await click(page, 'Choose display and allow control')
+        return page
+      }
       await pair(page)
       await page.getByLabel('Allow keyboard and mouse').check()
       await click(page, 'Choose a screen')
@@ -389,6 +399,47 @@ try {
     await late.evaluate(() => { window.dispatchEvent(new Event('bluefin-lock')); approve() })
     assert.deepEqual(await late.evaluate(() => [stopped, disconnected, surface.active, framesSent]),[1,1,false,[]])
     await late.close()
+
+    const names = await fixture()
+    assert.deepEqual(await names.evaluate(async () => {
+      const {rememberDevice,deviceName} = await import('/remote.js')
+      const saved = new Map()
+      window.bluefinPreferences = {getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)}
+      const key = '1'.repeat(128)
+      rememberDevice(key,3)
+      rememberDevice(key,99)
+      rememberDevice(key.slice(0,8),5)
+      const labels = [deviceName(key), deviceName(key.slice(0,64)+'2'.repeat(64)),saved.size]
+      window.bluefinRemote.active = false
+      rememberDevice(key,4)
+      labels.push(deviceName(key))
+      window.bluefinRemote.active = true
+      return [...labels,deviceName(key)]
+    }), ['Mac','Linked device',1,'Linked device','Mac'])
+    await names.close()
+
+    for (const reason of ['expired','lock','unapproved']) {
+      const prepared = await host('monitor',true)
+      if (reason !== 'unapproved') {
+        await prepared.evaluate(() => approve())
+        await prepared.locator('#bf-hosting').waitFor()
+      }
+      await prepared.evaluate(reason => {
+        if (reason === 'expired') {
+          const future = Date.now() + 3600001
+          Date.now = () => future
+        } else {
+          window.dispatchEvent(new Event('bluefin-lock'))
+          if (reason === 'unapproved') approve()
+        }
+      }, reason)
+      await prepared.waitForFunction(() => !surface.active)
+      assert.deepEqual(await prepared.evaluate(async () => {
+        await closedHost
+        return [disconnected, !!document.querySelector('#bf-hosting'),framesSent.some(f => f[0] > 1)]
+      }), [1,false,false])
+      await prepared.close()
+    }
 
     const desktop = await host(), controller = await fixture()
     await controller.evaluate(() => { openPanel(); readyLink() })

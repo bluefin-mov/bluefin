@@ -23,6 +23,8 @@ export type BridgeContract = [
   Accept<['poll', ''] extends EventArgs ? true : false>,
   Accept<['ended', ''] extends EventArgs ? true : false>,
   Accept<['ready', '', () => void, (frame: Uint8Array) => boolean] extends EventArgs ? true : false>,
+  Accept<['ready', 'preview', () => void, (frame: Uint8Array) => boolean] extends EventArgs ? true : false>,
+  Reject<['ready', 'desktop', () => void, (frame: Uint8Array) => boolean] extends EventArgs ? true : false>,
   Reject<['ready', '', () => void] extends EventArgs ? true : false>,
   Reject<['ready', '', () => void, (frame: string) => boolean] extends EventArgs ? true : false>,
   Reject<['ready', ''] extends EventArgs ? true : false>,

@@ -288,7 +288,7 @@ async function fresh(standalone = false, credentials = [], inheritedPrf = null) 
 
 
 async function clean(page) {
-  await page.waitForFunction(() => !document.querySelector('#bf-remote video, #bf-remote iframe') &&
+  await page.waitForFunction(() => !document.querySelector('#bf-remote video, #bf-remote iframe, #bf-remote .feed') &&
     screenTest.streams.every(s => !s.active) && screenTest.peers.every(p => p.signalingState === 'closed'), null, {timeout: 5000})
 }
 
@@ -389,7 +389,7 @@ async function linkDevices(viewer, sender) {
   for (const [i,page] of [viewer,sender].entries()) {
     const label=labels[i]
     assert.match(label,/^Bluefin [a-f0-9]{8}$/)
-    remoteLabels.set(page,label)
+    remoteLabels.set(page,'Linked device')
     assert.equal(await page.evaluate(async () => (await remoteTestLibraries()).length), 0)
     await page.locator('#pair-close').click()
     await page.locator('#connect-dialog').waitFor({state:'hidden'})
@@ -410,13 +410,15 @@ async function linkedSurface(page, prefix) {
   const expected = prefix + remoteLabels.get(page)
   let handle
   try {
-    handle = await page.waitForFunction(expected => {
+    handle = await page.waitForFunction(({expected,prefix}) => {
       if (document.querySelector('#connect-dialog[open]')) return 'wrong-dialog'
       const dialog=document.querySelector('#bf-remote[open]')
       if (!dialog) return false
-      if (dialog.querySelector('header strong')?.textContent !== expected) return 'wrong-dialog'
-      return 'ready'
-    },expected,{timeout:30000})
+      const title = dialog.querySelector('header strong')?.textContent || ''
+      if (title === expected || title === 'Sharing your desktop') return 'ready'
+      if (title.startsWith(prefix) && /^(iPhone|iPad|Mac|Windows PC|Android|Linux PC|Apple TV|Chromebook|Web browser)$/.test(title.slice(prefix.length))) return 'ready'
+      return 'wrong-dialog'
+    },{expected,prefix},{timeout:30000})
   } catch { throw remoteFailure('no-peer') }
   const kind=await handle.jsonValue()
   if(kind!=='ready') throw remoteFailure(kind)
@@ -429,6 +431,7 @@ async function captureReady(page) {
       const dialog=document.querySelector('#bf-remote[open]')
       if(!dialog)return 'no-peer'
       const text=dialog.textContent
+      if (document.querySelector('#bf-hosting') && text.includes('Sharing your desktop')) return 'ready'
       if(text.includes('Remote requires the same personal passkey on both devices.'))return 'denied'
       if(text.includes('Could not reach this device.') || text.includes('other device did not connect in time'))return 'no-peer'
       if(text.includes('could not open') || text.includes('Screen connection ended.') || text.includes('connection is unavailable') || text.includes('Could not establish a direct screen connection.'))return 'transport-unavailable'
@@ -598,7 +601,7 @@ async function run() {
   result.samePersonalProof=true
   for(const role of [0,1]) {
     const proofs=await Promise.all([viewer,sender].map(page=>page.evaluate(async role=>{
-      const prefix=new TextEncoder().encode('Bluefin linked screen personal passkey v3\0')
+      const prefix=new TextEncoder().encode('Bluefin linked screen personal passkey v4\0')
       const context=new Uint8Array(prefix.length+1+3*32)
       context.set(prefix)
       context[prefix.length]=role
@@ -624,6 +627,21 @@ async function run() {
   await pairLinked(viewer, sender)
   result.ownerConnectionMs = Date.now() - requestedAt
   passed('one-sided Remote selection without another pairing, host navigation or passkey prompt')
+  stage = 'verified names and live GPUI preview without a screen picker'
+  await viewer.waitForFunction(() => /^View (iPhone|iPad|Mac|Windows PC|Android|Linux PC|Apple TV|Chromebook|Web browser)$/.test(document.querySelector('#bf-remote header strong')?.textContent))
+  await button(viewer, 'Rename').click()
+  await viewer.getByLabel('Name on this device').fill('Studio Mac')
+  await button(viewer, 'Save').click()
+  await viewer.getByText('View Studio Mac', {exact:true}).waitFor()
+  remoteLabels.set(viewer, 'Studio Mac')
+  await viewer.waitForFunction(() => {
+    const canvas = document.querySelector('#bf-remote canvas.feed')
+    if (!canvas || !canvas.width || !canvas.height) return false
+    const pixels = canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data
+    return pixels.some((c,i) => i%4 !== 3 && c > 100)
+  })
+  assert.equal(await sender.evaluate(() => screenTest.picks),0)
+  passed('personal platform name and local alias, live GPUI pixels without display capture')
   stage = 'same-passkey app control without desktop capture'
   const sentAt = Date.now()
   await button(viewer, 'Movies').click()
@@ -643,6 +661,7 @@ async function run() {
   await Promise.all([clean(viewer),clean(sender)])
   await reopen(viewer)
   await pairLinked(viewer,sender)
+  await viewer.getByText('View Studio Mac', {exact:true}).waitFor()
   passed('Escape revokes pending media and the same linked selections reopen without a code or passkey prompt')
   stage = 'receive video'
   await button(sender, 'Choose a screen').click()

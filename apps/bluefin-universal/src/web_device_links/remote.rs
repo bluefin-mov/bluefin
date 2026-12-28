@@ -6,7 +6,7 @@ use crate::{
     linked_screen::{Grant, Role, Selection},
 };
 use mesh_connect::{
-    browser::watch::{LinkedScreen, ScreenInbox, ScreenRole, ProtectedScreen},
+    browser::watch::{LinkedScreen, ScreenInbox, ScreenRole, ScreenIntent, ProtectedScreen},
     device_link::Peer,
 };
 use std::{
@@ -47,8 +47,9 @@ impl RemoteTarget {
         self.can_dial
     }
 
-    pub fn label(&self) -> String {
-        format!("Bluefin {}", &hex(&self.peer.endpoint_id)[..8])
+    /// A presentation-cache key, never accepted as a routing argument.
+    pub fn display_key(&self) -> String {
+        format!("{}{}", hex(&self.peer.endpoint_id), hex(&self.peer.certificate_sha256))
     }
 
     pub fn select(self, role: Role) -> Option<ScreenRoute> {
@@ -79,6 +80,40 @@ impl RemoteTarget {
             epoch: owner.epoch.clone(),
             grant,
         })
+    }
+}
+
+/// A local display selection is scoped to the currently unlocked journal.
+/// This snapshot cannot open a route or authorize remote input. Each arriving
+/// connection must independently authenticate before borrowing the display.
+pub struct HostWindow {
+    directory: Weak<Directory>,
+    epoch: watch::Receiver<()>,
+}
+
+impl HostWindow {
+    pub fn snapshot() -> Option<Self> {
+        let directory = SAVED.with(|slot| slot.borrow().clone());
+        let epoch = directory.upgrade()?.epoch.clone();
+        let window = Self { directory, epoch };
+        window.current().then_some(window)
+    }
+
+    fn current(&self) -> bool {
+        self.directory.strong_count() != 0 && self.epoch.has_changed().is_ok() && ensure_current().is_ok()
+    }
+
+    pub fn includes(&self, key: &str) -> bool {
+        self.current() && self.directory.upgrade().is_some_and(|d| {
+            d.peers.iter().any(|peer| {
+                key.len() == 128 && key.starts_with(&hex(&peer.endpoint_id))
+                    && key.ends_with(&hex(&peer.certificate_sha256))
+            })
+        })
+    }
+
+    pub async fn revoked(&self) {
+        let _ = self.epoch.clone().changed().await;
     }
 }
 
@@ -185,7 +220,8 @@ impl Drop for ScreenRoute {
 /// Only constructed after the live Connect pins and the same personal
 /// passkey have both been verified. Cannot be cloned or serialized.
 pub struct IncomingScreen {
-    pub label: String,
+    pub display_key: String,
+    pub preview: bool,
     pub route: ScreenRoute,
     pub link: LinkedScreen,
     pub channel: ProtectedScreen,
@@ -197,6 +233,8 @@ impl RemoteTarget {
     pub async fn listen<F, Fut>(
         available: impl Fn() -> bool,
         prove: F,
+        platform: impl Fn() -> u8,
+        identified: impl Fn(&str, u8),
         offer: impl Fn(IncomingScreen),
     ) where
         F: Fn(Vec<u8>) -> Fut,
@@ -225,15 +263,22 @@ impl RemoteTarget {
                         };
                         if !available() { continue; }
                         let target = Self { peer, can_dial: false, directory: Arc::downgrade(&owner) };
-                        let label = target.label();
+                        let display_key = target.display_key();
                         let Some(route) = target.select(Role::Share) else { continue };
                         let handshake = link.channel(&prove);
                         let Ok(Ok(channel)) = n0_future::time::timeout(Duration::from_secs(8), handshake).await else {
                             n0_future::time::sleep(Duration::from_millis(250)).await;
                             continue;
                         };
+                        if !route.current() || !available() { continue; }
+                        let Some((peer, request)) = channel.introduce(platform(), None).await else { continue };
                         if route.current() && available() {
-                            offer(IncomingScreen { label, route, link, channel });
+                            identified(&display_key, peer);
+                            // Discovery never opens a dialog or owns a media channel.
+                            if let Some((intent, channel)) = request {
+                                let preview = intent == ScreenIntent::Preview;
+                                offer(IncomingScreen { display_key, preview, route, link, channel });
+                            }
                         }
                     }
                 };

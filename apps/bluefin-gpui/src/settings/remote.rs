@@ -5,7 +5,7 @@ mod gateway;
 mod protocol;
 
 use bluefin_universal::{
-    connect::{AppCommand, IncomingScreen, RemoteTarget, ScreenRoute},
+    connect::{AppCommand, IncomingScreen, RemoteTarget, ScreenRoute, ScreenIntent},
     linked_screen::Role,
 };
 use futures_util::future::{AbortHandle, Abortable};
@@ -22,8 +22,22 @@ extern "C" {
     fn accepting() -> bool;
     #[wasm_bindgen(js_name = canApplyRemoteCommand)]
     fn can_apply() -> bool;
+    #[wasm_bindgen(js_name = hostAvailable)]
+    pub fn host_available() -> bool;
+    #[wasm_bindgen(catch, js_name = beginHost)]
+    fn begin_host(includes: &JsValue) -> Result<js_sys::Promise, JsValue>;
+    #[wasm_bindgen(js_name = stopHost)]
+    fn stop_host(includes: &JsValue);
     #[wasm_bindgen(js_name = personalRemoteAvailable)]
     pub fn personal() -> bool;
+    #[wasm_bindgen(js_name = deviceName)]
+    pub fn name(key: &str) -> String;
+    #[wasm_bindgen(js_name = deviceKind)]
+    fn platform() -> u8;
+    #[wasm_bindgen(js_name = rememberDevice)]
+    fn identified(key: &str, platform: u8);
+    #[wasm_bindgen(js_name = canPreview)]
+    fn can_preview() -> bool;
     #[wasm_bindgen(catch, js_name = remoteProof)]
     async fn remote_proof(context: &[u8]) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = openRemote)]
@@ -32,8 +46,27 @@ extern "C" {
         hosted: bool,
         review: &JsValue,
         mode: &str,
-        label: &str,
+        key: &str,
     ) -> Result<bool, JsValue>;
+}
+
+#[cfg(feature = "static-site")]
+pub fn host() -> bool {
+    use bluefin_universal::connect::HostWindow;
+    if !host_available() || !personal() { return false; }
+    let Some(window) = HostWindow::snapshot() else { return false };
+    let window = std::rc::Rc::new(window);
+    let check = window.clone();
+    let includes = Closure::<dyn Fn(String) -> bool>::new(move |key: String| check.includes(&key));
+    let Ok(closed) = begin_host(includes.as_ref()) else { return false };
+    wasm_bindgen_futures::spawn_local(async move {
+        let closed = wasm_bindgen_futures::JsFuture::from(closed);
+        let revoked = window.revoked();
+        futures_util::pin_mut!(closed, revoked);
+        futures_util::future::select(closed, revoked).await;
+        stop_host(includes.as_ref());
+    });
+    true
 }
 
 pub fn open() -> bool {
@@ -122,27 +155,67 @@ pub fn listen(cx: &mut gpui::Context<super::Bluefin>) {
     }).detach();
     wasm_bindgen_futures::spawn_local(async move {
         let _ = bluefin_universal::web_client::device_links_restore().await;
-        RemoteTarget::listen(accepting, prove, |incoming| {
+        RemoteTarget::listen(accepting, prove, platform, identified, |incoming| {
             let send = send.clone();
-            let label = incoming.label.clone();
+            let key = incoming.display_key.clone();
             let begin = Closure::once(move |callback: Function| {
                 start(Request::Incoming(incoming, send), callback)
             });
-            let _ = open_remote(begin.as_ref(), false, &JsValue::NULL, "share", &label);
+            let _ = open_remote(begin.as_ref(), false, &JsValue::NULL, "share", &key);
         }).await;
     });
+}
+
+/// One bounded pass on entering Remote. It only uses existing routes. A
+/// discovery request consumes its own channel and has no media callback.
+#[cfg(feature = "static-site")]
+pub fn discover(cx: &mut gpui::Context<super::Bluefin>) {
+    use futures_util::{stream, StreamExt};
+    let peers = RemoteTarget::saved();
+    cx.spawn(async move |this, cx| {
+        let checks = stream::iter(peers).map(|target| async move {
+            if !target.reachable() || !accepting() { return None; }
+            let key = target.display_key();
+            let route = target.select(Role::View)?;
+            let task = async {
+                let link = route.open().await?;
+                let reply = async {
+                    if !route.current() || !accepting() { return None; }
+                    let channel = link.channel(prove).await.ok()?;
+                    if !route.current() || !accepting() { return None; }
+                    let (peer, None) = channel.introduce(platform(), Some(ScreenIntent::Identify)).await? else { return None };
+                    if !route.current() || !personal() { return None; }
+                    identified(&key, peer);
+                    Some(())
+                }.await;
+                link.close().await;
+                reply
+            };
+            let retired = route.revoked();
+            futures_util::pin_mut!(task, retired);
+            match futures_util::future::select(task, retired).await {
+                futures_util::future::Either::Left((result, _)) => result,
+                _ => None,
+            }
+        }).buffer_unordered(3);
+        futures_util::pin_mut!(checks);
+        while let Some(result) = checks.next().await {
+            if result.is_some() && this.update(cx, |_, cx| cx.notify()).is_err() { break; }
+        }
+    }).detach();
 }
 
 pub fn linked(target: RemoteTarget) -> bool {
     if !available() || !personal() {
         return false;
     }
-    let label = target.label();
+    let key = target.display_key();
+    let peer = key.clone();
     let Some(route) = target.select(Role::View) else {
         return false;
     };
-    let begin = Closure::once(move |callback: Function| start(Request::View(route), callback));
-    open_remote(begin.as_ref(), false, &JsValue::NULL, "view", &label).unwrap_or(false)
+    let begin = Closure::once(move |callback: Function| start(Request::View(route, peer), callback));
+    open_remote(begin.as_ref(), false, &JsValue::NULL, "view", &key).unwrap_or(false)
 }
 
 struct PendingAction {
@@ -152,7 +225,7 @@ struct PendingAction {
 }
 
 enum Request {
-    View(ScreenRoute),
+    View(ScreenRoute, String),
     Incoming(IncomingScreen, futures_channel::mpsc::Sender<PendingAction>),
 }
 
@@ -176,16 +249,16 @@ fn start(request: Request, callback: Function) -> JsValue {
     wasm_bindgen_futures::spawn_local(async move {
         let event =
             |name: &str, data: &str| callback.call2(&JsValue::NULL, &name.into(), &data.into());
-        let (route, incoming, mut commands) = match request {
-            Request::View(route) => (route, None, None),
-            Request::Incoming(IncomingScreen { route, link, channel, .. }, send) => (route, Some((link, channel)), Some(send)),
+        let (route, key, incoming, mut commands) = match request {
+            Request::View(route, key) => (route, key, None, None),
+            Request::Incoming(IncomingScreen { route, link, channel, display_key, preview }, send) => (route, display_key, Some((link, channel, preview)), Some(send)),
         };
         let route = std::rc::Rc::new(route);
         let mut meeting = None;
         let task = async {
-            let channel = if let Some((link, channel)) = incoming {
+            let (channel, preview) = if let Some((link, channel, preview)) = incoming {
                 meeting = Some(link);
-                channel
+                (channel, preview)
             } else {
                 let Some(link) = route.open().await else { return };
                 let link = meeting.insert(link);
@@ -194,7 +267,12 @@ fn start(request: Request, callback: Function) -> JsValue {
                     let _ = event("denied", "");
                     return;
                 };
-                channel
+                if !route.current() || !personal() { return; }
+                let intent = if can_preview() { ScreenIntent::Preview } else { ScreenIntent::Controls };
+                let Some((peer, Some((intent, channel)))) = channel.introduce(platform(), Some(intent)).await else { return };
+                if !route.current() || !personal() { return; }
+                identified(&key, peer);
+                (channel, intent == ScreenIntent::Preview)
             };
             if !route.current() {
                 return;
@@ -217,7 +295,7 @@ fn start(request: Request, callback: Function) -> JsValue {
                 .call4(
                     &JsValue::NULL,
                     &"ready".into(),
-                    &"".into(),
+                    &JsValue::from_str(if preview { "preview" } else { "" }),
                     ready.as_ref(),
                     permit.as_ref(),
                 )

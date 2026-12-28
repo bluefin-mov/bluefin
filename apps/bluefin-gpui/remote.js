@@ -1,6 +1,6 @@
 // Linked media and input use only the authenticated Connect channel.
 /**
- * @typedef {['applied' | 'declined', number] | ['media', Uint8Array] | ['ready', '', () => void, (frame: Uint8Array) => boolean] | ['poll' | 'ended' | 'denied', '']} RemoteEvent
+ * @typedef {['applied' | 'declined', number] | ['media', Uint8Array] | ['ready', '' | 'preview', () => void, (frame: Uint8Array) => boolean] | ['poll' | 'ended' | 'denied', '']} RemoteEvent
  * @typedef {(...event: RemoteEvent) => Uint8Array | boolean | null | void} RemoteCallback
  * @typedef {(event: RemoteCallback) => () => void} RemoteStart
  * @typedef {(value: string, ticket: number) => [number, string] | string | null} GatewayReview
@@ -14,9 +14,50 @@ function authority() {
  *   MediaStreamTrackGenerator:new (options:{kind:string})=>MediaStreamTrack & {writable:WritableStream<VideoFrame|AudioData>}}} Processors
  */
 const processors = /** @type {typeof globalThis & Processors} */ (globalThis)
+// A display label is never sent to a peer or looked up as an address.
+// Cache it under BOTH the installation id and certificate in the unlocked vault.
+const families = ['Linked device', 'iPhone', 'iPad', 'Mac', 'Windows PC', 'Android', 'Linux PC', 'Apple TV', 'Chromebook', 'Web browser']
+export function deviceKind() {
+  const agent = navigator.userAgent
+  if (/AppleTV|tvOS/i.test(agent)) return 7
+  if (/iPhone|iPod/i.test(agent)) return 1
+  if (/iPad/i.test(agent) || (/Macintosh/i.test(agent) && navigator.maxTouchPoints > 1)) return 2
+  if (/Android/i.test(agent)) return 5
+  if (/CrOS/i.test(agent)) return 8
+  if (/Macintosh|Mac OS X/i.test(agent)) return 3
+  if (/Windows/i.test(agent)) return 4
+  if (/Linux|X11/i.test(agent)) return 6
+  return 9
+}
+function preferences() {
+  return /** @type {typeof globalThis & {bluefinPreferences?:Pick<Storage,'getItem'|'setItem'>}} */ (globalThis).bluefinPreferences
+}
+/** @param {string} key */
+function validKey(key) { return /^[a-f0-9]{128}$/.test(key) }
+/** @param {string} text */
+function validName(text) { return /^[\p{L}\p{N}][\p{L}\p{N}\p{M} ._’'()\-]{0,31}$/u.test(text) }
+const names = 'bluefin.gpui.remote.'
+/** @param {string} key @param {number} kind */
+export function rememberDevice(key, kind) {
+  if (!validKey(key) || !personalRemoteAvailable() || !Number.isInteger(kind) || kind < 1 || !families[kind]) return
+  try { preferences()?.setItem(names + key, String(kind)) } catch { /* Labels are optional. */ }
+}
+/** @param {string} key */
+export function deviceName(key) {
+  if (validKey(key) && personalRemoteAvailable()) {
+    try {
+      const alias = preferences()?.getItem(names + 'alias.' + key)
+      if (alias && validName(alias)) return alias
+      const name = families[Number(preferences()?.getItem(names + key))]
+      if (name) return name
+    } catch { /* A missing label confers no access. */ }
+  }
+  return 'Linked device'
+}
 export function personalRemoteAvailable() {
   return remoteAvailable() && authority()?.active === true
 }
+export function canPreview() { return typeof VideoDecoder !== 'undefined' }
 function canViewScreen() {
   return typeof VideoDecoder !== 'undefined' && typeof processors.MediaStreamTrackGenerator === 'function'
 }
@@ -104,6 +145,151 @@ function desktopRuntime() {
 function wholeMonitor(screen) {
   return screen.readyState === 'live' && !screen.muted && screen.enabled &&
     screen.getSettings().displaySurface === 'monitor'
+}
+
+// The installed app can keep one explicitly selected monitor open across
+// calls. The helper, its approval and its lease never leave this document.
+/**
+ * @typedef {{track:MediaStreamTrack, port:DesktopPort, valid:()=>boolean}} DisplayLoan
+ * @typedef {{includes:(key:string)=>boolean, stop:()=>void,
+ *   borrow:(key:string, end:()=>void)=>DisplayLoan|undefined}} HostSession
+ */
+/** @type {HostSession | undefined} */
+let hostSession
+export function hostAvailable() {
+  const app = /** @type {typeof globalThis & {bluefinDesktop?:DesktopRuntime}} */ (globalThis).bluefinDesktop
+  return !!app && !!desktopRuntime() && canShareScreen() && personalRemoteAvailable()
+}
+/** @param {(key:string)=>boolean} includes */
+export function stopHost(includes) {
+  if (hostSession?.includes === includes) hostSession.stop()
+}
+/** @param {(key:string)=>boolean} includes */
+export function beginHost(includes) {
+  const runtime = desktopRuntime()
+  if (!runtime || !hostAvailable() || !canReceiveRequest() || hostSession) throw Error('Desktop unavailable')
+  return new Promise(resolve => {
+    const prompt = element('dialog', '', document.body)
+    prompt.id = 'bf-remote'
+    element('style', styles, prompt)
+    const panel = element('section', '', prompt)
+    element('strong', 'Host this desktop for one hour', panel)
+    const text = element('p', 'Your linked devices with this personal passkey can reconnect and control apps on the selected display without asking again. Stay present. Audio stays off.', panel)
+    const cancel = element('button', 'Cancel', panel)
+    const start = element('button', 'Choose display and allow control', panel)
+    start.className = 'primary'
+    const banner = document.createElement('aside')
+    banner.id = 'bf-hosting'
+    banner.style.cssText = 'position:fixed;inset:8px auto auto 8px;z-index:2147483647;background:#112c45;color:white;padding:10px 14px;border-radius:12px;font:14px system-ui'
+    const info = element('span', '', banner)
+    const revoke = element('button', 'Stop hosting', banner)
+    revoke.style.cssText = 'margin-left:12px;font:inherit;padding:6px 10px;border-radius:8px'
+    let closed = false, armed = false, borrowed = false, receiving = false
+    let until = Date.now() + 120000, limit = performance.now() + 120000
+    /** @type {MediaStream | undefined} */
+    let stream
+    /** @type {DesktopPort | undefined} */
+    let port
+    /** @type {(() => void) | undefined} */
+    let endCall
+    const live = () => !closed && personalRemoteAvailable() && Date.now() < until && performance.now() < limit
+    const pulse = window.setInterval(() => {
+      if (!live()) return stop()
+      if (!armed) return
+      const display = stream?.getVideoTracks()[0]
+      if (!display || !wholeMonitor(display) || !port) return stop()
+      if (!receiving) {
+        try { port.postMessage([0]) } catch { return stop() }
+      }
+      notice()
+    }, 1000)
+    function notice() {
+      const minutes = Math.max(0, Math.ceil(Math.min(until - Date.now(), limit - performance.now()) / 60000))
+      info.textContent = (borrowed ? 'Desktop connected' : 'Desktop ready') + ' · ' + minutes + ' min left'
+    }
+    function stop() {
+      if (closed) return
+      closed = true
+      clearInterval(pulse)
+      for (const name of stops) window.removeEventListener(name, stop)
+      if (hostSession?.includes === includes) hostSession = undefined
+      endCall?.()
+      port?.disconnect()
+      stream?.getTracks().forEach(t => t.stop())
+      prompt.close()
+      prompt.remove()
+      banner.remove()
+      resolve(undefined)
+    }
+    hostSession = {includes, stop, borrow(key, end) {
+      const display = stream?.getVideoTracks()[0]
+      const helper = port
+      if (!live() || !armed || borrowed || !helper || !display || !wholeMonitor(display) ||
+          !validKey(key) || !includes(key)) return
+      const track = display.clone()
+      const valid = () => live() && endCall === end && includes(key) && wholeMonitor(display) && wholeMonitor(track)
+      borrowed = true
+      endCall = end
+      notice()
+      // A returned loan cannot operate a later connection. Release held
+      // input before another borrower can receive the same approved monitor.
+      return {track, valid, port:{
+        onMessage:{addListener() {}}, onDisconnect:{addListener() {}},
+        postMessage(frame) {
+          if (!valid()) return stop()
+          receiving = true
+          helper.postMessage(frame)
+        },
+        disconnect() {
+          if (endCall !== end) return
+          endCall = undefined
+          track.stop()
+          receiving = borrowed = false
+          if (closed) return
+          try { helper.postMessage([1]) } catch { return stop() }
+          notice()
+        },
+      }}
+    }}
+    for (const name of stops) window.addEventListener(name, stop)
+    prompt.oncancel = stop
+    cancel.onclick = stop
+    revoke.onclick = stop
+    const failed = () => {
+      if (armed || closed) return stop()
+      stream?.getTracks().forEach(t => t.stop())
+      text.textContent = 'Hosting did not start. Check display and input permissions.'
+      cancel.textContent = 'Close'
+      start.remove()
+      port?.disconnect()
+    }
+    start.onclick = async event => {
+      if (!event.isTrusted || start.disabled || document.hidden || !live()) return
+      start.disabled = true
+      try {
+        const selected = await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:60,max:60}},audio:false})
+        if (!live()) { selected.getTracks().forEach(t => t.stop()); return stop() }
+        stream = selected
+        const display = selected.getVideoTracks()[0]
+        if (!display || !wholeMonitor(display) || selected.getTracks().length !== 1) return failed()
+        display.onended = display.onmute = stop
+        text.textContent = 'Approve keyboard and mouse control on this computer to start hosting.'
+        port = runtime.connect(hostExtension, {name:inputLabel})
+        port.onDisconnect.addListener(failed)
+        port.onMessage.addListener(value => {
+          if (value !== 'approved' || armed || !live() || !wholeMonitor(display)) return stop()
+          until = Date.now() + 3600000
+          limit = performance.now() + 3600000
+          armed = true
+          prompt.close()
+          prompt.remove()
+          notice()
+          document.body.append(banner)
+        })
+      } catch { failed() }
+    }
+    try { prompt.showModal() } catch { stop() }
+  })
 }
 
 // Physical keyboard usages, independent of the text or layout on the viewer.
@@ -229,6 +415,10 @@ const styles = [
   '#bf-remote.app-host section{padding:12px 16px;gap:7px;font-size:14px}',
   '#bf-remote.app-host header,#bf-remote.app-host footer{padding:8px 16px;font-size:14px}',
   '#bf-remote .app-buttons{display:grid;grid-template-columns:1fr 1fr;gap:10px}',
+  '#bf-remote .device-name{display:flex;gap:8px;align-items:center;justify-content:flex-end}',
+  '#bf-remote .device-name input{flex:1;font:inherit}#bf-remote .device-name button{background:transparent;border:none;padding:4px 6px;color:#b6d7ff}',
+  '#bf-remote .app-buttons button:last-child{grid-column:1/-1;background:#b8dbff;color:#092643}',
+  '#bf-remote .feed{display:block;width:100%;max-height:45dvh;object-fit:contain;border-radius:12px;background:#061220}',
   '#bf-remote::backdrop{background:#02111fd9}',
   '#bf-remote header,#bf-remote footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;background:#112c45;flex-wrap:wrap}',
   '#bf-remote strong{font-size:18px}#bf-remote section{padding:20px;display:grid;gap:14px}',
@@ -252,17 +442,18 @@ const styles = [
  * @param {boolean} hosted
  * @param {GatewayReview | null} review
  * @param {'view' | 'share' | 'gateway'} mode
- * @param {string} label
+ * @param {string} key
  * @returns {boolean}
  */
-export function openRemote(start, hosted, review, mode, label) {
+export function openRemote(start, hosted, review, mode, key) {
   if (!remoteAvailable() || active || document.hidden || document.querySelector('dialog[open]')) return false
+  let label = deviceName(key)
   const gateway = mode === 'gateway'
   const pinned = gateway && hosted && gatewayUrl()
   const manual = gateway && !hosted && typeof review === 'function'
   if (gateway) {
     if (!pinned && !manual) return false
-  } else if (!personalRemoteAvailable() || !start || !/^Bluefin [a-f0-9]{8}$/.test(label) ||
+  } else if (!personalRemoteAvailable() || !start || !validKey(key) ||
              !(mode === 'view' || mode === 'share')) return false
   if (manual) review('', 0)
   const dialog = document.createElement('dialog')
@@ -332,6 +523,7 @@ export function openRemote(start, hosted, review, mode, label) {
   function finish(message) {
     if (done) return
     done = true
+    stopPreview()
     endControl()
     if (manual && review) review('', 0)
     clearTimeout(timer)
@@ -377,12 +569,15 @@ export function openRemote(start, hosted, review, mode, label) {
   let unbind
   /** @type {number | undefined} */
   let pulse
+  /** @type {DisplayLoan | undefined} */
+  let loan
   let approved = false
   /** @type {((frame: Uint8Array) => boolean) | undefined} */
   let permit
   /** @param {Uint8Array} frame */
   function authorized(frame) {
     if (done || !linked || !personalRemoteAvailable() || !permit) return false
+    if (loan && !loan.valid()) return false
     try { return permit(frame) === true } catch { return false }
   }
 
@@ -392,6 +587,25 @@ export function openRemote(start, hosted, review, mode, label) {
     unbind?.()
     native?.disconnect()
     native = undefined
+    loan = undefined
+  }
+  function useHostedDisplay() {
+    if (!sending || !hostSession || !authorized(Uint8Array.of(0))) return false
+    loan = hostSession.borrow(key, dismiss)
+    if (!loan) return false
+    const screen = loan.track
+    native = loan.port
+    approved = true
+    capture = new MediaStream([screen])
+    screen.onended = screen.onmute = dismiss
+    clearTimeout(timer)
+    expires = 0
+    close.textContent = 'Disconnect'
+    title.textContent = 'Sharing your desktop'
+    reset(label + ' can use this desktop. Stop hosting to prevent reconnection.')
+    enqueue(Uint8Array.of(1, 1))
+    if (!done) void encodeVideo(screen).catch(unavailable)
+    return true
   }
   function controlEnded() {
     finish('Desktop control ended. Check the Bluefin Remote host and permissions, then reconnect.')
@@ -429,7 +643,14 @@ export function openRemote(start, hosted, review, mode, label) {
   let backlog = 0
   // Count encoded chunks until the peer decodes them. A congested browser
   // drops raw frames before encoding rather than buffering old desktop video.
-  let flightVideo = 0, flightAudio = 0
+  // Reserve only enough outstanding frames to keep a 60 Hz path busy.
+  // A slower decoder cannot keep expanding the window as its queue grows.
+  /** @type {number[]} */
+  const sent = []
+  let minReceipt = Infinity, flightAudio = 0, flightPreview = 0
+  function windowSize() {
+    return Number.isFinite(minReceipt) ? Math.min(8, Math.max(2, Math.ceil(minReceipt * .06) + 1)) : 3
+  }
   let pendingWrites = 0
   let controlOffered = false
   let audioOffered = false
@@ -542,44 +763,118 @@ export function openRemote(start, hosted, review, mode, label) {
       desktopEntry()
     })
   }
+  function renameDevice() {
+    const row = element('div', '', body)
+    row.className = 'device-name'
+    const edit = button('Rename', () => {
+      if (!linked || done || !personalRemoteAvailable() || !edit.isConnected) return
+      const input = field('Name on this device')
+      input.maxLength = 32
+      input.value = label
+      row.replaceChildren(input)
+      const save = button('Save', () => {
+        const text = input.value.trim()
+        if (done || !linked || !personalRemoteAvailable() || !input.isConnected) return
+        if (text && !validName(text)) {
+          status.textContent = 'Start with a letter or number. Use up to 32 characters.'
+          return
+        }
+        try {
+          const store = preferences()
+          if (!store) throw Error()
+          store.setItem(names + 'alias.' + key, text)
+          label = deviceName(key)
+          title.textContent = 'View ' + label
+          status.textContent = 'Saved on this device'
+          row.replaceChildren(edit)
+        } catch { status.textContent = 'Could not save this name.' }
+      }, row)
+      button('Cancel', () => row.replaceChildren(edit), row)
+      input.onkeydown = event => { if (event.key === 'Enter') save.click() }
+      input.select()
+    }, row)
+  }
   function unavailable() {
     finish('Could not maintain a protected Bluefin Connect screen session. Check that both devices have a compatible version and media codecs.')
   }
   // A browser codec never owns a socket. The Rust channel authenticates the two
   // endpoints, validates frame direction and budget, and retires both streams.
   /** @param {EncodedVideoChunk | EncodedAudioChunk} chunk @param {number} channels */
-  function packet(chunk, channels) {
+  function packet(chunk, channels, app = false) {
     if (done) return
+    if (loan && !loan.valid()) return dismiss()
     if (!Number.isSafeInteger(chunk.timestamp) || chunk.byteLength > 2097142) return unavailable()
     const frame = new Uint8Array(10 + chunk.byteLength)
     if (channels) flightAudio++
-    else flightVideo++
-    frame[0] = channels ? 3 : 2
+    else if (app) flightPreview++
+    else sent.push(performance.now())
+    frame[0] = channels ? 3 : app ? 9 : 2
     frame[1] = channels || +(chunk.type === 'key')
     new DataView(frame.buffer).setBigInt64(2, BigInt(chunk.timestamp))
     chunk.copyTo(frame.subarray(10))
     enqueue(frame)
   }
-  /** @param {MediaStreamTrack} screen */
-  async function encodeVideo(screen) {
+  // Only the existing GPUI surface is eligible. Never use a display picker,
+  // desktop helper, microphone, HTML player or gateway to implement this flow.
+  /** @type {(() => void) | undefined} */
+  let retirePreview
+  function stopPreview() {
+    const retire = retirePreview
+    retirePreview = undefined
+    retire?.()
+  }
+  function startPreview() {
+    const canvas = document.querySelector('body > canvas')
+    if (!canApplyRemoteCommand() || !(canvas instanceof HTMLCanvasElement) ||
+        typeof canvas.captureStream !== 'function' || typeof VideoEncoder === 'undefined' ||
+        !processors.MediaStreamTrackProcessor || !canvas.width || !canvas.height ||
+        canvas.width > 4096 || canvas.height > 4096 || canvas.width * canvas.height > 4096 * 2304) return
+    try {
+      const stream = canvas.captureStream(60)
+      const track = stream.getVideoTracks()[0]
+      if (!track) { stream.getTracks().forEach(t => t.stop()); return }
+      retirePreview = () => stream.getTracks().forEach(t => t.stop())
+      status.textContent = 'Showing Bluefin only • Desktop and audio are off'
+      void encodeVideo(track, canvas).catch(stopPreview)
+    } catch { stopPreview() }
+  }
+  /** @param {MediaStreamTrack} screen @param {HTMLCanvasElement} [surface] */
+  async function encodeVideo(screen, surface) {
     const input = new processors.MediaStreamTrackProcessor({track:screen, maxBufferSize:1}).readable.getReader()
-    const encoder = new VideoEncoder({output: chunk => packet(chunk, 0), error:unavailable})
-    dispose.push(() => {
+    let live = true
+    const fail = surface ? stopPreview : unavailable
+    const encoder = new VideoEncoder({
+      output: chunk => {
+        if (!live || done) return
+        if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return stopPreview()
+        packet(chunk, 0, !!surface)
+      },
+      error:fail,
+    })
+    const release = () => {
+      live = false
       void input.cancel().catch(() => {})
       if (encoder.state !== 'closed') encoder.close()
-    })
+    }
+    if (surface) {
+      const close = retirePreview
+      retirePreview = () => { release(); close?.() }
+    } else dispose.push(release)
     let width = 0, height = 0, refresh = 0
-    while (!done) {
+    while (live && !done) {
       const {value:frame} = await input.read()
-      if (!frame) return unavailable()
+      if (!frame) return live ? fail() : undefined
       try {
-        if (done || !personalRemoteAvailable() || !(frame instanceof VideoFrame)) return unavailable()
+        if (!live || done) return
+        if (!personalRemoteAvailable() || !(frame instanceof VideoFrame)) return fail()
+        if (surface && (!surface.isConnected || !canApplyRemoteCommand())) return stopPreview()
         // Drop unencoded frames, never deltas on which a decoder may depend.
-        if (flightVideo + encoder.encodeQueueSize >= 5 || encoder.encodeQueueSize >= 2 || backlog > 131072 || queue.length > 3) continue
+        const full = surface ? flightPreview + encoder.encodeQueueSize >= 3 : sent.length + encoder.encodeQueueSize >= windowSize()
+        if (full || encoder.encodeQueueSize >= 2 || backlog > 131072 || queue.length > 3) continue
         if (width !== frame.displayWidth || height !== frame.displayHeight) {
           width = frame.displayWidth
           height = frame.displayHeight
-          if (width > 4096 || height > 4096 || width * height > 4096 * 2304) return unavailable()
+          if (width > 4096 || height > 4096 || width * height > 4096 * 2304) return fail()
           encoder.configure({codec:'vp8', width, height, latencyMode:'realtime',
             framerate:60, bitrate:Math.min(12000000, Math.max(250000, width * height * 4))})
           refresh = 0
@@ -644,9 +939,53 @@ export function openRemote(start, hosted, review, mode, label) {
   /** @type {AudioDecoder | undefined} */
   let audioDecoder
   let audioChannels = 0
+  /** @type {VideoDecoder | undefined} */
+  let previewDecoder
+  let previewFailed = false
+  /** @param {Uint8Array} frame @param {number} timestamp */
+  function paintPreview(frame, timestamp) {
+    if (video || !viewing || !linked || !canPreview() || document.hidden) return false
+    if (previewFailed) { enqueue(Uint8Array.of(5, 9)); return true }
+    try {
+      if (!previewDecoder) {
+        if (!frame[1]) return false
+        const canvas = document.createElement('canvas')
+        canvas.className = 'feed'
+        canvas.setAttribute('aria-label', 'Live Bluefin view')
+        const ctx = canvas.getContext('2d', {alpha:false, desynchronized:true})
+        if (!ctx) throw Error()
+        const preview = new VideoDecoder({
+          output: picture => {
+            try {
+              if (done || video || document.hidden || !personalRemoteAvailable()) return
+              if (canvas.width !== picture.displayWidth || canvas.height !== picture.displayHeight) {
+                canvas.width = picture.displayWidth
+                canvas.height = picture.displayHeight
+              }
+              ctx.drawImage(picture, 0, 0)
+              if (!canvas.isConnected) body.prepend(canvas)
+              enqueue(Uint8Array.of(5, 9))
+            } finally { picture.close() }
+          },
+          error: () => { previewFailed = true; stopPreview() },
+        })
+        retirePreview = () => {
+          if (preview.state !== 'closed') preview.close()
+          canvas.remove()
+          previewDecoder = undefined
+        }
+        previewDecoder = preview
+        preview.configure({codec:'vp8', optimizeForLatency:true})
+      }
+      if (previewDecoder.decodeQueueSize >= 4) return false
+      previewDecoder.decode(new EncodedVideoChunk({type:frame[1] ? 'key' : 'delta', timestamp, data:frame.subarray(10)}))
+    } catch { previewFailed = true; stopPreview() }
+    return true
+  }
   /** @param {number} flags */
   function receiveScreen(flags) {
     if (!canViewScreen() || video || document.hidden || flags > 3) return false
+    stopPreview()
     controlOffered = !!(flags & 1)
     audioOffered = !!(flags & 2)
     deadline(30000, 'Screen connection timed out.')
@@ -700,7 +1039,12 @@ export function openRemote(start, hosted, review, mode, label) {
       return true
     }
     if (sending && frame[0] === 5) {
-      if (frame[1] === 2 && flightVideo > 0) { flightVideo--; return true }
+      if (frame[1] === 2 && sent.length) {
+        const time = sent.shift()
+        if (time !== undefined) minReceipt = Math.min(minReceipt, performance.now() - time)
+        return true
+      }
+      if (frame[1] === 9 && flightPreview > 0) { flightPreview--; return true }
       if (frame[1] === 3 && flightAudio > 0) { flightAudio--; return true }
       return false
     }
@@ -710,8 +1054,9 @@ export function openRemote(start, hosted, review, mode, label) {
     if (frame.length <= 10) return false
     const timestamp = Number(new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getBigInt64(2))
     if (!Number.isSafeInteger(timestamp)) return false
+    if (frame[0] === 9) return paintPreview(frame, timestamp)
     if (frame[0] === 2 && decoder && decoder.decodeQueueSize < 8) {
-      decoder.decode(new EncodedVideoChunk({type:frame[1] ? 'key' : 'delta', timestamp, data:frame.slice(10)}))
+      decoder.decode(new EncodedVideoChunk({type:frame[1] ? 'key' : 'delta', timestamp, data:frame.subarray(10)}))
       return true
     }
     if (frame[0] === 3 && (frame[1] === 1 || frame[1] === 2) && audioOffered && audioDecoder && audioDecoder.decodeQueueSize < 16) {
@@ -720,7 +1065,7 @@ export function openRemote(start, hosted, review, mode, label) {
         audioDecoder.configure({codec:'opus', numberOfChannels:audioChannels, sampleRate:48000})
       }
       if (frame[1] !== audioChannels) return false
-      audioDecoder.decode(new EncodedAudioChunk({type:'key', timestamp, data:frame.slice(10)}))
+      audioDecoder.decode(new EncodedAudioChunk({type:'key', timestamp, data:frame.subarray(10)}))
       return true
     }
     return false
@@ -728,6 +1073,7 @@ export function openRemote(start, hosted, review, mode, label) {
   /** @param {boolean} audio @param {boolean} control */
   async function share(audio, control) {
     if (Date.now() >= expires) return finish('Screen selection expired.')
+    stopPreview()
     dialog.classList.remove('app-host')
     reset('Choose a screen or window in your browser. Close this panel to cancel.')
     try {
@@ -794,6 +1140,8 @@ export function openRemote(start, hosted, review, mode, label) {
     if (type === 'ready') {
       if (viewing && document.hidden) return dismiss()
       linked = true
+      label = deviceName(key)
+      title.textContent = (sending ? 'Share with ' : 'View ') + label
       wake = notify
       permit = allow
       deadline(120000, 'Bluefin controls expired.')
@@ -806,15 +1154,16 @@ export function openRemote(start, hosted, review, mode, label) {
           status.textContent = 'Sending…'
           enqueue(Uint8Array.of(6, i + 1))
         }, buttons))
-        element('p', canViewScreen()
-          ? 'For desktop access, choose a screen on the other device. Keyboard and mouse require its approval.'
-          : 'Screen video is unavailable in this browser. You can still control Bluefin.', body)
+        if (preferences()) renameDevice()
+        if (!canViewScreen()) element('p', 'This browser supports Bluefin controls only.', body)
       }
       if (sending) {
+        if (data === 'preview' && useHostedDisplay()) return
         dialog.classList.add('app-host')
-        element('p', label + ' can change Bluefin pages and control playback. Disconnect to stop.', body)
+        element('p', label + ' is connected to Bluefin. Disconnect to stop.', body)
+        if (data === 'preview') startPreview()
         if (!canShareScreen()) return
-        element('p', 'Share your screen only if you want to show this device.', body)
+        element('p', 'Share the whole desktop only if you need other apps.', body)
         const audioLabel = element('label', '', body)
         const audio = element('input', '', audioLabel)
         audio.type = 'checkbox'

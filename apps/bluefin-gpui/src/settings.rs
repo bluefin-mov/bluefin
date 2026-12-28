@@ -164,6 +164,8 @@ enum Op {
     Screen(bluefin_universal::connect::RemoteTarget),
     #[cfg(target_family = "wasm")]
     LinkRemote,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    HostDesktop,
     OpenRemote,
     #[cfg(target_family = "wasm")]
     NativeView,
@@ -256,6 +258,8 @@ pub struct Settings {
     pub(super) public_from_settings: bool,
     page: Page,
     remote_from_more: bool,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    remote_discovery: bool,
     #[cfg(target_family = "wasm")]
     return_to_remote: Option<bool>,
     pin: Option<plex::Pin>,
@@ -516,6 +520,8 @@ impl Settings {
     }
     pub fn show_remote(&mut self, from_more: bool) {
         self.remote_from_more = from_more;
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        { self.remote_discovery = true; }
         self.reset_editor();
         self.page = Page::Remote;
         #[cfg(all(target_family = "wasm", not(test)))]
@@ -870,29 +876,39 @@ impl Settings {
                     rows.push(Row::action("Desktop gateway", "Use a paired Moonlight Web desktop", Op::OpenRemote));
                 } else if remote::personal() {
                     let targets = bluefin_universal::connect::RemoteTarget::saved();
-                    for device in &targets {
-                        let label = device.label();
+                    let names: Vec<_> = targets.iter().map(|device| remote::name(&device.display_key())).collect();
+                    for (i, device) in targets.iter().enumerate() {
+                        let name = &names[i];
+                        let label = if names.iter().filter(|n| *n == name).count() > 1 {
+                            format!("{name} {}", names[..=i].iter().filter(|n| *n == name).count())
+                        } else {
+                            name.clone()
+                        };
                         if device.reachable() {
-                            rows.push(Row::action(&format!("View {label}"), "Control Bluefin or request screen sharing",
+                            rows.push(Row::action(&label, "Open Remote",
                                 Op::Screen(device.clone())));
                         } else {
                             rows.push(Row::text(&label, "No saved route. Open Bluefin Connect on this device."));
                         }
                     }
+                    #[cfg(feature = "static-site")]
+                    if !targets.is_empty() && remote::host_available() {
+                        rows.push(Row::action("Host this desktop", "Allow your linked devices for one hour", Op::HostDesktop));
+                    }
                     rows.push(Row::action("Link a device", "Bluefin Connect", Op::LinkRemote));
                     if cfg!(feature = "static-site") || remote::gateway_available() {
-                        rows.push(Row::action("Control my computer", "Separate Moonlight Web gateway", Op::OpenRemote));
+                        rows.push(Row::action("Moonlight Web", "Optional external gateway", Op::OpenRemote));
                     }
                     if !self.pairing.error.is_empty() {
                         rows.push(Row::text("Bluefin Connect", &self.pairing.error));
                     } else if targets.is_empty() {
                         rows.push(Row::text("Your devices", "Sign in with the same personal passkey on both devices, then link them in Bluefin Connect."));
                     }
-                    rows.push(Row::text("Private screen sharing", "Open Bluefin with the same personal passkey on both devices. Choose a device to control Bluefin. Sharing its screen or desktop requires local approval. Library access gives no screen access."));
+                    rows.push(Row::text("Your passkey", "Choose a device to control Bluefin. Library sharing never gives Remote access."));
                 } else {
                     rows.push(Row::text("Personal passkey required", "Open Bluefin with a passkey that supports protected storage to share or view a screen."));
                     if !cfg!(feature = "static-site") && remote::gateway_available() {
-                        rows.push(Row::action("Control my computer", "Separate Moonlight Web gateway", Op::OpenRemote));
+                        rows.push(Row::action("Moonlight Web", "Optional external gateway", Op::OpenRemote));
                     }
                 }
                 #[cfg(target_os = "tvos")]
@@ -1422,6 +1438,13 @@ impl Bluefin {
         }
         #[cfg(target_family = "wasm")]
         if self.settings.page == Page::Remote && !pairing::native_handoff() && remote::personal() {
+            #[cfg(feature = "static-site")]
+            if matches!(self.shelf, Shelf::Settings | Shelf::Remote) && self.settings.remote_discovery
+                && !bluefin_universal::connect::RemoteTarget::saved().is_empty()
+            {
+                self.settings.remote_discovery = false;
+                remote::discover(cx);
+            }
             self.settings.pairing.tick(false, cx);
             return;
         }
@@ -2074,6 +2097,12 @@ impl Bluefin {
                     model.note = "Close playback before opening Remote.".into();
                 } else if model.page != Page::Remote || !remote::linked(target) {
                     model.note = "Check your personal passkey and the linked device, then try again.".into();
+                }
+            }
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Op::HostDesktop => {
+                if self.player.is_some() || model.page != Page::Remote || !remote::host() {
+                    model.note = "Keep Bluefin unlocked and close playback to host this desktop.".into();
                 }
             }
             Op::OpenRemote => {

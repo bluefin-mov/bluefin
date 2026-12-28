@@ -42,7 +42,7 @@ SHELL = (APP / "main.cjs", APP / "policy.cjs", APP / "preload.cjs", APP / "packa
          WAYLAND / "src/main.rs", WAYLAND / "src/output.rs", WAYLAND / "Cargo.lock", WAYLAND / "Cargo.toml",
          PROTOCOL.parents[1] / "Cargo.lock", PROTOCOL.parents[1] / "Cargo.toml")
 FILES = (DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
-COVERS = dict(app_command_scope=5, linked_media_authority=5, control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+COVERS = dict(device_introduction_is_bounded=4, app_command_scope=5, linked_media_authority=7, control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
 COVERS = dict(sorted(COVERS.items()))
 PROTOCOL_FAULTS = (
     ("control_frame_is_exact_and_bounded", "[0] => Action::Pulse", "[0, ..] => Action::Pulse", "native input needs exact width kind and bounded payload"),
@@ -74,6 +74,12 @@ LINKED_FAULTS = (
      "authority always checks exact live identity certificate and revocation"),
 )
 FAULTS = (
+    ("device_introduction_is_bounded", "0 => Self::Identify", "0 => Self::Preview",
+     "discovery cannot request live media"),
+    ("linked_media_authority", "self.picture = false;", "self.picture = true;",
+     "desktop control must wait for its own picture"),
+    ("linked_media_authority", "(*kind == 2) == self.flags.is_some()", "true",
+     "preview cannot cross the desktop boundary"),
     ("app_command_scope", "self.flags.is_none() && AppCommand::decode", "true && AppCommand::decode",
      "app actions need exact direction and no desktop grant"),
     ("app_command_scope", "5 => Self::Playback", "6 => Self::Playback",
@@ -225,6 +231,24 @@ def production(inputs):
     require("!personalRemoteAvailable()" in media and "type === 'ready'" in media
             and "type === 'invite'" not in media,
             "Screen media must remain linked and personally authenticated")
+    require("ScreenIntent::Identify => None" in text and "if reply != intent { return None; }" in text
+            and "let (peer, None) = channel.introduce(platform(), Some(ScreenIntent::Identify))" in ui
+            and "if let Some((intent, channel)) = request" in target,
+            "Discovery must never deliver a session to the UI")
+    require("document.querySelector('body > canvas')" in media and "canvas.captureStream(60)" in media
+            and "if (data === 'preview') startPreview()" in media
+            and "if (surface && (!surface.isConnected || !canApplyRemoteCommand()))" in media,
+            "Preview must stay on the foreground GPUI surface")
+    for fragment in ("HostWindow::snapshot()", "window.revoked()", "stop_host(includes.as_ref())",
+                     "check.includes(&key)", "begin_host(includes.as_ref())"):
+        require(fragment in ui, f"Missing desktop journal gate {fragment}")
+    for fragment in ("!event.isTrusted || start.disabled || document.hidden || !live()",
+                     "value !== 'approved' || armed || !live() || !wholeMonitor(display)",
+                     "if (!live() || !armed || borrowed", "!validKey(key) || !includes(key)",
+                     "endCall === end && includes(key)", "helper.postMessage([1])",
+                     "if (loan && !loan.valid()) return false", "Date.now() < until && performance.now() < limit",
+                     "if (!sending || !hostSession || !authorized(Uint8Array.of(0))) return false"):
+        require(fragment in media, f"Missing local display lifetime check {fragment}")
     control_boundary(inputs, media, ui)
     target = inputs[LINKED_BRIDGE].decode()
     for fragment in (
@@ -250,13 +274,13 @@ def production(inputs):
     require(linked.index("if !authorization.ready()") < linked.index("Ok(ProtectedScreen("),
             "Screen channel must follow passkey admission")
     protected = text.split("impl ProtectedScreen {",1)[1].split("enum Schedule {",1)[0]
-    grant = text[text.index("const VIDEO_LIMIT"):text.index("#[derive(Default)]\nstruct MediaBudget")]
+    grant = text[text.index("/// A device description has no authority."):text.index("#[derive(Default)]\nstruct MediaBudget")]
     predicate, = re.findall(r"^        let active = \|\| (.*);$", protected, re.M)
     for fragment in ("active() && grant.lock()", "!accept(peer, &buf) || !receive(&buf)",
                      "!accept(local, &bytes)", "while active()", "self.0.stream.io()", "if !budget.admit(peer, len)"):
         require(fragment in protected, f"Missing protected channel boundary {fragment}")
-    require("bluefin/screen-linked/3" in linked and "Bluefin linked screen personal passkey v3" in linked
-            and "Bluefin linked screen personal passkey v3" in vault, "Media must use the new service and personal proof")
+    require("bluefin/screen-linked/4" in linked and "Bluefin linked screen personal passkey v4" in linked
+            and "Bluefin linked screen personal passkey v4" in vault, "Media must use the new service and personal proof")
     require(protected.index("!budget.admit(peer, len)") < protected.index("buf.resize(len, 0)"),
             "Validate a remote length before allocation")
     require("if frames > rate || !active() || !receive(&buf[..n])" in text

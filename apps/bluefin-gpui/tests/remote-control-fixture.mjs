@@ -85,4 +85,52 @@ export async function runNativeControl(api) {
   await Promise.all([clean(viewer),clean(sender)])
   assert.equal(await button(viewer,'Take control').count(),0)
   passed('native confirmation defaults to Cancel and denies control while releasing capture')
+  if (!appControl) return
+
+  stage('start a visible desktop hosting window')
+  await Promise.all([reopen(viewer),reopen(sender)])
+  await sender.keyboard.press('ArrowDown')
+  await sender.keyboard.press('Enter')
+  await button(sender,'Choose display and allow control').click()
+  await confirm(true)
+  await sender.locator('#bf-hosting').waitFor()
+  const picks = await sender.evaluate(() => screenTest.picks)
+  const calls = await sender.evaluate(() => screenTest.webauthnCalls)
+  for (const pass of [1,2]) {
+    stage('verified desktop borrowing ' + pass)
+    await pairLinked(viewer,sender)
+    await button(viewer, 'Take control').click()
+    x11('focus','Bluefin Control Fixture')
+    const before = events().length
+    await viewer.keyboard.down('d')
+    await until(()=>events().slice(before).some(e=>e.type===2 && e.detail===40), 'Hosted input was not delivered')
+    assert.equal(await sender.evaluate(() => screenTest.picks), picks)
+    assert.deepEqual(await sender.evaluate(() => screenTest.webauthnCalls), calls)
+    if (pass === 1) {
+      await button(viewer, 'Disconnect').click()
+      await until(()=>events().slice(before).some(e=>e.type===3 && e.detail===40), 'Return did not release input')
+      await sender.locator('#bf-remote').waitFor({state:'detached'})
+      await sender.locator('#bf-hosting').waitFor()
+      await viewer.keyboard.up('d')
+      await reopen(viewer)
+      // Exercise a pause longer than the helper's watchdog.
+      await sender.waitForTimeout(5500)
+    } else {
+      await button(sender, 'Stop hosting').click()
+      await until(()=>events().slice(before).some(e=>e.type===3 && e.detail===40), 'Revoking did not release input')
+      await sender.locator('#bf-hosting').waitFor({state:'detached'})
+      await Promise.all([clean(viewer),clean(sender)])
+      await viewer.keyboard.up('d')
+      await reopen(viewer)
+    }
+  }
+  passed('one local display approval covers two fresh owner calls, releases keys between borrowers and stops on revoke')
+  stage('ordinary controls after local stop')
+  await pairLinked(viewer,sender)
+  await button(sender, 'Choose a screen').waitFor()
+  assert.equal(await button(viewer,'Take control').count(),0)
+  await button(viewer,'Disconnect').click()
+  await sender.locator('#bf-remote').waitFor({state:'detached'})
+  await Promise.all([clean(viewer),clean(sender)])
+  passed('a stopped host cannot silently reuse the retired display')
 }

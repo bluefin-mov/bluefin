@@ -83,7 +83,7 @@ const returnContext = encoder.encode('bluefin/library-return/1 ' + location.orig
 // One user-verified sign-in supplies an origin-stable PRF output. Derive
 // independent keys before clearing that buffer. A library can receive its
 // return capability without ever seeing a Remote key or signing callback.
-const remoteContext = encoder.encode('Bluefin linked screen personal passkey v3\0')
+const remoteContext = encoder.encode('Bluefin linked screen personal passkey v4\0')
 async function remoteAuthority(secret, id, response) {
   if (secret?.byteLength !== 32) return
   const auth = new Uint8Array(response.getAuthenticatorData?.() ?? response.authenticatorData)

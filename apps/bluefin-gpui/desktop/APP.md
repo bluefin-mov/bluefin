@@ -11,7 +11,7 @@ player uses localhost and a separate passkey. Its download is different.
 1. Use the same personal Bluefin passkey in this app and in Bluefin on
    the viewing device. Each app has its own profile. Open **More → Remote**
    or **Settings → Remote** and use **Link a device** once if needed.
-2. Choose **View** on the viewing device. The unlocked, visible desktop
+2. Select the computer by name on the viewing device. The unlocked, visible desktop
    answers automatically. The viewer can now navigate Home, Movies, Series
    and Music and toggle playback in Bluefin. Check the device name.
    Disconnect if you do not recognize it. Sharing the desktop is optional.
@@ -29,12 +29,24 @@ display.** Stay present and stop sharing before entering passwords or
 opening private information. The app cannot grant access to protected video
 or override the permissions of the operating system.
 
+## Return to an approved desktop
+
+Select **Host this desktop** in Remote on the installed computer. Choose the
+display and approve control locally while present. The hosting indicator
+counts down the remaining time. Your linked devices can connect one at a time
+for up to an hour. Every connection uses a fresh personal passkey proof.
+No system audio goes to these viewers. The app retains local capture and the
+input helper while waiting. Disconnecting a viewer releases held input and
+stops transmitting. Choose **Stop hosting** to release the display and end
+reconnection. Locking or quitting ends hosting too. The display selection
+and approval are never saved for a later launch.
+
 ## Requirements and limits
 
 * Use a supported desktop with an Internet connection to https://bluefin.mov/.
   Bluefin Connect carries the authenticated session setup. The linked peer
   and the same personal passkey are both required. A library share grants
-  no desktop rights. The screen v3 test player carries encoded media and
+  no desktop rights. The screen v4 test player carries encoded media and
   approved input through Connect. Browser iroh uses a relay. Both devices
   must use the same protocol. Opening the released player can still select
   the earlier WebRTC protocol, so check the actual player build.

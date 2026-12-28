@@ -161,7 +161,7 @@ impl ScreenInbox {
 }
 
 impl LinkedScreen {
-    const SERVICE: &'static str = "bluefin/screen-linked/3";
+    const SERVICE: &'static str = "bluefin/screen-linked/4";
 
     pub async fn open(
         identity: &DeviceIdentity,
@@ -229,7 +229,7 @@ impl LinkedScreen {
             ScreenRole::View => (local, peer),
             ScreenRole::Share => (peer, local),
         };
-        [b"Bluefin linked screen personal passkey v3\0".as_slice(),
+        [b"Bluefin linked screen personal passkey v4\0".as_slice(),
          &[match role { ScreenRole::View => 0, ScreenRole::Share => 1 }],
          &viewer, &sharer, &binding].concat()
     }
@@ -313,6 +313,27 @@ pub struct ProtectedScreen(
     std::sync::Arc<std::sync::atomic::AtomicBool>,
 );
 
+/// A device description has no authority. Only a mutually verified channel
+/// can carry it. No address, local username or machine hostname is exchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScreenIntent {
+    Identify = 0,
+    Controls = 1,
+    Preview = 2,
+}
+
+impl ScreenIntent {
+    fn decode([intent, platform]: [u8; 2]) -> Option<(Self, u8)> {
+        if !(1..=9).contains(&platform) { return None; }
+        let intent = match intent {
+            0 => Self::Identify, 1 => Self::Controls, 2 => Self::Preview,
+            _ => return None,
+        };
+        Some((intent, platform))
+    }
+}
+
 const VIDEO_LIMIT: usize = 2 * 1024 * 1024;
 const INPUT_LIMIT: usize = 6;
 
@@ -359,12 +380,16 @@ impl MediaGrant {
             (View, [6, code]) | (Share, [7 | 8, code]) =>
                 self.flags.is_none() && AppCommand::decode(*code).is_some(),
             (Share, [1, flags @ 0..=3]) if self.flags.is_none() => {
+                // Never let an app picture unlock the desktop input path.
+                self.picture = false;
                 self.flags = Some(*flags);
                 true
             }
             // A renderer may acknowledge decoding without receiving input authority.
             // Receipts replenish only codec capacity. They cannot reach the OS adapter.
-            (View, [5, 2]) => self.picture,
+            (View, [5, 2]) => self.flags.is_some() && self.picture,
+            // A final app receipt may cross a desktop grant in flight.
+            (View, [5, 9]) => self.flags.is_some() || self.picture,
             (View, [5, 3]) => self.flags.is_some_and(|flags| flags & 2 != 0),
             (View, [4, action @ ..]) => {
                 self.picture && self.flags.is_some_and(|f| f & 1 == 1)
@@ -372,7 +397,8 @@ impl MediaGrant {
             }
             (Share, [3, 1 | 2, ..]) => self.flags.is_some_and(|f| f & 2 == 2)
                 && (11..=4096).contains(&bytes.len()),
-            (Share, [2, key @ 0..=1, ..]) if self.flags.is_some()
+            (Share, [kind @ (2 | 9), key @ 0..=1, ..])
+                if (*kind == 2) == self.flags.is_some()
                 && (13..=VIDEO_LIMIT).contains(&bytes.len()) => {
                 let vp8 = &bytes[10..];
                 if *key == 0 {
@@ -424,6 +450,48 @@ impl MediaBudget {
 }
 
 impl ProtectedScreen {
+    /// The viewer selects the request, the host may only echo its type.
+    /// Discovery consumes the channel and cannot return a streaming handle.
+    pub async fn introduce(mut self, platform: u8, request: Option<ScreenIntent>)
+        -> Option<(u8, Option<(ScreenIntent, Self)>)>
+    {
+        use std::sync::atomic::Ordering;
+        if self.2.load(Ordering::Acquire) || !(1..=9).contains(&platform) { return None; }
+        let io = self.0.stream.io();
+        let exchange = async {
+            let mut hello = [0; 2];
+            match (self.1, request) {
+                (ScreenRole::View, Some(intent)) => {
+                    io.write_all(&[intent as u8, platform]).await.ok()?;
+                    io.flush().await.ok()?;
+                    io.read_exact(&mut hello).await.ok()?;
+                    let (reply, peer) = ScreenIntent::decode(hello)?;
+                    if reply != intent { return None; }
+                    Some((intent, peer))
+                }
+                (ScreenRole::Share, None) => {
+                    io.read_exact(&mut hello).await.ok()?;
+                    let (intent, peer) = ScreenIntent::decode(hello)?;
+                    io.write_all(&[intent as u8, platform]).await.ok()?;
+                    io.flush().await.ok()?;
+                    Some((intent, peer))
+                }
+                _ => None,
+            }
+        };
+        let (intent, peer) = timeout(Duration::from_secs(4), exchange).await.ok()??;
+        // Dropping a protected stream can discard the final QUIC write.
+        // Use the normal Connect drain before retiring a discovery reply.
+        if intent == ScreenIntent::Identify && self.1 == ScreenRole::Share {
+            timeout(Duration::from_secs(2), self.0.close()).await.ok()?;
+        }
+        if self.2.load(Ordering::Acquire) { return None; }
+        Some((peer, match intent {
+            ScreenIntent::Identify => None,
+            ScreenIntent::Controls | ScreenIntent::Preview => Some((intent, self)),
+        }))
+    }
+
     pub async fn run_screen(
         mut self,
         mut send: impl FnMut() -> Option<Vec<u8>>,
@@ -1327,6 +1395,41 @@ mod linked_tests {
     }
 
     #[test]
+    fn app_video_has_no_desktop_authority_even_during_upgrade() {
+        use ScreenRole::{Share, View};
+        let mut g = MediaGrant::default();
+        let mut frame = [9,1,0,0,0,0,0,0,0,0,0,0,0,0x9d,1,0x2a,1,0,1,0];
+        assert!(!g.accept(View, &frame));
+        assert!(g.accept(Share, &frame));
+        assert!(g.accept(View, &[6, 1]));
+        assert!(g.accept(View, &[5, 9]));
+        assert!(!g.accept(View, &[5, 2]));
+        assert!(!g.accept(View, &[4, 0]));
+        assert!(g.accept(Share, &[1, 1]));
+        assert!(!g.accept(Share, &frame));
+        assert!(!g.accept(View, &[4, 0]));
+        frame[0] = 2;
+        assert!(g.accept(Share, &frame));
+        assert!(g.accept(View, &[4, 0]));
+    }
+
+    #[tokio::test]
+    async fn authenticated_discovery_cannot_start_media() {
+        for intent in [ScreenIntent::Identify, ScreenIntent::Controls, ScreenIntent::Preview] {
+            let (viewer, sender, _owner) = fixture(false, false, false).await;
+            let (view, share) = tokio::join!(viewer.channel(proof), sender.channel(proof));
+            let (view, share) = tokio::join!(view.unwrap().introduce(2, Some(intent)), share.unwrap().introduce(7, None));
+            for (message, platform) in [(view, 7), (share, 2)] {
+                let (device, media) = message.unwrap_or_else(|| panic!("no introduction for {intent:?} from {platform}"));
+                assert_eq!(device, platform);
+                assert_eq!(media.map(|(kind, _)| kind), (intent != ScreenIntent::Identify).then_some(intent));
+            }
+            viewer.close().await;
+            sender.close().await;
+        }
+    }
+
+    #[test]
     fn app_commands_are_one_way_and_cannot_become_input() {
         use ScreenRole::{Share, View};
         let mut grant = MediaGrant::default();
@@ -1436,7 +1539,7 @@ mod linked_tests {
         let (view, share) = timeout(Duration::from_secs(20), async {
             tokio::join!(sender.channel(proof), viewer.channel(|context| {
                 assert_eq!(context.len(), 139);
-                assert_eq!(&context[..42], b"Bluefin linked screen personal passkey v3\0");
+                assert_eq!(&context[..42], b"Bluefin linked screen personal passkey v4\0");
                 if context[42] == 0 {
                     *first_binding.lock().unwrap() = Some(context[107..].to_vec());
                 }
