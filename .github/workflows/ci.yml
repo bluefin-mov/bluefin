@@ -75,6 +75,8 @@ jobs:
       # Avoid simultaneous time-sensitive relay and restart fixtures.
       - run: cargo test --locked -p mesh-connect --features native-account,mesh-protocols,update-host -- --test-threads=1
       - run: python3 -B apps/bluefin-gpui/tests/signed-release.py target/debug/bluefin-connect-update
+      - run: python3 -B scripts/test_bluefin_link_account.py
+      - run: BLUEFIN_TEST_VERIFIER="$PWD/target/debug/bluefin-connect-update" python3 -B -m unittest discover -s apps/bluefin-apple/tools
       - run: node --test crates/ferrofin-api/tests/bluefin_*.test.mjs
       - run: cargo check --locked -p mesh-connect --lib --features browser,mesh-protocols --target wasm32-unknown-unknown
       - run: python3 -B -m unittest discover -s gates/tests -p test_prove.py

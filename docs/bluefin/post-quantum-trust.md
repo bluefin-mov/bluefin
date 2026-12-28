@@ -32,6 +32,11 @@ device-management or Remote permissions. A relay is just a route.
 5. Test with a second account. A library grant must still allow its specified
    reads. Device control and Remote must remain unavailable to that account.
 
+On a headless Unix host, run `python3 scripts/bluefin-link-account.py --review`
+in an interactive terminal as the service owner with the same socket setting.
+Verify the displayed request and enter `approve <id>` or `deny <id>` using the
+full ID. Return cancels without changing any permissions.
+
 | Operation | Local socket | Console |
 |---|---|---|
 | Inspect | `{"action":"pendingApprovals"}` | `list` |
@@ -115,6 +120,12 @@ version against restoration of an older database. The stateless `verify`
 command is for diagnostics. The transfer commands `offer` and `stage` require
 the local owner pipe, authorized peers and the signed manifest. They transfer
 at most 512 MiB and never launch the result.
+
+For iOS and tvOS, the [paired installer](../../apps/bluefin-apple/README.md#updating-a-paired-device)
+verifies a private copy of the final bundle before CoreDevice receives it.
+Update local Xcode development jobs to select `--local-development` explicitly.
+Distributed updates require the release inputs and retain a pending reservation
+until independent readback and checkpoint advancement.
 
 ## Static site
 

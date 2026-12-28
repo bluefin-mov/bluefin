@@ -13,7 +13,7 @@ import uuid
 
 
 class WirelessInstallTests(unittest.TestCase):
-    def install(self, pairing="paired", platform="iOS", error=None, watch=None):
+    def install(self, pairing="paired", platform="iOS", error=None, watch=None, development=True):
         target = str(uuid.uuid4())
         device = dict(identifier=target,
                       hardwareProperties=dict(reality="physical", platform=platform),
@@ -45,11 +45,17 @@ class WirelessInstallTests(unittest.TestCase):
                     raise error
 
             script = Path(__file__).with_name("install-device.py")
-            with patch.object(sys, "argv", [str(script), target, str(app)]), \
+            with patch.object(sys, "argv", [str(script), target, str(app), "--local-development"]), \
                  patch("subprocess.check_output", return_value=str(tool)), \
                  patch("subprocess.run", side_effect=invoke), \
+                 patch("device_profiles.read_profile", return_value={"Entitlements": {"get-task-allow": development}}), \
                  patch("device_profiles.renewed", return_value=nullcontext(app)):
                 runpy.run_path(str(script), run_name="__main__")
+
+    def test_distribution_requires_release_verification(self):
+        with self.assertRaises(SystemExit):
+            self.install(development=False)
+        self.assertFalse(self.installs)
 
     def test_installs_without_a_lock_state_query(self):
         self.install()

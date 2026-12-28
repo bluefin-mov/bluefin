@@ -3,11 +3,13 @@ import contextlib
 import io
 import runpy
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
 
-link = runpy.run_path(str(Path(__file__).with_name("bluefin-link-account.py")))["link"]
+module = runpy.run_path(str(Path(__file__).with_name("bluefin-link-account.py")))
+link = module["link"]
 
 
 class AccountLink(unittest.TestCase):
@@ -34,6 +36,26 @@ class AccountLink(unittest.TestCase):
 
         with contextlib.redirect_stdout(io.StringIO()), patch("builtins.input", return_value=confirmation):
             link(control)
+
+    def test_review_requires_exact_confirmation(self):
+        identifier = str(uuid.uuid4())
+        for command in ("", "approve", "approve " + str(uuid.uuid4()), "approve " + identifier, "deny " + identifier):
+            requests = []
+            def control(action, **fields):
+                if action == "pendingApprovals":
+                    return [{"id": identifier, "details": "\x1b[1m"}]
+                requests.append((action, fields))
+                return {"id": identifier, "approved": action == "approveRequest"}
+
+            with self.subTest(command=command), contextlib.redirect_stdout(io.StringIO()) as out, patch("builtins.input", return_value=command):
+                if command and not command.endswith(identifier):
+                    with self.assertRaises(ValueError):
+                        module["review"](control)
+                else:
+                    module["review"](control)
+                self.assertNotIn("\x1b", out.getvalue())
+                self.assertEqual(requests, [(command.split()[0] + "Request", {"id": identifier})]
+                                 if command.endswith(identifier) else [])
 
     def test_explicit_confirmation(self):
         self.attempt("LINK")

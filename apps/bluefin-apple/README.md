@@ -228,8 +228,44 @@ to succeed on retry. Its Keychain adapter never accesses a real saved account.
 Use the CoreDevice identifier from `xcrun devicectl list devices` to distinguish
 phones with the same name. Use a signed app for the matching platform.
 
+For a distributed update, follow the [release trust guide](../../docs/bluefin/post-quantum-trust.md).
+Use a separate protected checkpoint for each device and channel. Set
+`PLATFORM` to `ios` or `tvos` and `BUILD` to the positive integer in the
+final app's `CFBundleVersion`. Generate the following inventory before offline
+signing. Keep the signed bundle unchanged through installation.
+
 ```sh
-python3 tools/install-device.py --recover-wireless "$DEVICE_ID" "$SIGNED_APP"
+python3 tools/release_bundle.py "$SIGNED_APP" "$PACKAGE"
+"$TOOL" sign "$PLATFORM" "$BUILD" "$EXPIRES" "$PACKAGE" < "$OFFLINE_SEED" > "$SIGNATURE"
+```
+
+On the trusted deployment host, supply the independently installed verifier,
+publisher pin and confirmed current build. The installer checks the publisher,
+build and exact private copy before handing that copy to CoreDevice.
+
+```sh
+python3 tools/install-device.py "$DEVICE_ID" "$SIGNED_APP" --signature "$SIGNATURE" \
+    --verifier "$TOOL" --publisher-pin "$PIN" --installed "$INSTALLED" --state "$STATE"
+```
+
+Confirm the new build on the target. Only then record it using the previous
+installed value and the original signed inventory.
+
+```sh
+"$TOOL" record "$PLATFORM" "$INSTALLED" "$PIN" "$SIGNATURE" "$PACKAGE" "$STATE"
+```
+
+The installer reserves the new build in `$STATE.deployment` before handoff.
+A timeout requires reconciliation. If the old build is independently confirmed
+to still be installed and the transfer is finished, archive the pending
+reservation before retrying. Preserve the original checkpoint throughout.
+
+For an explicitly local Xcode development build with a development profile,
+use this command. This path does not consume a distributed package. Do not
+use it in a peer update or release job.
+
+```sh
+python3 tools/install-device.py --local-development --recover-wireless "$DEVICE_ID" "$SIGNED_APP"
 ```
 
 For development builds, the installer checks the app and each embedded

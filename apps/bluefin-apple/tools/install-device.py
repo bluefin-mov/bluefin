@@ -68,7 +68,22 @@ def main():
                         help="Allow one refresh of this login's Apple pairing service if discovery is stale")
     parser.add_argument("--signing-project", type=Path, help="Xcode project for development profile renewal")
     parser.add_argument("--signing-scheme", help="Development signing scheme, if different from the app name")
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--local-development", action="store_true",
+                       help="install a locally built Xcode development app only")
+    modes.add_argument("--signature", type=Path, help="detached Bluefin release manifest")
+    parser.add_argument("--publisher-pin", type=Path)
+    parser.add_argument("--state", type=Path, help="trusted per-device release checkpoint")
+    parser.add_argument("--verifier", type=Path, help="independently installed Bluefin verifier")
+    parser.add_argument("--installed", type=int, help="independently confirmed current build")
     args = parser.parse_args()
+    trust = (args.publisher_pin, args.state, args.verifier, args.installed)
+    if args.local_development and any(v is not None for v in trust):
+        parser.error("Local development cannot override a release policy.")
+    if args.signature and (not all(trust) or args.signing_project or args.signing_scheme):
+        parser.error("Use complete release inputs and a final signed bundle without profile changes.")
+    if args.app.is_symlink():
+        parser.error("Use the original application directory.")
     app = args.app.resolve(strict=True)
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app], check=True)
     info = plistlib.loads((app / "Info.plist").read_bytes())
@@ -101,12 +116,27 @@ def main():
     # A paired device may accept a Wi-Fi install even when a separate
     # lock-state or app-inventory query is unavailable. Let CoreDevice
     # authorize the transfer and report any failure from the install itself.
-    from device_profiles import renewed
-    with renewed(app, device, args.signing_project, args.signing_scheme) as signed:
+    if args.local_development:
+        from device_profiles import read_profile, renewed
+        profile = read_profile(app / "embedded.mobileprovision")
+        if profile["Entitlements"].get("get-task-allow") is not True:
+            parser.error("Only explicit development builds may use local signing.")
+        candidate = renewed(app, device, args.signing_project, args.signing_scheme)
+    else:
+        from release_bundle import verified_bundle
+        candidate = verified_bundle(app, platform.lower(), args)
+    with candidate as signed:
+        if plistlib.loads((signed / "Info.plist").read_bytes()) != info:
+            raise SystemExit("Application metadata changed before handoff.")
         print(f"Installing {info['CFBundleIdentifier']} build {info['CFBundleVersion']} on {platform}", flush=True)
         subprocess.run([*tool, "device", "install", "app", "--device", str(args.device),
                         "--timeout", "210", signed], check=True)
+        if args.signature:
+            print("Verify the installed build on the device before recording the release checkpoint.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
