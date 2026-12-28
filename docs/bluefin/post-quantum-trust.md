@@ -119,7 +119,9 @@ or accept the offered build as the floor. Protect the independent installed
 version against restoration of an older database. The stateless `verify`
 command is for diagnostics. The transfer commands `offer` and `stage` require
 the local owner pipe, authorized peers and the signed manifest. They transfer
-at most 512 MiB and never launch the result.
+at most 512 MiB and never launch the result. See the
+[owner approval and staging protocol](connect-updates.md) and
+[enrolled iPhone worker](phone-renewal.md) for delivery boundaries.
 
 For iOS and tvOS, the [paired installer](../../apps/bluefin-apple/README.md#updating-a-paired-device)
 verifies a private copy of the final bundle before CoreDevice receives it.

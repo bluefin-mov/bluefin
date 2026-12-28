@@ -13,6 +13,32 @@ import uuid
 
 
 class WirelessInstallTests(unittest.TestCase):
+    def test_renewal_worker_only_handles_its_enrolled_device(self):
+        script = Path(__file__).with_name("install-device.py")
+        install = runpy.run_path(str(script))["enrolled_install"]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+             patch("subprocess.run") as run:
+            target = uuid.uuid4()
+            app = Path(tmp) / "Release.app"
+            info = {"CFBundleSupportedPlatforms": ["iPhoneOS"]}
+            self.assertFalse(install(target, app, info))
+            folder = Path(tmp) / "Library/Application Support/Bluefin/PhoneUpdates"
+            folder.mkdir(parents=True, mode=0o700)
+            (folder / "state.json").touch()
+            self.assertFalse(install(target, app, {"CFBundleSupportedPlatforms": ["AppleTVOS"]}))
+            run.assert_not_called()
+            run.return_value.returncode = 64
+            self.assertFalse(install(target, app, info))
+            run.return_value.returncode = 75
+            with self.assertRaisesRegex(SystemExit, "pending"):
+                install(target, app, info)
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(SystemExit, "could not confirm"):
+                install(target, app, info)
+            run.return_value.returncode = 0
+            self.assertTrue(install(target, app, info))
+            self.assertEqual(run.call_args.args[0][-3:], ["dispatch", str(target), app])
+
     def install(self, pairing="paired", platform="iOS", error=None, watch=None, development=True):
         target = str(uuid.uuid4())
         device = dict(identifier=target,
@@ -45,7 +71,7 @@ class WirelessInstallTests(unittest.TestCase):
                     raise error
 
             script = Path(__file__).with_name("install-device.py")
-            with patch.object(sys, "argv", [str(script), target, str(app), "--local-development"]), \
+            with patch.object(Path, "home", return_value=app), patch.object(sys, "argv", [str(script), target, str(app), "--local-development"]), \
                  patch("subprocess.check_output", return_value=str(tool)), \
                  patch("subprocess.run", side_effect=invoke), \
                  patch("device_profiles.read_profile", return_value={"Entitlements": {"get-task-allow": development}}), \

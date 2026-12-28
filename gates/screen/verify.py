@@ -226,8 +226,12 @@ def production(inputs):
     require("link.channel(prove).await" in ui and "route.revoked()" in ui
             and ui.index("link.channel(prove).await") < ui.index('&"ready".into()'),
             "The browser must not receive ready before mutual authentication")
-    require("bluefin/remote/1" in vault and "remoteAuthority(stable, header.id, credential.response)" in vault
-            and "(auth[32] & 5) !== 5" in vault and "close() { key = undefined }" in vault,
+    personal = vault.split("async function personalAuthorities(", 1)[-1].split("function updateAuthority(", 1)[0]
+    require("personalAuthorities(stable, header.id, credential.response)" in vault
+            and "bluefin/remote/1" in personal and "Bluefin Remote session proof v1" in personal
+            and "(auth[32] & 5) !== 5" in personal and "close() { key = undefined }" in personal
+            and "const updates = updateAuthority(material, id)" in personal
+            and "bluefin/update/1" in vault and "close() { material = undefined }" in vault,
             "Missing user-verified, revocable Remote authority")
     require("!personalRemoteAvailable()" in media and "type === 'ready'" in media
             and "type === 'invite'" not in media,

@@ -261,6 +261,7 @@ async function lock() {
   if (closing) return
   closing = true
   vault?.remote?.close()
+  vault?.updates?.close()
   window.dispatchEvent(new Event("bluefin-retire-media"))
   finishHome?.()
   document.documentElement.setAttribute('data-arriving', '')
@@ -277,6 +278,7 @@ window.addEventListener('storage', event => {
 })
 window.addEventListener('pagehide', () => {
   vault?.remote?.close()
+  vault?.updates?.close()
   finishHome?.()
   document.documentElement.setAttribute('data-arriving', '')
 })

@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 
-def inventory(app):
+def inventory(app, *, name=None):
     if app.is_symlink() or not app.is_dir():
         raise ValueError("Use an ordinary app directory.")
     entries = []
@@ -38,7 +38,7 @@ def inventory(app):
     visit(app)
     if not (app / "Info.plist").is_file():
         raise ValueError("Missing application metadata.")
-    return json.dumps(["bluefin/apple-bundle/1", app.name, app.stat().st_mode, entries],
+    return json.dumps(["bluefin/apple-bundle/1", name or app.name, app.stat().st_mode, entries],
                       ensure_ascii=True, separators=(",", ":")).encode("ascii")
 
 

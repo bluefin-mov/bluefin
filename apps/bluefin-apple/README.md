@@ -248,7 +248,14 @@ python3 tools/install-device.py "$DEVICE_ID" "$SIGNED_APP" --signature "$SIGNATU
     --verifier "$TOOL" --publisher-pin "$PIN" --installed "$INSTALLED" --state "$STATE"
 ```
 
-Confirm the new build on the target. Only then record it using the previous
+For an [enrolled development phone](../../docs/bluefin/phone-renewal.md),
+install the updated worker and its helpers first. It keeps the approved copy
+while the phone is offline, retries through CoreDevice and records the floor
+automatically after readback. A queued result still means delivery is pending.
+Do not issue another record command for that phone.
+
+For standalone installs, confirm the new build on the target.
+Only then record it using the previous
 installed value and the original signed inventory.
 
 ```sh

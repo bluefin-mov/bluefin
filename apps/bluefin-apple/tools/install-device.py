@@ -14,6 +14,31 @@ import uuid
 SERVICE = "com.apple.CoreDevice.remotepairingd"
 
 
+def enrolled_install(identifier, app, info, release=None):
+    if info.get("CFBundleSupportedPlatforms") != ["iPhoneOS"]:
+        return False
+    folder = Path.home() / "Library/Application Support/Bluefin/PhoneUpdates"
+    if not (folder / "state.json").is_file():
+        return False
+    if folder.is_symlink() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o077:
+        raise SystemExit("The enrolled phone worker directory must be private.")
+    cmd = ["/usr/bin/python3", "-I", "-B", folder / "phone_renewal.py"]
+    if release is None:
+        cmd.extend(["dispatch", str(identifier), app])
+    else:
+        cmd.extend(["dispatch-release", str(identifier), app, release.verifier.absolute(),
+                    release.publisher_pin.absolute(), release.signature.absolute(),
+                    release.state.absolute(), str(release.installed)])
+    result = subprocess.run(cmd, timeout=1200)
+    if result.returncode == 64:
+        return False
+    if result.returncode == 75:
+        raise SystemExit("Bluefin update queued on this Mac. Installation is still pending.")
+    if result.returncode:
+        raise SystemExit("The enrolled phone worker could not confirm installation.")
+    return True
+
+
 def find_device(devices, identifier):
     # iPhones can have the same name and their Bonjour names change.
     for device in devices:
@@ -93,6 +118,13 @@ def main():
         companion = plistlib.loads((watch / "Info.plist").read_bytes()).get("WKCompanionAppBundleIdentifier")
         if companion != info["CFBundleIdentifier"]:
             raise SystemExit("Rebuild the Watch app with WKCompanionAppBundleIdentifier set to the iPhone app's bundle ID.")
+    if args.local_development:
+        from device_profiles import read_profile, renewed
+        profile = read_profile(app / "embedded.mobileprovision")
+        if profile["Entitlements"].get("get-task-allow") is not True:
+            parser.error("Only explicit development builds may use local signing.")
+    if enrolled_install(args.device, app, info, args if args.signature else None):
+        return
     tool = subprocess.check_output(["/usr/bin/xcrun", "--find", "devicectl"], text=True).strip()
     # Some Xcode releases install a zsh shim that can hang while loading the
     # login's shell customizations, before devicectl's own timeout starts.
@@ -117,10 +149,6 @@ def main():
     # lock-state or app-inventory query is unavailable. Let CoreDevice
     # authorize the transfer and report any failure from the install itself.
     if args.local_development:
-        from device_profiles import read_profile, renewed
-        profile = read_profile(app / "embedded.mobileprovision")
-        if profile["Entitlements"].get("get-task-allow") is not True:
-            parser.error("Only explicit development builds may use local signing.")
         candidate = renewed(app, device, args.signing_project, args.signing_scheme)
     else:
         from release_bundle import verified_bundle

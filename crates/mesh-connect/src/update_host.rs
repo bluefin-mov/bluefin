@@ -170,8 +170,8 @@ async fn transfer(job: Job, mode: &str, path: &Path) -> Result<()> {
         let file = File::open(path).await?;
         let offer = decision.offer().await?;
         print_json(&serde_json::json!({"state":"listening","route":offer.address()?}))?;
-        offer.send(file, prove).await?;
-        print_json(&serde_json::json!({"state":"peer_verified_bytes"}))?;
+        let paths = offer.send_with_paths(file, prove).await?;
+        print_json(&serde_json::json!({"state":"peer_verified_bytes","paths":paths}))?;
     } else {
         if path.try_exists()? {
             return Err("Destination already exists".into());
@@ -192,7 +192,7 @@ async fn transfer(job: Job, mode: &str, path: &Path) -> Result<()> {
         }
         temp.persist_noclobber(path)
             .map_err(|_| "Could not commit private staging file")?;
-        print_json(&serde_json::json!({"state":"staged","release":staged.release()}))?;
+        print_json(&serde_json::json!({"state":"staged","release":staged.release(),"paths":staged.paths()}))?;
     }
     runtime.shutdown().await;
     Ok(())

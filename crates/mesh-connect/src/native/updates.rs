@@ -113,15 +113,52 @@ pub struct Offer<'a> {
     endpoint: PqcEndpoint,
 }
 
+/// Snapshots of iroh's selected path on this device. A relay in the address
+/// book isn't evidence of relay use. An IP path doesn't identify Wi-Fi vs cellular.
+/// Never include a peer address in a transfer receipt or use paths for authorization.
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedPath {
+    DirectIp,
+    Relay,
+    Other,
+    Unknown,
+}
+
+impl SelectedPath {
+    fn observe(conn: &PqcConnection) -> Self {
+        let paths = conn.outer.paths();
+        let Some(path) = paths.iter().find(|path| path.is_selected()) else {
+            return Self::Unknown;
+        };
+        match path.remote_addr() {
+            iroh::TransportAddr::Ip(_) => Self::DirectIp,
+            iroh::TransportAddr::Relay(_) => Self::Relay,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, serde::Serialize)]
+pub struct TransferPaths {
+    pub open: SelectedPath,
+    pub commit: SelectedPath,
+}
+
 #[derive(Debug)]
 pub struct Staged {
     release: Release,
     source: Peer,
+    paths: TransferPaths,
 }
 
 impl Staged {
     pub fn release(&self) -> &Release {
         &self.release
+    }
+
+    pub fn paths(&self) -> TransferPaths {
+        self.paths
     }
 
     pub fn source(&self) -> Peer {
@@ -292,6 +329,7 @@ impl<'a> Approval<'a> {
                     Ok(Err(error)) => return Err(error),
                 }
             };
+            let open = SelectedPath::observe(&conn);
             self.authenticate(&mut conn, source, false, Checkpoint::Open, &prove)
                 .await?;
             let mut left = self.release.bytes;
@@ -317,6 +355,7 @@ impl<'a> Approval<'a> {
             // A vault closed during transfer must prevent publication too.
             self.authenticate(&mut conn, source, false, Checkpoint::Commit, &prove)
                 .await?;
+            let commit = SelectedPath::observe(&conn);
             conn.send_frame(&self.release.sha256).await?;
             if conn.receive_frame().await? != b"verified" {
                 return Err(Error::InvalidMessage);
@@ -324,6 +363,7 @@ impl<'a> Approval<'a> {
             Ok(Staged {
                 release: self.release.clone(),
                 source,
+                paths: TransferPaths { open, commit },
             })
         })
         .await
@@ -383,7 +423,17 @@ impl Offer<'_> {
 
     /// Serve a locally selected, already signed package once. A wrong peer
     /// cannot consume the offer or obtain a response to a library request.
-    pub async fn send<R, F, Fut>(self, mut source: R, prove: F) -> Result<()>
+    pub async fn send<R, F, Fut>(self, source: R, prove: F) -> Result<()>
+    where
+        R: AsyncRead + Unpin,
+        F: Fn(Vec<u8>) -> Fut,
+        Fut: Future<Output = Option<[u8; 32]>>,
+    {
+        self.send_with_paths(source, prove).await.map(|_| ())
+    }
+
+    /// Return local route observations only after the peer confirms the digest.
+    pub async fn send_with_paths<R, F, Fut>(self, mut source: R, prove: F) -> Result<TransferPaths>
     where
         R: AsyncRead + Unpin,
         F: Fn(Vec<u8>) -> Fut,
@@ -406,6 +456,7 @@ impl Offer<'_> {
                     }
                     break conn;
                 };
+                let open = SelectedPath::observe(&conn);
                 a.authenticate(&mut conn, a.route.peer, true, Checkpoint::Open, &prove)
                     .await?;
                 let mut block = vec![0; MAX_FRAME_BYTES];
@@ -435,9 +486,10 @@ impl Offer<'_> {
                     return Err(Error::Checksum);
                 }
                 a.remaining()?;
+                let commit = SelectedPath::observe(&conn);
                 conn.send_frame(b"verified").await?;
                 conn.close().await;
-                Ok(())
+                Ok(TransferPaths { open, commit })
             })
             .await;
         self.endpoint.close().await;

@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from datetime import datetime, timedelta
+import phone_renewal as worker
 from release_bundle import inventory, verified_bundle
 
 
@@ -46,6 +48,65 @@ class BundleTests(unittest.TestCase):
         self.package.write_bytes(inventory(self.app))
         self.args.signature.write_bytes(self.tool("sign", platform, str(build), str(int(time.time()) + 300),
                                                   self.package, input=self.key))
+
+    def test_enrolled_signed_release_is_rechecked_and_recorded_only_after_readback(self):
+        if not self.args.verifier.exists() and "BLUEFIN_TEST_VERIFIER" not in os.environ:
+            self.skipTest("Build bluefin-connect-update first")
+        self.args.publisher_pin.write_bytes(self.tool("publisher-pin", input=self.key))
+        self.tool("initialize", "ios", "11", self.args.publisher_pin, self.args.state)
+        self.meta.write_bytes(plistlib.dumps({"CFBundleVersion": "12", "CFBundleIdentifier": "demo"}))
+        self.sign("ios", 12)
+        config = dict(id="fixture", udid="fixture", bundle="demo", targets={})
+        now = datetime.now().replace(microsecond=0)
+        expires = now + timedelta(days=5)
+        profiles = {"app": {"CreationDate": now, "ExpirationDate": expires}}
+        state = dict(config=config, installed=11, build=11, pending=False, expires=expires.isoformat())
+        state["slot"] = "signed-" + "f" * 32 + ".app"
+        previous = self.app.parent / state["slot"]
+        previous.mkdir()
+        invoke = subprocess.run
+        def codesign(argv, **kwargs):
+            if argv[0] != "/usr/bin/codesign":
+                return invoke(argv, **kwargs)
+        with patch("subprocess.run", side_effect=codesign), patch.object(worker, "now", return_value=now), \
+                patch.object(worker, "HOME", self.app.parent), patch.object(worker, "inspect", return_value=({}, profiles, 12)), \
+                patch.object(worker, "inventory", side_effect=[OSError(), 11, 11, 11, 11, 12, 12]), \
+                patch.object(worker, "ctl") as install:
+            self.assertEqual(worker.dispatch(state, "fixture", self.app, self.args), "queued")
+            self.assertTrue(state["pending"])
+            install.assert_not_called()
+            self.args.signature.unlink()
+            self.app.rename(self.app.with_name("retired.app"))
+            self.assertTrue(previous.is_dir())
+            original_pin = self.args.publisher_pin.read_bytes()
+            self.args.publisher_pin.write_bytes(b"replaced")
+            with self.assertRaisesRegex(ValueError, "trust inputs changed"):
+                worker.process(state)
+            self.args.publisher_pin.write_bytes(original_pin)
+            queued = self.app.parent / state["slot"] / "Watch/watch.app/binary"
+            queued.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "Signed bundle changed"):
+                worker.process(state)
+            install.assert_not_called()
+            queued.write_bytes(b"fixture")
+            with self.assertRaisesRegex(ValueError, "Post-install readback"):
+                worker.process(state)
+            self.assertEqual(state["installed"], 11)
+            # If the previous install succeeded after an ambiguous response,
+            # independently confirm it instead of installing the same app twice.
+            self.assertEqual(worker.process(state), "confirmed")
+            self.assertEqual(state["installed"], 12)
+            self.assertNotIn("release", state)
+            self.assertFalse(state["pending"])
+            install.assert_called_once()
+            self.assertFalse(previous.exists())
+            self.sign_from_verified_state_for_test()
+
+    def sign_from_verified_state_for_test(self):
+        self.args.signature.write_bytes(self.tool("sign", "ios", "13", str(int(time.time()) + 300),
+                                                  self.package, input=self.key))
+        self.tool("check", "ios", "12", self.args.publisher_pin, self.args.signature,
+                  self.package, self.args.state)
 
     def test_protected_handoff(self):
         if not self.args.verifier.exists() and "BLUEFIN_TEST_VERIFIER" not in os.environ:

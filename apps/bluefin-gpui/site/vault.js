@@ -84,7 +84,7 @@ const returnContext = encoder.encode('bluefin/library-return/1 ' + location.orig
 // independent keys before clearing that buffer. A library can receive its
 // return capability without ever seeing a Remote key or signing callback.
 const remoteContext = encoder.encode('Bluefin linked screen personal passkey v5\0')
-async function remoteAuthority(secret, id, response) {
+async function personalAuthorities(secret, id, response) {
   if (secret?.byteLength !== 32) return
   const auth = new Uint8Array(response.getAuthenticatorData?.() ?? response.authenticatorData)
   const rp = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(location.hostname)))
@@ -95,7 +95,7 @@ async function remoteAuthority(secret, id, response) {
     salt: encoder.encode(JSON.stringify([location.origin,id,'bluefin/remote/1'])),
     info: encoder.encode('Bluefin Remote session proof v1')
   }, material, {name:'HMAC', hash:'SHA-256', length:256}, false, ['sign'])
-  return Object.freeze({
+  const remote = Object.freeze({
     close() { key = undefined },
     get active() { return !!key },
     async prove(context) {
@@ -106,6 +106,60 @@ async function remoteAuthority(secret, id, response) {
       const proof = new Uint8Array(await crypto.subtle.sign('HMAC', key, context))
       if (key) return proof
       proof.fill(0)
+    }
+  })
+  // A separate, nonextractable key. Never expose update authority via
+  // library recovery, Remote or globalThis. Only a trusted host can ask
+  // for an approval, with pins and release chosen from its local inventory.
+  const updates = updateAuthority(material, id)
+  return {remote, updates}
+}
+
+function updateAuthority(material, id) {
+  const domain = encoder.encode('Bluefin Connect owner update v1\0')
+  const pin = bytes => Array.isArray(bytes) && bytes.length === 32 && bytes.some(Boolean) &&
+    Array.from(bytes).every(n => Number.isInteger(n) && n >= 0 && n <= 255)
+  const same = (buf, offset, want) => want.every((v, i) => v === buf[offset+i])
+  return Object.freeze({
+    close() { material = undefined },
+    async approve({sources, target, release, installed, expires}) {
+      const now = Math.floor(Date.now() / 1000)
+      if (!material || !pin(target) || !Array.isArray(sources) || sources.length < 1 || sources.length > 4 ||
+          !Array.from(sources).every(p => pin(p) && !same(p, 0, target)) ||
+          !Number.isSafeInteger(expires) || expires <= now || expires > now + 1800 ||
+          !Number.isSafeInteger(installed) || installed < 1 || !release ||
+          !Number.isSafeInteger(release.build) || release.build <= installed ||
+          !Number.isSafeInteger(release.bytes) || release.bytes <= 0 || release.bytes > 512*1024*1024 ||
+          !pin(release.sha256) || !['ios','tvos','macos','android','linux','windows','web','smart_tv','visionos','watchos','server'].includes(release.platform)) return
+      const allowed = sources.map(p => Uint8Array.from(p))
+      const receiver = Uint8Array.from(target)
+      const {platform, build, bytes, sha256} = release
+      const serialized = encoder.encode(JSON.stringify({platform, build, bytes, sha256: Array.from(sha256)}))
+      let key = await crypto.subtle.deriveKey({
+        name:'HKDF', hash:'SHA-256',
+        salt:encoder.encode(JSON.stringify([location.origin,id,'bluefin/update/1'])),
+        info:encoder.encode('Bluefin Connect owner update proof v1')
+      }, material, {name:'HMAC', hash:'SHA-256', length:256}, false, ['sign'])
+      if (!material) return
+      const live = () => !!material && !!key && Date.now() < expires * 1000
+      const offset = domain.length + 1
+      let first, step = 0
+      return Object.freeze({
+        close() { key = undefined },
+        async prove(context) {
+          if (!live() || step > 3 || !(context instanceof Uint8Array) ||
+              context.length !== offset + 96 + serialized.length) return
+          const data = new Uint8Array(context)
+          if (!same(data, 0, domain) || data[offset - 1] !== step ||
+              !allowed.some(p => same(data, offset, p)) || !same(data, offset + 32, receiver) ||
+              !same(data, offset + 96, serialized) || (first && !same(data, offset, first))) return
+          if (!step) first = data.slice(offset, offset + 96)
+          ++step
+          const proof = new Uint8Array(await crypto.subtle.sign('HMAC', key, data))
+          if (live()) return proof
+          proof.fill(0)
+        }
+      })
     }
   })
 }
@@ -222,7 +276,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
     header.space = saved.space
   }
   const stable = result.results.second
-  const remote = await remoteAuthority(stable, header.id, credential.response).catch(() => undefined)
+  const {remote, updates} = await personalAuthorities(stable, header.id, credential.response).catch(() => undefined) ?? {}
   const rejoin = await libraryReturn(stable, header.id)
   const connect = Object.freeze({namespace: header.space ?? url64(salt), deviceKey, libraryKey, rejoin, mediaKey})
   const additionalData = encoder.encode(JSON.stringify([location.origin, header]))
@@ -303,7 +357,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
       return file
     } finally { data.fill(0) }
   }
-  return { preferences, connect, remote, saveProfile, flush: () => pending }
+  return { preferences, connect, remote, updates, saveProfile, flush: () => pending }
 }
 
 // ES256 assertions carry a DER SEQUENCE of two positive INTEGERs. Web Crypto
