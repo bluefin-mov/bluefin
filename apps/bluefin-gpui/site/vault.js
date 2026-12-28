@@ -400,7 +400,10 @@ async function verifySession(response, enrolled) {
   return crypto.subtle.verify({name:algorithm.name,hash:'SHA-256'},key,ec ? es256(signature) : signature,data)
 }
 
-function temporaryProfile() {
+// This creates no account or authority. The existing Connect WASM owner
+// creates its own installation and device keys only when the user pairs.
+// No saved PRF, cached device, Remote proof or recovery export is inherited.
+export function temporaryProfile() {
   const values = new Map()
   const preferences = Object.freeze({
     getItem(key) { return values.get(key) ?? null },

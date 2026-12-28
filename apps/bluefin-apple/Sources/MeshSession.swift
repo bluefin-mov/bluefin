@@ -490,10 +490,21 @@ enum BluefinKeychainServices {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data, data.count <= 8_192 else {
+        guard status == errSecSuccess, let data = result as? Data, data.count <= 8_192 + BluefinCredentialProtection.overhead else {
             throw BluefinError.message("Unlock your device to read its Bluefin identity.")
         }
-        return try JSONDecoder().decode(MeshIdentity.self, from: data)
+        let clear = try BluefinCredentialProtection.open(data, query: query, limit: 8_192)
+        let identity = try JSONDecoder().decode(MeshIdentity.self, from: clear)
+        // The installation is immutable and MainActor-owned. Read back the
+        // new representation before atomically replacing the legacy bytes.
+        if !BluefinCredentialProtection.sealed(data), SecureEnclave.isAvailable {
+            let wrapped = try BluefinCredentialProtection.protect(clear, query: query)
+            guard BluefinCredentialProtection.sealed(wrapped),
+                  try BluefinCredentialProtection.open(wrapped, query: query, limit: 8_192) == clear,
+                  SecItemUpdate(query as CFDictionary, [kSecValueData as String: wrapped] as CFDictionary) == errSecSuccess
+            else { throw BluefinError.message("Unlock your device to finish securing Bluefin Connect.") }
+        }
+        return identity
     }
 
     static func get() async throws -> MeshIdentity {
@@ -501,7 +512,7 @@ enum BluefinKeychainServices {
         let identity: MeshIdentity = try await RustBridge.call("meshIdentityCreate")
         try Task.checkCancellation()
         var request = query
-        request[kSecValueData as String] = try JSONEncoder().encode(identity)
+        request[kSecValueData as String] = try BluefinCredentialProtection.protect(JSONEncoder().encode(identity), query: query)
         request[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(request as CFDictionary, nil)
         if status == errSecSuccess { return identity }
@@ -526,14 +537,16 @@ enum MeshPendingVault {
         if status == errSecInteractionNotAllowed {
             throw BluefinError.message("Unlock your device and retry the saved connection.")
         }
-        guard status == errSecSuccess, let data = result as? Data, data.count <= maximumBytes else {
+        guard status == errSecSuccess, let data = result as? Data, data.count <= maximumBytes + BluefinCredentialProtection.overhead else {
             throw BluefinError.message("Bluefin could not read the saved connection. Reopen Bluefin and retry.")
         }
-        return try JSONDecoder().decode(MeshPending.self, from: data)
+        return try JSONDecoder().decode(MeshPending.self, from:
+            BluefinCredentialProtection.open(data, query: query, limit: maximumBytes))
     }
     static func save(_ pending: MeshPending) throws {
-        let data = try JSONEncoder().encode(pending)
-        guard data.count <= maximumBytes else { throw BluefinError.message("The saved connection is too large.") }
+        let clear = try JSONEncoder().encode(pending)
+        guard clear.count <= maximumBytes else { throw BluefinError.message("The saved connection is too large.") }
+        let data = try BluefinCredentialProtection.protect(clear, query: query)
         let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var request = query
@@ -568,14 +581,16 @@ enum MeshApprovalReturnVault {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data, data.count <= 65_536 else {
+        guard status == errSecSuccess, let data = result as? Data, data.count <= 65_536 + BluefinCredentialProtection.overhead else {
             throw BluefinError.message("Unlock this device to resume its Bluefin approval.")
         }
-        return try JSONDecoder().decode(T.self, from: data)
+        return try JSONDecoder().decode(T.self, from:
+            BluefinCredentialProtection.open(data, query: query(slot), limit: 65_536))
     }
     static func save<T: Encodable>(_ value: T, in slot: Slot) throws {
-        let data = try JSONEncoder().encode(value)
-        guard data.count <= 65_536 else { throw BluefinError.message("The saved approval is too large.") }
+        let clear = try JSONEncoder().encode(value)
+        guard clear.count <= 65_536 else { throw BluefinError.message("The saved approval is too large.") }
+        let data = try BluefinCredentialProtection.protect(clear, query: query(slot))
         let status = SecItemUpdate(query(slot) as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var request = query(slot)
@@ -613,17 +628,19 @@ enum MeshSessionVault {
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data, data.count <= 65536 else {
+              let data = result as? Data, data.count <= 65536 + BluefinCredentialProtection.overhead else {
             throw BluefinError.message("Unlock this device to use its saved Bluefin connection. If it was removed, connect again.")
         }
-        let saved = try JSONDecoder().decode(MeshSavedSession.self, from: data)
+        let saved = try JSONDecoder().decode(MeshSavedSession.self, from:
+            BluefinCredentialProtection.open(data, query: query(reference), limit: 65536))
         guard saved.sessionId == reference else { throw BluefinError.message("The saved device connection is invalid.") }
         return saved
     }
     static func save(_ saved: MeshSavedSession) throws {
-        let data = try JSONEncoder().encode(saved)
-        guard data.count <= 65536 else { throw BluefinError.message("The saved device connection is too large.") }
+        let clear = try JSONEncoder().encode(saved)
+        guard clear.count <= 65536 else { throw BluefinError.message("The saved device connection is too large.") }
         let key = try query(saved.sessionId)
+        let data = try BluefinCredentialProtection.protect(clear, query: query(reference))
         let status = SecItemUpdate(key as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var request = key

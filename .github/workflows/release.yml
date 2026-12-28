@@ -29,6 +29,27 @@ on:
 permissions: {} # each job grants only what it needs
 
 jobs:
+  # The protected release worker has read-only access to private Forge evidence.
+  # This runs for dispatch, direct tags, candidates and chart-only tags.
+  forge-connect:
+    runs-on: ${{ vars.BLUEFIN_FORGE_RUNNER || 'ubuntu-latest' }}
+    environment: bluefin-release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the signed Connect workflow for this commit
+        env:
+          BLUEFIN_FORGE_PUBLIC_KEY: ${{ vars.BLUEFIN_FORGE_PUBLIC_KEY }}
+          BLUEFIN_FORGE_WORKFLOW_SHA256: ${{ vars.BLUEFIN_FORGE_WORKFLOW_SHA256 }}
+          BLUEFIN_APPLE_FORGE_PUBLIC_KEY: ${{ vars.BLUEFIN_APPLE_FORGE_PUBLIC_KEY }}
+          BLUEFIN_APPLE_FORGE_WORKFLOW_SHA256: ${{ vars.BLUEFIN_APPLE_FORGE_WORKFLOW_SHA256 }}
+          BLUEFIN_FORGE_CHECKOUT: ${{ vars.BLUEFIN_FORGE_CHECKOUT }}
+          BLUEFIN_FORGE_RECEIPTS: ${{ vars.BLUEFIN_FORGE_RECEIPTS }}
+        run: python3 -I -B gates/connect/release.py "$GITHUB_SHA"
+
   # The CI run create-release requires may be days old: an advisory published, or a version
   # yanked, since then against a crate the workspace builds blocks the release too (the WASM
   # guest never ships). A job of its own, so the tools it installs never run beside
@@ -60,7 +81,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
-    needs: release-advisories
+    needs: [forge-connect, release-advisories]
     runs-on: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER_ROUTES || '{}')['ubuntu-latest'] || 'ubuntu-latest' }}
     permissions:
       contents: read # the tag push uses RELEASE_TOKEN, not GITHUB_TOKEN
@@ -97,6 +118,7 @@ jobs:
 
   # ── server image → GHCR (+ Docker Hub when its secrets are configured) ──
   docker-image:
+    needs: forge-connect
     if: github.event_name == 'push' && startsWith(github.ref_name, 'v')
     runs-on: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER_ROUTES || '{}')['ubuntu-latest'] || 'ubuntu-latest' }}
     permissions:
@@ -237,6 +259,7 @@ jobs:
   # so CI is the test environment) and a failure here never blocks the release;
   # audit-binaries failing on one of their binaries does.
   binaries:
+    needs: forge-connect
     if: github.event_name == 'push' && startsWith(github.ref_name, 'v')
     strategy:
       fail-fast: false
@@ -521,10 +544,11 @@ jobs:
     # (docker-image skipped — nothing image-side to wait for).
     if: >-
       !cancelled() && github.event_name == 'push' &&
+      needs.forge-connect.result == 'success' &&
       (needs.docker-image.result == 'success' || needs.docker-image.result == 'skipped') &&
       (startsWith(github.ref_name, 'chart-v') ||
        (startsWith(github.ref_name, 'v') && !contains(github.ref_name, '-rc.')))
-    needs: [docker-image]
+    needs: [forge-connect, docker-image]
     runs-on: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER_ROUTES || '{}')['ubuntu-latest'] || 'ubuntu-latest' }}
     permissions:
       contents: read

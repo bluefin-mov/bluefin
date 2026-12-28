@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import plistlib
 import subprocess
+import sys
 import tempfile
 import zipfile
 
@@ -90,5 +91,9 @@ if __name__ == "__main__":
     parser.add_argument("--build", type=int, required=True)
     parser.add_argument("--device-file", type=Path, help="Private local file with the target UDID")
     args = parser.parse_args()
+    root = Path(__file__).resolve().parents[3]
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    subprocess.run([sys.executable, "-I", "-B", root / "gates/connect/release.py", commit],
+                   cwd=root, check=True, stdout=sys.stderr)
     device = args.device_file.read_text().strip() if args.device_file is not None else None
     print(json.dumps(prepare(args.app, args.bundle_id, args.build, args.destination, device)))

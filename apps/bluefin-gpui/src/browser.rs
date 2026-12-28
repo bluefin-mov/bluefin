@@ -197,7 +197,19 @@ extern "C" {
     #[wasm_bindgen(js_name = bluefinShare)]
     pub fn share();
 }
-// No viewing record or per-title data. Advance once per successful unlock.
+// Only the unlocked persistent profile supplies both storage keys.
+// A missing binding must never select an unscoped IndexedDB vault.
+pub(super) fn persistent_connect() -> bool {
+    use js_sys::Reflect;
+    cfg!(feature = "static-site")
+        && Reflect::get(&js_sys::global(), &"bluefinConnectStorage".into())
+            .ok()
+            .is_some_and(|profile| {
+                ["deviceKey", "libraryKey"].iter().all(|key| {
+                    Reflect::get(&profile, &(*key).into()).is_ok_and(|value| value.is_object())
+                })
+            })
+}
 #[cfg(feature = "static-site")]
 pub fn restore_connect() -> bool {
     store()
@@ -216,6 +228,9 @@ pub fn find_library() -> Result<(), String> {
 }
 #[cfg(feature = "static-site")]
 pub fn remember_connect(value: bool) -> Result<(), String> {
+    if !persistent_connect() {
+        return Ok(());
+    }
     remember(
         "bluefin.gpui.findLibrary",
         "false",

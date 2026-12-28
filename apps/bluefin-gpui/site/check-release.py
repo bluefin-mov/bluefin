@@ -366,6 +366,11 @@ if __name__ == "__main__":
     parser.add_argument("--state", type=Path, help="pre-provisioned local release checkpoint")
     parser.add_argument("--record", action="store_true", help="advance only after verifying the deployed bytes")
     args = parser.parse_args()
+    if args.site and not args.preflight and (args.signing_input or args.signature):
+        root = ROOT
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        subprocess.run([sys.executable, "-I", "-B", root / "gates/connect/release.py", commit],
+                       cwd=root, check=True, stdout=sys.stderr)
     trust = (args.verifier, args.installed, args.publisher_pin, args.signature, args.state)
     if args.inventory and not (args.site or args.preflight or args.signing_input or args.record or any(v is not None for v in trust)):
         print(inventory(), end="")

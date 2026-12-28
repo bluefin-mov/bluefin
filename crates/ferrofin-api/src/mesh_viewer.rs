@@ -245,6 +245,7 @@ mod tests {
     fn personal_routes_never_select_another_user_or_grant_library_management() {
         let mut v = Viewer {
             library: Uuid::new_v4(),
+            folder: Uuid::new_v4(),
             user: Uuid::new_v4(),
             requests: false,
             storage: false,

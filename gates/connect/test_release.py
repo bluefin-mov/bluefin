@@ -1,0 +1,63 @@
+"""Exercise the release verifier with disposable local Forge signatures."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import release
+
+
+class ReleaseEvidence(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        cls.receipt = base / "fixture.prov"
+        forge = ["forge", "--state", str(base / "state")]
+        release.command(*forge, "init")
+        cls.key = json.loads(release.command(*forge, "provenance", "key"))["public_key"]
+        path = base / "workflow.json"
+        cls.name = "bluefin-evidence-fixture"
+        path.write_text(json.dumps({
+            "schema": "omnidia-forge-local-ci/v1", "name": cls.name, "workdir": ".",
+            "steps": [
+                {"id": "revision", "argv": ["git", "rev-parse", "HEAD", "HEAD^{tree}"]},
+                {"id": "fixture", "argv": ["git", "rev-parse", "--is-inside-work-tree"]},
+            ],
+        }))
+        cls.workflow = json.loads(release.command(*forge, "ci", "check", path))["definition_sha256"]
+        release.command(*forge, "ci", "run", path, "--id", "fixture")
+        release.command(*forge, "provenance", "export", "ci", "fixture", cls.receipt)
+        cls.commit = release.command("git", "rev-parse", "HEAD")
+
+    def check(self, **override):
+        args = dict(forge="forge", receipt=self.receipt, commit=self.commit, key=self.key,
+                    workflow=self.workflow, github=release.ROOT, name=self.name)
+        return release.verify(**{**args, **override})
+
+    def test_signed_revision(self):
+        self.assertRegex(self.check(), r"^[0-9a-f]{64}$")
+
+    def test_requires_all_pins_and_expected_context(self):
+        for field, value in [
+            ("key", "0" * 64), ("workflow", "1" * 64),
+            ("commit", "0" * 40), ("name", "bluefin-connect"),
+        ]:
+            with self.subTest(field=field), self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                self.check(**{field: value})
+
+    def test_incomplete_receipt(self):
+        partial = self.receipt.with_name("partial.prov")
+        partial.write_bytes(self.receipt.read_bytes()[:-30])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.check(receipt=partial)
+
+    def test_missing_evidence(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.check(receipt=self.receipt.with_name("absent.prov"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3894,7 +3894,7 @@ impl Render for Bluefin {
         #[cfg(target_family="wasm")]
         if let Some(page)=self.tv_page(w,cx){return page;}
         #[cfg(not(test))]
-        // The web app only starts after passkey verification. Hydrate Home
+        // The web app starts after an explicit profile choice. Hydrate Home
         // from enabled Explore sources without waiting for a tap or scroll.
         if self.home_root()
             && self.detail.is_none()

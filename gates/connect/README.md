@@ -37,3 +37,48 @@ The last command previews a commit status. Publish only the matching reviewed
 commit and successful digest. Keep raw receipts and logs private. The key
 authenticates the producer's records. Physical devices, deployment, independent
 witnessing and release artifacts need their own verification.
+
+## Mandatory release check
+
+The Linux workflow builds the static package and exercises Chromium and
+WebKit before verifying the archived sources. Install the browser test
+tools and web Rust toolchain described in the [site guide](../../apps/bluefin-gpui/site/README.md).
+Set `BLUEFIN_WEB_RUSTUP` and `BLUEFIN_WEBKIT_BROWSERS` only if these need
+separate rustup and Playwright directories. The workflow also runs the
+screen and Remote proofs, migration tests, negative release checks and
+the public-source scan. Keep the checkout clean throughout both runs.
+
+On an independent Apple Silicon host with a working Secure Enclave, use
+the same Forge revision's checksum-verified `bin/aarch64-apple-darwin/omnidia-forge`
+as `forge`. Use Xcode with iOS and tvOS SDKs and Rust 2024 support. Repeat
+the producer setup with its own state and identity. Run the same commands
+using `gates/connect/apple.json` and export `apple.prov`. The test uses
+disposable values and never requires a production credential. The SDK
+checks cover the wrapping helper. Test signed apps on actual devices separately.
+
+Provision the protected release worker outside the source checkout. Set
+`BLUEFIN_FORGE_CHECKOUT` to a trusted checkout of the latest Forge main.
+The executable must also match the reviewed Bluefin checksum. Store
+`run.prov` and `apple.prov` under `$BLUEFIN_FORGE_RECEIPTS/$COMMIT/`
+on a private read-only mount. Retain these protected values independently
+of incoming evidence and review any change before accepting a new pin.
+
+| Producer | Public signing key | Approved definition digest from CI check |
+| --- | --- | --- |
+| Linux | `BLUEFIN_FORGE_PUBLIC_KEY` | `BLUEFIN_FORGE_WORKFLOW_SHA256` |
+| Apple | `BLUEFIN_APPLE_FORGE_PUBLIC_KEY` | `BLUEFIN_APPLE_FORGE_WORKFLOW_SHA256` |
+
+Run `python3 -I -B gates/connect/release.py "$COMMIT"` from the clean
+Bluefin checkout. Configure GitHub's protected `bluefin-release` environment
+and `BLUEFIN_FORGE_RUNNER` or the equivalent protected GitLab worker tagged
+`bluefin-forge`. On a mirror, provide `BLUEFIN_GITHUB_CHECKOUT` pointing
+at the matching official GitHub checkout for Forge's repository check.
+Missing evidence must block publication. A successful status on GitHub
+alone is insufficient. Never grant untrusted pull requests these mounts.
+
+Both releases and manual web signing or Apple package preparation require
+the two signed runs. The local web preflight and inventory listing remain
+available without release access. Evidence covers the tested source and
+the named checks. Continue verifying final artifact signatures, publisher
+checkpoints, deployment identity, device results and rollback readiness
+separately. No release job should infer a device approval from a CI run.

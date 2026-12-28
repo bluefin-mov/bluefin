@@ -406,7 +406,7 @@ try {
       await page.setViewportSize({width:390,height:844})
       await page.emulateMedia({colorScheme:'dark'})
     }
-    // Cancelled enrollment must leave no saved profile or alternate entry path.
+    // Cancelled enrollment must leave the choice of session to the user.
     await page.evaluate(() => Object.defineProperty(navigator.credentials, 'create', {
       configurable: true, value: async () => { throw new DOMException('Cancelled', 'NotAllowedError') }
     }))
@@ -640,6 +640,51 @@ try {
     await Promise.all([page.waitForEvent('load'), page.evaluate(() => window.dispatchEvent(new Event('bluefin-lock')))])
     assert.equal(await page.evaluate(() => typeof globalThis.bluefinPreferences),'undefined')
     await checkGate()
+    // A browser without any credential manager can still create a one-use
+    // device link. It must not borrow the saved profile's authority or state.
+    const restricted = await ctx.newPage()
+    restricted.setDefaultTimeout(20000)
+    restricted.on('pageerror', e => errors.push(e.message))
+    await restricted.addInitScript(() => {
+      Object.defineProperty(globalThis, 'PublicKeyCredential', {value:undefined})
+      Object.defineProperty(navigator, 'credentials', {value:undefined})
+    })
+    const owned = () => page.evaluate(async () => ({
+      encrypted: localStorage.getItem('bluefin.browser.v1'),
+      draft: localStorage.getItem('bluefin.enrollment.v1'),
+      protectedStores: (await indexedDB.databases()).map(db=>db.name)
+        .filter(name=>/^bluefin[-.](device|mesh|media)/.test(name)).sort()
+    }))
+    const lockedState = await owned()
+    assert(lockedState.encrypted)
+    await restricted.goto(origin)
+    await restricted.locator('#unlock:enabled').waitFor()
+    assert.equal(await restricted.locator('#unlock').innerText(), 'Connect for this session')
+    assert.equal(await restricted.locator('#existing, #restore, #session').filter({visible:true}).count(),0)
+    await restricted.locator('#unlock').tap()
+    await restricted.locator('body > canvas').first().waitFor()
+    assert(await restricted.evaluate(() => {
+      const storage = globalThis.bluefinConnectStorage
+      if (!storage?.temporary || Object.keys(storage).length !== 1 ||
+          globalThis.bluefinRemote || globalThis.bluefinSaveProfile ||
+          bluefinPreferences.getItem('bluefin.gpui.test') !== null) return false
+      bluefinPreferences.setItem('bluefin.gpui.test','temporary-only')
+      return true
+    }))
+    await restricted.waitForTimeout(750)
+    await restricted.touchscreen.tap(307,29)
+    await restricted.locator('#pair-show').waitFor()
+    assert.equal(await restricted.locator('#pair-scope').inputValue(),'device')
+    assert(!await restricted.locator('#pair-recovery').isVisible())
+    await restricted.locator('#pair-show').tap()
+    await restricted.locator('#pair-qr[src]').waitFor()
+    assert.deepEqual(await owned(), lockedState)
+    await Promise.all([restricted.waitForEvent('load'), restricted.evaluate(() => dispatchEvent(new Event('bluefin-lock')))])
+    await restricted.locator('#unlock:enabled').waitFor()
+    assert(await restricted.evaluate(()=>!globalThis.bluefinPreferences && !globalThis.bluefinConnectStorage))
+    assert.deepEqual(await owned(), lockedState)
+    await restricted.close()
+    console.log('Provider-free tab, isolated device link, lock and saved-profile preservation passed.')
     await unlock()
     assert.deepEqual((await order()).slice(0,4),['Home','Live TV','Movies','TV Shows'])
     assert.equal(await page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.test')),'private-value')

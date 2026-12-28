@@ -1207,18 +1207,20 @@ struct BluefinStorageBackup: Codable, Sendable {
         var value: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &value)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = value as? Data, data.count <= 256 * 1024 else {
+        guard status == errSecSuccess, let data = value as? Data, data.count <= 256 * 1024 + BluefinCredentialProtection.overhead else {
             throw BluefinError.message("Unlock your device to open Bluefin Connect.")
         }
-        let decoded = try JSONDecoder().decode(Profile.self, from: data)
+        let decoded = try JSONDecoder().decode(Profile.self, from:
+            BluefinCredentialProtection.open(data, query: query, limit: 256 * 1024))
         try validateGroups(decoded)
         return decoded
     }
 
     private func writeProfile(_ current: Profile) throws {
         try validateGroups(current)
-        let data = try JSONEncoder().encode(current)
-        guard data.count <= 256 * 1024 else { throw BluefinError.message("The saved device settings exceed this installation’s limit.") }
+        let clear = try JSONEncoder().encode(current)
+        guard clear.count <= 256 * 1024 else { throw BluefinError.message("The saved device settings exceed this installation’s limit.") }
+        let data = try BluefinCredentialProtection.protect(clear, query: query)
         var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var request = query

@@ -39,8 +39,8 @@ the video into GPU textures against presented video frame callbacks. It
 allows two frames at the sampling boundaries. Keep the standard test for
 high-density layout coverage.
 
-The static player uses passkeys exclusively and has no dependency on Apple
-signing or an Apple account. Packaging drops WebAssembly debug names and
+The static player can connect for one session without a passkey.
+A saved encrypted profile uses a passkey. Neither choice requires an Apple account. Packaging drops WebAssembly debug names and
 producer metadata and verifies the compressed player. Compare the byte
 counts of `bluefin.wasm.bin` and its decompressed module separately.
 The static release also offers a smaller HTTP Brotli representation. Its exact
@@ -719,8 +719,12 @@ a mirror fetch. Do not enable a catch-all asset fallback for catalog routes.
 
 ## Privacy and limits
 
-- Bluefin requires a passkey and user verification. Browsers without
-  WebAuthn cannot enter. Use **Use existing passkey** to select a passkey
+- **Connect for this session** creates an empty profile in memory. Link this
+  installation and ask the owner for each library separately. Lock or reload
+  to discard the links. This path cannot open a saved profile, restore a
+  backup, approve Remote or establish account ownership. It also works
+  without WebAuthn. Cancelling a passkey prompt never selects this path.
+- Use **Use existing passkey** to select a passkey
   already in your manager. After registration, some providers require one
   more confirmation. Bluefin keeps the credential ID, public key when
   available, and a random salt so reloading can finish that same enrollment.

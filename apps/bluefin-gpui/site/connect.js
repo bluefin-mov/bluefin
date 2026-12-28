@@ -437,6 +437,7 @@ export function installConnect(action, format) {
   }
   // Ask for eviction protection only when the user chooses to link.
   const retain = () => {
+    if (globalThis.bluefinConnectStorage?.temporary) return
     try { navigator.storage?.persist?.().catch(() => {}) } catch {}
   }
   on('show', () => {
@@ -790,10 +791,11 @@ export function updateConnect(raw) {
   text('network',browserLinks(next.peers)+(missing && !route ? ' · '+waiting : ''))
   const recovery = ({finding:'Looking for your library with this passkey…',saved:'Library saved with your passkey.',
     unsaved:'This library is available here. Passkey recovery is unavailable.',unreachable:'No library found with this passkey yet. Linked devices will keep checking.'})[next.passkey]
-  visible('passkey',!!recovery && !pending && !next.received)
-  text('passkey',recovery || '')
+  const temporary = globalThis.bluefinConnectStorage?.temporary
+  visible('passkey',(temporary || !!recovery) && !pending && !next.received)
+  text('passkey',temporary ? 'For this tab only. Locking or reloading clears these links. Ask the owner to share a library separately.' : recovery || '')
   visible('storage',idle && !next.received)
-  visible('find',idle && !next.received && (missing || next.passkey === 'unreachable'))
+  visible('find',!temporary && idle && !next.received && (missing || next.passkey === 'unreachable'))
   visible('success',success)
   visible('install',success && document.documentElement.hasAttribute('data-installable'))
   visible('start', idle && !next.received && !success)

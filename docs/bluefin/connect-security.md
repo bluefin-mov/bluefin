@@ -72,6 +72,37 @@ checklist below remains open wherever the evidence is narrower.
 - [x] Exercise loopback media and control, measure the in-memory decision
   separately, and keep asymmetric work off the frame path.
 
+## Consolidation and release acceptance
+
+- [x] Enforce the same NAS admission and streaming checks through migration
+  0074 and the Connect lifetime predicate. Require the exact authenticated
+  peer, live issuer and generation, the original viewer folder and a direct,
+  unrevoked sponsor for delegated access. Reject future and overlong sessions.
+  Retire the session on grant deletion, including before first viewer use.
+- [x] Offer an explicit, memory-only Connect session without WebAuthn. Exercise
+  the packaged Chromium player with an existing locked profile and no provider.
+  Verify a fresh pairing code, no restoration or Remote authority, and the
+  original profile after locking. Protect persistent profiles separately.
+- [x] Use Secure Enclave wrapping when available for Apple Connect Keychain
+  records. Exercise synthetic legacy reads, two fresh writes, slot binding,
+  limits and tamper rejection on an M4. Type-check the helper for iOS and tvOS.
+  Request StrongBox on capable Android devices when creating the vault key.
+- [x] Require separate signed Linux and Apple Forge evidence for the same
+  revision in the release workflows, web signing and Apple package preparation.
+  Check producer, workflow, logs and revision. Reject missing or partial records.
+- [ ] Require one verified account history at every service entry point,
+  including legacy NAS logins. Complete provider-free persistent browser
+  access with native approval. Refuse guest desktop control until an isolated
+  OS session can be enforced. Qualify biometrics and physical key custody.
+- [ ] Run the actual replacement and recovery journey. Create an identity on
+  iPhone, approve Duo, M4, Apple TV and headless NAS individually, reconnect
+  without repeated prompts, grant three independent people selected libraries,
+  deny private data, Remote and administration, revoke one grant, confirm
+  unaffected playback, then restore the same identity on replacement hardware.
+- [ ] Verify deployed transport, privacy and release signatures on each path.
+  Provision protected workers and independent pins. Rehearse a signed rollout,
+  migration and recovery against backups before any production upgrade.
+
 ## P0 · Map and enforce the boundaries
 
 - [x] Locate the existing interfaces and distinguish first-party receivers from
@@ -196,9 +227,15 @@ against an independently trusted checkpoint before enabling restored access.
 - The ledger is a native integration API. Existing platform logins and NAS
   sessions do not yet universally require it. Local biometric/PIN confirmation,
   approved recovery export, trusted checkpoint persistence and delivery of
-  changes to all devices remain integration work. The linked browser still
-  uses its existing passkey proof. A browser click cannot provide independent
-  native verification. Partitioned endpoints cannot promise instant revocation.
+  changes to all devices remain integration work. Browser sessions can pair
+  without a passkey. Saved profiles and personal Remote still use passkey
+  proofs. A browser click cannot provide independent native verification.
+  Partitioned endpoints cannot promise instant revocation.
+- The Apple installation migrates on read after a round trip. Other Connect
+  Keychain items upgrade on write. Hardware-sealed values need the same
+  device to open. Keep a separate recovery mechanism before migrating.
+  Devices without an enclave retain local Keychain protection. Existing
+  Android vault keys keep their original protection until explicitly rotated.
 - Current bounds are 1,024 distinct membership entries, 16,384 changes per
   ledger and up to eight named recovery administrators. Secure history
   compaction and policy rotation at those bounds need qualification.
@@ -213,10 +250,12 @@ against an independently trusted checkpoint before enabling restored access.
   migration, scoped NAS behavior, typed authority and native release tests.
   Keep the signed local evidence private. A GitHub status can point to its
   statement digest.
-- `gates/connect/verify.py` checks the Rust grant and trust predicates with
-  six and five reachability conditions respectively. The TLA+ model explored
-  7,056 distinct states. Fourteen deliberately incorrect variants were rejected.
-  The model has two libraries with independent withdrawal epochs. It checks
+- `gates/connect/verify.py` checks the Rust grant, trust and NAS lifetime
+  predicates with six, five and three Kani reachability conditions respectively.
+  Twenty deliberately incorrect variants were rejected. The recovery model
+  explored 5,696 distinct states with two replacement candidates, two of
+  three trustees, a serialized head and delayed proofs. The first TLA+ model
+  explored 7,056 distinct states across two independently revocable libraries. It checks
   that delayed delivery cannot restore withdrawn access and withdrawing one
   library preserves other live streams. It abstracts cryptography and local consent. It does
   not model the operating system, an actual distributed ledger or the full UI.
@@ -232,6 +271,10 @@ against an independently trusted checkpoint before enabling restored access.
   migration checks successfully. The Android test runner passed 57 tests for
   handoff, music and link coordination. The Android ARM64 Rust/JNI adapter
   and both WASM builds compiled. Ignored or filtered tests are excluded.
+- During consolidation, 175 selected API tests, seven migration checks, 513
+  GPUI tests, 180 desktop tests and 584 Android JVM tests passed. The Android
+  ARM64 JNI and WASM checks passed. The M4 exercised only synthetic credentials.
+  No physical Android, iPhone, TV or NAS installation is certified by these runs.
 - In a concurrent run the relay notification burst fixture missed its
   two-second deadline. An isolated rerun passed. The CI job runs the timing
   fixtures serially without increasing their deadlines.

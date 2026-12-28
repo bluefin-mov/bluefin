@@ -65,14 +65,16 @@ private enum BluefinSavedLibraryVault {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return [] }
-        guard status == errSecSuccess, let data = result as? Data, data.count <= 256 * 1024 else {
+        guard status == errSecSuccess, let data = result as? Data, data.count <= 256 * 1024 + BluefinCredentialProtection.overhead else {
             throw BluefinError.message("Unlock your device to read its saved libraries.")
         }
-        return try JSONDecoder().decode([BluefinSavedLibrary].self, from: data)
+        return try JSONDecoder().decode([BluefinSavedLibrary].self, from:
+            BluefinCredentialProtection.open(data, query: query, limit: 256 * 1024))
     }
     static func save(_ values: [BluefinSavedLibrary]) throws {
-        let data = try JSONEncoder().encode(values)
-        guard data.count <= 256 * 1024 else { throw BluefinError.message("Too many saved libraries.") }
+        let clear = try JSONEncoder().encode(values)
+        guard clear.count <= 256 * 1024 else { throw BluefinError.message("Too many saved libraries.") }
+        let data = try BluefinCredentialProtection.protect(clear, query: query)
         var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var request = query; request[kSecValueData as String] = data

@@ -14,7 +14,7 @@ globalThis.addEventListener('pagehide',event=>{
 })
 import { installRelease } from './release.js'
 import { prepare, warmPlayer } from './startup.js'
-import { openProfile, profileState, profileChanged, readBackup } from './vault.js'
+import { openProfile, temporaryProfile, profileState, profileChanged, readBackup } from './vault.js'
 import { startStream, stopStream, streamOptions, watchDecoder } from './streams.js'
 
 import { controls } from './playback.js'
@@ -114,6 +114,9 @@ const hint = document.querySelector('#hint')
 const notice = document.querySelector('#notice')
 const label = button.querySelector('span')
 const existing = document.querySelector('#existing')
+const sessionButton = document.querySelector('#session')
+const canUsePasskeys = !!(globalThis.PublicKeyCredential && navigator.credentials?.get &&
+  navigator.credentials.create && navigator.locks)
 document.querySelector('#about').onclick = () => document.querySelector('#privacy').showModal()
 
 let signedSession
@@ -123,6 +126,16 @@ let backup
 let vault
 
 function ready() {
+  // Keep an explicit choice even if the saved authenticator is unavailable.
+  // A cancelled or failed passkey request must never start a session.
+  if (!canUsePasskeys) {
+    label.textContent = 'Connect for this session'
+    hint.textContent = 'Link a device to receive shared libraries. Locking or reloading clears this session. Saved profiles stay locked.'
+    button.disabled = false
+    return
+  }
+  sessionButton.hidden = !!backup || !!signedSession
+  sessionButton.disabled = false
   const state = profileState()
   existing.hidden = state === 'passkey'
   if (state !== 'new') backup = null
@@ -136,7 +149,7 @@ function ready() {
     state === 'pending' ? 'Confirm the passkey you just created to finish setup.' :
     state === 'temporary' ? 'Sign in with your passkey for a temporary session.' :
     state === 'passkey' ? 'Welcome back.' :
-      'A private player for your movies, music, books, podcasts and live TV.'
+      'Use a passkey to save this profile, or connect just for this session.'
   button.disabled = false
   existing.disabled = false
 }
@@ -171,7 +184,7 @@ function speed(bytes) {
 async function start(retry) {
   button.disabled = true
   restore.hidden = true
-  existing.hidden = true
+  existing.hidden = sessionButton.hidden = true
   notice.textContent = ''
   restart.hidden = true
   const task = pending || prepare(manifest, retry)
@@ -245,7 +258,7 @@ async function start(retry) {
   meter.hidden = true
   restart.hidden = false
   reload = result.reload
-  hint.textContent = vault.temporary ? 'Signed in for this session.' : 'Your profile is saved on this device.'
+  hint.textContent = vault.temporary ? 'This session lasts until you lock or reload.' : 'Your profile is saved on this device.'
   notice.textContent = {
     download: 'The download stopped. Check your connection and try again.',
     interface: 'The app files did not load. Reload for the latest version.',
@@ -284,7 +297,10 @@ window.addEventListener('pagehide', () => {
 })
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
 
-button.addEventListener('click', () => enter(false))
+button.addEventListener('click', () => enter(false, !canUsePasskeys))
+sessionButton.addEventListener('click', () => {
+  if (!sessionButton.hidden && !sessionButton.disabled) enter(false, true)
+})
 existing.addEventListener('click', () => {
   if (!backup) return enter(true)
   backup = null
@@ -294,25 +310,25 @@ existing.addEventListener('click', () => {
 restore.onclick = () => { file.value = ''; file.click() }
 file.onchange = async () => {
   if (!file.files[0] || vault || button.disabled || profileState() !== 'new') return
-  restore.disabled = existing.disabled = button.disabled = true
+  sessionButton.disabled = restore.disabled = existing.disabled = button.disabled = true
   notice.textContent = ''
   try { backup = await readBackup(file.files[0]) }
   catch { notice.textContent = 'Choose a Bluefin backup from this site.' }
   finally { file.value = ''; ready() }
 }
 
-async function enter(discover) {
+async function enter(discover, temporary = false) {
   if (button.disabled) return
   if (vault) return reload ? lock() : start(true)
   button.disabled = true
-  restore.disabled = existing.disabled = true
-  label.textContent = 'Waiting for passkey…'
+  sessionButton.disabled = restore.disabled = existing.disabled = true
+  label.textContent = temporary ? 'Opening Bluefin Connect…' : 'Waiting for passkey…'
   notice.textContent = ''
   try {
     const accepted = !discover && signedSession && performance.now() < signedSession.expires
     const session = signedSession
     signedSession = null
-    const request = accepted ? session.profile : openProfile(() => {
+    const request = temporary ? temporaryProfile() : accepted ? session.profile : openProfile(() => {
       document.querySelector('#media-status').textContent = 'Preferences could not be saved. Reload to reopen the saved profile.'
     }, discover, backup)
     // Keep WebAuthn in the original gesture. Enrollment and confirmation
@@ -321,7 +337,7 @@ async function enter(discover) {
     localPlayer = undefined
     const profile = await request
     if (profile.pending) return ready()
-    if (profile.temporary && !accepted) {
+    if (profile.temporary && !temporary && !accepted) {
       signedSession = {profile, expires:performance.now() + 60000}
       return ready()
     }
@@ -361,14 +377,12 @@ try {
   if (!isSecureContext || window.top !== window || !['bluefin.mov', 'localhost', '127.0.0.1'].includes(location.hostname)) {
     label.textContent = 'Open bluefin.mov'
     notice.textContent = 'Only the official secure address can open this profile.'
-  } else if (!globalThis.PublicKeyCredential || !navigator.credentials?.get || !navigator.credentials.create ||
-      !globalThis.crypto?.subtle || !navigator.locks ||
-      !globalThis.DecompressionStream || !globalThis.WebAssembly) {
-    label.textContent = 'Passkeys required'
-    notice.textContent = 'Use a current browser with passkeys and WebAssembly enabled.'
+  } else if (!globalThis.crypto?.subtle || !globalThis.DecompressionStream || !globalThis.WebAssembly) {
+    label.textContent = 'Browser update required'
+    notice.textContent = 'Use a current browser with Web Crypto and WebAssembly enabled.'
   } else {
     ready()
-    if (profileState() === 'passkey' && !document.hidden) {
+    if (canUsePasskeys && profileState() === 'passkey' && !document.hidden) {
       localPlayer = warmPlayer(manifest)
     }
   }

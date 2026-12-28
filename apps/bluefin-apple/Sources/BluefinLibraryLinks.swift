@@ -1016,14 +1016,16 @@ private enum BluefinLibraryVault {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return .init() }
-        guard status == errSecSuccess, let data = result as? Data, data.count <= 256 * 1024 else {
+        guard status == errSecSuccess, let data = result as? Data, data.count <= 256 * 1024 + BluefinCredentialProtection.overhead else {
             throw BluefinError.message("Unlock your device to resume the library connection.")
         }
-        return try JSONDecoder().decode(BluefinLibraryJournal.self, from: data)
+        return try JSONDecoder().decode(BluefinLibraryJournal.self, from:
+            BluefinCredentialProtection.open(data, query: query, limit: 256 * 1024))
     }
     static func save(_ journal: BluefinLibraryJournal) throws {
-        let data = try JSONEncoder().encode(journal)
-        guard data.count <= 256 * 1024 else { throw BluefinError.message("The saved library connections are too large.") }
+        let clear = try JSONEncoder().encode(journal)
+        guard clear.count <= 256 * 1024 else { throw BluefinError.message("The saved library connections are too large.") }
+        let data = try BluefinCredentialProtection.protect(clear, query: query)
         var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var request = query; request[kSecValueData as String] = data

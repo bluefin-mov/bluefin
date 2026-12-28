@@ -100,4 +100,20 @@ async fn only_explicit_single_library_grants_survive_the_upgrade() {
             (Some(movies.into()), true)
         ]
     );
+
+    // The single live handoff has no viewer row yet. Cleanup must not
+    // turn the guest into a direct login even in that interval.
+    let session = format!("{:064}", 1);
+    let removed = sqlx::query("DELETE FROM BluefinDeviceAccess WHERE SessionId=?")
+        .bind(&session)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+    let revoked: bool = sqlx::query_scalar("SELECT Revoked FROM BluefinMeshSessions WHERE Id=?")
+        .bind(&session)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(revoked);
 }

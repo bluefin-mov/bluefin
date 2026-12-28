@@ -239,16 +239,18 @@ private enum BluefinLibraryHandoffVault {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return [] }
-        guard status == errSecSuccess, let data = result as? Data, data.count <= 256 * 1024 else {
+        guard status == errSecSuccess, let data = result as? Data, data.count <= 256 * 1024 + BluefinCredentialProtection.overhead else {
             throw BluefinError.message("Unlock your device to continue its saved library handoff.")
         }
-        let values = try JSONDecoder().decode([BluefinLibraryHandoffIntent].self, from: data)
+        let values = try JSONDecoder().decode([BluefinLibraryHandoffIntent].self, from:
+            BluefinCredentialProtection.open(data, query: query, limit: 256 * 1024))
         guard values.count <= 256 else { throw BluefinError.message("The saved library handoffs are invalid.") }
         return values
     }
     static func save(_ values: [BluefinLibraryHandoffIntent]) throws {
-        let data = try JSONEncoder().encode(values)
-        guard data.count <= 256 * 1024 else { throw BluefinError.message("Too many saved library handoffs.") }
+        let clear = try JSONEncoder().encode(values)
+        guard clear.count <= 256 * 1024 else { throw BluefinError.message("Too many saved library handoffs.") }
+        let data = try BluefinCredentialProtection.protect(clear, query: query)
         var status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
         if status == errSecItemNotFound {
             var request = query; request[kSecValueData as String] = data

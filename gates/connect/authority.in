@@ -70,3 +70,19 @@ fn exact_trust() {
     kani::cover!(!accepted && post_quantum);
     kani::cover!(!fresh && build == installed);
 }
+
+// The SQL adapter supplies the owner's time and intersected lifetime. Prove
+// the Rust decision over every i64 tuple, including the subtraction guard.
+#[kani::proof]
+fn bounded_session() {
+    let start: i64 = kani::any();
+    let end: i64 = kani::any();
+    let now: i64 = kani::any();
+    let permitted = session_current(start, end, now);
+    let valid = start > 0 && start <= now && now < end &&
+        i128::from(end) - i128::from(start) <= 2_592_000_000;
+    assert!(permitted == valid, "bounded session interval");
+    kani::cover!(permitted && start == now);
+    kani::cover!(!permitted && now == end && start < end);
+    kani::cover!(!permitted && start > now && end > start);
+}

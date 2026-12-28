@@ -14,6 +14,19 @@
 //! This allocation-free core uses only core language types; the containing crate
 //! remains hosted and no no_std target qualification is claimed.
 
+/// Maximum lifetime of a Connect account session in the NAS protocol.
+pub const SESSION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// The receiver supplies the intersection of the session and any approving
+/// parent's validity intervals from one live snapshot. Reject a clock that
+/// precedes issuance, stale or overlong grants, and invalid database times.
+pub const fn session_current(start_ms: i64, end_ms: i64, now_ms: i64) -> bool {
+    start_ms > 0
+        && start_ms <= now_ms
+        && now_ms < end_ms
+        && end_ms - start_ms <= SESSION_MS
+}
+
 /// Account and authenticated endpoint are distinct, both must match exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subject {

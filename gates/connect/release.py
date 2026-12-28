@@ -1,0 +1,96 @@
+"""Verify private, commit-specific Connect evidence before any release job."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+FORGE_REMOTE = "https://github.com/omnidia-dev/omnidia-forge.git"
+REPO = "bluefin-mov/bluefin"
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def command(*args, cwd=ROOT):
+    return subprocess.check_output(args, cwd=cwd, text=True, timeout=120).strip()
+
+
+def pin(name):
+    value = os.environ.get(name, "")
+    require(re.fullmatch("[0-9a-f]{64}", value), "Missing or invalid protected " + name)
+    return value
+
+
+def trusted_forge():
+    home = Path(os.environ["BLUEFIN_FORGE_CHECKOUT"]).resolve(strict=True)
+    require(home != ROOT and ROOT not in home.parents, "Use a separate trusted Forge checkout")
+    revision = command("git", "rev-parse", "HEAD", cwd=home)
+    require(command("git", "ls-remote", "--exit-code", FORGE_REMOTE, "refs/heads/main", cwd=home)
+            == revision + "\trefs/heads/main", "Refresh Forge from main before release")
+    if sys.platform == "darwin":
+        binary = home / "bin/aarch64-apple-darwin/omnidia-forge"
+        expected = "f31706b9ad9190abffba8f695f99508a48a5adfabe5b8b64bd94126fef823301"
+    else:
+        binary = home / "bin/x86_64-unknown-linux-musl/forge"
+        pins = ROOT / "gates/playback/tools.sha256"
+        expected = dict(line.split() for line in pins.read_text().splitlines())["forge"]
+    require(not binary.is_symlink() and hashlib.sha256(binary.read_bytes()).hexdigest()
+            == binary.with_suffix(".sha256").read_text().strip() == expected,
+            "Forge executable does not match the reviewed pin")
+    return binary
+
+
+def verify(forge, receipt, commit, key, workflow, github, name):
+    # The private evidence is read twice. Require the same signed statement
+    # from both commands. Never infer trust from a status string on GitHub.
+    result = json.loads(command(forge, "provenance", "verify", receipt, "--trusted-key", key))
+    require(all(result.get(k) is True for k in
+                ("verified", "signature_verified", "records_and_complete_logs_verified")),
+            "Missing signature or incomplete Forge evidence")
+    digest = result["statement_sha256"]
+    require(re.fullmatch("[0-9a-f]{64}", digest), "Malformed statement digest")
+    # The offline status preview additionally checks the signed revision log,
+    # workflow, all step receipts and successful first attempt. No network write.
+    status = command(forge, "github-status", REPO, commit, receipt, key, workflow, cwd=github)
+    require(status == f"{REPO} {commit} forge/{name} Verified Forge statement {digest}",
+            "Unexpected project, commit, workflow or statement")
+    return digest
+
+
+def check(commit):
+    require(re.fullmatch("[0-9a-f]{40}", commit) and command("git", "rev-parse", "HEAD") == commit,
+            "Release checkout does not match the requested commit")
+    require(not command("git", "status", "--porcelain", "--untracked-files=normal"), "Dirty release checkout")
+    forge = trusted_forge()
+    folder = Path(os.environ["BLUEFIN_FORGE_RECEIPTS"]).resolve(strict=True)
+    github = Path(os.environ.get("BLUEFIN_GITHUB_CHECKOUT", ROOT))
+    digests = []
+    for name, prefix, definition, evidence in [
+        ("bluefin-connect", "BLUEFIN_FORGE", "forge.json", "run.prov"),
+        ("bluefin-apple-connect", "BLUEFIN_APPLE_FORGE", "apple.json", "apple.prov"),
+    ]:
+        key = pin(prefix + "_PUBLIC_KEY")
+        workflow = pin(prefix + "_WORKFLOW_SHA256")
+        receipt = folder / commit / evidence
+        require(receipt.is_file() and receipt.resolve().parent == folder / commit
+                and ROOT not in receipt.resolve().parents and not receipt.is_symlink(),
+                "Expected private evidence for this commit and " + name)
+        current = json.loads(command(forge, "--ephemeral", "ci", "check", "gates/connect/" + definition))
+        require(current["definition_sha256"] == workflow, "Workflow differs from protected pin for " + name)
+        digests.append(verify(forge, receipt, commit, key, workflow, github, name))
+    return digests
+
+
+if __name__ == "__main__":
+    try:
+        require(len(sys.argv) == 2, "Expected the release commit")
+        print("Verified Bluefin Connect release evidence", check(sys.argv[1]))
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        # Never echo the signed logs, command lines or credentials.
+        sys.exit("Release refused. " + (str(error) if type(error) is ValueError else type(error).__name__))

@@ -220,6 +220,7 @@
 		47BFDD2033208126C91C3884 /* PlayerJump.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0418154EBDAF2075BF42490F /* PlayerJump.swift */; };
 		483F926DD4FDA91E78F9AA92 /* DeviceMusic.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2731F38240322619C234293C /* DeviceMusic.swift */; };
 		486029D324408540CA4E1960 /* BluefinConnectRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504260D1DB6F1418C3DD7488 /* BluefinConnectRecovery.swift */; };
+		DB8B36971839FD8731D8FCB4 /* BluefinCredentialProtection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F49D9FDD89B93FC0FDAB214 /* BluefinCredentialProtection.swift */; };
 		4877711DFFF3ADC4D027CB62 /* LocalAssistanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D87DDC959D366A201E4D2DF /* LocalAssistanceTests.swift */; };
 		487AB037E5F03E465ED917B6 /* WatchCompanionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F593F80CA8D70A19A7254966 /* WatchCompanionTests.swift */; };
 		48EB5CEF3F0103FA7026CF20 /* blue-frame.mkv in Resources */ = {isa = PBXBuildFile; fileRef = 0AF7DDD84AEFDB59C4E68FA3 /* blue-frame.mkv */; };
@@ -290,6 +291,7 @@
 		5ED10BFA3FD00806B5A6FB4E /* YouTubeVideoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D6CA237E00B3A9DCE8477E4 /* YouTubeVideoTests.swift */; };
 		5F3257CB271DE208FC6E13A8 /* NativeIntegrations.swift in Sources */ = {isa = PBXBuildFile; fileRef = E63091525FC2417A600865C5 /* NativeIntegrations.swift */; };
 		60A0586CD3AB4D7EBA4C7E12 /* BluefinConnectRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504260D1DB6F1418C3DD7488 /* BluefinConnectRecovery.swift */; };
+		890F8777799E7107237FA56C /* BluefinCredentialProtection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F49D9FDD89B93FC0FDAB214 /* BluefinCredentialProtection.swift */; };
 		614C8ED0BD65CC2D89DB31AF /* ManagedPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CE27F3EB6C348614EEBDCB4 /* ManagedPairing.swift */; };
 		62503AD611E40E61EE331FD0 /* BluefinStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 151BD9B36DBFDD44A247108B /* BluefinStyle.swift */; };
 		62701B5F62DFEBB2F8C995E5 /* ConnectedLibraryDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 686F95BF083728AA058EB6D5 /* ConnectedLibraryDevice.swift */; };
@@ -408,6 +410,7 @@
 		8B427DC42FD67ECDEA3E9870 /* NativePlaybackFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FAC5D92CC21A4DF2B39C342 /* NativePlaybackFixtures.swift */; };
 		8B862D2A463A474BB11B7D1D /* SportsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F8F4534B3596F2D95F39EDB7 /* SportsStore.swift */; };
 		8BBAB33FF5036E0A48C98EF5 /* BluefinConnectRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504260D1DB6F1418C3DD7488 /* BluefinConnectRecovery.swift */; };
+		337E33E3013D70CFEA35CC52 /* BluefinCredentialProtection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F49D9FDD89B93FC0FDAB214 /* BluefinCredentialProtection.swift */; };
 		8BC22789E8FF0C9B40E65FFA /* LocalTranscript.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAEF0047920D7C3C47788630 /* LocalTranscript.swift */; };
 		8C004E7730954947D12CBF8C /* PlayerJump.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0418154EBDAF2075BF42490F /* PlayerJump.swift */; };
 		8C2988E1E450B3CF9022EFBF /* BluefinSavedLibrariesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AE3D0C35FCD15475A79954A /* BluefinSavedLibrariesTests.swift */; };
@@ -742,6 +745,7 @@
 		FAA984638B6BE3A1BFDB5215 /* CinemaSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8452491ACBEBE67D113A4DE0 /* CinemaSurface.swift */; };
 		FB06B81496BE628C42868C34 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DF0280F112CF1BBC0F287DCD /* Assets.xcassets */; };
 		FB21CFB0BB1DE559B28E4BBC /* BluefinConnectRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 504260D1DB6F1418C3DD7488 /* BluefinConnectRecovery.swift */; };
+		663F38E2C40255D972339E5F /* BluefinCredentialProtection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F49D9FDD89B93FC0FDAB214 /* BluefinCredentialProtection.swift */; };
 		FB28C5E9A916CB49423E4952 /* BluefinDeviceLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA6AD506B55F7A441658D789 /* BluefinDeviceLinks.swift */; };
 		FB8CCDD4F7EBD9DC51964740 /* LocalAssistanceGrounded.swift in Sources */ = {isa = PBXBuildFile; fileRef = A84EE739D64779EACFAEB108 /* LocalAssistanceGrounded.swift */; };
 		FC1D72C051F627D740F7B90F /* GPUITelevision.swift in Sources */ = {isa = PBXBuildFile; fileRef = 630560CA16BF3272EABD8748 /* GPUITelevision.swift */; };
@@ -950,6 +954,7 @@
 		4F5B920A78E13647FCE304AF /* KaraokeLyricsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KaraokeLyricsView.swift; sourceTree = "<group>"; };
 		4F74EBAB3A4640310A62D6DB /* LocalVideoSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalVideoSession.swift; sourceTree = "<group>"; };
 		504260D1DB6F1418C3DD7488 /* BluefinConnectRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluefinConnectRecovery.swift; sourceTree = "<group>"; };
+		7F49D9FDD89B93FC0FDAB214 /* BluefinCredentialProtection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluefinCredentialProtection.swift; sourceTree = "<group>"; };
 		54132E01D5B3C0A8ABEE63EF /* SportsPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SportsPresentation.swift; sourceTree = "<group>"; };
 		55011E482E291BE75E70832F /* PublicSportsScoreboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicSportsScoreboardTests.swift; sourceTree = "<group>"; };
 		5534EB0309DF3248B8DD64A6 /* MusicPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicPlayer.swift; sourceTree = "<group>"; };
@@ -1362,6 +1367,7 @@
 				CCB87ECD3A2D26C375F3D55C /* BluefinApp.swift */,
 				0C011A58E4C979FDDA929A88 /* BluefinConnectBackground.swift */,
 				504260D1DB6F1418C3DD7488 /* BluefinConnectRecovery.swift */,
+				7F49D9FDD89B93FC0FDAB214 /* BluefinCredentialProtection.swift */,
 				950FC1D13A207C3D51392EA2 /* BluefinDeviceClaim.swift */,
 				CA6AD506B55F7A441658D789 /* BluefinDeviceLinks.swift */,
 				DAF364792E9B86421F9BAD93 /* BluefinLibraryHandoffs.swift */,
@@ -2111,6 +2117,7 @@
 				523A62C9B65E59BEA6223868 /* BluefinApp.swift in Sources */,
 				5EB31BC64AEF95FD5AA1353D /* BluefinConnectBackground.swift in Sources */,
 				486029D324408540CA4E1960 /* BluefinConnectRecovery.swift in Sources */,
+				DB8B36971839FD8731D8FCB4 /* BluefinCredentialProtection.swift in Sources */,
 				320ECA767748D5D46A67CDF1 /* BluefinDeviceClaim.swift in Sources */,
 				FB28C5E9A916CB49423E4952 /* BluefinDeviceLinks.swift in Sources */,
 				43D01F0FABFC235A8CF3C831 /* BluefinLibraryHandoffs.swift in Sources */,
@@ -2264,6 +2271,7 @@
 				2F9D73C75F76205C93623EA1 /* BluefinApp.swift in Sources */,
 				3605F039B29F982445CB72E8 /* BluefinConnectBackground.swift in Sources */,
 				60A0586CD3AB4D7EBA4C7E12 /* BluefinConnectRecovery.swift in Sources */,
+				890F8777799E7107237FA56C /* BluefinCredentialProtection.swift in Sources */,
 				381C11A30CD3606FA9518C42 /* BluefinDeviceClaim.swift in Sources */,
 				AE89E571242D15951BACA8A0 /* BluefinDeviceLinks.swift in Sources */,
 				59CAA558B1A12EAA63D13F2E /* BluefinLibraryHandoffs.swift in Sources */,
@@ -2417,6 +2425,7 @@
 				DF70C9CACBDA3ED82D013CFF /* BluefinApp.swift in Sources */,
 				71C5F2CC6F9594F65BD25117 /* BluefinConnectBackground.swift in Sources */,
 				FB21CFB0BB1DE559B28E4BBC /* BluefinConnectRecovery.swift in Sources */,
+				663F38E2C40255D972339E5F /* BluefinCredentialProtection.swift in Sources */,
 				C8EFF953B673FC1641646F9D /* BluefinDeviceClaim.swift in Sources */,
 				276F4642F4BBBCDFE7FC2BC3 /* BluefinDeviceLinks.swift in Sources */,
 				AC514DFE8A13F7A3F2A592E7 /* BluefinLibraryHandoffs.swift in Sources */,
@@ -2651,6 +2660,7 @@
 				09C5DECF766EB3BED5EA7356 /* BluefinApp.swift in Sources */,
 				58AAD259D7755533B08FBD30 /* BluefinConnectBackground.swift in Sources */,
 				8BBAB33FF5036E0A48C98EF5 /* BluefinConnectRecovery.swift in Sources */,
+				337E33E3013D70CFEA35CC52 /* BluefinCredentialProtection.swift in Sources */,
 				FA71C5FA4254BE301E5EB234 /* BluefinDeviceClaim.swift in Sources */,
 				CED007BF2D903207FF659A02 /* BluefinDeviceLinks.swift in Sources */,
 				74471A32318E38F721C82B69 /* BluefinLibraryHandoffs.swift in Sources */,

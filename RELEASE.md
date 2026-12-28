@@ -9,6 +9,13 @@ and **binary tarballs** attached to the GitHub Release. Image and chart are vers
 `.github/workflows/release.yml`. The maintainer's homelab GitLab (`.gitlab-ci.yml`) runs
 an internal copy of the same pipeline; its tags are never pushed to GitHub.
 
+## Required Connect evidence
+
+Prepare and verify the [two signed Forge runs](gates/connect/README.md)
+for the exact release commit before creating a tag or preparing publication.
+A missing worker, stale pin or unavailable receipt blocks the release.
+Keep the evidence private and retain the existing publisher signature checks.
+
 ## The versioning model
 
 **The git tag is the single source of truth for the version.** CI never edits

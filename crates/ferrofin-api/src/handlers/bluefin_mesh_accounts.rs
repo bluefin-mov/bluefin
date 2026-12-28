@@ -14,6 +14,7 @@ use axum::{
 };
 use bluefin_mesh_connect::native::{DirectRoutes, PqcEndpoint, verify_device_signature};
 use bluefin_mesh_connect::protocol::{Envelope, FinishRejectionReason, Request, Response};
+use bluefin_mesh_connect::resource_grant::{SESSION_MS, session_current};
 use bluefin_mesh_connect::{
     ConnectInvite, InviteIntent, QrAppearance, QrRenderer, QrTheme, ServerAddress,
     launch::WebLaunchBase,
@@ -35,7 +36,6 @@ use webauthn_rs::prelude::*;
 pub const SERVICE: &str = "bluefin/connect/1";
 const MAX_RECORDS: i64 = 16_384;
 const MAX_PENDING: usize = 128;
-const SESSION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 #[derive(Clone, Copy)]
 struct InvitePresentation {
     appearance: QrAppearance,
@@ -2000,17 +2000,20 @@ impl Service {
         if peer.len() != 1952 || !id_valid(session_id) {
             return Err(failed());
         }
-        let row=sqlx::query("SELECT UserId,DeviceId,DeviceLabel,
-            EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=s.Id) AS shared
-            FROM BluefinMeshSessions s
-            WHERE s.Id=?1 AND s.DevicePublicKey=?2 AND s.Revoked=0 AND s.Expires>?3
-            AND NOT EXISTS (SELECT 1 FROM BluefinDeviceAccess a
-                WHERE a.SessionId=s.Id AND a.ParentSessionId IS NOT NULL AND NOT EXISTS (
-                  SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=a.ParentSessionId
-                    AND p.UserId=s.UserId AND p.Revoked=0 AND p.Expires>?3
-                    AND p.DevicePublicKey!=s.DevicePublicKey AND a.ApprovedExpires>?3
-                    AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)))")
-            .bind(session_id).bind(peer).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
+        let row = sqlx::query(
+            "SELECT UserId,DeviceId,DeviceLabel,Shared AS shared,ValidFrom,ValidUntil
+             FROM BluefinBoundSessions WHERE Id=? AND DevicePublicKey=? AND LiveEpoch=?",
+        )
+        .bind(session_id)
+        .bind(peer)
+        .bind(self.epoch.as_slice())
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(storage)?
+        .ok_or_else(failed)?;
+        if !session_current(row.get("ValidFrom"), row.get("ValidUntil"), now()) {
+            return Err(failed());
+        }
         let user = Uuid::parse_str(&row.get::<String, _>("UserId")).map_err(|_| failed())?;
         self.account_allowed(state, user).await?;
         let library_user = user;

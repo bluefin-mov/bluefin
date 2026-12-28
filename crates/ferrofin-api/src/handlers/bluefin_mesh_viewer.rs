@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Viewer {
     pub(crate) library: Uuid,
+    pub(crate) folder: Uuid,
     pub(crate) user: Uuid,
     pub(crate) requests: bool,
     pub(crate) storage: bool,
@@ -48,6 +49,7 @@ impl Service {
             self.account_allowed(state, user).await?;
             return Ok(Some(Viewer {
                 library,
+                folder,
                 user,
                 requests: row.get("CanRequest"),
                 storage: row.get("CanStore"),
@@ -118,6 +120,7 @@ impl Service {
         }
         Ok(Some(Viewer {
             library,
+            folder,
             user,
             requests: false,
             storage: false,

@@ -428,3 +428,83 @@ async fn media_stream_auth_rejects_delegation_by_a_guest_even_with_live_ancestor
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn media_stream_auth_denies_clock_rollback_and_overlong_sessions_at_both_boundaries() {
+    for delta in [1, -1] {
+        let (f, device, session, admitted) = stream_fixture().await;
+        let start = if delta > 0 {
+            now() + 60_000
+        } else {
+            now() - 100
+        };
+        let end = start + SESSION_MS + i64::from(delta < 0);
+        sqlx::query("UPDATE BluefinMeshSessions SET Created=?,Expires=? WHERE Id=?")
+            .bind(start)
+            .bind(end)
+            .bind(&session)
+            .execute(f.db.writer())
+            .await
+            .unwrap();
+        assert!(
+            f.service
+                .authorization(&f.state, &device.public_key(), &session, "test")
+                .await
+                .is_err()
+        );
+        assert!(
+            f.service
+                .authorize_stream_part(&device.public_key(), &session, &admitted)
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn media_stream_auth_requires_current_issuer_and_retains_scope_on_grant_cleanup() {
+    for change in [
+        "UPDATE BluefinMeshAuthority SET Generation=Generation+1 WHERE Id=1",
+        "DELETE FROM BluefinDeviceAccess WHERE State='consumed'",
+    ] {
+        let (f, device, session, auth) = stream_fixture().await;
+        delegated(&f, &device, &session, auth.library_user, None).await;
+        f.service
+            .session_viewer(&f.state, &session, auth.library_user)
+            .await
+            .unwrap()
+            .unwrap();
+        mesh_test_bearer(&f, &session).await;
+        let mut admitted = f
+            .service
+            .authorization(&f.state, &device.public_key(), &session, "test")
+            .await
+            .unwrap();
+        f.service
+            .authorize_stream_part(&device.public_key(), &session, &admitted)
+            .await
+            .unwrap();
+        let viewer = admitted.viewer.unwrap();
+        admitted.viewer.as_mut().unwrap().folder = Uuid::new_v4();
+        assert!(
+            f.service
+                .authorize_stream_part(&device.public_key(), &session, &admitted)
+                .await
+                .is_err()
+        );
+        admitted.viewer = Some(viewer);
+        sqlx::query(change).execute(f.db.writer()).await.unwrap();
+        assert!(
+            f.service
+                .authorization(&f.state, &device.public_key(), &session, "test")
+                .await
+                .is_err()
+        );
+        assert!(
+            f.service
+                .authorize_stream_part(&device.public_key(), &session, &admitted)
+                .await
+                .is_err()
+        );
+    }
+}

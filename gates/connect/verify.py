@@ -25,7 +25,7 @@ INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'nat
           ROOT / 'apps/bluefin-gpui/site/check-release.py',
           ROOT / 'apps/bluefin-universal/src/mesh_library_links.rs',
           ROOT / 'apps/bluefin-universal/src/mesh.rs',
-          HERE / 'authority.in', HERE / 'Connect.tla', HERE / 'Connect.cfg',
+          HERE / 'authority.in', HERE / 'Connect.tla', HERE / 'Connect.cfg', HERE / 'Membership.tla', HERE / 'Membership.cfg',
           HERE / 'verify.py', forge.HERE / 'verify.py', forge.HERE / 'tools.sha256')
 
 
@@ -52,9 +52,11 @@ def run(out, archive=None):
         shutil.copyfile(HERE / 'authority.in', k / 'lib.rs')
         cmd = [tools['kani-driver'], 'lib.rs', '--solver', 'cadical']
         kani = forge.prove(k, tools['forge'], cmd, [GRANT.name, TRUST.name, 'lib.rs'],
-                           dict(kind='kani', harnesses=dict(exact_service_and_lifetime=6, exact_trust=5)),
+                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5)),
                            binding, name='bluefin-connect')
         for before, after, reason in [
+            ('start_ms <= now_ms', 'true', 'bounded session interval'),
+            ('end_ms - start_ms <= SESSION_MS', 'true', 'bounded session interval'),
             ('g.scope == scope', 'true', 'exact action and resource'),
             ('now_ms < g.expires_ms', 'now_ms <= g.expires_ms', 'half-open lifetime'),
             ('|| peer.account == owner.account', '|| true', 'account boundary'),
@@ -85,12 +87,24 @@ def run(out, archive=None):
             forge.reject(t, cmd, 'Connect.tla', before, after, 'Invariant Safe is violated', 12)
         forge.reject(t, cmd, 'Connect.tla', r"live' = {p \in live : p[2] # x}",
                      "live' = {}", 'Action property Independent is violated', 13)
+        for filename in ('Membership.tla', 'Membership.cfg'):
+            shutil.copyfile(HERE / filename, t / filename)
+        cmd[-2:] = ['Membership.cfg', 'Membership.tla']
+        membership = forge.prove(t, tools['forge'], cmd,
+                                 ['Membership.cfg', 'Membership.tla', 'tla2tools.jar'],
+                                 dict(kind='tlc', states=5696), binding, name='bluefin-membership')
+        for before, after in [(r'p \in queued /\ p[1] = head', r'p \in queued'),
+                              ('/\\ Quorum(c)', '/\\ TRUE'),
+                              ('<<head,t,c>> \\in votes', '<<0,t,c>> \\in votes'),
+                              ("replacement' = c /\\ head' = head + 1 /\\ active' = {}",
+                               "replacement' = c /\\ head' = head + 1 /\\ UNCHANGED active")]:
+            forge.reject(t, cmd, 'Membership.tla', before, after, 'Invariant Current is violated', 12)
     forge.require(snapshot() == sources and forge.check_tools() == tools, 'Inputs changed')
     if archive:
         forge.require(archive_hash == forge.digest(archive.read_bytes()), 'Source archive changed')
     with out.open('x') as f:
         json.dump(dict(sources=sources, source_archive_sha256=archive_hash,
-                       proofs=[kani, tlc]), f, indent=2)
+                       proofs=[kani, tlc, membership]), f, indent=2)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,16 @@
+{
+  "schema": "omnidia-forge-local-ci/v1",
+  "name": "bluefin-apple-connect",
+  "workdir": ".",
+  "steps": [
+    {"id":"revision","argv":["git","rev-parse","HEAD","HEAD^{tree}"]},
+    {"id":"clean","argv":["bash","-ec","test -z \"$(git status --porcelain)\""]},
+    {"id":"producer","argv":["forge","version"]},
+    {"id":"toolchain","argv":["bash","-ec","xcrun swiftc --version"]},
+    {"id":"credentials","argv":["bash","-ec","cd apps/bluefin-apple; xcrun swiftc -parse-as-library Sources/BluefinCredentialProtection.swift tools/CredentialProtectionChecks.swift -o \"${BLUEFIN_RECEIPTS:?}/enclave\"; \"$BLUEFIN_RECEIPTS/enclave\""]},
+    {"id":"mobile","argv":["bash","-ec","cd apps/bluefin-apple; xcrun swiftc -parse Sources/*.swift; for sdk in iphoneos appletvos; do target=ios; if [[ $sdk == appletvos ]]; then target=tvos; fi; xcrun -sdk \"$sdk\" swiftc -sdk \"$(xcrun -sdk \"$sdk\" --show-sdk-path)\" -target \"arm64-apple-${target}15.0\" -typecheck Sources/BluefinCredentialProtection.swift; done"]},
+    {"id":"recovery","argv":["bash","-ec","cd apps/bluefin-apple; xcrun swiftc -parse-as-library Sources/BluefinConnectRecovery.swift tools/ConnectRecoveryChecks.swift -o \"${BLUEFIN_RECEIPTS:?}/recovery\"; \"$BLUEFIN_RECEIPTS/recovery\""]},
+    {"id":"authorization","argv":["bash","-ec","rustc --edition=2024 -O -D warnings gates/connect/bench.rs -o \"${BLUEFIN_RECEIPTS:?}/bench\"; \"$BLUEFIN_RECEIPTS/bench\""]},
+    {"id":"clean-after","argv":["bash","-ec","test -z \"$(git status --porcelain)\""]}
+  ]
+}

@@ -153,7 +153,7 @@ impl Pairing {
             self.preparing = matches!(action, Action::Show(_) | Action::ShowDeviceOnly(_));
             let operation = connect::Devices::on_screen(
                 action,
-                cfg!(feature = "static-site"),
+                super::host::persistent_connect(),
                 self.screen.clone(),
             );
             self.job = Some(instance::run(operation));
