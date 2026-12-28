@@ -708,6 +708,32 @@ fn enrollment_session(saved: &Journal) -> Value {
 }
 
 #[test]
+fn enrollment_refreshes_direct_hints_only_after_pin_validation() {
+    let saved = enrollment();
+    let original = saved.enrollment_invite().unwrap().server_address();
+    let mut session = enrollment_session(&saved);
+    session["server"]["relay_urls"] = json!(["https://other-relay.example/"]);
+    session["server"]["direct_addresses"] = json!([]);
+    let restored = saved.session(&session).unwrap();
+    assert_eq!(restored["serverAddress"], json!(original));
+
+    session["server"]["direct_addresses"] = json!(["127.0.0.1:54321"]);
+    let refreshed = saved.session(&session).unwrap();
+    let updated = mesh_connection::address(&refreshed["serverAddress"]).unwrap();
+    assert_eq!(updated.identity(), original.identity());
+    assert_eq!(updated.relay_urls, original.relay_urls);
+    assert_eq!(
+        updated.direct_addresses,
+        ["127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap()]
+    );
+    session["server"]["direct_addresses"] = json!(["0.0.0.0:54321"]);
+    assert!(saved.session(&session).is_err());
+    session["server"]["direct_addresses"] = json!(["127.0.0.1:54321"]);
+    session["server"]["server_certificate_sha256"] = json!(vec![8u8; 32]);
+    assert!(saved.session(&session).is_err());
+}
+
+#[test]
 fn installation_key_is_reused_while_enrollment_ids_are_new() {
     let first = enrollment();
     let second = call(

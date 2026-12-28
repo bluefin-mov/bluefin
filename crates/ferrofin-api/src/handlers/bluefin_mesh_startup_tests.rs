@@ -369,3 +369,44 @@ async fn mesh_builtin_startup_retains_an_eligible_legacy_profile_without_a_publi
     assert!(service.ceremony_owner(true).is_ok());
     assert!(service.ceremony_owner(false).is_ok());
 }
+
+#[tokio::test]
+async fn mesh_builtin_startup_refreshes_only_direct_hints_for_new_private_invites() {
+    let mut f = Fixture::new().await;
+    let endpoint = PqcEndpoint::server(
+        &DeviceIdentity::generate().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        Vec::new(),
+        SERVICE,
+    )
+    .await
+    .unwrap();
+    // Model a service started before the matching listener learned its route.
+    let mut startup = endpoint.server_address().unwrap();
+    startup.direct_addresses.clear();
+    startup.relay_urls = vec!["https://relay.example/".into()];
+    f.service = Service::new_for_builtin_keys(f.db.clone(), None, startup.clone(), None, None)
+        .await
+        .unwrap();
+    let user = account(&f, "route_refresh").await;
+    let previous = connect_device(&f, user).await;
+    assert_eq!(previous.server_address(), startup);
+
+    f.service.observe_listener(&endpoint);
+    let (status, body) = post_json(
+        router(&f, Some(auth(&f, user, false).await)),
+        "/Bluefin/Accounts/Mesh/Invite",
+        json!({"intent":"device_connect","lifetimeSeconds":300,"includeImages":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated = ConnectInvite::parse(body["code"].as_str().unwrap()).unwrap();
+    let mut expected = startup.clone();
+    expected.direct_addresses = endpoint.direct_addresses();
+    assert!(!expected.direct_addresses.is_empty());
+    assert_eq!(updated.server_address(), expected);
+    assert_eq!(f.service.address(), &startup);
+    assert!(f.service.invite_row(&previous).await.is_ok());
+    assert!(f.service.invite_row(&updated).await.is_ok());
+    endpoint.close().await;
+}

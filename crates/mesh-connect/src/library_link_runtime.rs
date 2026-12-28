@@ -88,6 +88,7 @@ impl State {
     }
     fn prune(&mut self) {
         self.neighbors.retain(&self.peers);
+        self.prune_hints();
         self.notices = std::mem::take(&mut self.notices)
             .into_iter()
             .filter(|notice| {
@@ -559,7 +560,13 @@ pub async fn exchange_in_network(
                 return Err(Error::InvalidMessage);
             }
             if let Some(network) = network.filter(|n| n.enabled(peer)) {
-                network.learn_route(peer, address.clone());
+                network.learn_route(
+                    peer,
+                    address.clone(),
+                    super::direct_selected(&connection.outer),
+                    enrollment.certificate_sha256(),
+                    &response.routes,
+                );
                 let _ = timeout(
                     Duration::from_secs(1),
                     network.exchange(&mut connection, peer),

@@ -1,3 +1,4 @@
+// Modified for Bluefin authenticated custom path updates. See BLUEFIN-UPDATE.txt.
 // Modified for Bluefin's server-only fixed-path selection; see BLUEFIN-SERVER-PATCH.txt.
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -367,6 +368,27 @@ impl RemoteStateActor {
             }
             RemoteStateMessage::ResolveRemote(addrs, tx) => {
                 self.state.handle_msg_resolve_remote(addrs, tx);
+            }
+            #[cfg(feature = "unstable-custom-transports")]
+            RemoteStateMessage::CustomPath(addr, available) => {
+                let route = transports::FourTuple::from_remote(transports::Addr::Custom(addr));
+                for (id, state) in &self.connections {
+                    let Some(conn) = state.handle.upgrade() else { continue };
+                    if !conn.is_multipath_enabled() || conn.side().is_server() {
+                        continue;
+                    }
+                    if available {
+                        self.state.open_path_on_conn(*id, state, &conn, &route);
+                    } else {
+                        for (path_id, path) in &state.paths {
+                            if path.remote() == route.remote() && let Some(path) = conn.path(*path_id) {
+                                // Noq refuses to close the last path. Its ordinary
+                                // recovery timers still apply to that case.
+                                let _ = path.close();
+                            }
+                        }
+                    }
+                }
             }
             RemoteStateMessage::RemoteInfo(tx) => {
                 let addrs = self.state.paths.to_remote_addrs();
@@ -1226,6 +1248,8 @@ pub(crate) enum RemoteStateMessage {
         BTreeSet<TransportAddr>,
         oneshot::Sender<Result<(), AddressLookupFailed>>,
     ),
+    #[cfg(feature = "unstable-custom-transports")]
+    CustomPath(iroh_base::CustomAddr, bool),
     /// Returns information about the remote.
     ///
     /// This currently only includes a list of all known transport addresses for the remote.

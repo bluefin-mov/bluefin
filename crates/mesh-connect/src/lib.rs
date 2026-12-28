@@ -36,6 +36,8 @@ pub mod protocol;
 #[cfg(feature = "images")]
 mod qr;
 pub mod recovery;
+#[cfg(any(all(feature = "browser", target_arch = "wasm32"), all(feature = "rtc-server", not(target_arch = "wasm32"))))]
+mod rtc;
 pub mod relay_admission;
 pub mod resource_grant;
 pub mod storage_capacity;

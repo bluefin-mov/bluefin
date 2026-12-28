@@ -66,6 +66,16 @@ fn handshake_error(error: std::io::Error) -> Error {
     }
 }
 
+/// The active path can change in place after NAT traversal or a network change.
+/// Keep the relay as a backup. Its presence alone says nothing about what carries
+/// data, and an unpublished selection is never evidence of a direct route.
+fn direct_selected(outer: &iroh::endpoint::Connection) -> bool {
+    outer
+        .paths()
+        .iter()
+        .any(|path| path.is_selected() && !path.is_relay())
+}
+
 fn quic_transport() -> iroh::endpoint::QuicTransportConfig {
     iroh::endpoint::QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(1u32.into())
@@ -75,6 +85,66 @@ fn quic_transport() -> iroh::endpoint::QuicTransportConfig {
         .send_window(2 * 1024 * 1024)
         .datagram_receive_buffer_size(None)
         .build()
+}
+
+/// Read-only source of direct hints for a live service. Dropping the
+/// service retires the reader even if sibling protocols keep the socket.
+pub struct DirectRoutes(std::sync::Weak<installation::Lease>);
+
+impl DirectRoutes {
+    pub fn current(&self) -> Option<Vec<SocketAddr>> {
+        let lease = self.0.upgrade()?;
+        (!lease.is_closed()).then(|| endpoint_hints(&lease.endpoint()))
+    }
+}
+
+fn endpoint_hints(endpoint: &Endpoint) -> Vec<SocketAddr> {
+    // Explicit loopback binds serve local callers. A wildcard bind may
+    // report loopback when offline, which cannot reach another device.
+    let discovered = endpoint.addr();
+    direct_hints(
+        discovered
+            .ip_addrs()
+            .copied()
+            .filter(|addr| !addr.ip().is_loopback())
+            .chain(endpoint.bound_sockets()),
+    )
+}
+
+/// Reserve space in the four wire slots for both IP families and for local
+/// and external candidates. A list of low-numbered LAN interfaces would
+/// otherwise crowd out every IPv6 or reflected WAN address.
+fn direct_hints(addresses: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut hints: Vec<_> = addresses
+        .into_iter()
+        .filter(|addr| {
+            addr.port() != 0
+                && !addr.ip().is_unspecified()
+                && !addr.ip().is_multicast()
+                && match addr {
+                    SocketAddr::V4(v4) => !v4.ip().is_broadcast(),
+                    SocketAddr::V6(v6) => {
+                        v6.scope_id() == 0 && v6.flowinfo() == 0 && !v6.ip().is_unicast_link_local()
+                    }
+                }
+        })
+        .collect();
+    hints.sort_unstable();
+    hints.dedup();
+    if hints.len() <= 4 {
+        return hints;
+    }
+    let mut seen = BTreeSet::new();
+    let (mut selected, rest): (Vec<_>, Vec<_>) = hints.into_iter().partition(|addr| {
+        let local = match addr {
+            SocketAddr::V4(v4) => v4.ip().is_private() || v4.ip().is_link_local(),
+            SocketAddr::V6(v6) => v6.ip().is_unique_local(),
+        };
+        seen.insert((addr.is_ipv4(), local || addr.ip().is_loopback()))
+    });
+    selected.extend(rest.into_iter().take(4 - selected.len()));
+    selected.sort_unstable();
+    selected
 }
 
 /// Administrative/application relay policy, never constructed from an imported
@@ -215,17 +285,9 @@ impl PqcEndpoint {
         service: &str,
     ) -> Result<Self> {
         let server = Self::bind_server(identity, bind, relays, service).await?;
-        let readiness = async {
-            // Account invitations still require a live relay before signing routes.
-            if !server.relay_policy.allowed.is_empty() {
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, server.endpoint.online())
-                    .await
-                    .map_err(|_| Error::Timeout)?;
-            }
-            server.ready_peer_address().await.map(|_| ())
-        }
-        .await;
-        if let Err(error) = readiness {
+        // Keep registration running in the shared endpoint. Losing WAN access
+        // must not prevent an otherwise usable listener from starting.
+        if let Err(error) = server.ready_listener_address().await {
             server.close().await;
             return Err(error);
         }
@@ -282,25 +344,24 @@ impl PqcEndpoint {
         self.identity.certificate_sha256()
     }
     pub fn direct_addresses(&self) -> Vec<SocketAddr> {
-        let mut addresses: Vec<_> = self
-            .endpoint
-            .addr()
-            .ip_addrs()
-            .copied()
-            .filter(|a| !a.ip().is_unspecified() && !a.ip().is_multicast() && a.port() != 0)
-            .collect();
-        // An explicitly bound loopback endpoint is useful for local callers
-        // and conformance. Do not manufacture a loopback origin for a relay.
-        for bound in self.endpoint.bound_sockets() {
-            if !bound.ip().is_unspecified() && bound.port() != 0 {
-                addresses.push(bound);
-            }
-        }
-        addresses.sort();
-        addresses.dedup();
-        addresses.truncate(4);
-        addresses
+        endpoint_hints(&self.endpoint)
     }
+
+    /// Observe this service without retaining its listener or its private keys.
+    /// A different service on the same installation cannot supply the routes.
+    pub fn direct_routes(&self, pinned: &ServerAddress) -> Result<DirectRoutes> {
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        if self.service.as_ref() != Some(&pinned.service)
+            || self.endpoint_id() != pinned.endpoint_id
+            || self.certificate_sha256() != pinned.server_certificate_sha256
+        {
+            return Err(Error::Authentication);
+        }
+        Ok(DirectRoutes(Arc::downgrade(&self.lease)))
+    }
+
     pub fn server_address(&self) -> Result<ServerAddress> {
         if self.is_closed() {
             return Err(Error::Closed);
@@ -321,28 +382,37 @@ impl PqcEndpoint {
         Ok(address)
     }
 
-    /// Preserve configured relay hints even before their registration completes.
-    /// A direct-only wildcard listener still waits for a real interface address.
+    /// Wait for a bound direct address or a completed relay registration.
+    /// A relay URL in an address snapshot alone does not prove registration.
+    async fn ready_listener_address(&self) -> Result<ServerAddress> {
+        let mut addresses = self.endpoint.watch_addr();
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            loop {
+                if self.is_closed() {
+                    return Err(Error::Closed);
+                }
+                if !self.direct_addresses().is_empty() {
+                    break;
+                }
+                tokio::select! {
+                    _ = self.endpoint.online(), if !self.relay_policy.allowed.is_empty() => break,
+                    updated = addresses.updated() => { updated.map_err(|_| Error::Closed)?; }
+                    _ = self.endpoint.closed() => return Err(Error::Closed),
+                }
+            }
+            self.server_address()
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+
+    /// Peer codes can also carry independently approved, cold relay hints.
     async fn ready_peer_address(&self) -> Result<ServerAddress> {
         if self.relay_policy.allowed.is_empty() {
-            let mut addresses = self.endpoint.watch_addr();
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                loop {
-                    if self.is_closed() {
-                        return Err(Error::Closed);
-                    }
-                    if !self.direct_addresses().is_empty() {
-                        return Ok(());
-                    }
-                    addresses.updated().await.map_err(|_| Error::Closed)?;
-                }
-            })
-            .await
-            .map_err(|_| Error::Timeout)??;
+            self.ready_listener_address().await
+        } else {
+            self.server_address()
         }
-        // The independent receiver policy still decides which configured hints
-        // it permits. Current relay availability cannot erase a saved route.
-        self.server_address()
     }
     pub async fn connect(&self, invite: &ConnectInvite) -> Result<PqcConnection> {
         let now = SystemTime::now()
@@ -399,7 +469,7 @@ impl PqcEndpoint {
                 )
                 .map_err(|_| Error::Authentication)?;
             Ok(PqcConnection {
-                stream: library_link::forward::Wire::Direct(TlsStream::Client(stream)),
+                stream: library_link::forward::Wire::direct(TlsStream::Client(stream)),
                 outer,
                 _endpoint: self.endpoint.clone(),
                 _owner: owner,
@@ -498,7 +568,7 @@ impl PendingConnection {
                 connection_binding: binding,
             });
             Ok(PqcConnection {
-                stream: library_link::forward::Wire::Direct(TlsStream::Server(stream)),
+                stream: library_link::forward::Wire::direct(TlsStream::Server(stream)),
                 outer,
                 _endpoint: endpoint,
                 _owner: owner,
@@ -525,12 +595,25 @@ pub struct PqcConnection {
     failed: bool,
 }
 impl PqcConnection {
+    /// Service handlers must verify the bound session and live library grant
+    /// before admitting a LAN path. A forwarding hop cannot advertise a
+    /// different endpoint as the owner of its private datagram queue.
+    #[cfg(feature = "rtc-server")]
+    pub async fn serve_browser_path(&mut self, source: &str, offer: &str) -> Result<()> {
+        if source != self.remote_endpoint() || self.peer_device().is_none() || self.forwarded() {
+            return Err(Error::Authentication);
+        }
+        let hub = self._owner.rtc().clone();
+        let outer = self.outer.clone();
+        crate::rtc::server::serve(self, hub, outer, offer).await
+    }
+
     pub fn binding(&self) -> [u8; 32] {
         self.binding
     }
     /// This reports transport liveness only, never account authorization.
     pub fn is_closed(&self) -> bool {
-        self.failed || self.outer.close_reason().is_some()
+        self.failed || self.outer.close_reason().is_some() || !self.stream.authorized()
     }
     /// Retire an incomplete/cancelled framed exchange without waiting for TLS
     /// shutdown. Its unread bytes must never be reused for another request.
@@ -566,7 +649,7 @@ impl PqcConnection {
         self.send_frame(&protocol::encode(value)?).await
     }
     pub(crate) async fn send_frame(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.failed {
+        if self.failed || !self.stream.authorized() {
             return Err(Error::Closed);
         }
         if bytes.is_empty() || bytes.len() > protocol::MAX_FRAME_BYTES {
@@ -602,7 +685,7 @@ impl PqcConnection {
         result
     }
     pub(crate) async fn receive_frame(&mut self) -> Result<Vec<u8>> {
-        if self.failed {
+        if self.failed || !self.stream.authorized() {
             return Err(Error::Closed);
         }
         let result = tokio::time::timeout(FRAME_TIMEOUT, async {

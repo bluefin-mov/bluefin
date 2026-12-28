@@ -191,6 +191,7 @@ impl LibraryLinkHost {
         }
         state.neighbors.confirmed = peers.to_vec();
         state.neighbors.retain(peers);
+        state.prune_hints();
         drop(state);
         self.schedule_neighbor();
         Ok(())

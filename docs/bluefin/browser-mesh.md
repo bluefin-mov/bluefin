@@ -10,11 +10,29 @@ The page removes the fragment before loading the Wasm application or media
 scripts. A native client importing this link extracts the capsule locally
 without visiting the web origin.
 
-The browser implementation uses iroh 1.4.1 with its default discovery and
-relay choices disabled. It connects only through a relay selected by the
-application's separately supplied allowlist. Browser iroh is relay-only.
-The browser sandbox does not expose the UDP sockets used by native iroh
-for direct connections.
+The browser starts with an application-approved iroh relay for discovery
+and authenticated signaling. Browser code cannot open native UDP sockets.
+After a successful library GET, a server that supports local connections
+advertises that capability inside the pinned session. The client then tries
+a WebRTC data channel in the background, with no external STUN or TURN
+server. The browser may request permission to reach devices on the local
+network. Denial leaves the ordinary connection available.
+
+The server checks the active device session, connection binding and endpoint
+identity before offering up to eight private IPv4 addresses. It listens for
+ICE checks on temporary sockets. The data channel carries encrypted QUIC
+datagrams. The existing iroh connection validates the new path before
+selecting it. If the channel goes away, a surviving relay path can resume
+traffic. The server periodically rechecks the grant and drops the sockets
+when signaling ends. A browser starting cold still needs a reachable
+approved relay. A sleeping browser cannot serve as a permanent transit node.
+
+Native endpoints can start with usable IP addresses during a relay outage.
+Library requests can also traverse confirmed Bluefin neighbors. Each hop
+checks its own membership and the final library authenticates the original
+client. Changing the route does not grant access to another library, change
+the viewer, or enable Remote. Both screen protocols are excluded from the
+library transport. Remote requires its own personal passkey proofs.
 
 The inner connection shares the native device identity and TLS verifier
 source. It requires the pinned certificate, TLS 1.3, X25519MLKEM768,
@@ -198,9 +216,9 @@ Music Assistant/Home Assistant integration belong to the wider work.
 ## Primary sources and pinned mechanisms
 
 - [iroh browser documentation](https://docs.iroh.computer/languages/wasm-browser):
-  relay-only browser connectivity, default-feature requirements and E2E
+  standard browser relay connectivity, default-feature requirements and E2E
   encryption through relays.
-- iroh 1.4.1, `src/endpoint.rs`, read from the retained checksum-verified
+- iroh 1.7.0, `src/endpoint.rs`, read from the retained checksum-verified
   crate archive: explicit relay mode adds a relay transport after clearing
   defaults; browser builds omit native IP transports.
 - rustls 0.23.46, `src/client/client_conn.rs` and

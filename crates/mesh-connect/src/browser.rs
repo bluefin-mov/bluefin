@@ -1,5 +1,5 @@
 //! Browser iroh transport with the same strict pinned PQ inner TLS profile.
-//! The outer transport is relay-only. No certificate bypass, public discovery,
+//! An approved relay bootstraps a pinned connection that can upgrade to a LAN data channel. No certificate bypass, public discovery,
 //! default relay, or HTTP credential fallback is provided.
 #[path = "approval_return_runtime.rs"]
 pub mod approval_return;
@@ -58,6 +58,10 @@ fn handshake_error(error: std::io::Error) -> Error {
         Error::Network
     }
 }
+fn direct_selected(outer: &iroh::endpoint::Connection) -> bool {
+    outer.paths().iter().any(|p| p.is_selected() && !p.is_relay())
+}
+
 fn quic_transport() -> iroh::endpoint::QuicTransportConfig {
     iroh::endpoint::QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(1u32.into())
@@ -303,13 +307,21 @@ impl PqcEndpoint {
         self.connect_server(&invite.server_address()).await
     }
 
+    fn destination(&self, address: &ServerAddress) -> Result<EndpointAddr> {
+        let mut peer = self.relay_policy.peer(address)?;
+        if self.lease.rtc().active(peer.id) {
+            peer.addrs
+                .insert(iroh::TransportAddr::Custom(crate::rtc::address(peer.id)));
+        }
+        Ok(peer)
+    }
+
     pub async fn connect_server(&self, address: &ServerAddress) -> Result<PqcConnection> {
         if self.is_closed() {
             return Err(Error::Closed);
         }
-        let peer = self.relay_policy.peer(address)?;
-        let id =
-            EndpointId::from_bytes(&address.endpoint_id).map_err(|_| Error::InvalidIdentity)?;
+        let peer = self.destination(address)?;
+        let id = peer.id;
         let mut config = (*tls::client(
             &self.identity,
             address.server_certificate_sha256,
@@ -346,7 +358,7 @@ impl PqcEndpoint {
                 )
                 .map_err(|_| Error::Authentication)?;
             Ok(PqcConnection {
-                stream: library_link::forward::Wire::Direct(TlsStream::Client(stream)),
+                stream: library_link::forward::Wire::direct(TlsStream::Client(stream)),
                 outer,
                 _endpoint: self.endpoint.clone(),
                 _owner: owner,
@@ -358,6 +370,12 @@ impl PqcEndpoint {
         timeout(HANDSHAKE_TIMEOUT, future)
             .await
             .map_err(|_| Error::Timeout)?
+    }
+
+    /// Bootstrap over a pinned, authenticated link, never through a blind
+    /// forwarding peer. Failure leaves ordinary iroh routes untouched.
+    pub async fn run_browser_path(&self, server: &ServerAddress, session: &str) -> Result<()> {
+        crate::rtc::web::run(self, self.lease.rtc().clone(), server, session).await
     }
 
     /// Wake relay registration and path recovery after a browser online,
@@ -457,7 +475,7 @@ impl PendingConnection {
                 connection_binding: binding,
             });
             Ok(PqcConnection {
-                stream: library_link::forward::Wire::Direct(TlsStream::Server(stream)),
+                stream: library_link::forward::Wire::direct(TlsStream::Server(stream)),
                 outer,
                 _endpoint: endpoint,
                 _owner: owner,
@@ -492,6 +510,10 @@ pub struct PqcConnection {
     failed: bool,
 }
 impl PqcConnection {
+    pub(crate) fn path_handles(&self) -> (Endpoint, iroh::endpoint::Connection) {
+        (self._endpoint.clone(), self.outer.clone())
+    }
+
     pub fn remote_endpoint(&self) -> String {
         self.outer.remote_id().to_string()
     }
@@ -500,7 +522,7 @@ impl PqcConnection {
         self.peer_device.as_ref()
     }
     pub fn is_closed(&self) -> bool {
-        self.failed || self.outer.close_reason().is_some()
+        self.failed || self.outer.close_reason().is_some() || !self.stream.authorized()
     }
     pub fn binding(&self) -> [u8; 32] {
         self.binding
@@ -517,7 +539,7 @@ impl PqcConnection {
         self.send_frame(&protocol::encode(value)?).await
     }
     pub(crate) async fn send_frame(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.failed {
+        if self.failed || !self.stream.authorized() {
             return Err(Error::Closed);
         }
         if bytes.is_empty() || bytes.len() > protocol::MAX_FRAME_BYTES {
@@ -553,7 +575,7 @@ impl PqcConnection {
         result
     }
     pub(crate) async fn receive_frame(&mut self) -> Result<Vec<u8>> {
-        if self.failed {
+        if self.failed || !self.stream.authorized() {
             return Err(Error::Closed);
         }
         let result = timeout(FRAME_TIMEOUT, async {

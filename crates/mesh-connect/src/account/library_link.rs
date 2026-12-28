@@ -22,6 +22,7 @@ fn hosts() -> &'static Mutex<BTreeMap<[u8; 32], Host>> {
 }
 pub(super) fn network_for(
     target: &ServerAddress,
+    enrollment: Option<[u8; 32]>,
 ) -> Option<crate::native::library_link::LibraryNetwork> {
     if target.service != "bluefin/connect/1" {
         return None;
@@ -30,7 +31,7 @@ pub(super) fn network_for(
     let mut networks = hosts
         .values()
         .map(|entry| entry.host.network())
-        .filter(|n| n.knows(target));
+        .filter(|n| n.knows(target) || enrollment.is_some_and(|key| n.offered_to(target, key)));
     let first = networks.next()?;
     // Never mix independent signed-in profiles on a shared process.
     networks.next().is_none().then_some(first)

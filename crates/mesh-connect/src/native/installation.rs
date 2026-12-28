@@ -68,6 +68,8 @@ struct State {
 }
 
 pub(super) struct Installation {
+    #[cfg(any(all(feature = "browser", target_arch = "wasm32"), all(feature = "rtc-server", not(target_arch = "wasm32"))))]
+    rtc: crate::rtc::Hub,
     endpoint: Endpoint,
     policy: RelayPolicy,
     relay_only: bool,
@@ -97,6 +99,13 @@ pub(super) struct ChannelOwner {
     connection: Connection,
 }
 
+#[cfg(all(feature = "rtc-server", not(target_arch = "wasm32")))]
+impl ChannelOwner {
+    pub(crate) fn rtc(&self) -> &crate::rtc::Hub {
+        &self.lease.installation.rtc
+    }
+}
+
 impl Drop for ChannelOwner {
     fn drop(&mut self) {
         if let Ok(mut state) = self.lease.state.lock() {
@@ -107,6 +116,11 @@ impl Drop for ChannelOwner {
 }
 
 impl Lease {
+    #[cfg(all(feature = "browser", target_arch = "wasm32"))]
+    pub(crate) fn rtc(&self) -> &crate::rtc::Hub {
+        &self.installation.rtc
+    }
+
     pub(super) fn endpoint(&self) -> Endpoint {
         self.installation.endpoint.clone()
     }
@@ -329,8 +343,14 @@ pub(super) async fn acquire(
         if bind.is_some() || !relay_only {
             return Err(Error::TransportConflict);
         }
+        #[cfg(any(all(feature = "browser", target_arch = "wasm32"), all(feature = "rtc-server", not(target_arch = "wasm32"))))]
+        let rtc = crate::rtc::Hub::new();
+        #[cfg(any(all(feature = "browser", target_arch = "wasm32"), all(feature = "rtc-server", not(target_arch = "wasm32"))))]
+        let builder = builder.add_custom_transport(Arc::new(rtc.clone()));
         let endpoint = builder.bind().await.map_err(|_| Error::Network)?;
         let installation = Arc::new(Installation {
+            #[cfg(any(all(feature = "browser", target_arch = "wasm32"), all(feature = "rtc-server", not(target_arch = "wasm32"))))]
+            rtc,
             endpoint: endpoint.clone(),
             policy: policy.clone(),
             relay_only,

@@ -267,7 +267,7 @@ impl Journal {
             return Err(invalid());
         }
         let (server, origin) = if self.device_enrollment {
-            let server = self.enrollment_invite()?.server_address();
+            let mut server = self.enrollment_invite()?.server_address();
             let returned = mesh_connection::address(&completion["server"])?;
             if mesh_connection::server_identity(&server)
                 != mesh_connection::server_identity(&returned)
@@ -283,6 +283,12 @@ impl Journal {
                 || parsed.origin().ascii_serialization() != origin
             {
                 return Err(invalid());
+            }
+            // The pinned peer may have learned its UDP routes after issuing
+            // the code. Keep the invitation's relay policy and any working
+            // hints when a receipt contains no direct address.
+            if !returned.direct_addresses.is_empty() {
+                server.direct_addresses = returned.direct_addresses;
             }
             (json!(server), json!(origin))
         } else {
