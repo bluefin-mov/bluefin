@@ -300,6 +300,19 @@ class GpuiWebPolicyTest {
         }
     }
 
+    @Test fun publicReadsAndMediaRejectProviderCredentialsButAllowByteRanges() {
+        val enabled = GpuiWebPolicy("https://public.bluefin.org")
+        val read = enabled.origin + "/Bluefin/Public/v1/read"
+        val media = "https://archive.org/download/book/1.mp3"
+        val playback = setOf("Range", "If-Range", "Accept", "User-Agent")
+        assertEquals(GpuiRoute.NETWORK, enabled.route(media, "GET", false, playback, "audio"))
+        for (header in listOf("Api-Key", "TOKEN", "Proxy-Authorization", "X-Emby-Authorization",
+            "Provider-Api-KEY", "X-Session-Token", "Upstream-Authorization", "X-Forwarded-Cookie")) {
+            assertEquals(header, GpuiRoute.DENY, enabled.route(read, "POST", false, setOf(header)))
+            assertEquals(header, GpuiRoute.DENY, enabled.route(media, "GET", false, playback + header, "audio"))
+        }
+    }
+
     @Test fun onlyReviewedMediaAndExplicitPublisherHandoffsLeaveTheApp() {
         for (url in listOf("https://video.blender.org/object-storage/web_videos/movie.mp4",
             "https://stream.radioparadise.com/aac-320", "https://streams.prd.commavservices.eu/live/ebs/index.m3u8",
