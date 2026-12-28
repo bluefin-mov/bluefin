@@ -204,19 +204,17 @@ Connect routes the session to the saved peer. Both ends need the same
 passkey-derived proof before sending any screen data. A library grant,
 a device link alone or an invitation to a room cannot authorize viewing.
 Screen sharing defaults to view only. For keyboard and mouse control,
-use the [bundled Bluefin app](desktop/APP.md) on the sharing computer.
-The [browser extension](desktop/host/README.md) is an alternative. Check **Allow keyboard and mouse**, choose the entire display
+use the [Rust host and browser bridge](desktop/host/README.md) on the sharing computer. Check **Allow keyboard and mouse**, choose the entire display
 and approve the local prompt. The viewer can then choose **Take control**.
 Press Escape to release control. Stop sharing to end access. Control grants
 access to applications and files across the whole desktop. Stay present.
 
-**Host this desktop** in the installed app keeps one approved display available
-to linked devices using the same personal passkey. Choose one hour (default)
-or eight hours before selecting a display. Keep
+**Host this desktop** keeps one approved display available to linked devices
+using the same personal passkey. Keep
 Bluefin unlocked and visible. Each new viewer must authenticate. The viewer
 can choose **Take control** after its first desktop picture. Disconnecting
 releases held input and ends transmission. The host stays ready until you
-choose **Stop hosting**, lock Bluefin, or the session expires. Stay present.
+choose **Stop hosting**, lock or quit Bluefin, or revoke permission. Stay present.
 This mode keeps the local capture and helper open between calls. Audio is off.
 
 This preview requires two compatible screen protocol v4 clients. Video,

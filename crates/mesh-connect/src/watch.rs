@@ -449,6 +449,37 @@ impl MediaBudget {
     }
 }
 
+// Send a single framed record to TLS. Inline input and acknowledgements,
+// scatter/gather larger payloads without another video-sized allocation.
+// The caller checks the grant and budget before any bytes reach the wire.
+async fn write_screen_frame(
+    tx: &mut (impl tokio::io::AsyncWrite + Unpin),
+    frame: &[u8],
+) -> std::io::Result<()> {
+    use std::io::{ErrorKind, IoSlice};
+
+    let len = u32::try_from(frame.len()).map_err(|_| ErrorKind::InvalidInput)?;
+    let header = len.to_be_bytes();
+    if frame.len() <= 6 {
+        let mut control = [0; 10];
+        control[..4].copy_from_slice(&header);
+        let packet = &mut control[..4 + frame.len()];
+        packet[4..].copy_from_slice(frame);
+        tx.write_all(packet).await?;
+    } else {
+        let mut slices = [IoSlice::new(&header), IoSlice::new(frame)];
+        let mut remaining = &mut slices[..];
+        while !remaining.is_empty() {
+            let written = tx.write_vectored(remaining).await?;
+            if written == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+            IoSlice::advance_slices(&mut remaining, written);
+        }
+    }
+    tx.flush().await
+}
+
 impl ProtectedScreen {
     /// The viewer selects the request, the host may only echo its type.
     /// Discovery consumes the channel and cannot return a streaming handle.
@@ -538,11 +569,8 @@ impl ProtectedScreen {
                     bytes.push(0);
                 }
                 if !budget.admit(local, bytes.len()) || !accept(local, &bytes) { break; }
-                if !matches!(timeout(Duration::from_secs(3), async {
-                    tx.write_u32(bytes.len() as u32).await?;
-                    tx.write_all(&bytes).await?;
-                    tx.flush().await
-                }).await, Ok(Ok(()))) {
+                let sent = timeout(Duration::from_secs(3), write_screen_frame(&mut tx, &bytes)).await;
+                if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -891,6 +919,39 @@ impl<P> Channel<P> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn screen_frame_preserves_boundaries_across_short_writes() {
+        // Three bytes forces a partial header and a split payload.
+        let (mut tx, mut rx) = tokio::io::duplex(3);
+        let frames = [vec![0], vec![6, 2], vec![4; 6], vec![9; 7], vec![2; 4097]];
+        let writer = async {
+            for frame in &frames {
+                write_screen_frame(&mut tx, frame).await.unwrap();
+            }
+            tx.shutdown().await.unwrap();
+        };
+        let reader = async {
+            for expected in &frames {
+                let len = rx.read_u32().await.unwrap() as usize;
+                assert_eq!(len, expected.len());
+                let mut frame = vec![0; len];
+                rx.read_exact(&mut frame).await.unwrap();
+                assert_eq!(&frame, expected);
+            }
+            assert_eq!(rx.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::join!(writer, reader);
+    }
+
+    #[tokio::test]
+    async fn screen_frame_fails_closed_on_write_zero() {
+        for frame in [&[0][..], &[2; 7][..]] {
+            let mut full = std::io::Cursor::new(&mut [][..]);
+            let error = write_screen_frame(&mut full, frame).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+        }
+    }
 
     async fn loopback<P>(host: &Meeting<P>, purpose: P) -> Meeting<P> {
         Meeting {

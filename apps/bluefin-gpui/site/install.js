@@ -96,6 +96,8 @@ function showGuide(webFirst = false) {
   if (guide.open) return
   const steps = document.querySelector('#install-steps')
   const card = document.querySelector('#desktop-card')
+  const host = document.querySelector('#remote-host-downloads')
+  if (host) host.hidden = location.origin !== 'https://bluefin.mov'
   if (webFirst === true) card.before(steps)
   else card.after(steps)
   const platform = navigator.userAgentData?.platform || navigator.platform || ''

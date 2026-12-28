@@ -152,6 +152,21 @@
       <a class="download" id="desktop-file" download="Bluefin-Desktop.zip" href="/assets/BUILD_ID/desktop.bin">Download desktop player</a>
       <p id="launch-help">Extract the ZIP and run the launcher for your computer.</p>
       <p class="fine">Portable preview. Uses your default browser and a separate local profile. Keep the launcher open. Windows and macOS may block unsigned apps. If blocked, use the web app.</p>
+      <details id="remote-host-downloads" hidden>
+        <summary>Host this desktop with Bluefin Remote</summary>
+        <p>On the computer you want to control, open bluefin.mov in Chrome or Chromium. Download the Rust helper for that computer and follow README.txt to register the browser extension.</p>
+        <p class="fine">Preview for a single display. Linux requires X11. These downloads lack a verified publisher. Keep OS protections enabled.</p>
+        <footer>
+          <a download href="/remote-host/1/Bluefin-Remote-macos.zip">Mac</a>
+          <a download href="/remote-host/1/Bluefin-Remote-windows-x64.zip">Windows x64</a>
+          <a download href="/remote-host/1/Bluefin-Remote-windows-arm64.zip">Windows ARM64</a>
+          <a download href="/remote-host/1/Bluefin-Remote-linux-x64.zip">Linux x64</a>
+          <a download href="/remote-host/1/Bluefin-Remote-linux-arm64.zip">Linux ARM64</a>
+          <a download href="/remote-host/1/Bluefin-Remote-source.zip">Host source</a>
+          <a download href="/remote-host/1/SHA256SUMS.txt">SHA-256 checksums</a>
+        </footer>
+        <p>In Remote, select Host this desktop and approve the display and input. Your linked devices can reconnect with your personal passkey until you stop hosting, lock or quit Bluefin.</p>
+      </details>
       <details><summary>Source and server options</summary>
         <p>The optional self-hosted library server is a separate source build.</p>
         <footer><a href="https://github.com/bluefin-mov/bluefin/tree/work/bluefin-gpui-20261216/apps/bluefin-runtime" target="_blank" rel="noreferrer noopener">Build with server</a><a id="player-source" href="/assets/BUILD_ID/source.tar.gz" download>Player source</a></footer>

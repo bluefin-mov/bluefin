@@ -112,13 +112,17 @@ pub fn listen(cx: &mut gpui::Context<super::Bluefin>) {
         return;
     }
     let (send, mut commands) = futures_channel::mpsc::channel::<PendingAction>(2);
-    cx.spawn(async move |this, cx| {
+    // Use the browser microtask queue for input. GPUI's web dispatcher
+    // defers every wake to a timer, which busy tabs can coalesce.
+    let this = cx.weak_entity();
+    let mut app_context = cx.to_async();
+    wasm_bindgen_futures::spawn_local(async move {
         while let Some(action) = commands.next().await {
             // Recheck the weak route at dispatch. A queued command owns neither
             // the session nor a reference that can keep a forgotten peer alive.
             let Some(route) = action.route.upgrade() else { continue };
             if !route.current() || !can_apply() { continue; }
-            let applied = this.update(cx, |app, cx| {
+            let applied = this.update(&mut app_context, |app, cx| {
                 if app.searching || app.editing_menu || app.games.active()
                     || matches!(app.shelf, Shelf::Sources | Shelf::Settings)
                 {
@@ -152,7 +156,7 @@ pub fn listen(cx: &mut gpui::Context<super::Bluefin>) {
                 let _ = action.reply.call2(&JsValue::NULL, &event.into(), &(action.command as u8).into());
             }
         }
-    }).detach();
+    });
     wasm_bindgen_futures::spawn_local(async move {
         let _ = bluefin_universal::web_client::device_links_restore().await;
         RemoteTarget::listen(accepting, prove, platform, identified, |incoming| {

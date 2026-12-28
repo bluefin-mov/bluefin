@@ -9,9 +9,11 @@ information. A library invitation cannot authorize a Remote session.
 
 ## Optional browser extension setup
 
-The Bluefin desktop app includes its own controls. Skip these setup steps
-when using that app. The following instructions cover the alternative
-browser extension only.
+In Bluefin's install menu, expand **Host this desktop with Bluefin Remote**
+for the ready-to-use Rust packages. Follow the included README.txt. These
+packages run with Chrome or Chromium and do not require Electron.
+
+The steps below are for building the extension and helper from source.
 
 Use the official Bluefin desktop download's Remote folder or the matching
 source tree in apps/bluefin-gpui/desktop/host. Keep it in a private directory

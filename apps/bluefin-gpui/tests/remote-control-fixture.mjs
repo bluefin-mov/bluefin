@@ -85,7 +85,6 @@ export async function runNativeControl(api) {
   await Promise.all([clean(viewer),clean(sender)])
   assert.equal(await button(viewer,'Take control').count(),0)
   passed('native confirmation defaults to Cancel and denies control while releasing capture')
-  if (!appControl) return
 
   stage('start a visible desktop hosting window')
   await Promise.all([reopen(viewer),reopen(sender)])

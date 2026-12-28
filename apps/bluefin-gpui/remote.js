@@ -160,9 +160,24 @@ function wholeMonitor(screen) {
  */
 /** @type {HostSession | undefined} */
 let hostSession
+// Probe the installed bridge once. Its response only makes the action
+// visible. The OS picker and native helper authorize the actual display.
+/** @type {DesktopRuntime | undefined} */
+let probedRuntime
+let bridgeAvailable = false
 export function hostAvailable() {
-  const app = /** @type {typeof globalThis & {bluefinDesktop?:DesktopRuntime}} */ (globalThis).bluefinDesktop
-  return !!app && !!desktopRuntime() && canShareScreen() && personalRemoteAvailable()
+  const runtime = desktopRuntime()
+  if (!runtime?.sendMessage || !canShareScreen() || !personalRemoteAvailable()) return false
+  if (runtime !== probedRuntime) {
+    probedRuntime = runtime
+    bridgeAvailable = false
+    runtime.sendMessage(hostExtension, inputLabel).then(value => {
+      if (runtime !== probedRuntime || value !== true) return
+      bridgeAvailable = true
+      window.dispatchEvent(new Event('resize'))
+    }).catch(() => {})
+  }
+  return bridgeAvailable
 }
 /** @param {(key:string)=>boolean} includes */
 export function stopHost(includes) {
@@ -178,11 +193,7 @@ export function beginHost(includes) {
     element('style', styles, prompt)
     const panel = element('section', '', prompt)
     element('strong', 'Host this desktop', panel)
-    const text = element('p', 'Your linked devices with this personal passkey can reconnect and control apps on the selected display without asking again. Stay present. Audio stays off.', panel)
-    const label = element('label', '', panel)
-    const extended = element('input', '', label)
-    extended.type = 'checkbox'
-    label.append(' Allow 8 hours instead of 1 hour')
+    const text = element('p', 'Your linked devices with this personal passkey can reconnect and control apps on the selected display without asking again. Hosting continues until you stop it, lock or quit Bluefin. Audio stays off.', panel)
     const cancel = element('button', 'Cancel', panel)
     const start = element('button', 'Choose display and allow control', panel)
     start.className = 'primary'
@@ -193,14 +204,13 @@ export function beginHost(includes) {
     const revoke = element('button', 'Stop hosting', banner)
     revoke.style.cssText = 'margin-left:12px;font:inherit;padding:6px 10px;border-radius:8px'
     let closed = false, armed = false, borrowed = false, receiving = false
-    let until = Date.now() + 120000, limit = performance.now() + 120000
     /** @type {MediaStream | undefined} */
     let stream
     /** @type {DesktopPort | undefined} */
     let port
     /** @type {(() => void) | undefined} */
     let endCall
-    const live = () => !closed && personalRemoteAvailable() && Date.now() < until && performance.now() < limit
+    const live = () => !closed && personalRemoteAvailable()
     const pulse = window.setInterval(() => {
       if (!live()) return stop()
       if (!armed) return
@@ -209,11 +219,9 @@ export function beginHost(includes) {
       if (!receiving) {
         try { port.postMessage([0]) } catch { return stop() }
       }
-      notice()
     }, 1000)
     function notice() {
-      const minutes = Math.max(0, Math.ceil(Math.min(until - Date.now(), limit - performance.now()) / 60000))
-      info.textContent = (borrowed ? 'Desktop connected' : 'Desktop ready') + ' · ' + minutes + ' min left'
+      info.textContent = borrowed ? 'Desktop connected' : 'Desktop ready'
     }
     function stop() {
       if (closed) return
@@ -274,11 +282,8 @@ export function beginHost(includes) {
     start.onclick = async event => {
       if (!event.isTrusted || start.disabled || document.hidden || !live()) return
       start.disabled = true
-      // Snapshot the local choice before the first asynchronous OS prompt.
-      const duration = (extended.checked ? 8 : 1) * 3600000
-      extended.disabled = true
       try {
-        const selected = await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:60,max:60}},audio:false})
+        const selected = await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:120}},audio:false})
         if (!live()) { selected.getTracks().forEach(t => t.stop()); return stop() }
         stream = selected
         const display = selected.getVideoTracks()[0]
@@ -289,8 +294,6 @@ export function beginHost(includes) {
         port.onDisconnect.addListener(failed)
         port.onMessage.addListener(value => {
           if (value !== 'approved' || armed || !live() || !wholeMonitor(display)) return stop()
-          until = Date.now() + duration
-          limit = performance.now() + duration
           armed = true
           prompt.close()
           prompt.remove()
@@ -711,7 +714,7 @@ export function openRemote(start, hosted, review, mode, key) {
       })
       port.onMessage.addListener(value => {
         if (value !== 'approved' || approved || done || !wholeMonitor(screen) ||
-            !personalRemoteAvailable() || Date.now() >= expires) return controlEnded()
+            !personalRemoteAvailable() || (expires && Date.now() >= expires)) return controlEnded()
         approved = true
         // Keep the locally approved helper alive only during negotiation.
         // Once connected only the viewer can supply the input heartbeat.
@@ -730,13 +733,17 @@ export function openRemote(start, hosted, review, mode, key) {
   let backlog = 0
   // Count encoded chunks until the peer decodes them. A congested browser
   // drops raw frames before encoding rather than buffering old desktop video.
-  // Reserve only enough outstanding frames to keep a 60 Hz path busy.
-  // A slower decoder cannot keep expanding the window as its queue grows.
+  // Estimate the pipeline from the shortest observed round trip and the
+  // rate the receiver is actually consuming. Counting only the capture rate
+  // here lets eight stale frames pile up on slow relay paths.
   /** @type {number[]} */
   const sent = []
-  let minReceipt = Infinity, flightAudio = 0, flightPreview = 0
+  let minReceipt = Infinity, lastReceipt = 0, interval = 0, captureHz = 60
+  let flightAudio = 0, flightPreview = 0
   function windowSize() {
-    return Number.isFinite(minReceipt) ? Math.min(8, Math.max(2, Math.ceil(minReceipt * .06) + 1)) : 3
+    if (!Number.isFinite(minReceipt)) return 3
+    const period = Math.max(1000 / captureHz, interval)
+    return Math.min(8, Math.max(2, Math.ceil(minReceipt / period) + 1))
   }
   let pendingWrites = 0
   let controlOffered = false
@@ -960,6 +967,9 @@ export function openRemote(start, hosted, review, mode, key) {
       const close = retirePreview
       retirePreview = () => { release(); close?.() }
     } else dispose.push(release)
+    const hz = screen.getSettings().frameRate
+    const framerate = hz && Number.isFinite(hz) && hz > 0 ? hz : 60
+    if (!surface) captureHz = framerate
     let width = 0, height = 0, refresh = 0
     while (live && !done) {
       const {value:frame} = await input.read()
@@ -976,7 +986,7 @@ export function openRemote(start, hosted, review, mode, key) {
           height = frame.displayHeight
           if (width > 4096 || height > 4096 || width * height > 4096 * 2304) return fail()
           encoder.configure({codec:'vp8', width, height, latencyMode:'realtime',
-            framerate:60, bitrate:Math.min(12000000, Math.max(250000, width * height * 4))})
+            framerate, bitrate:Math.min(12000000, Math.max(250000, width * height * 4))})
           refresh = 0
         }
         encoder.encode(frame, {keyFrame:refresh++ % 120 === 0})
@@ -1093,7 +1103,7 @@ export function openRemote(start, hosted, review, mode, key) {
     dialog.classList.add('wide')
     function firstPicture() {
       if (done) return
-      if (document.hidden || !personalRemoteAvailable() || Date.now() >= expires) return unavailable()
+      if (document.hidden || !personalRemoteAvailable() || (expires && Date.now() >= expires)) return unavailable()
       clearTimeout(timer)
       expires = 0
       picture = true
@@ -1161,13 +1171,21 @@ export function openRemote(start, hosted, review, mode, key) {
       const code = frame[1]
       if (video || document.hidden || frame.length !== 2 || !code || code > appButtons.length) return false
       status.textContent = (frame[0] === 7 ? 'Sent to Bluefin • ' : 'Unavailable right now • ') + appButtons[code - 1]
-      deadline(120000, 'Bluefin controls expired.')
       return true
     }
     if (sending && frame[0] === 5) {
       if (frame[1] === 2 && sent.length) {
         const time = sent.shift()
-        if (time !== undefined) minReceipt = Math.min(minReceipt, performance.now() - time)
+        const now = performance.now()
+        if (time !== undefined) {
+          minReceipt = Math.min(minReceipt, now - time)
+          // Exclude idle screens. A pause between changes is not congestion.
+          if (lastReceipt && (sent.length || time < lastReceipt)) {
+            const gap = now - lastReceipt
+            interval = interval ? (interval * 7 + gap) / 8 : gap
+          }
+          lastReceipt = now
+        }
         return true
       }
       if (frame[1] === 9 && flightPreview > 0) { flightPreview--; return true }
@@ -1205,14 +1223,14 @@ export function openRemote(start, hosted, review, mode, key) {
   }
   /** @param {boolean} audio @param {boolean} control */
   async function share(audio, control) {
-    if (Date.now() >= expires) return finish('Screen selection expired.')
+    if (expires && Date.now() >= expires) return finish('Screen selection expired.')
     stopPreview()
     dialog.classList.remove('app-host')
     reset('Choose a screen or window in your browser. Close this panel to cancel.')
     try {
       /** @type {DisplayMediaStreamOptions & {selfBrowserSurface: 'exclude'}} */
       const options = {
-        video: {frameRate: {ideal: 60, max: 60}}, audio, selfBrowserSurface: 'exclude',
+        video: {frameRate: {ideal: 120}}, audio, selfBrowserSurface: 'exclude',
       }
       const stream = await navigator.mediaDevices.getDisplayMedia(options)
       if (expires && Date.now() >= expires) finish('Screen selection expired.')
@@ -1266,18 +1284,18 @@ export function openRemote(start, hosted, review, mode, key) {
     if ((type === 'applied' || type === 'declined') && sending && linked && canApplyRemoteCommand()) {
       if (!Number.isInteger(data) || data < 1 || data > appButtons.length) return null
       status.textContent = (type === 'applied' ? 'Bluefin Remote • ' : 'Unavailable right now • ') + appButtons[data - 1]
-      deadline(120000, 'Bluefin controls expired.')
       enqueue(Uint8Array.of(type === 'applied' ? 7 : 8, data))
       return
     }
     if (type === 'ready') {
       if (viewing && document.hidden) return dismiss()
+      clearTimeout(timer)
+      expires = 0
       linked = true
       label = deviceName(key)
       title.textContent = (sending ? 'Share with ' : 'View ') + label
       wake = notify
       permit = allow
-      deadline(120000, 'Bluefin controls expired.')
       reset('Personal passkey verified • Bluefin controls available')
       if (viewing) {
         const buttons = element('div', '', body)
@@ -1308,7 +1326,7 @@ export function openRemote(start, hosted, review, mode, key) {
         control.disabled = true
         const guide = element('details', '', body)
         element('summary', 'How to enable keyboard and mouse', guide)
-        element('p', 'Use the Bluefin desktop app on the sharing computer with a supported single display. You must approve control on that computer.', guide)
+        element('p', 'Use the Bluefin Rust host and browser bridge on the sharing computer. Choose one supported display and approve control locally.', guide)
         const download = document.querySelector('#desktop-file')
         if (download instanceof HTMLAnchorElement && /^\/assets\/[a-f0-9]{24}\/desktop\.bin$/.test(download.pathname) && download.origin === 'https://bluefin.mov') {
           const link = element('a', 'Download Bluefin with Remote host source', guide)

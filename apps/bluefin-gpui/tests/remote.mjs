@@ -142,9 +142,12 @@ try {
     const unlocked = canReceiveRequest()
     openPanel(false, '', null, 'share')
     readyLink()
+    const now = Date.now
+    Date.now = () => now() + 172800000
     const ready = canApplyRemoteCommand()
     eventLink('declined', 5)
     const reply = [...eventLink('poll', '')]
+    Date.now = now
     const old = eventLink
     eventLink('ended', '')
     const retired = !canApplyRemoteCommand() && canReceiveRequest()
@@ -375,11 +378,11 @@ try {
       if (prepare) {
         await page.evaluate(async () => {
           const {beginHost, hostAvailable} = await import('/remote.js')
-          if (hostAvailable()) throw Error('Ordinary extension exposed hosting')
-          window.bluefinDesktop = window.chrome.runtime
+          if (hostAvailable()) throw Error('Unverified bridge exposed hosting')
+          await new Promise(resolve => setTimeout(resolve, 0))
+          if (!hostAvailable() || launched) throw Error('Bridge discovery failed')
           window.closedHost = beginHost(() => false)
         })
-        if (prepare === 'extended') await page.getByLabel('Allow 8 hours instead of 1 hour').check()
         await click(page, 'Choose display and allow control')
         return page
       }
@@ -419,29 +422,28 @@ try {
     }), ['Mac','Linked device',1,'Linked device','Mac'])
     await names.close()
 
-    for (const reason of ['expired','extended','lock','unapproved']) {
-      const prepared = await host('monitor',reason === 'extended' ? 'extended' : true)
+    for (const reason of ['long','lock','unapproved']) {
+      const prepared = await host('monitor',true)
       if (reason !== 'unapproved') {
         await prepared.evaluate(() => approve())
         await prepared.locator('#bf-hosting').waitFor()
       }
-      if (reason === 'extended') {
+      if (reason === 'long') {
         await prepared.evaluate(() => {
-          const future = Date.now() + 3600001
+          const future = Date.now() + 2 * 86400000
           Date.now = () => future
+          const later = performance.now() + 2 * 86400000
+          Object.defineProperty(performance, 'now', {value:() => later})
         })
-        await prepared.getByText(/Desktop ready .* 420 min left/).waitFor()
+        await prepared.waitForFunction(() => framesSent.some(f => f[0] === 0))
         assert(await prepared.evaluate(() => surface.active))
-      }
-      await prepared.evaluate(reason => {
-        if (reason === 'expired' || reason === 'extended') {
-          const future = Date.now() + (reason === 'extended' ? 7 : 1) * 3600000 + 1
-          Date.now = () => future
-        } else {
+        await click(prepared, 'Stop hosting')
+      } else {
+        await prepared.evaluate(reason => {
           window.dispatchEvent(new Event('bluefin-lock'))
           if (reason === 'unapproved') approve()
-        }
-      }, reason)
+        }, reason)
+      }
       await prepared.waitForFunction(() => !surface.active)
       assert.deepEqual(await prepared.evaluate(async () => {
         await closedHost

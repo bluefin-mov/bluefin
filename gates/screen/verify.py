@@ -246,7 +246,9 @@ def production(inputs):
                      "value !== 'approved' || armed || !live() || !wholeMonitor(display)",
                      "if (!live() || !armed || borrowed", "!validKey(key) || !includes(key)",
                      "endCall === end && includes(key)", "helper.postMessage([1])",
-                     "if (loan && !loan.valid()) return false", "Date.now() < until && performance.now() < limit",
+                     "if (loan && !loan.valid()) return false", "const live = () => !closed && personalRemoteAvailable()",
+                     "display.onended = display.onmute = stop", "port.onDisconnect.addListener(failed)",
+                     "revoke.onclick = stop", "for (const name of stops) window.addEventListener(name, stop)",
                      "if (!sending || !hostSession || !authorized(Uint8Array.of(0))) return false"):
         require(fragment in media, f"Missing local display lifetime check {fragment}")
     control_boundary(inputs, media, ui)
