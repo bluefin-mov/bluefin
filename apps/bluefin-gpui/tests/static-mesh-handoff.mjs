@@ -6,6 +6,8 @@
 // node tests/static-mesh-handoff.mjs <static-site build directory>
 // BLUEFIN_TEST_LIBRARY_PLAYBACK=1 tests the real Home Play action after
 // reconnect. A successful range read alone doesn't exercise PlaybackInfo.
+// BLUEFIN_TEST_LAN=1 requires a private IPv4 interface. Verify the direct
+// channel carries a full range, then drop it and reuse the same media grant.
 // Add BLUEFIN_TEST_ROOM_END=1 to exercise decoder retirement and Replay in the Den.
 // BLUEFIN_LIVE_RELEASE=1 runs the same synthetic test on the verified public
 // release. Only the built-in fixture and freshly generated identities are used.
@@ -33,6 +35,7 @@ reader.prepareZXingModule({ overrides: {
 } })
 
 const env = process.env
+const requireLan = env.BLUEFIN_TEST_LAN === '1'
 const roomEnd = env.BLUEFIN_TEST_ROOM_END === '1'
 const automaticStorage = env.BLUEFIN_TEST_AUTOMATIC_STORAGE === '1'
 const bridge = automaticStorage || env.BLUEFIN_TEST_AUTO_NETWORK === '1'
@@ -258,6 +261,18 @@ async function receive(name, code, count, issuer) {
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: 'dark'
   })
+  if (requireLan) await context.addInitScript(() => {
+    const create = RTCPeerConnection.prototype.createDataChannel
+    window.lanBytes = 0
+    RTCPeerConnection.prototype.createDataChannel = function (...args) {
+      const channel = create.apply(this, args)
+      if (channel.label === 'bluefin-iroh-v1') {
+        channel.addEventListener('open', () => { window.lanChannel = channel })
+        channel.addEventListener('message', event => { window.lanBytes += event.data.byteLength })
+      }
+      return channel
+    }
+  })
   await context.route('**/*', route => {
     const req = route.request(), url = new URL(req.url())
     if (url.protocol === 'https:' && url.pathname === '/ping' && allowed.includes(url.origin + './')) return route.continue()
@@ -424,11 +439,11 @@ async function issue(page, name) {
   return code
 }
 
-async function verifyMedia(page, name, play = false) {
+async function verifyMedia(page, name, play = false, lan = false) {
   stage = name + ' account, catalog and media'
   // Keep handles and descriptors inside the page. Drive the real worker's
   // WindowClient-bound media grant with the same range as mesh_restore_process.
-  const result = await page.evaluate(async ({play, pressure}) => {
+  const result = await page.evaluate(async ({play, pressure, lan}) => {
     const [source] = await sources()
     const session = JSON.parse(await client.webLinkedLibraryOpen(source.id))
     const get = async (path, query = []) =>
@@ -450,6 +465,25 @@ async function verifyMedia(page, name, play = false) {
     const burst = pressure ? Promise.all(Array.from({length:12}, () => get('Users/Me'))) : []
     const response = await fetch(grant.route, { headers: { Range: 'bytes=0-63' }, signal: AbortSignal.timeout(45000) })
     const bytes = [...new Uint8Array(await response.arrayBuffer())]
+    let direct
+    if (lan) {
+      const start = performance.now(), initial = window.lanBytes
+      const range = async range => {
+        const read = await fetch(grant.route, {
+          headers: { Range: range }, cache: 'no-store', signal: AbortSignal.timeout(60000)
+        })
+        if (read.status !== 206) throw Error('Missing range response')
+        return read.arrayBuffer()
+      }
+      const data = await range('bytes=0-1048575')
+      const elapsed = Math.round(performance.now() - start)
+      const received = window.lanBytes - initial
+      const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))]
+      window.lanChannel.close()
+      // Use an uncached range beyond the previous response.
+      const afterClose = [...new Uint8Array(await range('bytes=1048576-1048639'))]
+      direct = { digest, received, elapsed, afterClose }
+    }
     if (pressure && !(await burst).every(item => item.Id === me.Id)) throw Error('Queued reads failed')
     if (play) {
       // Decode the same grant in the recipient's window. A successful range
@@ -486,8 +520,8 @@ async function verifyMedia(page, name, play = false) {
       try { await get('Users/Me') } catch { return (await sources()).length === 0 }
       return false
     }
-    return { name: me.Name, status: response.status, bytes }
-  }, {play,pressure: play && env.BLUEFIN_TEST_BUSY_PLAYBACK === '1'})
+    return { name: me.Name, status: response.status, bytes, direct }
+  }, {play,lan,pressure: play && env.BLUEFIN_TEST_BUSY_PLAYBACK === '1'})
   if (play && env.BLUEFIN_TEST_BUSY_PLAYBACK === '1') {
     assert.equal(await page.evaluate(() => performance.getEntriesByType('resource')
       .filter(entry => new URL(entry.name).pathname === '/mesh-policy.json').length), 0)
@@ -498,6 +532,15 @@ async function verifyMedia(page, name, play = false) {
   else assert.equal(result.name, user)
   assert.equal(result.status,206)
   assert.deepEqual(result.bytes,expected)
+  if (lan) {
+    const {digest, received, elapsed, afterClose} = result.direct
+    const content = readFileSync(fixture)
+    const size = 1024 * 1024
+    assert.deepEqual(digest, [...createHash('sha256').update(content.subarray(0,size)).digest()])
+    assert(received >= size, 'Expected the direct channel to carry the range')
+    assert.deepEqual(afterClose, [...content.subarray(size,size+64)])
+    console.log('1 MiB verified in', elapsed, 'ms with', received, 'direct bytes. Reused grant after closing channel.')
+  }
   console.log(name, 'verified account, fixture movie and 64 exact media bytes')
   if (play) console.log(name, 'decoded more than a second of video without either issuing browser')
 }
@@ -731,6 +774,11 @@ try {
   const timer = setTimeout(() => browser.close(), 420000)
   timer.unref()
   const a = await receive('A', first, 1)
+  if (requireLan) {
+    stage = 'Open a direct path to the authenticated fixture'
+    await until(() => a.evaluate(() => window.lanChannel?.readyState === 'open'), 40000)
+    await verifyMedia(a, 'Direct library', false, true)
+  }
   if (env.BLUEFIN_TEST_HOME_PREVIEW === '1') {
     stage = 'Encrypted Home cache after owner verification'
     await until(() => a.evaluate(async () => {
