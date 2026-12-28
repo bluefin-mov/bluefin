@@ -33,7 +33,10 @@ wildcard socket. No product API writes this configuration.
 
 Directory traversal opens each component without following symlinks. The
 identity must be an effective-user-owned regular single-link 0600 file. Creation
-is exclusive, writes 32 raw secret bytes and synchronizes file and directory.
+is exclusive and synchronizes the encrypted seed and its wrapping record.
+On upgrade the server seals a legacy 32-byte seed without changing its identity.
+Read the [backup and migration guide](connect-security.md#migration-and-operational-limits)
+before first launch, including the separate key directory option.
 An exclusive file lease lasts through joined endpoint shutdown. A partial or
 unsafe existing file is refused without replacement. Reopening the same valid
 file preserves the public EndpointId. The secret, private paths and bind values

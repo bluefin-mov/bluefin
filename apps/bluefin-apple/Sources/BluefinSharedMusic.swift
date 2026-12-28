@@ -15,7 +15,7 @@ struct BluefinMusicGrant: Codable, Sendable {
     func matches(_ peer: BluefinDevicePeer) -> Bool {
         address["endpoint_id"] == .array(peer.endpointID.map { .integer(Int64($0)) })
             && address["server_certificate_sha256"] == .array(peer.certificateSHA256.map { .integer(Int64($0)) })
-            && address["service"].string == "bluefin/peer-media/1"
+            && address["service"].string == "bluefin/peer-media/2"
     }
 }
 

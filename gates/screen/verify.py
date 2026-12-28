@@ -41,8 +41,9 @@ WAYLAND = APP.parent / "wayland"
 SHELL = (APP / "main.cjs", APP / "policy.cjs", APP / "preload.cjs", APP / "package.json",
          WAYLAND / "src/main.rs", WAYLAND / "src/output.rs", WAYLAND / "Cargo.lock", WAYLAND / "Cargo.toml",
          PROTOCOL.parents[1] / "Cargo.lock", PROTOCOL.parents[1] / "Cargo.toml")
-FILES = (DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
-COVERS = dict(device_introduction_is_bounded=4, app_command_scope=5, linked_media_authority=7, control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+GRANTS = ROOMS.with_name("resource_grant.rs")
+FILES = (GRANTS, DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
+COVERS = dict(device_introduction_is_bounded=4, app_command_scope=5, linked_media_authority=9, control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
 COVERS = dict(sorted(COVERS.items()))
 PROTOCOL_FAULTS = (
     ("control_frame_is_exact_and_bounded", "[0] => Action::Pulse", "[0, ..] => Action::Pulse", "native input needs exact width kind and bounded payload"),
@@ -78,9 +79,9 @@ FAULTS = (
      "discovery cannot request live media"),
     ("linked_media_authority", "self.picture = false;", "self.picture = true;",
      "desktop control must wait for its own picture"),
-    ("linked_media_authority", "(*kind == 2) == self.flags.is_some()", "true",
+    ("linked_media_authority", "self.allows::<grant::AppPreview>()", "true",
      "preview cannot cross the desktop boundary"),
-    ("app_command_scope", "self.flags.is_none() && AppCommand::decode", "true && AppCommand::decode",
+    ("app_command_scope", "self.allows::<grant::AppControl>() && AppCommand::decode", "true && AppCommand::decode",
      "app actions need exact direction and no desktop grant"),
     ("app_command_scope", "5 => Self::Playback", "6 => Self::Playback",
      "only the five Bluefin actions can cross the app boundary"),
@@ -88,9 +89,9 @@ FAULTS = (
      "admit exactly one unambiguous selected display"),
     ("display::exact_display", "a.overlaps(*b)", "false",
      "admit exactly one unambiguous selected display"),
-    ("linked_media_authority", "self.picture && self.flags.is_some_and(|f| f & 1 == 1)", "self.picture",
+    ("linked_media_authority", "self.picture && self.flags.is_some_and(|flags| flags & 1 != 0)", "self.picture",
      "only a picture and explicit control grant admit viewer input"),
-    ("linked_media_authority", "self.flags.is_some_and(|f| f & 2 == 2)", "true",
+    ("linked_media_authority", "self.flags.is_some_and(|flags| flags & 2 != 0)", "true",
      "audio requires an explicit grant"),
     ("linked_callbacks_observe_retirement", "!revoked.load(std::sync::atomic::Ordering::Acquire)", "true",
      "linked callbacks require an unretired channel"),
@@ -236,7 +237,11 @@ def production(inputs):
             and "if let Some((intent, channel)) = request" in target,
             "Discovery must never deliver a session to the UI")
     require("document.querySelector('body > canvas')" in media and "canvas.captureStream(60)" in media
-            and "if (data === 'preview') startPreview()" in media
+            and "if (data === 'preview') {" in media
+            and "if (!e.isTrusted || done || preview.disabled || !canApplyRemoteCommand()) return" in media
+            and "enqueue(Uint8Array.of(10, 2))\n            startPreview()" in media
+            and "if (!e.isTrusted || done || controls.disabled || !canApplyRemoteCommand()) return" in media
+            and "enqueue(Uint8Array.of(10, 1))" in media
             and "if (surface && (!surface.isConnected || !canApplyRemoteCommand()))" in media,
             "Preview must stay on the foreground GPUI surface")
     for fragment in ("HostWindow::snapshot()", "window.revoked()", "stop_host(includes.as_ref())",
@@ -278,20 +283,21 @@ def production(inputs):
     protected = text.split("impl ProtectedScreen {",1)[1].split("enum Schedule {",1)[0]
     grant = text[text.index("/// A device description has no authority."):text.index("#[derive(Default)]\nstruct MediaBudget")]
     predicate, = re.findall(r"^        let active = \|\| (.*);$", protected, re.M)
-    for fragment in ("active() && grant.lock()", "!accept(peer, &buf) || !receive(&buf)",
-                     "!accept(local, &bytes)", "while active()", "self.0.stream.io()", "if !budget.admit(peer, len)"):
+    for fragment in ("active() && grant.lock()", "self.3.open(&buf)",
+                     "!accept(peer, frame) || !receive(frame)", "!accept(local, &bytes) || self.3.seal(&mut bytes).is_err()", "while active()", "self.0.stream.io()", "if !budget.admit(peer, len)"):
         require(fragment in protected, f"Missing protected channel boundary {fragment}")
-    require("bluefin/screen-linked/4" in linked and "Bluefin linked screen personal passkey v4" in linked
-            and "Bluefin linked screen personal passkey v4" in vault, "Media must use the new service and personal proof")
+    require("bluefin/screen-linked/5" in linked and "Bluefin linked screen personal passkey v5" in linked
+            and "Bluefin linked screen personal passkey v5" in vault, "Media must use the new service and personal proof")
     require(protected.index("!budget.admit(peer, len)") < protected.index("buf.resize(len, 0)"),
             "Validate a remote length before allocation")
     require("if frames > rate || !active() || !receive(&buf[..n])" in text
             and "while active() {\n                let Some((bytes, delay)) = send()" in text,
             "Screen callbacks must check retirement before dispatch")
-    require("Ok(ProtectedScreen(connection, self.role, self.closed.clone()))" in linked
+    require("Ok(ProtectedScreen(connection, self.role, self.closed.clone(), permission))" in linked
             and "self.closed.store(true, std::sync::atomic::Ordering::Release)" in linked,
             "Linked channels must retain terminal retirement ownership")
     passkey = inputs[PASSKEY].decode()
+    passkey = "mod grant {\n" + inputs[GRANTS].decode() + "\n}\nuse grant::{Operation,Scope};\n" + passkey
     require(passkey.count("// PRODUCTION_LINKED_CALLBACK_PREDICATE") == 1, "Missing callback proof boundary")
     passkey = passkey.replace("// PRODUCTION_LINKED_CALLBACK_PREDICATE", predicate)
     require(passkey.count("// PRODUCTION_LINKED_AUTHORIZATION") == 1, "Missing linked passkey proof input")

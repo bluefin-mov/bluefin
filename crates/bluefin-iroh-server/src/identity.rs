@@ -1,5 +1,8 @@
 //! Private, exclusively leased persistent endpoint identity. Never formatted or logged.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use bluefin_mesh_connect::vault::{OVERHEAD, Record, VaultKey};
+use rustix::fs::{Mode, OFlags, openat, renameat};
+use std::ffi::{OsStr, OsString};
 use std::{
     ffi::CString,
     fs::File,
@@ -8,8 +11,9 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Component, Path},
 };
+use zeroize::Zeroizing;
 
-pub(crate) fn open(path: &Path) -> Result<(iroh::SecretKey, File)> {
+fn parent(path: &Path) -> Result<(File, &OsStr)> {
     ensure!(path.is_absolute(), "identity path must be absolute");
     let mut dir = File::open("/")?;
     let components = path.components().collect::<Vec<_>>();
@@ -40,61 +44,196 @@ pub(crate) fn open(path: &Path) -> Result<(iroh::SecretKey, File)> {
         meta.uid() == uid && meta.mode() & 0o777 == 0o700,
         "identity directory must be owned and mode 0700"
     );
-    let name = CString::new(name.as_encoded_bytes())?;
-    let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    // SAFETY: live directory fd, valid filename, restrictive creation mode.
-    let mut fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags | libc::O_CREAT | libc::O_EXCL,
-            0o600,
-        )
-    };
-    let created = fd >= 0;
-    if !created {
-        ensure!(
-            std::io::Error::last_os_error().kind() == std::io::ErrorKind::AlreadyExists,
-            "identity create failed"
-        );
-        // SAFETY: same directory and component, no-follow remains enforced.
-        fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    Ok((dir, name))
+}
+
+fn suffix(name: &OsStr, ending: &str) -> OsString {
+    let mut result = name.to_owned();
+    result.push(ending);
+    result
+}
+
+fn private_file(dir: &File, name: &OsStr, create: bool) -> Result<Option<File>> {
+    let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    if create {
+        flags |= OFlags::CREATE | OFlags::EXCL;
     }
-    ensure!(fd >= 0, "identity open failed");
-    // SAFETY: openat returned a unique owned fd.
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    let file = match openat(dir, name, flags, Mode::RUSR | Mode::WUSR) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) if !create => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
     ensure!(
         meta.is_file() && meta.uid() == uid && meta.mode() & 0o777 == 0o600 && meta.nlink() == 1,
         "identity must be an owned private regular file"
     );
-    // SAFETY: flock operates on this owned, live descriptor. Lease retained with endpoint.
+    file.try_lock()
+        .map_err(|_| anyhow::anyhow!("identity already leased"))?;
+    Ok(Some(file))
+}
+
+fn create_file(dir: &File, name: &OsStr) -> Result<File> {
+    private_file(dir, name, true)?.ok_or_else(|| anyhow::anyhow!("identity create failed"))
+}
+
+fn read_key(file: &mut File) -> Result<(VaultKey, [u8; 32])> {
     ensure!(
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-        "identity already leased"
+        file.metadata()?.len() == 64,
+        "invalid identity wrapping record"
     );
-    let key = if created {
-        let key = iroh::SecretKey::generate();
-        file.write_all(&key.to_bytes())
-            .context("identity write failed")?;
-        file.sync_all()?;
-        dir.sync_all()?;
+    let mut key = Zeroizing::new([0; 32]);
+    let mut pin = [0; 32];
+    file.read_exact(key.as_mut())?;
+    file.read_exact(&mut pin)?;
+    Ok((VaultKey::from_bytes(key)?, pin))
+}
+
+/// Keep the existing and replacement leases simultaneously across the rename.
+/// A pending wrapping record pins the old endpoint throughout an interrupted
+/// conversion. A committed record forbids accepting any plaintext seed again.
+pub(crate) fn open(path: &Path) -> Result<(iroh::SecretKey, File)> {
+    let keys = std::env::var_os("BLUEFIN_CONNECT_KEY_DIR");
+    open_at(path, keys.as_deref().map(Path::new))
+}
+
+fn open_at(path: &Path, key_directory: Option<&Path>) -> Result<(iroh::SecretKey, File)> {
+    let (dir, name) = parent(path)?;
+    let key_name = suffix(name, ".bf-key");
+    let pending = suffix(name, ".bf-pending");
+
+    let key_dir = match key_directory {
+        Some(base) => parent(&base.join(&key_name))?.0,
+        None => dir.try_clone()?,
+    };
+    let existing = private_file(&dir, name, false)?;
+    let mut committed = private_file(&key_dir, &key_name, false)?;
+    let mut preparing = private_file(&key_dir, &pending, false)?;
+    ensure!(
+        committed.is_none() || preparing.is_none(),
+        "ambiguous identity custody"
+    );
+    let created = existing.is_none();
+    let mut file = match existing {
+        Some(file) => file,
+        None => {
+            ensure!(
+                committed.is_none() && preparing.is_none(),
+                "identity is missing"
+            );
+            create_file(&dir, name)?
+        }
+    };
+    let size = usize::try_from(file.metadata()?.len())?;
+    let key_present = committed.is_some() || preparing.is_some();
+    if size == 32 + OVERHEAD {
+        let record = committed
+            .as_mut()
+            .or(preparing.as_mut())
+            .ok_or_else(|| anyhow::anyhow!("identity wrapping key unavailable"))?;
+        let (key, pin) = read_key(record)?;
+        let mut envelope = [0; 32 + OVERHEAD];
+        file.read_exact(&mut envelope)?;
+        let plain = key.open(Record::ServerIdentity, &envelope)?;
+        let seed = iroh::SecretKey::from_bytes(plain.as_slice().try_into()?);
+        ensure!(
+            seed.public().as_bytes() == &pin,
+            "unexpected endpoint identity"
+        );
+        if preparing.is_some() {
+            renameat(&key_dir, &pending, &key_dir, &key_name)?;
+            key_dir.sync_all()?;
+        }
+        return Ok((seed, file));
+    }
+    ensure!(committed.is_none(), "refusing unsealed identity");
+    let identity = if size == 32 {
+        let mut bytes = Zeroizing::new([0; 32]);
+        file.read_exact(bytes.as_mut())?;
+        iroh::SecretKey::from_bytes(&bytes)
+    } else {
+        ensure!(
+            size == 0 && !key_present && created,
+            "invalid identity length"
+        );
+        iroh::SecretKey::generate()
+    };
+    let key = if let Some(record) = preparing.as_mut() {
+        let (key, pin) = read_key(record)?;
+        ensure!(
+            identity.public().as_bytes() == &pin,
+            "unexpected migration identity"
+        );
         key
     } else {
-        ensure!(meta.len() == 32, "invalid identity length");
-        let mut bytes = [0; 32];
-        file.read_exact(&mut bytes)?;
-        let key = iroh::SecretKey::from_bytes(&bytes);
-        bytes.fill(0);
+        let key = VaultKey::generate()?;
+        let mut record = create_file(&key_dir, &pending)?;
+        record.write_all(key.for_storage())?;
+        record.write_all(identity.public().as_bytes())?;
+        record.sync_all()?;
+        key_dir.sync_all()?;
         key
     };
-    Ok((key, file))
+    let bytes = Zeroizing::new(identity.to_bytes());
+    let sealed = key.seal(Record::ServerIdentity, bytes.as_ref())?;
+    // Never truncate an existing path, even on retry after a crash.
+    let staging_id = iroh::SecretKey::generate().public();
+    let staged = suffix(name, &format!(".bf-next-{staging_id}"));
+    let mut next = create_file(&dir, &staged)?;
+    next.write_all(&sealed)?;
+    next.sync_all()?;
+    renameat(&dir, &staged, &dir, name)?;
+    dir.sync_all()?;
+    renameat(&key_dir, &pending, &key_dir, &key_name)?;
+    key_dir.sync_all()?;
+    Ok((identity, next))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    #[test]
+    fn migration_pins_the_legacy_identity_across_interruption_and_rejects_downgrade() {
+        let d = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        for path in [d.path(), external.path()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let key = iroh::SecretKey::generate();
+        let path = d.path().join("legacy");
+        let wrapping = external.path().join("legacy.bf-key");
+        let pending = external.path().join("legacy.bf-pending");
+        std::fs::write(&path, key.to_bytes()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let load = || open_at(&path, Some(external.path()));
+        let (first, lease) = load().unwrap();
+        assert_eq!(first.public(), key.public());
+        assert!(load().is_err());
+        drop(lease);
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"BFCV\x01"));
+        assert!(!bytes.windows(32).any(|w| w == key.to_bytes()));
+        assert!(!d.path().join("legacy.bf-key").exists());
+        std::fs::rename(&wrapping, &pending).unwrap();
+        assert_eq!(load().unwrap().0.public(), key.public());
+        assert!(wrapping.exists() && !pending.exists());
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(load().is_err());
+        std::fs::write(&path, key.to_bytes()).unwrap();
+        assert!(load().is_err());
+        std::fs::rename(&wrapping, &pending).unwrap();
+        std::fs::write(&path, iroh::SecretKey::generate().to_bytes()).unwrap();
+        assert!(load().is_err());
+        std::fs::write(&path, key.to_bytes()).unwrap();
+        assert_eq!(load().unwrap().0.public(), key.public());
+        std::fs::remove_file(wrapping).unwrap();
+        assert!(load().is_err());
+    }
+
     #[test]
     fn identity_is_stable_private_and_exclusive() {
         let d = tempfile::tempdir().unwrap();
@@ -119,6 +258,8 @@ mod tests {
         symlink(d.path(), &alias).unwrap();
         assert!(open(&alias.join("key")).is_err());
         std::fs::remove_file(&p).unwrap();
+        assert!(open(&p).is_err());
+        std::fs::remove_file(d.path().join("key.bf-key")).unwrap();
         let (_, lease) = open(&p).unwrap();
         drop(lease);
         let hardlink = d.path().join("second-name");

@@ -281,24 +281,17 @@ struct BluefinLibraryPairingSnapshot {
         } catch { return true } // A protected-state read failure must retain future recovery.
     }
 
-    func sharesAutomatically(_ scope: BluefinLibraryIssuerScope) -> Bool { io.handoffs.automatic(scope) }
-
     func sharing(_ scope: BluefinLibraryIssuerScope, with peer: BluefinDevicePeer) -> Bool {
         (try? io.handoffs.hasGrant(scope, peer: peer)) == true
     }
 
-    func shareLibrary(in store: LibraryStore, with peer: BluefinDevicePeer? = nil,
-                      automatic: Bool = false) throws {
+    func shareLibrary(in store: LibraryStore, with peer: BluefinDevicePeer) throws {
         guard let scope = try BluefinLibraryIssuerScope.selected(in: store).first else {
             throw BluefinError.message("Select a library to share.")
         }
         let confirmed = BluefinDeviceLinks.shared.libraryLinkSnapshot()?.peers.filter(io.isPeerSaved) ?? []
-        if let peer {
-            guard confirmed.contains(peer) else { throw BluefinError.message("This device is no longer linked.") }
-            try io.handoffs.share(scope, with: [peer], automatic: false)
-        } else {
-            try io.handoffs.setAutomatic(automatic, scope: scope, peers: confirmed)
-        }
+        guard confirmed.contains(peer) else { throw BluefinError.message("This device is no longer linked.") }
+        try io.handoffs.share(scope, with: [peer], automatic: false)
         objectWillChange.send()
         bind(store)
     }
@@ -730,11 +723,6 @@ struct BluefinLibraryPairingSnapshot {
         let offered = knownLibraries.map(\.route)
         var offers: [BluefinLibraryOffer] = []
         let confirmed = pairing.peers.filter(io.isPeerSaved)
-        if let selected = BluefinLibraryIssuerScope(store.session),
-           selected.serverIdentity.map(MeshServerIdentity.valid) == true,
-           io.handoffs.automatic(selected), owns(store, context) {
-            try io.handoffs.share(selected, with: confirmed, automatic: true)
-        }
         for known in knownLibraries {
             for peer in try io.handoffs.offeredPeers(confirmed, route: known.route, issuer: known.account) {
                 if let index = offers.firstIndex(where: { $0.peer == peer }) {

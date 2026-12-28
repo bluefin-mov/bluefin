@@ -68,3 +68,121 @@ fn pairwise_live_exact_scope_only() {
     let invalid = Grant { id: [0; 32], ..g };
     assert!(!check(Some(&invalid), peer, [5; 32], g.scope, 10, active));
 }
+
+#[test]
+fn operation_tags_are_closed_and_every_cross_operation_combination_denies() {
+    let owner = subject(1);
+    let peer = subject(2);
+    let live = Liveness::Active { generation: 1 };
+    let tags: Vec<_> = (0..=u8::MAX).filter_map(Scope::decode).collect();
+    assert_eq!(tags.len(), 21);
+    for &scope in &tags {
+        assert_eq!(Some(scope), Scope::decode(scope as u8));
+        let grant = Grant {
+            id: [3; 32],
+            issuer: owner,
+            subject: peer,
+            resource: [4; 32],
+            scope,
+            generation: 1,
+            not_before_ms: 1,
+            expires_ms: 2,
+        };
+        for &requested in &tags {
+            assert_eq!(
+                authorize(
+                    Some(&grant),
+                    owner,
+                    peer,
+                    grant.resource,
+                    requested,
+                    1,
+                    live
+                ),
+                requested == scope && scope != Scope::AccountOwner,
+            );
+        }
+        assert_eq!(
+            grant
+                .permit::<RemoteInput>(owner, peer, grant.resource, 1, live)
+                .is_some(),
+            scope == Scope::RemoteInput
+        );
+        assert!(
+            grant
+                .permit::<RemoteInput>(owner, peer, grant.resource, 2, live)
+                .is_none()
+        );
+        let own = Grant {
+            subject: owner,
+            ..grant
+        };
+        assert_eq!(
+            own.permit::<AccountOwner>(owner, owner, grant.resource, 1, live)
+                .is_some(),
+            scope == Scope::AccountOwner
+        );
+        assert!(
+            own.permit::<DeviceEnroll>(owner, owner, grant.resource, 1, live)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn three_people_can_have_different_libraries_and_revoke_one_independently() {
+    let owner = subject(1);
+    let people = [subject(2), subject(3), subject(4)];
+    let libraries = [[10; 32], [11; 32], [12; 32]];
+    // Movies, music and TV. A separate catalog permission is needed for browsing.
+    let selected = [
+        [true, true, false],
+        [false, true, false],
+        [true, true, true],
+    ];
+    let mut grants = Vec::new();
+    for (i, peer) in people.iter().enumerate() {
+        for (j, resource) in libraries.iter().enumerate() {
+            if selected[i][j] {
+                grants.push(Grant {
+                    id: [(10 * i + j + 1) as u8; 32],
+                    issuer: owner,
+                    subject: *peer,
+                    resource: *resource,
+                    scope: Scope::MediaRead,
+                    generation: 1,
+                    not_before_ms: 1,
+                    expires_ms: 100,
+                });
+            }
+        }
+    }
+    for withdrawn in [false, true] {
+        for (i, peer) in people.iter().enumerate() {
+            for (j, resource) in libraries.iter().chain([[13; 32]].iter()).enumerate() {
+                let allows = |scope| {
+                    grants.iter().any(|g| {
+                        let live =
+                            if withdrawn && g.subject == people[0] && g.resource == libraries[0] {
+                                Liveness::Revoked
+                            } else {
+                                Liveness::Active { generation: 1 }
+                            };
+                        authorize(Some(g), owner, *peer, *resource, scope, 50, live)
+                    })
+                };
+                assert_eq!(
+                    allows(Scope::MediaRead),
+                    j < 3 && selected[i][j] && !(withdrawn && i == 0 && j == 0)
+                );
+                for tag in 1..=u8::MAX {
+                    if let Some(other) = Scope::decode(tag)
+                        && other != Scope::MediaRead
+                    {
+                        assert!(!allows(other));
+                    }
+                }
+            }
+        }
+    }
+}

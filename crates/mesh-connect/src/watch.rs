@@ -2,6 +2,7 @@
 //! Temporary meetings use ephemeral identity. Linked screens use existing device
 //! pins and the installation endpoint, without opening a library session.
 use super::*;
+use crate::resource_grant::{self as grant, Operation, Scope};
 use base64_022::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::select;
 use subtle::ConstantTimeEq;
@@ -161,7 +162,7 @@ impl ScreenInbox {
 }
 
 impl LinkedScreen {
-    const SERVICE: &'static str = "bluefin/screen-linked/4";
+    const SERVICE: &'static str = "bluefin/screen-linked/5";
 
     pub async fn open(
         identity: &DeviceIdentity,
@@ -229,7 +230,7 @@ impl LinkedScreen {
             ScreenRole::View => (local, peer),
             ScreenRole::Share => (peer, local),
         };
-        [b"Bluefin linked screen personal passkey v4\0".as_slice(),
+        [b"Bluefin linked screen personal passkey v5\0".as_slice(),
          &[match role { ScreenRole::View => 0, ScreenRole::Share => 1 }],
          &viewer, &sharer, &binding].concat()
     }
@@ -302,7 +303,8 @@ impl LinkedScreen {
             connection.abort();
             return Err(Error::Authentication);
         }
-        Ok(ProtectedScreen(connection, self.role, self.closed.clone()))
+        let permission = ScreenProof::new(self, &connection)?;
+        Ok(ProtectedScreen(connection, self.role, self.closed.clone(), permission))
     }
 }
 
@@ -311,7 +313,64 @@ pub struct ProtectedScreen(
     PqcConnection,
     ScreenRole,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ScreenProof,
 );
+
+/// Host approvals are signed once per choice. A relay or a viewer cannot
+/// transplant a display grant into another channel, role, device or service.
+struct ScreenProof {
+    host: [u8; 32],
+    viewer: [u8; 32],
+    binding: [u8; 32],
+    signer: Option<DeviceIdentity>,
+    host_key: Vec<u8>,
+}
+impl ScreenProof {
+    fn new(link: &LinkedScreen, connection: &PqcConnection) -> Result<Self> {
+        let local = link.endpoint.endpoint_id();
+        let remote = link.route.peer.endpoint_id;
+        let binding = connection.binding();
+        match link.role {
+            ScreenRole::Share => Ok(Self {
+                host: local, viewer: remote, binding,
+                signer: Some(link.endpoint.identity.clone()), host_key: vec![],
+            }),
+            ScreenRole::View => {
+                let library_link::forward::Wire::Direct(stream, _) = &connection.stream else {
+                    return Err(Error::Authentication);
+                };
+                let cert = stream.get_ref().1.peer_certificates()
+                    .and_then(|certs| certs.first()).ok_or(Error::Authentication)?;
+                let host_key = tls::certificate_key(cert).map_err(|_| Error::Authentication)?;
+                Ok(Self { host: remote, viewer: local, binding, signer: None, host_key })
+            }
+        }
+    }
+
+    fn message(&self, grant: &[u8]) -> Vec<u8> {
+        [b"bluefin/screen-linked/5/permission\0".as_slice(), &self.host, &self.viewer,
+         &self.binding, grant].concat()
+    }
+
+    fn seal(&self, bytes: &mut Vec<u8>) -> Result<()> {
+        if matches!(bytes.first(), Some(1 | 10)) {
+            let proof = self.signer.as_ref().ok_or(Error::Authentication)?
+                .sign_hybrid(&self.message(bytes))?;
+            bytes.extend_from_slice(&proof);
+        }
+        Ok(())
+    }
+
+    fn open<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8]> {
+        if !matches!(bytes.first(), Some(1 | 10)) { return Ok(bytes); }
+        if self.signer.is_some() || bytes.len() != 2 + identity::HYBRID_BYTES {
+            return Err(Error::Authentication);
+        }
+        let (grant, proof) = bytes.split_at(2);
+        identity::verify_hybrid(&self.host, &self.host_key, &self.message(grant), proof)?;
+        Ok(grant)
+    }
+}
 
 /// A device description has no authority. Only a mutually verified channel
 /// can carry it. No address, local username or machine hostname is exchanged.
@@ -364,21 +423,37 @@ impl AppCommand {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct MediaGrant {
+    app: u8,
     flags: Option<u8>,
     picture: bool,
 }
 
 impl MediaGrant {
+    fn allows<O: Operation>(&self) -> bool {
+        match O::SCOPE {
+            Scope::AppControl => self.flags.is_none() && self.app & 1 != 0,
+            Scope::AppPreview => self.flags.is_none() && self.app & 2 != 0,
+            Scope::RemoteView => self.flags.is_some(),
+            Scope::RemoteInput => self.picture && self.flags.is_some_and(|flags| flags & 1 != 0),
+            Scope::RemoteAudio => self.flags.is_some_and(|flags| flags & 2 != 0),
+            // No clipboard, files, administration, or inherited future rights.
+            _ => false,
+        }
+    }
+
     // One ordered, full-duplex TLS stream. No screen or OS input precedes the
     // sharer's single grant. Either end treats a grammar violation as terminal.
     fn accept(&mut self, from: ScreenRole, bytes: &[u8]) -> bool {
         use ScreenRole::{Share, View};
         match (from, bytes) {
             (_, [0]) => true,
-            // Personal authentication authorizes only the bounded app panel.
-            // A screen grant retires that panel for the rest of this stream.
+            // Authentication alone enables no app commands or preview.
+            (Share, [10, bit @ (1 | 2)]) if self.flags.is_none() && self.app & bit == 0 => {
+                self.app |= bit;
+                true
+            }
             (View, [6, code]) | (Share, [7 | 8, code]) =>
-                self.flags.is_none() && AppCommand::decode(*code).is_some(),
+                self.allows::<grant::AppControl>() && AppCommand::decode(*code).is_some(),
             (Share, [1, flags @ 0..=3]) if self.flags.is_none() => {
                 // Never let an app picture unlock the desktop input path.
                 self.picture = false;
@@ -389,16 +464,17 @@ impl MediaGrant {
             // Receipts replenish only codec capacity. They cannot reach the OS adapter.
             (View, [5, 2]) => self.flags.is_some() && self.picture,
             // A final app receipt may cross a desktop grant in flight.
-            (View, [5, 9]) => self.flags.is_some() || self.picture,
-            (View, [5, 3]) => self.flags.is_some_and(|flags| flags & 2 != 0),
+            (View, [5, 9]) => self.app & 2 != 0 && (self.flags.is_some() || self.picture),
+            (View, [5, 3]) => self.allows::<grant::RemoteAudio>(),
             (View, [4, action @ ..]) => {
-                self.picture && self.flags.is_some_and(|f| f & 1 == 1)
+                self.allows::<grant::RemoteInput>()
                     && matches!(action, [0 | 1] | [2 | 3, _, _] | [4, _, _, _, _] | [5, _])
             }
-            (Share, [3, 1 | 2, ..]) => self.flags.is_some_and(|f| f & 2 == 2)
+            (Share, [3, 1 | 2, ..]) => self.allows::<grant::RemoteAudio>()
                 && (11..=4096).contains(&bytes.len()),
             (Share, [kind @ (2 | 9), key @ 0..=1, ..])
-                if (*kind == 2) == self.flags.is_some()
+                if ((*kind == 2 && self.allows::<grant::RemoteView>())
+                    || (*kind == 9 && self.allows::<grant::AppPreview>()))
                 && (13..=VIDEO_LIMIT).contains(&bytes.len()) => {
                 let vp8 = &bytes[10..];
                 if *key == 0 {
@@ -550,9 +626,9 @@ impl ProtectedScreen {
                 if !budget.admit(peer, len) { break; }
                 buf.resize(len, 0);
                 if !matches!(timeout(Duration::from_secs(3), rx.read_exact(&mut buf)).await, Ok(Ok(_)))
-                    || !accept(peer, &buf) || !receive(&buf) {
-                    break;
-                }
+                { break; }
+                let Ok(frame) = self.3.open(&buf) else { break };
+                if !accept(peer, frame) || !receive(frame) { break; }
             }
         };
         let write = async {
@@ -568,7 +644,8 @@ impl ProtectedScreen {
                     }
                     bytes.push(0);
                 }
-                if !budget.admit(local, bytes.len()) || !accept(local, &bytes) { break; }
+                if !accept(local, &bytes) || self.3.seal(&mut bytes).is_err()
+                    || !budget.admit(local, bytes.len()) || !active() { break; }
                 let sent = timeout(Duration::from_secs(3), write_screen_frame(&mut tx, &bytes)).await;
                 if !matches!(sent, Ok(Ok(()))) {
                     break;
@@ -576,7 +653,9 @@ impl ProtectedScreen {
             }
         };
         futures_util::pin_mut!(read, write);
-        let _ = select(read, write).await;
+        // An approved call cannot remain authorized indefinitely. The next
+        // call requires a fresh channel, identity proof and local choices.
+        let _ = timeout(Duration::from_secs(4 * 60 * 60), select(read, write)).await;
     }
 }
 
@@ -1456,12 +1535,58 @@ mod linked_tests {
     }
 
     #[test]
+    fn remote_rights_do_not_inherit_other_actions() {
+        for flags in 0..=u8::MAX {
+            let mut state = MediaGrant::default();
+            assert!(!state.accept(ScreenRole::View, &[1, flags]));
+            assert_eq!(state.accept(ScreenRole::Share, &[1, flags]), flags < 4);
+            assert!(!state.allows::<grant::RemoteInput>());
+            state.picture = true;
+            assert_eq!(state.allows::<grant::RemoteView>(), flags < 4);
+            assert_eq!(state.allows::<grant::RemoteInput>(), matches!(flags, 1 | 3));
+            assert_eq!(state.allows::<grant::RemoteAudio>(), matches!(flags, 2 | 3));
+            assert!(!state.allows::<grant::RemoteAdmin>());
+            assert!(!state.allows::<grant::RemoteClipboard>());
+            assert!(!state.allows::<grant::RemoteFileRead>());
+            assert!(!state.allows::<grant::RemoteFileTransfer>());
+            assert!(!state.allows::<grant::MediaRead>());
+            assert!(!state.allows::<grant::AppControl>());
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_approval_requires_the_exact_host_channel_and_choice() {
+        let (viewer, sender, owner) = fixture(false, false, false).await;
+        let (view, share) = tokio::join!(viewer.channel(proof),sender.channel(proof));
+        let mut view = view.unwrap();
+        let share = share.unwrap();
+        let mut frame = vec![1, 0];
+        assert!(view.3.open(&frame).is_err());
+        share.3.seal(&mut frame).unwrap();
+        assert_eq!(view.3.open(&frame).unwrap(), &[1, 0]);
+        frame[1] = 1;
+        assert!(view.3.open(&frame).is_err());
+        frame[1] = 0;
+        view.3.binding[0] ^= 1;
+        assert!(view.3.open(&frame).is_err());
+        viewer.close().await;
+        sender.close().await;
+        owner.close().await;
+    }
+
+    #[test]
     fn app_video_has_no_desktop_authority_even_during_upgrade() {
         use ScreenRole::{Share, View};
         let mut g = MediaGrant::default();
         let mut frame = [9,1,0,0,0,0,0,0,0,0,0,0,0,0x9d,1,0x2a,1,0,1,0];
         assert!(!g.accept(View, &frame));
+        assert!(!g.accept(Share, &frame));
+        assert!(!g.accept(View, &[10, 2]));
+        assert!(g.accept(Share, &[10, 2]));
+        assert!(!g.accept(Share, &[10, 2]));
         assert!(g.accept(Share, &frame));
+        assert!(!g.accept(View, &[6, 1]));
+        assert!(g.accept(Share, &[10, 1]));
         assert!(g.accept(View, &[6, 1]));
         assert!(g.accept(View, &[5, 9]));
         assert!(!g.accept(View, &[5, 2]));
@@ -1494,6 +1619,9 @@ mod linked_tests {
     fn app_commands_are_one_way_and_cannot_become_input() {
         use ScreenRole::{Share, View};
         let mut grant = MediaGrant::default();
+        assert!(!grant.accept(View, &[6, 1]));
+        assert!(!grant.accept(View, &[10, 1]));
+        assert!(grant.accept(Share, &[10, 1]));
         for code in 0..=255 {
             let initial = grant;
             for role in [Share, View] {
@@ -1600,7 +1728,7 @@ mod linked_tests {
         let (view, share) = timeout(Duration::from_secs(20), async {
             tokio::join!(sender.channel(proof), viewer.channel(|context| {
                 assert_eq!(context.len(), 139);
-                assert_eq!(&context[..42], b"Bluefin linked screen personal passkey v4\0");
+                assert_eq!(&context[..42], b"Bluefin linked screen personal passkey v5\0");
                 if context[42] == 0 {
                     *first_binding.lock().unwrap() = Some(context[107..].to_vec());
                 }

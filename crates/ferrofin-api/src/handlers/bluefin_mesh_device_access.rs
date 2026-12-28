@@ -280,7 +280,12 @@ impl Service {
                 .ok_or_else(failed)?;
             let active: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM BluefinMeshSessions
-                 WHERE Id=? AND DevicePublicKey=? AND UserId=? AND Revoked=0 AND Expires>?)",
+                 WHERE Id=?1 AND DevicePublicKey=?2 AND UserId=?3 AND Revoked=0 AND Expires>?4
+                 AND NOT EXISTS (SELECT 1 FROM BluefinDeviceAccess a WHERE a.SessionId=?1
+                  AND a.ParentSessionId IS NOT NULL AND (a.ApprovedExpires<=?4 OR NOT EXISTS (
+                    SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=a.ParentSessionId
+                     AND p.UserId=?3 AND p.DevicePublicKey!=?2 AND p.Revoked=0 AND p.Expires>?4
+                     AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)))))",
             )
             .bind(&session)
             .bind(device.peer)
@@ -318,9 +323,14 @@ impl Service {
         }
 
         let created = now();
+        let expires = if row.get::<Option<String>, _>("ParentSessionId").is_some() {
+            deadline.min(created.checked_add(SESSION_MS).ok_or_else(failed)?)
+        } else {
+            created.checked_add(SESSION_MS).ok_or_else(failed)?
+        };
         let session_id = hex(&random()?);
         let session = self
-            .descriptor(state, &session_id, user, created + SESSION_MS)
+            .descriptor(state, &session_id, user, expires)
             .await?;
         let response = access_reply(
             device.request_id,
@@ -339,12 +349,18 @@ impl Service {
              SET State='consumed',SessionId=?,ResolveRequestId=?,ResolveRequestHash=?
              WHERE Id=? AND State='approved' AND UserId=? AND DevicePublicKey=? AND ApprovedExpires>?
                AND AuthorityId=? AND AuthorityGeneration=?
+               AND (ParentSessionId IS NULL OR EXISTS (
+                 SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=BluefinDeviceAccess.ParentSessionId
+                 AND p.UserId=BluefinDeviceAccess.UserId AND p.Revoked=0 AND p.Expires>=?
+                 AND p.DevicePublicKey!=BluefinDeviceAccess.DevicePublicKey
+                 AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)))
                AND NOT EXISTS(SELECT 1 FROM Permissions WHERE UserId=BluefinDeviceAccess.UserId AND Kind=? AND Value!=0)
                AND EXISTS(SELECT 1 FROM Permissions WHERE UserId=BluefinDeviceAccess.UserId AND Kind=? AND Value!=0)",
         )
         .bind(&session_id).bind(device.request_id.to_vec()).bind(device.request_hash.to_vec())
         .bind(registration.to_vec()).bind(user_text).bind(device.peer).bind(now())
         .bind(self.authority.to_vec()).bind(i64::try_from(self.generation).map_err(storage)?)
+        .bind(expires)
         .bind(i32::from(PermissionKind::IsDisabled))
         .bind(i32::from(PermissionKind::EnableRemoteAccess))
         .execute(&mut *tx).await.map_err(storage)?.rows_affected();
@@ -360,6 +376,8 @@ impl Service {
             created,
         )
         .await?;
+        sqlx::query("UPDATE BluefinMeshSessions SET Expires=? WHERE Id=?")
+            .bind(expires).bind(&session_id).execute(&mut *tx).await.map_err(storage)?;
         sqlx::query(
             "INSERT INTO BluefinMeshReceipts(RequestId,DevicePublicKey,RequestHash,Response)
              VALUES(?,?,?,?)",
@@ -649,8 +667,22 @@ impl Service {
             return Err(failed());
         }
         let own = guid_to_db(user);
+        // A viewer, even one with storage rights, cannot issue another
+        // handoff. Recheck the authenticated parent inside the writer fence
+        // before both an original approval and an idempotent retry.
+        let mut approved_expires = now().checked_add(SESSION_MS).ok_or_else(failed)?;
+        if let Some(session) = parent {
+            let end: i64 = sqlx::query_scalar(
+                "SELECT Expires FROM BluefinMeshSessions p WHERE p.Id=? AND p.UserId=?
+                 AND p.Revoked=0 AND p.Expires>? AND p.DevicePublicKey!=?
+                 AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)")
+                .bind(session).bind(&own).bind(now()).bind(row.get::<Vec<u8>, _>("DevicePublicKey"))
+                .fetch_optional(&mut *tx).await.map_err(storage)?.ok_or_else(failed)?;
+            approved_expires = approved_expires.min(end);
+        }
         let saved_state: String = row.get("State");
         if matches!(saved_state.as_str(), "approved" | "consumed")
+            && row.get::<Option<String>, _>("ParentSessionId").as_deref() == parent
             && row.get::<Option<String>, _>("UserId").as_deref() == Some(own.as_str())
             && row
                 .get::<Option<Vec<u8>>, _>("ApprovalRequestId")
@@ -673,18 +705,6 @@ impl Service {
         .map_err(storage)?;
         if reused {
             return Err(failed());
-        }
-        let mut approved_expires = now().checked_add(SESSION_MS).ok_or_else(failed)?;
-        if let Some(session) = parent {
-            // A network approval grants one level of reading. Never delegate
-            // the parent's resource rights or let a child issue another grant.
-            let end: i64 = sqlx::query_scalar(
-                "SELECT Expires FROM BluefinMeshSessions p WHERE p.Id=? AND p.UserId=?
-                 AND p.Revoked=0 AND p.Expires>? AND NOT EXISTS (
-                    SELECT 1 FROM BluefinDeviceAccess a WHERE a.SessionId=p.Id AND a.ParentSessionId IS NOT NULL)")
-                .bind(session).bind(&own).bind(now())
-                .fetch_optional(&mut *tx).await.map_err(storage)?.ok_or_else(failed)?;
-            approved_expires = approved_expires.min(end);
         }
         let changed = sqlx::query(
             "UPDATE BluefinDeviceAccess SET State='approved',UserId=?,ApprovalRequestId=?,ApprovedExpires=?,ParentSessionId=?

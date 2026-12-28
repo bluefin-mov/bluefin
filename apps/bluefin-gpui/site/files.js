@@ -556,7 +556,7 @@ function connectSettings(dialog, connect) {
   const storage = document.createElement('section')
   devices.innerHTML = '<div class="link-actions"><button class="add-device">Link a device</button></div>'+
     '<details class="network-links"><summary>Links on this browser</summary><p></p>'+
-    '<label hidden><input role="switch" type="checkbox"> Share automatically</label><small></small>'+
+    '<small></small>'+
     '<div class="network-list"></div></details>'
   add(activity,'h3','Library activity')
   add(activity,'p','Open a linked library with its owner passkey to see activity.')

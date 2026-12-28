@@ -1,0 +1,300 @@
+# Bluefin Connect security and delivery checklist
+
+Baseline `e951e08b4`. This is the implementation record for the unified Connect
+brief and device-bound identity requirements. A checked item requires evidence within the scope named. An
+open item blocks a claim of full ecosystem coverage. Recheck on each release.
+
+**Connectivity ≠ identity ≠ authorization ≠ ownership.** A route reaches a
+service. Proof of possession identifies a peer. The resource owner authorizes
+each operation. Only a separate account ceremony can establish ownership.
+This applies to the owner's devices too. No public relay, LAN membership,
+code, content hash, discovery record, session label or peer cache is an ACL.
+
+## Implemented and exercised in this change
+
+These checks refer to the named implementation. The end-to-end release
+checklist below remains open wherever the evidence is narrower.
+
+- [x] Separate device pairing from library sharing in the NAS control socket,
+  desktop and browser journal paths. Require one explicit peer, remove automatic
+  sharing controls and reject attempts to enable blanket grants. Update the
+  Apple and Android handoffs, with Android host-JVM tests.
+- [x] Restrict NAS handoffs at the receiver. Migration 0072 classifies every
+  consumed DeviceAccess registration as a share. Give guests distinct viewer
+  state, deny administrative, download and unlisted routes, cap child lifetime
+  and recheck the live parent on use. Keep account sign-in separate.
+- [x] Add 21 sealed operation types in seven services. Check exact account,
+  installation, resource, operation, generation and lifetime in the common
+  Rust predicate. Compile-fail tests reject substitution. Exercise three
+  people with two, one and three libraries and withdraw one grant in isolation.
+- [x] Check Live Media and storage at their local owners. The direct peer
+  media v2 reader verifies the hybrid-signed grant and channel on its first
+  read. The sender checks withdrawal and expiry on subsequent reads.
+- [x] Require explicit channel-bound host approval in linked-screen v5 for
+  preview, app controls, desktop media and input. Clipboard, file and admin
+  operations have no grant on this protocol. Desktop control can still use
+  anything accessible through the displayed OS session.
+- [x] Restrict the shared Iroh builder to X25519MLKEM768. Test successful QUIC
+  and rejected classical-only peers in both directions. Preserve the pinned
+  inner application TLS channel. Check the WASM build and API adapter.
+- [x] Extend the native account module with an independent owner, device,
+  installation and session. Check both ML-DSA-65 and Ed25519 signatures.
+  A native-only root approves the first administrator. Delegated administrators
+  can enroll a player without conferring administration or media access.
+- [x] Use an age hybrid recovery archive and a separate high-entropy offline
+  credential. Check root identity continuity, replacement of all members,
+  opt-in named administrator recovery including two of three, and rejection
+  of repeated, incomplete or unrelated approvals. No recovery by default
+  through TV, browser, NAS or a remote operator.
+- [x] Persist signed changes with redb transactions and encrypted records in
+  the native account API. Reopen against a separately trusted head, import
+  approved membership on a second installation and apply incremental signed
+  revocation. Reject replay and competing branches in the serialized owner.
+- [x] Encrypt desktop installation, account, peer and library records and Unix
+  server keys with the shared AES-256-GCM vault. Test legacy import, mismatch,
+  interrupted migration and tampering. No secret-bearing account API is
+  exported to WASM.
+- [x] Run Kani against the exact Rust grant predicate and TLC on the bounded
+  enrollment, sharing, withdrawal and delayed delivery model. Require both
+  in the server proof suite. Add native tests, WASM compilation and the
+  in-memory authorization performance check to the CI lint dependency.
+- [x] Exercise loopback media and control, measure the in-memory decision
+  separately, and keep asymmetric work off the frame path.
+
+## P0 · Map and enforce the boundaries
+
+- [x] Locate the existing interfaces and distinguish first-party receivers from
+  external services. See the inventory below.
+- [ ] Complete per-entry-point review across every platform, RPC, HTTP, browser
+  bridge, persisted identity, recovery, relay, discovery and update path.
+- [ ] Separate personal enrollment, restricted TV enrollment, guest library
+  handoff, computer share, private-file grant and connectivity-only setup.
+- [ ] Keep guest identity, history and grants independent. Restrict movie and
+  music sharing to selected libraries. Revoking one leaves the rest intact.
+- [ ] Require explicit authority to delegate. Check the parent at approval,
+  redemption and use. Bound scope, identity, generation, lifetime and depth.
+- [ ] Enforce independent host approval for screen, keyboard/mouse, clipboard,
+  file access/transfer and administration. Refuse unimplemented operations.
+- [ ] Require trusted native approval for browser Remote grants and administrator
+  enrollment. Browser code, storage and exports must never receive a root seed.
+- [ ] Exercise positive and negative paths over real connections, including
+  restart, concurrent approval and withdrawal, stale replicas and clock changes.
+
+## P1 · One kernel in mesh-connect
+
+- [ ] Extend the existing local account, installation, pinned device and
+  recovery lifecycle. No second identity system, remote policy database,
+  password, phone, email, platform account or third-party key custodian.
+- [x] Use sealed Rust operations for owner, administrator, enrollment,
+  revocation, browse, play, download, modify, Remote, files and network.
+  Bind issuer, principal and endpoint, service, resource, time and live state.
+- [ ] Use typed checks at every resource owner. Unknown policy must deny.
+  Keep sensitive files owner-only by default and require explicit future types.
+- [ ] Require hybrid X25519 + ML-KEM-768 on first-party Iroh/noq paths,
+  direct and relayed. Check independent browser application protection.
+- [ ] Qualify every relay and discovery deployment. Label external HTTPS,
+  WebAuthn and Moonlight compatibility separately. No silent retry downgrade.
+- [ ] Bind Ed25519 and ML-DSA-65 to account and device proofs, enrollment,
+  library and computer grants, device/resource revocations, discovery and
+  authenticated release manifests. Reject missing halves and substitutions.
+- [ ] Use OS randomness, HKDF-SHA-384 for new derivations, AES-256-GCM or
+  ChaCha20-Poly1305 sessions and identity-bound, authorization-aware reuse.
+  Preserve established identity derivations until an explicit migration.
+- [ ] Bind short codes to a verified device and intent with bounded attempts,
+  single consumption, durable replay handling, expiry and explicit approval.
+- [ ] Implement a versioned authenticated AES-256-GCM credential vault,
+  independent of media. Protect wrapping keys separately, support optional
+  platform hardware, clear secret buffers and use atomic durable replacement.
+- [ ] Restore from trusted devices and offline hybrid-wrapped backups with
+  ML-DSA or SLH-DSA signatures. Use Argon2id if offering passphrase recovery.
+- [ ] Encrypt, sign and incrementally synchronize transactional account
+  records. Reject stale or conflicting updates and revocation rollback.
+
+## P2 · Verification, independence and product integration
+
+- [ ] Check all invariants below with production-code proofs and bounded models.
+  Run Kani and Verus, evaluate hax/Lean coverage, model messages with Tamarin
+  or ProVerif and concurrent state with TLC. Record bounds and assumptions.
+- [ ] Add parser fuzzing, property tests, compile failures, dependency
+  integrity (cargo-deny and cargo-vet), mandatory CI and release checks.
+- [ ] Retain optional legacy sign-in. Exercise fresh creation, enrollment,
+  recovery and sensitive approvals with all platform passkey providers absent.
+- [ ] Integrate Apple, Android, TV, desktop, WASM, NAS, Media and Remote.
+  Preserve the native trust anchor even when downloaded browser code changes.
+- [ ] Present **My device** and **Another person** separately. Under **Share
+  access**, show movie and music libraries, computers and private files.
+  Explain separate Remote approval without exposing keys, addresses or routes.
+- [ ] Check replaceable self-hosted discovery and relays, direct-only and
+  no-inbound-port use, operation without the public domain, no mandatory cloud,
+  no public peer listing, unnecessary telemetry, leaked titles or LAN access.
+  Review metadata in logs, discovery, traffic patterns and relay observations.
+
+## P3 · Compatibility and release
+
+- [ ] Migrate valid accounts and preserve explicit grants, pins, pending
+  receipts, revocations and recovery IDs. Test interruption, rollback, backup
+  restore and mixed versions. Never infer owner or broader rights during import.
+- [ ] Benchmark on x86-64 and ARM64. Require cached decisions below 1 ms,
+  zero external identity round trips, cloud accounts, classical fallbacks,
+  asymmetric operations per video frame and implicit cross-service grants.
+  These are targets. Measure handshake, reconnect and steady-state playback.
+- [ ] Keep persistent QUIC streams, bounded revocation-aware caches, local
+  storage and incremental sync. Avoid redundant crypto, serialization and
+  per-packet DB queries. Recheck stream withdrawal before removing any check.
+- [ ] Qualify source, binaries, dependencies, licenses and deployed negotiated
+  algorithms. Require complete matching proof and performance receipts.
+
+## Migration and operational limits
+
+**Upgrade both ends together.** Direct peer media uses version 2 and linked
+screens use version 5. Earlier peers cannot use those channels. Re-pairing
+does not authorize media. Reissue any previous automatic share explicitly.
+The server retires automatic handoffs and global resource defaults. Valid
+explicit shares remain subject to live parent checks and expiry. A NAS
+library selection currently represents a configured non-administrator
+library account. If that account can see several folders, selecting it
+does not isolate a single movie, music or TV folder.
+
+Back up the identity records and wrapping keys before the upgrade. Keep the
+copies separate, private and recoverable. Test restore before discarding any
+old backup. An old executable cannot read the new encrypted records. Restoring
+an older snapshot could discard later withdrawals. Reconcile revocations
+against an independently trusted checkpoint before enabling restored access.
+
+- The desktop migrator uses a pending key identifier and then commits
+  `vault.id`. On Windows the wrapping key uses DPAPI in the user's local app
+  data. Other desktops use `Bluefin/ConnectKeys` under the XDG data directory
+  or the user's local share directory. Vega uses `/data/bluefin-connect-keys`.
+- Unix servers seal the configured seed in place on first successful open.
+  Set `BLUEFIN_CONNECT_KEY_DIR` to a separate, persistent, service-owned
+  0700 directory before migration for isolation from the identity volume.
+  The default stores a 0600 `.bf-key` sibling. A copy of both can decrypt
+  the identity. Back up any `.bf-pending` file during interrupted migration
+  and allow the same installation to finish before changing key location.
+- The native account API keeps only this device's member key and signed
+  history in its ledger. It requires an existing installation key, a private
+  parent directory, an independent wrapping key and a trusted checkpoint.
+  The user must preserve the archive and credential separately. **Losing
+  every valid recovery method may permanently lock you out.** Protect the
+  public account pin and current signed history as well. Offline recovery
+  cannot establish which replicated head is current on its own.
+- The ledger is a native integration API. Existing platform logins and NAS
+  sessions do not yet universally require it. Local biometric/PIN confirmation,
+  approved recovery export, trusted checkpoint persistence and delivery of
+  changes to all devices remain integration work. The linked browser still
+  uses its existing passkey proof. A browser click cannot provide independent
+  native verification. Partitioned endpoints cannot promise instant revocation.
+- Current bounds are 1,024 distinct membership entries, 16,384 changes per
+  ledger and up to eight named recovery administrators. Secure history
+  compaction and policy rotation at those bounds need qualification.
+
+## Verification record
+
+- `cargo test --locked -p mesh-connect --features native-account,mesh-protocols`
+  exercises the new identity, session, grant, media and transport checks.
+  Use the same locked crate with `browser,mesh-protocols` and the
+  `wasm32-unknown-unknown` target to check browser compilation.
+- `gates/connect/verify.py` checks the real grant predicate with six reachability
+  conditions and the TLA+ model with 2,984 distinct states. Seven deliberately
+  incorrect variants were rejected. The model has two library resources and
+  two withdrawal epochs. It abstracts cryptography and local consent. It does
+  not model the operating system, an actual distributed ledger or the full UI.
+  The existing screen, playback and Remote verification suites ran separately.
+- On the development x86-64 host, the optimized `gates/connect/bench.rs` run
+  measured 27 ns median and 28 ns p99 over 100,000 in-memory decisions including
+  25,000 revoked cases. This excludes lookup, network, signature and storage.
+  A separate local protected video fixture delivered 600 synthetic 720p frames
+  and 60 reverse inputs in about 10 seconds (59.97 frames/s). These measurements
+  cannot predict physical devices, real capture or relayed networks.
+- The client-boundary scanner stops on the existing Apple game-file adapter
+  on both this checkout and upstream `d26425e7e`. Apple device tests, the
+  installed candidate-process fixtures, the full browser handoff and deployed
+  infrastructure remain unqualified. A green local test is not a release.
+
+## Receiver and custody inventory
+
+| Boundary | Existing implementation and acceptance check |
+| --- | --- |
+| Accounts | `account.rs`, `account/mesh_native*.rs`, `bluefin_mesh_accounts.rs`, `bluefin_mesh_device_enrollment.rs` and `bluefin_mesh_revocation.rs` handle exact intent, one-use receipt, retry, session and retirement. Check the authenticated key and live account independently. |
+| Identity | `native/identity.rs` creates ML-DSA keys and derives stable Iroh keys. `native/installation.rs` owns endpoint lifetime. `bluefin-iroh-server/src/identity.rs` leases a separate private endpoint file. Preserve pins. |
+| Pairing | `device_link.rs`, `device_link_journal.rs`, `approval_request.rs`, approval return and recovery own nonce, confirmation and restart. A route or QR cannot mint an owner. |
+| Library | `account/device_access.rs`, `account/library_link.rs`, `bluefin_mesh_device_access.rs`, `bluefin_mesh_viewer.rs`, `mesh_transport.rs`, stream authorization and managed storage handle different decisions. Check every operation at the NAS, including existing sessions. |
+| Transport | `native/tls.rs` is shared with `browser.rs`. Keep pinned inner validation separate from outer QUIC and ordinary HTTPS. Check direct HTTP adapters, probes, relay admission, LAN, RTC and directory policy too. |
+| Remote | `watch.rs` receives linked-screen traffic. `web_device_links/remote.rs` manages host lifetime. `remote/permissions.rs` limits outgoing desktop gestures. External Moonlight/Sunshine host policy is outside this repository. |
+| Compatibility | `bluefin_passkeys.rs`, `desktop_passkey.rs`, mobile platform stores and browser profiles have different guarantees. Ordinary built-in key setup is documented in [the account guide](../../crates/mesh-connect/NATIVE_ACCOUNT.md). |
+
+## Invariants and threat model
+
+- [ ] Connectivity alone confers no resource authorization.
+- [ ] Media never authorizes Remote.
+- [ ] Sharing never transfers ownership.
+- [ ] A device cannot approve its own enrollment.
+- [ ] Delegation cannot increase authority.
+- [ ] Revoked credentials cannot start a new authorized session.
+- [ ] Expired credentials cannot be reused.
+- [ ] A relay cannot read protected application data.
+- [ ] A pairing code cannot independently establish ownership.
+- [ ] A compromised media client cannot obtain administration.
+- [ ] A cryptographic downgrade cannot silently succeed.
+- [ ] A browser session cannot retrieve root private keys.
+
+Assume trusted owner state, clock, native code and local consent, protected
+key custody, correct primitives, OS entropy, compiler and hardware. Treat
+peers, relays, browser code and replicated hints as untrusted. A symbolic
+model assumes specific primitives secure against the modeled adversary.
+It cannot establish post-quantum hardness, implementation safety, traffic
+anonymity or delivery of a revocation to a partitioned owner.
+
+## Integration order and upstream qualification
+
+1. Retain Iroh 1.7, noq, rustls and private iroh-relay support.
+2. Compare existing RustCrypto and AWS-LC with libcrux, mlkem-native and
+   mldsa-native for assurance, portability, license and measured performance.
+3. Extend the existing identity and signed records while preserving pins.
+4. Evaluate embedded Cedar with differential checks against typed decisions.
+   Study Biscuit attenuation without importing a classical-only token format.
+   Compare OpenFGA, SpiceDB and Polar semantics without a network dependency.
+5. Qualify age hybrid support, secrecy, zeroize, getrandom, optional keyring,
+   Argon2id, redb/OMDB and AES-GCM-SIV for backup, custody and persistence.
+6. Exercise enrollment, restore, notifications and migration. Evaluate
+   iroh-gossip, iroh-docs, iroh-blobs, bao-tree and pkarr as data carriers only.
+7. Prove bounded transitions, implementation predicates and protocol properties.
+8. Check Media and Remote owners independently.
+9. Verify native and WASM bindings on their supported platforms.
+10. Gate releases on measurements and fresh evidence. Keep the foundation
+    reusable without requiring an Omnidia installation.
+
+## Device-bound account acceptance checklist
+
+- [ ] Give the person a persistent hybrid account ID independent of devices.
+  Generate independent device and installation keys. Authenticate each session
+  with fresh exporter-bound proof. Never use a serial, MAC address, device
+  label, OS login, fingerprint or display name as authentication.
+- [ ] Create or connect an identity with no username, email, password or
+  external account. Permit duplicate display names. Explain that loss of
+  every trusted recovery method can mean permanent loss of access.
+- [ ] Gate key use with local authentication where available. Qualify Apple
+  Face ID, Touch ID, Keychain and Secure Enclave, Android BiometricPrompt,
+  Keystore and StrongBox, Windows Hello and TPM, Linux local auth and TPM,
+  private TV storage and NAS vaults. Use protected wrapping keys when needed.
+- [ ] Use QR, short codes, discovery and nearby routes only to initiate pairing.
+  Confirm the exact device on a trusted device. Resume saved approvals after
+  closure or disconnection. TV, NAS and PWA need trusted-device approval.
+- [ ] Keep browsing and playback prompt-free inside authorized sessions.
+  Reauthenticate devices on reconnect. Require fresh owner verification to
+  share, elevated approval for computer control and administrator revocation,
+  strong local verification for recovery export and independent administrator
+  approval or recovery for ownership changes.
+- [ ] Test independent grants to three people for movie, music and TV libraries
+  with different selections. Exclude private photos, files, desktop, NAS and
+  account administration from the library workflow. Provide a device list
+  with explicit personal, server, player and revoked status.
+- [ ] Enforce signed withdrawal on new and open sessions at each receiver.
+  Bound offline authorization. Fail closed on sensitive operations without
+  fresh authority. Keep account root and other devices' secrets off clients.
+- [ ] Recover after replacing every device, using an offline high-entropy
+  credential or an independently trusted administrator. Support opt-in
+  threshold approval such as two of three. No TV, NAS or vendor reset power.
+- [ ] Prove that enrollment grants no implicit administration, a relay cannot
+  impersonate a peer, players cannot recover the root, and concurrent changes
+  and synchronization cannot expand authorization. Run proof checks in CI.

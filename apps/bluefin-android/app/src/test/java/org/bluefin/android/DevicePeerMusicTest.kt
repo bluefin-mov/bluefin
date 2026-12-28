@@ -18,7 +18,7 @@ class DevicePeerMusicTest {
             .put("grant_id", JSONArray(List(32) { grant }))
             .put("address", JSONObject().put("endpoint_id", peer.getJSONArray("endpoint_id"))
                 .put("server_certificate_sha256", peer.getJSONArray("certificate_sha256"))
-                .put("service", "bluefin/peer-media/1"))))
+                .put("service", "bluefin/peer-media/2"))))
     }
     private inner class Port : DevicePeerMusicPort {
         var current = ImportedAudioCatalog("07".repeat(32), 3, listOf(track))

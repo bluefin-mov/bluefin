@@ -23,10 +23,10 @@ pub(crate) const EXPORTER_LABEL: &[u8] = b"mesh-connect/device-binding/v1";
 const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
 const MAX_CERTIFICATE: usize = 16 * 1024;
 
-// Public origins and the outer Iroh transport must also work with conventional
-// certificates and unupgraded hosts. Only the inner Connect channel is strict.
+// External HTTPS compatibility only. Neither Connect nor Iroh uses this fallback.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn web_provider() -> CryptoProvider {
-    let mut p = rustls::crypto::ring::default_provider();
+    let mut p = iroh::tls::default_provider().as_ref().clone();
     let hybrid = rustls_provider_rustcrypto_pq::provider()
         .kx_groups
         .into_iter()
@@ -39,6 +39,7 @@ pub(super) fn web_provider() -> CryptoProvider {
 
 /// Install at native application startup, before building a reqwest client.
 /// A host's existing global provider remains under its control.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn prefer_hybrid_https() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -307,12 +308,15 @@ mod tests {
     fn connect_rejects_classical_only_client_hello() {
         let service = "bluefin-test";
         let b = DeviceIdentity::generate().unwrap();
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_protocol_versions(&[&rustls::version::TLS13])
-                .unwrap()
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth();
+        let mut classical = web_provider();
+        classical
+            .kx_groups
+            .retain(|g| g.name() == NamedGroup::X25519);
+        let config = ClientConfig::builder_with_provider(Arc::new(classical))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
         let mut config = config;
         config.alpn_protocols = vec![service.as_bytes().to_vec()];
         let mut sender =

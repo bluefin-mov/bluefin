@@ -106,6 +106,7 @@ fn name_valid(name: &str) -> bool {
 /// Internal server authorization. Never serialize it into a mesh response.
 pub struct MeshAuthorization {
     pub(crate) library_user: Uuid,
+    pub(crate) shared: bool,
     /// Server-owned account token used for internal router authorization.
     pub token: Secret,
     /// Authenticated mesh device identity supplied to the server router.
@@ -122,7 +123,8 @@ impl Service {
     /// Called once per new HTTP operation, not for every response chunk.
     pub(crate) async fn library_read_only(&self, session: &str) -> Result<bool, ApiError> {
         let row = sqlx::query(
-            "SELECT json_extract(h.value,'$.removed') AS removed,
+            "SELECT 0 AS fallback, (json_extract(h.value,'$.removed') OR
+                    COALESCE(json_extract(h.value,'$.automatic'),0)) AS removed,
                     json_extract(h.value,'$.withdrawn') AS withdrawn,
                     json_extract(h.value,'$.introducedBy') IS NOT NULL AS introduced,
                     (a.ParentSessionId IS NULL AND json_extract(h.value,'$.approved')=1 AND EXISTS (
@@ -133,8 +135,7 @@ impl Service {
                             AND p.ViewerId=s.UserId AND p.Verifier=b.Verifier
                        WHERE s.Id=a.SessionId AND s.Revoked=0 AND s.Expires>?2
                     )) IS TRUE AS verified_owner,
-                    COALESCE(json_extract(h.value,'$.resources'),
-                             json_extract(d.Peers,'$.direct_resources'),0) AS resources,
+                    COALESCE(json_extract(h.value,'$.resources'),0) AS resources,
                     json_extract(d.Peers,'$.mesh_paused') AS paused,
                     EXISTS (SELECT 1 FROM json_each(d.Peers,'$.peers') p
                       WHERE p.value=COALESCE(json_extract(h.value,'$.introducedBy'),
@@ -143,8 +144,8 @@ impl Service {
              JOIN json_each(d.Peers,'$.library_handoffs') h
                ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
              WHERE a.SessionId=?1 AND a.State='consumed'
-             UNION ALL SELECT 0,0,1,0,0,0,1 FROM BluefinDeviceAccess
-             WHERE SessionId=?1 AND State='consumed' AND ParentSessionId IS NOT NULL"
+             UNION ALL SELECT 1,0,0,1,0,0,0,1 FROM BluefinDeviceAccess
+             WHERE SessionId=?1 AND State='consumed' ORDER BY fallback LIMIT 1"
         ).bind(session).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?;
         let Some(row) = row else { return Ok(false) };
         if row.get::<bool,_>("removed") || row.get::<bool,_>("withdrawn")
@@ -2006,12 +2007,16 @@ impl Service {
         if peer.len() != 1952 || !id_valid(session_id) {
             return Err(failed());
         }
-        let row=sqlx::query("SELECT UserId,DeviceId,DeviceLabel FROM BluefinMeshSessions s
+        let row=sqlx::query("SELECT UserId,DeviceId,DeviceLabel,
+            EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=s.Id) AS shared
+            FROM BluefinMeshSessions s
             WHERE s.Id=?1 AND s.DevicePublicKey=?2 AND s.Revoked=0 AND s.Expires>?3
             AND NOT EXISTS (SELECT 1 FROM BluefinDeviceAccess a
                 WHERE a.SessionId=s.Id AND a.ParentSessionId IS NOT NULL AND NOT EXISTS (
                   SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=a.ParentSessionId
-                    AND p.UserId=s.UserId AND p.Revoked=0 AND p.Expires>?3))")
+                    AND p.UserId=s.UserId AND p.Revoked=0 AND p.Expires>?3
+                    AND p.DevicePublicKey!=s.DevicePublicKey AND a.ApprovedExpires>?3
+                    AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)))")
             .bind(session_id).bind(peer).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
         let user = Uuid::parse_str(&row.get::<String, _>("UserId")).map_err(|_| failed())?;
         self.account_allowed(state, user).await?;
@@ -2039,7 +2044,7 @@ impl Service {
                     .access_token
             }
         };
-        Ok(MeshAuthorization { library_user, token, device_id, viewer })
+        Ok(MeshAuthorization { library_user, shared: row.get("shared"), token, device_id, viewer })
     }
 }
 #[derive(Deserialize)]

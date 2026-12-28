@@ -164,12 +164,15 @@ async fn actual_binary_local_owner_shares_only_selected_existing_library_with_li
     )
     .await;
 
-    let shared = local(
-        root,
-        json!({"action":"shareLibrary","endpoint":endpoint_id}),
-    )
-    .await;
-    let invite = ConnectInvite::parse(shared["code"].as_str().unwrap()).unwrap();
+    // Even an explicitly selected administrator cannot be shared as a
+    // library. Enrollment uses a separate authenticated account ceremony.
+    share_denied(root, endpoint_id).await;
+    assert_eq!(counts(root).await, initial);
+    let enrolled = expect_http(
+        &client, &base, "POST", "/Bluefin/Accounts/Mesh/Invite", admin,
+        json!({"intent":"device_connect","accountId":user,"lifetimeSeconds":120,"includeImages":false}), 200
+    ).await;
+    let invite = ConnectInvite::parse(enrolled["code"].as_str().unwrap()).unwrap();
     assert_eq!(invite.intent, InviteIntent::DeviceConnect);
     assert_eq!(invite.service, "bluefin/connect/1");
     assert!(invite.account_hint.is_some());

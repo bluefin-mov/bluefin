@@ -518,13 +518,7 @@ private class DeviceLinkTakePicture : ActivityResultContracts.TakePicture() {
         if (!canCapture && !canImport) Text("Enter a connection code or open a bluefin link on this device.")
         HorizontalDivider()
         Text("Devices & sharing", style = MaterialTheme.typography.titleLarge)
-        settings?.let { (automatic, _) ->
-            TextButton(onClick = { changeSharing(null, !automatic) },
-                enabled = !sharing && !state.busy && view?.pending != true) {
-                Text(if (automatic) "Share library automatically · On" else "Share library automatically · Off")
-            }
-            Text("Enable for existing and future linked devices. Turning this off keeps existing grants.")
-        }
+        Text("Linking shares nothing. Choose a library for each device. Remote control needs separate approval.")
         if (view?.peers?.isEmpty() == true) Text("No linked devices yet.")
         view?.peers?.forEach { peer ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

@@ -620,6 +620,7 @@ dependencies = [
  "httparse",
  "iroh",
  "libc",
+ "mesh-connect",
  "serde",
  "serde_json",
  "tokio",
@@ -4987,6 +4988,7 @@ dependencies = [
  "rand_core 0.10.1",
  "sha3",
  "shake",
+ "zeroize",
 ]
 
 [[package]]
@@ -5309,6 +5311,7 @@ dependencies = [
  "getrandom 0.4.4",
  "identity-hash",
  "lru-slab",
+ "ml-kem",
  "rand 0.10.5",
  "rand_pcg",
  "ring",
@@ -5320,6 +5323,7 @@ dependencies = [
  "tinyvec",
  "tracing",
  "web-time",
+ "zeroize",
 ]
 
 [[package]]

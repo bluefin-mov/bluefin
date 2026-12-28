@@ -48,11 +48,13 @@ async fn peer_media_direct_reads_are_pairwise_and_revocable() {
     let mut known = PeerMediaReader::connect(&tv, RelayPolicy::direct_only(), &share)
         .await
         .unwrap();
+    assert_eq!(known.verified_resource(), None);
     let first = known
         .read_range(MediaReadRange::new(0, 10).unwrap())
         .await
         .unwrap();
     assert_eq!(first.as_slice(), &AUDIO[..10]);
+    assert_eq!(known.verified_resource(), Some([9; 32]));
     let final_bytes = known.read_payload(10, MAX_READ).await.unwrap();
     assert_eq!(final_bytes.as_slice(), &AUDIO[10..]);
     assert_eq!(first.as_ref(), &AUDIO[..10]);

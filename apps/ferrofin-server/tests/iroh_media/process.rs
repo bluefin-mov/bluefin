@@ -305,7 +305,7 @@ async fn opted_in(seed: &Seed, cap: &Value, token: &str) -> (SocketAddr, String,
         0o600
     );
     let key = std::fs::read(identity).unwrap();
-    assert_eq!(key.len(), 32);
+    assert!(key.starts_with(b"BFCV\x01") && key.len() > 32);
     let ep = endpoint(IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
     let conn = ep
         .connect(

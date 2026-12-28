@@ -745,60 +745,24 @@ fn desktop_library_fresh_receiver_keeps_both_sources_after_first_adoption_and_re
 }
 
 #[test]
-fn existing_link_can_be_shared_once_or_automatically_for_one_account() {
+fn sharing_one_link_does_not_enable_future_peers_or_legacy_preferences() {
     let (mut store, _, context) = fixture(false);
     let installation = context.seed;
     let peer = context.peers[0];
     let route = saved(&store).unwrap().receivers[0].route.clone();
-    let owner = |scope: &str| Authority {
-        scope: scope.to_string(),
-        route: route.clone(),
-        credential: Value::Null,
+    let share = |automatic| LocalAction::Sharing {
+        owner: Authority { scope: "library".to_string(), route: route.clone(), credential: Value::Null },
+        installation, peers: vec![peer], automatic,
     };
-    let capture = |store: &mut Memory, scope: &str| {
-        local(
-            store,
-            LocalAction::CaptureMany {
-                operation: crate::library_handoff::operation(*uuid::Uuid::new_v4().as_bytes()),
-                installation,
-                primary: Some(owner(scope)),
-                source_ids: vec![],
-            },
-        )
-        .unwrap();
-        saved(store)
-            .unwrap()
-            .handoffs
-            .intents
-            .last()
-            .unwrap()
-            .consent
-            .is_some()
-    };
-    assert!(!capture(&mut store, "library"));
-    for automatic in [None, Some(true), Some(true)] {
-        local(
-            &mut store,
-            LocalAction::Sharing {
-                owner: owner("library"),
-                installation,
-                peers: vec![peer],
-                automatic,
-            },
-        )
-        .unwrap();
-        let journal = saved(&store).unwrap();
-        assert_eq!(journal.automatic_scope.is_some(), automatic.is_some());
-        assert_eq!(
-            journal
-                .handoffs
-                .intents
-                .iter()
-                .filter(|i| i.peer == Some(peer))
-                .count(),
-            1
-        );
-    }
-    assert!(capture(&mut store, "library"));
-    assert!(!capture(&mut store, "different"));
+    assert!(local(&mut store, share(Some(true))).is_err());
+    local(&mut store, share(None)).unwrap();
+    local(&mut store, share(None)).unwrap();
+    local(&mut store, LocalAction::Capture {
+        operation: crate::library_handoff::operation(*uuid::Uuid::new_v4().as_bytes()),
+        installation, consent: None,
+    }).unwrap();
+    let journal = saved(&store).unwrap();
+    assert!(journal.automatic_scope.is_none());
+    assert_eq!(journal.handoffs.intents.iter().filter(|i| i.peer == Some(peer)).count(),1);
+    assert!(journal.handoffs.intents.last().unwrap().consent.is_none());
 }

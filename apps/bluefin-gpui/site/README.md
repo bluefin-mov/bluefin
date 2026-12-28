@@ -823,13 +823,10 @@ remain under the control of their issuing library.
 A complete invitation can be saved while its issuer is offline. Unlock
 the same profiles before expiry so the devices can exchange receipts.
 After approval each new library session connects directly to its host.
-Connect asks before sharing by default. You can share with a linked device
-later, or enable **Share library automatically** for the selected library on
-this installation. This offers the library to existing and new links.
-Turning off automatic sharing keeps existing grants. Use **Stop sharing**
-to withdraw a grant. A trusted library host can also use a verified introduction
-through a paired peer when the owner enables network sharing. Introductions
-do not copy the owner's contact list or create another trusted introducer.
+Linking a device leaves library access unchanged. Choose a linked device,
+select the library and confirm sharing for that recipient. Use **Stop sharing**
+to withdraw that grant. An introduction can help find a route. Only the owner
+can approve another recipient. Remote control requires separate approval.
 
 **Use existing passkey** can restore a previously saved library from a reachable
 host. A persistent profile uses a second WebAuthn PRF result to encrypt its

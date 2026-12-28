@@ -26,7 +26,9 @@ impl Service {
                 SELECT s.Id,s.UserId,a.ParentSessionId,min(path.expires,s.Expires),path.depth+1
                 FROM path JOIN BluefinMeshSessions s ON s.Id=path.parent AND s.UserId=path.user
                 LEFT JOIN BluefinDeviceAccess a ON a.SessionId=s.Id
-                WHERE path.depth<32 AND s.Revoked=0 AND s.Expires>?3
+                WHERE path.depth=0 AND s.Revoked=0 AND s.Expires>?3
+                  AND s.DevicePublicKey!=?2
+                  AND NOT EXISTS(SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=s.Id)
             ) SELECT EXISTS (
                 SELECT 1 FROM BluefinMeshSessions s
                 JOIN BluefinMeshAuthority authority ON authority.Id=1
@@ -35,6 +37,7 @@ impl Service {
                 LEFT JOIN BluefinSharedSessions shared ON shared.SessionId=s.Id
                 LEFT JOIN BluefinSessionViewers v ON v.SessionId=shared.SessionId
                 WHERE s.Id=?1 AND s.DevicePublicKey=?2 AND s.Revoked=0 AND s.Expires>?3
+                  AND (shared.SessionId IS NOT NULL)=?12
                   AND authority.LiveEpoch=?4 AND s.UserId=?5 AND s.DeviceId=?11
                   AND EXISTS (SELECT 1 FROM path WHERE parent IS NULL)
                   AND ((?6 IS NULL AND (shared.SessionId IS NULL OR
@@ -62,6 +65,7 @@ impl Service {
         .bind(i32::from(PermissionKind::EnableRemoteAccess))
         .bind(i32::from(PermissionKind::IsDisabled))
         .bind(&admitted.device_id)
+        .bind(admitted.shared)
         .fetch_one(self.db.pool())
         .await
         .map_err(storage)?;

@@ -1,0 +1,748 @@
+//! Native-only account authority. An installation key authenticates transport,
+//! a separate device key proves membership, and neither is the account root.
+//! A trusted native UI must verify the person locally before issuing a change.
+//! Persist a verified change with compare-and-swap on the old head before
+//! publication. The owner must supply its own pinned account and current head.
+//! Network replicas are only sources of signed candidate records.
+use crate::{
+    Error, Result,
+    native::{DeviceIdentity, PqcConnection, identity::verify_hybrid},
+    protocol::ML_DSA_65_PUBLIC_KEY_BYTES,
+    resource_grant::Subject,
+};
+use age::secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha384};
+use std::collections::BTreeMap;
+use zeroize::Zeroizing;
+
+pub mod ledger;
+
+type Id = [u8; 32];
+const ACCOUNT: &[u8] = b"bluefin/connect/account/v1\0";
+const CHANGE: &[u8] = b"bluefin/connect/account/change/v1\0";
+const SESSION: &[u8] = b"bluefin/connect/account/session/v1\0";
+const JOIN: &[u8] = b"bluefin/connect/account/join/v1\0";
+const VOTE: &[u8] = b"bluefin/connect/account/recovery-vote/v1\0";
+const MAX_TRUSTEES: usize = 8;
+const MAX_ENTRIES: usize = 1024;
+
+fn require(valid: bool) -> Result<()> {
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Authentication)
+    }
+}
+fn digest(domain: &[u8], fields: &[&[u8]]) -> Id {
+    let mut h = Sha384::new();
+    h.update(domain);
+    for field in fields {
+        h.update((field.len() as u64).to_be_bytes());
+        h.update(field);
+    }
+    let mut id = [0; 32];
+    id.copy_from_slice(&h.finalize()[..32]);
+    id
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublicKey {
+    ed: Id,
+    pq: Vec<u8>,
+}
+impl PublicKey {
+    pub fn of(key: &DeviceIdentity) -> Result<Self> {
+        Ok(Self {
+            ed: key.listener_endpoint_id()?,
+            pq: key.public_key(),
+        })
+    }
+    pub fn id(&self) -> Id {
+        digest(ACCOUNT, &[&self.ed, &self.pq])
+    }
+    fn distinct(&self, other: &Self) -> bool {
+        self.ed != other.ed && self.pq != other.pq
+    }
+    fn verify(&self, msg: &[u8], proof: &[u8]) -> Result<()> {
+        require(self.pq.len() == ML_DSA_65_PUBLIC_KEY_BYTES && self.ed != [0; 32])?;
+        verify_hybrid(&self.ed, &self.pq, msg, proof)
+    }
+}
+
+/// No platform label, device name or network address can select a role.
+/// Only an offline root can add an administrator. Other roles confer no
+/// resource grants. A TV, browser or server cannot manage this account.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Administrator = 1,
+    Personal = 2,
+    Player = 3,
+    Server = 4,
+    Browser = 5,
+}
+
+/// A request proves possession of both independent keys. The live head is a
+/// one-use challenge. A short routing code never appears in this transcript.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    device: PublicKey,
+    installation: PublicKey,
+    role: Role,
+    device_proof: Vec<u8>,
+    installation_proof: Vec<u8>,
+}
+impl Request {
+    fn message(&self, head: Id) -> Vec<u8> {
+        [
+            JOIN,
+            &head,
+            &self.device.id(),
+            &self.installation.id(),
+            &[self.role as u8],
+        ]
+        .concat()
+    }
+    pub fn prepare(
+        head: Id,
+        device: &DeviceIdentity,
+        installation: &DeviceIdentity,
+        role: Role,
+    ) -> Result<Self> {
+        let mut request = Self {
+            device: PublicKey::of(device)?,
+            installation: PublicKey::of(installation)?,
+            role,
+            device_proof: Vec::new(),
+            installation_proof: Vec::new(),
+        };
+        require(request.device.distinct(&request.installation))?;
+        let message = request.message(head);
+        request.device_proof = device.sign_hybrid(&message)?;
+        request.installation_proof = installation.sign_hybrid(&message)?;
+        Ok(request)
+    }
+    pub fn device_id(&self) -> Id {
+        self.device.id()
+    }
+    pub fn installation_id(&self) -> Id {
+        self.installation.id()
+    }
+    pub fn role(&self) -> Role {
+        self.role
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Enroll(Box<Request>),
+    Revoke(Id),
+    /// A root or a previously configured quorum replaces all old memberships.
+    Recover(Box<Request>),
+    /// Only the offline root can select recovery administrators. Use an empty
+    /// list and a zero threshold to disable device recovery.
+    RecoveryPolicy {
+        administrators: Vec<Id>,
+        threshold: u8,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vote {
+    administrator: Id,
+    proof: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    previous: Id,
+    signer: Id,
+    action: Action,
+    votes: Vec<Vote>,
+    proof: Vec<u8>,
+}
+impl Change {
+    fn message(&self, account: Id) -> Vec<u8> {
+        let (tag, subject) = match &self.action {
+            Action::Enroll(r) => (1, r.message(self.previous)),
+            Action::Revoke(id) => (2, id.to_vec()),
+            Action::Recover(r) => (3, r.message(self.previous)),
+            Action::RecoveryPolicy {
+                administrators,
+                threshold,
+            } => {
+                let mut transcript = vec![*threshold];
+                for id in administrators {
+                    transcript.extend_from_slice(id);
+                }
+                (4, transcript)
+            }
+        };
+        [
+            CHANGE,
+            &account,
+            &self.previous,
+            &self.signer,
+            &[tag],
+            &subject,
+        ]
+        .concat()
+    }
+}
+
+/// Keep the archive and the credential in separate offline locations.
+/// Neither is a device key. No secret conversion is exported through account::call.
+pub struct Recovery {
+    pub archive: Vec<u8>,
+    pub credential: SecretString,
+}
+
+/// No Clone, serde, Debug or seed export for an open account root.
+pub struct Root(DeviceIdentity);
+impl Root {
+    pub fn create() -> Result<(Self, Recovery)> {
+        let root = Self(DeviceIdentity::generate()?);
+        let key = age::pq::Identity::generate();
+        let seed = root.0.export_seed();
+        let archive = age::encrypt(&key.to_public(), seed.as_ref()).map_err(|_| Error::Crypto)?;
+        let credential = key.to_string();
+        Ok((
+            root,
+            Recovery {
+                archive,
+                credential,
+            },
+        ))
+    }
+    pub fn public(&self) -> Result<PublicKey> {
+        PublicKey::of(&self.0)
+    }
+    pub fn recover(expected: Id, archive: &[u8], credential: &SecretString) -> Result<Self> {
+        require(
+            !archive.is_empty()
+                && archive.len() <= 8192
+                && credential.expose_secret().len() <= 4096,
+        )?;
+        let key: age::pq::Identity = credential
+            .expose_secret()
+            .parse()
+            .map_err(|_| Error::Authentication)?;
+        let plain = Zeroizing::new(age::decrypt(&key, archive).map_err(|_| Error::Authentication)?);
+        let seed =
+            Zeroizing::new(<Id>::try_from(plain.as_slice()).map_err(|_| Error::Authentication)?);
+        let root = Self(DeviceIdentity::from_seed(*seed)?);
+        require(root.public()?.id() == expected)?;
+        Ok(root)
+    }
+    pub fn approve(&self, account: &Account, action: Action) -> Result<Change> {
+        require(self.public()? == account.root)?;
+        account.sign(&self.0, action, Vec::new())
+    }
+}
+
+struct Member {
+    device: PublicKey,
+    installation: PublicKey,
+    role: Role,
+    revoked: bool,
+}
+
+pub struct Account {
+    root: PublicKey,
+    head: Id,
+    devices: BTreeMap<Id, Member>,
+    recovery: Option<(Vec<Id>, u8)>,
+}
+impl Account {
+    /// Start only from an independently pinned root. A recovery archive or a
+    /// replica must never choose the expected account or rollback checkpoint.
+    pub fn new(root: PublicKey, expected: Id) -> Result<Self> {
+        require(root.id() == expected && root.pq.len() == ML_DSA_65_PUBLIC_KEY_BYTES)?;
+        Ok(Self {
+            root,
+            head: expected,
+            devices: BTreeMap::new(),
+            recovery: None,
+        })
+    }
+    pub fn id(&self) -> Id {
+        self.root.id()
+    }
+    pub fn head(&self) -> Id {
+        self.head
+    }
+    pub fn active_role(&self, device: &Id) -> Option<Role> {
+        self.devices
+            .get(device)
+            .filter(|d| !d.revoked)
+            .map(|d| d.role)
+    }
+    pub fn approve(&self, administrator: &DeviceIdentity, action: Action) -> Result<Change> {
+        require(
+            self.active_role(&PublicKey::of(administrator)?.id()) == Some(Role::Administrator),
+        )?;
+        self.sign(administrator, action, Vec::new())
+    }
+    fn vote_message(&self, replacement: &Request) -> Vec<u8> {
+        [VOTE, &self.id(), &replacement.message(self.head)].concat()
+    }
+    fn trustee(&self, id: &Id) -> Result<&PublicKey> {
+        let (allowed, _) = self.recovery.as_ref().ok_or(Error::Authentication)?;
+        require(allowed.contains(id) && self.active_role(id) == Some(Role::Administrator))?;
+        Ok(&self.devices.get(id).ok_or(Error::Authentication)?.device)
+    }
+    /// Confirm the exact replacement on each independent native device.
+    /// A vote is valid for this account head and these two fresh keys only.
+    pub fn vote(&self, signer: &DeviceIdentity, replacement: &Request) -> Result<Vote> {
+        let administrator = PublicKey::of(signer)?.id();
+        self.trustee(&administrator)?;
+        require(replacement.role == Role::Administrator)?;
+        let message = replacement.message(self.head);
+        replacement
+            .device
+            .verify(&message, &replacement.device_proof)?;
+        replacement
+            .installation
+            .verify(&message, &replacement.installation_proof)?;
+        Ok(Vote {
+            administrator,
+            proof: signer.sign_hybrid(&self.vote_message(replacement))?,
+        })
+    }
+    /// The initiating trustee contributes the final approval by signing the
+    /// change. Additional votes must come from different named trustees.
+    pub fn replace_with_votes(
+        &self,
+        signer: &DeviceIdentity,
+        replacement: Request,
+        votes: Vec<Vote>,
+    ) -> Result<Change> {
+        self.sign(signer, Action::Recover(Box::new(replacement)), votes)
+    }
+    fn sign(&self, signer: &DeviceIdentity, action: Action, votes: Vec<Vote>) -> Result<Change> {
+        let mut next = Change {
+            previous: self.head,
+            signer: PublicKey::of(signer)?.id(),
+            action,
+            votes,
+            proof: Vec::new(),
+        };
+        self.validate(&next)?;
+        next.proof = signer.sign_hybrid(&next.message(self.id()))?;
+        Ok(next)
+    }
+    fn validate(&self, change: &Change) -> Result<&PublicKey> {
+        require(change.previous == self.head)?;
+        let root = change.signer == self.id();
+        let key = if root {
+            &self.root
+        } else {
+            let current = self
+                .devices
+                .get(&change.signer)
+                .ok_or(Error::Authentication)?;
+            require(!current.revoked && current.role == Role::Administrator)?;
+            &current.device
+        };
+        require(change.votes.is_empty() || (!root && matches!(change.action, Action::Recover(_))))?;
+        match &change.action {
+            Action::RecoveryPolicy {
+                administrators,
+                threshold,
+            } => {
+                require(
+                    root && administrators.len() <= MAX_TRUSTEES
+                        && usize::from(*threshold) <= administrators.len()
+                        && (*threshold == 0) == administrators.is_empty(),
+                )?;
+                for (i, id) in administrators.iter().enumerate() {
+                    require(
+                        !administrators[..i].contains(id)
+                            && self.active_role(id) == Some(Role::Administrator),
+                    )?;
+                }
+            }
+            Action::Revoke(id) => {
+                let role = self.active_role(id).ok_or(Error::Authentication)?;
+                require(*id != change.signer && (root || role != Role::Administrator))?;
+            }
+            Action::Enroll(r) | Action::Recover(r) => {
+                let reset = matches!(change.action, Action::Recover(_));
+                if reset {
+                    require(r.role == Role::Administrator)?;
+                    if !root {
+                        self.trustee(&change.signer)?;
+                        let (_, threshold) = self.recovery.as_ref().ok_or(Error::Authentication)?;
+                        require(change.votes.len() + 1 == usize::from(*threshold))?;
+                        let statement = self.vote_message(r);
+                        for (i, vote) in change.votes.iter().enumerate() {
+                            require(
+                                vote.administrator != change.signer
+                                    && !change.votes[..i]
+                                        .iter()
+                                        .any(|v| v.administrator == vote.administrator),
+                            )?;
+                            self.trustee(&vote.administrator)?
+                                .verify(&statement, &vote.proof)?;
+                        }
+                    }
+                } else {
+                    require(root || r.role != Role::Administrator)?;
+                }
+                require(self.devices.len() < MAX_ENTRIES && r.device.distinct(&r.installation))?;
+                for k in [&r.device, &r.installation] {
+                    require(
+                        k.distinct(&self.root)
+                            && self
+                                .devices
+                                .values()
+                                .all(|d| d.device.distinct(k) && d.installation.distinct(k)),
+                    )?;
+                }
+                let message = r.message(self.head);
+                r.device.verify(&message, &r.device_proof)?;
+                r.installation.verify(&message, &r.installation_proof)?;
+            }
+        }
+        Ok(key)
+    }
+    /// Use only inside the resource owner's serialized state transition.
+    /// Stale branches never merge, even when each signature is valid.
+    pub fn apply(&mut self, change: &Change) -> Result<()> {
+        let head = self.verify_change(change)?;
+        self.advance(change, head);
+        Ok(())
+    }
+    fn verify_change(&self, change: &Change) -> Result<Id> {
+        let message = change.message(self.id());
+        self.validate(change)?.verify(&message, &change.proof)?;
+        Ok(digest(CHANGE, &[&message, &change.proof]))
+    }
+    fn advance(&mut self, change: &Change, head: Id) {
+        match &change.action {
+            Action::RecoveryPolicy {
+                administrators,
+                threshold,
+            } => {
+                self.recovery = (*threshold > 0).then(|| (administrators.clone(), *threshold));
+            }
+            Action::Revoke(id) => {
+                self.devices.get_mut(id).expect("validated member").revoked = true
+            }
+            Action::Enroll(r) | Action::Recover(r) => {
+                if matches!(change.action, Action::Recover(_)) {
+                    self.recovery = None;
+                    for entry in self.devices.values_mut() {
+                        entry.revoked = true;
+                    }
+                }
+                self.devices.insert(
+                    r.device.id(),
+                    Member {
+                        device: r.device.clone(),
+                        installation: r.installation.clone(),
+                        role: r.role,
+                        revoked: false,
+                    },
+                );
+            }
+        }
+        self.head = head;
+    }
+    /// The server checks the authenticated installation as well as the device
+    /// signature. A TLS exporter is unique to this connection and service.
+    pub fn authenticate<'a>(
+        &'a self,
+        connection: &'a PqcConnection,
+        proof: &SessionProof,
+    ) -> Result<Session<'a>> {
+        let peer = connection.peer_device().ok_or(Error::Authentication)?;
+        let d = self
+            .devices
+            .get(&proof.device)
+            .ok_or(Error::Authentication)?;
+        require(!connection.is_closed() && !d.revoked && peer.public_key() == d.installation.pq)?;
+        let message = session_message(self.id(), self.head, proof.device, connection.binding());
+        d.installation.verify(&message, &proof.installation_proof)?;
+        d.device.verify(&message, &proof.device_proof)?;
+        Ok(Session {
+            connection,
+            member: d,
+            account: self.id(),
+        })
+    }
+}
+
+fn session_message(account: Id, head: Id, device: Id, binding: Id) -> Vec<u8> {
+    [SESSION, &account, &head, &device, &binding].concat()
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionProof {
+    device: Id,
+    installation_proof: Vec<u8>,
+    device_proof: Vec<u8>,
+}
+impl SessionProof {
+    pub fn create(
+        account: Id,
+        head: Id,
+        device: &DeviceIdentity,
+        installation: &DeviceIdentity,
+        channel: &PqcConnection,
+    ) -> Result<Self> {
+        require(!channel.is_closed())?;
+        let id = PublicKey::of(device)?.id();
+        let message = session_message(account, head, id, channel.binding());
+        Ok(Self {
+            device: id,
+            installation_proof: installation.sign_hybrid(&message)?,
+            device_proof: device.sign_hybrid(&message)?,
+        })
+    }
+}
+
+/// A session identifies one member under a borrowed owner snapshot. It is
+/// deliberately not a resource permit. Drop before applying any new change.
+pub struct Session<'a> {
+    connection: &'a PqcConnection,
+    member: &'a Member,
+    account: Id,
+}
+impl Session<'_> {
+    pub fn subject(&self) -> Result<Subject> {
+        require(!self.connection.is_closed())?;
+        Ok(Subject {
+            account: self.account,
+            endpoint: self.member.installation.ed,
+        })
+    }
+    pub fn role(&self) -> Role {
+        self.member.role
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::PqcEndpoint;
+    fn key() -> DeviceIdentity {
+        DeviceIdentity::generate().unwrap()
+    }
+    fn enroll(a: &Account, d: &DeviceIdentity, i: &DeviceIdentity, r: Role) -> Action {
+        Action::Enroll(Box::new(Request::prepare(a.head(), d, i, r).unwrap()))
+    }
+    fn setup() -> (Account, DeviceIdentity, Recovery) {
+        let (root, backup) = Root::create().unwrap();
+        let public = root.public().unwrap();
+        let id = public.id();
+        let mut a = Account::new(public, id).unwrap();
+        let admin = key();
+        let first = root
+            .approve(&a, enroll(&a, &admin, &key(), Role::Administrator))
+            .unwrap();
+        a.apply(&first).unwrap();
+        (a, admin, backup)
+    }
+    #[test]
+    fn approvals_are_explicit_nontransferable_and_serialized() {
+        let (mut a, admin, _) = setup();
+        let player = key();
+        let install = key();
+        let pid = PublicKey::of(&player).unwrap().id();
+        assert!(Request::prepare(a.head(), &player, &player, Role::Personal).is_err());
+        assert!(
+            a.approve(&player, enroll(&a, &player, &install, Role::Player))
+                .is_err()
+        );
+        assert!(
+            a.approve(&admin, enroll(&a, &player, &install, Role::Administrator))
+                .is_err()
+        );
+        let change = a
+            .approve(&admin, enroll(&a, &player, &install, Role::Player))
+            .unwrap();
+        let concurrent = a
+            .approve(&admin, enroll(&a, &key(), &key(), Role::Personal))
+            .unwrap();
+        for bit in [0, 64] {
+            let mut invalid = change.clone();
+            invalid.proof[bit] ^= 1;
+            assert!(a.apply(&invalid).is_err());
+        }
+        let mut other = change.clone();
+        let Action::Enroll(request) = &mut other.action else {
+            panic!()
+        };
+        request.role = Role::Administrator;
+        assert!(a.apply(&other).is_err());
+        a.apply(&serde_json::from_slice(&serde_json::to_vec(&change).unwrap()).unwrap())
+            .unwrap();
+        assert!(a.apply(&concurrent).is_err());
+        assert!(a.apply(&change).is_err());
+        assert_eq!(
+            a.active_role(&pid).map(|r| r as u8),
+            Some(Role::Player as u8)
+        );
+        assert!(
+            a.approve(&player, enroll(&a, &key(), &key(), Role::Personal))
+                .is_err()
+        );
+        let revoke = a.approve(&admin, Action::Revoke(pid)).unwrap();
+        a.apply(&revoke).unwrap();
+        assert!(a.active_role(&pid).is_none());
+        assert!(
+            a.approve(&admin, enroll(&a, &player, &key(), Role::Personal))
+                .is_err()
+        );
+        assert!(
+            a.approve(&admin, enroll(&a, &key(), &install, Role::Server))
+                .is_err()
+        );
+    }
+    #[test]
+    fn offline_replacement_keeps_the_account_and_retires_all_old_keys() {
+        let (mut a, admin, mut recovery) = setup();
+        let id = a.id();
+        let other = Root::create().unwrap().1;
+        assert!(Root::recover(id, &other.archive, &recovery.credential).is_err());
+        assert!(Root::recover([1; 32], &recovery.archive, &recovery.credential).is_err());
+        let root = Root::recover(id, &recovery.archive, &recovery.credential).unwrap();
+        *recovery.archive.last_mut().unwrap() ^= 1;
+        assert!(Root::recover(id, &recovery.archive, &recovery.credential).is_err());
+        let new = key();
+        let action = Action::Recover(Box::new(
+            Request::prepare(a.head(), &new, &key(), Role::Administrator).unwrap(),
+        ));
+        assert!(a.approve(&admin, action.clone()).is_err());
+        let change = root.approve(&a, action).unwrap();
+        a.apply(&change).unwrap();
+        assert_eq!(id, a.id());
+        assert!(
+            a.active_role(&PublicKey::of(&admin).unwrap().id())
+                .is_none()
+        );
+        assert!(
+            a.approve(&admin, enroll(&a, &key(), &key(), Role::Player))
+                .is_err()
+        );
+        assert!(
+            a.approve(&new, enroll(&a, &key(), &key(), Role::Player))
+                .is_ok()
+        );
+    }
+    #[test]
+    fn recovery_requires_distinct_named_administrators_on_the_same_head() {
+        let (mut a, first, recovery) = setup();
+        let root = Root::recover(a.id(), &recovery.archive, &recovery.credential).unwrap();
+        let second = key();
+        let third = key();
+        let tv = key();
+        for (device, role) in [
+            (&second, Role::Administrator),
+            (&third, Role::Administrator),
+            (&tv, Role::Player),
+        ] {
+            let change = root.approve(&a, enroll(&a, device, &key(), role)).unwrap();
+            a.apply(&change).unwrap();
+        }
+        let id = |d| PublicKey::of(d).unwrap().id();
+        let policy = |devices| Action::RecoveryPolicy {
+            administrators: devices,
+            threshold: 2,
+        };
+        assert!(root.approve(&a, policy(vec![id(&first), id(&tv)])).is_err());
+        assert!(
+            root.approve(&a, policy(vec![id(&first), id(&first)]))
+                .is_err()
+        );
+        let opt = policy(vec![id(&first), id(&second), id(&third)]);
+        assert!(a.approve(&first, opt.clone()).is_err());
+        a.apply(&root.approve(&a, opt).unwrap()).unwrap();
+        let replacement = key();
+        let request =
+            Request::prepare(a.head(), &replacement, &key(), Role::Administrator).unwrap();
+        assert!(a.vote(&tv, &request).is_err());
+        assert!(
+            a.replace_with_votes(&first, request.clone(), vec![])
+                .is_err()
+        );
+        assert!(
+            a.replace_with_votes(
+                &first,
+                request.clone(),
+                vec![a.vote(&first, &request).unwrap()]
+            )
+            .is_err()
+        );
+        let vote = a.vote(&second, &request).unwrap();
+        let other = Request::prepare(a.head(), &key(), &key(), Role::Administrator).unwrap();
+        assert!(
+            a.replace_with_votes(&first, other, vec![vote.clone()])
+                .is_err()
+        );
+        let change = a.replace_with_votes(&first, request, vec![vote]).unwrap();
+        let mut stripped = change.clone();
+        stripped.votes.clear();
+        assert!(a.apply(&stripped).is_err());
+        a.apply(&change).unwrap();
+        assert!(a.recovery.is_none());
+        assert!(a.active_role(&id(&first)).is_none());
+        assert!(a.active_role(&id(&third)).is_none());
+        assert!(a.active_role(&id(&replacement)) == Some(Role::Administrator));
+        assert!(a.apply(&change).is_err());
+    }
+    #[tokio::test]
+    async fn real_session_requires_device_and_installation_and_cannot_cross_connections() {
+        let (mut a, admin, _) = setup();
+        let device = key();
+        let install = key();
+        let change = a
+            .approve(&admin, enroll(&a, &device, &install, Role::Personal))
+            .unwrap();
+        a.apply(&change).unwrap();
+        let server = PqcEndpoint::server(
+            &key(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            "bluefin/connect/1",
+        )
+        .await
+        .unwrap();
+        let client = PqcEndpoint::client(&install).await.unwrap();
+        let address = server.server_address().unwrap();
+        let (c, s) = tokio::join!(client.connect_server(&address), server.accept());
+        let (mut c, mut s) = (c.unwrap(), s.unwrap());
+        let proof = SessionProof::create(a.id(), a.head(), &device, &install, &c).unwrap();
+        let (sent, received) = tokio::join!(c.send(&proof), s.receive::<SessionProof>());
+        sent.unwrap();
+        let proof = received.unwrap();
+        let peer = a.authenticate(&s, &proof).unwrap();
+        assert_eq!(peer.subject().unwrap().account, a.id());
+        assert_eq!(
+            peer.subject().unwrap().endpoint,
+            install.listener_endpoint_id().unwrap()
+        );
+        let wrong = SessionProof::create(a.id(), a.head(), &device, &key(), &c).unwrap();
+        assert!(a.authenticate(&s, &wrong).is_err());
+        let (second, another) = tokio::join!(client.connect_server(&address), server.accept());
+        let second = second.unwrap();
+        let another = another.unwrap();
+        assert!(a.authenticate(&another, &proof).is_err());
+        let revoked = a.approve(&admin, Action::Revoke(proof.device)).unwrap();
+        a.apply(&revoked).unwrap();
+        assert!(a.authenticate(&s, &proof).is_err());
+        let fresh = SessionProof::create(a.id(), a.head(), &device, &install, &second).unwrap();
+        assert!(a.authenticate(&another, &fresh).is_err());
+        drop((c, s, second, another));
+        tokio::join!(client.close(), server.close());
+    }
+}

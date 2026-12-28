@@ -193,7 +193,7 @@ impl Server {
             .datagram_send_buffer_size(0)
             .max_idle_timeout(Some(IDLE.try_into()?))
             .build();
-        let endpoint = Endpoint::builder(iroh::endpoint::presets::Minimal)
+        let endpoint = bluefin_mesh_connect::transport::endpoint_builder()?
             .clear_ip_transports()
             .clear_relay_transports()
             .clear_address_lookup()

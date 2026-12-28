@@ -1,10 +1,13 @@
 //! Standalone, pinned-peer QUIC handshake probe. This is not a media tunnel.
 use super::*;
-use iroh::{endpoint::presets::Minimal, Endpoint, EndpointAddr, EndpointId};
+use iroh::{EndpointAddr, EndpointId};
+#[cfg(test)]
+use iroh::{Endpoint, endpoint::presets::Minimal};
 use std::net::SocketAddr;
 pub const ALPN: &[u8] = b"bluefin/apple-probe/1";
 async fn connect(peer: EndpointId, addr: SocketAddr) -> Result<Value> {
-    let endpoint = Endpoint::builder(Minimal)
+    let endpoint = bluefin_mesh_connect::transport::endpoint_builder()
+        .map_err(|_| err("Hybrid transport unavailable"))?
         .bind()
         .await
         .map_err(|_| err("Iroh endpoint unavailable"))?;

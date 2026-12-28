@@ -24,7 +24,7 @@ internal class DeviceLibraryHandoffs(private val store: MeshStore, private val s
     fun sharing(scope: String, peers: List<DeviceLinkPeer>): Pair<Boolean, Set<DeviceLinkPeer>> = synchronized(lock) {
         val journal = load().second
         val existing = items(journal)
-        (journal.optString("automaticScope") == scope) to peers.filter { peer ->
+        false to peers.filter { peer ->
             existing.any { matches(it, peer, scope) }
         }.toSet()
     }
@@ -36,19 +36,21 @@ internal class DeviceLibraryHandoffs(private val store: MeshStore, private val s
         val entries = journal.getJSONArray("items")
         val before = entries.length()
         val wasEnabled = journal.optString("automaticScope") == scope
-        if (automatic == true) journal.put("automaticScope", scope)
-        else if (automatic == false && wasEnabled) journal.remove("automaticScope")
+        require(automatic == false || (automatic == null && peers.size == 1)) {
+            "Choose one linked device for this library."
+        }
+        if (wasEnabled) journal.remove("automaticScope")
         if (automatic != false) for (peer in peers.distinct()) {
             if (items(journal).any { value ->
                 value.optString("issuerScope") == scope && !value.isNull("peer") &&
                     DeviceLinkPeer.parse(value.getJSONObject("peer")) == peer &&
-                    (automatic == true || !value.optBoolean("cancelled"))
+                    !value.optBoolean("cancelled")
             }) continue
             check(entries.length() < 256) { "Too many library grants." }
             entries.put(JSONObject().put("requestId", java.util.UUID.randomUUID().toString().replace("-", ""))
                 .put("issuerScope", scope).put("peer", peer.json()).put("cancelled", false))
         }
-        if (entries.length() != before || (automatic != null && automatic != wasEnabled)) save(record, journal)
+        if (entries.length() != before || wasEnabled) save(record, journal)
     }
 
     fun begin(requestId: String, issuerScope: String?) = beginScopes(requestId, listOfNotNull(issuerScope))

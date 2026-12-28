@@ -48,7 +48,7 @@ must accompany the transport checks; source inspection is not runtime evidence.
 
 In Standalone Connect, select a linked recipient and a local audio file, then
 choose Share selected song. The browser verifies audio decoding, hashes every
-byte in bounded slices, and issues the existing `bluefin/peer-media/1` grant for
+byte in bounded slices, and issues the existing `bluefin/peer-media/2` grant for
 only that file and recipient. The foreground grant lasts ten minutes and can be
 revoked. Its BFM1 code interoperates with native clients. Possessing that code
 without the selected device identity grants no read access.

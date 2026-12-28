@@ -151,7 +151,6 @@ struct MeshConnectionsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var incoming = ""
     @FocusState private var enteringCode: Bool
-    @State private var shareLibrary = false
     @State private var promptPeer: BluefinDevicePeer?
     @State private var previousPeers: [BluefinDevicePeer]?
     @State private var choosingExpiry = false
@@ -207,7 +206,6 @@ struct MeshConnectionsView: View {
             defer { previousPeers = peers }
             guard let previousPeers, let selected = BluefinLibraryIssuerScope(store.session),
                   let peer = peers.first(where: { !previousPeers.contains($0) }),
-                  !libraryLinks.sharesAutomatically(selected),
                   !libraryLinks.sharing(selected, with: peer) else { return }
             promptPeer = peer
         }
@@ -223,7 +221,6 @@ struct MeshConnectionsView: View {
             promptPeer = nil
             bluetooth.stop()
             incoming = ""
-            shareLibrary = false
             clearInvitation()
             inviteRequest = nil
             managing = false
@@ -233,7 +230,6 @@ struct MeshConnectionsView: View {
         .onDisappear {
             bluetooth.stop()
             incoming = ""
-            shareLibrary = false
             clearInvitation()
             inviteRequest = nil
         }
@@ -479,11 +475,9 @@ struct MeshConnectionsView: View {
                 Section("Apple Watch") { Text(problem).font(.footnote) }
             }
             #endif
-            if let scope = BluefinLibraryIssuerScope(store.session) {
-                Section("Library sharing") {
-                    automaticLibraryToggle(scope)
-                    Text("Share the selected library with existing and future linked devices. Turning this off keeps existing grants.")
-                        .font(.footnote)
+            if BluefinLibraryIssuerScope(store.session) != nil {
+                Section("Share access") {
+                    Text("Choose a linked device and a library. Remote access needs separate approval.").font(.footnote)
                 }
             }
             if !deviceLinks.peers.isEmpty {
@@ -609,32 +603,10 @@ struct MeshConnectionsView: View {
         catch { problem = error.localizedDescription }
     }
 
-    private func automaticLibraryToggle(_ scope: BluefinLibraryIssuerScope) -> some View {
-        Toggle("Share library automatically", isOn: Binding(
-            get: { libraryLinks.sharesAutomatically(scope) },
-            set: { enabled in
-                guard scope == BluefinLibraryIssuerScope(store.session) else { return }
-                do {
-                    try libraryLinks.shareLibrary(in: store, automatic: enabled)
-                    shareLibrary = false
-                } catch { problem = error.localizedDescription }
-            }))
-            .disabled(busy || store.signingOut || store.preview)
-            .accessibilityIdentifier("bluefinConnectAutomaticLibrary")
-    }
-
-    private var sharingSelected: Bool {
-        guard let scope = BluefinLibraryIssuerScope(store.session) else { return false }
-        return shareLibrary || libraryLinks.sharesAutomatically(scope)
-    }
-
     private func showDeviceCode() {
         problem = nil
         inviteFailure = nil
-        do {
-            let consent = sharingSelected ? try BluefinLibraryIssuerScope.selected(in: store) : []
-            Task { await deviceLinks.showCode(consent: consent) }
-        } catch { problem = error.localizedDescription }
+        Task { await deviceLinks.showCode(consent: []) }
     }
 
     private func changeSharing(_ operation: @escaping @MainActor () async throws -> Void) {
@@ -652,11 +624,11 @@ struct MeshConnectionsView: View {
         VStack(spacing: 14) {
             if visibleInvitation == nil {
                 if store.session?.meshSessionId != nil, !store.preview, !store.signingOut {
-                    Button("Invite through selected library") { inviteRequest = UUID() }
+                    Button("Enroll my device") { inviteRequest = UUID() }
                         .bluefinActionStyle()
                         .disabled(busy || deviceLinks.busy)
                         .accessibilityIdentifier("bluefinConnectLibraryInvite")
-                    Text("Gives access to your library account. The library can finish connecting while this app is closed.")
+                    Text("Use this for your own device. To share with another person, link first and choose a library.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Button(action: showDeviceCode) {
@@ -665,7 +637,7 @@ struct MeshConnectionsView: View {
                         if busy || deviceLinks.busy {
                             ProgressView("Preparing invitation")
                         } else {
-                            Text(sharingSelected ? "Invite and share library" : "Invite a device")
+                            Text("Link a device")
                                 .font(.headline)
                         }
                     }.frame(maxWidth: .infinity).padding(.vertical, 10)
@@ -704,13 +676,7 @@ struct MeshConnectionsView: View {
                 }
                 .accessibilityIdentifier("bluefinConnectCodeDuration")
                 #endif
-                if let scope = BluefinLibraryIssuerScope(store.session) {
-                    automaticLibraryToggle(scope)
-                    if !libraryLinks.sharesAutomatically(scope) {
-                        Toggle("Share selected library", isOn: $shareLibrary)
-                            .accessibilityIdentifier("bluefinConnectShareLibrary")
-                    }
-                }
+                Text("Linking alone shares no libraries or remote access.").font(.footnote)
             } else {
                 BluefinQrCode(text: visibleInvitation.map { "bluefin://connect/\($0.code)" },
                               expiresAt: visibleInvitation?.expiration,

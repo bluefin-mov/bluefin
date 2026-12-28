@@ -12,6 +12,8 @@ pub mod gamepad;
 pub mod relationships;
 #[cfg(not(target_arch = "wasm32"))]
 mod desktop_account_vault;
+#[cfg(not(target_arch = "wasm32"))]
+mod desktop_credential_store;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ui"))]
 mod desktop_book_reader;
 #[cfg(all(not(target_arch = "wasm32"), feature = "ui"))]

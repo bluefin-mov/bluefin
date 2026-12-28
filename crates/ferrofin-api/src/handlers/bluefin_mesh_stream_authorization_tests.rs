@@ -211,6 +211,18 @@ async fn media_stream_auth_checks_parent_revocation_expiry_and_account() {
             .execute(f.db.writer())
             .await
             .unwrap();
+        // A captured account session cannot be used after changing to a share.
+        assert!(
+            f.service
+                .authorize_stream_part(&device.public_key(), &session, &auth)
+                .await
+                .is_err()
+        );
+        let auth = f
+            .service
+            .authorization(&f.state, &device.public_key(), &session, "test")
+            .await
+            .unwrap();
         f.service
             .authorize_stream_part(&device.public_key(), &session, &auth)
             .await
@@ -363,7 +375,7 @@ async fn media_stream_auth_preserves_viewer_scope_and_current_permissions() {
 }
 
 #[tokio::test]
-async fn media_stream_auth_rejects_retired_ancestor_beyond_the_direct_parent() {
+async fn media_stream_auth_rejects_delegation_by_a_guest_even_with_live_ancestors() {
     let (f, device, session, auth) = stream_fixture().await;
     let parent = hex(&[51; 32]);
     let root = hex(&[52; 32]);
@@ -390,10 +402,18 @@ async fn media_stream_auth_rejects_retired_ancestor_beyond_the_direct_parent() {
         .execute(f.db.writer())
         .await
         .unwrap();
-    f.service
-        .authorize_stream_part(&device.public_key(), &session, &auth)
-        .await
-        .unwrap();
+    assert!(
+        f.service
+            .authorization(&f.state, &device.public_key(), &session, "test")
+            .await
+            .is_err()
+    );
+    assert!(
+        f.service
+            .authorize_stream_part(&device.public_key(), &session, &auth)
+            .await
+            .is_err()
+    );
     sqlx::query("UPDATE BluefinMeshSessions SET Expires=? WHERE Id=?")
         .bind(now() - 1)
         .bind(&root)

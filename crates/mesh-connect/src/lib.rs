@@ -41,6 +41,11 @@ mod rtc;
 pub mod relay_admission;
 pub mod resource_grant;
 pub mod storage_capacity;
+#[cfg(feature = "transport")]
+pub mod transport;
+#[cfg(all(feature = "vault", not(target_arch = "wasm32")))]
+#[path = "account/vault.rs"]
+pub mod vault;
 
 pub use approval_request::{ConnectCode, DeviceApprovalRequest};
 pub use capsule::{ConnectInvite, ConnectInviteV1, InviteIntent, MAX_CODE_BYTES, ServerAddress};

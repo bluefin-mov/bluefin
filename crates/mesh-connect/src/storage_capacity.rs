@@ -3,7 +3,9 @@
 //! Logical bytes and entries are reserved whether or not some physical bytes
 //! can be reused. A peer therefore cannot query deduplication through its quota.
 
-use crate::resource_grant::{Grant, Liveness, Scope, Subject, authorize};
+use crate::resource_grant::{Grant, Liveness, StorageCapacity, Subject};
+#[cfg(test)]
+use crate::resource_grant::Scope;
 use core::cmp::Reverse;
 
 /// Bounds for custody, replicated from the local owner's committed policy.
@@ -162,15 +164,7 @@ pub fn permits(
     live: Liveness,
 ) -> bool {
     generation == grant.generation
-        && authorize(
-            Some(grant),
-            owner,
-            peer,
-            resource,
-            Scope::StorageCapacity,
-            now_ms,
-            live,
-        )
+        && grant.permit::<StorageCapacity>(owner, peer, resource, now_ms, live).is_some()
 }
 
 #[cfg(test)]

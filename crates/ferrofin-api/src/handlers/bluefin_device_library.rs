@@ -264,6 +264,8 @@ impl Service {
         Ok(())
     }
 
+    // Reproduce legacy saved consent for migration and restart tests.
+    #[cfg(test)]
     pub(crate) async fn issue_local_library(
         self: Arc<Self>,
         state: AppState,
@@ -272,6 +274,7 @@ impl Service {
     ) -> Result<Snapshot, ApiError> {
         operate_with_library(self, state, account, Command::Issue { lifetime_seconds }).await
     }
+    #[cfg(test)]
     pub(crate) async fn claim_local_library(
         self: Arc<Self>,
         state: AppState,
@@ -411,7 +414,7 @@ impl Service {
                 .ok_or_else(unavailable)?;
             grant.resources = Some(enabled);
         } else {
-            if enabled && owner.automatic_library != Some(account) { return Err(unavailable()); }
+            if enabled { return Err(unavailable()); }
             owner.direct_resources = enabled;
             if !enabled {
                 for grant in &mut next { grant.resources = None; }
@@ -454,7 +457,7 @@ impl Service {
                     next.push(LibraryHandoff::linked(account, route, peer, None, false));
                 }
             } else {
-                owner.automatic_library = Some(account);
+                return Err(ApiError::Forbidden("Choose one linked device to share this library.".into()));
             }
         } else {
             owner.automatic_library = None;
@@ -610,31 +613,11 @@ impl Service {
             owner.library_calls.abort_all();
             owner.library_host = None;
         }
-        // Only direct saved peers can introduce another member. An introduced
-        // device must prove its own pin before receiving even a route. It never
-        // becomes a trusted introducer as a side effect of library access.
-        if let Some(account) =
-            selected.filter(|id| owner.automatic_library == Some(*id) && !owner.profile.mesh_paused)
-        {
-            let mut candidates: Vec<_> = owner.profile.peers.iter().map(|p| (*p, None)).collect();
-            if let Some(host) = &owner.library_host {
-                candidates.extend(
-                    host.verified_neighbors()
-                        .into_iter()
-                        .filter(|(_, via)| owner.profile.peers.contains(via))
-                        .map(|(peer, via)| (peer, Some(via))),
-                );
-            }
-            for (peer, via) in candidates {
-                if next.len() >= MAX_PEERS
-                    || next
-                        .iter()
-                        .any(|h| h.account == account && h.peer == Some(peer))
-                {
-                    continue;
-                }
-                let route = self.shareable_route(state, account).await?;
-                next.push(LibraryHandoff::linked(account, route, peer, via, true));
+        // Proximity, a peer introduction and an old global setting cannot
+        // create a permission. Retire legacy implicit shares at the owner.
+        for h in &mut next {
+            if h.automatic && !h.removed {
+                h.removed = true;
                 changed = true;
             }
         }
@@ -860,6 +843,7 @@ impl Service {
 
 /// Local OS owner operations already carry an explicit configured media account.
 /// The peer-only administrator HTTP operation remains neutral.
+#[cfg(test)]
 pub(super) async fn operate_with_library(
     service: Arc<Service>,
     state: AppState,

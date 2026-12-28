@@ -73,6 +73,26 @@ async fn installed_peers(client: &Client, base: &str, admin: &str, count: usize)
 async fn actual_binary_standalone_pairing_preserves_library_identity_and_requires_admin() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path();
+    // A generated legacy fixture lets us verify the production migration
+    // preserves both public identities without reading any live private key.
+    use std::os::unix::fs::PermissionsExt;
+    let root_identity = DeviceIdentity::generate().unwrap();
+    std::fs::create_dir(root.join("identity")).unwrap();
+    std::fs::set_permissions(
+        root.join("identity"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("identity/key"),
+        root_identity.export_seed().as_ref(),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        root.join("identity/key"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     let client = process_client();
     let mut process = Process::start(root, &[]).await;
     let base = process.base.clone();
@@ -100,7 +120,7 @@ async fn actual_binary_standalone_pairing_preserves_library_identity_and_require
     let original_hash = Sha256::digest(&original_key);
     let library_before = issue(&client, &base, admin, "login", Some(user)).await;
     assert_eq!(library_before.service, "bluefin/connect/1");
-    let root_identity = DeviceIdentity::from_seed(original_key.try_into().unwrap()).unwrap();
+    assert!(original_key.starts_with(b"BFCV\x01"));
     let peer_identity = root_identity.standalone_peer_identity().unwrap();
     assert_ne!(
         root_identity.listener_endpoint_id().unwrap(),

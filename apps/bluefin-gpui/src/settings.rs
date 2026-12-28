@@ -987,7 +987,7 @@ impl Settings {
                     let code = &self.pairing.code;
                     rows.push(Row::action(
                         "Invite a device",
-                        "Single use · 30 min",
+                        "Device only · 30 min",
                         Op::Issue,
                     ));
                     rows.push(Row::action(
@@ -1029,15 +1029,9 @@ impl Settings {
                     && !v.pending
                     && let Some(scope) = v.share_scope
                 {
-                    rows.push(Row::action(
-                        "Share library automatically",
-                        if v.automatic_enabled {
-                            "On · Existing access stays when turned off"
-                        } else {
-                            "Off · Enable for existing and new linked devices"
-                        },
-                        Op::ShareLinked(scope, None, !v.automatic_enabled),
-                    ));
+                    if !v.unshared.is_empty() {
+                        rows.push(Row::text("Share access", "Remote control requires separate approval."));
+                    }
                     for (label, peer) in &v.unshared {
                         rows.push(Row::action(
                             "Share selected library",

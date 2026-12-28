@@ -306,8 +306,9 @@ impl Service {
             protocols: Manager::with_bind(bind),
             attempt: None,
             library_handoffs: saved.library_handoffs,
-            automatic_library: saved.automatic_library,
-            direct_resources: saved.direct_resources,
+            // Legacy policy never authorizes a newly linked peer.
+            automatic_library: None,
+            direct_resources: false,
             library_calls: tokio::task::JoinSet::new(),
             next_contact: Instant::now(),
             contact_offset: 0,

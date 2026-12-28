@@ -661,7 +661,7 @@ fn read_only_request(input: &mut HttpRequest, method: &Method, uri: &Uri) -> Res
         | ["livetv", "channels" | "programs" | "guideinfo"] => true,
         ["users", user, "views" | "items"] => id(user),
         ["users", user, "items", item] => id(user) && (id(item) || matches!(*item,"latest" | "resume")),
-        ["items", item] | ["items", item, "download" | "similar" | "images" | "ancestors" | "specialfeatures"]
+        ["items", item] | ["items", item, "similar" | "images" | "ancestors" | "specialfeatures"]
         | ["shows", item, "episodes" | "seasons"] | ["playlists", item, "items"]
         | ["items", item, "images", _] | ["items", item, "images", _, _] => id(item),
         ["videos" | "audio", item, "stream"] if id(item) => {
@@ -685,6 +685,9 @@ fn indirect_library_is_read_only_even_when_the_transport_is_direct() {
     let id = "11111111111141118111111111111111";
     for (method, path, allowed) in [
         ("GET", "/Items?Limit=12".into(), true),
+        ("GET", format!("/Items/{id}/Download"), false),
+        ("GET", "/Bluefin/Accounts/Mesh/DeviceAccess/Preview".into(), false),
+        ("POST", "/Bluefin/Accounts/Mesh/DeviceAccess/Approve".into(), false),
         ("GET", format!("/Videos/{id}/stream?Static=true"), true),
         ("GET", format!("/Audio/{id}/stream?Static=true&Static=false"), false),
         ("GET", format!("/Videos/{id}/master.m3u8"), false),
@@ -763,8 +766,14 @@ async fn forward(
     if binary {
         control.request.headers.retain(|(k,v)| k != "accept" || v != COMPACT_ACCEPT);
     }
-    let read_only = service.library_read_only(&control.session_id).await?
-        && !authorization.viewer.is_some_and(|v| v.personal(&method, &uri));
+    let limited = service.library_read_only(&control.session_id).await?;
+    // Resource and storage settings can expand playback. They never turn
+    // a library handoff into unrestricted access to the account router.
+    let personal = authorization.viewer.is_some_and(|v| v.personal(&method, &uri));
+    let read_only = limited && !personal;
+    if authorization.shared && !limited && !personal && !playback_operation(&method, &uri) {
+        read_only_request(&mut control.request, &method, &uri)?;
+    }
     let advertise = binary && control.kind == ControlKind::Control && method == Method::GET;
     let pin = if read_only && (advertise || control.playback.is_some()) {
         service.playback_pin(&control.session_id).await

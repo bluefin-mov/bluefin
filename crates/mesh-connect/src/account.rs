@@ -13,9 +13,11 @@
 use serde_json::{Value, json};
 use url::Url;
 
+pub mod authority;
 mod connect_directory;
 mod device_access;
 pub mod downloads;
+pub use crate::vault;
 mod library_link;
 mod mesh_approval_return;
 mod mesh_browser;

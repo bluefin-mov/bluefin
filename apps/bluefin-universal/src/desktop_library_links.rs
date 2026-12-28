@@ -376,7 +376,7 @@ pub(crate) fn scope_id(value: &str) -> [u8; 32] {
 fn view(journal: &Journal, message: &str) -> View {
     View {
         reachable: 0,
-        automatic_scope: journal.automatic_scope,
+        automatic_scope: None,
         grants: journal
             .handoffs
             .intents
@@ -419,12 +419,6 @@ enum LocalAction {
     CancelScope {
         scope: String,
     },
-    CaptureMany {
-        operation: String,
-        installation: [u8; 32],
-        primary: Option<Authority>,
-        source_ids: Vec<String>,
-    },
     RemoveSession {
         session_id: String,
         server: mesh_connect::ServerAddress,
@@ -457,9 +451,10 @@ fn local<S: Store>(store: &mut S, action: LocalAction) -> Result<bool> {
             peers,
             automatic,
         } => {
-            if let Some(enabled) = automatic {
-                journal.automatic_scope = enabled.then(|| scope_id(&owner.scope));
+            if automatic == Some(true) || (automatic.is_none() && peers.len() != 1) {
+                return Err("Choose one linked device to share this library.".into());
             }
+            journal.automatic_scope = None;
             if automatic != Some(false) {
                 for peer in peers {
                     if journal.handoffs.intents.iter().any(|i| {
@@ -483,48 +478,6 @@ fn local<S: Store>(store: &mut S, action: LocalAction) -> Result<bool> {
             }
         }
         LocalAction::CancelScope { scope } => journal.handoffs.cancel_pending_scope(&scope),
-        LocalAction::CaptureMany {
-            operation,
-            installation,
-            primary,
-            source_ids,
-        } => {
-            let mut authorities = primary.into_iter().collect::<Vec<_>>();
-            for receiver in &journal.receivers {
-                if receiver.state == ReceiveState::Connected
-                    && source_ids.contains(&receiver.route.route_id)
-                {
-                    if let Some(session) = &receiver.session {
-                        let authority = authority_from_session(session)?;
-                        if !authorities
-                            .iter()
-                            .any(|a| a.route.route_id == authority.route.route_id)
-                        {
-                            authorities.push(authority);
-                        }
-                    }
-                }
-            }
-            // Only the specifically enabled account can share automatically.
-            authorities.retain(|a| journal.automatic_scope == Some(scope_id(&a.scope)));
-            journal.handoffs.capture_many(
-                operation,
-                installation,
-                authorities
-                    .iter()
-                    .map(|a| (a.scope.clone(), a.route.clone()))
-                    .collect(),
-            )?;
-            for authority in authorities {
-                if !journal
-                    .authorities
-                    .iter()
-                    .any(|a| a.scope == authority.scope)
-                {
-                    journal.authorities.push(authority);
-                }
-            }
-        }
         LocalAction::RemoveSession {
             session_id,
             server,
@@ -1648,29 +1601,18 @@ impl Manager {
         &mut self,
         profile: &Profile,
         operation: [u8; 16],
-        owner: Option<crate::mesh::LibraryAuthorizer>,
+        _owner: Option<crate::mesh::LibraryAuthorizer>,
     ) -> Result<()> {
-        let primary = owner
-            .map(|owner| {
-                Ok::<_, String>(Authority {
-                    scope: owner.scope(),
-                    route: owner.route()?,
-                    credential: owner.credential()?,
-                })
-            })
-            .transpose()?;
-        let source_ids = status().libraries.into_iter().map(|(id, _)| id).collect();
         let installation = mesh_connect::native::DeviceIdentity::from_seed(profile.seed)
             .map_err(|_| invalid())?
             .listener_endpoint_id()
             .map_err(|_| invalid())?;
         self.submit(
             profile,
-            LocalAction::CaptureMany {
+            LocalAction::Capture {
                 operation: crate::library_handoff::operation(operation),
                 installation,
-                primary,
-                source_ids,
+                consent: None,
             },
         )
         .await?;

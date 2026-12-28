@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import Security
 
 struct BluefinLibraryIssuerScope: Codable, Equatable, Hashable {
@@ -65,34 +64,19 @@ struct BluefinLibraryHandoffIntent: Codable {
         guard values.count <= 256 else { throw BluefinError.message("Too many saved library handoffs.") }
         try write(values); savedWork()
     }
-    // A preference belongs to one enrolled library, never to the device
-    // globally. Only its digest is used as a settings key. Actual grants
-    // live in the protected handoff journal and keep all withdrawal rules.
-    private func preference(_ scope: BluefinLibraryIssuerScope) -> String {
-        let data = Data([scope.sessionId, scope.serverIdentity ?? "", scope.userId, scope.deviceId]
-            .joined(separator: "|").utf8)
-        return "Bluefin.autoShare." + Data(SHA256.hash(data: data)).base64EncodedString()
-    }
-
-    func automatic(_ scope: BluefinLibraryIssuerScope) -> Bool {
-        UserDefaults.standard.bool(forKey: preference(scope))
-    }
-
-    func setAutomatic(_ enabled: Bool, scope: BluefinLibraryIssuerScope, peers: [BluefinDevicePeer]) throws {
-        if enabled { try share(scope, with: peers, automatic: true) }
-        UserDefaults.standard.set(enabled, forKey: preference(scope))
-    }
-
     func hasGrant(_ scope: BluefinLibraryIssuerScope, peer: BluefinDevicePeer) throws -> Bool {
         try read().contains { matches($0, peer: peer, issuer: scope) }
     }
 
     func share(_ scope: BluefinLibraryIssuerScope, with peers: [BluefinDevicePeer], automatic: Bool) throws {
+        guard !automatic, peers.count == 1 else {
+            throw BluefinError.message("Choose a single linked device for this library.")
+        }
         var values = try read()
         let initialCount = values.count
         for peer in peers {
             guard !values.contains(where: {
-                $0.peer == peer && $0.issuer?.matches(scope) == true && (automatic || !$0.cancelled)
+                $0.peer == peer && $0.issuer?.matches(scope) == true && !$0.cancelled
             }) else { continue }
             values.append(.init(requestId: UUID().uuidString, issuer: scope, peer: peer))
         }

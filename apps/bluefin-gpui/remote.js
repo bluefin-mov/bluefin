@@ -559,6 +559,9 @@ export function openRemote(start, hosted, review, mode, key) {
 
   let done = false, sending = false, viewing = false, linked = false
   let picture = false, expires = 0
+  let appControl = false
+  /** @type {HTMLButtonElement[]} */
+  const appActions = []
   /** @type {HTMLButtonElement | undefined} */
   let sound
   /** @type {(() => void) | undefined} */
@@ -1167,6 +1170,15 @@ export function openRemote(start, hosted, review, mode, key) {
   /** @param {Uint8Array} frame */
   function receive(frame) {
     if (!personalRemoteAvailable()) return false
+    if (viewing && frame[0] === 10) {
+      if (video || document.hidden || frame.length !== 2) return false
+      if (frame[1] === 2) return true
+      if (frame[1] !== 1 || appControl) return false
+      appControl = true
+      for (const action of appActions) action.disabled = false
+      status.textContent = 'Bluefin controls allowed'
+      return true
+    }
     if (viewing && (frame[0] === 7 || frame[0] === 8)) {
       const code = frame[1]
       if (video || document.hidden || frame.length !== 2 || !code || code > appButtons.length) return false
@@ -1296,23 +1308,44 @@ export function openRemote(start, hosted, review, mode, key) {
       title.textContent = (sending ? 'Share with ' : 'View ') + label
       wake = notify
       permit = allow
-      reset('Personal passkey verified • Bluefin controls available')
+      reset(viewing ? 'Connected. Waiting for permission from the other device.' : 'Choose what to allow for this connection.')
       if (viewing) {
         const buttons = element('div', '', body)
         buttons.className = 'app-buttons'
-        appButtons.forEach((name, i) => button(name, e => {
-          if (!e.isTrusted || done || !linked || video || document.hidden || !personalRemoteAvailable()) return
+        appButtons.forEach((name, i) => appActions.push(button(name, e => {
+          if (!e.isTrusted || !appControl || done || !linked || video || document.hidden || !personalRemoteAvailable()) return
           status.textContent = 'Sending…'
           enqueue(Uint8Array.of(6, i + 1))
-        }, buttons))
+        }, buttons)))
+        for (const action of appActions) action.disabled = true
         if (preferences()) renameDevice()
         if (!canViewScreen()) element('p', 'This browser supports Bluefin controls only.', body)
       }
       if (sending) {
-        if (data === 'preview' && useHostedDisplay()) return
         dialog.classList.add('app-host')
-        element('p', label + ' is connected to Bluefin. Disconnect to stop.', body)
-        if (data === 'preview') startPreview()
+        element('p', label + ' is connected. Disconnect to withdraw access.', body)
+        const controls = button('Allow Bluefin controls', e => {
+          if (!e.isTrusted || done || controls.disabled || !canApplyRemoteCommand()) return
+          controls.disabled = true
+          enqueue(Uint8Array.of(10, 1))
+          status.textContent = 'Bluefin navigation and playback controls allowed'
+        })
+        if (data === 'preview') {
+          const preview = button('Show Bluefin preview', e => {
+            if (!e.isTrusted || done || preview.disabled || !canApplyRemoteCommand()) return
+            preview.disabled = true
+            enqueue(Uint8Array.of(10, 2))
+            startPreview()
+          })
+          if (hostSession?.includes(key)) {
+            button('Share approved display and allow input', e => {
+              if (!e.isTrusted || done || !canApplyRemoteCommand()) return
+              stopPreview()
+              if (!useHostedDisplay()) return finish('Display approval expired. Start hosting again.')
+              dialog.classList.remove('app-host')
+            })
+          }
+        }
         if (!canShareScreen()) return
         element('p', 'Share the whole desktop only if you need other apps.', body)
         const audioLabel = element('label', '', body)

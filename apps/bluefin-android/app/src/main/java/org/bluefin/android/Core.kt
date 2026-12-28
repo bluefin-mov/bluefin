@@ -112,10 +112,6 @@ class CoreClient private constructor(private val context: Context?, store: Clean
         it.meshSessionId != null && !signOutInProgress && !cleanup.cleanupPending && !legacyAccountRetained
     }?.scope
 
-    private fun enabledLibraryScope() = selectedLibraryScope()?.takeIf {
-        libraryHandoffs.sharing(it, emptyList()).first
-    }
-
     internal suspend fun sharingSettings(owner: String) = withContext(Dispatchers.IO) {
         val peers = deviceLinks.libraryLinkSnapshot()?.peers.orEmpty()
         check(selectedLibraryScope() == owner) { "The selected library changed." }
@@ -138,13 +134,13 @@ class CoreClient private constructor(private val context: Context?, store: Clean
             music = DevicePeerMusicResources(NativeDevicePeerMusicPort(::devicePeerMusicRequest), System::currentTimeMillis),
             protocols = DeviceMeshProtocols(DeviceMeshPort(::deviceMeshProtocolRequest)),
             savedWork = { ConnectBackgroundWork.schedule(app) },
-            libraryConsentScope = { enabledLibraryScope() },
+            libraryConsentScope = { null },
             pairingStarted = libraryHandoffs::begin,
             pairingPeerSaved = libraryHandoffs::peerSaved,
             libraryHandoffPending = { libraryHandoffs.pending(it) },
             cancelLibraryHandoff = libraryHandoffs::cancelRequest,
             removeLibraryHandoffs = libraryHandoffs::cancelPeer,
-            libraryConsentScopes = { listOfNotNull(enabledLibraryScope()) },
+            libraryConsentScopes = { emptyList() },
             pairingStartedScopes = libraryHandoffs::beginScopes)
     }
     internal val libraryLinks: DeviceLibraryLinks by lazy {

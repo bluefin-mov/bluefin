@@ -244,8 +244,7 @@ function browserLinks(count) {
 }
 function sharingNote(next) {
   if (!next.selectedLibrary) return ''
-  return next.automatic ? 'Bluefin offers '+next.selectedLibrary+' to eligible linked devices. Turning this off keeps existing access.' :
-    'Choose which devices can use '+next.selectedLibrary+'. Turning this on also offers it to eligible devices already linked.'
+  return 'Choose a linked device to share '+next.selectedLibrary+'. Remote access requires separate approval.'
 }
 
 function updateNetworkPanel(next) {
@@ -263,9 +262,7 @@ function updateNetworkPanel(next) {
     list.replaceChildren(...peers.map(deviceRow))
     if (!peers.length) list.textContent = 'No devices linked here yet.'
   }
-  const automatic = settingsPanel.querySelector('input')
-  automatic.checked = !!next.automatic
-  automatic.parentElement.hidden = !next.selectedLibrary
+
 }
 
 export function installConnect(action, format) {
@@ -295,13 +292,8 @@ export function installConnect(action, format) {
       <div id="pair-libraries"></div>
       <div id="pair-start">
         <h3>Link a device</h3>
-        <label class="expiry" for="pair-scope" id="pair-scope-row">Invitation access
-          <span class="choice"><select id="pair-scope">
-            <option value="libraries">Share libraries</option>
-            <option value="device">Device only</option>
-          </select></span>
-        </label>
-
+        <p class="small">Link your device or another person’s device. Choose what to share after linking.</p>
+        <input id="pair-scope" type="hidden" value="device">
         <label class="expiry" for="pair-expiry">Expires in
           <span class="choice"><select id="pair-expiry">
             <option value="30">30 seconds</option><option value="300">5 minutes</option>
@@ -373,13 +365,10 @@ export function installConnect(action, format) {
       <section id="pair-devices" aria-label="Linked devices" hidden></section>
       <div id="pair-policy" hidden>
         <h3>Library sharing</h3>
-        <label class="expiry" for="pair-auto">Share automatically
-          <span class="choice"><select id="pair-auto"><option value="off">Off</option><option value="on">On</option></select></span>
-        </label>
         <p class="small" id="pair-audience"></p>
         <details><summary>How sharing works</summary>
-          <p>Device only links the devices without offering a library. Share libraries lets you offer access. The owner controls playback, storage, requests and conversion.</p>
-          <p>When allowed, recipients can pass on read-only access. Each link must stay authorized. Files saved in this browser stay here.</p>
+          <p>Linking a device does not share a library. The owner chooses each recipient separately.</p>
+          <p>Recipients cannot share your library with someone else. Files saved in this browser stay here.</p>
         </details>
       </div>
       <details id="pair-recovery" hidden>
@@ -415,7 +404,6 @@ export function installConnect(action, format) {
     linked = false
     visible('success',false)
     visible('start',true)
-    visible('scope-row',!!state?.libraries?.length)
     visible('receive',true)
     text('message','')
     resetPanel()
@@ -424,11 +412,6 @@ export function installConnect(action, format) {
   on('storage', () => send('storage'))
   dialog.addEventListener('bluefin-connect-panel', event => {
     settingsPanel = event.detail
-    const automatic = settingsPanel.querySelector('input')
-    automatic.onchange = () => {
-      get('auto').value = automatic.checked ? 'on' : 'off'
-      get('auto').dispatchEvent(new Event('change'))
-    }
     settingsPanel.querySelector('.add-device').onclick = () => {
       manageOnOpen = false
       settingsPanel.closest('dialog').close()
@@ -448,8 +431,6 @@ export function installConnect(action, format) {
     get('find').disabled = true
     setTimeout(() => { text('find','Check for shared libraries'); get('find').disabled = false }, 3000)
   }
-  get('auto').onchange = () => send('autoShare',get('auto').value === 'on')
-  get('scope').onchange = () => send('scope',get('scope').value === 'device')
   get('expiry').onchange = () => {
     visible('custom',get('expiry').value === 'custom')
     note()
@@ -719,7 +700,6 @@ export function closeConnect() {
   text('review','')
   get('recovery').open = false
   text('backup-note','')
-  get('scope').value = 'libraries'
   state = lastPeers = undefined
   linked = false
 }
@@ -799,10 +779,8 @@ export function updateConnect(raw) {
   const selected = next.selectedLibrary
   const missing = next.peers && !next.libraries?.length
   text('linked-info', missing ? 'Looking for a shared library. You can close Connect while Bluefin checks.' :
-    next.automatic ? 'Automatic library sharing is on.' :
     next.devices?.some(d => d.access?.some(a => a.grant)) ? 'Share a library with this device? Choose Share below or select Done to keep access unchanged.' : 'Your devices are linked. You can manage library access below.')
   visible('policy',idle && !next.received && !!selected)
-  get('auto').value = next.automatic ? 'on' : 'off'
   text('audience',sharingNote(next))
   visible('network',idle && !next.received && !!next.peers)
   const route = next.libraryPath === 'peer' ? 'Library connected through a linked device' :
@@ -818,8 +796,6 @@ export function updateConnect(raw) {
   visible('find',idle && !next.received && (missing || next.passkey === 'unreachable'))
   visible('success',success)
   visible('install',success && document.documentElement.hasAttribute('data-installable'))
-  visible('scope-row', idle && !success && !next.received && !!next.libraries?.length)
-  if (state?.deviceOnly !== next.deviceOnly) get('scope').value = next.deviceOnly ? 'device' : 'libraries'
   visible('start', idle && !next.received && !success)
   visible('recovery',idle && !next.received && typeof globalThis.bluefinSaveProfile === 'function')
   visible('devices', idle && !next.received && !!next.devices?.length)

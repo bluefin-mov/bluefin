@@ -1,6 +1,4 @@
-//! Disconnected authorization predicate for BDP-018 / SYSPLAN-027.
-//!
-//! No wire credentials, issuance, sign-in, or delegation are implemented here.
+//! Local authorization over a trusted owner snapshot.
 //! Caller MUST obtain the record and resource owner from trusted durable state,
 //! and bind subject account + endpoint to the existing pinned PQ session. Never
 //! populate these inputs from peer claims or a ConnectInvite. Check and execute
@@ -22,11 +20,111 @@ pub struct Subject {
     pub account: [u8; 32],
     pub endpoint: [u8; 32],
 }
+/// Stable wire identifiers. A service is derived from a closed operation set,
+/// never selected by a peer or inferred from a transport or account role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Scope {
-    StorageCapacity,
-    MediaRead,
-    CatalogRead,
+#[repr(u8)]
+pub enum Service {
+    Account = 1,
+    Device = 2,
+    Library = 3,
+    Remote = 4,
+    Network = 5,
+    Storage = 6,
+    PrivateFiles = 7,
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+pub trait Operation: sealed::Sealed {
+    const SCOPE: Scope;
+}
+
+macro_rules! operations {
+    ($($name:ident = $tag:literal => $service:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum Scope { $($name = $tag),+ }
+        impl Scope {
+            pub const fn service(self) -> Service {
+                match self { $(Self::$name => Service::$service),+ }
+            }
+            pub const fn decode(tag: u8) -> Option<Self> {
+                match tag { $($tag => Some(Self::$name),)+ _ => None }
+            }
+        }
+        $(
+            pub enum $name {}
+            impl sealed::Sealed for $name {}
+            impl Operation for $name { const SCOPE: Scope = Scope::$name; }
+        )+
+    };
+}
+
+operations! {
+    AccountOwner = 1 => Account,
+    AccountAdmin = 2 => Account,
+    DeviceEnroll = 3 => Device,
+    DeviceRevoke = 4 => Device,
+    CatalogRead = 5 => Library,
+    MediaRead = 6 => Library,
+    MediaDownload = 7 => Library,
+    MediaModify = 8 => Library,
+    LibraryShare = 9 => Library,
+    RemoteView = 10 => Remote,
+    RemoteInput = 11 => Remote,
+    RemoteClipboard = 12 => Remote,
+    RemoteFileRead = 13 => Remote,
+    RemoteFileTransfer = 14 => Remote,
+    RemoteAdmin = 15 => Remote,
+    NetworkConnect = 16 => Network,
+    StorageCapacity = 17 => Storage,
+    PrivateFileRead = 18 => PrivateFiles,
+    RemoteAudio = 19 => Remote,
+    AppPreview = 20 => Remote,
+    AppControl = 21 => Remote,
+}
+
+/// Non-serializable, single-operation evidence, scoped to a live owner read.
+/// The owner must retain the revocation fence until the effect completes.
+///
+/// ```compile_fail,E0308
+/// use mesh_connect::resource_grant::{Permit, MediaRead, RemoteView};
+/// fn display(_: Permit<'_, RemoteView>) {}
+/// fn wrong_service(play: Permit<'_, MediaRead>) { display(play); }
+/// ```
+/// ```compile_fail,E0308
+/// use mesh_connect::resource_grant::{Permit, RemoteView, RemoteInput};
+/// fn input(_: Permit<'_, RemoteInput>) {}
+/// fn view_only(view: Permit<'_, RemoteView>) { input(view); }
+/// ```
+#[must_use]
+pub struct Permit<'a, O: Operation> {
+    record: &'a Grant,
+    operation: core::marker::PhantomData<O>,
+}
+
+impl<O: Operation> Permit<'_, O> {
+    pub fn resource(&self) -> [u8; 32] {
+        self.record.resource
+    }
+}
+
+impl Grant {
+    pub fn permit<O: Operation>(
+        &self,
+        owner: Subject,
+        peer: Subject,
+        resource: [u8; 32],
+        now_ms: u64,
+        live: Liveness,
+    ) -> Option<Permit<'_, O>> {
+        authorize(Some(self), owner, peer, resource, O::SCOPE, now_ms, live).then_some(Permit {
+            record: self,
+            operation: core::marker::PhantomData,
+        })
+    }
 }
 
 /// Trusted durable owner record, never a bearer capsule. Pairwise only.
@@ -70,6 +168,8 @@ pub fn authorize(
         && valid_subject(peer)
         && g.id != [0; 32]
         && resource != [0; 32]
+        && (scope != Scope::AccountOwner || peer == owner)
+        && (scope != Scope::DeviceEnroll || peer.endpoint != owner.endpoint)
         && g.issuer == owner
         && g.subject == peer
         && g.resource == resource

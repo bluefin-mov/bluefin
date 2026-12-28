@@ -36,7 +36,7 @@ pub async fn endpoint() -> Result<Endpoint> {
         .receive_window(CONNECTION_WINDOW.into())
         .send_window(SEND_WINDOW)
         .build();
-    Ok(Endpoint::builder(iroh::endpoint::presets::Minimal)
+    Ok(mesh_connect::transport::endpoint_builder()?
         .transport_config(transport)
         .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
         .relay_mode(RelayMode::Disabled)

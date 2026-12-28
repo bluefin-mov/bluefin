@@ -898,6 +898,7 @@ mod tests {
             "bluefin/screen-linked/1",
             "bluefin/screen-linked/2",
             "bluefin/screen-linked/4",
+            "bluefin/screen-linked/5",
             "bluefin/screen/1",
         ] {
             let mut remote = route.clone();

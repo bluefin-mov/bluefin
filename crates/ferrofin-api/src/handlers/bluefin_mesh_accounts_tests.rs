@@ -1654,7 +1654,8 @@ async fn signed_in_mesh_session(f: &Fixture, device: &DeviceIdentity) -> String 
 }
 
 async fn mesh_test_bearer(f: &Fixture, session: &str) {
-    let row = sqlx::query("SELECT UserId,DeviceId FROM BluefinMeshSessions WHERE Id=?")
+    let row = sqlx::query("SELECT coalesce(v.ViewerId,s.UserId) AS UserId,s.DeviceId
+        FROM BluefinMeshSessions s LEFT JOIN BluefinSessionViewers v ON v.SessionId=s.Id WHERE s.Id=?")
         .bind(session)
         .fetch_one(f.db.pool())
         .await
@@ -2177,7 +2178,7 @@ async fn configure_real_mesh_router(
     use bluefin_mesh_connect::native::PqcEndpoint;
     use ferrofin_core::authorization_context::{FerrofinAuthService, FerrofinAuthorizationContext};
     let server = PqcEndpoint::server(
-        &DeviceIdentity::from_seed([31; 32]).unwrap(),
+        &DeviceIdentity::generate().unwrap(),
         "127.0.0.1:0".parse().unwrap(),
         vec![],
         SERVICE,

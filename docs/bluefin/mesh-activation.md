@@ -1,5 +1,9 @@
 # Mesh listener activation
 
+Before upgrading, read the [vault migration and backup instructions](connect-security.md#migration-and-operational-limits).
+The listener uses the shared encrypted identity store. An optional separate
+`BLUEFIN_CONNECT_KEY_DIR` must already exist and belong to the service user.
+
 The listener is opt-in through `BLUEFIN_MESH_CONNECT_CONFIG`, a bounded JSON
 configuration file read by the server. An example shape is:
 

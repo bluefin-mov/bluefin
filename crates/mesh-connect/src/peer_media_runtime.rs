@@ -7,7 +7,7 @@ use super::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy};
 mod group;
 use crate::{
     Error, Result, ServerAddress, protocol,
-    resource_grant::{Grant, Liveness, Scope, Subject, authorize},
+    resource_grant::{Grant, Liveness, MediaRead, Scope, Subject},
 };
 #[cfg(target_arch = "wasm32")]
 use n0_future::{
@@ -28,7 +28,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout},
 };
 
-const SERVICE: &str = "bluefin/peer-media/1";
+const SERVICE: &str = "bluefin/peer-media/2";
 pub const MAX_READ: usize = protocol::MAX_FRAME_BYTES - 1;
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LIFETIME: Duration = Duration::from_secs(30 * 60);
@@ -167,6 +167,7 @@ type Reader =
     dyn Fn(u64, usize) -> std::pin::Pin<Box<dyn Future<Output = std::io::Result<Vec<u8>>>>>;
 
 struct Authority {
+    signer: DeviceIdentity,
     grant: Grant,
     owner: Subject,
     started: Instant,
@@ -333,6 +334,7 @@ fn authority(
     }
     let started = Instant::now();
     Ok(Arc::new(Authority {
+        signer: identity.clone(),
         grant: Grant {
             id,
             issuer: owner,
@@ -353,6 +355,67 @@ fn authority(
     }))
 }
 
+/// Server authorization for the first read on this channel. The lifetime is
+/// relative to issuance on the owner's monotonic clock, not the client's clock.
+/// The compact offer is a locator. Never accept a signed receipt as a bearer.
+fn statement(g: &Grant, binding: &[u8; 32]) -> Vec<u8> {
+    [
+        b"bluefin/peer-media/2/grant\0".as_slice(),
+        binding,
+        &[g.scope.service() as u8, g.scope as u8],
+        &g.id,
+        &g.issuer.account,
+        &g.issuer.endpoint,
+        &g.subject.account,
+        &g.subject.endpoint,
+        &g.resource,
+        &g.generation.to_be_bytes(),
+        &g.not_before_ms.to_be_bytes(),
+        &g.expires_ms.to_be_bytes(),
+    ]
+    .concat()
+}
+
+fn receipt(signer: &DeviceIdentity, g: &Grant, binding: &[u8; 32]) -> Result<Vec<u8>> {
+    let proof = signer.sign_hybrid(&statement(g, binding))?;
+    Ok([&[2u8][..], &g.resource, &g.expires_ms.to_be_bytes(), &proof].concat())
+}
+
+fn verify_receipt(
+    raw: &[u8],
+    binding: &[u8; 32],
+    public: &[u8],
+    issuer: Subject,
+    subject: Subject,
+    id: [u8; 32],
+) -> Result<[u8; 32]> {
+    if raw.len() != 41 + super::identity::HYBRID_BYTES || raw[0] != 2 {
+        return Err(Error::Authentication);
+    }
+    let resource = raw[1..33].try_into().map_err(|_| Error::Authentication)?;
+    let expires_ms = u64::from_be_bytes(raw[33..41].try_into().map_err(|_| Error::Authentication)?);
+    if resource == [0; 32] || expires_ms == 0 || expires_ms > MAX_LIFETIME.as_millis() as u64 {
+        return Err(Error::Authentication);
+    }
+    let grant = Grant {
+        id,
+        issuer,
+        subject,
+        resource,
+        scope: Scope::MediaRead,
+        generation: 1,
+        not_before_ms: 0,
+        expires_ms,
+    };
+    super::identity::verify_hybrid(
+        &issuer.endpoint,
+        public,
+        &statement(&grant, binding),
+        &raw[41..],
+    )?;
+    Ok(resource)
+}
+
 async fn serve_reads(
     connection: &mut PqcConnection,
     authority: &Authority,
@@ -366,6 +429,7 @@ async fn serve_reads(
             .certificate_sha256(),
     }
     .subject();
+    let mut sent_receipt = false;
     loop {
         let request: Read = match first.take() {
             Some(request) => request,
@@ -379,18 +443,29 @@ async fn serve_reads(
         let allowed = !authority.retired()
             && bool::from(request.grant_id.ct_eq(&authority.grant.id))
             && range.is_some()
-            && authorize(
-                Some(&authority.grant),
-                authority.owner,
-                peer,
-                authority.grant.resource,
-                Scope::MediaRead,
-                now_ms,
-                *live,
-            );
+            && authority
+                .grant
+                .permit::<MediaRead>(
+                    authority.owner,
+                    peer,
+                    authority.grant.resource,
+                    now_ms,
+                    *live,
+                )
+                .is_some();
         let range = range.filter(|_| allowed);
         let mut frame = vec![0; range.as_ref().map_or(1, |range| range.count() + 1)];
         if let Some(range) = range {
+            if !sent_receipt {
+                let proof = receipt(&authority.signer, &authority.grant, &connection.binding())?;
+                if authority.retired() || Instant::now() >= authority.deadline {
+                    return Err(Error::Expired);
+                }
+                timeout(SEND_TIMEOUT, connection.send_frame(&proof))
+                    .await
+                    .map_err(|_| Error::Timeout)??;
+                sent_receipt = true;
+            }
             #[cfg(not(target_arch = "wasm32"))]
             match (authority.read)(range.offset(), &mut frame[1..]) {
                 Ok(n) if n > 0 && n <= request.count => {
@@ -420,15 +495,16 @@ async fn serve_reads(
         if frame[0] == 1
             && (authority.retired()
                 || Instant::now() >= authority.deadline
-                || !authorize(
-                    Some(&authority.grant),
-                    authority.owner,
-                    peer,
-                    authority.grant.resource,
-                    Scope::MediaRead,
-                    authority.started.elapsed().as_millis() as u64,
-                    *live,
-                ))
+                || authority
+                    .grant
+                    .permit::<MediaRead>(
+                        authority.owner,
+                        peer,
+                        authority.grant.resource,
+                        authority.started.elapsed().as_millis() as u64,
+                        *live,
+                    )
+                    .is_none())
         {
             return Err(Error::Expired);
         }
@@ -455,6 +531,7 @@ pub struct PeerMediaReader {
     grant_id: [u8; 32],
     address: ServerAddress,
     owns_endpoint: bool,
+    verified_resource: Option<[u8; 32]>,
 }
 
 impl PeerMediaReader {
@@ -481,6 +558,7 @@ impl PeerMediaReader {
             grant_id: share.grant_id,
             address: share.address.clone(),
             owns_endpoint: true,
+            verified_resource: None,
         })
     }
 
@@ -495,6 +573,7 @@ impl PeerMediaReader {
             grant_id: self.grant_id,
             address: self.address.clone(),
             owns_endpoint: false,
+            verified_resource: None,
         })
     }
 
@@ -514,6 +593,38 @@ impl PeerMediaReader {
         self.read_range(MediaReadRange::new(offset, count)?).await
     }
 
+    /// Available only after verifying the first response on this connection.
+    pub fn verified_resource(&self) -> Option<[u8; 32]> {
+        self.verified_resource
+    }
+
+    fn check_approval(&self, frame: &[u8]) -> Result<[u8; 32]> {
+        let super::library_link::forward::Wire::Direct(stream, _) = &self.connection.stream else {
+            return Err(Error::Authentication);
+        };
+        let cert = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .ok_or(Error::Authentication)?;
+        let public = super::tls::certificate_key(cert).map_err(|_| Error::Authentication)?;
+        let issuer = Recipient {
+            endpoint_id: self.address.endpoint_id,
+            certificate_sha256: self.address.server_certificate_sha256,
+        }
+        .subject();
+        let subject = Recipient::from_device(&self.endpoint.identity)?.subject();
+        verify_receipt(
+            frame,
+            &self.connection.binding(),
+            &public,
+            issuer,
+            subject,
+            self.grant_id,
+        )
+    }
+
     pub async fn read_range(&mut self, range: MediaReadRange) -> Result<MediaPayload> {
         if self.address.service != SERVICE {
             return Err(Error::InvalidFields);
@@ -525,6 +636,16 @@ impl PeerMediaReader {
                 count: range.count(),
             })
             .await?;
+        if self.verified_resource.is_none() {
+            let approval = self.connection.receive_frame().await?;
+            match self.check_approval(&approval) {
+                Ok(resource) => self.verified_resource = Some(resource),
+                Err(e) => {
+                    self.connection.poison();
+                    return Err(e);
+                }
+            }
+        }
         let frame = self.connection.receive_frame().await?;
         match range.payload(frame) {
             Ok(payload) => Ok(payload),
@@ -592,6 +713,46 @@ mod resource_tests {
             vec![1, 2, 3, 4, 5],
         ] {
             assert!(MediaReadRange::new(7, 3).unwrap().payload(frame).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    #[test]
+    fn signed_read_cannot_cross_a_channel_recipient_grant_or_resource() {
+        let signer = DeviceIdentity::generate().unwrap();
+        let issuer = Recipient::from_device(&signer).unwrap().subject();
+        let subject = Recipient::from_device(&DeviceIdentity::generate().unwrap())
+            .unwrap()
+            .subject();
+        let grant = Grant {
+            id: [1; 32],
+            issuer,
+            subject,
+            resource: [2; 32],
+            scope: Scope::MediaRead,
+            generation: 1,
+            not_before_ms: 0,
+            expires_ms: 10000,
+        };
+        let binding = [3; 32];
+        let mut proof = receipt(&signer, &grant, &binding).unwrap();
+        let verify = |b: &[u8], channel, viewer, id| {
+            verify_receipt(b, channel, &signer.public_key(), issuer, viewer, id)
+        };
+        assert_eq!(
+            verify(&proof, &binding, subject, grant.id).unwrap(),
+            grant.resource
+        );
+        assert!(verify(&proof, &[4; 32], subject, grant.id).is_err());
+        assert!(verify(&proof, &binding, issuer, grant.id).is_err());
+        assert!(verify(&proof, &binding, subject, [5; 32]).is_err());
+        for index in [1, 40, 41, 105] {
+            proof[index] ^= 1;
+            assert!(verify(&proof, &binding, subject, grant.id).is_err());
+            proof[index] ^= 1;
         }
     }
 }

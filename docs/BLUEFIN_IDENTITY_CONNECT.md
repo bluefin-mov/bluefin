@@ -1,5 +1,10 @@
 # Bluefin identity and Connect
 
+See the [security checklist and migration guide](bluefin/connect-security.md)
+for protocol versions, key backup, explicit shares, recovery and the remaining
+platform integration work. The existing installation key authenticates this
+installation. The new native membership API keeps account ownership separate.
+
 Bluefin Connect uses a key created and retained by the Bluefin app. It creates
 the key automatically when needed and reuses that installation identity.
 Creating the key is part of Connect, with no separate credential setup screen.
@@ -172,7 +177,7 @@ remains encrypted. Network neighbors may see each other's transport addresses
 and timing. A route can only work while a path to the library exists.
 
 Run the static mesh handoff fixture with BLUEFIN_TEST_STORAGE=1 alongside
-the automatic network, forwarding, roster, and future-link checks. It uses
+the explicit sharing, forwarding, roster and future-link checks. It uses
 temporary accounts and a private download directory. Confirm that changing
 owner group permissions updates the active device, reads remain scoped,
 and passkey recovery and playback still succeed after the first hop closes.

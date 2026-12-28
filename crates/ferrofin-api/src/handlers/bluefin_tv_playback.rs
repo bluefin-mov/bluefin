@@ -1634,6 +1634,7 @@ mod permission_router_tests {
             body,
             &super::super::bluefin_mesh_accounts::MeshAuthorization {
                 library_user: Uuid::nil(),
+                shared: false,
                 token: token.into(),
                 device_id: (*device).into(),
                 viewer: None,

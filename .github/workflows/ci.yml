@@ -55,6 +55,27 @@ jobs:
       # (gates/README.md, "Publishing the results"): a re-render, no gate and no benchmark.
       - run: python3 gates/publish.py readme --check
 
+  connect-security:
+    if: *not-release-pr
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # The vendored noq-proto 1.7 adapter still calls deprecated rustls APIs.
+      RUSTFLAGS: "-D warnings -A deprecated"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.101.0
+          targets: wasm32-unknown-unknown
+      - run: rustc --edition=2024 -O -D warnings gates/connect/bench.rs -o "$RUNNER_TEMP/connect-bench" && "$RUNNER_TEMP/connect-bench"
+      - run: cargo test --locked -p mesh-connect --features native-account,mesh-protocols -- --test-threads=2
+      - run: cargo check --locked -p mesh-connect --lib --features browser,mesh-protocols --target wasm32-unknown-unknown
+      - run: python3 -B -m unittest discover -s gates/tests -p test_prove.py
+
   native-client-boundary:
     if: *not-release-pr
     runs-on: ubuntu-latest
@@ -300,7 +321,7 @@ jobs:
     # Renamed as well as skipped in the release PR's run (see benchmark-report): a skipped
     # check named `lint` on the commit could pass for the push run's failed one.
     name: ${{ (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') && 'lint (release PR, checked by its push run)' || 'lint' }}
-    needs: [clippy, lint-tests, vet]
+    needs: [clippy, lint-tests, vet, connect-security]
     # always(): a failed or cancelled job must fail this check, not leave it skipped
     if: ${{ always() && !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') }}
     runs-on: ${{ ((github.event_name != 'pull_request' && github.event_name != 'pull_request_target') || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON(vars.CI_RUNNER_ROUTES || '{}')['ubuntu-latest'] || 'ubuntu-latest' }}
@@ -311,9 +332,10 @@ jobs:
           CLIPPY: ${{ needs.clippy.result }}
           TESTS: ${{ needs.lint-tests.result }}
           VET: ${{ needs.vet.result }}
+          CONNECT: ${{ needs.connect-security.result }}
         run: |
           echo "clippy: $CLIPPY, lint-tests: $TESTS, vet: $VET"
-          [ "$CLIPPY" = success ] && [ "$TESTS" = success ] && [ "$VET" = success ]
+          [ "$CLIPPY" = success ] && [ "$TESTS" = success ] && [ "$VET" = success ] && [ "$CONNECT" = success ]
 
   shell-tests:
     if: *not-release-pr

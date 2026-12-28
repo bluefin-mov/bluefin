@@ -321,8 +321,7 @@ pub(super) async fn acquire(
         if registry.len() >= MAX_INSTALLATIONS && !registry.contains_key(&key) {
             return Err(Error::TooLarge);
         }
-        let builder = Endpoint::builder(iroh::endpoint::presets::Minimal)
-            .crypto_provider(Arc::new(super::tls::web_provider()))
+        let builder = crate::transport::endpoint_builder()?
             .clear_address_lookup()
             .clear_relay_transports()
             .secret_key(routing_key)

@@ -64,6 +64,7 @@ impl Service {
         policy.enable_subtitle_management = false;
         policy.enable_lyric_management = false;
         policy.enable_live_tv_management = false;
+        policy.enable_content_downloading = false;
         policy.enable_content_deletion = false;
         policy.enable_content_deletion_from_folders.clear();
         policy.enable_public_sharing = false;

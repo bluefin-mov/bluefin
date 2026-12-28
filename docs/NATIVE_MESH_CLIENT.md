@@ -155,7 +155,7 @@ invitations do not confer access to this resource.
 
 The native bridge operations are `peerMediaRecipient`, `peerMediaShare`,
 `peerMediaOpen`, `peerMediaRead`, `peerMediaRevoke`, and `peerMediaClose`.
-The receiver connects to the exact pinned host on `bluefin/peer-media/1`.
+The receiver connects to the exact pinned host on `bluefin/peer-media/2`.
 Every bounded byte-range read tests the current grant against both the outer
 endpoint and the authenticated inner PQ identity. A copied share descriptor
 does not give another key access. The protocol offers no catalog lookup,

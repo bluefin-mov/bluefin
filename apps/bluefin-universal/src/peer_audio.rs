@@ -285,7 +285,7 @@ mod tests {
         assert!(AudioHasher::new("remote.mp3", 8, b"<html>", 1).is_err());
     }
     fn offer() -> Offer {
-        serde_json::from_value(serde_json::json!({"share":{"address":{"endpoint_id":vec![2_u8;32],"server_certificate_sha256":vec![3_u8;32],"service":"bluefin/peer-media/1","relay_urls":[],"direct_addresses":["127.0.0.1:12345"]},"grant_id":vec![4_u8;32]},"item":{"id":"a".repeat(64),"title":"Selected song","format":"mp3","byteLength":12,"importedAtUnixMs":1,"source":"user_file_import"}})).unwrap()
+        serde_json::from_value(serde_json::json!({"share":{"address":{"endpoint_id":vec![2_u8;32],"server_certificate_sha256":vec![3_u8;32],"service":"bluefin/peer-media/2","relay_urls":[],"direct_addresses":["127.0.0.1:12345"]},"grant_id":vec![4_u8;32]},"item":{"id":"a".repeat(64),"title":"Selected song","format":"mp3","byteLength":12,"importedAtUnixMs":1,"source":"user_file_import"}})).unwrap()
     }
     #[test]
     fn peer_offer_binds_the_exact_saved_sender_and_has_no_transitive_authority() {

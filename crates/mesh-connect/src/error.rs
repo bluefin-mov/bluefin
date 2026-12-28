@@ -35,6 +35,8 @@ pub enum Error {
     Randomness,
     #[error("the post-quantum identity is invalid")]
     InvalidIdentity,
+    #[error("the local Bluefin credential store is unavailable")]
+    CredentialStore,
     #[error("the post-quantum cryptographic operation failed")]
     Crypto,
     #[error("the peer did not establish the required pinned post-quantum session")]

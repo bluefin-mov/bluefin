@@ -252,3 +252,76 @@ fn make_certificate(key: &SigningKey<MlDsa65>, public: &[u8]) -> Result<Vec<u8>>
         })
     }))
 }
+
+// Both signatures cover an identical, domain-separated transcript. The caller
+// obtains the Ed25519 pin and ML-DSA public key independently of the message.
+pub(crate) const HYBRID_BYTES: usize = 64 + ML_DSA_65_SIGNATURE_BYTES;
+
+impl DeviceIdentity {
+    pub(crate) fn sign_hybrid(&self, transcript: &[u8]) -> Result<Vec<u8>> {
+        let mut proof = Vec::with_capacity(HYBRID_BYTES);
+        proof.extend_from_slice(&self.iroh_secret()?.sign(transcript).to_bytes());
+        proof.extend_from_slice(&self.sign(transcript)?);
+        Ok(proof)
+    }
+}
+
+pub(crate) fn verify_hybrid(
+    endpoint: &[u8; 32],
+    public: &[u8],
+    transcript: &[u8],
+    proof: &[u8],
+) -> Result<()> {
+    if proof.len() != HYBRID_BYTES || transcript.len() > crate::protocol::MAX_FRAME_BYTES {
+        return Err(Error::Authentication);
+    }
+    let (ed, pq) = proof.split_at(64);
+    let sig = iroh::Signature::from_bytes(ed.try_into().map_err(|_| Error::Authentication)?);
+    iroh::PublicKey::from_bytes(endpoint)
+        .map_err(|_| Error::InvalidIdentity)?
+        .verify(transcript, &sig)
+        .map_err(|_| Error::Authentication)?;
+    verify_signature(public, transcript, pq)
+}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use super::*;
+
+    #[test]
+    fn both_pinned_keys_are_required_for_one_message() {
+        let key = DeviceIdentity::generate().unwrap();
+        let other = DeviceIdentity::generate().unwrap();
+        let mut proof = key.sign_hybrid(b"test/bluefin/hybrid/v1").unwrap();
+        let peer = key.listener_endpoint_id().unwrap();
+        let pk = key.public_key();
+        for cut in [0, 64, HYBRID_BYTES - 1] {
+            assert!(verify_hybrid(&peer, &pk, b"test/bluefin/hybrid/v1", &proof[..cut]).is_err());
+        }
+        verify_hybrid(&peer, &pk, b"test/bluefin/hybrid/v1", &proof).unwrap();
+        assert!(verify_hybrid(&peer, &pk, b"test/bluefin/hybrid/v2", &proof).is_err());
+        assert!(
+            verify_hybrid(
+                &other.listener_endpoint_id().unwrap(),
+                &pk,
+                b"test/bluefin/hybrid/v1",
+                &proof
+            )
+            .is_err()
+        );
+        assert!(
+            verify_hybrid(
+                &peer,
+                &other.public_key(),
+                b"test/bluefin/hybrid/v1",
+                &proof
+            )
+            .is_err()
+        );
+        for i in [0, 64] {
+            proof[i] ^= 1;
+            assert!(verify_hybrid(&peer, &pk, b"test/bluefin/hybrid/v1", &proof).is_err());
+            proof[i] ^= 1;
+        }
+    }
+}

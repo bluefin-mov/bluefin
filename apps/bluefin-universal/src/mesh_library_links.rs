@@ -806,16 +806,10 @@ pub(crate) async fn capture(
         .listener_endpoint_id()
         .map_err(|_| failure())?;
     let mut store = Store::load().await?;
-    let mut authorities = if device_only {
-        Vec::new()
-    } else {
-        collect_authorities(&store).await?
-    };
-    if let Some(id) = store.journal.automatic_session.as_ref()
-        && authorities.iter().any(|a| &a.descriptor.id == id)
-    {
-        authorities.retain(|a| &a.descriptor.id == id);
+    if !device_only {
+        return Err("Link the device first, then choose a library to share.".into());
     }
+    store.journal.automatic_session = None;
     current(stamp)?;
     if account_generation != PAIRING_GENERATION.with(Cell::get) {
         return Err("The account changed before consent was saved.".into());
@@ -823,21 +817,8 @@ pub(crate) async fn capture(
     store.journal.handoffs.capture_many(
         crate::library_handoff::operation(operation),
         installation,
-        authorities
-            .iter()
-            .map(|owner| (owner.descriptor.id.clone(), owner.route.clone()))
-            .collect(),
+        Vec::new(),
     )?;
-    for owner in authorities {
-        if !store
-            .journal
-            .authorities
-            .iter()
-            .any(|prior| prior.descriptor.id == owner.descriptor.id)
-        {
-            store.journal.authorities.push(owner);
-        }
-    }
     store.save().await
 }
 pub(crate) async fn bind(
@@ -1936,55 +1917,13 @@ fn permission(journal: &Journal, peer: Peer, route: &str) -> Option<bool> {
     Some(!offered)
 }
 
-// Opt in only for the displayed library and this exact login. Existing
-// manual withdrawals remain terminal until explicitly granted again.
-pub(crate) async fn automatic_sharing(profile: &Profile, route: &str, enabled: bool) -> Result<()> {
-    let stamp = consent_epoch();
-    let mut store = Store::load().await?;
+// Old browser clients may turn off the preference, never re-enable it.
+pub(crate) async fn automatic_sharing(_profile: &Profile, _route: &str, enabled: bool) -> Result<()> {
     if enabled {
-        let owner = collect_authorities(&store)
-            .await?
-            .into_iter()
-            .find(|a| a.route.route_id == route)
-            .ok_or("This library is unavailable.")?;
-        let installation = DeviceIdentity::from_seed(profile.seed)
-            .map_err(|_| failure())?
-            .listener_endpoint_id()
-            .map_err(|_| failure())?;
-        for peer in &profile.peers {
-            if permission(&store.journal, *peer, route) != Some(true)
-                || store.journal.handoffs.intents.iter().any(|i| {
-                    i.peer == Some(*peer)
-                        && i.consent
-                            .as_ref()
-                            .is_some_and(|c| c.route.route_id == route)
-                })
-            {
-                continue;
-            }
-            let op = crate::library_handoff::operation(*uuid::Uuid::new_v4().as_bytes());
-            store.journal.handoffs.capture_many(
-                op.clone(),
-                installation,
-                vec![(owner.descriptor.id.clone(), owner.route.clone())],
-            )?;
-            store.journal.handoffs.bind(&op, installation, *peer)?;
-        }
-        store.journal.automatic_session = Some(owner.descriptor.id.clone());
-        if !store
-            .journal
-            .authorities
-            .iter()
-            .any(|a| a.descriptor.id == owner.descriptor.id)
-        {
-            store.journal.authorities.push(owner);
-        }
-    } else {
-        store.journal.automatic_session = None;
+        return Err("Choose one linked device to share this library.".into());
     }
-    if consent_epoch() != stamp {
-        return Err("The account changed. Review access again.".into());
-    }
+    let mut store = Store::load().await?;
+    store.journal.automatic_session = None;
     store.save().await?;
     account_changed();
     Ok(())
@@ -2250,15 +2189,6 @@ async fn source_list(store: &Store) -> Result<Value> {
                 "current":store.journal.selected_route.as_ref()==Some(&receiver.route.route_id)}));
         }
     }
-    let automatic = store.journal.automatic_session.as_ref().and_then(|id| {
-        store
-            .journal
-            .authorities
-            .iter()
-            .find(|a| &a.descriptor.id == id)
-            .filter(|a| ids.contains(&a.route.route_id))
-            .map(|a| &a.route.route_id)
-    });
     let recent = HOST.with(|host| {
         host.borrow()
             .as_ref()
@@ -2270,7 +2200,7 @@ async fn source_list(store: &Store) -> Result<Value> {
             .map_or(0, |host| host.reachable_neighbors())
     });
     Ok(
-        json!({"automatic":automatic,"enrolling":enrolling,"libraries":entries,"recent":recent,"known":store.journal.contacts.len(),"reachable":reachable,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}),
+        json!({"automatic":null,"enrolling":enrolling,"libraries":entries,"recent":recent,"known":store.journal.contacts.len(),"reachable":reachable,"progress":LAST_PROGRESS.with(|value| value.borrow().clone())}),
     )
 }
 // A single authenticated read both confirms that the saved grant still

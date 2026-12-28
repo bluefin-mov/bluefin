@@ -1,7 +1,6 @@
 //! Local device-link controls are available to the installation's OS owner.
 use super::{Command, Service, operate, unavailable};
-use crate::{ApiError, AppState};
-use bluefin_mesh_connect::{DEFAULT_CONNECT_WINDOW_SECONDS, InviteIntent};
+use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -35,14 +34,7 @@ pub struct LocalControl {
 enum Reply {
     View(super::Snapshot),
     LocalProfiles(serde_json::Value),
-    LibraryCode {
-        code: String,
-        #[serde(rename = "expiresAtUnixMs")]
-        expires_at_unix_ms: u64,
-    },
-    Error {
-        error: String,
-    },
+    Error { error: String },
 }
 
 #[derive(Deserialize)]
@@ -56,11 +48,22 @@ enum Request {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum LibraryCommand {
     AccountLinks,
-    LinkAccount { account: String },
-    ShareLibrary { endpoint: [u8; 32] },
-    GrantLibrary { endpoint: [u8; 32] },
-    AutoShareLibrary { enabled: bool },
-    DirectResources { enabled: bool, endpoint: Option<[u8; 32]> },
+    LinkAccount {
+        account: String,
+    },
+    ShareLibrary {
+        endpoint: [u8; 32],
+    },
+    GrantLibrary {
+        endpoint: [u8; 32],
+    },
+    AutoShareLibrary {
+        enabled: bool,
+    },
+    DirectResources {
+        enabled: bool,
+        endpoint: Option<[u8; 32]>,
+    },
 }
 
 impl LocalControl {
@@ -144,29 +147,25 @@ impl LocalControl {
         }
         let request: Request = serde_json::from_slice(&bytes)?;
         let result = match request {
-            Request::Library(command @ (LibraryCommand::AccountLinks | LibraryCommand::LinkAccount { .. })) => {
+            Request::Library(
+                command @ (LibraryCommand::AccountLinks | LibraryCommand::LinkAccount { .. }),
+            ) => {
                 let confirm = match &command {
                     LibraryCommand::LinkAccount { account } => Some(account.as_str()),
                     _ => None,
                 };
                 match (self.media_account, state.mesh_accounts()) {
-                    (Some(library), Some(mesh)) => mesh.local_profiles(library, confirm).await.map(Reply::LocalProfiles),
+                    (Some(library), Some(mesh)) => mesh
+                        .local_profiles(library, confirm)
+                        .await
+                        .map(Reply::LocalProfiles),
                     _ => Err(unavailable()),
                 }
             }
-            Request::Device(command) => match (self.media_account, command) {
-                (Some(account), Command::Issue { lifetime_seconds }) => service
-                    .clone()
-                    .issue_local_library(state.clone(), account, lifetime_seconds)
-                    .await
-                    .map(Reply::View),
-                (Some(account), Command::Claim { code }) => service
-                    .clone()
-                    .claim_local_library(state.clone(), account, code)
-                    .await
-                    .map(Reply::View),
-                (_, command) => operate(Arc::clone(service), command).await.map(Reply::View),
-            },
+            // Selecting a local account never changes the meaning of pairing.
+            Request::Device(command) => {
+                operate(Arc::clone(service), command).await.map(Reply::View)
+            }
             Request::Library(LibraryCommand::DirectResources { enabled, endpoint }) => service
                 .set_direct_resources(state, self.media_account, enabled, endpoint)
                 .await
@@ -175,13 +174,13 @@ impl LocalControl {
                 .set_library_sharing(state, self.media_account, enabled, None)
                 .await
                 .map(Reply::View),
-            Request::Library(LibraryCommand::GrantLibrary { endpoint }) => service
+            Request::Library(
+                LibraryCommand::GrantLibrary { endpoint }
+                | LibraryCommand::ShareLibrary { endpoint },
+            ) => service
                 .set_library_sharing(state, self.media_account, true, Some(endpoint))
                 .await
                 .map(Reply::View),
-            Request::Library(LibraryCommand::ShareLibrary { endpoint }) => {
-                self.share_library(service, state, endpoint).await
-            }
         };
         let response = match result {
             Ok(reply) => reply,
@@ -192,52 +191,6 @@ impl LocalControl {
         let response = serde_json::to_vec(&response)?;
         tokio::time::timeout(IO_TIMEOUT, stream.write_all(&response)).await??;
         Ok(())
-    }
-
-    async fn share_library(
-        &self,
-        service: &Arc<Service>,
-        state: &AppState,
-        endpoint: [u8; 32],
-    ) -> Result<Reply, ApiError> {
-        let account = self.media_account.ok_or_else(|| {
-            ApiError::Forbidden(
-                "The local Bluefin owner has not selected a library account.".into(),
-            )
-        })?;
-        let owner = service.owner.try_lock().map_err(|_| unavailable())?;
-        if !owner
-            .profile
-            .peers
-            .iter()
-            .any(|peer| peer.endpoint_id == endpoint)
-        {
-            return Err(ApiError::Forbidden(
-                "Link this Bluefin device before sharing the library.".into(),
-            ));
-        }
-        let account_service = state.mesh_accounts().ok_or_else(unavailable)?;
-        let invite = account_service
-            .issue(
-                state,
-                InviteIntent::DeviceConnect,
-                Some(account),
-                DEFAULT_CONNECT_WINDOW_SECONDS,
-            )
-            .await?;
-        let code = invite
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(unavailable)?
-            .to_owned();
-        let expires_at_unix_ms = invite
-            .get("expiresAtUnixMs")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(unavailable)?;
-        Ok(Reply::LibraryCode {
-            code,
-            expires_at_unix_ms,
-        })
     }
 }
 

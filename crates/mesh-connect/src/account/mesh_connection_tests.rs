@@ -490,9 +490,9 @@ fn foreground_requests_reuse_pq_channels_and_recover_without_replaying_mutations
         );
         // More discarded pairing/revocation identities than the owner bound
         // must evict idle owners, while every fresh request still proves its key.
-        for seed in 100..117 {
+        for _ in 0..17 {
             let mut config = fixture.config.clone();
-            config.identity = DeviceIdentity::from_seed([seed; 32]).unwrap();
+            config.identity = DeviceIdentity::generate().unwrap();
             assert_eq!(
                 fetch_checked(&config, "GET", "/ready", &[], None, false)
                     .await

@@ -72,7 +72,7 @@ internal class PeerMusicOffer private constructor(val item: ImportedAudio, val i
             val item = ImportedAudio.parse(value.getJSONObject("item"))
             val share = value.getJSONObject("share")
             val address = share.getJSONObject("address")
-            require(address.getString("service") == "bluefin/peer-media/1") { "This is not a shared song grant." }
+            require(address.getString("service") == "bluefin/peer-media/2") { "This is not a shared song grant." }
             val issuer = DeviceLinkPeer.parse(JSONObject().put("endpoint_id", address.getJSONArray("endpoint_id"))
                 .put("certificate_sha256", address.getJSONArray("server_certificate_sha256")))
             val grant = share.getJSONArray("grant_id")

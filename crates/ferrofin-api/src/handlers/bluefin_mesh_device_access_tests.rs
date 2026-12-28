@@ -478,12 +478,12 @@ use ferrofin_traits::{dto::DtoService, library::UserViewManager, options::DtoOpt
 /// This fixture supplies one visible library and checks the actual authenticated
 /// owner passed by the protected API. Transport/account/auth policy remain real.
 struct AccessLibraryFixture {
-    user: Uuid,
+    user: std::sync::OnceLock<Uuid>,
 }
 #[async_trait]
 impl UserViewManager for AccessLibraryFixture {
     async fn get_user_views(&self, user: Uuid) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        assert_eq!(user, self.user);
+        assert_eq!(user, *self.user.get().unwrap());
         Ok(vec![BaseItemEntity {
             id: Uuid::from_bytes([0xab; 16]).to_string(),
             name: Some("Personal movies".into()),
@@ -492,7 +492,7 @@ impl UserViewManager for AccessLibraryFixture {
         }])
     }
     async fn get_media_folders(&self) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        self.get_user_views(self.user).await
+        self.get_user_views(*self.user.get().unwrap()).await
     }
     async fn get_user_root_children(
         &self,
@@ -520,7 +520,7 @@ impl DtoService for AccessLibraryFixture {
     ) -> Result<BaseItemDto, ServiceError> {
         assert_eq!(
             Uuid::parse_str(&user.expect("authenticated library viewer").id).unwrap(),
-            self.user
+            *self.user.get().unwrap()
         );
         Ok(BaseItemDto {
             id: Uuid::parse_str(&item.id).unwrap(),
@@ -595,10 +595,10 @@ async fn mesh_device_access_paired_handoff_opens_library_after_authorizer_closes
     let mut f = Fixture::new().await;
     let (server, address) = configure_real_mesh_router(&mut f).await;
     let user = account(&f, "paired_library_owner").await;
-    let library = Arc::new(AccessLibraryFixture { user });
+    let library = Arc::new(AccessLibraryFixture { user: Default::default() });
     let mut inner = (*f.state).clone();
     inner.user_views = library.clone();
-    inner.dto = library;
+    inner.dto = library.clone();
     f.state = AppState::from_inner(inner).with_mesh_accounts(f.service.clone());
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let state = f.state.clone();
@@ -719,11 +719,18 @@ async fn mesh_device_access_paired_handoff_opens_library_after_authorizer_closes
     let session = accepted["body"]["session"]["id"].as_str().unwrap();
     // The existing fixture uses a synthetic server-only bearer; account policy,
     // PQ authentication, enrollment, and the normal API auth context are real.
+    let viewer = wire.f.service.session_viewer(&wire.f.state, session, user)
+        .await.unwrap().unwrap();
+    assert_ne!(viewer.user, user);
+    library.user.set(viewer.user).unwrap();
+    assert!(wire.f.service.library_read_only(session).await.unwrap());
     mesh_test_bearer(&wire.f, session).await;
     let me = protected_get(&resumed, &wire.address, session, "/Users/Me").await;
     assert_eq!(me.0, 200, "{}", me.1);
     assert_eq!(me.1["Id"], user.simple().to_string());
-    assert_eq!(me.1["Name"], "paired_library_owner");
+    assert_ne!(me.1["Name"], "paired_library_owner");
+    assert_eq!(me.1["BluefinViewerCheck"], 1);
+    assert_eq!(me.1["Policy"]["IsAdministrator"], false);
     let views = protected_get(
         &resumed,
         &wire.address,
@@ -1325,11 +1332,23 @@ async fn mesh_device_access_onward_grant_is_read_only_and_revoked_with_parent() 
     let f = Fixture::new().await;
     let user = account(&f, "delegated_access_owner").await;
     let phone = DeviceIdentity::from_seed([21;32]).unwrap();
-    let registration = registered(&f, &phone, 22).await;
-    approved_access(&f, &phone, user, &registration, 23).await;
-    let parent = f.service.handle(&f.state, &phone.public_key(),
-        resolve_request(&registration, 22)).await.unwrap();
+    // An independently enrolled device can approve a share. A library
+    // viewer cannot substitute a library handoff for that enrollment.
+    let invitation = f.service.issue(&f.state, InviteIntent::DeviceConnect, Some(user), 120)
+        .await.unwrap();
+    let parent = f.service.handle(&f.state, &phone.public_key(), envelope(Request::DeviceEnroll {
+        request_id: [22; 32],
+        invitation: ConnectInvite::parse(invitation["code"].as_str().unwrap()).unwrap(),
+        device_label: "Enrolled phone".into(),
+    })).await.unwrap();
     let parent_id = parent["body"]["session"]["id"].as_str().unwrap();
+    let until = now() + 120_000;
+    sqlx::query("UPDATE BluefinMeshSessions SET Expires=? WHERE Id=?")
+        .bind(until).bind(parent_id).execute(f.db.writer()).await.unwrap();
+    let same = registered(&f, &phone, 23).await;
+    let self_approval = router(&f, Some(auth(&f, user, false).await))
+        .layer(axum::Extension(crate::mesh_transport::GrantParent(parent_id.into())));
+    assert!(!post_json(self_approval, APPROVE, approval_input(&same, &phone, 24)).await.0.is_success());
     let browser = DeviceIdentity::from_seed([24;32]).unwrap();
     let request = registered(&f, &browser, 25).await;
     let app = router(&f, Some(auth(&f, user, false).await))
@@ -1339,6 +1358,10 @@ async fn mesh_device_access_onward_grant_is_read_only_and_revoked_with_parent() 
     let child = f.service.handle(&f.state, &browser.public_key(),
         resolve_request(&request, 25)).await.unwrap();
     let child_id = child["body"]["session"]["id"].as_str().unwrap();
+    assert_eq!(child["body"]["session"]["expiresAtUnixMs"], until);
+    let stored: i64 = sqlx::query_scalar("SELECT Expires FROM BluefinMeshSessions WHERE Id=?")
+        .bind(child_id).fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(stored, until);
     assert!(f.service.library_read_only(child_id).await.unwrap());
     assert!(!f.service.library_read_only(parent_id).await.unwrap());
     let other = DeviceIdentity::from_seed([27;32]).unwrap();
@@ -1426,7 +1449,7 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
             .unwrap()
             .is_empty()
     );
-    let library = Arc::new(AccessLibraryFixture { user: viewer.user });
+    let library = Arc::new(AccessLibraryFixture { user: viewer.user.into() });
     let mut inner = (*f.state).clone();
     inner.user_views = library.clone();
     inner.dto = library;

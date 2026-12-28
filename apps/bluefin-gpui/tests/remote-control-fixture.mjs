@@ -124,6 +124,8 @@ finally:
   for (const pass of [1,2]) {
     stage('verified desktop borrowing ' + pass)
     await pairLinked(viewer,sender)
+    assert.equal(await button(viewer, 'Take control').count(), 0)
+    await button(sender, 'Share approved display and allow input').click()
     await button(viewer, 'Take control').click()
     x11('focus','Bluefin Control Fixture')
     const before = events().length

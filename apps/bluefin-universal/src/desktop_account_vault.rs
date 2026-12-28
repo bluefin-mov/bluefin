@@ -1,5 +1,6 @@
 //! One process owns an atomic native account journal. Windows custody uses DPAPI.
-use crate::protocol::Result;
+use crate::{desktop_credential_store as custody, protocol::Result};
+use mesh_connect::account::vault::{OVERHEAD, Record as Kind, VaultKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -46,6 +47,7 @@ pub(crate) trait Store {
 pub(crate) struct Vault {
     directory: PathBuf,
     _lease: File,
+    key: VaultKey,
     revision: u64,
     committed: Option<Vec<u8>>,
     journal: Value,
@@ -83,7 +85,7 @@ pub(crate) fn download_receipts() -> Result<PathBuf> {
     private_directory(&path)?;
     Ok(path)
 }
-fn options() -> OpenOptions {
+pub(crate) fn options() -> OpenOptions {
     let mut value = OpenOptions::new();
     #[cfg(unix)]
     {
@@ -92,7 +94,7 @@ fn options() -> OpenOptions {
     }
     value
 }
-fn private_directory(path: &Path) -> Result<()> {
+pub(crate) fn private_directory(path: &Path) -> Result<()> {
     fs::create_dir_all(path.parent().ok_or("Invalid account directory.")?)
         .map_err(|_| "Cannot create the Bluefin account directory.")?;
     let mut builder = fs::DirBuilder::new();
@@ -119,7 +121,7 @@ fn private_directory(path: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn regular(path: &Path, file: &File) -> Result<()> {
+pub(crate) fn regular(path: &Path, file: &File) -> Result<()> {
     let named = fs::symlink_metadata(path).map_err(|_| "The account journal changed.")?;
     let opened = file
         .metadata()
@@ -166,26 +168,31 @@ fn records(directory: &Path) -> Result<Vec<(u64, PathBuf)>> {
     values.sort_by_key(|v| v.0);
     Ok(values)
 }
-fn read(path: &Path, revision: u64) -> Result<(Record, Vec<u8>)> {
+fn read(key: &VaultKey, path: &Path, revision: u64) -> Result<(Record, Vec<u8>)> {
     let mut file = File::open(path).map_err(|_| "Cannot read the protected account journal.")?;
     regular(path, &file)?;
     if file
         .metadata()
         .map_err(|_| "Account storage is unavailable.")?
         .len()
-        > MAX_BYTES as u64
+        > (MAX_BYTES + OVERHEAD) as u64
     {
         return Err("The account journal exceeds its limit.".into());
     }
     let mut encoded = Vec::new();
     (&mut file)
-        .take(MAX_BYTES as u64 + 1)
+        .take((MAX_BYTES + OVERHEAD) as u64 + 1)
         .read_to_end(&mut encoded)
         .map_err(|_| "Cannot read the account journal.")?;
-    if encoded.len() > MAX_BYTES {
+    if encoded.len() > MAX_BYTES + OVERHEAD {
         return Err("The account journal exceeds its limit.".into());
     }
-    let mut plain = unprotect(&encoded)?;
+    let mut plain = key
+        .open(
+            custody::journal(path.parent().ok_or("Invalid account path.")?, revision),
+            &encoded,
+        )
+        .map_err(|_| "Account vault authentication failed.")?;
     let decoded = serde_json::from_slice::<Record>(&plain);
     plain.zeroize();
     let record=decoded.map_err(|_|"The saved account format is invalid. Legacy HTTP accounts must reconnect with Bluefin Connect.")?;
@@ -198,11 +205,11 @@ fn read(path: &Path, revision: u64) -> Result<(Record, Vec<u8>)> {
     Ok((record, encoded))
 }
 #[cfg(not(target_os = "windows"))]
-fn commit_file(temporary: &Path, target: &Path) -> Result<()> {
+pub(crate) fn commit_file(temporary: &Path, target: &Path) -> Result<()> {
     fs::rename(temporary, target).map_err(|_| "Cannot commit the account journal.".to_owned())
 }
 #[cfg(target_os = "windows")]
-fn commit_file(temporary: &Path, target: &Path) -> Result<()> {
+pub(crate) fn commit_file(temporary: &Path, target: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     let encode = |path: &Path| -> Result<Vec<u16>> {
@@ -229,7 +236,7 @@ impl Vault {
     pub(crate) fn installation_seed(&mut self) -> Result<Zeroizing<String>> {
         let path = self.directory.join("installation.bin");
         match fs::symlink_metadata(&path) {
-            Ok(_) => return Self::read_installation(&path),
+            Ok(_) => return self.read_installation(&path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err("The protected Bluefin installation key is unavailable.".into()),
         }
@@ -255,8 +262,12 @@ impl Vault {
         let serialized = serde_json::to_vec(&value);
         value.device_seed.zeroize();
         let plain = Zeroizing::new(serialized.map_err(|_| "Cannot encode the installation key.")?);
-        let encoded = Zeroizing::new(protect(&plain)?);
-        if encoded.len() > MAX_BYTES {
+        let encoded = Zeroizing::new(
+            self.key
+                .seal(Kind::Installation, &plain)
+                .map_err(|_| "Cannot seal installation key.")?,
+        );
+        if encoded.len() > MAX_BYTES + OVERHEAD {
             return Err("Installation key storage limit.".into());
         }
         let temporary = self
@@ -282,7 +293,7 @@ impl Vault {
             File::open(&self.directory)
                 .and_then(|f| f.sync_all())
                 .map_err(|_| "Cannot save the installation key directory.")?;
-            let restored = Self::read_installation(&path)?;
+            let restored = self.read_installation(&path)?;
             if *restored != *seed {
                 return Err("The saved installation key changed.".to_owned());
             }
@@ -291,19 +302,22 @@ impl Vault {
         let _ = fs::remove_file(&temporary);
         result
     }
-    fn read_installation(path: &Path) -> Result<Zeroizing<String>> {
+    fn read_installation(&self, path: &Path) -> Result<Zeroizing<String>> {
         let mut file =
             File::open(path).map_err(|_| "Cannot read the protected installation key.")?;
         regular(path, &file)?;
         let mut encoded = Zeroizing::new(Vec::new());
         (&mut file)
-            .take(MAX_BYTES as u64 + 1)
+            .take((MAX_BYTES + OVERHEAD) as u64 + 1)
             .read_to_end(&mut encoded)
             .map_err(|_| "Cannot read the protected installation key.")?;
-        if encoded.len() > MAX_BYTES {
+        if encoded.len() > MAX_BYTES + OVERHEAD {
             return Err("Installation key storage limit.".into());
         }
-        let plain = Zeroizing::new(unprotect(&encoded)?);
+        let plain = self
+            .key
+            .open(Kind::Installation, &encoded)
+            .map_err(|_| "Cannot authenticate installation key.")?;
         let mut value: Installation = serde_json::from_slice(&plain)
             .map_err(|_| "The protected installation key is invalid. It has not been replaced.")?;
         let result = if value.version == 1 {
@@ -322,7 +336,8 @@ impl Vault {
             return directory.exists();
         };
         records.last().is_some_and(|(revision, path)| {
-            read(path, *revision)
+            custody::current(&directory)
+                .and_then(|key| read(&key, path, *revision))
                 .map(|(record, _)| !record.journal.is_null())
                 .unwrap_or(true)
         })
@@ -353,8 +368,20 @@ impl Vault {
             |_| "Another Bluefin process owns this account. Close that process and resume here.",
         )?;
         let saved = records(&directory)?;
+        let mut migration = saved
+            .iter()
+            .map(|(rev, path)| (path.clone(), custody::journal(&directory, *rev), MAX_BYTES))
+            .collect::<Vec<_>>();
+        let install = directory.join("installation.bin");
+        if install
+            .try_exists()
+            .map_err(|_| "Cannot inspect installation key.")?
+        {
+            migration.push((install, Kind::Installation, MAX_BYTES));
+        }
+        let key = custody::unlock(&directory, migration)?;
         let (revision, journal, committed) = if let Some((revision, path)) = saved.last() {
-            let (record, encoded) = read(path, *revision)?;
+            let (record, encoded) = read(&key, path, *revision)?;
             (*revision, record.journal, Some(encoded))
         } else {
             (0, Value::Null, None)
@@ -362,6 +389,7 @@ impl Vault {
         Ok(Self {
             directory,
             _lease: lease,
+            key,
             revision,
             journal,
             committed,
@@ -377,7 +405,7 @@ impl Store for Vault {
         match (existing.last(), self.committed.as_ref()) {
             (None, None) if self.revision == 0 => {}
             (Some((revision, path)), Some(saved)) if *revision == self.revision => {
-                let (_, mut bytes) = read(path, *revision)?;
+                let (_, mut bytes) = read(&self.key, path, *revision)?;
                 let matches = &bytes == saved;
                 bytes.zeroize();
                 if !matches {
@@ -408,10 +436,13 @@ impl Store for Vault {
             plain.zeroize();
             return Err("The account journal exceeds its limit.".into());
         }
-        let protected = protect(&plain);
+        let protected = self
+            .key
+            .seal(custody::journal(&self.directory, revision), &plain)
+            .map_err(|_| "Cannot seal account journal.");
         plain.zeroize();
         let mut encoded = protected?;
-        if encoded.len() > MAX_BYTES {
+        if encoded.len() > MAX_BYTES + OVERHEAD {
             encoded.zeroize();
             return Err("The protected account journal exceeds its limit.".into());
         }
@@ -477,11 +508,11 @@ pub(crate) fn erase(value: &mut Value) {
     *value = Value::Null;
 }
 #[cfg(not(target_os = "windows"))]
-fn protect(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn protect(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 #[cfg(not(target_os = "windows"))]
-fn unprotect(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unprotect(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 #[cfg(target_os = "windows")]
@@ -554,11 +585,11 @@ fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     result
 }
 #[cfg(target_os = "windows")]
-fn protect(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn protect(bytes: &[u8]) -> Result<Vec<u8>> {
     crypt(bytes, true)
 }
 #[cfg(target_os = "windows")]
-fn unprotect(bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn unprotect(bytes: &[u8]) -> Result<Vec<u8>> {
     crypt(bytes, false)
 }
 
@@ -580,6 +611,65 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    #[test]
+    fn converts_existing_records_resumes_interruption_and_refuses_downgrade() {
+        let dir = Fixture::new();
+        private_directory(&dir.0).unwrap();
+        let seed = "43".repeat(32);
+        let saved = json!({"deviceSeed":seed,"finish":{"id":"pending"}});
+        let journal = dir.0.join("journal-00000000000000000007.bin");
+        let install = dir.0.join("installation.bin");
+        let write_old = |path: &Path, value: Value| {
+            let mut f = options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(&protect(&serde_json::to_vec(&value).unwrap()).unwrap())
+                .unwrap();
+        };
+        let legacy = json!({"version":1,"revision":7,"journal":saved});
+        write_old(&journal, legacy.clone());
+        let original = json!({"version":1,"deviceSeed":seed});
+        write_old(&install, original.clone());
+        for interrupted in [false, true] {
+            if interrupted {
+                fs::rename(dir.0.join("vault.id"), dir.0.join("vault.pending")).unwrap();
+                write_old(&install, original.clone());
+            }
+            let mut v = Vault::open_at(dir.0.clone()).unwrap();
+            assert_eq!(v.revision, 7);
+            assert_eq!(v.journal(), &saved);
+            assert_eq!(*v.installation_seed().unwrap(), seed);
+            for path in [&install, &journal] {
+                let bytes = fs::read(path).unwrap();
+                assert!(bytes.starts_with(b"BFCV"));
+                assert!(!bytes.windows(seed.len()).any(|w| w == seed.as_bytes()));
+            }
+        }
+        let mut encoded = fs::read(&journal).unwrap();
+        *encoded.last_mut().unwrap() ^= 1;
+        fs::write(&journal, &encoded).unwrap();
+        assert!(Vault::open_at(dir.0.clone()).is_err());
+        write_old(&journal, legacy);
+        assert!(Vault::open_at(dir.0.clone()).is_err());
+    }
+
+    #[test]
+    fn missing_key_never_replaces_the_installation() {
+        let dir = Fixture::new();
+        let mut v = Vault::open_at(dir.0.clone()).unwrap();
+        let _ = v.installation_seed().unwrap();
+        drop(v);
+        let path = dir.0.join("installation.bin");
+        let before = fs::read(&path).unwrap();
+        fs::remove_dir_all(dir.0.join("test-keys")).unwrap();
+        assert!(Vault::open_at(dir.0.clone()).is_err());
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fs::read_dir(dir.0.join("test-keys")).unwrap().count(), 0);
+    }
+
     #[test]
     fn custody_reopens_exact_finish_and_refuses_second_owner() {
         let dir = Fixture::new();

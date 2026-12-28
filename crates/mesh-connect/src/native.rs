@@ -4,7 +4,7 @@
 pub mod approval_return;
 #[path = "device_link_runtime.rs"]
 pub mod device_link;
-mod identity;
+pub(crate) mod identity;
 mod installation;
 #[path = "library_link_runtime.rs"]
 pub mod library_link;
@@ -18,17 +18,17 @@ pub mod mesh_lan;
 mod mesh_protocol_platform;
 #[cfg(feature = "mesh-protocols")]
 pub mod mesh_runtime;
-#[cfg(feature = "mesh-protocols")]
-#[path = "watch.rs"]
-pub mod rooms;
 #[path = "peer_media_runtime.rs"]
 pub mod peer_media;
 #[cfg(feature = "native-account")]
 pub mod peer_storage;
+#[cfg(feature = "mesh-protocols")]
+#[path = "watch.rs"]
+pub mod rooms;
 mod tls;
-pub use tls::prefer_hybrid_https;
 pub use identity::verify_signature as verify_device_signature;
 pub use identity::{DeviceIdentity, verify_signature};
+pub use tls::prefer_hybrid_https;
 
 use crate::{
     ConnectInvite, Error, Result, ServerAddress,
@@ -314,9 +314,27 @@ impl PqcEndpoint {
         }
         let relay_policy = RelayPolicy::allowlist(relays)?;
         let server_config = tls::server(identity, service)?;
-        let lease =
-            installation::acquire(routing_key, &relay_policy, Some(bind), false, Some(service))
-                .await?;
+        // A retired QUIC driver can briefly retain its UDP socket. Preserve
+        // the saved address, service, keys and relay policy over a bounded
+        // rebind. Never retry an authentication or policy failure.
+        let mut delays = [20, 50, 100, 200, 400].into_iter();
+        let lease = loop {
+            match installation::acquire(
+                routing_key.clone(),
+                &relay_policy,
+                Some(bind),
+                false,
+                Some(service),
+            )
+            .await
+            {
+                Err(Error::Network) if bind.port() != 0 => {
+                    let delay = delays.next().ok_or(Error::Network)?;
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                result => break result?,
+            }
+        };
         let endpoint = lease.endpoint();
         Ok(Self {
             endpoint,

@@ -3,13 +3,14 @@ use crate::{
     device_link_journal::{MAX_BYTES, Profile},
     protocol::Result,
 };
+use mesh_connect::account::vault::{OVERHEAD, Record as Kind, VaultKey};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +24,8 @@ pub(crate) struct Vault {
     directory: PathBuf,
     _lease: File,
     revision: u64,
-    committed: Option<String>,
+    committed: Option<Vec<u8>>,
+    key: VaultKey,
     pub profile: Profile,
 }
 
@@ -127,26 +129,29 @@ fn records(directory: &Path) -> Result<Vec<(u64, PathBuf)>> {
     values.sort_by_key(|(revision, _)| *revision);
     Ok(values)
 }
-fn read_record(path: &Path, expected: u64) -> Result<(Record, String)> {
+fn read_record(key: &VaultKey, path: &Path, expected: u64) -> Result<(Record, Vec<u8>)> {
     let mut file = File::open(path).map_err(|_| "The saved device identity could not be read.")?;
     regular(path, &file)?;
     if file
         .metadata()
         .map_err(|_| "Device journal is unavailable.")?
         .len()
-        > MAX_BYTES as u64
+        > (MAX_BYTES + OVERHEAD) as u64
     {
         return Err("Device journal size limit.".into());
     }
-    let mut text = String::new();
+    let mut text = Vec::new();
     (&mut file)
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_string(&mut text)
+        .take((MAX_BYTES + OVERHEAD) as u64 + 1)
+        .read_to_end(&mut text)
         .map_err(|_| "Invalid device journal encoding.")?;
-    if text.len() > MAX_BYTES {
+    if text.len() > MAX_BYTES + OVERHEAD {
         return Err("Device journal size limit.".into());
     }
-    let value: Record = serde_json::from_str(&text)
+    let plain = key
+        .open(Kind::Devices(expected), &text)
+        .map_err(|_| "Device journal authentication failed.")?;
+    let value: Record = serde_json::from_slice(&plain)
         .map_err(|_| "The saved device journal is damaged. It has not been replaced.")?;
     if value.version != 1 || value.revision != expected {
         return Err("The saved device revision is invalid.".into());
@@ -182,8 +187,14 @@ impl Vault {
         regular(&path, &lease)?;
         lease.try_lock().map_err(|_|"Another Bluefin process owns this device identity. Close its Connect window and quit that process before retrying.")?;
         let saved = records(&directory)?;
+        let key = crate::desktop_credential_store::unlock(
+            &directory,
+            saved
+                .iter()
+                .map(|(rev, path)| (path.clone(), Kind::Devices(*rev), MAX_BYTES)),
+        )?;
         let (revision, profile, committed) = if let Some((revision, path)) = saved.last() {
-            let (value, text) = read_record(path, *revision)?;
+            let (value, text) = read_record(&key, path, *revision)?;
             (*revision, value.profile, Some(text))
         } else {
             let identity = mesh_connect::native::DeviceIdentity::generate()
@@ -193,6 +204,7 @@ impl Vault {
         let mut vault = Self {
             directory,
             _lease: lease,
+            key,
             revision,
             committed,
             profile,
@@ -208,7 +220,7 @@ impl Vault {
         match (existing.last(), self.committed.as_ref()) {
             (None, None) if self.revision == 0 => (),
             (Some((revision, path)), Some(saved)) if *revision == self.revision => {
-                let (_, current) = read_record(path, *revision)?;
+                let (_, current) = read_record(&self.key, path, *revision)?;
                 if &current != saved {
                     return Err(
                         "The device journal changed outside its owner. No request was replaced."
@@ -235,6 +247,11 @@ impl Vault {
             encoded.zeroize();
             return Err("Device journal size limit.".into());
         }
+        let plain = Zeroizing::new(encoded);
+        let mut encoded = self
+            .key
+            .seal(Kind::Devices(revision), &plain)
+            .map_err(|_| "Cannot seal device journal.")?;
         let temporary = self
             .directory
             .join(format!("pending-{}.tmp", uuid::Uuid::new_v4()));
@@ -270,8 +287,7 @@ impl Vault {
         if let Some(old) = &mut self.committed {
             old.zeroize();
         }
-        self.committed =
-            Some(String::from_utf8(encoded).map_err(|_| "Invalid device journal encoding.")?);
+        self.committed = Some(encoded);
         self.profile = record.profile;
         self.revision = revision;
         // Keep one previous committed record. Stale records cannot acquire any

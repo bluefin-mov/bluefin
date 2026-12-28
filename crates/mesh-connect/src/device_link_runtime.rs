@@ -1,9 +1,11 @@
 //! Transport adapters for the same durable /2 enrollment state machine.
 use super::{DeviceIdentity, PqcConnection, PqcEndpoint, RelayPolicy};
 use crate::MAX_DEVICE_INVITE_SECONDS;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::device_link::Delivery;
 use crate::device_link::{
-    Claim, DELIVERY_RETENTION_MS, Delivery, Enrollment, MAX_CONNECTIONS, Receipt, Reservation,
-    SavedReceipt, validate_claim_window,
+    Claim, DELIVERY_RETENTION_MS, Enrollment, MAX_CONNECTIONS, Receipt, Reservation, SavedReceipt,
+    validate_claim_window,
 };
 pub use crate::device_link::{
     ClaimAction, ClaimState, IssueState, IssueStatus, IssuerSnapshot, Peer, SERVICE,

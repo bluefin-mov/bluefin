@@ -611,7 +611,7 @@ async function run() {
   result.samePersonalProof=true
   for(const role of [0,1]) {
     const proofs=await Promise.all([viewer,sender].map(page=>page.evaluate(async role=>{
-      const prefix=new TextEncoder().encode('Bluefin linked screen personal passkey v4\0')
+      const prefix=new TextEncoder().encode('Bluefin linked screen personal passkey v5\0')
       const context=new Uint8Array(prefix.length+1+3*32)
       context.set(prefix)
       context[prefix.length]=role
@@ -644,6 +644,9 @@ async function run() {
   await button(viewer, 'Save').click()
   await viewer.getByText('View Studio Mac', {exact:true}).waitFor()
   remoteLabels.set(viewer, 'Studio Mac')
+  assert.equal(await button(viewer, 'Movies').isDisabled(), true)
+  assert.equal(await viewer.locator('#bf-remote canvas.feed').count(), 0)
+  await button(sender, 'Show Bluefin preview').click()
   await viewer.waitForFunction(() => {
     const canvas = document.querySelector('#bf-remote canvas.feed')
     if (!canvas || !canvas.width || !canvas.height) return false
@@ -653,6 +656,8 @@ async function run() {
   assert.equal(await sender.evaluate(() => screenTest.picks),0)
   passed('personal platform name and local alias, live GPUI pixels without display capture')
   stage = 'same-passkey app control without desktop capture'
+  assert.equal(await button(viewer, 'Movies').isDisabled(), true)
+  await button(sender, 'Allow Bluefin controls').click()
   const sentAt = Date.now()
   await button(viewer, 'Movies').click()
   await viewer.getByText('Sent to Bluefin • Movies',{ exact:true }).waitFor()

@@ -256,6 +256,8 @@ async function unlock(page, existing = false) {
   }, [assets, universal])
 }
 
+let firstBrowser
+const authorizedPeers = new Map()
 async function receive(name, code, count, issuer) {
   stage = name + ' profile unlock'
   const context = await browser.newContext({
@@ -297,6 +299,7 @@ async function receive(name, code, count, issuer) {
     else failures.push(name + ' unexpected websocket')
   })
   page.on('pageerror', () => failures.push(name + ' uncaught browser error'))
+  if (name === 'A') firstBrowser = page
   const pasteLibrary = !issuer && env.BLUEFIN_TEST_PASTE_LIBRARY === '1'
   await page.goto(origin + (pasteLibrary || (issuer && useShortCode) ? '/' : '/#bluefin-connect=' + code))
   assert(page.url() === origin + '/', 'Launch fragment was not removed')
@@ -345,47 +348,43 @@ async function receive(name, code, count, issuer) {
       console.log('Reloaded an interrupted enrollment with no invitation in the URL')
     } else await page.locator('#pair-accept').tap({timeout:12000})
   }
-  if (bridge && name === 'A') {
-    stage = 'Paired without a library, enable automatic sharing'
-    await until(async () => (await owner({action:'status'})).peers.length === 1)
+  if (bridge) {
+    // A paired browser may help route traffic, but it cannot re-share its grant.
+    if (issuer) {
+      stage = name + ' confirms a peer link with no library'
+      await until(() => page.evaluate(async () =>
+        JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true)).peers.length === 1))
+      assert.equal(await page.evaluate(async () => (await sources()).length),0)
+      checkGrants(count-1)
+      if (earlyReload) await issuer.context().close()
+      const next = await admin('POST','/Bluefin/Connect/Devices',{action:'issue',lifetimeSeconds:300})
+      await page.goto('about:blank')
+      await page.goto(origin+'/#bluefin-connect='+next.code)
+      await unlock(page)
+      await page.locator('#pair-accept').tap({timeout:12000})
+    }
+    stage = name + ' requests independent owner authorization'
+    await until(async () => (await owner({action:'status'})).peers.length === count)
+    const view = await owner({action:'status'})
+    const candidates = view.peers.filter(p => !authorizedPeers.has(p.endpoint_id.join('.')))
+    assert.equal(candidates.length,1)
+    const endpoint = candidates[0].endpoint_id
     assert.equal(await page.evaluate(async () => (await sources()).length),0)
-    assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions').get().n,0)
+    assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions').get().n,count-1)
     if (earlyReload) {
       await until(() => page.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.rememberLinks') === 'true'))
-      await restore(page,'A before library access',0)
+      await restore(page,name+' before library access',0)
     }
-    assert.equal((await owner({action:'autoShareLibrary',enabled:true})).autoShareLibrary,true)
-    if (automaticStorage) {
-      assert.equal((await owner({action:'directResources',enabled:false})).directResources,false)
-    }
-    console.log('Enabled automatic sharing after pairing, without issuing a new invitation')
-  }
-  if (name === 'B' && earlyReload) {
-    stage = 'B stores the authenticated network contact without library consent'
-    await until(() => page.evaluate(async () => {
-      const record = JSON.parse(await platform.loadMeshLibraryLinks())
-      return record.value && JSON.parse(record.value).contacts?.length === 1 &&
-        bluefinPreferences.getItem('bluefin.gpui.rememberLinks') === 'true'
-    }), 90000)
-    assert.equal(await page.evaluate(async () => (await sources()).length), 0)
-    checkGrants(1)
-    await issuer.context().close()
-    await page.goto('about:blank')
-    stage = 'Library owner enables sharing while the introducer and browser are both closed'
-    assert.equal((await owner({action:'autoShareLibrary',enabled:true})).autoShareLibrary,true)
-    await until(() => JSON.parse(db.prepare('SELECT Peers FROM BluefinDeviceLinkState').get().Peers)
-      .library_handoffs.some(h => h.introducedBy && !h.removed),30000)
-    await page.goto(origin+'/')
-    await unlock(page)
-    console.log('Fresh tab, introducer closed, no existing grant. Retrying the authenticated library directly.')
-  }
-  if (name === 'B' && env.BLUEFIN_TEST_SCOPE === '1') {
-    stage = 'Device only, then explicit sharing'
+    await assert.rejects(owner({action:'autoShareLibrary',enabled:true}),/Library owner command failed/)
+    assert.equal((await owner({action:'grantLibrary',endpoint})).autoShareLibrary,false)
+    authorizedPeers.set(endpoint.join('.'),endpoint)
+  } else if (issuer) {
+    stage = name + ' device only, then explicit sharing'
     const list = issuer.locator('#pair-devices')
     const share = list.getByRole('button',{name:'Share Original library'})
     await share.waitFor({timeout:60000})
     assert.equal(await page.evaluate(async () => (await sources()).length), 0)
-    checkGrants(1)
+    checkGrants(count-1)
     await share.tap()
     await list.getByRole('button',{name:'Confirm sharing'}).tap()
     console.log('Device-only pairing created no grants. Confirmed library sharing for that peer.')
@@ -406,20 +405,11 @@ async function receive(name, code, count, issuer) {
 
 async function issue(page, name) {
   stage = name + ' QR issuance'
-  if (!useShortCode || name !== 'A') await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
+  if (!await page.locator('#connect-dialog').isVisible()) await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
   await page.locator('#pair-show').waitFor({timeout:10000})
   await page.setViewportSize({ width: 1366, height: 850 })
-  if (!bridge && (name !== 'A' || env.BLUEFIN_TEST_SCOPE !== '1')) {
-    if (env.BLUEFIN_TEST_AUTO_BROWSER === '1') {
-      await page.locator('#pair-auto').selectOption('on')
-      await page.waitForFunction(async () => !!JSON.parse(await client.webLinkedLibraries()).automatic)
-    } else {
-      await page.locator('#pair-scope').selectOption('libraries')
-    }
-  } else if (name === 'A') {
-    await page.locator('#pair-scope').selectOption('device')
-    await page.waitForFunction(() => document.querySelector('#pair-scope').value === 'device')
-  }
+  assert.equal(await page.locator('#pair-scope').inputValue(),'device')
+  assert.equal(await page.locator('#pair-auto').count(),0)
   await page.locator('#pair-show').tap()
   await page.locator('#pair-qr[src]').waitFor({timeout:6000})
   if (useShortCode) {
@@ -528,7 +518,7 @@ async function verifyMedia(page, name, play = false, lan = false) {
     console.log('Twelve overlapping account reads plus playback range succeeded. No relay policy requests.')
   }
   // Handoffs use a fresh personal viewer even though the library ID stays pinned.
-  if (bridge) assert.match(result.name, /^Viewer-[0-9a-f]{32}$/)
+  if (bridge || page !== firstBrowser) assert.match(result.name, /^Viewer-[0-9a-f]{32}$/)
   else assert.equal(result.name, user)
   assert.equal(result.status,206)
   assert.deepEqual(result.bytes,expected)
@@ -626,16 +616,16 @@ async function freshSession(page, expected) {
   assert.equal(await page.evaluate(async () => JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true)).peers.length),0)
 }
 
-async function pinIntroducedOwner() {
-  stage = 'Managed storage with explicit OS pin for the introduced owner only'
-  const binding = () => db.prepare("SELECT lower(hex(v.Verifier)) verifier, s.UserId account FROM BluefinPasskeyLibraries v JOIN BluefinMeshSessions s ON v.SessionId=s.Id JOIN BluefinDeviceAccess a ON a.SessionId=s.Id JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id)) WHERE json_extract(h.value,'$.introducedBy') IS NOT NULL").get()
+async function pinSecondOwner() {
+  stage = 'Managed storage with explicit OS pin for the second grant only'
+  const binding = () => db.prepare("SELECT lower(hex(v.Verifier)) verifier, s.UserId account FROM BluefinPasskeyLibraries v JOIN BluefinMeshSessions s ON v.SessionId=s.Id JOIN BluefinDeviceAccess a ON a.SessionId=s.Id JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id)) WHERE json_extract(h.value,'$.introducedBy') IS NULL ORDER BY s.Created LIMIT 1 OFFSET 1").get()
   await until(()=>!!binding(),30000)
   writeFileSync(join(root,'data/policy.json'),JSON.stringify({...binding(),quota:8*1048576}),{mode:0o600})
   return binding()
 }
 
 async function storageTest(b,c) {
-  const ownerPin = await pinIntroducedOwner()
+  const ownerPin = await pinSecondOwner()
   async function open(page) {
     if (!await page.locator('#connect-dialog').isVisible()) await page.touchscreen.tap(307,29)
     await page.locator('#pair-storage').tap({timeout:15000})
@@ -652,9 +642,9 @@ async function storageTest(b,c) {
   assert.equal(await guest.locator('option[value=remote]').isDisabled(),true)
   stage = 'Enable direct storage, verify scope, then revoke'
   b.on('dialog', dialog=>dialog.accept())
-  await box.getByText('Sharing defaults',{exact:true}).click()
-  await box.getByText('Allow direct links',{exact:true}).click()
-  await box.getByText(/New direct links can use/).waitFor()
+  const endpoint = [...authorizedPeers.values()][2]
+  assert(endpoint)
+  await owner({action:'directResources',endpoint,enabled:true})
   await tab(guest,'Refresh access')
   await tab(guest,'Storage')
   await guest.getByText('Your encrypted copies').waitFor()
@@ -714,9 +704,7 @@ async function storageTest(b,c) {
   await box.getByText('No copies saved here yet.').waitFor()
   assert.equal(readdirSync(remoteDir).length,0)
   await tab(box,'Access')
-  await box.getByText('Sharing defaults',{exact:true}).click()
-  await box.getByText('Turn off for all direct links').click()
-  await box.getByText(/New direct links cannot/).waitFor()
+  await owner({action:'directResources',endpoint,enabled:false})
   await tab(guest,'Refresh access')
   await guest.getByText(/Read only/).first().waitFor()
   assert(!(await membership()).resources)
@@ -725,7 +713,7 @@ async function storageTest(b,c) {
 }
 
 // In this fixture the server owns the library, the first browser has a
-// direct grant, and the second browser gets the library through that browser.
+// direct grant, and the second receives separate library approval.
 async function automaticStorageTest(direct) {
   stage = 'Private download destination after direct approval'
   await until(()=>!!db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n)
@@ -748,7 +736,8 @@ async function automaticStorageTest(direct) {
   })
   await save(direct)
   assert.equal(records().length,0)
-  assert.equal((await owner({action:'directResources',enabled:true})).directResources,true)
+  await assert.rejects(owner({action:'directResources',enabled:true}),/Library owner command failed/)
+  await owner({action:'directResources',enabled:true,endpoint:[...authorizedPeers.values()][0]})
   await save(direct)
   assert.equal(records().length,1)
   const bytes = readFileSync(records()[0])
@@ -757,13 +746,13 @@ async function automaticStorageTest(direct) {
   assert(!readFileSync(records()[0].replace('.data','.index')).includes(Buffer.from('encrypted fixture')))
   console.log('Direct grant saved two encrypted blocks on the test server')
   const introduced = await receive('B', await issue(direct, 'A'), 2, direct)
-  stage = 'Read-only introduction and direct grant revocation'
+  stage = 'Read-only second grant and direct grant revocation'
   await save(introduced)
   assert.equal(records().length,1)
   assert.equal((await owner({action:'directResources',enabled:false})).directResources,false)
   await save(direct)
   assert.equal(records().length,1)
-  console.log('An introduction and a revoked storage grant both kept downloads in the browser')
+  console.log('An independent grant and a revoked storage grant both kept downloads in the browser')
 }
 
 const root = mkdtempSync(join(bridge ? '/tmp' : tmpdir(), 'bluefin-handoff-'))
@@ -806,7 +795,7 @@ try {
     let viewer = a
     if (ownerPlayback) {
       viewer = await receive('B', await issue(a,'A'), 2, a)
-      await pinIntroducedOwner()
+      await pinSecondOwner()
       await a.context().close()
     }
     stage = 'Play a connected library movie from Home after reopening'
@@ -1023,11 +1012,11 @@ try {
   const b = await receive('B', await issue(a, 'A'), 2, a)
   if (bridge) {
     const view = await owner({action:'status'})
-    assert.equal(view.peers.length,1)
-    assert.equal(view.autoShareLibrary,true)
+    assert.equal(view.peers.length,2)
+    assert.equal(view.autoShareLibrary,false)
     assert(await b.evaluate(async () => {
       const r = JSON.parse(JSON.parse(await platform.loadMeshLibraryLinks()).value).receivers
-      return r.length === 1 && !!r[0].introducedBy && r[0].adopted
+      return r.length === 1 && !r[0].introducedBy && r[0].adopted
     }))
     if (env.BLUEFIN_TEST_FORWARD === '1') {
       assert(!earlyReload)
@@ -1064,18 +1053,18 @@ try {
     await restore(b,'Browser after the introducing device closed',1,true)
     checkGrants(2)
     clearTimeout(timer)
-    console.log('Browser received library through a direct authenticated introduction and played it after the intermediary closed')
+    console.log('Browser received library through a separate owner approval and played it after the intermediary closed')
     if (env.BLUEFIN_TEST_FUTURE_LINK === '1') {
-      stage = 'A new direct device receives the existing automatic grant policy'
+      stage = 'A new direct device needs independent approval'
       const code = (await admin('POST','/Bluefin/Connect/Devices',{action:'issue',lifetimeSeconds:300})).code
       const c = await receive('C',code,3)
       const all = await owner({action:'status'})
-      assert.equal(all.peers.length,2)
-      assert.equal(all.autoShareLibrary,true)
+      assert.equal(all.peers.length,3)
+      assert.equal(all.autoShareLibrary,false)
       const saved = JSON.parse(db.prepare('SELECT Peers FROM BluefinDeviceLinkState').get().Peers)
-      assert.equal(saved.library_handoffs.filter(h=>h.automatic && h.approved && !h.removed).length,3)
+      assert.equal(saved.library_handoffs.filter(h=>!h.automatic && h.approved && !h.removed).length,3)
       if (env.BLUEFIN_TEST_NETWORK_ROSTER === '1') {
-        stage = 'A new direct member and introduced member verify each other after the phone closes'
+        stage = 'A new direct member and approved member verify each other after the phone closes'
         const roster = page => page.evaluate(async () => {
           const view = JSON.parse(await client.webLinkedLibraries())
           return { recent: view.recent, reachable: view.reachable }
@@ -1085,17 +1074,17 @@ try {
           return left.recent > 0 && right.recent > 0 && left.reachable > 0 && right.reachable > 0
         }, 95000)
         const now = await owner({action:'status'})
-        assert.equal(now.peers.length, 2)
+        assert.equal(now.peers.length, 3)
         assert(now.recentlyContacted >= 2)
         console.log('Two separately linked devices mutually verified through the shared library with the original phone closed')
       }
       if (env.BLUEFIN_TEST_STORAGE) await storageTest(b,c)
       await c.context().close()
-      stage = 'Shared library persisted under the introduced browser passkey'
+      stage = 'Shared library persisted under the second browser passkey'
       await until(() => db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n >= 2,40000)
       await freshSession(b,1)
       checkGrants(3)
-      console.log('Existing, introduced and newly paired devices received access. The introduced browser restored by passkey alone.')
+      console.log('Three separate grants. The second browser restored by passkey alone.')
     }
   } else if (env.BLUEFIN_TEST_WITHDRAW === '1') {
     stage = 'Withdraw B from A after reload'
@@ -1119,19 +1108,21 @@ try {
     console.log('Withdrew only B’s library grant while B was closed. A retained media access and the device link.')
   } else {
     const introduce = env.BLUEFIN_TEST_ALL_ONLINE === "1"
-    if (!introduce) await a.context().close()
-    const c = await receive('C', await issue(b, 'B'), 3, b)
+
+    // A guest cannot enroll C. The original owner must select C separately.
+    if (!await a.locator('#connect-dialog').isVisible()) await a.touchscreen.tap(307,29)
+    const c = await receive('C', await issue(a, 'A'), 3, a)
     if (introduce) {
-      stage = 'A and C authenticate one another through B'
+      stage = 'B and C authenticate one another through A'
       await until(async () => {
-        const seen = await Promise.all([a,c].map(page => page.evaluate(async () =>
+        const seen = await Promise.all([b,c].map(page => page.evaluate(async () =>
           JSON.parse(await client.webLinkedLibraries()).reachable)))
         return seen.every(n => n === 1)
       }, 60000)
       console.log('Both participants independently verified the introduced peer')
       checkGrants(3)
-      await a.context().close()
     }
+    await a.context().close()
     await b.context().close()
     if (env.BLUEFIN_TEST_RECOVERY === '1') {
       await restore(c, 'C before export', 1)

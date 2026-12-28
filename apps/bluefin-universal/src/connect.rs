@@ -363,9 +363,9 @@ impl Devices {
             Action::ClaimDeviceOnly(code) => {
                 json!({"operation":"claim","code":device_code(&code)?,"deviceOnly":true})
             }
-            Action::Show(seconds) => json!({"operation":"issue","lifetimeSeconds":seconds}),
+            Action::Show(seconds) => json!({"operation":"issue","lifetimeSeconds":seconds,"deviceOnly":true}),
             Action::Hide => json!({"operation":"retire"}),
-            Action::Claim(code) => json!({"operation":"claim","code":device_code(&code)?}),
+            Action::Claim(code) => json!({"operation":"claim","code":device_code(&code)?,"deviceOnly":true}),
             Action::Resume => json!({"operation":"resume"}),
             Action::ClearExpired => json!({"operation":"clearExpired"}),
             Action::CancelPending => json!({"operation":"cancelPending"}),
