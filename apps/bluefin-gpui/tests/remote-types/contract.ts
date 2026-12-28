@@ -9,6 +9,10 @@ type Accept<T extends true> = T
 type Reject<T extends false> = T
 
 export type BridgeContract = [
+  Accept<['applied', number] extends EventArgs ? true : false>,
+  Accept<['declined', number] extends EventArgs ? true : false>,
+  Reject<['declined', string] extends EventArgs ? true : false>,
+  Reject<['applied', string] extends EventArgs ? true : false>,
   Accept<['denied', ''] extends EventArgs ? true : false>,
   Reject<'invite' extends Parameters<typeof openRemote>[3] ? true : false>,
   Reject<['invite', string] extends EventArgs ? true : false>,

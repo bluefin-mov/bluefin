@@ -1,24 +1,24 @@
 // PRODUCTION_LINKED_AUTHORIZATION
 #[kani::proof]
 fn linked_personal_passkeys_both_required() {
-    let (share, local, remote): (bool, bool, bool) = kani::any();
-    let mut gate = LinkedAuthorization::new(if share { ScreenRole::Share } else { ScreenRole::View });
+    let (viewer, local, remote): (bool, bool, bool) = kani::any();
+    let mut gate = LinkedAuthorization::new(if viewer { ScreenRole::View } else { ScreenRole::Share });
     assert!(!gate.ready(), "a linked transport alone grants no screen callbacks");
-    let first = if share { gate.local(local) } else { gate.remote(remote) };
+    let first = if viewer { gate.local(local) } else { gate.remote(remote) };
     assert!(!gate.ready(), "one participant proof cannot authorize screen events");
-    let complete = first && if share { gate.remote(remote) } else { gate.local(local) };
+    let complete = first && if viewer { gate.remote(remote) } else { gate.local(local) };
     assert!(complete == (local && remote));
     assert!(gate.ready() == (local && remote), "both personal passkey proofs are required before a screen channel");
-    kani::cover!(gate.ready() && share);
-    kani::cover!(gate.ready() && !share);
+    kani::cover!(gate.ready() && viewer);
+    kani::cover!(gate.ready() && !viewer);
     kani::cover!(!gate.ready() && !local && remote);
     kani::cover!(!gate.ready() && local && !remote);
     kani::cover!(!gate.ready() && !local && !remote);
 }
 #[kani::proof]
 fn linked_passkey_gate_inductive() {
-    let share: bool = kani::any();
-    let role = if share { ScreenRole::Share } else { ScreenRole::View };
+    let viewer: bool = kani::any();
+    let role = if viewer { ScreenRole::View } else { ScreenRole::Share };
     let phase = match kani::any::<u8>() {
         0 => LinkedProofPhase::Fresh, 1 => LinkedProofPhase::Local,
         2 => LinkedProofPhase::Remote, 3 => LinkedProofPhase::Ready,
@@ -28,8 +28,8 @@ fn linked_passkey_gate_inductive() {
     let mut remote: bool = kani::any();
     let invariant = |phase, local, remote| match phase {
         LinkedProofPhase::Fresh => !local && !remote,
-        LinkedProofPhase::Local => share && local && !remote,
-        LinkedProofPhase::Remote => !share && !local && remote,
+        LinkedProofPhase::Local => viewer && local && !remote,
+        LinkedProofPhase::Remote => !viewer && !local && remote,
         LinkedProofPhase::Ready => local && remote,
         LinkedProofPhase::Closed => true,
     };
@@ -38,8 +38,8 @@ fn linked_passkey_gate_inductive() {
     let op: u8 = kani::any();
     kani::assume(op <= 2);
     let valid: bool = kani::any();
-    let local_order = (share && phase == LinkedProofPhase::Fresh) || (!share && phase == LinkedProofPhase::Remote);
-    let remote_order = (!share && phase == LinkedProofPhase::Fresh) || (share && phase == LinkedProofPhase::Local);
+    let local_order = (viewer && phase == LinkedProofPhase::Fresh) || (!viewer && phase == LinkedProofPhase::Remote);
+    let remote_order = (!viewer && phase == LinkedProofPhase::Fresh) || (viewer && phase == LinkedProofPhase::Local);
     let accepted = match op {
         0 => { if valid && local_order { local = true; } gate.local(valid) }
         1 => { if valid && remote_order { remote = true; } gate.remote(valid) }
@@ -52,10 +52,10 @@ fn linked_passkey_gate_inductive() {
     if phase == LinkedProofPhase::Closed || !expected {
         assert!(!gate.ready() && gate.phase == LinkedProofPhase::Closed, "revoked stale or locked admission cannot return");
     }
-    kani::cover!(op == 0 && share && phase == LinkedProofPhase::Fresh && accepted);
-    kani::cover!(op == 1 && !share && phase == LinkedProofPhase::Fresh && accepted);
-    kani::cover!(op == 0 && !share && phase == LinkedProofPhase::Remote && gate.ready());
-    kani::cover!(op == 1 && share && phase == LinkedProofPhase::Local && gate.ready());
+    kani::cover!(op == 0 && viewer && phase == LinkedProofPhase::Fresh && accepted);
+    kani::cover!(op == 1 && !viewer && phase == LinkedProofPhase::Fresh && accepted);
+    kani::cover!(op == 0 && !viewer && phase == LinkedProofPhase::Remote && gate.ready());
+    kani::cover!(op == 1 && viewer && phase == LinkedProofPhase::Local && gate.ready());
     kani::cover!(phase == LinkedProofPhase::Closed && valid && !accepted);
     kani::cover!(phase == LinkedProofPhase::Ready && valid && op != 2 && !accepted);
     kani::cover!(op != 2 && !valid && !accepted);
@@ -101,6 +101,12 @@ fn linked_media_authority() {
         return;
     }
     assert!(len > 0);
+    if matches!(frame[0], 6..=8) {
+        assert!(len == 2 && flags.is_none() && frame[1] >= 1 && frame[1] <= 5);
+        assert!(state == before);
+        assert!((frame[0] == 6) == (from == ScreenRole::View));
+        return;
+    }
     if from == ScreenRole::View {
         assert!(state.flags == before.flags && state.picture == before.picture);
         assert!(len <= INPUT_LIMIT);
@@ -127,4 +133,27 @@ fn linked_media_authority() {
         }
         if !picture && state.picture { assert!(frame[0] == 2 && frame[1] == 1); }
     }
+}
+
+#[kani::proof]
+fn app_command_scope() {
+    let code: u8 = kani::any();
+    let app = AppCommand::decode(code);
+    assert!(app.map(|action| action as u8) == (1..=5).contains(&code).then_some(code),
+            "only the five Bluefin actions can cross the app boundary");
+    let view = kani::any::<bool>();
+    let from = if view { ScreenRole::View } else { ScreenRole::Share };
+    let kind: u8 = kani::any();
+    kani::assume((6..=8).contains(&kind));
+    let mut grant = MediaGrant { flags: kani::any(), picture: kani::any() };
+    let before = grant;
+    let ok = grant.accept(from, &[kind,code]);
+    assert!(ok == (before.flags.is_none() && view == (kind == 6) && code > 0 && code <= 5),
+            "app actions need exact direction and no desktop grant");
+    assert!(grant == before, "app commands cannot grant input or sharing");
+    kani::cover!(ok && view);
+    kani::cover!(ok && !view && kind == 7);
+    kani::cover!(ok && !view && kind == 8);
+    kani::cover!(!ok && before.flags == Some(1) && code == 1 && view);
+    kani::cover!(!ok && before.flags.is_none() && kind == 6 && !view && code == 5);
 }

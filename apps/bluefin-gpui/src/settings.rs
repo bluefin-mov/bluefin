@@ -161,7 +161,7 @@ enum Op {
     ToggleGlass,
     Remote,
     #[cfg(target_family = "wasm")]
-    Screen(bluefin_universal::connect::RemoteTarget, bluefin_universal::linked_screen::Role),
+    Screen(bluefin_universal::connect::RemoteTarget),
     #[cfg(target_family = "wasm")]
     LinkRemote,
     OpenRemote,
@@ -869,16 +869,14 @@ impl Settings {
                 if pairing::native_handoff() {
                     rows.push(Row::action("Desktop gateway", "Use a paired Moonlight Web desktop", Op::OpenRemote));
                 } else if remote::personal() {
-                    use bluefin_universal::linked_screen::Role;
-                    let share = remote::can_share();
                     let targets = bluefin_universal::connect::RemoteTarget::saved();
                     for device in &targets {
                         let label = device.label();
-                        rows.push(Row::action(&format!("View {label}"), "View or control with permission",
-                            Op::Screen(device.clone(), Role::View)));
-                        if share && device.can_share() {
-                            rows.push(Row::action(&format!("Share with {label}"), "Choose a screen and permissions",
-                                Op::Screen(device.clone(), Role::Share)));
+                        if device.reachable() {
+                            rows.push(Row::action(&format!("View {label}"), "Control Bluefin or request screen sharing",
+                                Op::Screen(device.clone())));
+                        } else {
+                            rows.push(Row::text(&label, "No saved route. Open Bluefin Connect on this device."));
                         }
                     }
                     rows.push(Row::action("Link a device", "Bluefin Connect", Op::LinkRemote));
@@ -890,7 +888,7 @@ impl Settings {
                     } else if targets.is_empty() {
                         rows.push(Row::text("Your devices", "Sign in with the same personal passkey on both devices, then link them in Bluefin Connect."));
                     }
-                    rows.push(Row::text("Private screen sharing", "Both devices need your personal passkey. Library access grants no desktop access. Keyboard and mouse control requires the Bluefin Remote host on the sharing computer."));
+                    rows.push(Row::text("Private screen sharing", "Open Bluefin with the same personal passkey on both devices. Choose a device to control Bluefin. Sharing its screen or desktop requires local approval. Library access gives no screen access."));
                 } else {
                     rows.push(Row::text("Personal passkey required", "Open Bluefin with a passkey that supports protected storage to share or view a screen."));
                     if !cfg!(feature = "static-site") && remote::gateway_available() {
@@ -1259,6 +1257,7 @@ impl Bluefin {
     #[cfg(all(target_family = "wasm", feature = "static-site"))]
     pub(super) fn observe_grants(cx: &mut Context<Self>) {
         Self::install_connect(cx);
+        remote::listen(cx);
         use futures_util::StreamExt;
         use wasm_bindgen::{JsCast, closure::Closure};
         let Some(window) = web_sys::window() else {
@@ -1512,16 +1511,24 @@ impl Bluefin {
         if !self.settings.opening_home {
             return;
         }
-        let loading = self.library.session.is_some();
+        // A remembered Connect installation can have only device links.
+        // Once the journal confirms that, Home can open immediately. Leave
+        // background discovery running in case a library is offered later.
+        let settings = &self.settings;
+        let view = &settings.pairing.view;
+        let devices_only = !view.peers.is_empty()
+            && view.libraries.is_empty()
+            && !view.enrolling
+            && settings.pairing.error.is_empty();
         let waiting = self.home_root()
-            && if loading {
+            && if self.library.session.is_some() {
                 self.library.busy() && self.library.rows.is_empty()
             } else {
-                self.settings.auto_connect
-                    || self.settings.restoring.is_some()
-                    || self.settings.restore_waiting
-                    || mesh::library_return::status() == "finding"
-                    || (mesh::library_return::status() == "found" && host::restore_connect())
+                settings.restoring.is_some()
+                    || (!devices_only && (settings.auto_connect
+                        || settings.restore_waiting
+                        || mesh::library_return::status() == "finding"
+                        || (mesh::library_return::status() == "found" && host::restore_connect())))
             };
         let (done, total, rate) = self.library.load_progress();
         self.settings.opening_home = host::home_progress(waiting, done, total, rate);
@@ -2062,10 +2069,10 @@ impl Bluefin {
                 }
             }
             #[cfg(target_family = "wasm")]
-            Op::Screen(target, role) => {
+            Op::Screen(target) => {
                 if self.player.is_some() {
                     model.note = "Close playback before opening Remote.".into();
-                } else if model.page != Page::Remote || !remote::linked(target, role) {
+                } else if model.page != Page::Remote || !remote::linked(target) {
                     model.note = "Check your personal passkey and the linked device, then try again.".into();
                 }
             }

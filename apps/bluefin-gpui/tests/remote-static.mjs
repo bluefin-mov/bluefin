@@ -416,7 +416,7 @@ async function linkedSurface(page, prefix) {
       if (!dialog) return false
       if (dialog.querySelector('header strong')?.textContent !== expected) return 'wrong-dialog'
       return 'ready'
-    },expected,{timeout:10000})
+    },expected,{timeout:30000})
   } catch { throw remoteFailure('no-peer') }
   const kind=await handle.jsonValue()
   if(kind!=='ready') throw remoteFailure(kind)
@@ -446,11 +446,9 @@ async function pairLinked(viewer, sender) {
   await viewer.keyboard.press('Enter')
   await linkedSurface(viewer,'View ')
   await noRemoteCode(viewer)
-  stage = 'GPUI select linked device to share'
+  stage = 'automatic incoming request on the signed-in peer'
   const picks = await sender.evaluate(() => screenTest.picks)
-  if (remoteChoices.get(sender) === 1) await sender.keyboard.press('ArrowDown')
-  await sender.keyboard.press('Enter')
-  remoteChoices.set(sender, 2)
+  // No action on the host. A linked viewer initiates the entire handshake.
   await linkedSurface(sender,'Share with ')
   stage = 'linked personal passkey proof and capture readiness'
   await captureReady(sender)
@@ -600,7 +598,7 @@ async function run() {
   result.samePersonalProof=true
   for(const role of [0,1]) {
     const proofs=await Promise.all([viewer,sender].map(page=>page.evaluate(async role=>{
-      const prefix=new TextEncoder().encode('Bluefin linked screen personal passkey v2\0')
+      const prefix=new TextEncoder().encode('Bluefin linked screen personal passkey v3\0')
       const context=new Uint8Array(prefix.length+1+3*32)
       context.set(prefix)
       context[prefix.length]=role
@@ -616,13 +614,34 @@ async function run() {
   passed('same synthetic credential and personal proof match for both roles, without exposing values')
   await linkDevices(viewer, sender)
   passed('real reciprocal Bluefin Connect device-only pairing without library access')
+  stage = 'restore saved Connect device on normal host startup'
+  await sender.reload()
+  await sender.locator('#unlock').click()
+  await sender.locator('#gate').waitFor({state:'detached',timeout:90000})
+  await sender.locator('canvas').first().waitFor({state:'visible',timeout:90000})
+  // Deliberately skip the Remote page and the test status API on the host.
+  const requestedAt = Date.now()
   await pairLinked(viewer, sender)
-  passed('Bluefin Connect device-only link and compiled Remote selection without a screen code')
+  result.ownerConnectionMs = Date.now() - requestedAt
+  passed('one-sided Remote selection without another pairing, host navigation or passkey prompt')
+  stage = 'same-passkey app control without desktop capture'
+  const sentAt = Date.now()
+  await button(viewer, 'Movies').click()
+  await viewer.getByText('Sent to Bluefin • Movies',{ exact:true }).waitFor()
+  result.firstActionMs = Date.now() - sentAt
+  await sender.getByText('Bluefin Remote • Movies',{ exact:true }).waitFor()
+  await button(viewer, 'Play / Pause').click()
+  await viewer.getByText('Unavailable right now • Play / Pause',{exact:true}).waitFor()
+  await button(viewer, 'Home').click()
+  await viewer.getByText('Sent to Bluefin • Home',{ exact:true }).waitFor()
+  assert.equal(await sender.evaluate(() => screenTest.picks), 0)
+  assert.equal(await viewer.locator('#bf-remote video, #bf-remote iframe').count(), 0)
+  passed('direct GPUI Movies and Home commands, no desktop grant, capture or OS input')
   stage = 'Escape before capture and reuse linked pair'
   await viewer.keyboard.press('Escape')
-  await button(sender,'Return to Bluefin').waitFor()
+  await sender.locator('#bf-remote').waitFor({state:'detached'})
   await Promise.all([clean(viewer),clean(sender)])
-  await Promise.all([reopen(viewer),reopen(sender)])
+  await reopen(viewer)
   await pairLinked(viewer,sender)
   passed('Escape revokes pending media and the same linked selections reopen without a code or passkey prompt')
   stage = 'receive video'
@@ -641,11 +660,11 @@ async function run() {
   passed('changing video over passkey-bound Connect with zero RTCPeerConnections, muted and view only')
   stage = 'viewer disconnect'
   await button(viewer, 'Disconnect').click()
-  await button(sender, 'Return to Bluefin').waitFor()
+  await sender.locator('#bf-remote').waitFor({state:'detached'})
   await Promise.all([clean(viewer), clean(sender)])
   passed('viewer disconnect stops capture and closes both peers')
   stage = 'reopen after disconnect'
-  await Promise.all([reopen(viewer), reopen(sender)])
+  await reopen(viewer)
   await sender.evaluate(() => {screenTest.mode = 'defer'})
   await pairLinked(viewer, sender)
   stage = 'cancel screen picker'
@@ -693,12 +712,18 @@ async function run() {
   assert.equal(firstKeys.credentials.length,1)
   assert.equal(secondKeys.credentials.length,1)
   assert.notEqual(firstKeys.credentials[0].credentialId,secondKeys.credentials[0].credentialId)
+  await second.evaluate(() => {
+    window.remotePrompts = 0
+    new MutationObserver(records => {
+      for (const r of records) for (const el of r.addedNodes) if (el.id === 'bf-remote') remotePrompts++
+    }).observe(document.body, {childList:true})
+  })
   await first.keyboard.press('Enter')
   await linkedSurface(first,'View ')
-  await second.keyboard.press('ArrowDown')
-  await second.keyboard.press('Enter')
-  await linkedSurface(second,'Share with ')
-  await second.getByText('Remote requires the same personal passkey on both devices.',{exact:true}).waitFor({timeout:60000})
+  await first.getByText(/Could not verify this device/).waitFor({timeout:60000})
+  assert.equal(await second.locator('#bf-remote').count(),0)
+  assert.equal(await second.evaluate(() => remotePrompts),0)
+  assert.equal(await first.locator('.app-buttons').count(),0)
   await Promise.all([clean(first),clean(second)])
   for (const page of [first,second]) {
     assert.equal(await page.evaluate(() => screenTest.picks),0)
@@ -706,7 +731,7 @@ async function run() {
     assert.equal(await page.locator('#bf-remote video, #bf-remote iframe').count(),0)
     await noRemoteCode(page)
   }
-  passed('different personal passkeys are denied before capture or media')
+  passed('different personal passkeys get no host prompt, app controls, capture or media')
 }
 
 try {

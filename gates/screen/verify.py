@@ -25,6 +25,7 @@ LINKED_HARNESS = HERE / "linked_screen.in"
 PASSKEY = HERE / "passkey.in"
 OWNER = ROOT / "apps/bluefin-universal/src/web_device_links.rs"
 UI = ROOT / "apps/bluefin-gpui/src/settings/remote.rs"
+SETTINGS = UI.parents[1] / "settings.rs"
 VAULT = ROOT / "apps/bluefin-gpui/site/vault.js"
 MEDIA = ROOT / "apps/bluefin-gpui/remote.js"
 PROTOCOL = ROOT / "apps/bluefin-gpui/desktop/host/src/protocol.rs"
@@ -40,8 +41,8 @@ WAYLAND = APP.parent / "wayland"
 SHELL = (APP / "main.cjs", APP / "policy.cjs", APP / "preload.cjs", APP / "package.json",
          WAYLAND / "src/main.rs", WAYLAND / "src/output.rs", WAYLAND / "Cargo.lock", WAYLAND / "Cargo.toml",
          PROTOCOL.parents[1] / "Cargo.lock", PROTOCOL.parents[1] / "Cargo.toml")
-FILES = (DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
-COVERS = dict(linked_media_authority=5, control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+FILES = (DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
+COVERS = dict(app_command_scope=5, linked_media_authority=5, control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
 COVERS = dict(sorted(COVERS.items()))
 PROTOCOL_FAULTS = (
     ("control_frame_is_exact_and_bounded", "[0] => Action::Pulse", "[0, ..] => Action::Pulse", "native input needs exact width kind and bounded payload"),
@@ -73,6 +74,10 @@ LINKED_FAULTS = (
      "authority always checks exact live identity certificate and revocation"),
 )
 FAULTS = (
+    ("app_command_scope", "self.flags.is_none() && AppCommand::decode", "true && AppCommand::decode",
+     "app actions need exact direction and no desktop grant"),
+    ("app_command_scope", "5 => Self::Playback", "6 => Self::Playback",
+     "only the five Bluefin actions can cross the app boundary"),
     ("display::exact_display", "!monitors.contains(&target)", "false",
      "admit exactly one unambiguous selected display"),
     ("display::exact_display", "a.overlaps(*b)", "false",
@@ -85,9 +90,9 @@ FAULTS = (
      "linked callbacks require an unretired channel"),
     ("linked_personal_passkeys_both_required", "self.phase == LinkedProofPhase::Ready", "self.phase != LinkedProofPhase::Closed",
      "a linked transport alone grants no screen callbacks"),
-    ("linked_passkey_gate_inductive", "(true, ScreenRole::View, LinkedProofPhase::Remote)", "(true, ScreenRole::View, LinkedProofPhase::Fresh)",
+    ("linked_passkey_gate_inductive", "(true, ScreenRole::Share, LinkedProofPhase::Remote)", "(true, ScreenRole::Share, LinkedProofPhase::Fresh)",
      "a wrong missing or reordered proof terminates admission"),
-    ("linked_passkey_gate_inductive", "(true, ScreenRole::Share, LinkedProofPhase::Local)", "(true, ScreenRole::Share, LinkedProofPhase::Fresh)",
+    ("linked_passkey_gate_inductive", "(true, ScreenRole::View, LinkedProofPhase::Local)", "(true, ScreenRole::View, LinkedProofPhase::Fresh)",
      "a wrong missing or reordered proof terminates admission"),
     ("linked_passkey_gate_inductive", "fn revoke(&mut self) { self.phase = LinkedProofPhase::Closed; }", "fn revoke(&mut self) { self.phase = LinkedProofPhase::Ready; }",
      "revoked stale or locked admission cannot return"),
@@ -190,15 +195,27 @@ def production(inputs):
     require("pub async fn screen_link" not in bridge, "Legacy screen pairing must not be exposed")
     legacy_watch, = re.findall(r"^pub mod watch \{.*?^\}", bridge, re.M | re.S)
     require("Screen" not in legacy_watch, "Watch invitations must not export screen authority")
-    require("pub use crate::web_device_links::remote::{RemoteTarget, ScreenRoute};" in bridge
+    require("pub use crate::web_device_links::remote::{IncomingScreen, RemoteTarget, ScreenRoute};" in bridge
             and "rooms::Channel<rooms::Game>" in bridge and "rooms::Meeting<rooms::Game>" in bridge,
             "Missing typed linked device handoff")
     # Bind the platform boundaries in the receipt. These are source
     # integration checks. Browser behavior has its own integration tests.
     owner, ui, vault, media = (inputs[p].decode() for p in (OWNER, UI, VAULT, MEDIA))
+    require("remote::listen(cx);" in inputs[SETTINGS].decode()
+            and "device_links_restore().await" in ui and "RemoteTarget::listen(accepting, prove" in ui,
+            "Startup must restore the signed-in owner's journal before listening")
     require("owner.publish_remote();" in owner and "self.publish_remote();" in owner
             and "self.revoke_remote();" in owner and "owner.revoke_remote();" in owner,
             "Missing journal retirement boundary")
+    target = inputs[LINKED_BRIDGE].decode()
+    for fragment in ("ScreenInbox::listen(", "inbox.next(&owner.peers)", "target.select(Role::Share)",
+                     "link.channel(&prove)", "if route.current() && available()", "select(retired, serve)"):
+        require(fragment in target, f"Missing protected incoming request boundary {fragment}")
+    require(target.index("link.channel(&prove)") < target.index("offer(IncomingScreen"),
+            "Do not show requests before personal authentication")
+    require("route: std::rc::Rc::downgrade(&route)" in ui and "action.route.upgrade()" in ui
+            and "if !route.current() || !can_apply()" in ui and "AppCommand::decode(*code)" in ui,
+            "The GPUI owner must recheck the live command before dispatch")
     require("link.channel(prove).await" in ui and "route.revoked()" in ui
             and ui.index("link.channel(prove).await") < ui.index('&"ready".into()'),
             "The browser must not receive ready before mutual authentication")
@@ -226,7 +243,7 @@ def production(inputs):
         "let binding = connection.binding();", "LinkedAuthorization::new(self.role)",
         "authorization.local(proof.is_some())", "expected.as_slice().ct_eq(received.as_slice())",
         "authorization.remote(bool::from(", "if !authorization.ready()", "authorization.revoke();",
-        "prove(self.proof_context(binding, ScreenRole::Share))", "prove(self.proof_context(binding, ScreenRole::View))",
+        "prove(self.proof_context(binding, ScreenRole::View))", "prove(self.proof_context(binding, ScreenRole::Share))",
         "self.closed.load(std::sync::atomic::Ordering::Acquire)",
     ):
         require(fragment in linked, f"Missing personal passkey screen boundary {fragment}")
@@ -238,8 +255,8 @@ def production(inputs):
     for fragment in ("active() && grant.lock()", "!accept(peer, &buf) || !receive(&buf)",
                      "!accept(local, &bytes)", "while active()", "self.0.stream.io()", "if !budget.admit(peer, len)"):
         require(fragment in protected, f"Missing protected channel boundary {fragment}")
-    require("bluefin/screen-linked/2" in linked and "Bluefin linked screen personal passkey v2" in linked
-            and "Bluefin linked screen personal passkey v2" in vault, "Media must use the new service and personal proof")
+    require("bluefin/screen-linked/3" in linked and "Bluefin linked screen personal passkey v3" in linked
+            and "Bluefin linked screen personal passkey v3" in vault, "Media must use the new service and personal proof")
     require(protected.index("!budget.admit(peer, len)") < protected.index("buf.resize(len, 0)"),
             "Validate a remote length before allocation")
     require("if frames > rate || !active() || !receive(&buf[..n])" in text

@@ -589,11 +589,12 @@ disposable virtual authenticator. Test Remote from two clean profiles with `node
 This test uses virtual authenticators and simulates the stable second PRF result
 for a synchronized test passkey. The imported test credential may also need a
 simulated first result if the browser test protocol omits its PRF secret. It uses real Connect device linking and
-browser WebRTC media. Run again with `--desktop` to check the separate gateway.
+WebCodecs over the authenticated Connect stream. Run again with `--desktop` to check the separate gateway.
 For manual testing use the same synced passkey in both profiles. Choose
 **Remote** from **More** or **Settings**. Use **Link a device** if necessary,
-then **View** on one device and **Share with** on the other. A different
-passkey must fail before capture, even if the devices share a library.
+then **View** on one device. Keep the other unlocked and visible. Confirm
+that the Bluefin controls work before choosing a screen. A different
+passkey must fail before any command or capture, even for a shared library.
 
 For Workers Static Assets, deploy `scripts/bluefin-edge/player.mjs` as the
 entry module with `site/availability.mjs` and `site/apple-music-token.mjs` under

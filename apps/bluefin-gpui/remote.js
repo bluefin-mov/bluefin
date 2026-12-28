@@ -1,6 +1,6 @@
 // Linked media and input use only the authenticated Connect channel.
 /**
- * @typedef {['media', Uint8Array] | ['ready', '', () => void, (frame: Uint8Array) => boolean] | ['poll' | 'ended' | 'denied', '']} RemoteEvent
+ * @typedef {['applied' | 'declined', number] | ['media', Uint8Array] | ['ready', '', () => void, (frame: Uint8Array) => boolean] | ['poll' | 'ended' | 'denied', '']} RemoteEvent
  * @typedef {(...event: RemoteEvent) => Uint8Array | boolean | null | void} RemoteCallback
  * @typedef {(event: RemoteCallback) => () => void} RemoteStart
  * @typedef {(value: string, ticket: number) => [number, string] | string | null} GatewayReview
@@ -15,19 +15,31 @@ function authority() {
  */
 const processors = /** @type {typeof globalThis & Processors} */ (globalThis)
 export function personalRemoteAvailable() {
-  return remoteAvailable() && authority()?.active === true &&
-    typeof VideoDecoder !== 'undefined' && typeof processors.MediaStreamTrackGenerator === 'function'
+  return remoteAvailable() && authority()?.active === true
+}
+function canViewScreen() {
+  return typeof VideoDecoder !== 'undefined' && typeof processors.MediaStreamTrackGenerator === 'function'
 }
 export function canShareScreen() {
   return typeof navigator.mediaDevices?.getDisplayMedia === 'function' &&
     typeof VideoEncoder !== 'undefined' && typeof processors.MediaStreamTrackProcessor === 'function'
 }
+// Called before and after the inbound handshake. No surface is selected
+// until the local user chooses one in the system picker.
+export function canReceiveRequest() {
+  return personalRemoteAvailable() && !active && !document.hidden && !document.querySelector('#gate, dialog[open]')
+}
+export function canApplyRemoteCommand() {
+  return active && personalRemoteAvailable() && !document.hidden &&
+    !!document.querySelector('#bf-remote.app-host[open]') && !document.querySelector('dialog[open]:not(#bf-remote)')
+}
 export function gatewayAvailable() { return !!gatewayUrl() }
 /** @param {Uint8Array} context */
 export async function remoteProof(context) {
-  if (!active || !personalRemoteAvailable()) return
+  const receiving = !active
+  if (receiving ? !canReceiveRequest() : !personalRemoteAvailable()) return
   const proof = await authority()?.prove(context)
-  if (active && personalRemoteAvailable()) return proof
+  if (receiving ? canReceiveRequest() : active && personalRemoteAvailable()) return proof
   proof?.fill(0)
 }
 const stops = ['pagehide', 'bluefin-retire-media', 'bluefin-lock']
@@ -213,6 +225,10 @@ function bindDesktop(player, toggle, escape, status, send) {
 
 const styles = [
   '#bf-remote{color-scheme:dark;width:min(32rem,92vw);padding:0;background:#0b2034;color:#f2f6ff;border:1px solid #38506a;border-radius:20px;box-shadow:0 18px 80px #0008;font:16px/1.45 system-ui;text-align:left;max-height:94dvh}',
+  '#bf-remote.app-host[open]{position:fixed;inset:auto 12px 12px auto;margin:0;max-height:70dvh;z-index:2147483647}',
+  '#bf-remote.app-host section{padding:12px 16px;gap:7px;font-size:14px}',
+  '#bf-remote.app-host header,#bf-remote.app-host footer{padding:8px 16px;font-size:14px}',
+  '#bf-remote .app-buttons{display:grid;grid-template-columns:1fr 1fr;gap:10px}',
   '#bf-remote::backdrop{background:#02111fd9}',
   '#bf-remote header,#bf-remote footer{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;background:#112c45;flex-wrap:wrap}',
   '#bf-remote strong{font-size:18px}#bf-remote section{padding:20px;display:grid;gap:14px}',
@@ -247,7 +263,7 @@ export function openRemote(start, hosted, review, mode, label) {
   if (gateway) {
     if (!pinned && !manual) return false
   } else if (!personalRemoteAvailable() || !start || !/^Bluefin [a-f0-9]{8}$/.test(label) ||
-             !(mode === 'view' || (mode === 'share' && canShareScreen()))) return false
+             !(mode === 'view' || mode === 'share')) return false
   if (manual) review('', 0)
   const dialog = document.createElement('dialog')
   dialog.id = 'bf-remote'
@@ -310,7 +326,7 @@ export function openRemote(start, hosted, review, mode, label) {
   function deadline(ms, message) {
     clearTimeout(timer)
     expires = Date.now() + ms
-    timer = setTimeout(() => finish(message), ms)
+    timer = setTimeout(() => sending && dialog.classList.contains('app-host') ? dismiss() : finish(message), ms)
   }
   /** @param {string} message */
   function finish(message) {
@@ -332,7 +348,7 @@ export function openRemote(start, hosted, review, mode, label) {
     footer.replaceChildren(status)
     cancel?.()
     // Removing a gateway frame destroys its browsing context and input handlers.
-    dialog.classList.remove('wide')
+    dialog.classList.remove('wide', 'app-host')
     close.textContent = 'Close'
     reset(message)
     title.textContent = 'Remote desktop'
@@ -349,11 +365,11 @@ export function openRemote(start, hosted, review, mode, label) {
   }
   function visibility() {
     // A sender normally switches to the window they just selected.
-    if (document.hidden && viewing) dismiss()
+    if (document.hidden && (viewing || dialog.classList.contains('app-host'))) dismiss()
   }
   /** @param {Event} event */
   function playback(event) {
-    if (event.target instanceof HTMLMediaElement && event.target !== video) dismiss()
+    if (event.target instanceof HTMLMediaElement && event.target !== video && !dialog.classList.contains('app-host')) dismiss()
   }
   /** @type {DesktopPort | undefined} */
   let native
@@ -630,7 +646,7 @@ export function openRemote(start, hosted, review, mode, label) {
   let audioChannels = 0
   /** @param {number} flags */
   function receiveScreen(flags) {
-    if (video || document.hidden || flags > 3) return false
+    if (!canViewScreen() || video || document.hidden || flags > 3) return false
     controlOffered = !!(flags & 1)
     audioOffered = !!(flags & 2)
     deadline(30000, 'Screen connection timed out.')
@@ -676,6 +692,13 @@ export function openRemote(start, hosted, review, mode, label) {
   /** @param {Uint8Array} frame */
   function receive(frame) {
     if (!personalRemoteAvailable()) return false
+    if (viewing && (frame[0] === 7 || frame[0] === 8)) {
+      const code = frame[1]
+      if (video || document.hidden || frame.length !== 2 || !code || code > appButtons.length) return false
+      status.textContent = (frame[0] === 7 ? 'Sent to Bluefin • ' : 'Unavailable right now • ') + appButtons[code - 1]
+      deadline(120000, 'Bluefin controls expired.')
+      return true
+    }
     if (sending && frame[0] === 5) {
       if (frame[1] === 2 && flightVideo > 0) { flightVideo--; return true }
       if (frame[1] === 3 && flightAudio > 0) { flightAudio--; return true }
@@ -705,6 +728,7 @@ export function openRemote(start, hosted, review, mode, label) {
   /** @param {boolean} audio @param {boolean} control */
   async function share(audio, control) {
     if (Date.now() >= expires) return finish('Screen selection expired.')
+    dialog.classList.remove('app-host')
     reset('Choose a screen or window in your browser. Close this panel to cancel.')
     try {
       /** @type {DisplayMediaStreamOptions & {selfBrowserSurface: 'exclude'}} */
@@ -743,6 +767,7 @@ export function openRemote(start, hosted, review, mode, label) {
       finish('No screen shared. Check browser and system permissions before trying again.')
     }
   }
+  const appButtons = ['Home', 'Movies', 'Series', 'Music', 'Play / Pause']
   /** @type {RemoteCallback} */
   function event(...args) {
     const [type, data, notify, allow] = args
@@ -759,16 +784,37 @@ export function openRemote(start, hosted, review, mode, label) {
       backlog -= message.byteLength
       return message
     }
+    if ((type === 'applied' || type === 'declined') && sending && linked && canApplyRemoteCommand()) {
+      if (!Number.isInteger(data) || data < 1 || data > appButtons.length) return null
+      status.textContent = (type === 'applied' ? 'Bluefin Remote • ' : 'Unavailable right now • ') + appButtons[data - 1]
+      deadline(120000, 'Bluefin controls expired.')
+      enqueue(Uint8Array.of(type === 'applied' ? 7 : 8, data))
+      return
+    }
     if (type === 'ready') {
       if (viewing && document.hidden) return dismiss()
       linked = true
       wake = notify
       permit = allow
-      deadline(120000, 'Screen selection expired.')
-      reset('Waiting for the other computer to choose a screen…')
+      deadline(120000, 'Bluefin controls expired.')
+      reset('Personal passkey verified • Bluefin controls available')
+      if (viewing) {
+        const buttons = element('div', '', body)
+        buttons.className = 'app-buttons'
+        appButtons.forEach((name, i) => button(name, e => {
+          if (!e.isTrusted || done || !linked || video || document.hidden || !personalRemoteAvailable()) return
+          status.textContent = 'Sending…'
+          enqueue(Uint8Array.of(6, i + 1))
+        }, buttons))
+        element('p', canViewScreen()
+          ? 'For desktop access, choose a screen on the other device. Keyboard and mouse require its approval.'
+          : 'Screen video is unavailable in this browser. You can still control Bluefin.', body)
+      }
       if (sending) {
-        status.textContent = 'Personal passkey verified. Share only content you have permission to transmit.'
-        element('p', 'Share with ' + label + '? The selected screen may include private information.', body)
+        dialog.classList.add('app-host')
+        element('p', label + ' can change Bluefin pages and control playback. Disconnect to stop.', body)
+        if (!canShareScreen()) return
+        element('p', 'Share your screen only if you want to show this device.', body)
         const audioLabel = element('label', '', body)
         const audio = element('input', '', audioLabel)
         audio.type = 'checkbox'
@@ -808,17 +854,25 @@ export function openRemote(start, hosted, review, mode, label) {
         }).className = 'primary'
       }
     } else if (type === 'media' && linked) return receive(data)
-    else if (type === 'denied') finish('Remote requires the same personal passkey on both devices.')
+    else if (type === 'denied') finish('Could not verify this device. Keep Bluefin open and unlocked with the same personal passkey on both devices.')
+    // A remote hangup retires the local notice too. Otherwise the next
+    // owner request would require pressing a button on the host.
+    else if (type === 'ended' && sending) dismiss()
     else if (type === 'ended') finish(linked ? 'Screen connection ended.' : 'Could not reach this device. Check Bluefin Connect and try again.')
     else unavailable()
   }
   dialog.oncancel = e => { e.preventDefault(); dismiss() }
+  // A non-modal receiver has no implicit cancel action. Keep Escape an
+  // immediate local stop, including while the system picker is pending.
+  if (mode === 'share') dialog.addEventListener('keydown', e => {
+    if (e.key === 'Escape') { e.preventDefault(); dismiss() }
+  })
   dialog.onclose = () => { if (dialog.isConnected) dismiss() }
   for (const type of ['keydown', 'keyup', 'keypress', 'paste', 'input', 'wheel']) {
     dialog.addEventListener(type, e => e.stopPropagation())
   }
   document.body.append(dialog)
-  try { dialog.showModal() } catch { dialog.remove(); return false }
+  try { if (mode === 'share') dialog.show(); else dialog.showModal() } catch { dialog.remove(); return false }
   active = true
   for (const name of stops) window.addEventListener(name, dismiss)
   document.addEventListener('visibilitychange', visibility)
@@ -832,8 +886,8 @@ export function openRemote(start, hosted, review, mode, label) {
     title.textContent = (sending ? 'Share with ' : 'View ') + label
     close.textContent = 'Disconnect'
     element('p', sending
-      ? 'On your other device, open Remote and select View for this computer.'
-      : 'On your other computer, open Remote and select Share for this device.', body)
+      ? 'Your other device is requesting this screen.'
+      : 'Keep Bluefin open on the other device. The screen request will appear there automatically.', body)
     element('p', 'Bluefin Connect protects the screen and input between your devices.', body)
     deadline(120000, 'The other device did not connect in time.')
     try { cancel = start(event) } catch { unavailable() }

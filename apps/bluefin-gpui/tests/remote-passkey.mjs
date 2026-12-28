@@ -32,7 +32,7 @@ try {
       if (!p.remote?.active || 'remote' in p.connect || 'prove' in p.connect) throw Error('Missing or misplaced Remote proof')
       return p.remote
     }
-    const prefix = new TextEncoder().encode('Bluefin linked screen personal passkey v2\0')
+    const prefix = new TextEncoder().encode('Bluefin linked screen personal passkey v3\0')
     const context = new Uint8Array(prefix.length + 97)
     context.set(prefix)
     crypto.getRandomValues(context.subarray(prefix.length + 1))

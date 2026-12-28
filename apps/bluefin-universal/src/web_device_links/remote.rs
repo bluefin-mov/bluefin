@@ -6,11 +6,11 @@ use crate::{
     linked_screen::{Grant, Role, Selection},
 };
 use mesh_connect::{
-    browser::watch::{LinkedScreen, ScreenRole},
+    browser::watch::{LinkedScreen, ScreenInbox, ScreenRole, ProtectedScreen},
     device_link::Peer,
 };
 use std::{
-    cell::RefCell,
+    time::Duration,
     sync::{Arc, Weak},
 };
 use tokio::sync::watch;
@@ -19,7 +19,7 @@ use tokio::sync::watch;
 // receipt. A weak view of the last committed pins stays usable across those
 // waits. Only the journal owns the directory and its authority to start.
 thread_local! {
-    static SAVED: RefCell<Weak<Directory>> = const { RefCell::new(Weak::new()) };
+    static SAVED: watch::Sender<Weak<Directory>> = watch::channel(Weak::new()).0;
 }
 
 pub(super) struct Directory {
@@ -43,7 +43,7 @@ impl RemoteTarget {
         targets()
     }
 
-    pub fn can_share(&self) -> bool {
+    pub fn reachable(&self) -> bool {
         self.can_dial
     }
 
@@ -58,15 +58,15 @@ impl RemoteTarget {
             return None;
         }
         let current = owner.peers.iter().find(|p| **p == self.peer)?;
-        // The listener only needs the saved pin. The outbound side must
-        // have an actual previously authenticated route for that pin.
+        // A viewer dials the saved address. An incoming request is matched
+        // to a local certificate pin and must still pass personal authentication.
         let route = match role {
-            Role::View => PeerRoute {
+            Role::Share => PeerRoute {
                 peer: *current,
                 relay_urls: Vec::new(),
                 direct_addresses: Vec::new(),
             },
-            Role::Share => owner
+            Role::View => owner
                 .routes
                 .iter()
                 .find(|r| r.peer == *current && dialable(r))?
@@ -105,12 +105,13 @@ impl Owner {
             routes: self.profile.peer_routes.clone(),
             epoch: self.remote_epoch.subscribe(),
         });
-        SAVED.with(|slot| *slot.borrow_mut() = Arc::downgrade(&directory));
+        SAVED.with(|slot| slot.send_replace(Arc::downgrade(&directory)));
         self.remote_directory = Some(directory);
     }
 
     pub(super) fn revoke_remote(&mut self) {
         self.remote_directory = None;
+        SAVED.with(|slot| slot.send_replace(Weak::new()));
         // Dropping the sole sender invalidates pending UI actions as well as
         // the active connection, even if the same peer is immediately readded.
         self.remote_epoch = watch::channel(()).0;
@@ -136,7 +137,7 @@ pub(crate) fn targets() -> Vec<RemoteTarget> {
             .map(|&peer| RemoteTarget {
                 peer,
                 can_dial: saved.routes.iter().any(|r| r.peer == peer && dialable(r)),
-                directory: directory.clone(),
+                directory: Weak::clone(&directory),
             })
             .collect()
     })
@@ -161,6 +162,7 @@ impl ScreenRoute {
         let _ = self.epoch.clone().changed().await;
     }
     pub async fn open(&self) -> Option<LinkedScreen> {
+        if self.grant.role() != Role::View { return None; }
         let relays = relays().await.ok()?;
         if !self.current() {
             return None;
@@ -177,5 +179,69 @@ impl ScreenRoute {
 impl Drop for ScreenRoute {
     fn drop(&mut self) {
         self.grant.revoke();
+    }
+}
+
+/// Only constructed after the live Connect pins and the same personal
+/// passkey have both been verified. Cannot be cloned or serialized.
+pub struct IncomingScreen {
+    pub label: String,
+    pub route: ScreenRoute,
+    pub link: LinkedScreen,
+    pub channel: ProtectedScreen,
+}
+
+impl RemoteTarget {
+    /// Watch the journal without polling the UI. One inbound service on the
+    /// existing Connect endpoint replaces one listener per device or request.
+    pub async fn listen<F, Fut>(
+        available: impl Fn() -> bool,
+        prove: F,
+        offer: impl Fn(IncomingScreen),
+    ) where
+        F: Fn(Vec<u8>) -> Fut,
+        Fut: std::future::Future<Output = Option<[u8; 32]>>,
+    {
+        use futures_util::future::select;
+        let mut saved = SAVED.with(watch::Sender::subscribe);
+        while ensure_current().is_ok() {
+            let directory = saved.borrow_and_update().upgrade();
+            let Some(owner) = directory else {
+                if saved.changed().await.is_err() { break; }
+                continue;
+            };
+            let Ok(urls) = relays().await else { break };
+            if owner.epoch.has_changed().is_err() { continue; }
+            let Ok(inbox) = ScreenInbox::listen(&owner.identity, urls).await else {
+                n0_future::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            };
+            {
+                let serve = async {
+                    while ensure_current().is_ok() && owner.epoch.has_changed().is_ok() {
+                        let Ok((peer, link)) = inbox.next(&owner.peers).await else {
+                            n0_future::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        };
+                        if !available() { continue; }
+                        let target = Self { peer, can_dial: false, directory: Arc::downgrade(&owner) };
+                        let label = target.label();
+                        let Some(route) = target.select(Role::Share) else { continue };
+                        let handshake = link.channel(&prove);
+                        let Ok(Ok(channel)) = n0_future::time::timeout(Duration::from_secs(8), handshake).await else {
+                            n0_future::time::sleep(Duration::from_millis(250)).await;
+                            continue;
+                        };
+                        if route.current() && available() {
+                            offer(IncomingScreen { label, route, link, channel });
+                        }
+                    }
+                };
+                let retired = saved.changed();
+                futures_util::pin_mut!(serve, retired);
+                let _ = select(retired, serve).await;
+            }
+            inbox.close().await;
+        }
     }
 }

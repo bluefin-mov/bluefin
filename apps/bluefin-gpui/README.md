@@ -187,10 +187,14 @@ A second credential for the same account cannot authorize this session.
 
 1. Open **Remote**. If the device is missing, choose **Link a device** once
    and approve it in Bluefin Connect. A device-only link is sufficient.
-2. Choose **View** for the sending computer. There, select **Share with**
-   for the viewer, then **Choose a screen** and confirm the window or
-   display in your browser. Check private windows and notifications first.
-3. Audio is optional, subject to browser support, and starts muted. Use
+2. Choose **View** on the device you want to reach. An unlocked, visible
+   compatible Bluefin app answers automatically. The same personal passkey
+   allows Home, Movies, Series, Music and Play / Pause without a second
+   prompt. A notice on the receiving device lets you disconnect. These
+   buttons cannot enter text, open Settings or choose a capture target.
+3. To send a picture, select **Choose a screen** on the sending computer and
+   confirm the window or display. Check private windows and notifications first.
+4. Audio is optional, subject to browser support, and starts muted. Use
    **Disconnect** or your browser’s stop control to finish.
 
 Connect routes the session to the saved peer. Both ends need the same
@@ -202,11 +206,11 @@ The [browser extension](desktop/host/README.md) is an alternative. Check **Allow
 and approve the local prompt. The viewer can then choose **Take control**.
 Press Escape to release control. Stop sharing to end access. Control grants
 access to applications and files across the whole desktop. Stay present.
-This preview requires two compatible screen protocol v2 clients. Video,
+This preview requires two compatible screen protocol v3 clients. Video,
 optional audio and approved input share a passkey-bound Connect stream.
 Browser iroh uses relays that see connection metadata and traffic volume.
-The public relays are intended for testing. The preview uses Chromium
-WebCodecs and media track generators. Unsupported clients cannot connect.
+The public relays are intended for testing. Sharing video also needs Chromium
+WebCodecs and media track support. The app buttons work without video codecs.
 The separate Moonlight gateway is outside this protocol.
 Switching to a shared application keeps sending. Hiding a connected viewer,
 locking Bluefin or losing the connection ends the session.

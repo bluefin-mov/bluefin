@@ -894,7 +894,12 @@ mod tests {
         let route =
             LibraryRoute::new(library.clone(), "media".into(), "Test library".into()).unwrap();
         host.routing_libraries(vec![route.clone()]).unwrap();
-        for service in ["bluefin/screen-linked/1", "bluefin/screen/1"] {
+        for service in [
+            "bluefin/screen-linked/1",
+            "bluefin/screen-linked/2",
+            "bluefin/screen-linked/3",
+            "bluefin/screen/1",
+        ] {
             let mut remote = route.clone();
             remote.server_address.service = service.into();
             assert!(!network.knows(&remote.server_address));

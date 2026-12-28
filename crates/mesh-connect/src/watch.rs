@@ -66,14 +66,14 @@ pub struct Meeting<P = Watch> {
 }
 pub struct Channel<P = Watch>(PqcConnection, std::marker::PhantomData<P>, Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
 
-/// Each participant explicitly chooses one complementary screen role.
+/// A viewer initiates a request. A host can accept only on a pinned, authenticated link.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScreenRole {
     View,
     Share,
 }
 
-// Only complementary successful local and remote proofs can authorize SDP.
+// The viewer proves ownership first. A host never answers an unverified viewer.
 // Failed or out-of-order transitions are terminal, including later retries.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LinkedProofPhase { Fresh, Local, Remote, Ready, Closed }
@@ -85,16 +85,16 @@ impl LinkedAuthorization {
     fn new(role: ScreenRole) -> Self { Self { role, phase: LinkedProofPhase::Fresh } }
     fn local(&mut self, available: bool) -> bool {
         self.phase = match (available, self.role, self.phase) {
-            (true, ScreenRole::Share, LinkedProofPhase::Fresh) => LinkedProofPhase::Local,
-            (true, ScreenRole::View, LinkedProofPhase::Remote) => LinkedProofPhase::Ready,
+            (true, ScreenRole::View, LinkedProofPhase::Fresh) => LinkedProofPhase::Local,
+            (true, ScreenRole::Share, LinkedProofPhase::Remote) => LinkedProofPhase::Ready,
             _ => LinkedProofPhase::Closed,
         };
         self.phase != LinkedProofPhase::Closed
     }
     fn remote(&mut self, valid: bool) -> bool {
         self.phase = match (valid, self.role, self.phase) {
-            (true, ScreenRole::View, LinkedProofPhase::Fresh) => LinkedProofPhase::Remote,
-            (true, ScreenRole::Share, LinkedProofPhase::Local) => LinkedProofPhase::Ready,
+            (true, ScreenRole::Share, LinkedProofPhase::Fresh) => LinkedProofPhase::Remote,
+            (true, ScreenRole::View, LinkedProofPhase::Local) => LinkedProofPhase::Ready,
             _ => LinkedProofPhase::Closed,
         };
         self.phase != LinkedProofPhase::Closed
@@ -107,6 +107,9 @@ impl LinkedAuthorization {
 /// pins select the peer but grant neither screen capture nor remote input.
 /// The caller must obtain fresh display selection before sending media.
 pub struct LinkedScreen {
+    // One pending connection belongs to an inbox. Retiring this request
+    // must not tear down the listener or the installation's other services.
+    incoming: Option<std::sync::Mutex<Option<PendingConnection>>>,
     purpose: Screen,
     endpoint: PqcEndpoint,
     route: crate::device_link_journal::PeerRoute,
@@ -118,8 +121,47 @@ impl Drop for LinkedScreen {
     fn drop(&mut self) { self.closed.store(true, std::sync::atomic::Ordering::Release); }
 }
 
+/// One service lease on the existing Connect installation, irrespective of
+/// peer count. No discovery, pairing, library grant or OS capability.
+pub struct ScreenInbox(PqcEndpoint);
+
+impl ScreenInbox {
+    pub async fn listen(identity: &DeviceIdentity, relays: Vec<String>) -> Result<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let endpoint = PqcEndpoint::server(identity, ([0, 0, 0, 0], 0).into(), relays, LinkedScreen::SERVICE).await?;
+        #[cfg(target_arch = "wasm32")]
+        let endpoint = PqcEndpoint::device_server(identity, relays, LinkedScreen::SERVICE).await?;
+        Ok(Self(endpoint))
+    }
+
+    /// The outer id only selects a candidate. The caller still has to prove
+    /// both certificate pins and both passkey proofs via LinkedScreen::channel.
+    pub async fn next(&self, peers: &[crate::device_link::Peer])
+        -> Result<(crate::device_link::Peer, LinkedScreen)>
+    {
+        let pending = self.0.incoming().await?;
+        let id = pending.remote_endpoint_id();
+        let Some(&peer) = peers.iter().find(|peer| peer.endpoint_id == id && id != self.0.endpoint_id()) else {
+            pending.refuse();
+            return Err(Error::Authentication);
+        };
+        let route = crate::device_link_journal::PeerRoute { peer, relay_urls: vec![], direct_addresses: vec![] };
+        route.validate()?;
+        Ok((peer, LinkedScreen {
+            incoming: Some(std::sync::Mutex::new(Some(pending))),
+            purpose: Screen::default(),
+            endpoint: self.0.clone(),
+            route,
+            role: ScreenRole::Share,
+            closed: Default::default(),
+        }))
+    }
+
+    pub async fn close(&self) { self.0.close().await; }
+}
+
 impl LinkedScreen {
-    const SERVICE: &'static str = "bluefin/screen-linked/2";
+    const SERVICE: &'static str = "bluefin/screen-linked/3";
 
     pub async fn open(
         identity: &DeviceIdentity,
@@ -129,19 +171,11 @@ impl LinkedScreen {
     ) -> Result<Self> {
         route.validate()?;
         let policy = RelayPolicy::allowlist(relays.clone())?;
-        if role == ScreenRole::Share {
-            // A saved pin without a route cannot authorize address discovery.
-            route.address(Self::SERVICE)?;
-        }
         let endpoint = match role {
+            ScreenRole::Share => ScreenInbox::listen(identity, relays).await?.0,
             ScreenRole::View => {
-                #[cfg(not(target_arch = "wasm32"))]
-                let endpoint = PqcEndpoint::server(identity, ([0, 0, 0, 0], 0).into(), relays, Self::SERVICE).await?;
-                #[cfg(target_arch = "wasm32")]
-                let endpoint = PqcEndpoint::device_server(identity, relays, Self::SERVICE).await?;
-                endpoint
-            }
-            ScreenRole::Share => {
+                // Do not guess a route for a remembered but unreachable pin.
+                route.address(Self::SERVICE)?;
                 #[cfg(not(target_arch = "wasm32"))]
                 let endpoint = PqcEndpoint::client_with_policy(identity, policy).await?;
                 #[cfg(target_arch = "wasm32")]
@@ -153,7 +187,7 @@ impl LinkedScreen {
             endpoint.close().await;
             return Err(Error::Authentication);
         }
-        Ok(Self { purpose: Screen::default(), endpoint, route, role, closed: Default::default() })
+        Ok(Self { incoming: None, purpose: Screen::default(), endpoint, route, role, closed: Default::default() })
     }
 
     /// Claim synchronously even when the returned future is dropped unpolled.
@@ -171,7 +205,7 @@ impl LinkedScreen {
             if !claimed || self.endpoint.is_closed() || self.closed.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(Error::Closed);
             }
-            timeout(Duration::from_secs(120), self.establish(&prove))
+            timeout(Duration::from_secs(20), self.establish(&prove))
                 .await.map_err(|_| Error::Timeout)?
         }
     }
@@ -179,7 +213,13 @@ impl LinkedScreen {
     pub async fn close(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::Release);
         self.purpose.claim();
-        self.endpoint.close().await;
+        if let Some(slot) = &self.incoming {
+            if let Ok(mut slot) = slot.lock() {
+                if let Some(pending) = slot.take() { pending.refuse(); }
+            }
+        } else {
+            self.endpoint.close().await;
+        }
     }
 
     fn proof_context(&self, binding: [u8; 32], role: ScreenRole) -> Vec<u8> {
@@ -189,7 +229,7 @@ impl LinkedScreen {
             ScreenRole::View => (local, peer),
             ScreenRole::Share => (peer, local),
         };
-        [b"Bluefin linked screen personal passkey v2\0".as_slice(),
+        [b"Bluefin linked screen personal passkey v3\0".as_slice(),
          &[match role { ScreenRole::View => 0, ScreenRole::Share => 1 }],
          &viewer, &sharer, &binding].concat()
     }
@@ -200,9 +240,12 @@ impl LinkedScreen {
         Fut: Future<Output = Option<[u8; 32]>>,
     {
         let mut connection = match self.role {
-            ScreenRole::Share => self.endpoint.connect_server(&self.route.address(Self::SERVICE)?).await?,
-            ScreenRole::View => {
-                let pending = self.endpoint.incoming().await?;
+            ScreenRole::View => self.endpoint.connect_server(&self.route.address(Self::SERVICE)?).await?,
+            ScreenRole::Share => {
+                let pending = match &self.incoming {
+                    Some(slot) => slot.lock().map_err(|_| Error::Closed)?.take().ok_or(Error::Closed)?,
+                    None => self.endpoint.incoming().await?,
+                };
                 if pending.remote_endpoint_id() != self.route.peer.endpoint_id {
                     pending.refuse();
                     return Err(Error::Authentication);
@@ -219,29 +262,29 @@ impl LinkedScreen {
         };
         let binding = connection.binding();
         let mut authorization = LinkedAuthorization::new(self.role);
-        // Distinct fixed-length role and installation context prevents a View
-        // response from serving as a Share request. The viewer discloses no
-        // personal-key proof until the Share proof has been authenticated.
+        // Distinct fixed-length role and installation context prevents a Share
+        // response from serving as a View request. The host discloses no
+        // personal-key proof until the viewer has authenticated.
         let authenticated = async {
             match self.role {
-                ScreenRole::Share => {
-                    let proof = prove(self.proof_context(binding, ScreenRole::Share)).await;
+                ScreenRole::View => {
+                    let proof = prove(self.proof_context(binding, ScreenRole::View)).await;
                     if !authorization.local(proof.is_some()) { return Err(Error::Authentication); }
                     let proof = Zeroizing::new(proof.ok_or(Error::Authentication)?);
                     connection.send_frame(proof.as_slice()).await?;
-                    let received = Zeroizing::new(connection.receive_frame().await?);
-                    let expected = Zeroizing::new(prove(self.proof_context(binding, ScreenRole::View)).await.ok_or(Error::Authentication)?);
-                    if !authorization.remote(bool::from(expected.as_slice().ct_eq(received.as_slice()))) {
-                        return Err(Error::Authentication);
-                    }
-                }
-                ScreenRole::View => {
                     let received = Zeroizing::new(connection.receive_frame().await?);
                     let expected = Zeroizing::new(prove(self.proof_context(binding, ScreenRole::Share)).await.ok_or(Error::Authentication)?);
                     if !authorization.remote(bool::from(expected.as_slice().ct_eq(received.as_slice()))) {
                         return Err(Error::Authentication);
                     }
-                    let proof = prove(self.proof_context(binding, ScreenRole::View)).await;
+                }
+                ScreenRole::Share => {
+                    let received = Zeroizing::new(connection.receive_frame().await?);
+                    let expected = Zeroizing::new(prove(self.proof_context(binding, ScreenRole::View)).await.ok_or(Error::Authentication)?);
+                    if !authorization.remote(bool::from(expected.as_slice().ct_eq(received.as_slice()))) {
+                        return Err(Error::Authentication);
+                    }
+                    let proof = prove(self.proof_context(binding, ScreenRole::Share)).await;
                     if !authorization.local(proof.is_some()) { return Err(Error::Authentication); }
                     let proof = Zeroizing::new(proof.ok_or(Error::Authentication)?);
                     connection.send_frame(proof.as_slice()).await?;
@@ -273,6 +316,31 @@ pub struct ProtectedScreen(
 const VIDEO_LIMIT: usize = 2 * 1024 * 1024;
 const INPUT_LIMIT: usize = 6;
 
+/// App-scoped actions are independent of desktop input. No keys, text,
+/// arbitrary destinations, library operations or OS handles cross this API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AppCommand {
+    Home = 1,
+    Movies = 2,
+    Series = 3,
+    Music = 4,
+    Playback = 5,
+}
+
+impl AppCommand {
+    pub fn decode(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::Home,
+            2 => Self::Movies,
+            3 => Self::Series,
+            4 => Self::Music,
+            5 => Self::Playback,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 struct MediaGrant {
     flags: Option<u8>,
@@ -280,12 +348,16 @@ struct MediaGrant {
 }
 
 impl MediaGrant {
-    // One ordered, full-duplex TLS stream. No frame nor input precedes the
+    // One ordered, full-duplex TLS stream. No screen or OS input precedes the
     // sharer's single grant. Either end treats a grammar violation as terminal.
     fn accept(&mut self, from: ScreenRole, bytes: &[u8]) -> bool {
         use ScreenRole::{Share, View};
         match (from, bytes) {
             (_, [0]) => true,
+            // Personal authentication authorizes only the bounded app panel.
+            // A screen grant retires that panel for the rest of this stream.
+            (View, [6, code]) | (Share, [7 | 8, code]) =>
+                self.flags.is_none() && AppCommand::decode(*code).is_some(),
             (Share, [1, flags @ 0..=3]) if self.flags.is_none() => {
                 self.flags = Some(*flags);
                 true
@@ -1171,24 +1243,110 @@ mod linked_tests {
         let owner = PqcEndpoint::client(&viewer_id).await.unwrap();
         let sender_owner = PqcEndpoint::client(&sender_id).await.unwrap();
         let mut peer = Peer {
-            endpoint_id: sender_owner.endpoint_id(),
-            certificate_sha256: sender_id.certificate_sha256(),
+            endpoint_id: owner.endpoint_id(),
+            certificate_sha256: viewer_id.certificate_sha256(),
         };
         if wrong_endpoint { peer.endpoint_id = DeviceIdentity::generate().unwrap().listener_endpoint_id().unwrap(); }
-        if wrong_sender_cert { peer.certificate_sha256[0] ^= 1; }
-        let viewer = LinkedScreen::open(&viewer_id, vec![], PeerRoute {
+        if wrong_viewer_cert { peer.certificate_sha256[0] ^= 1; }
+        let sender = LinkedScreen::open(&sender_id, vec![], PeerRoute {
             peer, relay_urls: vec![], direct_addresses: vec![],
-        }, ScreenRole::View).await.unwrap();
-        let address = viewer.endpoint.server_address().unwrap();
+        }, ScreenRole::Share).await.unwrap();
+        let address = sender.endpoint.server_address().unwrap();
         let mut route = PeerRoute {
             peer: Peer { endpoint_id: address.endpoint_id, certificate_sha256: address.server_certificate_sha256 },
             relay_urls: address.relay_urls,
             direct_addresses: address.direct_addresses,
         };
-        if wrong_viewer_cert { route.peer.certificate_sha256[0] ^= 1; }
-        let sender = LinkedScreen::open(&sender_id, vec![], route, ScreenRole::Share).await.unwrap();
+        if wrong_sender_cert { route.peer.certificate_sha256[0] ^= 1; }
+        let viewer = LinkedScreen::open(&viewer_id, vec![], route, ScreenRole::View).await.unwrap();
         sender_owner.close().await;
         (viewer, sender, owner)
+    }
+
+    #[tokio::test]
+    async fn linked_inbox_only_presents_verified_requests_and_reuses_the_installation() {
+        let host_id = DeviceIdentity::generate().unwrap();
+        let client_id = DeviceIdentity::generate().unwrap();
+        let owner = PqcEndpoint::client(&host_id).await.unwrap();
+        let client = PqcEndpoint::client(&client_id).await.unwrap();
+        let inbox = ScreenInbox::listen(&host_id, vec![]).await.unwrap();
+        assert_eq!(owner.endpoint_id(), inbox.0.endpoint_id());
+        let server = inbox.0.server_address().unwrap();
+        let viewer = Peer {
+            endpoint_id: client.endpoint_id(),
+            certificate_sha256: client.certificate_sha256(),
+        };
+        let route = PeerRoute {
+            peer: Peer {
+                endpoint_id: server.endpoint_id,
+                certificate_sha256: server.server_certificate_sha256,
+            },
+            relay_urls: server.relay_urls,
+            direct_addresses: server.direct_addresses,
+        };
+        // One listener serves a changing set of pins. A refused connection
+        // cannot retire the listener or leak a host proof to another owner.
+        for case in 0..5 {
+            let link = LinkedScreen::open(&client_id, vec![], route.clone(), ScreenRole::View).await.unwrap();
+            let mut pin = viewer;
+            if case == 1 { pin.certificate_sha256[0] ^= 1; }
+            let pins = if case == 0 { vec![] } else { vec![pin] };
+            let issued = std::sync::atomic::AtomicBool::new(false);
+            let host = async {
+                let (peer, link) = inbox.next(&pins).await?;
+                let channel = link.channel(|context| {
+                    if context[42] == 1 { issued.store(true, std::sync::atomic::Ordering::Relaxed); }
+                    proof(context)
+                }).await?;
+                Ok::<_, Error>((peer, link, channel))
+            };
+            let (seen, attempted) = timeout(Duration::from_secs(15), async {
+                tokio::join!(host, link.channel(|context| async move {
+                    if case == 2 { Some([19; 32]) } else { proof(context).await }
+                }))
+            }).await.unwrap();
+            assert_eq!(issued.load(std::sync::atomic::Ordering::Relaxed), case >= 3);
+            if case < 3 {
+                assert!(seen.is_err() && attempted.is_err());
+            } else {
+                let (peer, inbound, mut receiver) = seen.unwrap();
+                assert_eq!(peer, viewer);
+                let mut sender = attempted.unwrap();
+                sender.0.send_frame(&[6, 2]).await.unwrap();
+                assert_eq!(receiver.0.receive_frame().await.unwrap(), [6, 2]);
+                assert!(matches!(inbound.channel(proof).await, Err(Error::Closed)));
+                inbound.close().await;
+                assert!(!inbox.0.is_closed());
+            }
+            link.close().await;
+        }
+        inbox.close().await;
+        assert!(!owner.is_closed() && !client.is_closed());
+        owner.close().await;
+        client.close().await;
+    }
+
+    #[test]
+    fn app_commands_are_one_way_and_cannot_become_input() {
+        use ScreenRole::{Share, View};
+        let mut grant = MediaGrant::default();
+        for code in 0..=255 {
+            let initial = grant;
+            for role in [Share, View] {
+                assert_eq!(grant.accept(role, &[6, code]), role == View && (1..=5).contains(&code));
+                assert_eq!(grant.accept(role, &[7, code]), role == Share && (1..=5).contains(&code));
+                assert_eq!(grant.accept(role, &[8, code]), role == Share && (1..=5).contains(&code));
+                assert!(!grant.accept(role, &[6, code, 0]));
+                assert!(!grant.accept(role, &[8, code, 0]));
+            }
+            assert_eq!(grant, initial);
+        }
+        assert!(!grant.accept(View, &[4, 0]));
+        assert!(grant.accept(Share, &[1, 1]));
+        assert!(!grant.accept(View, &[6, 1]));
+        assert!(!grant.accept(Share, &[7, 1]));
+        assert!(!grant.accept(Share, &[8, 1]));
+        assert!(!grant.accept(View, &[4, 0]));
     }
 
     #[tokio::test]
@@ -1252,18 +1410,18 @@ mod linked_tests {
     async fn linked_screen_refuses_missing_or_different_personal_key() {
         for missing in [false, true] {
             let (viewer, sender, owner) = fixture(false, false, false).await;
-            let view_calls = std::sync::atomic::AtomicUsize::new(0);
+            let share_calls = std::sync::atomic::AtomicUsize::new(0);
             let (view, share) = timeout(Duration::from_secs(20), async {
-                tokio::join!(viewer.channel(|context| {
-                    view_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    proof(context)
-                }), sender.channel(|context| async move {
+                tokio::join!(viewer.channel(|context| async move {
                     if missing { None } else { Some(Sha256::new().chain_update(b"another test personal key").chain_update(context).finalize().into()) }
+                }), sender.channel(|context| {
+                    share_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    proof(context)
                 }))
             }).await.unwrap();
             assert!(view.is_err() && share.is_err());
-            assert!(view_calls.load(std::sync::atomic::Ordering::Relaxed) <= 1,
-                "wrong sender never obtains a viewer-role proof");
+            assert!(share_calls.load(std::sync::atomic::Ordering::Relaxed) <= 1,
+                "wrong viewer never obtains a host-role proof");
             viewer.close().await;
             sender.close().await;
             owner.close().await;
@@ -1273,17 +1431,17 @@ mod linked_tests {
     #[tokio::test]
     async fn linked_screen_context_is_fresh_and_role_bound() {
         let (viewer, sender, owner) = fixture(false, false, false).await;
-        let share_proof = std::sync::Mutex::new(None);
+        let view_proof = std::sync::Mutex::new(None);
         let first_binding = std::sync::Mutex::new(None);
         let (view, share) = timeout(Duration::from_secs(20), async {
-            tokio::join!(viewer.channel(proof), sender.channel(|context| {
+            tokio::join!(sender.channel(proof), viewer.channel(|context| {
                 assert_eq!(context.len(), 139);
-                assert_eq!(&context[..42], b"Bluefin linked screen personal passkey v2\0");
-                if context[42] == 1 {
+                assert_eq!(&context[..42], b"Bluefin linked screen personal passkey v3\0");
+                if context[42] == 0 {
                     *first_binding.lock().unwrap() = Some(context[107..].to_vec());
                 }
                 let result: [u8;32] = Sha256::new().chain_update(b"test personal key").chain_update(&context).finalize().into();
-                if context[42] == 1 { *share_proof.lock().unwrap() = Some(result); }
+                if context[42] == 0 { *view_proof.lock().unwrap() = Some(result); }
                 async move { Some(result) }
             }))
         }).await.unwrap();
@@ -1299,9 +1457,9 @@ mod linked_tests {
         drop((view, share));
         let next_view = LinkedScreen::open(&viewer_identity, vec![], viewer_route, ScreenRole::View).await.unwrap();
         let next_share = LinkedScreen::open(&sender_identity, vec![], sender_route, ScreenRole::Share).await.unwrap();
-        let old = share_proof.lock().unwrap().unwrap();
+        let old = view_proof.lock().unwrap().unwrap();
         let (view, share) = timeout(Duration::from_secs(20), async {
-            tokio::join!(next_view.channel(proof), next_share.channel(|context| {
+            tokio::join!(next_share.channel(proof), next_view.channel(|context| {
                 assert_ne!(&context[107..], first_binding.lock().unwrap().as_ref().unwrap());
                 async move { Some(old) }
             }))
@@ -1314,14 +1472,14 @@ mod linked_tests {
     }
 
     #[tokio::test]
-    async fn linked_screen_lock_during_viewer_proof_does_not_grant_channel() {
+    async fn linked_screen_lock_during_host_proof_does_not_grant_channel() {
         let (viewer, sender, owner) = fixture(false, false, false).await;
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let (view, share) = timeout(Duration::from_secs(20), async {
-            tokio::join!(viewer.channel(|context| {
+            tokio::join!(sender.channel(|context| {
                 let locked = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0;
                 async move { if locked { None } else { proof(context).await } }
-            }), sender.channel(proof))
+            }), viewer.channel(proof))
         }).await.unwrap();
         assert!(view.is_err() && share.is_err());
         viewer.close().await;

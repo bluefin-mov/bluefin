@@ -131,6 +131,31 @@ async function exchange(from, to, allowVideo = true) {
   for (const page of [from, to]) assert.equal(await page.evaluate(() => !!window.peer), false)
 }
 try {
+  const receiver = await fixture()
+  assert.deepEqual(await receiver.evaluate(async () => {
+    const {canReceiveRequest,canApplyRemoteCommand} = await import('/remote.js')
+    const gate = document.createElement('div')
+    gate.id = 'gate'
+    document.body.append(gate)
+    const locked = canReceiveRequest()
+    gate.remove()
+    const unlocked = canReceiveRequest()
+    openPanel(false, '', null, 'share')
+    readyLink()
+    const ready = canApplyRemoteCommand()
+    eventLink('declined', 5)
+    const reply = [...eventLink('poll', '')]
+    const old = eventLink
+    eventLink('ended', '')
+    const retired = !canApplyRemoteCommand() && canReceiveRequest()
+    openPanel(false, '', null, 'share')
+    readyLink()
+    old('applied', 2)
+    const stale = [...eventLink('poll', '')]
+    eventLink('ended', '')
+    return [locked, unlocked, ready, reply, retired, stale, picks, stopped]
+  }), [false, true, true, [8,5], true, [], 0, 2])
+  await receiver.close()
   const denied = await fixture()
   assert.deepEqual(await denied.evaluate(() => {
     bluefinRemote.active = false
@@ -145,11 +170,14 @@ try {
   assert(await denied.getByText(/same personal passkey/).isVisible())
   assert.deepEqual(await denied.evaluate(() => [picks, stopped, !!window.peer]), [0, 1, false])
   } else {
-    assert(!await denied.evaluate(() => {
+    assert(await denied.evaluate(() => {
       bluefinRemote.active = true
-      if (typeof VideoDecoder === 'undefined' || typeof MediaStreamTrackGenerator !== 'function') return openPanel()
-      return false
+      return openPanel()
     }))
+    await denied.evaluate(() => readyLink())
+    await click(denied, 'Movies')
+    assert.deepEqual(await denied.evaluate(() => [...eventLink('poll','')]), [6,2])
+    assert.equal(await denied.evaluate(() => picks),0)
   }
   await denied.close()
   const viewer = await fixture()

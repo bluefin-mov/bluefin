@@ -62,6 +62,16 @@ it rejects a retired flag. Source checks require both producer and consumer
 to observe that predicate before dispatch. This does not interrupt a callback
 already admitted or executing when another thread begins closing the route.
 
+## Bluefin commands
+
+The command harness checks the production parser over all command bytes in
+both directions, before and after the media header. A viewer may send only
+Home, Movies, Series, Music or Play / Pause. A host may acknowledge or decline these
+commands. Neither message grants screen capture or desktop input. These checks
+cover frame admission. Runtime tests separately exercise the saved peer
+listener, passkey denial and disconnect. GPUI dispatch, scheduling and OS
+effects remain outside this proof.
+
 ## Consented desktop input
 
 The native input proof imports the complete production protocol.rs. It checks

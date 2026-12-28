@@ -11,8 +11,10 @@ player uses localhost and a separate passkey. Its download is different.
 1. Use the same personal Bluefin passkey in this app and in Bluefin on
    the viewing device. Each app has its own profile. Open **More → Remote**
    or **Settings → Remote** and use **Link a device** once if needed.
-2. Choose **View** on the viewing device and **Share with** on the desktop.
-   Check the device name. Prefer view only unless the viewer needs input.
+2. Choose **View** on the viewing device. The unlocked, visible desktop
+   answers automatically. The viewer can now navigate Home, Movies, Series
+   and Music and toggle playback in Bluefin. Check the device name.
+   Disconnect if you do not recognize it. Sharing the desktop is optional.
 3. To grant input for this session, check **Allow keyboard and mouse**.
    Choose a screen. Check for private information before sharing. Approve
    control locally, then choose **Take control** on the viewer.
@@ -32,7 +34,7 @@ or override the permissions of the operating system.
 * Use a supported desktop with an Internet connection to https://bluefin.mov/.
   Bluefin Connect carries the authenticated session setup. The linked peer
   and the same personal passkey are both required. A library share grants
-  no desktop rights. The screen v2 test player carries encoded media and
+  no desktop rights. The screen v3 test player carries encoded media and
   approved input through Connect. Browser iroh uses a relay. Both devices
   must use the same protocol. Opening the released player can still select
   the earlier WebRTC protocol, so check the actual player build.

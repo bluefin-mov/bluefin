@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
-pub use crate::web_device_links::remote::{RemoteTarget, ScreenRoute};
+pub use crate::web_device_links::remote::{IncomingScreen, RemoteTarget, ScreenRoute};
+#[cfg(target_arch = "wasm32")]
+pub use mesh_connect::browser::watch::AppCommand;
 #[cfg(target_arch = "wasm32")]
 pub use crate::web_device_links::{ConnectScreen, check_connection, completed_checks, wake};
 

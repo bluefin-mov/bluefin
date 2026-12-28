@@ -37,7 +37,9 @@ Open https://bluefin.mov/ on both devices, including the sharing computer.
 The portable localhost player uses a separate passkey and cannot start this
 helper. Unlock with the same personal passkey on each device. Under **More →
 Remote**, use Bluefin Connect to link the devices if needed. Choose **View**
-on the other device and **Share with** on the desktop.
+on the other device. The visible, unlocked Bluefin window answers and
+shows a notice. The viewer can navigate Bluefin and toggle playback.
+Sharing a picture and granting desktop control are separate decisions.
 
 Check **Allow keyboard and mouse**, select the entire display and approve the
 local confirmation for this session. Choosing a window or tab cannot grant
