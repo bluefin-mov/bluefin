@@ -72,7 +72,8 @@ jobs:
           toolchain: 1.101.0
           targets: wasm32-unknown-unknown
       - run: rustc --edition=2024 -O -D warnings gates/connect/bench.rs -o "$RUNNER_TEMP/connect-bench" && "$RUNNER_TEMP/connect-bench"
-      - run: cargo test --locked -p mesh-connect --features native-account,mesh-protocols -- --test-threads=2
+      # Avoid simultaneous time-sensitive relay and restart fixtures.
+      - run: cargo test --locked -p mesh-connect --features native-account,mesh-protocols -- --test-threads=1
       - run: cargo check --locked -p mesh-connect --lib --features browser,mesh-protocols --target wasm32-unknown-unknown
       - run: python3 -B -m unittest discover -s gates/tests -p test_prove.py
 

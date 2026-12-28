@@ -27,7 +27,7 @@ checklist below remains open wherever the evidence is narrower.
   installation, resource, operation, generation and lifetime in the common
   Rust predicate. Compile-fail tests reject substitution. Exercise three
   people with two, one and three libraries and withdraw one grant in isolation.
-- [x] Check Live Media and storage at their local owners. The direct peer
+- [x] Check direct peer media and storage at their local owners. The direct peer
   media v2 reader verifies the hybrid-signed grant and channel on its first
   read. The sender checks withdrawal and expiry on subsequent reads.
 - [x] Require explicit channel-bound host approval in linked-screen v5 for
@@ -206,6 +206,14 @@ against an independently trusted checkpoint before enabling restored access.
   A separate local protected video fixture delivered 600 synthetic 720p frames
   and 60 reverse inputs in about 10 seconds (59.97 frames/s). These measurements
   cannot predict physical devices, real capture or relayed networks.
+- The Linux host ran 210 Connect unit tests, 169 selected NAS/API tests,
+  513 GPUI tests, 180 universal desktop tests, four endpoint tests and six
+  migration checks successfully. The Android test runner passed 57 tests for
+  handoff, music and link coordination. The Android ARM64 Rust/JNI adapter
+  and both WASM builds compiled. Ignored or filtered tests are excluded.
+- In a concurrent run the relay notification burst fixture missed its
+  two-second deadline. An isolated rerun passed. The CI job runs the timing
+  fixtures serially without increasing their deadlines.
 - The client-boundary scanner stops on the existing Apple game-file adapter
   on both this checkout and upstream `d26425e7e`. Apple device tests, the
   installed candidate-process fixtures, the full browser handoff and deployed
