@@ -59,7 +59,11 @@ export function personalRemoteAvailable() {
 }
 export function canPreview() { return typeof VideoDecoder !== 'undefined' }
 function canViewScreen() {
-  return typeof VideoDecoder !== 'undefined' && typeof processors.MediaStreamTrackGenerator === 'function'
+  return canPreview() && (canGenerateTrack() || typeof HTMLCanvasElement !== 'undefined')
+}
+function canGenerateTrack() {
+  return typeof processors.MediaStreamTrackGenerator === 'function' &&
+    typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function'
 }
 export function canShareScreen() {
   return typeof navigator.mediaDevices?.getDisplayMedia === 'function' &&
@@ -303,7 +307,7 @@ const usages = new Map([
   ...'ControlLeft ShiftLeft AltLeft MetaLeft ControlRight ShiftRight AltRight MetaRight'.split(' ').map((key,i) => /** @type {[string,number]} */ ([key,i+224])),
 ])
 /**
- * @param {HTMLVideoElement} player
+ * @param {HTMLVideoElement | HTMLCanvasElement} player
  * @param {HTMLButtonElement} toggle
  * @param {HTMLButtonElement} escape
  * @param {HTMLElement} status
@@ -314,6 +318,8 @@ function bindDesktop(player, toggle, escape, status, send) {
   const {signal} = events
   const keys = new Set(), buttons = new Set()
   let focused = false
+  /** @type {HTMLElement} */
+  const target = player
   player.tabIndex = 0
   function release() {
     if (!focused) return
@@ -347,9 +353,9 @@ function bindDesktop(player, toggle, escape, status, send) {
   // Clicking these buttons must not cause blur before their action runs.
   for (const b of [toggle,escape]) b.onmousedown = e => e.preventDefault()
   window.addEventListener('blur', release, {signal})
-  player.addEventListener('blur', release, {signal})
-  player.addEventListener('pointercancel', release, {signal})
-  player.addEventListener('contextmenu', e => { if (focused) e.preventDefault() }, {signal})
+  target.addEventListener('blur', release, {signal})
+  target.addEventListener('pointercancel', release, {signal})
+  target.addEventListener('contextmenu', e => { if (focused) e.preventDefault() }, {signal})
   /** @param {KeyboardEvent} e */
   function key(e) {
     if (!focused || !e.isTrusted || document.activeElement !== player) return
@@ -361,8 +367,8 @@ function bindDesktop(player, toggle, escape, status, send) {
     else keys.delete(usage)
     send([2,usage,+down])
   }
-  player.addEventListener('keydown', key, {signal})
-  player.addEventListener('keyup', key, {signal})
+  target.addEventListener('keydown', key, {signal})
+  target.addEventListener('keyup', key, {signal})
 
   // Map through object-fit:contain, excluding the letterbox bars. Browsers
   // coalesce pointermove at display cadence. Send the final position before
@@ -370,8 +376,10 @@ function bindDesktop(player, toggle, escape, status, send) {
   /** @param {MouseEvent} e */
   function move(e) {
     const box = player.getBoundingClientRect()
-    const scale = Math.min(box.width / player.videoWidth, box.height / player.videoHeight)
-    const w = player.videoWidth * scale, h = player.videoHeight * scale
+    const width = player instanceof HTMLVideoElement ? player.videoWidth : player.width
+    const height = player instanceof HTMLVideoElement ? player.videoHeight : player.height
+    const scale = Math.min(box.width / width, box.height / height)
+    const w = width * scale, h = height * scale
     if (!w || !h) return false
     const x = (e.clientX - box.left - (box.width - w) / 2) / w
     const y = (e.clientY - box.top - (box.height - h) / 2) / h
@@ -397,10 +405,10 @@ function bindDesktop(player, toggle, escape, status, send) {
     } else buttons.delete(e.button)
     send([3,e.button,+down])
   }
-  player.addEventListener('pointermove', pointer, {signal})
-  player.addEventListener('pointerdown', pointer, {signal})
-  player.addEventListener('pointerup', pointer, {signal})
-  player.addEventListener('wheel', e => {
+  target.addEventListener('pointermove', pointer, {signal})
+  target.addEventListener('pointerdown', pointer, {signal})
+  target.addEventListener('pointerup', pointer, {signal})
+  target.addEventListener('wheel', e => {
     if (!focused || !e.isTrusted || !e.deltaY || !move(e)) return
     e.preventDefault()
     const count = Math.min(7, Math.max(1, Math.round(Math.abs(e.deltaY) / (e.deltaMode === 0 ? 100 : 1))))
@@ -434,7 +442,7 @@ const styles = [
   '#bf-remote.wide strong{min-width:0;overflow-wrap:anywhere;flex:1}',
   '#bf-remote.wide button{padding:8px 12px}',
   '@media(max-height:480px){#bf-remote.wide footer p{display:none}#bf-remote.wide footer:not(:has(button)){display:none}}',
-  '#bf-remote iframe,#bf-remote video{display:block;width:100%;height:100%;border:0;object-fit:contain}',
+  '#bf-remote iframe,#bf-remote video,#bf-remote.wide canvas{display:block;width:100%;height:100%;border:0;object-fit:contain}',
 ].join('\n')
 
 /**
@@ -478,7 +486,7 @@ export function openRemote(start, hosted, review, mode, key) {
   let wake
   /** @type {MediaStream | undefined} */
   let capture
-  /** @type {HTMLVideoElement | undefined} */
+  /** @type {HTMLVideoElement | HTMLCanvasElement | undefined} */
   let video
   /** @type {number | undefined} */
   let timer
@@ -532,7 +540,8 @@ export function openRemote(start, hosted, review, mode, key) {
       try { closeResource() } catch { /* Retire every remaining device. */ }
     }
     queue.length = backlog = 0
-    if (video) {
+    if (video instanceof HTMLCanvasElement) video.width = video.height = 0
+    if (video instanceof HTMLVideoElement) {
       if (video.srcObject instanceof MediaStream) video.srcObject.getTracks().forEach(track => track.stop())
       video.srcObject = null
     }
@@ -991,31 +1000,7 @@ export function openRemote(start, hosted, review, mode, key) {
     deadline(30000, 'Screen connection timed out.')
     reset('Waiting for the first protected frame…')
     dialog.classList.add('wide')
-    const player = element('video', '', body)
-    video = player
-    player.autoplay = player.muted = player.playsInline = true
-    const stream = new MediaStream()
-    player.disablePictureInPicture = true
-    player.disableRemotePlayback = true
-    player.setAttribute('aria-label', 'Shared screen')
-    player.onerror = unavailable
-    const videoDecoder = new VideoDecoder({output:outputTrack('video', stream), error:unavailable})
-    dispose.push(() => { if (videoDecoder.state !== 'closed') videoDecoder.close() })
-    decoder = videoDecoder
-    decoder.configure({codec:'vp8', optimizeForLatency:true})
-    if (audioOffered) {
-      const soundDecoder = new AudioDecoder({output:outputTrack('audio', stream), error:unavailable})
-      dispose.push(() => { if (soundDecoder.state !== 'closed') soundDecoder.close() })
-      audioDecoder = soundDecoder
-      const toggle = button('Enable sound', () => {
-        player.muted = !player.muted
-        toggle.textContent = player.muted ? 'Enable sound' : 'Mute'
-      }, footer)
-      sound = toggle
-      toggle.disabled = true
-    }
-    if (typeof player.requestFullscreen === 'function' && document.fullscreenEnabled) button('Full screen', () => player.requestFullscreen().catch(() => {}), footer)
-    player.requestVideoFrameCallback(() => {
+    function firstPicture() {
       if (done) return
       if (document.hidden || !personalRemoteAvailable() || Date.now() >= expires) return unavailable()
       clearTimeout(timer)
@@ -1024,8 +1009,58 @@ export function openRemote(start, hosted, review, mode, key) {
       if (sound) sound.disabled = false
       status.textContent = 'View only • Bluefin Connect'
       enableViewer()
-    })
-    player.srcObject = stream
+    }
+    // WebKit can decode frames without providing a writable media track.
+    // Draw straight from VideoFrame and return credit only after the draw.
+    const player = canGenerateTrack() ? element('video', '', body) : element('canvas', '', body)
+    video = player
+    player.setAttribute('aria-label', 'Shared screen')
+    if (typeof player.requestFullscreen === 'function' && document.fullscreenEnabled) button('Full screen', () => player.requestFullscreen().catch(() => {}), footer)
+    /** @type {VideoFrameOutputCallback} */
+    let output
+    if (player instanceof HTMLCanvasElement) {
+      const ctx = player.getContext('2d', {alpha:false, desynchronized:true})
+      if (!ctx) return false
+      player.oncontextlost = unavailable
+      dispose.push(() => { player.oncontextlost = null })
+      output = frame => {
+        try {
+          if (done || document.hidden || !personalRemoteAvailable()) return unavailable()
+          if (player.width !== frame.displayWidth || player.height !== frame.displayHeight) {
+            player.width = frame.displayWidth
+            player.height = frame.displayHeight
+          }
+          ctx.drawImage(frame, 0, 0)
+          if (!picture) firstPicture()
+          enqueue(Uint8Array.of(5, 2))
+        } catch { unavailable() } finally { frame.close() }
+      }
+    } else {
+      const stream = new MediaStream()
+      player.autoplay = player.muted = player.playsInline = true
+      player.disablePictureInPicture = true
+      player.disableRemotePlayback = true
+      player.onerror = unavailable
+      output = outputTrack('video', stream)
+      if (audioOffered && typeof AudioDecoder !== 'undefined') {
+        const soundDecoder = new AudioDecoder({output:outputTrack('audio', stream), error:unavailable})
+        dispose.push(() => { if (soundDecoder.state !== 'closed') soundDecoder.close() })
+        audioDecoder = soundDecoder
+        const toggle = button('Enable sound', () => {
+          player.muted = !player.muted
+          toggle.textContent = player.muted ? 'Enable sound' : 'Mute'
+        }, footer)
+        sound = toggle
+        toggle.disabled = true
+      }
+      player.requestVideoFrameCallback(firstPicture)
+      player.srcObject = stream
+    }
+    if (audioOffered && !audioDecoder) element('span', 'Sound unavailable', footer)
+    const videoDecoder = new VideoDecoder({output, error:unavailable})
+    dispose.push(() => { if (videoDecoder.state !== 'closed') videoDecoder.close() })
+    decoder = videoDecoder
+    decoder.configure({codec:'vp8', optimizeForLatency:true})
     return true
   }
   /** @param {Uint8Array} frame */
@@ -1059,7 +1094,14 @@ export function openRemote(start, hosted, review, mode, key) {
       decoder.decode(new EncodedVideoChunk({type:frame[1] ? 'key' : 'delta', timestamp, data:frame.subarray(10)}))
       return true
     }
-    if (frame[0] === 3 && (frame[1] === 1 || frame[1] === 2) && audioOffered && audioDecoder && audioDecoder.decodeQueueSize < 16) {
+    if (frame[0] === 3 && (frame[1] === 1 || frame[1] === 2) && audioOffered) {
+      if (!audioDecoder) {
+        if (audioChannels && audioChannels !== frame[1]) return false
+        audioChannels = frame[1]
+        enqueue(Uint8Array.of(5, 3))
+        return true
+      }
+      if (audioDecoder.decodeQueueSize >= 16) return false
       if (!audioChannels) {
         audioChannels = frame[1]
         audioDecoder.configure({codec:'opus', numberOfChannels:audioChannels, sampleRate:48000})
