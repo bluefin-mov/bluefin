@@ -134,7 +134,7 @@ enum Request {
 /// One installation's blob service, with independently revocable recipients.
 /// Applications reconstitute grants only from their own trusted durable policy.
 pub struct BlobService {
-    endpoint: PqcEndpoint,
+    pub(super) endpoint: PqcEndpoint,
     store: Store,
     grants: Grants,
     worker: Option<JoinHandle<()>>,

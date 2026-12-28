@@ -662,11 +662,15 @@ Use these checks on the resulting directory.
 node --test tests/availability.test.mjs tests/league-cache.test.mjs tests/site-policies.test.mjs
 node tests/site-policies-browser.mjs /tmp/bluefin-static chromium
 node tests/site-policies-browser.mjs /tmp/bluefin-static webkit
-python3 site/check-release.py /tmp/bluefin-static
+python3 site/check-release.py --preflight /tmp/bluefin-static
 python3 tests/release-integrity.py /tmp/bluefin-static
 python3 site/rust-notices.py --check
 python3 tests/rust-notices.py
 ```
+
+Preflight checks the local package. Before publication, complete the
+[signed web inventory and checkpoint checks](../../../docs/bluefin/post-quantum-trust.md#static-site)
+with the independently provisioned web publisher.
 
 For a desktop release, use the SHA-256 recorded by the packager and test
 the actual ZIP on each platform. The launchers serve unencoded responses

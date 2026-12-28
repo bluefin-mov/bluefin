@@ -1,6 +1,9 @@
 """Exercise fail-closed orchestration independently of the installed solvers."""
 import importlib.util
 import json
+import io
+import runpy
+import tarfile
 from pathlib import Path
 import tempfile
 import unittest
@@ -52,6 +55,7 @@ class ProofBatch(unittest.TestCase):
         prove.run(self.out, self.archive)
         report = json.loads((self.out / 'proofs.json').read_text())
         self.assertEqual(self.calls, list(prove.CLIENTS))
+        self.assertIn('connect', self.calls)
         self.assertEqual(report['source_archive_sha256'], prove.digest(self.archive))
         self.assertEqual(report['scope'], 'web')
         for gate in self.calls:
@@ -102,3 +106,25 @@ class ProofBatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'outside'):
             prove.run(self.root / 'generated')
         self.assertEqual(self.calls, [])
+
+
+class ConnectSource(unittest.TestCase):
+    def test_packaged_connect_source_must_match(self):
+        suite = runpy.run_path(str(DRIVER.parent / "connect" / "verify.py"))
+        name = "crates/mesh-connect/src/trust.rs"
+        expected = {name: suite["snapshot"]()[name]}
+        original = (prove.ROOT / name).read_bytes()
+        edited = bytes([original[0] ^ 1]) + original[1:]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "source.tar.gz"
+            for files in [[original], [], [edited], [original, original]]:
+                with tarfile.open(path, "w:gz") as bundle:
+                    for data in files:
+                        entry = tarfile.TarInfo("bluefin/" + name)
+                        entry.size = len(data)
+                        bundle.addfile(entry, io.BytesIO(data))
+                if files == [original]:
+                    suite["forge"].verify_archive(path, expected)
+                else:
+                    with self.assertRaises(ValueError):
+                        suite["forge"].verify_archive(path, expected)

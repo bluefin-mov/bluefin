@@ -5,6 +5,7 @@ pub mod approval_return;
 #[path = "device_link_runtime.rs"]
 pub mod device_link;
 pub(crate) mod identity;
+pub mod review;
 mod installation;
 #[path = "library_link_runtime.rs"]
 pub mod library_link;

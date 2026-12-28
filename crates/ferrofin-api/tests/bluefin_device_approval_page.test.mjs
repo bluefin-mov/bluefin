@@ -5,7 +5,7 @@ import {readFileSync} from 'node:fs';
 
 const source=readFileSync(new URL('../src/handlers/bluefin_account_web/settings.js',import.meta.url),'utf8');
 const code='BR1-EXAMPLE';
-function element(){return {hidden:true,disabled:false,value:'',checked:false,textContent:'',handlers:new Map(),children:[],
+function element(){return {dataset:{},hidden:true,disabled:false,value:'',checked:false,textContent:'',handlers:new Map(),children:[],
  addEventListener(name,handler){this.handlers.set(name,handler);},
  append(...items){this.children.push(...items);},replaceChildren(...items){this.children=items;},
  removeAttribute(name){delete this[name];},setAttribute(name,value){this[name]=value;}};}
@@ -13,6 +13,8 @@ async function page({preview,request}={}){
  const ids=['login','settings','status','mesh','logout','connection','connection-code','connection-image','save-image','connection-status','connection-window',
  'connection-details','signup-requests','login-code','signup-code','refresh-requests','copy-code','device-request','device-request-code','device-request-image',
  'device-request-preview','device-request-name','device-request-expiry','approve-device','cancel-device-request'];
+ const markup=readFileSync(new URL('../src/handlers/bluefin_account_web/settings.html',import.meta.url),'utf8');
+ for(const [,id] of markup.matchAll(/id="([^"]+)"/g))if(!ids.includes(id))ids.push(id);
  const nodes=Object.fromEntries(ids.map(id=>[id,element()]));
  nodes['connection-window'].value='1800';
  const fields={username:element(),password:element(),allowSignups:element(),meshSignupApproval:element()};
@@ -38,6 +40,7 @@ async function page({preview,request}={}){
     if(url.endsWith('/Users/AuthenticateByName'))result={AccessToken:'fixture-session-'+(++session)};
     else if(url.endsWith('/Bluefin/Accounts/Settings'))result={allowSignups:true,meshSignupApproval:'manual'};
     else if(url.endsWith('/Mesh/Requests'))result=[];
+    else if(url.endsWith('/Bluefin/Connect/Devices'))result={state:'unlinked',peers:[]};
     else if(url.endsWith('/DeviceRequest/Preview')||url.endsWith('/DeviceRequest/Image'))result=preview??{
      code,deviceLabel:'Living Room TV',expiresAtUnixMs:now+300000,intent:'device_request',service:'bluefin/device-approval-request/1',singleUse:false};
     else if(url.endsWith('/Mesh/Invite'))result={code:'MC1-EXAMPLE',singleUse:true,intent:body.intent,handle:'a'.repeat(64),expiresAtUnixMs:now+240000,pngBase64:'iVBORw0KGgo=',approvalHash:'b'.repeat(64)};
@@ -253,7 +256,7 @@ test('invalid acknowledgements and terminal rejection cannot trigger a fresh gra
   await p.submit('device-request','BR2-EXAMPLE');await p.click('approve-device');
   assert.equal(p.invitations().length,1);assert.equal(p.deliveries().length,1);
   assert.equal(p.nodes.connection.hidden,true);
-  assert.equal(p.timers.size,0);
+  assert.deepEqual([...p.timers.values()].map(t=>t.fn.name),["refreshPeers"]);
   assert.doesNotMatch(p.nodes.status.textContent,/Device connected/);
  }
 });
@@ -308,5 +311,31 @@ test('explicit request cancellation fences an active automatic delivery and its 
  resolve({requestHash:'c'.repeat(64),approvalHash:'b'.repeat(64),deliveryId:first.deliveryId,state:'pending'});
  await p.settle();
  assert.equal(p.nodes.connection.hidden,true);assert.equal(p.nodes['device-request-preview'].hidden,true);
- assert.equal(p.timers.size,0);assert.equal(p.deliveries().length,1);assert.equal(p.invitations().length,1);
+ assert.deepEqual([...p.timers.values()].map(t=>t.fn.name),["refreshPeers"]);assert.equal(p.deliveries().length,1);assert.equal(p.invitations().length,1);
+});
+
+
+const review = {httpStatus:428,code:'native_approval_required',id:'12345678-abcd-1234-abcd-123456789abc'};
+test('confirmation after a delay preserves the exact reviewed device approval',async()=>{
+ let pending=true;
+ const p=await page({request:call=>pending && call.url.endsWith('/Mesh/Invite')?review:undefined});
+ await p.submit('device-request',code);
+ await p.click('approve-device');
+ assert.ok(p.nodes.status.textContent.includes(review.id));
+ assert.equal(p.nodes.connection.hidden,true);
+ p.advance(45000);
+ pending=false;
+ await p.click('approve-device');
+ assert.equal(p.invitations().length,2);
+ assert.deepEqual(p.invitations()[0].body,p.invitations()[1].body);
+ assert.equal(p.nodes.connection.hidden,false);
+});
+
+test('device refresh preserves the pending comparison until the next action',async()=>{
+ const p=await page({request:call=>call.body?.action==='close'?review:undefined});
+ await p.click('peer-close');
+ await p.runTimer(2500);
+ assert.ok(p.nodes['peer-status'].textContent.includes(review.id));
+ await p.click('logout');
+ assert.equal(p.nodes['peer-status'].textContent,'');
 });

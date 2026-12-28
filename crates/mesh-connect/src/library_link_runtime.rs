@@ -548,6 +548,10 @@ pub async fn exchange_in_network(
     let result = timeout(Duration::from_secs(seconds), async {
         let mut connection = endpoint.connect_server(&address).await?;
         let result = async {
+            if !request.registrations.is_empty() {
+                request.installation_proof =
+                    pairing.sign_hybrid(&installation_message(&request, connection.binding())?)?;
+            }
             connection.send(&request).await?;
             let response: ExchangeResult = connection.receive().await?;
             response.validate()?;
@@ -586,6 +590,33 @@ pub async fn exchange_in_network(
     .and_then(|value| value);
     endpoint.close().await;
     result
+}
+
+// The registration digest covers both pins, the exact registrations, route
+// notices and the separate enrollment key. Bind the paired installation's
+// approval to this TLS exporter so a retry must re-sign on its new channel.
+fn installation_message(request: &Exchange, binding: [u8; 32]) -> Result<Vec<u8>> {
+    Ok([
+        b"bluefin/library-link/approve/v2\0".as_slice(),
+        &binding,
+        &request.proof()?,
+    ]
+    .concat())
+}
+
+fn check_installation(request: &Exchange, peer: Peer, key: &[u8], binding: [u8; 32]) -> Result<()> {
+    if request.sender != peer {
+        return Err(Error::Authentication);
+    }
+    if request.registrations.is_empty() && request.installation_proof.is_empty() {
+        return Ok(());
+    }
+    super::identity::verify_hybrid(
+        &peer.endpoint_id,
+        key,
+        &installation_message(request, binding)?,
+        &request.installation_proof,
+    )
 }
 
 async fn serve(endpoint: PqcEndpoint, state: Arc<Mutex<State>>) {
@@ -671,6 +702,15 @@ async fn accept(
         return Ok(None);
     }
     let request: Exchange = crate::protocol::decode(&frame)?;
+    check_installation(
+        &request,
+        peer,
+        connection
+            .peer_device()
+            .ok_or(Error::Authentication)?
+            .public_key(),
+        connection.binding(),
+    )?;
     let reply = state
         .lock()
         .map_err(|_| Error::Closed)?
@@ -693,6 +733,45 @@ mod tests {
             endpoint_id: identity.listener_endpoint_id().unwrap(),
             certificate_sha256: identity.certificate_sha256(),
         }
+    }
+    #[test]
+    fn exact_registration_needs_both_paired_keys_on_this_channel() {
+        let sender = DeviceIdentity::generate().unwrap();
+        let owner = DeviceIdentity::generate().unwrap();
+        let enroll = DeviceIdentity::generate().unwrap();
+        let mut request = Exchange::unsigned(
+            peer(&sender),
+            peer(&owner),
+            enroll.public_key(),
+            vec![Registration {
+                route_id: "1".repeat(64),
+                request_id: "2".repeat(64),
+                registration_id: "3".repeat(64),
+            }],
+        )
+        .unwrap();
+        let check = |r: &Exchange, binding| {
+            check_installation(r, peer(&sender), &sender.public_key(), binding)
+        };
+        request.signature = enroll.sign(&request.proof().unwrap()).unwrap();
+        assert!(check(&request, [1; 32]).is_err());
+        let message = installation_message(&request, [1; 32]).unwrap();
+        request.installation_proof = sender.sign_hybrid(&message).unwrap();
+        check(&request, [1; 32]).unwrap();
+        assert!(check(&request, [2; 32]).is_err());
+        assert!(
+            check_installation(&request, peer(&sender), &enroll.public_key(), [1; 32]).is_err()
+        );
+        for offset in [0, 64] {
+            request.installation_proof[offset] ^= 1;
+            assert!(check(&request, [1; 32]).is_err());
+            request.installation_proof[offset] ^= 1;
+        }
+        request.registrations[0].route_id = "4".repeat(64);
+        assert!(check(&request, [1; 32]).is_err());
+        request.installation_proof.clear();
+        request.registrations.clear();
+        check(&request, [1; 32]).unwrap();
     }
     fn state(owner: &DeviceIdentity, receiver: &DeviceIdentity) -> State {
         let route = LibraryRoute::new(

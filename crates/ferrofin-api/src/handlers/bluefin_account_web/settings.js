@@ -25,6 +25,16 @@ async function call(route, method, body, image = false, binary = false) {
         error.transportFailure = true;
         throw error;
     }
+    if (response.status === 428) {
+        const pending = await response.json();
+        if (pending?.code === "native_approval_required" && typeof pending.id === "string" &&
+            /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(pending.id)) {
+            const error = new Error("Review this action on the trusted Bluefin host. Match request " +
+                pending.id + ", then repeat this action within two minutes.");
+            error.httpStatus = 428;
+            throw error;
+        }
+    }
     if (!response.ok) {
         const error = new Error(response.status === 403 || response.status === 401
             ? "Sign in with a server administrator account." : "The server could not save or load the settings.");
@@ -176,8 +186,10 @@ async function createCode(intent, request) {
     try {
         const deliveryId = request?.automaticReturn ? newDeliveryId() : undefined;
         const lifetimeSeconds = Number(document.querySelector("#connection-window").value);
+        // Keep the exact approved body across retries. Both ends still enforce
+        // the original device request's absolute deadline.
         const requestedSeconds = request
-            ? Math.max(30, Math.min(7200, Math.ceil((request.expiresAtUnixMs - Date.now()) / 1000)))
+            ? (request.requestedSeconds ??= Math.max(30, Math.min(7200, Math.ceil((request.expiresAtUnixMs - Date.now()) / 1000))))
             : lifetimeSeconds;
         const body = {intent, lifetimeSeconds: requestedSeconds};
         if (request) body.deviceRequest = request.code;
@@ -372,8 +384,10 @@ const peerIssuedCode = document.querySelector("#peer-issued-code");
 let peerPoll;
 let peerImage;
 let peerBusy = false;
+let peerReviewUntil = 0;
 
 function clearPeers() {
+    peerReviewUntil = 0;
     clearTimeout(peerPoll);
     if (peerImage) URL.revokeObjectURL(peerImage);
     peerImage = undefined;
@@ -446,11 +460,12 @@ async function refreshPeers() {
     if (!token) return;
     const account = accountRevision;
     try {
-        if (!peerBusy) {
-            await displayPeers(await call(peerRoute, "GET"), account);
+        if (!peerBusy && Date.now() >= peerReviewUntil) {
+            const view = await call(peerRoute, "GET");
+            if (!peerBusy && Date.now() >= peerReviewUntil) await displayPeers(view, account);
         }
     } catch {
-        if (account === accountRevision) peerStatus.textContent = "Device links are unavailable. Bluefin will retry.";
+        if (account === accountRevision && !peerBusy && Date.now() >= peerReviewUntil) peerStatus.textContent = "Device links are unavailable. Bluefin will retry.";
     } finally {
         if (account === accountRevision && token) peerPoll = setTimeout(refreshPeers, 2500);
     }
@@ -459,6 +474,7 @@ async function refreshPeers() {
 async function peerCommand(command, image) {
     if (peerBusy || !token) return;
     peerBusy = true;
+    peerReviewUntil = 0;
     const account = accountRevision;
     peerStatus.textContent = "Updating device link…";
     try {
@@ -470,6 +486,11 @@ async function peerCommand(command, image) {
         await displayPeers(view, account);
     } catch (error) {
         if (account === accountRevision) {
+            if (error.httpStatus === 428) {
+                peerReviewUntil = Date.now() + 120000;
+                peerStatus.textContent = error.message;
+                return;
+            }
             peerStatus.textContent = error.httpStatus === 409
                 ? "Finish the current device link and try again."
                 : image || command.action === "claim"

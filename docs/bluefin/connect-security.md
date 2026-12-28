@@ -1,5 +1,8 @@
 # Bluefin Connect security and delivery checklist
 
+See [Connect, Identity and release trust](post-quantum-trust.md) for the native
+review setup, paired library migration and publisher checkpoint procedure.
+
 Baseline `e951e08b4`. This is the implementation record for the unified Connect
 brief and device-bound identity requirements. A checked item requires evidence within the scope named. An
 open item blocks a claim of full ecosystem coverage. Recheck on each release.

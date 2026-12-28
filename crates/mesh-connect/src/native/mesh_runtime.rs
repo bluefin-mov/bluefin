@@ -31,6 +31,9 @@ use std::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
+#[path = "updates.rs"]
+pub mod updates;
+
 pub const MAX_PEERS: usize = 64;
 pub const MAX_TOPICS: usize = 32;
 pub const MAX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
@@ -104,6 +107,8 @@ struct State {
 /// Retain one value for the installation's protected identity. It leases two
 /// protocols on the same Iroh endpoint used by pairing, accounts and media.
 pub struct MeshRuntime {
+    update_bind: SocketAddr,
+    update_epoch: tokio::sync::watch::Sender<()>,
     blobs: Option<BlobService>,
     gossip: Option<GossipNode>,
     owned_store: Store,
@@ -188,6 +193,8 @@ impl MeshRuntime {
             }
         });
         Ok(Self {
+            update_bind: bind,
+            update_epoch: tokio::sync::watch::channel(()).0,
             blobs: Some(blobs),
             gossip: Some(gossip),
             owned_store,
@@ -313,6 +320,10 @@ impl MeshRuntime {
                         observed_ms: old.map_or(0, |old| old.observed_ms),
                     },
                 );
+            }
+            if !removed.is_empty() {
+                // A removed and immediately re-added pin cannot revive a pending approval.
+                self.update_epoch.send_replace(());
             }
             state.peers = next;
             for peers in state.topics.values_mut() {
@@ -621,6 +632,7 @@ impl MeshRuntime {
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.update_epoch.send_replace(());
         if let Some(worker) = &self.worker {
             worker.abort();
         }

@@ -170,5 +170,5 @@ for (const [name,bytes] of recovery) writeFileSync(join(stage,'assets',id,name),
 for (const file of readdirSync(stage, { recursive: true })) {
   if (statSync(join(stage, file)).size > 25 * 1024 * 1024) throw Error('Cloudflare file limit exceeded by ' + file)
 }
-execFileSync('python3', ['site/check-release.py', stage], {stdio:'inherit'})
+execFileSync('python3', ['site/check-release.py', '--preflight', stage], {stdio:'inherit'})
 console.log('bluefin static build', id, wasm.length, 'bytes compressed to', compressed.length)

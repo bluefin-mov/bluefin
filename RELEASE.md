@@ -87,6 +87,12 @@ from.
    **Music decisions.** Run the [Music proofs](gates/music/README.md) on the same
    commit and retain the receipt. Match the shipped source archive for web builds.
 
+   **Connect and release trust.** Run the [combined proof workflow](gates/PROOFS.md).
+   Follow the [offline signing procedure](docs/bluefin/post-quantum-trust.md)
+   for Bluefin distribution. Check the candidate against the independently
+   provisioned publisher and installed version before release. Advance the
+   checkpoint only after verifying the deployment.
+
    **Benchmark gate.** Compare the release commit against the previous Ferrofin release with
    the interleaved A/B gate in [`gates/bench/gate.py`](gates/bench/gate.py). The gate measures Ferrofin
    only; Jellyfin is not part of it.

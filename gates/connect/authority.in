@@ -30,6 +30,9 @@ fn exact_service_and_lifetime() {
         assert!(grant.not_before_ms <= now && now < grant.expires_ms, "half-open lifetime");
         assert!(requested != 1 || owner == peer, "ownership is never delegated");
         assert!(requested != 3 || owner.endpoint != peer.endpoint, "enrollment requires another key");
+        if matches!(requested, 1..=4 | 10..=15 | 19..=21) {
+            assert!(owner.account == peer.account, "account boundary");
+        }
         assert!(scope.service() == action.service());
     }
     kani::cover!(ok && requested == 1);
@@ -38,4 +41,32 @@ fn exact_service_and_lifetime() {
     kani::cover!(ok && requested == 11);
     kani::cover!(!ok && tag == 6 && requested == 10);
     kani::cover!(!ok && tag == 16 && requested == 2);
+}
+
+mod trust;
+
+#[kani::proof]
+fn exact_trust() {
+    let classical = kani::any();
+    let post_quantum = kani::any();
+    let accepted = trust::both_verified(classical, post_quantum);
+    assert!(accepted == (classical && post_quantum), "both signatures required");
+    let installed = kani::any();
+    let build = kani::any();
+    let issued = kani::any();
+    let expires = kani::any();
+    let now = kani::any();
+    let fresh = trust::fresh_release(installed, build, issued, expires, now);
+    if fresh {
+        assert!(installed > 0 && build > installed, "release rollback");
+        assert!(issued <= now && now < expires, "release validity");
+        assert!(expires - issued <= 2592000, "bounded release lifetime");
+    }
+    let current = trust::current_review(issued, now);
+    assert!(current == (issued <= now && (now as u128) < (issued as u128) + 120000), "review lifetime");
+    kani::cover!(current && accepted);
+    kani::cover!(accepted && fresh);
+    kani::cover!(!accepted && classical);
+    kani::cover!(!accepted && post_quantum);
+    kani::cover!(!fresh && build == installed);
 }

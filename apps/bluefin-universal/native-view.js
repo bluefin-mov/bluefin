@@ -960,6 +960,13 @@ async function http(path,method='GET',body,query=[],session=state.session,keepal
  try{
   const response=await fetch(url,{method,headers,body:body===undefined?undefined:JSON.stringify(body),
    credentials:'same-origin',redirect:'error',cache:'no-store',referrerPolicy:'no-referrer',signal:controller.signal,keepalive});
+  if(response.status===428){
+   const review=await readJson(response);
+   if(review?.code==='native_approval_required'&&uuid(review.id)){
+    const error=Error('Confirm request '+review.id+' on the trusted Bluefin host, then repeat this action within two minutes.');
+    error.status=428;throw error;
+   }
+  }
   if(!response.ok){const error=Error(response.status===401||response.status===403?'Account access was denied. Sign in again.':'The server returned HTTP '+response.status+'.');error.status=response.status;error.retryAfterMs=catalogRetryDelay(response);throw error;}
   const value=await readJson(response);
   if(!keepalive&&!captureReply)assertLive();

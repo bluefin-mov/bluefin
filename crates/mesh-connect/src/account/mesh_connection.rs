@@ -1135,6 +1135,9 @@ pub(super) fn request_captured(
     {
         return Err(super::MESH_PASSKEY_REQUIRED.into());
     }
+    if let Some(message) = crate::approval_request::review_prompt(response.status, &response.bytes) {
+        return Err(message);
+    }
     if !(200..300).contains(&response.status) {
         return Err(format!(
             "The server refused this request (HTTP {}).",
@@ -1178,6 +1181,9 @@ pub(super) fn withdraw_library_access(v: &Value) -> Result<Value> {
         .map_err(|_| err("Library withdrawal is not confirmed yet."))?
         .map_err(pool::Failure::message)
     })?;
+    if let Some(message) = crate::approval_request::review_prompt(response.status, &response.bytes) {
+        return Err(message);
+    }
     if !(200..300).contains(&response.status) {
         return Err(format!(
             "The server refused library withdrawal (HTTP {}).",

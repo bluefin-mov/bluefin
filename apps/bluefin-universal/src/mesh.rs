@@ -1588,6 +1588,9 @@ pub async fn request(
         // A refused account must not briefly reappear on the next launch.
         let _ = home_preview(handle, Some("clear".into())).await;
     }
+    if let Some(message) = mesh_connect::approval_request::review_prompt(status, &bytes) {
+        return Err(message);
+    }
     match status {
         401 => return Err("The NAS did not authorize this request.".into()),
         403 => return Err("This account does not have permission for this action.".into()),

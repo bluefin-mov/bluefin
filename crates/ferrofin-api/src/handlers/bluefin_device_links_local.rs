@@ -48,6 +48,13 @@ enum Request {
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
 enum LibraryCommand {
     AccountLinks,
+    PendingApprovals,
+    ApproveRequest {
+        id: Uuid,
+    },
+    DenyRequest {
+        id: Uuid,
+    },
     LinkAccount {
         account: String,
     },
@@ -147,6 +154,17 @@ impl LocalControl {
         }
         let request: Request = serde_json::from_slice(&bytes)?;
         let result = match request {
+            Request::Library(LibraryCommand::PendingApprovals) => {
+                service.pending_reviews().await.map(Reply::LocalProfiles)
+            }
+            Request::Library(LibraryCommand::ApproveRequest { id }) => service
+                .decide_review(id, true)
+                .await
+                .map(Reply::LocalProfiles),
+            Request::Library(LibraryCommand::DenyRequest { id }) => service
+                .decide_review(id, false)
+                .await
+                .map(Reply::LocalProfiles),
             Request::Library(
                 command @ (LibraryCommand::AccountLinks | LibraryCommand::LinkAccount { .. }),
             ) => {

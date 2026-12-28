@@ -531,3 +531,34 @@ mod tests {
         );
     }
 }
+
+/// Render only the server's bounded comparison ID. Never echo remote text,
+/// credentials or untrusted action descriptions into a privileged prompt.
+pub fn review_prompt(status: u16, body: &[u8]) -> Option<String> {
+    if status != 428 || body.len() > 1024 {
+        return None;
+    }
+    let reply: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let id = reply.get("id")?.as_str()?;
+    if reply.get("code")? != "native_approval_required"
+        || id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+        })
+    {
+        return None;
+    }
+    Some(format!("Confirm request {id} on the trusted Bluefin host, then repeat this action within two minutes."))
+}
+
+#[cfg(test)]
+#[test]
+fn review_notices_are_bounded_and_do_not_display_remote_descriptions() {
+    let sample = br#"{"id":"00223344-0000-4000-8000-000000000000","code":"native_approval_required","action":"unexpected"}"#;
+    let msg = review_prompt(428,sample).unwrap();
+    assert!(msg.contains("00223344-"));
+    assert!(!msg.contains("unexpected"));
+    assert!(review_prompt(403,sample).is_none());
+    assert!(review_prompt(428,&[0;1025]).is_none());
+    assert!(review_prompt(428,br#"{"code":"native_approval_required","id":"wrong"}"#).is_none());
+}

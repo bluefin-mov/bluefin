@@ -143,6 +143,10 @@ pub(crate) struct Exchange {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_routes: Vec<String>,
     pub signature: Vec<u8>,
+    /// Registration changes need the independently paired installation's
+    /// signature as well as the enrollment-key proof. Discovery stays read-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installation_proof: Vec<u8>,
 }
 impl Exchange {
     pub(crate) fn unsigned(
@@ -159,6 +163,7 @@ impl Exchange {
             registrations,
             available_routes: vec![],
             signature: vec![],
+            installation_proof: vec![],
         };
         value.validate()?;
         Ok(value)

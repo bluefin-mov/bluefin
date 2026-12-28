@@ -72,6 +72,7 @@ pub struct Service {
     policy: RelayPolicy,
     owner: Arc<Mutex<Owner>>,
     view: RwLock<Snapshot>,
+    reviews: Mutex<review::Inbox>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -315,7 +316,7 @@ impl Service {
             library_host: None,
         };
         let view = Self::snapshot(&owner)?;
-        Ok(Arc::new(Self {
+        let service=Arc::new(Self {
             db,
             identity,
             endpoint,
@@ -324,7 +325,10 @@ impl Service {
             policy,
             owner: Arc::new(Mutex::new(owner)),
             view: RwLock::new(view),
-        }))
+            reviews: Mutex::default(),
+        });
+        service.review_console()?;
+        Ok(service)
     }
 
     async fn save(&self, owner: &mut Owner, profile: Profile) -> Result<(), ApiError> {
@@ -1038,6 +1042,9 @@ pub(crate) fn routes() -> Router<AppState> {
             post(scan).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
 }
+
+#[path = "bluefin_native_review.rs"]
+pub(crate) mod review;
 
 #[path = "bluefin_device_library.rs"]
 mod library;

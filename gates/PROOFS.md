@@ -8,8 +8,8 @@ python3 -B gates/prove.py --out "$RUN/checkout"
 python3 -B gates/prove.py --out "$RUN/web" --source-archive "$SITE/assets/$BUILD_ID/source.tar.gz"
 ```
 
-The checkout command verifies playback, music, Remote, screen signaling, games
-and server transcode decisions. The web command reruns the five client suites
+The checkout command verifies playback, music, Remote, screen signaling, games,
+Connect and server transcode decisions. The web command reruns the six client suites
 and matches their covered sources to the given package. No server code is
 expected in that package. A changed source, reused receipt path, missing
 proof, failed counterexample check or mismatched archive stops the run.

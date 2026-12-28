@@ -13,6 +13,7 @@ transport = ["dep:iroh", "dep:rustls"]
 vault = ["dep:ring", "dep:hkdf", "dep:getrandom", "dep:zeroize", "zeroize/alloc"]
 pqc = ["transport", "dep:tokio", "dep:tokio-rustls", "dep:rustls-provider-rustcrypto-pq", "dep:ml-dsa", "dep:getrandom", "dep:zeroize", "dep:yasna", "dep:time", "dep:x509-parser", "dep:hkdf"]
 native = ["pqc"]
+update-host = ["mesh-protocols", "tokio/fs", "tokio/rt-multi-thread", "dep:tempfile", "dep:redb"]
 # Upstream blob proofs and gossip state machines use the mandatory inner PQ
 # channel. No unprotected upstream network handler is registered.
 mesh-protocols = ["native", "dep:base64-022", "dep:futures-util", "dep:iroh-blobs", "dep:iroh-gossip", "dep:rand", "dep:postcard", "tokio/macros"]
@@ -63,6 +64,7 @@ rand = { workspace = true, default-features = true, features = ["std_rng"], opti
 postcard = { version = "1.1.3", default-features = false, features = ["alloc", "use-std"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { workspace = true, optional = true }
 redb = { version = "=5.0.1", features = ["std"], default-features = false, optional = true }
 age = { version = "=0.13.0", default-features = false, optional = true }
 str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"], optional = true }
@@ -87,3 +89,8 @@ required-features = ["native"]
 [[example]]
 name = "probe-connect-directory"
 required-features = ["native"]
+
+[[bin]]
+name = "bluefin-connect-update"
+path = "src/update_host.rs"
+required-features = ["update-host"]

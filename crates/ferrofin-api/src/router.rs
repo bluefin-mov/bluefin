@@ -103,6 +103,10 @@ pub fn create_router(state: AppState) -> Router {
     let api = api
         .layer(middleware::from_fn_with_state(
             state.clone(),
+            handlers::bluefin_device_links::review::enforce,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
             auth_context_layer,
         ))
         // The IP filter runs BEFORE authentication, as upstream's does: a peer the

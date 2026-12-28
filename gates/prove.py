@@ -8,8 +8,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-CLIENTS = ("playback", "music", "remote", "screen", "games")
-SERVER = ("server-actions", "connect")
+CLIENTS = ("playback", "music", "remote", "screen", "games", "connect")
+SERVER = ("server-actions",)
 # Require every backend expected for this suite, even if a child returns
 # successfully after writing only the first of its receipts.
 BACKENDS = {

@@ -327,7 +327,7 @@ async fn finish(
     State(state): State<AppState>,
     parts: Parts,
     Json(input): Json<Finish>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let service = passkeys(&state)?;
     browser_origin(service, &parts)?;
     // Keep verification and approval linear with respect to exchange and cancellation.
@@ -339,6 +339,9 @@ async fn finish(
     if !matches!(request.phase, Phase::Enroll(..) | Phase::SignIn(..)) {
         return Err(expired());
     }
+    // Retain only a digest in the host inbox. A retry must pass the original
+    // live WebAuthn ceremony again before consuming its approval.
+    let assertion = serde_json::to_vec(&input.credential).map_err(storage_error)?;
     let phase = std::mem::replace(&mut request.phase, Phase::Waiting);
     let user = match phase {
         Phase::Enroll(user, ceremony) => {
@@ -347,6 +350,15 @@ async fn finish(
                 .webauthn
                 .finish_passkey_registration(&credential, &ceremony)
                 .map_err(|_| refused())?;
+            if let Some(prompt) = super::bluefin_device_links::review::pair_passkey(
+                &state, user, input.ticket, &request.device_id, &assertion, true,
+            ).await? {
+                request.phase = Phase::Enroll(user, ceremony);
+                return Ok(prompt);
+            }
+            if request.expires <= Instant::now() {
+                return Err(expired());
+            }
             let payload = serde_json::to_string(&key).map_err(storage_error)?;
             let id = ferrofin_db::store::guid_to_db(user);
             let result = sqlx::query(
@@ -373,6 +385,15 @@ async fn finish(
                 .webauthn
                 .finish_passkey_authentication(&credential, &ceremony)
                 .map_err(|_| refused())?;
+            if let Some(prompt) = super::bluefin_device_links::review::pair_passkey(
+                &state, user, input.ticket, &request.device_id, &assertion, false,
+            ).await? {
+                request.phase = Phase::SignIn(user, ceremony);
+                return Ok(prompt);
+            }
+            if request.expires <= Instant::now() {
+                return Err(expired());
+            }
             let id = ferrofin_db::store::guid_to_db(user);
             let previous: String = sqlx::query_scalar(
                 "SELECT Credential FROM BluefinPasskeys WHERE UserId = ? AND CredentialId = ? AND (RelyingPartyId = ? OR RelyingPartyId IS NULL) AND NativeAccountBinding IS NULL AND NativeServerIdentity IS NULL",
@@ -409,7 +430,7 @@ async fn finish(
     let mut pending = service.pending.lock().await;
     let request = pending.get_mut(&input.ticket).ok_or_else(expired)?;
     request.phase = Phase::Approved;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn exchange(

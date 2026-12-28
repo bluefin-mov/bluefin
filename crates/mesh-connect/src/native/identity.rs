@@ -277,11 +277,14 @@ pub(crate) fn verify_hybrid(
     }
     let (ed, pq) = proof.split_at(64);
     let sig = iroh::Signature::from_bytes(ed.try_into().map_err(|_| Error::Authentication)?);
-    iroh::PublicKey::from_bytes(endpoint)
+    let classical = iroh::PublicKey::from_bytes(endpoint)
         .map_err(|_| Error::InvalidIdentity)?
         .verify(transcript, &sig)
-        .map_err(|_| Error::Authentication)?;
-    verify_signature(public, transcript, pq)
+        .is_ok();
+    let post_quantum = classical && verify_signature(public, transcript, pq).is_ok();
+    crate::trust::both_verified(classical, post_quantum)
+        .then_some(())
+        .ok_or(Error::Authentication)
 }
 
 #[cfg(test)]

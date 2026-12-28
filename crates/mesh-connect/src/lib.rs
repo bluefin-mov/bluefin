@@ -33,6 +33,8 @@ pub mod mesh_protocols;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod native;
 pub mod protocol;
+#[cfg(feature = "pqc")]
+mod trust;
 #[cfg(feature = "images")]
 mod qr;
 pub mod recovery;

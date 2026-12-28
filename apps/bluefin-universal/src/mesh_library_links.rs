@@ -140,7 +140,7 @@ async fn original_control(owner: &Authority, operation: &str, body: Value) -> Re
                 .map_err(|_| failure())?;
             let head: Value = connection.receive().await.map_err(|_| failure())?;
             let head = crate::mesh_response::decode(&head).map_err(|_| failure())?;
-            if !(200..300).contains(&head.status) {
+            if head.status != 428 && !(200..300).contains(&head.status) {
                 return Err(format!(
                     "The original library returned HTTP {}.",
                     head.status
@@ -153,10 +153,17 @@ async fn original_control(owner: &Authority, operation: &str, body: Value) -> Re
                 let Some(chunk) = frame.into_chunk().map_err(|_| failure())? else {
                     break;
                 };
+                if head.status == 428 && bytes.len() + chunk.len() > 1024 {
+                    return Err(failure());
+                }
                 if bytes.len() + chunk.len() > protocol::MAX_RESPONSE {
                     return Err(failure());
                 }
                 bytes.extend(chunk);
+            }
+            if head.status == 428 {
+                return Err(mesh_connect::approval_request::review_prompt(head.status, &bytes)
+                    .unwrap_or_else(failure));
             }
             if bytes.is_empty() {
                 Ok(Value::Null)

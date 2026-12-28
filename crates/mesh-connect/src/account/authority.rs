@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 pub mod ledger;
+pub mod operation;
 
 type Id = [u8; 32];
 const ACCOUNT: &[u8] = b"bluefin/connect/account/v1\0";
@@ -475,7 +476,7 @@ impl Account {
         Ok(Session {
             connection,
             member: d,
-            account: self.id(),
+            account: self,
         })
     }
 }
@@ -515,13 +516,13 @@ impl SessionProof {
 pub struct Session<'a> {
     connection: &'a PqcConnection,
     member: &'a Member,
-    account: Id,
+    account: &'a Account,
 }
 impl Session<'_> {
     pub fn subject(&self) -> Result<Subject> {
         require(!self.connection.is_closed())?;
         Ok(Subject {
-            account: self.account,
+            account: self.account.id(),
             endpoint: self.member.installation.ed,
         })
     }
@@ -700,6 +701,123 @@ mod tests {
         assert!(a.active_role(&id(&replacement)) == Some(Role::Administrator));
         assert!(a.apply(&change).is_err());
     }
+    #[tokio::test]
+    async fn browser_needs_a_fresh_admin_signature_for_the_exact_live_grant() {
+        use crate::resource_grant::{Grant, Liveness, RemoteView, Scope};
+        use operation::Check;
+        let (mut account, admin, _) = setup();
+        let device = key();
+        let install = key();
+        let add = account
+            .approve(&admin, enroll(&account, &device, &install, Role::Browser))
+            .unwrap();
+        account.apply(&add).unwrap();
+        let server = PqcEndpoint::server(
+            &key(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            "bluefin/connect/1",
+        )
+        .await
+        .unwrap();
+        let client = PqcEndpoint::client(&install).await.unwrap();
+        let address = server.server_address().unwrap();
+        let (c, s) = tokio::join!(client.connect_server(&address), server.accept());
+        let (c, s) = (c.unwrap(), s.unwrap());
+        let proof =
+            SessionProof::create(account.id(), account.head(), &device, &install, &c).unwrap();
+        let session = account.authenticate(&s, &proof).unwrap();
+        let owner = Subject {
+            account: account.id(),
+            endpoint: [9; 32],
+        };
+        let g = Grant {
+            id: [3; 32],
+            issuer: owner,
+            subject: session.subject().unwrap(),
+            resource: [4; 32],
+            scope: Scope::RemoteView,
+            generation: 1,
+            not_before_ms: 1,
+            expires_ms: u64::MAX,
+        };
+        let check = || Check {
+            owner,
+            resource: g.resource,
+            payload: [7; 32],
+            grant: &g,
+            live: Liveness::Active { generation: 1 },
+            now_ms: 100,
+        };
+        let pending = || session.request_review::<RemoteView>(&check()).unwrap();
+        let request = pending();
+        assert!(
+            account
+                .review_operation(&device, request.request(), 100)
+                .is_err()
+        );
+        let bytes = crate::protocol::encode(request.request()).unwrap();
+        let approve = |p: &operation::Pending<RemoteView>| {
+            account.review_operation(&admin, p.request(), 100).unwrap()
+        };
+        let reviewed = account
+            .review_operation(&admin, &crate::protocol::decode(&bytes).unwrap(), 100)
+            .unwrap();
+        assert!(session.redeem(pending(), reviewed, check()).is_err());
+        for wrong in [
+            Check {
+                now_ms: 120100,
+                ..check()
+            },
+            Check {
+                payload: [8; 32],
+                ..check()
+            },
+            Check {
+                live: Liveness::Revoked,
+                ..check()
+            },
+            Check {
+                live: Liveness::Active { generation: 2 },
+                ..check()
+            },
+        ] {
+            let p = pending();
+            let d = approve(&p);
+            assert!(session.redeem(p, d, wrong).is_err());
+        }
+        let approved = approve(&request);
+        assert_eq!(
+            session
+                .redeem(request, approved, check())
+                .unwrap()
+                .resource(),
+            g.resource
+        );
+        let old = pending();
+        let decision = approve(&old);
+        let change = account
+            .approve(&admin, enroll(&account, &key(), &key(), Role::Player))
+            .unwrap();
+        account.apply(&change).unwrap();
+        assert!(
+            account
+                .review_operation(&admin, old.request(), 100)
+                .is_err()
+        );
+        let fresh =
+            SessionProof::create(account.id(), account.head(), &device, &install, &c).unwrap();
+        assert!(
+            account
+                .authenticate(&s, &fresh)
+                .unwrap()
+                .redeem(old, decision, check())
+                .is_err()
+        );
+        drop((c, s));
+        tokio::join!(client.close(), server.close());
+    }
+
     #[tokio::test]
     async fn real_session_requires_device_and_installation_and_cannot_cross_connections() {
         let (mut a, admin, _) = setup();

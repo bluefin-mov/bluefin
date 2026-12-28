@@ -168,6 +168,9 @@ pub fn authorize(
         && valid_subject(peer)
         && g.id != [0; 32]
         && resource != [0; 32]
+        // Linking a library is never a route to another person's devices.
+        && (!matches!(scope.service(), Service::Account | Service::Device | Service::Remote)
+            || peer.account == owner.account)
         && (scope != Scope::AccountOwner || peer == owner)
         && (scope != Scope::DeviceEnroll || peer.endpoint != owner.endpoint)
         && g.issuer == owner

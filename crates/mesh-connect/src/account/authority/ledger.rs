@@ -244,6 +244,14 @@ impl Ledger {
     pub fn approve(&self, action: Action) -> Result<Change> {
         self.account.approve(&self.device, action)
     }
+    /// After local verification on an administrator installation.
+    pub fn review_operation(
+        &self,
+        request: &operation::Review,
+        now_ms: u64,
+    ) -> Result<operation::Decision> {
+        self.account.review_operation(&self.device, request, now_ms)
+    }
     pub fn vote(&self, replacement: &Request) -> Result<Vote> {
         self.account.vote(&self.device, replacement)
     }

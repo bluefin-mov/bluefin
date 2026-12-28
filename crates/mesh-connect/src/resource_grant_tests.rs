@@ -72,7 +72,10 @@ fn pairwise_live_exact_scope_only() {
 #[test]
 fn operation_tags_are_closed_and_every_cross_operation_combination_denies() {
     let owner = subject(1);
-    let peer = subject(2);
+    let peer = Subject {
+        endpoint: [2; 32],
+        ..owner
+    };
     let live = Liveness::Active { generation: 1 };
     let tags: Vec<_> = (0..=u8::MAX).filter_map(Scope::decode).collect();
     assert_eq!(tags.len(), 21);
@@ -88,6 +91,25 @@ fn operation_tags_are_closed_and_every_cross_operation_combination_denies() {
             not_before_ms: 1,
             expires_ms: 2,
         };
+        let guest = Grant {
+            subject: subject(2),
+            ..grant
+        };
+        assert_eq!(
+            authorize(
+                Some(&guest),
+                owner,
+                guest.subject,
+                guest.resource,
+                scope,
+                1,
+                live
+            ),
+            !matches!(
+                scope.service(),
+                Service::Account | Service::Device | Service::Remote
+            )
+        );
         for &requested in &tags {
             assert_eq!(
                 authorize(

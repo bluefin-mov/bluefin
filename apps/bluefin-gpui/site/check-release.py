@@ -10,6 +10,7 @@ import runpy
 import struct
 import subprocess
 import sys
+import tempfile
 import tarfile
 import tomllib
 import zipfile
@@ -315,14 +316,73 @@ def verify_package(site, extra=()):
     print(f"Verified {build}, {count} source files, {len(module)} decoded bytes and release notices")
 
 
+def signed_inventory(site):
+    """Canonical file inventory for the independently pinned native verifier."""
+    require(site.is_dir() and not site.is_symlink(), "Expected a release directory")
+    files = []
+    for path in sorted(site.rglob("*")):
+        require(not path.is_symlink(), "Refusing a linked release entry")
+        if path.is_dir():
+            continue
+        require(path.is_file(), "Expected ordinary release files")
+        relative = path.relative_to(site).as_posix()
+        require("\\" not in relative and len(relative.encode()) <= 4096, "Invalid release name")
+        with path.open("rb") as handle:
+            size = path.stat().st_size
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        files.append([relative, size, digest])
+    require(files and len(files) <= 100000, "Expected a bounded release")
+    return json.dumps(["bluefin/static-site/1", files], ensure_ascii=True,
+                      separators=(",", ":")).encode("ascii")
+
+
+def verify_signed(site, verifier, installed, pin, signature, state, record=False):
+    require(not site.is_symlink(), "Refusing a linked release directory")
+    site = site.resolve(strict=True)
+    require(not state.is_symlink(), "Refusing a linked checkpoint")
+    trusted = [p.resolve(strict=True) for p in (verifier, pin, signature, state)]
+    require(all(site not in p.parents and p.is_file() for p in trusted),
+            "Keep the native verifier, trusted pin, manifest and checkpoint outside the site")
+    with tempfile.TemporaryDirectory() as directory:
+        inventory = Path(directory) / "inventory.json"
+        inventory.write_bytes(signed_inventory(site))
+        arguments = ["web", str(installed), str(trusted[1]), str(trusted[2]), str(inventory), str(trusted[3])]
+        subprocess.run([str(trusted[0]), "check", *arguments], check=True)
+        require(inventory.read_bytes() == signed_inventory(site), "Site changed during verification")
+        if record:
+            subprocess.run([str(trusted[0]), "record", *arguments], check=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", action="store_true", help="print inventory for review")
     parser.add_argument("site", type=Path, nargs="?")
+    parser.add_argument("--preflight", action="store_true", help="local packaging checks only")
+    parser.add_argument("--signing-input", type=Path, help="write the checked inventory for offline signing")
+    parser.add_argument("--verifier", type=Path, help="trusted local bluefin-connect-update executable")
+    parser.add_argument("--publisher-pin", type=Path)
+    parser.add_argument("--signature", type=Path)
+    parser.add_argument("--installed", type=int, help="current release from the deployment record")
+    parser.add_argument("--state", type=Path, help="pre-provisioned local release checkpoint")
+    parser.add_argument("--record", action="store_true", help="advance only after verifying the deployed bytes")
     args = parser.parse_args()
-    if args.inventory:
+    trust = (args.verifier, args.installed, args.publisher_pin, args.signature, args.state)
+    if args.inventory and not (args.site or args.preflight or args.signing_input or args.record or any(v is not None for v in trust)):
         print(inventory(), end="")
-    elif args.site:
+    elif not args.site or args.inventory:
+        parser.error("supply a static build directory or --inventory alone")
+    elif args.preflight or args.signing_input:
+        if args.record or any(value is not None for value in trust) or (args.preflight and args.signing_input):
+            parser.error("separate preflight, signing and publication")
         verify(args.site)
+        if args.signing_input:
+            require(args.site.resolve() not in args.signing_input.resolve().parents,
+                    "Write signing inputs outside the site")
+            with args.signing_input.open("xb") as output:
+                output.write(signed_inventory(args.site))
+        print("Local packaging checks only. Publication still requires a signed inventory.")
+    elif all(value is not None for value in trust):
+        verify(args.site)
+        verify_signed(args.site, *trust, record=args.record)
     else:
-        parser.error("supply a static build directory or --inventory")
+        parser.error("publication requires --verifier --installed --publisher-pin --signature --state")

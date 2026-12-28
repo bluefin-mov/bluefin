@@ -50,6 +50,14 @@ async function post(operation, value) {
         method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(value),
         credentials: "omit", cache: "no-store", redirect: "error",
     });
+    if (operation === "Verify" && response.status === 428) {
+        const review = await response.json();
+        if (review?.code === "native_approval_required" &&
+            typeof review.id === "string" &&
+            /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(review.id)) {
+            return review.id;
+        }
+    }
     if (!response.ok) throw new Error("Unable to verify this account. You may need to start a new request on your device.");
     return response.status === 204 ? undefined : response.json();
 }
@@ -85,9 +93,18 @@ proceed.addEventListener("click", async () => {
     const {enroll, options} = prepared;
     try {
         // Invoke the platform authenticator directly from this button's gesture.
-        const credential = enroll ? await navigator.credentials.create(options) : await navigator.credentials.get(options);
-        if (!credential) throw new Error("No passkey was selected.");
-        await post("Verify", {ticket, credential: serialize(credential, enroll)});
+        if (!prepared.assertion) {
+            const credential = enroll ? await navigator.credentials.create(options) : await navigator.credentials.get(options);
+            if (!credential) throw new Error("No passkey was selected.");
+            prepared.assertion = serialize(credential, enroll);
+        }
+        const id = await post("Verify", {ticket, credential: prepared.assertion});
+        if (id) {
+            status.textContent = "Confirm request " + id + " on the trusted Bluefin host within two minutes.";
+            proceed.textContent = "Check approval";
+            proceed.disabled = false;
+            return;
+        }
         proceed.hidden = true;
         prepared = null;
         status.textContent = "Approved. Return to Bluefin on your device.";

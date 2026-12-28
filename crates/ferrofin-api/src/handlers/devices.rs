@@ -64,6 +64,22 @@ struct DeleteDevicesQuery {
     id: Option<String>,
 }
 
+// Use the same collection binding, whitespace and prefix rules as delete_devices.
+pub(super) fn mesh_removals(uri: &axum::http::Uri) -> Result<Vec<String>, ApiError> {
+    let Query(query) = Query::<DeleteDevicesQuery>::try_from_uri(uri)
+        .map_err(|_| ApiError::BadRequest("Invalid device list.".into()))?;
+    let mut targets = Vec::new();
+    for id in query.id.as_deref().unwrap_or_default().split(',') {
+        if let Some(target) = id.trim().strip_prefix("bluefin-mesh:") {
+            if target.len() != 64 || !target.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ApiError::BadRequest("Invalid mesh device.".into()));
+            }
+            targets.push(target.to_owned());
+        }
+    }
+    Ok(targets)
+}
+
 /// `GET /Devices` — the devices visible to a user.
 ///
 /// Port of `DevicesController.GetDevices`: resolves the target user through the
