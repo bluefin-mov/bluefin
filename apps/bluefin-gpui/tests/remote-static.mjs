@@ -339,6 +339,9 @@ async function noRemoteCode(page) {
 }
 
 async function reopen(page) {
+  // Peer shutdown can finish just before the terminal UI is painted.
+  await page.waitForFunction(() => !document.querySelector('#bf-remote') ||
+    [...document.querySelectorAll('#bf-remote button')].some(b => b.textContent === 'Return to Bluefin'))
   const back = button(page, 'Return to Bluefin')
   if (await back.count()) await back.click()
   await page.locator('#bf-remote').waitFor({state:'detached'})

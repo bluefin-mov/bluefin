@@ -1,0 +1,18 @@
+[package]
+name = "bluefin-remote-mac-capture"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[features]
+default = []
+# Enables only the isolated synthetic benchmark and its experimental backend.
+bench = []
+
+[[bin]]
+name = "mac-encode-bench"
+path = "src/bench.rs"
+required-features = ["bench"]

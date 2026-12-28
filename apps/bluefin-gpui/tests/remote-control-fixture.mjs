@@ -14,6 +14,25 @@ export async function runNativeControl(api) {
     throw Error(message)
   }
   const x11=(...args)=>execFileSync('/bin/python3',[join(fixtureDir,'x11.py'),...args],{env:{...process.env,DISPLAY:':91'},encoding:'utf8',timeout:5000})
+  // The observer can lose focus to the host indicator before X delivers
+  // KeyRelease. Check the actual state of the test key on the private server.
+  const keyState=()=>execFileSync('/bin/python3',['-c',String.raw`
+import ctypes as c
+import os
+assert os.environ["DISPLAY"] == ":91"
+assert os.path.isdir("/run/test") and not os.path.exists("/dev/input")
+x = c.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = c.c_void_p
+display = c.c_void_p(x.XOpenDisplay(None))
+assert display
+try:
+    keys = (c.c_ubyte * 32)()
+    assert x.XQueryKeymap(display, keys)
+    code = 40  # D on the synthetic X11 layout
+    print("held" if keys[code // 8] & (1 << (code % 8)) else "up")
+finally:
+    x.XCloseDisplay(display)
+`],{env:{...process.env,DISPLAY:':91'},encoding:'utf8',timeout:5000}).trim()
   const events=()=>readFileSync(join(fixtureDir,'control-events.jsonl'),'utf8').trim().split('\n').filter(Boolean).map(x=>JSON.parse(x))
   async function confirm(allow){
     if (appControl) {
@@ -61,6 +80,13 @@ export async function runNativeControl(api) {
   await viewer.keyboard.press('a')
   await until(()=>events().some(e=>e.type===2&&e.detail===38)&&events().some(e=>e.type===3&&e.detail===38),'No physical key')
   assert(events().some(e=>e.type===4&&e.detail===1))
+  stage('touch keyboard through the live Rust input path')
+  const start=events().length
+  await button(viewer,'Keys').tap()
+  await button(viewer,'B').tap()
+  await until(()=>events().slice(start).some(e=>e.type===2&&e.detail===56)&&events().slice(start).some(e=>e.type===3&&e.detail===56),'No touch B press/release')
+  await button(viewer,'Keys').tap()
+  passed('tap on the live touch keyboard sends and releases B in the X11 host')
   stage('Escape releases held native input')
   await viewer.keyboard.down('Shift')
   await until(()=>events().some(e=>e.type===2&&e.detail===50),'No held modifier')
@@ -103,11 +129,12 @@ export async function runNativeControl(api) {
     const before = events().length
     await viewer.keyboard.down('d')
     await until(()=>events().slice(before).some(e=>e.type===2 && e.detail===40), 'Hosted input was not delivered')
+    assert.equal(keyState(),'held')
     assert.equal(await sender.evaluate(() => screenTest.picks), picks)
     assert.deepEqual(await sender.evaluate(() => screenTest.webauthnCalls), calls)
     if (pass === 1) {
       await button(viewer, 'Disconnect').click()
-      await until(()=>events().slice(before).some(e=>e.type===3 && e.detail===40), 'Return did not release input')
+      await until(()=>keyState()==='up', 'Return did not release input')
       await sender.locator('#bf-remote').waitFor({state:'detached'})
       await sender.locator('#bf-hosting').waitFor()
       await viewer.keyboard.up('d')
@@ -116,7 +143,7 @@ export async function runNativeControl(api) {
       await sender.waitForTimeout(5500)
     } else {
       await button(sender, 'Stop hosting').click()
-      await until(()=>events().slice(before).some(e=>e.type===3 && e.detail===40), 'Revoking did not release input')
+      await until(()=>keyState()==='up', 'Revoking did not release input')
       await sender.locator('#bf-hosting').waitFor({state:'detached'})
       await Promise.all([clean(viewer),clean(sender)])
       await viewer.keyboard.up('d')
