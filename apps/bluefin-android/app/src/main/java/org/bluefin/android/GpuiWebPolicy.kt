@@ -138,7 +138,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
               destination: String? = null): GpuiRoute {
         if (mainFrame) return if (method == "GET" && url == entry) GpuiRoute.INDEX else GpuiRoute.DENY
         if (method == "GET" && url.startsWith(base)) return GpuiRoute.module(url.removePrefix(base))
-        if (headers.any { it.lowercase() in privateHeaders }) return GpuiRoute.DENY
+        if (headers.any(::isCredentialHeader)) return GpuiRoute.DENY
         if (method == "POST" && service != null && url == "$service/Bluefin/Public/v1/read") return GpuiRoute.NETWORK
         if (method != "GET") return GpuiRoute.DENY
         if (service != null && (url == "$service/Bluefin/Public/YouTube/Highlights" ||
@@ -203,8 +203,13 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
             "https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
     }
 
-    private val privateHeaders = setOf("authorization", "proxy-authorization", "cookie", "x-emby-token",
-        "x-emby-authorization", "x-mediabrowser-token", "x-api-key")
+    // Public WebView requests must also reject provider-prefixed credentials.
+    private fun isCredentialHeader(header: String): Boolean {
+        val name = header.trim().lowercase()
+        return name == "authorization" || name == "cookie" || name == "api-key" || name == "token" ||
+            name.endsWith("-authorization") || name.endsWith("-cookie") ||
+            name.endsWith("-api-key") || name.endsWith("-token")
+    }
 }
 
 private fun digest(value: String): String =
