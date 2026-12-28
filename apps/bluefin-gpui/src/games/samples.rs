@@ -52,7 +52,7 @@ impl System {
     pub fn input(self, tv: bool, touch: bool) -> &'static str {
         match self {
             Self::Chip | Self::SuperChip if tv => "Remote or controller",
-            _ if cfg!(target_os = "tvos") => "Controller required",
+            _ if tv => "Controller required",
             _ if touch => "Touch or controller",
             _ => "Keyboard or controller",
         }
@@ -212,6 +212,20 @@ impl Bluefin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_tv_with_a_coarse_pointer_never_advertises_touch_controls() {
+        for system in System::ALL {
+            let label = match system {
+                System::Chip | System::SuperChip => "Remote or controller",
+                _ => "Controller required",
+            };
+            assert_eq!(system.input(true, true), label);
+            assert_eq!(system.input(true, false), label);
+            assert_eq!(system.input(false, true), "Touch or controller");
+            assert_eq!(system.input(false, false), "Keyboard or controller");
+        }
+    }
+
     #[test]
     fn every_system_has_a_playable_first_row_and_no_store_handoff() {
         let mut g = Games::default();

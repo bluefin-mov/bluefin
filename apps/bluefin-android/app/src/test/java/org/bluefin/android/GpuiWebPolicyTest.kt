@@ -375,6 +375,18 @@ class GpuiWebPolicyTest {
         assertThrows(IllegalArgumentException::class.java) { gpuiSourceSeed(tooMany, true) }
     }
 
+    @Test fun startupProbeWaitsForTheConfiguredDocumentBeforeTestingGraphics() {
+        for (host in listOf(policy, GpuiWebPolicy("https://public.bluefin.org"))) {
+            val js = host.startupProbe
+            val pending = js.substringBefore("return 0")
+            assertTrue(pending.contains("location.href !== '${host.entry}'"))
+            assertTrue(pending.contains("document.readyState === 'loading'"))
+            val committed = js.substringAfter("return 0", "")
+            assertTrue(committed.contains("!window.isSecureContext || !window.WebAssembly"))
+            assertTrue(committed.contains("body > canvas") && committed.contains("body > textarea"))
+        }
+    }
+
     @Test fun tvLayoutOnlyComesFromThePackagedDocumentAndIsCoveredByItsScriptPolicy() {
         val html = """<script type="module">await import('./bluefin_gpui.js')</script>"""
         val tv = GpuiDocument(html,"",policy,television = true)

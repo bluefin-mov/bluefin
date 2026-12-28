@@ -1,7 +1,8 @@
 // Original HuC6280 machine code and pixel art. No BIOS, firmware, or third-party
 // game data is used. The 8 KiB HuCard boots directly from its own reset vector.
 pub(crate) const NAME: &str = "Signal Gate";
-pub(crate) const TIP: &str = "Press A as the white marker passes through the gold gate. Catch five signals to win. Green is a catch, red is a miss. Press Start to restart.";
+pub(crate) const TIP: &str =
+    "Press A as white crosses gold. Catch five to win. Start resets.";
 
 pub(crate) fn cartridge() -> Vec<u8> {
     struct Program {

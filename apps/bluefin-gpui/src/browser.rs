@@ -6,6 +6,18 @@ use web_sys::HtmlVideoElement;
 const ROOMS: &str = "bluefin.gpui.rooms";
 const DIRECT: &str = "data-bluefin-direct";
 
+// The Android host sets this before loading the player. A user's choice of
+// top bar or sidebar must never change the device's available controls.
+pub(super) fn android_tv() -> bool {
+    thread_local! {
+        static TV: bool = web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|doc| doc.document_element())
+            .is_some_and(|root| root.has_attribute("data-bluefin-tv"));
+    }
+    TV.with(|value| *value)
+}
+
 #[wasm_bindgen::prelude::wasm_bindgen(module = "/room-policy.js")]
 extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(js_name = roomsReady, catch)]
@@ -152,10 +164,7 @@ pub fn preferences() -> Result<Availability, String> {
     {
         Some("true") => true,
         Some("false") => false,
-        _ => web_sys::window()
-            .and_then(|w| w.document())
-            .and_then(|doc| doc.document_element())
-            .is_some_and(|root| root.has_attribute("data-bluefin-tv")),
+        _ => android_tv(),
     };
     Ok(prefs)
 }

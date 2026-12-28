@@ -42,7 +42,11 @@ TV, native desktop and public web include 24 games and Game Maker. After loading
 
 ## Controllers and mirroring
 
-The Siri Remote works for the regular catalog, including Retro, and for Super-CHIP. On Apple TV, all cartridge games require a paired controller, including the sample games. For the party games, guests use their phones. Pair gamepads in system settings. TV navigation uses UIKit, desktop looks for SDL2 and the browser supports standard mapped gamepads after interaction. Keyboard controls include the arrow keys, Enter or Space, and Escape.
+On Apple TV and Android TV, use the remote for the regular catalog, CHIP-8 and Super-CHIP. Pair a controller in system settings for cartridge games, including the samples. Party guests use their phones.
+
+On Android TV, open **More → Games** and press Right to reach **Emulators**. In a cartridge game, move with the D-pad, use X and Y for the console’s A and B, and press A for Start. Press B to open Menu. The remote’s Back button also opens Menu.
+
+Apple TV navigation uses UIKit, desktop looks for SDL2 and the browser supports standard mapped gamepads after interaction. Keyboard controls include the arrow keys, Enter or Space, and Escape.
 
 Screen mirroring is a device setting. Bluefin does not start AirPlay or receive a cast. On iOS, capture detection covers both mirroring and recording. A short message appears when capture is detected, and Reef Run slows down. Input stays on the device running the game.
 
