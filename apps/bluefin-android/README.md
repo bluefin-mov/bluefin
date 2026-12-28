@@ -6,14 +6,34 @@ The Gradle application can run the original synthetic demo without JNI. Live ope
 
 Generated output belongs in bounded build storage. Pass `-PbluefinBuildDir` and `-PbluefinJniDir`, and keep Gradle user/project caches outside the checkout. Do not put credentials or deployment settings into this tree.
 
-## Review a Remote connection
+## Remote on linked devices
 
-Open **More → Remote** or **Settings → Remote**. In the shared view, select
-**Open Remote** for the separate gateway viewer. Use the full Desktop stream
-link from a Moonlight Web gateway paired with your computer. Verify the address,
-host ID and app ID before connecting. Only share material you may transmit.
+Open **More → Remote** or **Settings → Remote** and choose **Open Remote with
+passkey**. Sign in at [bluefin.mov](https://bluefin.mov/#remote) with the owner's
+synced personal passkey to access media on linked desktops through Bluefin
+Connect. Library access alone cannot grant Remote access. There is no extra
+Remote code or gateway setup.
+
+Android opens a Custom Tab in this profile's default browser. The app sends
+only the fixed public link and a null Custom Tabs session marker. The browser
+handles sign-in and retains its own session. Use your own browser profile and
+sign out there before sharing the device. Closing the tab returns to the Remote
+menu. Cancelling sign-in must never start a gateway connection or reopen the tab.
+
+On a phone or TV, verify that the first focused action opens the browser and
+Back returns without relaunching. With no compatible default browser, verify
+that the menu offers recovery and **Done** remains reachable. On a TV without
+passkey support, open the same link on a phone or computer using your passkey.
+
+### Optional Moonlight Web gateway
+
+On Android 9 or later, choose **Use Moonlight Web gateway** to open the
+separate viewer. Use the full Desktop stream link from a Moonlight Web
+gateway paired with your computer. Verify the address, host ID and app ID
+before connecting. Only share material you may transmit.
 **Disconnect** closes the local viewer. Sign out on the gateway and lock the
-computer separately.
+computer separately. Gateway credentials cannot authorize personal Remote.
+The old `/remote.html` receiver remains retired.
 
 For a phone or TV regression check, enter the reserved example address
 `https://desk.home.example.org/stream.html?hostId=1&appId=2`. Review must show
@@ -99,7 +119,7 @@ Connect accepts an MC1 code or Bluefin invitation link, a photo, or an imported 
 
 The Rust native adapter returns after each journal transition. Android commits that transition with an encrypted, revision-checked Keystore journal before requesting the next step. Identity and request IDs are saved before Begin; the exact prepared Finish is saved before transmission and replayed after a lost response. Expiry can retire an attempt only before a Finish has been prepared. Cancellation reconciles an uncertain result and retains the device key until an issued session is revoked or a signup is denied. Passkey options travel through the pinned post-quantum mesh channel. Connect asks for the existing account password in the app only when enrolling its first passkey, then automatically opens Credential Manager and submits its response as the original device's signed Finish. No browser page or user-entered server URL participates. Cancellation retains the claim and does not reopen the system sheet until explicit Resume. Passwords are never written to the journal.
 
-After Finish, the adapter verifies an ordinary authenticated library request before activating the tokenless mesh account. Native requests, artwork and playback retain the protected session, device key, server pin and application-approved relay policy. Sign-out keeps inactive cleanup authority until local resource release and server revocation are acknowledged. Explicit legacy username/password and QuickConnect compatibility remain separate account paths; a pending mesh attempt must be resumed or disconnected first. Every Bluefin passkey action enters native mesh Connect.
+After Finish, the adapter verifies an ordinary authenticated library request before activating the tokenless mesh account. Native requests, artwork and playback retain the protected session, device key, server pin and application-approved relay policy. Sign-out keeps inactive cleanup authority until local resource release and server revocation are acknowledged. Explicit legacy username/password and QuickConnect compatibility remain separate account paths; a pending mesh attempt must be resumed or disconnected first. Library passkey actions stay in native mesh Connect. Personal Remote uses the browser's separate sign-in.
 
 Regression sources cover Rust transition policy, exact Finish replay, CAS conflicts, encrypted custody, account activation, playback owner separation and actual Android storage/JNI limits. These sources are not execution evidence. Qualification still requires all three JNI ABIs, the final APK, camera/import/manual and native passkey cancellation/return, process death, approval, expiry, sign-out, authenticated media and real relay recovery on the supported device route. Existing optical and platform acceptance failures remain open.
 
@@ -408,12 +428,3 @@ Media3 retains its native HLS adaptation and decoder fallback. A stalled direct 
 or a recoverable decoder/audio-route failure can request one measured-bandwidth compatibility
 stream, retaining the selected source, tracks and absolute resume position. Authentication,
 permission and DRM errors never trigger this retry. Capability reads run off the UI thread.
-
-## Remote on linked devices
-
-Open bluefin.mov in a passkey-enabled browser and unlock the same personal
-passkey on both devices. Choose the linked device in Connect, then Remote.
-The separate native gateway viewer accepts only a paired Moonlight Web Desktop
-HTTPS link with the exact path `/stream.html?hostId=1&appId=2` and your own IDs.
-The old `/remote.html` receiver has been retired. Native gateway credentials do
-not authorize integrated Connect screen sharing.

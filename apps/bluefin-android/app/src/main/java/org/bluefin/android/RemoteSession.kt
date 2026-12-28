@@ -20,6 +20,7 @@ internal class RemoteSession {
     private sealed interface State
     private object Paused : State
     private object Ready : State
+    private object OpeningPersonal : State
     private class Reviewing(val review: Review) : State
     private data class Approved(
         val review: Review,
@@ -35,6 +36,23 @@ internal class RemoteSession {
 
     fun resume() {
         if (state === Paused) state = Ready
+    }
+
+    // One explicit activation per trip to the browser. Back or cancellation
+    // only resumes the menu. There is no browser result to import or replay.
+    fun openPersonal(launch: () -> Boolean, unavailable: () -> Unit) {
+        if (state !== Ready) return
+        state = OpeningPersonal
+        val opened = try {
+            launch()
+        } catch (_: RuntimeException) {
+            // The default browser can disappear or be denied by profile policy.
+            false
+        }
+        if (!opened && state === OpeningPersonal) {
+            state = Ready
+            unavailable()
+        }
     }
 
     fun review(address: String): Review? {
@@ -60,6 +78,8 @@ internal class RemoteSession {
     // The review dialog temporarily owns focus. Neither its dismissal nor
     // cookie removal on its own authorizes loading the approved page.
     fun focusGained() {
+        // In split screen both activities may stay resumed during a tab visit.
+        if (state === OpeningPersonal) state = Ready
         val current = state as? Approved ?: return
         if (!current.focused) advance(current.copy(focused = true))
     }

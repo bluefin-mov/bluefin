@@ -2,6 +2,8 @@ package org.bluefin.android
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -41,11 +43,12 @@ internal fun remoteDestination(text: String): URI? {
     return url.takeIf { ids.groupValues.drop(1).all { it.toUIntOrNull() != null } }
 }
 
-/** Isolated system decoder and input surface. It never receives the packaged page's
- * library port, file chooser, media permissions or native navigation handlers. */
+/** Personal Remote runs in the user's browser. Only the optional gateway creates
+ * a WebView, isolated from the packaged page and its native handlers. */
 class RemoteActivity : ComponentActivity() {
     private val session = RemoteSession()
     private var dialog: AlertDialog? = null
+    private var showingGatewayForm = false
     private val dp get() = resources.displayMetrics.density
     private fun label(text: String, size: Float = 16f) = TextView(this).apply {
         this.text = text
@@ -61,20 +64,69 @@ class RemoteActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        onBackPressedDispatcher.addCallback(this) { leave() }
-        if (Build.VERSION.SDK_INT < 28) {
-            setContentView(label("Remote requires Android 9 or later for separate browser storage."))
-            return
+        onBackPressedDispatcher.addCallback(this) {
+            if (showingGatewayForm) menu(returningFromGateway = true) else leave()
         }
-        setup()
+        menu()
     }
-    private fun setup(issue: String? = null) {
-        val form = column()
+
+    private fun form(title: String) = column().apply {
         val pad = (24 * dp).toInt()
-        form.setPadding(pad, pad, pad, pad)
-        form.addView(label("Remote", 25f))
+        setPadding(pad, pad, pad, pad)
+        addView(label(title, 25f).apply {
+            if (Build.VERSION.SDK_INT >= 28) isAccessibilityHeading = true
+        })
+    }
+
+    private fun action(name: String, activate: () -> Unit) = Button(this).apply {
+        text = name
+        isAllCaps = false
+        setTextColor(Color.rgb(7, 24, 40))
+        backgroundTintList = ColorStateList(
+            arrayOf(intArrayOf(android.R.attr.state_pressed), intArrayOf(android.R.attr.state_focused), intArrayOf()),
+            intArrayOf(Color.WHITE, Color.rgb(116, 218, 255), Color.rgb(193, 207, 219))
+        )
+        setOnClickListener {
+            if (!isFinishing && isAttachedToWindow && hasWindowFocus() && dialog == null) activate()
+        }
+    }
+
+    private fun menu(returningFromGateway: Boolean = false) {
+        showingGatewayForm = false
+        val form = form("Remote")
+        form.addView(label("Use your synced personal passkey at bluefin.mov to access media on your linked desktops through Bluefin Connect. Only the owner can use Remote. No Remote code or gateway is needed."))
+        val status = label("").apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val personal = action("Open Remote with passkey") {
+            status.visibility = View.GONE
+            session.openPersonal(::openPersonalRemote) {
+                val tv = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION
+                status.text = if (tv) "This TV couldn’t open a browser tab. Open $PERSONAL_REMOTE_URL on your phone or computer with the same passkey."
+                    else "Set a passkey-enabled browser that supports Custom Tabs as your default, or open $PERSONAL_REMOTE_URL in your trusted browser."
+                status.visibility = View.VISIBLE
+            }
+        }
+        form.addView(personal)
+        form.addView(status)
+        form.addView(label("Your browser handles sign-in. Use your own browser profile and sign out there when finished."))
+        val gateway = action("Use Moonlight Web gateway") { gatewayForm() }
+        if (Build.VERSION.SDK_INT >= 28) {
+            form.addView(gateway)
+        } else {
+            form.addView(label("The optional Moonlight Web gateway requires Android 9 or later for separate browser storage."))
+        }
+        form.addView(action("Done", ::leave))
+        setContentView(ScrollView(this).apply { addView(form); isFillViewport = true })
+        (if (returningFromGateway) gateway else personal).requestFocus()
+    }
+
+    private fun gatewayForm(issue: String? = null) {
+        showingGatewayForm = true
+        val form = form("Moonlight Web gateway")
         if (issue != null) form.addView(label(issue))
-        form.addView(label("For linked Bluefin devices, open bluefin.mov in a passkey-enabled browser and unlock the same personal passkey on both devices. Choose your device in Connect, then Remote. This separate gateway option uses your own computer. Respect service terms and capture restrictions."))
+        form.addView(label("Paste the complete Desktop stream link from your paired gateway. Respect service terms and capture restrictions."))
         val address = EditText(this).apply {
             hint = "https://desktop.example.org/stream.html?hostId=1&appId=2"
             setHintTextColor(Color.LTGRAY)
@@ -85,7 +137,7 @@ class RemoteActivity : ComponentActivity() {
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }
         form.addView(address)
-        form.addView(label("For Moonlight Web, paste the complete Desktop stream link. The gateway handles sign-in and input. Disconnecting leaves the remote computer signed in."))
+        form.addView(label("The gateway handles sign-in and input. Disconnecting leaves the remote computer signed in."))
         form.addView(Button(this).apply {
             text = "Review connection"
             setOnClickListener {
@@ -119,8 +171,9 @@ class RemoteActivity : ComponentActivity() {
                     }
             }
         })
-        form.addView(Button(this).apply { text = "Done"; setOnClickListener { if (isAttachedToWindow) leave() } })
+        form.addView(action("Back to Remote") { menu(returningFromGateway = true) })
         setContentView(ScrollView(this).apply { addView(form); isFillViewport = true })
+        address.requestFocus()
     }
 
     private inner class Viewer(private val review: RemoteSession.Review) : RemoteSession.Viewer {
@@ -138,7 +191,7 @@ class RemoteActivity : ComponentActivity() {
 
         private fun failed(rendererGone: Boolean = false) {
             if (!session.fail(review, rendererGone) || isFinishing) return
-            setup(if (rendererGone) "The desktop closed. Review the connection to try again."
+            gatewayForm(if (rendererGone) "The desktop closed. Review the connection to try again."
                 else "Could not open the desktop. Check the address, network and HTTPS certificate.")
         }
 
@@ -197,6 +250,7 @@ class RemoteActivity : ComponentActivity() {
             }
             web.setDownloadListener { _, _, _, _, _ -> }
             panel.addView(web, LinearLayout.LayoutParams(-1, 0, 1f))
+            showingGatewayForm = false
             setContentView(panel)
             web.keepScreenOn = true
             clearBeforeLoading(review)
