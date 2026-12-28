@@ -132,27 +132,19 @@ and installed application; the UI tests do not establish deployment.
 
 ## Sharing after pairing
 
-In Connect, choose an already linked device and share the selected library.
-**Share library automatically** is off by default and applies to the library
-you enable it for. A Wi-Fi connection or an unsigned discovery result never
-authorizes a grant. Existing sessions keep their own expiration and revocation
-rules. Disabling the preference stops new automatic grants.
+In Connect, choose one already linked device, select the library and
+confirm sharing. Pairing leaves all resource permissions unchanged. Each
+recipient needs a separate approval from the library owner. An introduction
+can help route traffic. A guest cannot re-share that library.
 
 For an unattended installation, select a non-administrator media account with
-remote access in `BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT`. The installation owner
-can send one JSON command to `BLUEFIN_LOCAL_CONNECT_SOCKET` and half-close
-the write side. Use `{"action":"autoShareLibrary","enabled":true}` to include
-existing pins and new links, or set `enabled` to false to stop. The status
-reply includes `autoShareLibrary`. For one saved link, use `grantLibrary`
-with its original `endpoint` byte array. The legacy `shareLibrary` command
-still creates an invitation for older integrations.
-
-With network sharing enabled, a direct peer may introduce a device it is
-paired with. Both endpoints must first verify the new contact over the mesh.
-An introduced peer can receive a grant but cannot introduce further peers.
-Removing the introducing link withdraws grants issued through it. Discovery
-may need the introducing peer to be reachable once. Once enrolled, recipients
-connect directly to the library and can reopen it without that peer.
+remote access in `BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT`. Limit that account's
+visible folders before sharing it. The installation owner sends a JSON command
+to `BLUEFIN_LOCAL_CONNECT_SOCKET` and half-closes the write side. Send
+`grantLibrary` with the original linked peer's `endpoint` byte array. The
+legacy `shareLibrary` alias now performs that same scoped operation. Neither
+command produces a device enrollment invitation. Automatic sharing is
+disabled. Reapprove each previously automatic recipient individually.
 
 ## Download storage and permissions
 
@@ -219,14 +211,14 @@ continues to enforce signed account permissions and filesystem limits.
 Only the operator can opt in to uncapped storage.
 
 The local OS owner can send the following JSON commands through the same
-private control socket as automatic sharing. These commands apply to
+private control socket as library sharing. These commands apply to
 library handoffs from that installation. Independent account logins keep
 their own permissions.
 
 | Command | Effect |
 | --- | --- |
-| `{"action":"status"}` | Check the global `directResources` setting. The default is off. |
-| `{"action":"directResources","enabled":true}` | Allow existing and future direct recipients to use the selected non-admin account's permitted operations. Automatic sharing must already be enabled for that account. |
+| `{"action":"status"}` | Check the linked peer list. New links have no resource permissions. |
+| `directResources` with `enabled` set to true and an `endpoint` | Enable resources only for that direct handoff under the selected account's policy. The server rejects a request without a recipient. |
 | `{"action":"directResources","enabled":false}` | Make linked grants read-only and clear individual overrides. |
 
 For an individual direct grant, include the original 32-byte `endpoint`
@@ -235,18 +227,12 @@ policy. Do not publish the status response, which can contain invitation
 data. The setting cannot grant shell access, arbitrary file writes or an
 unrestricted compute service.
 
-In an A–B–C chain, A and C may each offer B different rights. A library
-introduced through B allows browsing and direct playback of permitted
-files. It does not let the recipient issue requests, manage recordings,
-transcode media or extend those privileges again. Direct transport to
-the library leaves those restrictions in force.
-
-Removing the original link withdraws its dependent grants. When B removes
-C, A needs a fresh authenticated roster from B or a withdrawal to learn
-about the change. A missing report, an expired roster or a roster at the
-protocol limit is inconclusive. Approval through a linked account session
-records that parent on new grants. Revoking the parent also revokes those
-grants. Files already downloaded outside Bluefin cannot be recalled.
+A library owner can authorize several recipients independently. A linked
+guest cannot extend the grant to someone else. Changing the route preserves
+those restrictions. Removing the original link withdraws its dependent
+grants. An approval issued from a permitted account session records that
+parent. Children expire no later than that session, and revoking the parent
+blocks further access. Files already downloaded cannot be recalled.
 
 Passkey recovery restores an existing, sealed library session when available.
 Device names, relay addresses and referral paths do not prove common ownership.

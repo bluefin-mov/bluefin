@@ -730,7 +730,7 @@ function linkedSettings(dialog,destination,sections,explainDestination) {
       defaults.className='permission-defaults'
       defaults.open=openDefaults
       add(defaults,'summary','Sharing defaults')
-      add(defaults,'p','New direct links '+(a.default?'can':'cannot')+' use storage, requests, recording and conversion. Devices linked through others get read-only access.')
+      add(defaults,'p','New links have no resource permissions. Choose a device below to allow a service.')
       if (!a.devices.length) add(list,'p','No devices registered with this library.')
       const owned = a.devices.filter(d=>d.direct && d.owned && d.active)
       if (owned.length) {
@@ -858,10 +858,6 @@ function linkedSettings(dialog,destination,sections,explainDestination) {
           })
         }
       }
-      if (a.automatic || a.default) button(defaults,a.default?'Turn off for all direct links':'Allow direct links',async()=>{
-        if (window.confirm(a.default?'Turn off shared resources for all direct links and clear individual exceptions?':'Allow existing and future direct links to use resources unless individually disabled?'))
-          await refresh({op:'resources',enabled:!a.default})
-      })
     } else if (sections) {
       note.textContent = (view.writable ? 'Storage allowed. ' : 'Read only for storage. ')+
         'Only the library owner can manage device permissions.'
