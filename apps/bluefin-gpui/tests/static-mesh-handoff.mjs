@@ -253,6 +253,10 @@ async function unlock(page, existing = false) {
   await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
   if (await page.locator('#gate').count()) await page.locator('#unlock').click()
   await page.locator('canvas').first().waitFor({ state:'attached', timeout: 30000 })
+  await loadClient(page)
+}
+
+async function loadClient(page) {
   await page.waitForFunction(() => !!navigator.serviceWorker.controller)
   const assets = '/assets/' + readdirSync(join(site, 'assets'))[0]
   if (live) {
@@ -868,7 +872,40 @@ try {
     assert(await a.evaluate(async () => (await platform.recentMeshHome('0'.repeat(64))) === undefined))
     console.log('Protected Home metadata saved. Different account scope returned no rows.')
   }
-  if (automaticStorage) {
+  if (env.BLUEFIN_TEST_INVITE_RESTORE === '1') {
+    stage = 'Restore verified Home while a 24-hour invitation is open'
+    await a.touchscreen.tap(307,29)
+    await a.locator('#pair-expiry').selectOption('86400')
+    await a.locator('#pair-show').tap()
+    await a.locator('#pair-qr[src]').waitFor()
+    const original = await a.locator('#pair-link').inputValue()
+    assert(original.length > 0)
+    // Hold only this test's disposable library. A retry must preserve the
+    // profile, keep Home private and finish with the original invitation.
+    assert(server.kill('SIGSTOP'))
+    try {
+      await a.reload({waitUntil:'domcontentloaded'})
+      await a.locator('#unlock').tap()
+      await a.locator('#retry-library').waitFor({timeout:30000})
+      assert(await a.locator('#load-progress:indeterminate').isVisible())
+      assert.match(await a.locator('#unlock').innerText(),/Profile unlocked/)
+      assert(!(await a.locator('#gate').innerText()).includes('Bluefin Relay Fixture'))
+      await a.locator('#retry-library').tap()
+      assert(await a.locator('#retry-library').isDisabled())
+    } finally {
+      server.kill('SIGCONT')
+    }
+    await a.locator('#gate').waitFor({state:'detached',timeout:90000})
+    await loadClient(a)
+    await verifyMedia(a,'Restored library with invitation open')
+    await a.touchscreen.tap(307,29)
+    await a.locator('#pair-qr[src]').waitFor()
+    assert(original === await a.locator('#pair-link').inputValue(), 'Invitation changed on reload')
+    checkGrants(1)
+    assert.deepEqual(failures,[])
+    clearTimeout(timer)
+    console.log('Home reopened with the same library and the original invitation still open.')
+  } else if (automaticStorage) {
     await automaticStorageTest(a)
     assert.deepEqual(failures, [])
     clearTimeout(timer)

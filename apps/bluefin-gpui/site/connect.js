@@ -17,6 +17,7 @@ const sprite = {
 const icon = name => '<svg aria-hidden="true" viewBox="0 0 24 24">' + sprite[name] + '</svg>'
 const codeField = () => get('entry')
 let checking, checkTimer, pastedLocator, invitation
+let inspectingLinks = false
 // A copied device invitation is a private capability. Keep it out of the
 // visible field and forget it as soon as the user changes the displayed code.
 function clearEntry() {
@@ -254,14 +255,20 @@ function updateNetworkPanel(next) {
   const list = settingsPanel.querySelector('.network-list')
   const peers = next.devices || []
   const links = settingsPanel.querySelector('.network-links')
+  const linking = !!(next.pending || next.issuing)
+  settingsPanel.querySelector('.add-device').textContent = next.issuing ? 'Return to invitation' :
+    next.pending ? 'Check connection' : 'Link a device'
   links.hidden = !peers.length && !next.selectedLibrary && !next.error && !next.retrying
   links.querySelector('summary').textContent = peers.length ? browserLinks(peers.length) : 'Sharing on this browser'
   links.querySelector('p').textContent = next.error || next.message?.startsWith('Confirm request ') ? next.message : next.retrying ? 'Reconnecting to your library…' :
     [next.recent ? next.recent+' contacted recently' : peers.length ? 'No recent contact' : '',
       next.reachable ? next.reachable+' reachable through other devices' : ''].filter(Boolean).join(' · ')
-  links.querySelector('small').textContent = sharingNote(next)
-  if (JSON.stringify([peers,next.share]) !== JSON.stringify([state?.devices,state?.share]) || !list.childNodes.length) {
-    list.replaceChildren(...peers.map(device => deviceRow(device,next.share)))
+  links.querySelector('small').textContent = linking ?
+    'Finish linking before changing access. Existing links are shown below.' : sharingNote(next)
+  if (linking !== !!(state?.pending || state?.issuing) ||
+      JSON.stringify([peers,next.share]) !== JSON.stringify([state?.devices,state?.share]) || !list.childNodes.length) {
+    if (peers.length === 1 && !list.querySelector('article')) links.open = true
+    list.replaceChildren(...peers.map(device => deviceRow(device,next.share,linking)))
     if (!peers.length) list.textContent = 'No devices linked here yet.'
   }
 
@@ -279,6 +286,7 @@ export function installConnect(action, format) {
     <div id="pair-body">
     <div id="pair-status">
       <p role="status" id="pair-message"></p>
+      <button id="pair-inspect" aria-controls="pair-devices" aria-expanded="false" hidden></button>
       <p class="small" id="pair-network" hidden></p>
       <p class="small" id="pair-passkey" role="status" hidden></p>
       <button id="pair-find" hidden>Check for shared libraries</button>
@@ -401,6 +409,12 @@ export function installConnect(action, format) {
   on('close', () => { finishReview(false); send('close') })
   dialog.oncancel = event => { event.preventDefault(); review ? finishReview(false) : send('close') }
   on('done', () => send('close'))
+  on('inspect', () => {
+    if (!state?.issuing || !get('link').value) return
+    inspectingLinks = !inspectingLinks
+    renderConnect(state)
+    resetPanel()
+  })
   on('another', () => {
     linked = false
     visible('success',false)
@@ -639,6 +653,8 @@ export function showInvitation(locator, link, side, pixels, deadline, manual) {
 
 export function clearInvitation() {
   if (!dialog) return
+  inspectingLinks = false
+  visible('inspect',false)
   sequence++
   clearInterval(timer)
   if (url) URL.revokeObjectURL(url)
@@ -712,7 +728,7 @@ function receiveOnly() {
   return profile?.restricted || profile?.temporary
 }
 
-function deviceRow(device, share) {
+function deviceRow(device, share, statusOnly = false) {
   const row = document.createElement('article')
   row.className = 'peer'
   const actions = document.createElement('div')
@@ -801,15 +817,26 @@ function deviceRow(device, share) {
   row.append(element('p', 'You share · ' + (device.outgoing.join(', ') || 'No libraries')))
   row.append(element('p', 'Shared with you · ' + (device.incoming.join(', ') || 'No libraries')))
   if (device.files || device.groups) row.append(element('p', 'File shares · ' + device.files + '   Groups · ' + device.groups))
+  if (statusOnly) return row
   reset()
   row.append(actions)
   return row
 }
 
 export function updateConnect(raw) {
-  const next = JSON.parse(raw)
+  renderConnect(JSON.parse(raw))
+}
+
+function renderConnect(next) {
   const opening = !dialog.open
   const hasQR = !!get('link').value && next.issuing
+  // Checking saved links must not cancel an invitation or expose its private
+  // contents alongside the device list. The host keeps listening in both views.
+  const inspectable = hasQR && !!next.devices?.length
+  if (!inspectable) inspectingLinks = false
+  visible('inspect',inspectable)
+  get('inspect').setAttribute('aria-expanded', String(inspectingLinks))
+  text('inspect', inspectingLinks ? 'Show invitation' : 'View linked devices (' + (next.devices?.length || 0) + ')')
   const pending = next.pending || next.issuing
   const busy = next.lookup || next.busy || next.preparing
   const idle = !busy && !pending
@@ -827,7 +854,7 @@ export function updateConnect(raw) {
   lastPeers = next.peers
   // Preserve a user's scroll position during status and countdown updates.
   const changedStep = (success && get('success').hidden) ||
-    (hasQR && get('share').hidden) || (idle && next.received && get('ready').hidden) ||
+    (hasQR && !inspectingLinks && get('share').hidden) || (idle && next.received && get('ready').hidden) ||
     (idle && !next.received && !success && get('start').hidden) ||
     ((next.error || next.message?.startsWith('Confirm request ')) && next.message !== state?.message)
   const selected = next.selectedLibrary
@@ -844,7 +871,7 @@ export function updateConnect(raw) {
     canShare ? 'Choose Share below to give library access. Done leaves access unchanged.' :
     'Review your library access below.'
   text('linked-info', instructions)
-  visible('policy',!receiveOnly() && !next.received && !!selected)
+  visible('policy',idle && !receiveOnly() && !next.received && !!selected)
   text('audience',sharingNote(next))
   visible('network',idle && !next.received && !!next.peers)
   const route = next.libraryPath === 'peer' ? 'Library connected through a linked device' :
@@ -862,12 +889,13 @@ export function updateConnect(raw) {
   visible('install',success && document.documentElement.hasAttribute('data-installable'))
   visible('start', idle && !next.received && !success)
   visible('recovery',idle && !next.received && typeof globalThis.bluefinSaveProfile === 'function')
-  visible('devices', idle && !next.received && !!next.devices?.length)
-  if (JSON.stringify([state?.devices,state?.share]) !== JSON.stringify([next.devices,next.share])) {
+  visible('devices', inspectingLinks || (idle && !next.received && !!next.devices?.length))
+  if (!!state?.issuing !== !!next.issuing ||
+      JSON.stringify([state?.devices,state?.share]) !== JSON.stringify([next.devices,next.share])) {
     const title = document.createElement('h3')
     title.textContent = 'Linked devices'
     const devices = latest ? [latest, ...next.devices.filter(d => d !== latest)] : next.devices || []
-    const rows = devices.map(device => deviceRow(device,next.share))
+    const rows = devices.map(device => deviceRow(device,next.share,!!next.issuing))
     if (latest) rows[0].querySelector('strong').append(' · Just linked')
     get('devices').replaceChildren(title,...rows)
     if (next.share && !next.share.loading && state?.share?.loading) {
@@ -879,10 +907,10 @@ export function updateConnect(raw) {
   get('submit').disabled = !codeField().value.trim()
   visible('ready', idle && next.received)
   if (next.received) text('review','Invitation ready. Connect only if you trust the sender.')
-  visible('share',hasQR)
+  visible('share',hasQR && !inspectingLinks)
   visible('short',!!get('code').value && !next.inactive)
   visible('send-code',typeof navigator.share === 'function' && !!get('code').value && !next.inactive)
-  visible('stop',hasQR || next.preparing)
+  visible('stop',!inspectingLinks && (hasQR || next.preparing))
   visible('cancel',next.lookup)
   visible('clear',next.expired || next.canCancel || next.resolving)
   get('clear').disabled = !!busy
@@ -907,7 +935,11 @@ export function updateConnect(raw) {
     !next.received && (saved || !next.message)
   const fallback = next.inactive ? 'Short code unavailable. Use the QR or link.' :
     next.retrying ? 'Reconnecting to your library…' : ''
-  const message = saved && !next.error ? (fallback || 'Library access saved') : next.message || fallback
+  const invitationStatus = inspectingLinks ? 'Your invitation is still open. Finish linking before changing access.' :
+    next.inactive ? 'Short code unavailable. Use the QR or link.' :
+    'Invitation open. Choose what to share after the device links.'
+  const message = hasQR && !next.error && !next.message?.startsWith('Confirm request ') ? invitationStatus :
+    saved && !next.error ? (fallback || 'Library access saved') : next.message || fallback
   text('message',success && !message ? 'Device linked.' : showRoute ? route : message)
   get('message').classList.toggle('problem', !!next.error)
   get('message').classList.toggle('connected', !!showRoute)

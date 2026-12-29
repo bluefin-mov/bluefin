@@ -108,6 +108,11 @@ changes the browser’s reported free space and checks the server’s encrypted
 files. Only a friend whose device reports insufficient space should write a
 copy to the server in automatic mode. A guest must leave that copy unchanged.
 
+Use `BLUEFIN_TEST_INVITE_RESTORE=1` with the same fixture on Linux to reopen an
+authenticated library while a 24-hour invitation is outstanding. The test
+pauses its disposable server during reload and checks the progress meter,
+retry action, media access, original invitation and unchanged grant count.
+
 A QR photo is read locally. The camera action uses the system photo
 picker. The site never opens a camera stream. Browsers with Web Bluetooth
 can read a six-character public locator from a nearby Apple mobile
@@ -428,8 +433,11 @@ content digest. Every cache read is checked. No profiles, credentials or
 media enter these caches. Storage is optional.
 
 For a returning library, the passkey screen stays up until the first
-verified Home rows arrive or the library returns an empty result. Browse
-now opens the public catalog during a slow reconnect. The regular Home
+verified Home rows arrive or the library returns an empty result. An open
+device invitation can continue while Bluefin verifies a saved library.
+The meter shows connection activity until a section count is available.
+After six seconds, **Retry library connection** wakes a delayed restore.
+**Browse public catalog** leaves the reconnect running in the background. The regular Home
 renders the encrypted local snapshot after the library confirms access.
 Remembered profiles can reuse up to 96 encrypted images of at most 160 KiB
 each for one hour. Each image is bound to the account, connection, media ID

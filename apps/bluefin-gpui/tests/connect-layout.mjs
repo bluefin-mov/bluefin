@@ -94,6 +94,31 @@ try {
     update(existing)
   })
   const devices = page.locator('#pair-devices')
+  // The owner already has a library. That says nothing about the recipient.
+  const actionCount = await page.evaluate(() => {
+    ui.showInvitation('ABC123',sample,1,new Uint8Array(3),Date.now()+86400000,'')
+    window.inviting = {...existing,issuing:true,message:'Library access saved. Sharing with other devices in the background.'}
+    update(inviting)
+    return actions.length
+  })
+  const inspect = page.locator('#pair-inspect')
+  assert.match(await page.locator('#pair-message').innerText(),/^Invitation open/)
+  assert.equal(await inspect.innerText(),'View linked devices (1)')
+  await inspect.tap()
+  assert(await page.locator('#pair-share').isHidden())
+  assert(await page.locator('#pair-stop').isHidden())
+  assert.match(await devices.innerText(),/You share · No libraries/)
+  assert.equal(await devices.locator('button').count(),0)
+  await page.evaluate(()=>update({...inviting,recent:1}))
+  assert.equal(await inspect.getAttribute('aria-expanded'),'true')
+  await inspect.tap()
+  assert(await page.locator('#pair-share').isVisible())
+  assert.equal(await page.locator('#pair-code').inputValue(),'ABC-123')
+  assert.equal(await page.evaluate(()=>actions.length),actionCount)
+  await inspect.tap()
+  await page.evaluate(()=>{ui.clearInvitation();update(existing)})
+  assert(await inspect.isHidden())
+  console.log('Saved links are visible without cancelling or exposing the open invitation.')
   await devices.getByRole('button',{name:'Share Original library'}).tap()
   assert.deepEqual(await page.evaluate(()=>actions.at(-1)),['choose','one'])
   await page.evaluate(() => {

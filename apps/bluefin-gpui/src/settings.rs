@@ -311,6 +311,13 @@ pub struct Settings {
     draft: Value,
     note: String,
 }
+// A saved selection can be revalidated while another invitation is open.
+// This selects work only. The library still authenticates and returns Users/Me.
+#[cfg(any(all(target_family = "wasm", feature = "static-site"), test))]
+fn can_verify_linked_library(restore_saved: bool, issuing: bool, pending: bool, awaiting_receipt: bool) -> bool {
+    restore_saved || (!issuing && (!pending || awaiting_receipt))
+}
+
 fn open_linked_library(id: String) -> Job<Change> {
     instance::run(async move {
         #[cfg(target_arch = "wasm32")]
@@ -1284,6 +1291,7 @@ impl Bluefin {
         });
         let events = [
             "bluefin-library-linked",
+            "bluefin-retry-library",
             "online",
             "pageshow",
             "visibilitychange",
@@ -1301,7 +1309,12 @@ impl Bluefin {
                             && view.settings.job.is_none()
                             && (view.settings.auto_connect || host::restore_connect())
                         {
-                            view.settings.restore_waiting = false;
+                            // Waking a scheduled retry must preserve the same
+                            // saved-library restore as the timer it supersedes.
+                            if view.settings.restore_waiting {
+                                view.settings.restore_saved = true;
+                                view.settings.restore_waiting = false;
+                            }
                             view.settings.restore_epoch =
                                 view.settings.restore_epoch.wrapping_add(1);
                             view.settings.auto_connect = true;
@@ -1491,13 +1504,9 @@ impl Bluefin {
                     job.notify_on_completion(cx);
                     self.settings.restoring = Some(job);
                 } else if self.library.session.is_none()
-                    // Final device delivery is independent of this library's
-                    // signed grant. Its owner still verifies the media session.
-                    // A pending invitation must not strand a previously
-                    // approved account behind the startup screen. Only
-                    // restore an existing journalled library in background.
-                    && ((!visible && self.settings.restore_saved)
-                        || (!v.issuing && (!v.pending || v.awaiting_receipt)))
+                    && can_verify_linked_library(
+                        self.settings.restore_saved, v.issuing, v.pending, v.awaiting_receipt,
+                    )
                     && let Some(id) = v.preferred_library()
                 {
                     let id = id.to_owned();
@@ -2804,6 +2813,23 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_library_verification_is_independent_of_another_invitation() {
+        for issuing in [false, true] {
+            for pending in [false, true] {
+                for receipt in [false, true] {
+                    assert!(can_verify_linked_library(true, issuing, pending, receipt));
+                    let ordinary = can_verify_linked_library(false, issuing, pending, receipt);
+                    if issuing || (pending && !receipt) {
+                        assert!(!ordinary);
+                    } else {
+                        assert!(ordinary);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn remote_is_independent_of_sources_and_returns_to_its_entry_point() {
         let mut settings = Settings::default();
