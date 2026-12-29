@@ -66,6 +66,7 @@ def workflow(out):
     py = [sys.executable, "-I", "-B"]
     steps = [
         step("format", FORMAT + ["--check", POLICY]),
+        step("browser-grants", ["node", "apps/bluefin-apple/native-remote/qa/browser.mjs"]),
         step("compiler", ["rustc", "--version"]),
         step("ownership", py + ["-m", "unittest", "discover", "-s", "gates/tests",
                                 "-p", "test_remote_ownership.py", "-v"]),

@@ -5,7 +5,8 @@
 #include <stddef.h>
 typedef struct BFCall BFCall;
 typedef struct BFEncoder BFEncoder;
-/* All callback data is borrowed for that invocation. Retain the call and
+/* Callbacks run serially on a scoped worker thread and borrow data only
+   for that invocation. Retain the call and
    callback context through the blocking run. Stop may be called concurrently.
    Free once, after network and capture queues are both done. */
 BFCall *bf_native_call(void);
@@ -27,6 +28,13 @@ bool bf_native_input(const BFCall *,const uint8_t *,size_t);
 bool bf_native_run_services(const BFCall *,const uint8_t *,const uint8_t *,
                    const uint8_t *,size_t,const uint8_t *,size_t,uint32_t,
                    void *,BFRoute,BFReady,BFRender,uint8_t,BFService);
+/* A single-use interactive approval is installed on the same call.
+   Browser mode takes a pinned public key instead of a symmetric proof root. */
+bool bf_native_browser_request(const BFCall *,uint8_t output[230]);
+bool bf_native_browser_answer(const BFCall *,const uint8_t answer[160]);
+bool bf_native_run_authorized(const BFCall *,const uint8_t *,const uint8_t *,
+                   const uint8_t *,size_t,const uint8_t *,size_t,uint32_t,
+                   void *,BFRoute,BFReady,BFRender,uint8_t,BFService,bool);
 #if __APPLE__
 #include <TargetConditionals.h>
 #if TARGET_OS_OSX || TARGET_OS_MACCATALYST

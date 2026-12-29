@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>Bluefin Remote</title>
+<link rel="stylesheet" href="style.css">
+<main>
+  <strong>Bluefin Remote</strong>
+  <h1>Personal approval</h1>
+  <p id="summary">Checking this request…</p>
+  <dl hidden>
+    <dt>Viewer</dt><dd id="viewer"></dd>
+    <dt>Computer sharing its screen</dt><dd id="host"></dd>
+    <dt>Access for this connection</dt><dd id="rights"></dd>
+  </dl>
+  <button hidden>Verify with passkey</button>
+  <p role="status"></p>
+  <output></output>
+</main>
+<script type="module" src="page.mjs"></script>
+</html>

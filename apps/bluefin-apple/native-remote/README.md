@@ -4,8 +4,10 @@ This opt-in build adds Mac Catalyst hosting and iPhone, iPad and Mac
 viewing. The Mac shares a system picker selection. The apps use Bluefin
 Connect for authenticated video, control and audio. Each service requires
 both peers to agree. Browser and gateway clients keep their own negotiation.
-The native path has no dependency on a browser, extension, separate media
-socket or third-party desktop account.
+The provisioned native path needs no browser, extension, separate media
+socket or third-party desktop account. An experimental
+[personal build](BrowserApproval.md) uses a system browser for fresh
+passkey approval on each end. Both profiles transport media via Connect.
 
 ## Build and identity
 

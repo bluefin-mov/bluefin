@@ -95,6 +95,8 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         BluefinPasskeyRelyingPartyID: "$(BLUEFIN_REMOTE_DOMAIN)"
+        BluefinRemoteBrowserDomain: "$(BLUEFIN_REMOTE_BROWSER_DOMAIN)"
+        BluefinRemoteOwnerKey: "$(BLUEFIN_REMOTE_OWNER_KEY)"
         BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.
@@ -303,6 +305,8 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         BluefinPasskeyRelyingPartyID: "$(BLUEFIN_REMOTE_DOMAIN)"
+        BluefinRemoteBrowserDomain: "$(BLUEFIN_REMOTE_BROWSER_DOMAIN)"
+        BluefinRemoteOwnerKey: "$(BLUEFIN_REMOTE_OWNER_KEY)"
         BluefinConnectDirectory: "$(BLUEFIN_CONNECT_DIRECTORY_JSON)"
         BluefinPublicCatalogOrigin: "$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)"
         NSAppleMusicUsageDescription: Connect Apple Music to show your library and play the music you choose in Bluefin.

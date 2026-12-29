@@ -88,16 +88,141 @@ enum NativeRemotePasskey {
     }
 }
 
+#if BLUEFIN_BROWSER_REMOTE && os(iOS)
+import UIKit
+
+// Only the OS authentication session handles this private return scheme.
+// It is deliberately absent from the app's URL handlers and deep links.
+@MainActor
+private final class BrowserApproval: NSObject, ASWebAuthenticationPresentationContextProviding {
+    let anchor: UIWindow
+    var session: ASWebAuthenticationSession?
+    init(_ anchor: UIWindow) { self.anchor = anchor }
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor { anchor }
+
+    static func configuration() -> (String, Data)? {
+        guard let domain = Bundle.main.object(forInfoDictionaryKey:"BluefinRemoteBrowserDomain") as? String,
+              let pin = Bundle.main.object(forInfoDictionaryKey:"BluefinRemoteOwnerKey") as? String,
+              domain.utf8.count <= 253, domain.contains("."),
+              domain.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({
+                  (1...63).contains($0.utf8.count) && $0.first != "-" && $0.last != "-" &&
+                  $0.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+              }), pin.utf8.count == 64,
+              pin.utf8.allSatisfy({(97...102).contains($0) || (48...57).contains($0)}) else {return nil}
+        let chars = Array(pin.utf8)
+        var bytes = Data()
+        for i in stride(from: 0, to: 64, by: 2) {
+            guard let n = UInt8(String(decoding: chars[i...i+1], as: UTF8.self), radix: 16) else {return nil}
+            bytes.append(n)
+        }
+        return bytes.contains(where: {$0 != 0}) ? (domain, bytes) : nil
+    }
+
+    static func encode(_ data: Data) -> String {
+        data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    static func response(_ url: URL?) -> Data? {
+        let prefix = "mov.bluefin.remote:/approve#"
+        guard let value = url?.absoluteString, value.hasPrefix(prefix),
+              value.utf8.count == prefix.count + 214 else {return nil}
+        let token = String(value.dropFirst(prefix.count))
+        let base = token.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        guard let result = Data(base64Encoded: base + "=="), result.count == 160,
+              encode(result) == token else {return nil}
+        return result
+    }
+
+    static func approve(_ video: NativeRemoteVideo, domain: String) async {
+        var request = Data(count:230)
+        while !Task.isCancelled {
+            if request.withUnsafeMutableBytes({ bf_native_browser_request(video.handle,
+                $0.bindMemory(to: UInt8.self).baseAddress) }) { break }
+            do { try await Task.sleep(for:.milliseconds(80)) } catch { return }
+        }
+        guard !Task.isCancelled else {return}
+        // An ambiguous presentation window is never selected by enumeration order.
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }.compactMap { $0.keyWindow }
+        guard windows.count == 1, let window = windows.first,
+              let url = URL(string:"https://\(domain)/remote-approval/#" + encode(request)) else {
+            video.stop()
+            return
+        }
+        let provider = BrowserApproval(window)
+        let browser = ASWebAuthenticationSession(url:url, callbackURLScheme:"mov.bluefin.remote") { [weak provider] reply, error in
+            Task { @MainActor in
+                guard let provider, provider.session != nil else {return}
+                provider.session = nil
+                guard error == nil, var bytes = response(reply) else {video.stop(); return}
+                defer {bytes.resetBytes(in:0..<bytes.count)}
+                if !bytes.withUnsafeBytes({bf_native_browser_answer(video.handle,
+                    $0.bindMemory(to: UInt8.self).baseAddress)}) {video.stop()}
+            }
+        }
+        browser.presentationContextProvider = provider
+        browser.prefersEphemeralWebBrowserSession = true
+        provider.session = browser
+        guard browser.start() else { provider.session = nil; video.stop(); return }
+        while provider.session != nil && !Task.isCancelled {
+            do { try await Task.sleep(for:.milliseconds(100)) } catch { break }
+        }
+        if provider.session != nil {
+            provider.session = nil
+            browser.cancel()
+        }
+    }
+}
+#endif
+
+private enum RemoteAuthorization: Sendable {
+    case native(SymmetricKey)
+    #if BLUEFIN_BROWSER_REMOTE && os(iOS)
+    case browser(String, Data)
+    #endif
+
+    @available(macOS 15, iOS 18, *)
+    @MainActor static func authorize(_ controller: AuthorizationController, link: NativeRemoteLink,
+                                     saved: Bool, hosting: Bool) async throws -> Self {
+        #if BLUEFIN_BROWSER_REMOTE && os(iOS)
+        guard !saved, let (domain, pin) = BrowserApproval.configuration() else {throw CocoaError(.featureUnsupported)}
+        return .browser(domain, pin)
+        #else
+        let root = try await NativeRemotePasskey.unlock(controller)
+        return .native(try saved ? NativeRemotePasskey.saved(root, link: link, hosting: hosting) : root)
+        #endif
+    }
+}
+
 extension NativeRemoteVideo {
     // Leave the shared Connect executor free to carry other services.
-    func connect(_ link: NativeRemoteLink, key: SymmetricKey, fps: UInt32) async -> Bool {
-        await withTaskCancellationHandler {
+    @MainActor fileprivate func connect(_ link: NativeRemoteLink, key: RemoteAuthorization, fps: UInt32) async -> Bool {
+        var approval: Task<Void, Never>?
+        #if BLUEFIN_BROWSER_REMOTE && os(iOS)
+        if case let .browser(domain, _) = key {
+            approval = Task { await BrowserApproval.approve(self, domain: domain) }
+        }
+        #endif
+        defer {approval?.cancel()}
+        return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInteractive).async { [self] in
-                    var proof = key.withUnsafeBytes { Data($0) }
+                    var proof: Data
+                    let browser: Bool
+                    switch key {
+                    case let .native(secret):
+                        proof = secret.withUnsafeBytes {Data($0)}
+                        browser = false
+                    #if BLUEFIN_BROWSER_REMOTE && os(iOS)
+                    case let .browser(_, pin):
+                        proof = pin
+                        browser = true
+                    #endif
+                    }
                     defer { proof.resetBytes(in: 0..<proof.count) }
                     continuation.resume(returning: run(seed: link.seed, proofKey: proof, route: link.route,
-                                                        approvedRelays: link.relays, fps: fps))
+                                                        approvedRelays: link.relays, fps: fps, browser: browser))
                 }
             }
         } onCancel: { self.stop() }
@@ -194,14 +319,16 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
         guard !used, !retired, let link = current() else { throw CocoaError(.userCancelled) }
         used = true
         defer { stop(); video = nil; selected = nil; source = nil }
-        let key: SymmetricKey
+        let key: RemoteAuthorization
+        #if BLUEFIN_BROWSER_REMOTE && os(iOS)
+        guard restored == nil, save == nil else {throw CocoaError(.featureUnsupported)}
+        #endif
         if let restored {
             guard controller == nil, save == nil else {throw CocoaError(.userCancelled)}
-            key = restored.1
+            key = .native(restored.1)
         } else {
             guard let controller else {throw CocoaError(.userCancelled)}
-            let root = try await NativeRemotePasskey.unlock(controller)
-            key = try save == nil ? root : NativeRemotePasskey.saved(root, link: link, hosting: true)
+            key = try await .authorize(controller, link: link, saved: save != nil, hosting: true)
         }
         try Task.checkCancellation()
         guard current() == link, !retired else { throw CancellationError() }
@@ -293,7 +420,8 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
                                     return
                                 }
                                 if let save, let pin, self.savedRights == nil {
-                                    try save(pin, key, granted)
+                                    guard case let .native(scoped) = key else { self.stop();return }
+                                    try save(pin, scoped, granted)
                                     self.savedRights = granted
                                 }
                                 self.streaming = true
@@ -454,14 +582,13 @@ private final class NativeRemotePlayer: ObservableObject {
         audio.stop()
     }
 
-    func play(peer: BluefinDevicePeer, links: BluefinDeviceLinks, controller: AuthorizationController, sound: Bool, saved: Bool) async {
+    func play(peer: BluefinDevicePeer, links: BluefinDeviceLinks, controller: AuthorizationController, sound: Bool, saved: Bool, requestInput: Bool) async {
         guard !retired, let original = links.remoteLink(for: peer) else {
             state = .ended("This device is unavailable in Connect.")
             return
         }
         do {
-            let root = try await NativeRemotePasskey.unlock(controller)
-            let key = try saved ? NativeRemotePasskey.saved(root, link: original, hosting: false) : root
+            let key = try await RemoteAuthorization.authorize(controller, link: original, saved: saved, hosting: false)
             var retries: UInt8 = 0
             while !retired && !Task.isCancelled {
                 guard original == links.remoteLink(for: peer), !links.hasRemoteCall else {
@@ -470,7 +597,7 @@ private final class NativeRemotePlayer: ObservableObject {
                 }
                 let token = UUID()
                 generation = token
-                var requested: NativeRemoteRights = [.control]
+                var requested: NativeRemoteRights = requestInput ? [.control] : []
                 if sound {
                     do {try audio.start(); requested.insert(.sound)}
                     catch {state = .ended("Sound output is unavailable. Try connecting with sound off.");return}
@@ -731,6 +858,7 @@ struct NativeRemoteDevices: View {
     @ObservedObject private var links = BluefinDeviceLinks.shared
     @State private var selection: BluefinDevicePeer?
     @State private var listen = false
+    @State private var requestInput = false
     @State private var savedViewer = false
     #if targetEnvironment(macCatalyst)
     @Environment(\.authorizationController) private var controller
@@ -788,7 +916,13 @@ struct NativeRemoteDevices: View {
                 Text("View a shared screen using your personal passkey. Library access alone can’t start a session.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Toggle("Play shared sound", isOn: $listen)
+                Toggle("Request keyboard and pointer control", isOn: $requestInput)
+                #if BLUEFIN_BROWSER_REMOTE
+                Text("Choose the same sound and control settings on both devices. Approve this connection in your system browser on each device.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                #else
                 Toggle("Connect to a saved Mac share", isOn: $savedViewer)
+                #endif
                 #if targetEnvironment(macCatalyst)
                 if host == nil && !savedShare.occupied {
                     GroupBox("When sharing this Mac") {
@@ -798,6 +932,7 @@ struct NativeRemoteDevices: View {
                                 Text("Other apps may be audible even when you share just one window. Your microphone stays off.")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
+                            #if !BLUEFIN_BROWSER_REMOTE
                             Toggle("Restore sharing when Bluefin opens", isOn: $saveAfterLogin)
                             if saveAfterLogin {
                                 Text("After you sign in to this Mac and open Bluefin, this entire display can be shared again with the same device. Choose a full display and turn on ‘Connect to a saved Mac share’ on the viewer. Use Stop and remove to revoke access.")
@@ -809,6 +944,7 @@ struct NativeRemoteDevices: View {
                                 Text("Keep this share open between connections. Stop sharing or leave Remote to end access.")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
+                            #endif
                             Toggle("Allow keyboard and pointer control", isOn: $allowInput)
                             if allowInput {
                                 Text("Choose a full display. The viewer can control this Mac, including the focused app. Stop sharing to revoke access.")
@@ -834,7 +970,7 @@ struct NativeRemoteDevices: View {
             if let host { Button("Stop sharing", role: .destructive) {host.stop()} }
             #endif
         }
-        .fullScreenCover(item: $selection) { NativeRemoteViewer(peer: $0, links: links, sound: listen, saved: savedViewer) }
+        .fullScreenCover(item: $selection) { NativeRemoteViewer(peer: $0, links: links, sound: listen, saved: savedViewer, requestInput: requestInput) }
         #if targetEnvironment(macCatalyst)
         .onDisappear {host?.stop()}
         .onChange(of: phase) { _, value in if value == .background {host?.stop()} }
@@ -897,9 +1033,10 @@ private struct NativeRemoteViewer: View {
     let links: BluefinDeviceLinks
     let sound: Bool
     let saved: Bool
+    let requestInput: Bool
     @State private var attempt = UUID()
     var body: some View {
-        NativeRemoteAttempt(peer: peer, links: links, sound: sound, saved: saved) { attempt = UUID() }
+        NativeRemoteAttempt(peer: peer, links: links, sound: sound, saved: saved, requestInput: requestInput) { attempt = UUID() }
             .id(attempt)
     }
 }
@@ -910,6 +1047,7 @@ private struct NativeRemoteAttempt: View {
     let links: BluefinDeviceLinks
     let sound: Bool
     let saved: Bool
+    let requestInput: Bool
     let reconnect: () -> Void
     @State private var control = false
     @Environment(\.authorizationController) private var controller
@@ -949,7 +1087,7 @@ private struct NativeRemoteAttempt: View {
                 Button("Disconnect", role: .destructive) { player.stop(); dismiss() }
             }.padding().background(.ultraThinMaterial, in: Capsule()).padding()
         }
-        .task { await player.play(peer: peer, links: links, controller: controller, sound: sound, saved: saved) }
+        .task { await player.play(peer: peer, links: links, controller: controller, sound: sound, saved: saved, requestInput: requestInput) }
         .onChange(of: player.state) { _, state in
             if state != .viewing { control = false }
         }

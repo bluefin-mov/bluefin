@@ -93,7 +93,8 @@ pub unsafe extern "C" fn bf_native_free(call: *mut Arc<Call>) {
 /// Only the caller owns the session. It borrows the call and callback context
 /// for this blocking operation. The two 32-byte inputs, route and approved
 /// relay list must remain readable. All callback data is valid only during
-/// that callback. Swift must never unwind through this ABI.
+/// that callback. Context and callbacks must support serial use on the
+/// session worker. Swift must never unwind through this ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_native_run_services(
     call: *const Arc<Call>,
@@ -110,6 +111,69 @@ pub unsafe extern "C" fn bf_native_run_services(
     decode: Option<Decode>,
     flags: u8,
     service: Option<extern "C" fn(*mut c_void, i64, *const u8, usize) -> bool>,
+) -> bool {
+    unsafe {
+        bf_native_run_authorized(
+            call, seed, key, route, len, relays, n, fps, ctx, bound, ready, decode, flags, service,
+            false,
+        )
+    }
+}
+
+/// # Safety
+/// The handle must remain live. The caller owns 230 writable bytes at output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_request(
+    call: *const Arc<Call>,
+    output: *mut [u8; browser::REQUEST],
+) -> bool {
+    if output.is_null() {
+        return false;
+    }
+    let Some(request) = unsafe { call.as_ref() }.and_then(|c| c.browser_request()) else {
+        return false;
+    };
+    unsafe { output.write(request) };
+    true
+}
+
+/// # Safety
+/// The handle must remain live. The answer must point to 160 readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_browser_answer(
+    call: *const Arc<Call>,
+    answer: *const [u8; browser::ANSWER],
+) -> bool {
+    let (Some(call), Some(answer)) = (unsafe { call.as_ref() }, unsafe { answer.as_ref() }) else {
+        return false;
+    };
+    call.browser_answer(answer)
+}
+
+/// # Safety
+/// In browser mode key is the pinned public key.
+/// Only the caller owns the session. It borrows the call and callback context
+/// for this blocking operation. The two 32-byte inputs, route and approved
+/// relay list must remain readable. All callback data is valid only during
+/// that callback. Context and callbacks must support serial use on the
+/// session worker. Swift must never unwind through this ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_run_authorized(
+    call: *const Arc<Call>,
+    seed: *const [u8; 32],
+    key: *const [u8; 32],
+    route: *const u8,
+    len: usize,
+    relays: *const u8,
+    n: usize,
+    fps: u32,
+    ctx: *mut c_void,
+    bound: Option<Bound>,
+    ready: Option<Feedback>,
+    decode: Option<Decode>,
+    flags: u8,
+    service: Option<extern "C" fn(*mut c_void, i64, *const u8, usize) -> bool>,
+    browser: bool,
 ) -> bool {
     catch_unwind(|| {
         if call.is_null()
@@ -133,88 +197,116 @@ pub unsafe extern "C" fn bf_native_run_services(
                 slice::from_raw_parts(relays, n),
             )
         };
-        let Ok(peer) = serde_json::from_slice::<PeerRoute>(bytes) else {
-            return false;
-        };
-        if peer.validate().is_err() {
-            return false;
-        }
-        let Ok(urls) = serde_json::from_slice::<Vec<String>>(approved) else {
-            return false;
-        };
-        let Ok(owner) =
-            DeviceIdentity::from_seed(*seed).and_then(|d| Owner::new(d, Zeroizing::new(*key)))
-        else {
-            return false;
-        };
-        #[cfg(feature = "apple-core")]
-        let Ok(runtime) = mesh_connect::account::compat::runtime() else {
-            return false;
-        };
-        #[cfg(not(feature = "apple-core"))]
-        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-        else {
-            return false;
-        };
-        let Some(rights) = Permissions::new(flags) else {
-            return false;
-        };
-        if ((fps == 0 && rights.audio()) || (fps != 0 && rights.input())) && service.is_none() {
-            return false;
-        }
-        let services = Services::new(rights, |pts, bytes: &[u8]| {
-            service.is_some_and(|f| f(ctx, pts, bytes.as_ptr(), bytes.len()))
-        });
-        let connected = |p: Path| {
-            if let Some(f) = ready {
-                f(ctx, p.relayed.map_or(-1, i32::from), p.handshake_us)
+        // A dispatch worker on Apple may have just 512 KiB. Polling the
+        // Connect handshake there can exhaust its stack before authentication.
+        // Join before returning any borrowed context to the caller.
+        struct Context(*mut c_void);
+        // SAFETY: The blocking ABI grants this worker exclusive use of the
+        // opaque context for callbacks. Nothing escapes the thread scope.
+        unsafe impl Send for Context {}
+        impl Context {
+            fn into_inner(self) -> *mut c_void {
+                self.0
             }
-        };
-        if let Some(render) = decode {
-            runtime
-                .block_on(c.view_with(
-                    &owner,
-                    peer,
-                    urls,
-                    connected,
-                    |s, _| {
-                        let (a, b) = s.parameters.unwrap_or_default();
-                        render(
-                            ctx,
-                            s.pts_us,
-                            a.as_ptr(),
-                            a.len(),
-                            b.as_ptr(),
-                            b.len(),
-                            s.data.as_ptr(),
-                            s.data.len(),
-                        )
-                    },
-                    services,
-                ))
-                .is_ok()
-        } else {
-            runtime
-                .block_on(c.host_with(
-                    &owner,
-                    peer.peer,
-                    urls,
-                    fps,
-                    |r| {
-                        if let Some(f) = bound
-                            && let Ok(data) = serde_json::to_vec(&r)
-                        {
-                            f(ctx, data.as_ptr(), data.len())
-                        }
-                    },
-                    connected,
-                    services,
-                ))
-                .is_ok()
         }
+        let context = Context(ctx);
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("bluefin-remote".into())
+                .stack_size(4 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let ctx = context.into_inner();
+                    let Ok(peer) = serde_json::from_slice::<PeerRoute>(bytes) else {
+                        return false;
+                    };
+                    if peer.validate().is_err() {
+                        return false;
+                    }
+                    let Ok(urls) = serde_json::from_slice::<Vec<String>>(approved) else {
+                        return false;
+                    };
+                    let Ok(owner) = DeviceIdentity::from_seed(*seed).and_then(|d| {
+                        if browser {
+                            Owner::browser(d, *key)
+                        } else {
+                            Owner::new(d, Zeroizing::new(*key))
+                        }
+                    }) else {
+                        return false;
+                    };
+                    #[cfg(feature = "apple-core")]
+                    let Ok(runtime) = mesh_connect::account::compat::runtime() else {
+                        return false;
+                    };
+                    #[cfg(not(feature = "apple-core"))]
+                    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .enable_all()
+                        .build()
+                    else {
+                        return false;
+                    };
+                    let Some(rights) = Permissions::new(flags) else {
+                        return false;
+                    };
+                    if ((fps == 0 && rights.audio()) || (fps != 0 && rights.input()))
+                        && service.is_none()
+                    {
+                        return false;
+                    }
+                    let services = Services::new(rights, |pts, bytes: &[u8]| {
+                        service.is_some_and(|f| f(ctx, pts, bytes.as_ptr(), bytes.len()))
+                    });
+                    let connected = |p: Path| {
+                        if let Some(f) = ready {
+                            f(ctx, p.relayed.map_or(-1, i32::from), p.handshake_us)
+                        }
+                    };
+                    if let Some(render) = decode {
+                        runtime
+                            .block_on(c.view_with(
+                                &owner,
+                                peer,
+                                urls,
+                                connected,
+                                |s, _| {
+                                    let (a, b) = s.parameters.unwrap_or_default();
+                                    render(
+                                        ctx,
+                                        s.pts_us,
+                                        a.as_ptr(),
+                                        a.len(),
+                                        b.as_ptr(),
+                                        b.len(),
+                                        s.data.as_ptr(),
+                                        s.data.len(),
+                                    )
+                                },
+                                services,
+                            ))
+                            .is_ok()
+                    } else {
+                        runtime
+                            .block_on(c.host_with(
+                                &owner,
+                                peer.peer,
+                                urls,
+                                fps,
+                                |r| {
+                                    if let Some(f) = bound
+                                        && let Ok(data) = serde_json::to_vec(&r)
+                                    {
+                                        f(ctx, data.as_ptr(), data.len())
+                                    }
+                                },
+                                connected,
+                                services,
+                            ))
+                            .is_ok()
+                    }
+                })
+                .is_ok_and(|worker| worker.join().unwrap_or(false))
+        })
     })
     .unwrap_or(false)
 }

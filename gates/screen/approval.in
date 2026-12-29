@@ -1,0 +1,29 @@
+mod approval {
+    // PRODUCTION_APPROVAL
+
+    #[kani::proof]
+    fn single_browser_grant() {
+        let mut state = Approval::default();
+        let start: u64 = kani::any();
+        let finish: u64 = kani::any();
+        let ask: bool = kani::any();
+        let active: bool = kani::any();
+        let live: bool = kani::any();
+        let verified: bool = kani::any();
+        let delivered = ask && state.present(start, active);
+        assert!(delivered == (ask && start < 65_000 && active), "only present a live request");
+        if ask {
+            assert!(!state.present(0, true), "present at most once even after cancellation");
+        }
+        let granted = state.finish(finish, live, verified);
+        assert!(granted == (delivered && live && verified && finish < 65_000),
+                "only live verified answers to a presented fresh request");
+        assert!(!state.present(0, true) && !state.finish(0, true, true),
+                "any first answer consumes the attempt");
+        kani::cover!(granted && finish == 64_999);
+        kani::cover!(delivered && live && verified && !granted && finish == 65_000);
+        kani::cover!(delivered && !live && verified && !granted);
+        kani::cover!(delivered && live && !verified && !granted);
+        kani::cover!(!ask && live && verified && !granted);
+    }
+}

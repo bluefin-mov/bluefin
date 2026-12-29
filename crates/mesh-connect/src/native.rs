@@ -704,10 +704,16 @@ impl PqcConnection {
         result
     }
     pub(crate) async fn receive_frame(&mut self) -> Result<Vec<u8>> {
+        self.receive_before(FRAME_TIMEOUT).await
+    }
+
+    // Interactive owner verification has its own bounded admission window.
+    // Do not extend the ordinary stream frame watchdog.
+    pub(crate) async fn receive_before(&mut self, deadline: Duration) -> Result<Vec<u8>> {
         if self.failed || !self.stream.authorized() {
             return Err(Error::Closed);
         }
-        let result = tokio::time::timeout(FRAME_TIMEOUT, async {
+        let result = tokio::time::timeout(deadline, async {
             let len = self
                 .stream
                 .io()

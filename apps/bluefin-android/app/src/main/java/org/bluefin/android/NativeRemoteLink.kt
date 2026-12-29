@@ -31,11 +31,11 @@ internal class NativeRemoteLink private constructor(
 
     fun connects(peer: DeviceLinkPeer) = route.peer == peer
 
-    fun view(id: Long, key: ByteArray, saved: Boolean, video: NativeRemoteVideo): Boolean {
+    fun view(id: Long, key: ByteArray, saved: Boolean, video: NativeRemoteVideo, requested: Int): Boolean {
         val identity = ByteArray(32) { seed.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
         try {
-            return NativeRemoteJni.viewScoped(id, identity, key, saved, route.json().toString().toByteArray(),
-                JSONArray(approvedMeshRelays).toString().toByteArray(), video)
+            return NativeRemoteJni.viewServices(id, identity, key, saved, route.json().toString().toByteArray(),
+                JSONArray(approvedMeshRelays).toString().toByteArray(), video, requested)
         } finally { identity.fill(0) }
     }
 
@@ -48,7 +48,11 @@ internal class NativeRemoteLink private constructor(
     }
 }
 
-private object NativeRemoteJni {
+internal object NativeRemoteJni {
+    @JvmStatic external fun input(id: Long, packet: ByteArray): Boolean
+    @JvmStatic external fun permissions(id: Long): Int
+    @JvmStatic external fun viewServices(id: Long, seed: ByteArray, key: ByteArray, saved: Boolean,
+        route: ByteArray, approved: ByteArray, video: NativeRemoteVideo, requested: Int): Boolean
     @JvmStatic external fun open(): Long
     @JvmStatic external fun stop(id: Long)
     @JvmStatic external fun viewScoped(id: Long, seed: ByteArray, key: ByteArray, saved: Boolean,
@@ -58,21 +62,30 @@ private object NativeRemoteJni {
 // Keep decoder creation, rendering and teardown on the same blocking worker.
 // The UI can revoke the call even when no more frames are arriving.
 internal suspend fun NativeRemoteSurface.viewLinkedScreen(links: DeviceLinkCoordinator,
-    target: NativeRemoteTarget, key: ByteArray, saved: Boolean, onPicture: (Int, Int) -> Unit): Boolean =
+    target: NativeRemoteTarget, key: ByteArray, saved: Boolean, requested: Int, onInput: (NativeRemoteInput?) -> Unit, onPicture: (Int, Int) -> Unit): Boolean =
     withContext(Dispatchers.IO) {
         val id = NativeRemoteJni.open()
         check(id > 0)
         var receiver: NativeRemoteVideo? = null
+        val input = NativeRemoteInput { packet -> NativeRemoteJni.input(id, packet) }
+        val audio = NativeRemoteSound()
         try {
             withContext(Dispatchers.Main.immediate) {
-                receiver = bind({ NativeRemoteJni.stop(id) }, onPicture)
+                receiver = bind({ NativeRemoteJni.stop(id) }, { w, h ->
+                    if (requested and 1 != 0 && NativeRemoteJni.permissions(id) and 1 != 0) onInput(input)
+                    onPicture(w, h)
+                }, if (requested and 2 != 0) audio::receive else { _, _ -> false })
             }
             val video = checkNotNull(receiver)
             links.withRemoteLink(target, video::revoke) { link ->
-                video.use { link.view(id, key, saved, it) }
+                video.use { link.view(id, key, saved, it, requested) }
             }
         } finally {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
+                onInput(null)
+                input.close()
+            }
             NativeRemoteJni.stop(id)
-            receiver?.close()
+            try { audio.close() } finally { receiver?.close() }
         }
     }

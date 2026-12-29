@@ -216,12 +216,35 @@ impl LinkedScreen {
         F: Fn(Vec<u8>) -> Fut + 'a,
         Fut: Future<Output = Option<[u8; 32]>> + 'a,
     {
+        self.channel_with_deadline(prove, false)
+    }
+
+    /// The local prover returns a MAC for its role and only a SHA-256
+    /// commitment to the opposite role. Never export the peer response.
+    /// Two serial, user-verified browser assertions can take longer than an
+    /// unlocked native provider. This bounds admission only, never playback.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn interactive_channel<'a, F, Fut>(&'a self, prove: F)
+        -> impl Future<Output = Result<ProtectedScreen>> + 'a
+    where
+        F: Fn(Vec<u8>) -> Fut + 'a,
+        Fut: Future<Output = Option<[u8; 32]>> + 'a,
+    {
+        self.channel_with_deadline(prove, true)
+    }
+
+    fn channel_with_deadline<'a, F, Fut>(&'a self, prove: F, interactive: bool)
+        -> impl Future<Output = Result<ProtectedScreen>> + 'a
+    where
+        F: Fn(Vec<u8>) -> Fut + 'a,
+        Fut: Future<Output = Option<[u8; 32]>> + 'a,
+    {
         let claimed = self.purpose.claim();
         async move {
             if !claimed || self.endpoint.is_closed() || self.closed.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(Error::Closed);
             }
-            timeout(Duration::from_secs(20), self.establish(&prove))
+            timeout(Duration::from_secs(if interactive { 150 } else { 20 }), self.establish(&prove, interactive))
                 .await.map_err(|_| Error::Timeout)?
         }
     }
@@ -250,7 +273,7 @@ impl LinkedScreen {
          &viewer, &sharer, &binding].concat()
     }
 
-    async fn establish<F, Fut>(&self, prove: &F) -> Result<ProtectedScreen>
+    async fn establish<F, Fut>(&self, prove: &F, interactive: bool) -> Result<ProtectedScreen>
     where
         F: Fn(Vec<u8>) -> Fut,
         Fut: Future<Output = Option<[u8; 32]>>,
@@ -276,6 +299,28 @@ impl LinkedScreen {
                 connection
             }
         };
+        // Only a pinned native peer can enter the interactive path.
+        // A web build never requests an interactive receive deadline.
+        macro_rules! receive_proof {
+            () => {{
+                #[cfg(not(target_arch = "wasm32"))]
+                let result = if interactive {
+                    connection.receive_before(Duration::from_secs(72)).await
+                } else {
+                    connection.receive_frame().await
+                };
+                #[cfg(target_arch = "wasm32")]
+                let result = connection.receive_frame().await;
+                let mut data = Zeroizing::new(result?);
+                if data.len() != 32 { return Err(Error::Authentication); }
+                if interactive {
+                    use sha2::{Digest, Sha256};
+                    let commitment = Sha256::digest(data.as_slice());
+                    data.copy_from_slice(&commitment);
+                }
+                data
+            }};
+        }
         let binding = connection.binding();
         let mut authorization = LinkedAuthorization::new(self.role);
         // Distinct fixed-length role and installation context prevents a Share
@@ -288,14 +333,14 @@ impl LinkedScreen {
                     if !authorization.local(proof.is_some()) { return Err(Error::Authentication); }
                     let proof = Zeroizing::new(proof.ok_or(Error::Authentication)?);
                     connection.send_frame(proof.as_slice()).await?;
-                    let received = Zeroizing::new(connection.receive_frame().await?);
+                    let received = receive_proof!();
                     let expected = Zeroizing::new(prove(self.proof_context(binding, ScreenRole::Share)).await.ok_or(Error::Authentication)?);
                     if !authorization.remote(bool::from(expected.as_slice().ct_eq(received.as_slice()))) {
                         return Err(Error::Authentication);
                     }
                 }
                 ScreenRole::Share => {
-                    let received = Zeroizing::new(connection.receive_frame().await?);
+                    let received = receive_proof!();
                     let expected = Zeroizing::new(prove(self.proof_context(binding, ScreenRole::View)).await.ok_or(Error::Authentication)?);
                     if !authorization.remote(bool::from(expected.as_slice().ct_eq(received.as_slice()))) {
                         return Err(Error::Authentication);

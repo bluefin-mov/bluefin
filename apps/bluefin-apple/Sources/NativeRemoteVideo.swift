@@ -68,7 +68,7 @@ final class NativeRemoteVideo: @unchecked Sendable {
     }
 
     // Blocking. Only use on a dedicated worker, never the main thread.
-    func run(seed: Data, proofKey: Data, route: Data, approvedRelays: Data, fps: UInt32) -> Bool {
+    func run(seed: Data, proofKey: Data, route: Data, approvedRelays: Data, fps: UInt32, browser: Bool = false) -> Bool {
         guard seed.count == 32, proofKey.count == 32, (fps == 0) == (present != nil) else { return false }
         let render: BFRender = { ctx, pts, sps, ns, pps, np, packet, count in
             guard let ctx, let packet else { return false }
@@ -86,7 +86,7 @@ final class NativeRemoteVideo: @unchecked Sendable {
         return withExtendedLifetime(self) {
             seed.withUnsafeBytes { a in proofKey.withUnsafeBytes { b in
                 route.withUnsafeBytes { r in approvedRelays.withUnsafeBytes { l in
-                    bf_native_run_services(handle, a.bindMemory(to: UInt8.self).baseAddress,
+                    bf_native_run_authorized(handle, a.bindMemory(to: UInt8.self).baseAddress,
                         b.bindMemory(to: UInt8.self).baseAddress,
                         r.bindMemory(to: UInt8.self).baseAddress, r.count,
                         l.bindMemory(to: UInt8.self).baseAddress, l.count, fps,
@@ -98,7 +98,7 @@ final class NativeRemoteVideo: @unchecked Sendable {
                         }, { ctx, relay, micros in
                             guard let ctx else { return }
                             Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue().ready(relay, micros)
-                        }, present == nil ? nil : render, offered.rawValue, receive == nil ? nil : service)
+                        }, present == nil ? nil : render, offered.rawValue, receive == nil ? nil : service, browser)
                 }}
             }}
         }
@@ -183,6 +183,17 @@ final class NativeRemoteCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var complete: UInt64 = 0
     private var skipped: UInt64 = 0
     private var flushScheduled = false
+    private var callbacks: UInt64 = 0, idle: UInt64 = 0, blank: UInt64 = 0
+    private var sourceGaps: UInt64 = 0, callbackGaps: UInt64 = 0
+    private var lastSource: Int64?, lastCallback: UInt64?
+    private var encodeUs: UInt64 = 0, encodeMaxUs: UInt64 = 0
+
+    // Fixed-size counters distinguish source cadence from callback scheduling.
+    // Read on the producer queue so a diagnostic snapshot owns no sample buffers.
+    @MainActor func cadence() -> (callbacks: UInt64, idle: UInt64, blank: UInt64,
+        sourceGaps: UInt64, callbackGaps: UInt64, encodeUs: UInt64, encodeMaxUs: UInt64) {
+        queue.sync { (callbacks, idle, blank, sourceGaps, callbackGaps, encodeUs, encodeMaxUs) }
+    }
 
     @MainActor func totals() -> (complete: UInt64, submitted: UInt64, skipped: UInt64) {
         queue.sync { (complete, count, skipped) }
@@ -238,12 +249,26 @@ final class NativeRemoteCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
             let metadata = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
             let status = metadata.first?[.status] as? Int else {return}
+        callbacks += 1
+        if status == SCFrameStatus.idle.rawValue {idle += 1}
+        if status == SCFrameStatus.blank.rawValue {blank += 1}
+        let arrived = DispatchTime.now().uptimeNanoseconds
+        if let prior = lastCallback, arrived > prior, arrived - prior > 1_500_000_000 / UInt64(fps) {
+            callbackGaps += 1
+        }
+        lastCallback = arrived
         if status == SCFrameStatus.stopped.rawValue { call.stop();return }
         guard status == SCFrameStatus.complete.rawValue,
             let pixel = sample.imageBuffer, sample.presentationTimeStamp.isNumeric else {return}
         complete += 1
         let pts = sample.presentationTimeStamp.convertScale(1_000_000, method: .default).value
+        if let prior = lastSource, pts > prior, pts - prior > 1_500_000 / Int64(fps) {sourceGaps += 1}
+        lastSource = pts
+        let begin = DispatchTime.now().uptimeNanoseconds
         if encode(pixel, pts: pts) == 1 { scheduleIdleFlush() }
+        let cost = (DispatchTime.now().uptimeNanoseconds - begin) / 1000
+        encodeUs += cost
+        encodeMaxUs = max(encodeMaxUs, cost)
     }
 
     // A fallback encoder may buffer its last sample until another arrives.

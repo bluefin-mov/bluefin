@@ -1,15 +1,16 @@
 //! One foreground viewer. JNI owns no address book, account or command channel.
 //! An opaque generation lets UI cancellation race the blocking call without
 //! transferring pointers or a JNIEnv between threads.
-use bluefin_native_remote::{Call, Owner};
+use bluefin_native_remote::{Call, Owner, Permissions, Services};
 use jni::{
     objects::{JByteArray, JClass, JObject, JValue},
-    sys::{jboolean, jlong},
+    sys::{jboolean, jint, jlong},
     JNIEnv,
 };
 use mesh_connect::{
     account::compat::runtime, device_link_journal::PeerRoute, native::DeviceIdentity,
 };
+use std::cell::RefCell;
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex},
@@ -76,6 +77,46 @@ pub extern "system" fn Java_org_bluefin_android_NativeRemoteJni_stop(
     });
 }
 
+// Input stays bound to the opaque generation. A full queue ends the call so
+// an edge cannot be dropped while leaving a held key on the host.
+#[no_mangle]
+pub extern "system" fn Java_org_bluefin_android_NativeRemoteJni_input(
+    env: JNIEnv,
+    _: JClass,
+    id: jlong,
+    packet: JByteArray,
+) -> jboolean {
+    catch_unwind(AssertUnwindSafe(|| {
+        let call = VIEWER.lock().ok()?.get(id)?;
+        if !(1..=5).contains(&env.get_array_length(&packet).ok()?) {
+            return None;
+        }
+        let packet = env.convert_byte_array(packet).ok()?;
+        if call.input(&packet) {
+            Some(())
+        } else {
+            call.revoke();
+            None
+        }
+    }))
+    .ok()
+    .flatten()
+    .is_some() as jboolean
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bluefin_android_NativeRemoteJni_permissions(
+    _: JNIEnv,
+    _: JClass,
+    id: jlong,
+) -> jint {
+    VIEWER
+        .lock()
+        .ok()
+        .and_then(|v| v.get(id))
+        .map_or(0, |call| i32::from(call.permissions().bits()))
+}
+
 // Both inputs are single-use working copies. Erase the Java arrays before
 // dialing. The caller also clears them on all early failures.
 fn take_secret(env: &JNIEnv, bytes: &JByteArray) -> Option<Zeroizing<[u8; 32]>> {
@@ -130,7 +171,7 @@ fn render(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_bluefin_android_NativeRemoteJni_viewScoped(
+pub extern "system" fn Java_org_bluefin_android_NativeRemoteJni_viewServices(
     mut env: JNIEnv,
     _: JClass,
     id: jlong,
@@ -140,6 +181,7 @@ pub extern "system" fn Java_org_bluefin_android_NativeRemoteJni_viewScoped(
     peer: JByteArray,
     approved: JByteArray,
     video: JObject,
+    requested: jint,
 ) -> jboolean {
     catch_unwind(AssertUnwindSafe(|| {
         let call = VIEWER.lock().ok()?.get(id)?;
@@ -166,19 +208,43 @@ pub extern "system" fn Java_org_bluefin_android_NativeRemoteJni_viewScoped(
             _ => return None,
         };
         let owner = Owner::new(device, proof).ok()?;
+        let rights = Permissions::new(u8::try_from(requested).ok()?)?;
+        let env = RefCell::new(&mut env);
+        let sound = Services::new(rights, |pts, pcm: &[u8]| {
+            env.borrow_mut()
+                .with_local_frame(4, |env| -> jni::errors::Result<bool> {
+                    let bytes = env.byte_array_from_slice(pcm)?;
+                    env.call_method(
+                        &video,
+                        "renderAudio",
+                        "(J[B)Z",
+                        &[JValue::Long(pts), JValue::Object(&bytes)],
+                    )?
+                    .z()
+                })
+                .unwrap_or(false)
+        });
         // block_on polls this future on the calling Java worker. Only Call::view
-        // can reach render, after the peer proofs and view-only negotiation.
+        // can reach render, after peer proofs and the host/viewer capability intersection.
         runtime()
             .ok()?
-            .block_on(Box::pin(call.view(
+            .block_on(Box::pin(call.view_with(
                 &owner,
                 peer,
                 relays,
                 |_| {},
                 |sample, _| {
                     let (sps, pps) = sample.parameters.unwrap_or_default();
-                    render(&mut env, &video, sample.pts_us, sps, pps, sample.data)
+                    render(
+                        &mut env.borrow_mut(),
+                        &video,
+                        sample.pts_us,
+                        sps,
+                        pps,
+                        sample.data,
+                    )
                 },
+                sound,
             )))
             .ok()
     }))
@@ -221,4 +287,21 @@ mod tests {
         peer["account"] = json!({});
         assert!(!valid(&peer));
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bluefin_android_NativeRemoteJni_viewScoped(
+    env: JNIEnv,
+    class: JClass,
+    id: jlong,
+    seed: JByteArray,
+    key: JByteArray,
+    saved: jboolean,
+    peer: JByteArray,
+    approved: JByteArray,
+    video: JObject,
+) -> jboolean {
+    Java_org_bluefin_android_NativeRemoteJni_viewServices(
+        env, class, id, seed, key, saved, peer, approved, video, 0,
+    )
 }

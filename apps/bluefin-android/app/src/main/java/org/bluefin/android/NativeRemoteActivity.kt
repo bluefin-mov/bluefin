@@ -3,6 +3,9 @@ package org.bluefin.android
 import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -27,6 +30,7 @@ class NativeRemoteActivity : ComponentActivity() {
     private var attempt: Job? = null
     private var surface: NativeRemoteSurface? = null
     private var bound = false
+    private var input: NativeRemoteInput? = null
     private val links get() = BluefinRuntime.core(this).deviceLinks
     private val pad get() = (16 * resources.displayMetrics.density).toInt()
 
@@ -72,16 +76,22 @@ class NativeRemoteActivity : ComponentActivity() {
                 status.text = if (targets.isEmpty()) {
                     "Link a computer in Bluefin Connect and resume device connections to view its screen."
                 } else {
-                    "Start sharing on the computer, then select it here. Use the same personal passkey on both devices. View only, without sound."
+                    "Start sharing on the computer, then select it here. Use the same personal passkey on both devices. Choose keyboard and mouse or sound below. The computer must also allow each service."
                 }
                 val saved = CheckBox(this@NativeRemoteActivity).apply {
                     text = "Connect to a saved Mac share"
                     setTextColor(Color.WHITE)
                 }
-                if (targets.isNotEmpty()) list.addView(saved, list.childCount - 1)
+                val control = CheckBox(this@NativeRemoteActivity).apply { text = "Request keyboard and mouse"; setTextColor(Color.WHITE) }
+                val sound = CheckBox(this@NativeRemoteActivity).apply { text = "Request computer sound"; setTextColor(Color.WHITE) }
+                if (targets.isNotEmpty()) {
+                    list.addView(saved, list.childCount - 1)
+                    list.addView(control, list.childCount - 1)
+                    list.addView(sound, list.childCount - 1)
+                }
                 for (target in targets) {
                     list.addView(action("View · ${target.peer.label}") {
-                        if (attempt == null) connect(target, saved.isChecked)
+                        if (attempt == null) connect(target, saved.isChecked, (if (control.isChecked) 1 else 0) or (if (sound.isChecked) 2 else 0))
                     }, list.childCount - 1)
                 }
             } catch (cancelled: CancellationException) {
@@ -92,9 +102,43 @@ class NativeRemoteActivity : ComponentActivity() {
         }
     }
 
-    private fun connect(target: NativeRemoteTarget, saved: Boolean) {
+    private fun connect(target: NativeRemoteTarget, saved: Boolean, requested: Int) {
         val canvas = NativeRemoteSurface(this)
         surface = canvas
+        canvas.isFocusableInTouchMode = true
+        canvas.setOnTouchListener { view, event ->
+            val owner = input ?: return@setOnTouchListener false
+            if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) view.requestFocus()
+                if (!owner.motion(event.x, event.y, view.width, view.height)) return@setOnTouchListener false
+                val masks = intArrayOf(MotionEvent.BUTTON_PRIMARY, MotionEvent.BUTTON_SECONDARY, MotionEvent.BUTTON_TERTIARY)
+                return@setOnTouchListener masks.withIndex().all { (button, mask) -> owner.button(button, event.buttonState and mask != 0) }
+            }
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> { view.requestFocus(); owner.motion(event.x, event.y, view.width, view.height) && owner.button(0, true) }
+                MotionEvent.ACTION_MOVE -> owner.motion(event.x, event.y, view.width, view.height)
+                MotionEvent.ACTION_UP -> owner.motion(event.x, event.y, view.width, view.height) && owner.button(0, false)
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> owner.release()
+                else -> true
+            }
+        }
+        canvas.setOnGenericMotionListener { view, event ->
+            val owner = input ?: return@setOnGenericMotionListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_HOVER_MOVE -> owner.motion(event.x, event.y, view.width, view.height)
+                MotionEvent.ACTION_SCROLL -> owner.wheel(event.getAxisValue(MotionEvent.AXIS_VSCROLL).toInt())
+                MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val button = when (event.actionButton) {
+                        MotionEvent.BUTTON_PRIMARY -> 0
+                        MotionEvent.BUTTON_SECONDARY -> 1
+                        MotionEvent.BUTTON_TERTIARY -> 2
+                        else -> -1
+                    }
+                    button >= 0 && owner.button(button, event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS)
+                }
+                else -> false
+            }
+        }
         val screen = panel()
         val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         val status = label("Verify your personal passkey…")
@@ -132,8 +176,8 @@ class NativeRemoteActivity : ComponentActivity() {
                     bound = true
                     status.text = "Connecting to ${target.peer.label}…"
                     canvas.keepScreenOn = true
-                    val completed = canvas.viewLinkedScreen(links, target, key, saved) { w, h ->
-                        status.text = "View only · ${target.peer.label}"
+                    val completed = canvas.viewLinkedScreen(links, target, key, saved, requested, { input = it }) { w, h ->
+                        status.text = if (input != null) "Control · ${target.peer.label}" else "Viewing · ${target.peer.label}"
                         ratio = w.toFloat() / h
                         fit()
                     }
@@ -148,6 +192,7 @@ class NativeRemoteActivity : ComponentActivity() {
             } catch (_: Exception) {
                 failure
             } finally {
+                input?.close(); input = null
                 bound = false
                 canvas.keepScreenOn = false
                 canvas.unbind()
@@ -158,7 +203,19 @@ class NativeRemoteActivity : ComponentActivity() {
         }
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val control = input
+        val usage = remoteKeyUsage(event.keyCode)
+        if (control != null && usage != null && surface?.hasFocus() == true &&
+            event.action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+            if (event.repeatCount == 0) control.key(usage, event.action == KeyEvent.ACTION_DOWN)
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     private fun leave() {
+        input?.close(); input = null
         surface?.unbind()
         attempt?.cancel()
         finish()
@@ -180,6 +237,7 @@ class NativeRemoteActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        input?.close(); input = null
         surface?.unbind()
         attempt?.cancel()
         super.onDestroy()

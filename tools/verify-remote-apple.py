@@ -38,10 +38,28 @@ def app_id(entitlements):
     return ids[0]
 
 
-def identity(team, bundle, info, signed, profile, leaf, now):
+def browser_configuration():
+    domain = os.environ.get('BLUEFIN_REMOTE_BROWSER_DOMAIN', '')
+    owner = os.environ.get('BLUEFIN_REMOTE_OWNER_KEY', '')
+    config.canonical_rp(domain)
+    require(re.fullmatch('[0-9a-f]{64}', owner) and owner != '0' * 64,
+            'Set BLUEFIN_REMOTE_OWNER_KEY to the approved nonzero public owner key')
+    return domain, owner
+
+
+def identity(team, bundle, info, signed, profile, leaf, now, browser=None):
     require(re.fullmatch('[A-Z0-9]{10}', team) and bundle in (IOS, MAC), 'Unknown team or bundle')
     require(info.get('CFBundleIdentifier') == bundle, 'Unexpected bundle ID')
-    require(info.get('BluefinPasskeyRelyingPartyID') == 'bluefin.mov', 'Incorrect RP in signed bundle')
+    if browser is None:
+        require(info.get('BluefinPasskeyRelyingPartyID') == 'bluefin.mov', 'Incorrect RP in signed bundle')
+    else:
+        domain, owner = browser
+        config.canonical_rp(domain)
+        require(re.fullmatch('[0-9a-f]{64}', owner) and owner != '0' * 64,
+                'Invalid approved browser owner key')
+        require(info.get('BluefinRemoteBrowserDomain') == domain and
+                info.get('BluefinRemoteOwnerKey') == owner, 'Browser identity differs from approved configuration')
+        require(info.get('BluefinPasskeyRelyingPartyID') == '', 'Browser app must leave native RP empty')
     platform = 'iPhoneOS' if bundle == IOS else 'MacOSX'
     require(info.get('CFBundleSupportedPlatforms') == [platform], 'Incorrect target OS')
     require(profile.get('CreationDate') <= now < profile.get('ExpirationDate'), 'Inactive profile')
@@ -54,6 +72,14 @@ def identity(team, bundle, info, signed, profile, leaf, now):
     require(app == app_id(grants) and re.fullmatch('[A-Z0-9]{10}', app[:10])
             and app[10:] == '.' + bundle and app[:10] in profile['ApplicationIdentifierPrefix'],
             'Incorrect or wildcard application identifier')
+    if browser is not None:
+        require(DOMAINS not in signed and GROUP not in signed,
+                'Browser app must omit signed Associated Domains and Group Activities entitlements')
+        if bundle == MAC:
+            require(all(signed.get(key) is True for key in (
+                'com.apple.security.app-sandbox', 'com.apple.security.network.client',
+                'com.apple.security.network.server')), 'Browser Mac app needs sandbox and Connect networking')
+        return app
     # Apple may allow any associated domain in the profile. The signed
     # entitlement must still be the single production webcredentials service.
     allowed = grants.get(DOMAINS)
@@ -71,7 +97,7 @@ def command(*args):
     return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=90)
 
 
-def inspect(team, bundle, path):
+def inspect(team, bundle, path, browser=None):
     require(re.fullmatch('[A-Z0-9]{10}', team), 'Set BLUEFIN_APPLE_TEAM_ID to the approved team')
     require(path.is_dir() and not path.is_symlink() and path.suffix == '.app', 'Expected a signed app')
     path = path.resolve()
@@ -88,7 +114,7 @@ def inspect(team, bundle, path):
         leaf = (Path(temp) / 'cert0').read_bytes()
     profile_data = command('/usr/bin/security', 'cms', '-D', '-i', profile)
     return identity(team, bundle, plistlib.loads((root / 'Info.plist').read_bytes()),
-                    plistlib.loads(signed), plistlib.loads(profile_data), leaf, datetime.utcnow())
+                    plistlib.loads(signed), plistlib.loads(profile_data), leaf, datetime.utcnow(), browser=browser)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -120,8 +146,16 @@ def main():
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument('--prepare', type=Path, metavar='NEW_DIRECTORY')
     output.add_argument('--check-live', action='store_true')
+    output.add_argument('--browser', action='store_true',
+                        help='Verify the personal browser pair against operator-approved domain and owner key')
     args = parser.parse_args()
     team = os.environ.get('BLUEFIN_APPLE_TEAM_ID', '')
+    if args.browser:
+        expected = browser_configuration()
+        inspect(team, IOS, args.iphone, browser=expected)
+        inspect(team, MAC, args.catalyst, browser=expected)
+        print('Both signed personal Remote apps match the approved browser identity. Physical authorization check still required.')
+        return
     apps = [inspect(team, IOS, args.iphone), inspect(team, MAC, args.catalyst)]
     data = config.prepare({'rp_id': 'bluefin.mov', 'apple_app_ids': apps})[NAME]
     if args.check_live:

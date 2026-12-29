@@ -15,6 +15,7 @@ private const val MAX_PACKET = 2 * 1024 * 1024
 internal class NativeRemoteVideo(
     private val onRevoked: () -> Unit = {},
     private val onClosed: () -> Unit = {},
+    private val audio: (Long, ByteArray) -> Boolean = { _, _ -> false },
     private val open: (Format) -> Decoder,
 ) : Closeable {
     class Format(val width: Int, val height: Int, val profile: Int, val sps: ByteArray, val pps: ByteArray)
@@ -51,6 +52,9 @@ internal class NativeRemoteVideo(
         format = null
         old?.close()
     }
+
+    fun renderAudio(ptsUs: Long, bytes: ByteArray): Boolean =
+        !closed && !revoked && audio(ptsUs, bytes)
 
     fun render(ptsUs: Long, sps: ByteArray, pps: ByteArray, avcc: ByteArray): Boolean {
         try {

@@ -10,6 +10,10 @@ const browser = await chromium.launch()
 try {
   const page = await browser.newPage({ viewport:{width:390,height:844},hasTouch:true })
   const outside = [], errors = []
+  await page.addInitScript(() => {
+    window.feedback = []
+    Object.defineProperty(navigator, 'vibrate', {configurable:true,value: value => { window.feedback.push(value); return true }})
+  })
   page.on('pageerror', e => errors.push(e.message))
   await page.route('**/*', route => {
     const url = new URL(route.request().url())
@@ -69,6 +73,12 @@ try {
   assert.equal(await page.locator('#keys button').count(),16)
   await page.getByRole('button',{name:'F',exact:true}).tap()
   assert.deepEqual(await page.evaluate(()=>window.packet()),[4,128,0])
+  // Hex keys are independent even when the direction pad reuses them.
+  await page.keyboard.down('2')
+  await page.keyboard.down('8')
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,1,4])
+  await page.keyboard.up('2')
+  await page.keyboard.up('8')
   // Simultaneous inputs share one bounded packet. There is no stale FIFO.
   await page.getByRole('button',{name:'1',exact:true}).tap()
   await page.getByRole('button',{name:'F',exact:true}).tap()
@@ -84,10 +94,79 @@ try {
   await page.getByRole('button',{name:'Right',exact:true}).tap()
   await page.evaluate(()=>window.dispatchEvent(new Event('blur')))
   assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  // Sustained touch movement repeats. Action remains a single edge.
+  await page.getByRole('button',{name:'Touch feedback off',exact:true}).click()
+  // A browser declining vibration must not interrupt controller input.
+  await page.evaluate(() => {
+    const original = navigator.vibrate
+    Object.defineProperty(navigator,'vibrate',{configurable:true,value:value=>{
+      if (window.failVibration) throw Error('Vibration unavailable')
+      return original(value)
+    }})
+    window.failVibration = true
+  })
+  const left = await page.getByRole('button',{name:'Left',exact:true}).boundingBox()
+  await page.mouse.move(left.x+left.width/2,left.y+left.height/2)
+  await page.mouse.down()
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,16])
+  await page.waitForTimeout(400)
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,16])
+  await page.mouse.up()
+  await page.waitForTimeout(180)
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  // Cancelling an interrupted pointer before send clears its queued edge.
+  await page.mouse.move(left.x+left.width/2,left.y+left.height/2)
+  await page.mouse.down()
+  await page.getByRole('button',{name:'Left',exact:true}).dispatchEvent('pointercancel',{pointerId:1})
+  await page.mouse.up()
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await page.waitForTimeout(380)
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  const action = await page.getByRole('button',{name:'Action',exact:true}).boundingBox()
+  await page.mouse.move(action.x+action.width/2,action.y+action.height/2)
+  await page.mouse.down()
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,32])
+  await page.waitForTimeout(400)
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await page.mouse.up()
+  assert((await page.evaluate(()=>window.feedback)).includes(12))
+  await page.keyboard.down('ArrowRight')
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,64])
+  await page.keyboard.down('ArrowLeft')
+  await page.waitForTimeout(380)
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await page.keyboard.up('ArrowRight')
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,16])
+  await page.evaluate(()=>window.dispatchEvent(new Event('blur')))
+  await page.waitForTimeout(380)
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await page.keyboard.up('ArrowLeft')
+  await page.evaluate(()=>window.failVibration=false)
+  await page.getByRole('button',{name:'Touch feedback on',exact:true}).click()
+  assert.equal((await page.evaluate(()=>window.feedback)).at(-1),0)
+  // Layout changes and reset retire the previous press set independently
+  // of the running game. Action remapping never rewrites direction keys.
+  await page.getByRole('button',{name:'Controller settings',exact:true}).click()
+  await page.getByLabel('Direction pad position').selectOption('right')
+  await page.getByLabel('Button size',{exact:true}).selectOption('large')
+  await page.getByLabel('Action key',{exact:true}).selectOption('10')
+  const remapped = await page.getByRole('button',{name:'Action',exact:true}).boundingBox()
+  const remappedLeft = await page.getByRole('button',{name:'Left',exact:true}).boundingBox()
+  assert(remapped.x < remappedLeft.x)
+  await page.getByRole('button',{name:'Action',exact:true}).tap()
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,4,0])
+  await page.getByRole('button',{name:'Left',exact:true}).tap()
+  await page.getByRole('button',{name:'Reset controls',exact:true}).click()
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  assert.equal(await page.getByLabel('Action key',{exact:true}).inputValue(),'5')
+  await page.getByRole('button',{name:'Action',exact:true}).tap()
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,32])
+  await page.getByRole('button',{name:'Controller settings',exact:true}).click()
   await page.evaluate(()=>{
     window.buttons=[]
+    window.axes=[0,0]
     Object.defineProperty(navigator,'getGamepads',{value:()=>[{
-      connected:true,mapping:'standard',axes:[0,0],
+      connected:true,mapping:'standard',axes:window.axes,
       buttons:Array.from({length:17},(_,i)=>({pressed:window.buttons.includes(i)}))
     }]})
   })
@@ -108,6 +187,13 @@ try {
   await page.evaluate(()=>window.dispatchEvent(new Event('gamepaddisconnected')))
   await sample([14])
   assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await sample([])
+  await page.evaluate(()=>window.axes=[0.8,0])
+  await sample([])
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,64])
+  await page.evaluate(()=>window.axes=[0.1,0.1])
+  await sample([])
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
   for (const title of ['Reef Run','Prism Break','Current Runner','Star Catch','Beacon Sprint']) {
     await start()
     await page.evaluate(()=>window.peer([3,0,0,0]))
@@ -117,6 +203,12 @@ try {
     const idle=await page.evaluate(()=>window.packet())
     assert.equal(idle[0],3)
     assert.equal(await page.locator('#keys button').count(),5)
+    await page.getByRole('button',{name:'Controller settings',exact:true}).click()
+    assert.equal(await page.getByLabel('Action key',{exact:true}).isDisabled(),true)
+    assert.equal(await page.getByLabel('Action key',{exact:true}).inputValue(),'5')
+    await page.getByRole('button',{name:'Reset controls',exact:true}).click()
+    assert.equal((await page.evaluate(()=>window.packet())).length,257)
+    await page.getByRole('button',{name:'Controller settings',exact:true}).click()
     await page.evaluate(()=>window.peer([3,0,96,0]))
     await page.waitForFunction(idle=>window.packet().some((v,i)=>v!==idle[i]),idle)
     await page.evaluate(()=>window.peer([3,0,0,1]))

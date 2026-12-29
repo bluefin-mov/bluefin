@@ -6,15 +6,22 @@ import CoreGraphics
 import Metal
 import CoreImage
 
+private func fail(_ reason: String) -> Never {
+    print("qa_failed=\(reason)")
+    fflush(stdout)
+    exit(10)
+}
 private func now() -> Int64 { Int64(DispatchTime.now().uptimeNanoseconds / 1000) }
 
 private func frame(_ w: Int, _ h: Int, _ index: Int) -> CVPixelBuffer {
     let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as NSDictionary] as CFDictionary
     var pixel: CVPixelBuffer?
-    precondition(CVPixelBufferCreate(kCFAllocatorDefault,w,h,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                                     attrs,&pixel) == kCVReturnSuccess)
+    let created = CVPixelBufferCreate(kCFAllocatorDefault,w,h,kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                      attrs,&pixel)
+    guard created == kCVReturnSuccess else {fail("pixel_create_\(created)")}
     let image = pixel!
-    precondition(CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess)
+    let locked = CVPixelBufferLockBaseAddress(image, [])
+    guard locked == kCVReturnSuccess else {fail("pixel_lock_\(locked)")}
     defer { CVPixelBufferUnlockBaseAddress(image, []) }
     for plane in 0...1 {
         let base = CVPixelBufferGetBaseAddressOfPlane(image,plane)!
@@ -100,7 +107,7 @@ private final class ServiceProbe: @unchecked Sendable {
     func verify() {
         lock.withLock {
             print("input_edges=\(received) silent_packets=\(packets)")
-            precondition(received == Self.edges.count && packets > 0)
+            guard received == Self.edges.count && packets > 0 else {fail("service_totals")}
         }
     }
 }
@@ -114,12 +121,16 @@ struct NativeLoop {
         let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Measure paced native video")
         defer { ProcessInfo.processInfo.endActivity(activity) }
         Thread.current.qualityOfService = .userInteractive
+        guard args.count >= 6, ["local", "reflect", "lan", "fallback"].contains(args[1]),
+            let w = Int(args[2]), let h = Int(args[3]), let hz = Int(args[4]), let duration = Int(args[5]),
+            w > 0, h > 0, w <= 4096, h <= 4096, w*h <= 4096*2304,
+            w.isMultiple(of:2), h.isMultiple(of:2), (1...240).contains(hz), (1...3600).contains(duration)
+        else {fail("arguments")}
         let local = args[1] == "local"
         let reflect = args[1] == "reflect"
-        let w=Int(args[2])!, h=Int(args[3])!, hz=Int(args[4])!, duration=Int(args[5])!
         let dir=URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
         var credentials=try Data(contentsOf:dir.appendingPathComponent("temporary.bin"))
-        precondition(credentials.count==96)
+        guard credentials.count==96 else {fail("fixture_length")}
         defer {credentials.resetBytes(in:0..<credentials.count)}
         let hs=credentials.subdata(in:0..<32), vs=credentials.subdata(in:32..<64), key=credentials.subdata(in:64..<96)
         let target=try Data(contentsOf:dir.appendingPathComponent("viewer.json"))
@@ -128,9 +139,9 @@ struct NativeLoop {
         let saved = local && args.contains("saved")
         let hostProof = saved ? NativeRemoteVideo.savedKey(seed: hs, root: key, route: target, hosting: true)! : key
         if saved {
-            precondition(hostProof != key)
-            precondition(NativeRemoteVideo.savedKey(seed: hs, root: key, route: target, hosting: false) != hostProof)
-            precondition(NativeRemoteVideo.savedKey(seed: hs, root: key, route: Data(), hosting: true) == nil)
+            guard hostProof != key else {fail("saved_root_reused")}
+            guard NativeRemoteVideo.savedKey(seed: hs, root: key, route: target, hosting: false) != hostProof else {fail("saved_role_confusion")}
+            guard NativeRemoteVideo.savedKey(seed: hs, root: key, route: Data(), hosting: true) == nil else {fail("saved_bad_route")}
         }
         let listening=DispatchSemaphore(value:0)
         let connected=DispatchSemaphore(value:0)
@@ -144,12 +155,12 @@ struct NativeLoop {
             try! address.write(to:route,options:.atomic)
             listening.signal()
         }, ready: { kind, micros in
-            if local || args[1] == "lan" { precondition(kind==0) }
+            if (local || args[1] == "lan") && kind != 0 {fail("unexpected_relay")}
             print("host_relayed=\(kind) handshake_us=\(micros)")
             connected.signal()
         })
         let output=NativeRemoteVideo(offered: features, receive: probe.sound, ready: { kind, micros in
-            if local || args[1] == "lan" { precondition(kind==0) }
+            if (local || args[1] == "lan") && kind != 0 {fail("unexpected_relay")}
             print("viewer_relayed=\(kind) handshake_us=\(micros)")
         },present:{pixel,pts in sink.receive(pixel,pts)})
         let producer=NativeRemoteCapture(call:capture,fps:UInt32(hz))
@@ -176,7 +187,7 @@ struct NativeLoop {
             let r=try JSONSerialization.data(withJSONObject:target)
             let viewerProof = saved ? NativeRemoteVideo.savedKey(seed: vs, root: key, route: r, hosting: false)! : key
             if saved {
-                precondition(viewerProof == hostProof)
+                guard viewerProof == hostProof else {fail("saved_pair_mismatch")}
                 print("pair_scoped=true")
             }
             DispatchQueue.global(qos:.userInteractive).async(group:done) {
@@ -185,6 +196,8 @@ struct NativeLoop {
             }
         }
         guard connected.wait(timeout:.now()+(local ? 24:60)) == .success else {capture.stop();output.stop();exit(5)}
+        print("qa_stage=streaming width=\(w) height=\(h) target_hz=\(hz)")
+        fflush(stdout)
         var samples=[Int64]()
         // In background QA jobs mach_wait_until can be coalesced over several
         // frames. Count missed source deadlines separately from raw frame skips.
@@ -194,7 +207,7 @@ struct NativeLoop {
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInteractive))
         timer.setEventHandler { @Sendable in signal.signal() }
         var scale = mach_timebase_info_data_t()
-        precondition(mach_timebase_info(&scale) == KERN_SUCCESS)
+        guard mach_timebase_info(&scale) == KERN_SUCCESS else {fail("timebase")}
         let ticks = mach_absolute_time()
         let start=now()
         if strict {
@@ -264,7 +277,7 @@ struct NativeLoop {
         let rendered=sink.lock.withLock{sink.outputs}
         // A successful submission only admits work to the hardware window.
         // Flush the tail before waiting for transport and rendering to catch up.
-        guard producer.drain() else { capture.stop(); output.stop(); exit(6) }
+        guard producer.drain() else { capture.stop(); output.stop(); fail("encoder_drain") }
         Thread.sleep(forTimeInterval:0.25)
         capture.stop()
         output.stop()
@@ -278,7 +291,7 @@ struct NativeLoop {
         }
         if testServices {
             probe.verify()
-            precondition(!output.input([1]) && !capture.audio(now(), silence))
+            guard !output.input([1]) && !capture.audio(now(), silence) else {fail("post_stop_services")}
         }
         if samples.count <= hz {exit(9)}
     }

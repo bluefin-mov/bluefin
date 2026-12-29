@@ -28,6 +28,8 @@ use zeroize::Zeroizing;
 pub use bluefin_remote_mac_capture::Encoder;
 
 pub use mesh_connect::native::rooms::native_avc::Permissions;
+mod approval;
+mod browser;
 #[path = "../../../bluefin-gpui/desktop/host/src/protocol.rs"]
 mod protocol;
 mod services;
@@ -37,14 +39,38 @@ pub struct Owner {
     device: DeviceIdentity,
     // A single-purpose HMAC key derived by the personal passkey provider.
     // This is never a device seed, pairing secret or a library credential.
-    remote: Zeroizing<[u8; 32]>,
+    authority: Authority,
+}
+enum Authority {
+    Native(Zeroizing<[u8; 32]>),
+    Browser([u8; 32]),
 }
 impl Owner {
+    /// Public pin chosen by the owner at build time. It can never be used
+    /// as a symmetric proof key or to enroll unattended sharing.
+    pub fn browser(device: DeviceIdentity, pin: [u8; 32]) -> Result<Self> {
+        if pin == [0; 32] {
+            return Err(Error::Authentication);
+        }
+        Ok(Self {
+            device,
+            authority: Authority::Browser(pin),
+        })
+    }
+    fn root(&self) -> Option<&[u8]> {
+        match &self.authority {
+            Authority::Native(key) => Some(key.as_slice()),
+            Authority::Browser(_) => None,
+        }
+    }
     pub fn new(device: DeviceIdentity, remote: Zeroizing<[u8; 32]>) -> Result<Self> {
         if *remote == [0; 32] {
             return Err(Error::Authentication);
         }
-        Ok(Self { device, remote })
+        Ok(Self {
+            device,
+            authority: Authority::Native(remote),
+        })
     }
     /// Derive an independent verifier for one ordered viewer and host. Never
     /// persist the personal proof root, installation seed or a live transcript.
@@ -64,7 +90,7 @@ impl Owner {
             (local, peer)
         };
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"Bluefin Remote saved share v1");
-        let root = salt.extract(self.remote.as_slice());
+        let root = salt.extract(self.root().ok_or(Error::Authentication)?);
         let mut key = Zeroizing::new([0; 32]);
         root.expand(
             &[
@@ -89,7 +115,7 @@ impl Owner {
         {
             return None;
         }
-        let key = hmac::Key::new(hmac::HMAC_SHA256, self.remote.as_slice());
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.root()?);
         hmac::sign(&key, context).as_ref().try_into().ok()
     }
     pub fn pin(&self) -> Result<Peer> {
@@ -137,6 +163,7 @@ impl Queue {
 
 #[derive(Default)]
 pub struct Call {
+    browser: browser::Gate,
     claimed: AtomicBool,
     stopped: AtomicBool,
     connected: AtomicBool,
@@ -161,6 +188,7 @@ impl Drop for Retire<'_> {
 impl Call {
     pub fn revoke(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.browser.cancel();
         self.stop.notify_one();
         self.wake.notify_one();
         if let Ok(mut q) = self.state.lock() {
@@ -285,25 +313,35 @@ impl Call {
             result = work => result,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         owner: &Owner,
         link: &LinkedScreen,
         role: ScreenRole,
+        peer: Peer,
         ready: impl FnOnce(Path),
         mut decode: impl FnMut(Sample<'_>, &dyn Fn() -> Option<bool>) -> bool,
         mut services: Services<impl FnMut(i64, &[u8]) -> bool>,
     ) -> Result<()> {
         let start = Instant::now();
         // Keep the large Connect handshake off the capture and UI worker stacks.
-        let channel = Box::pin(link.channel(|ctx| {
-            std::future::ready(if self.ended() {
-                None
-            } else {
-                owner.proof(&ctx)
-            })
-        }))
-        .await?;
+        let channel = match &owner.authority {
+            Authority::Native(_) => {
+                Box::pin(link.channel(|ctx| {
+                    std::future::ready(if self.ended() {
+                        None
+                    } else {
+                        owner.proof(&ctx)
+                    })
+                }))
+                .await?
+            }
+            Authority::Browser(pin) => {
+                let spec = browser::Scope::new(*pin, owner.pin()?, peer, role, services.allowed)?;
+                Box::pin(link.interactive_channel(|ctx| self.browser.prove(spec, ctx))).await?
+            }
+        };
         let stream = channel
             .negotiate_native(services.allowed)
             .await
@@ -425,6 +463,7 @@ impl Call {
                     owner,
                     &link,
                     ScreenRole::Share,
+                    peer,
                     ready,
                     |_, _| false,
                     services,
@@ -465,6 +504,7 @@ impl Call {
         if self.ended() {
             return Err(Error::Closed);
         }
+        let peer = route.peer;
         let link = self
             .until_stopped(Box::pin(LinkedScreen::open(
                 &owner.device,
@@ -474,7 +514,15 @@ impl Call {
             )))
             .await?;
         let result = self
-            .until_stopped(self.run(owner, &link, ScreenRole::View, ready, decode, services))
+            .until_stopped(self.run(
+                owner,
+                &link,
+                ScreenRole::View,
+                peer,
+                ready,
+                decode,
+                services,
+            ))
             .await;
         drop(retire);
         link.close().await;
@@ -865,7 +913,7 @@ mod tests {
         let viewer = b.pin().unwrap();
         let grant = a.saved_share_key(viewer, true).unwrap();
         assert!(grant.as_slice() == b.saved_share_key(host, false).unwrap().as_slice());
-        assert!(grant.as_slice() != a.remote.as_slice());
+        assert!(grant.as_slice() != a.root().unwrap());
         assert!(grant.as_slice() != a.saved_share_key(viewer, false).unwrap().as_slice());
         assert!(grant.as_slice() != other.saved_share_key(host, false).unwrap().as_slice());
         let mut changed = viewer;

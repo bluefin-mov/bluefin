@@ -464,3 +464,29 @@ Media3 retains its native HLS adaptation and decoder fallback. A stalled direct 
 or a recoverable decoder/audio-route failure can request one measured-bandwidth compatibility
 stream, retaining the selected source, tracks and absolute resume position. Authentication,
 permission and DRM errors never trigger this retry. Capability reads run off the UI thread.
+
+### Native Remote control and computer sound
+
+The native screen picker offers separate **Request keyboard and mouse** and
+**Request computer sound** choices. Both start off. The Mac host must grant each
+service. The shared Rust Remote engine intersects those grants with the viewer's
+request, and accepts control only after decoding a picture. Library access does
+not grant either service. The previous view-only JNI entry remains available.
+
+Tap and drag on the displayed screen sends a left-button pointer gesture.
+A physical keyboard uses the shared bounded USB key subset. Physical mice can
+move, scroll and send primary, secondary and middle buttons. Escape is delivered
+to the remote application. Use **Disconnect** to end the session. Losing focus,
+visibility, the surface or the linked-device permission ends the call and
+releases its held input. A rejected or full native input queue revokes the call
+instead of losing a key-release edge. No arbitrary duration limit is imposed.
+
+Requested computer sound uses host-approved, 48 kHz stereo PCM. Playback has a
+bounded submission queue and uses nonblocking AudioTrack writes. A slow decoder
+or output device cannot make the worker wait for a full audio buffer. Timestamp
+replay and malformed packets are rejected, and long gaps flush queued sound.
+The viewer requests no microphone permission. It closes audio with the call.
+Output timing, audible synchronization, hardware decoder behavior, touch/mouse
+mapping, actual Bluetooth keyboards and controller hardware require physical
+qualification. Native gamepad axes, a virtual keyboard and microphone transmission
+are not provided by this adapter.
