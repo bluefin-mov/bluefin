@@ -7,6 +7,7 @@ use bluefin_mesh_connect::{
         Account, Role, SessionProof,
         ledger::{Checkpoint, History},
     },
+    membership::BrowserFrame,
     native::PqcConnection,
 };
 use std::{
@@ -215,11 +216,34 @@ impl Receiver {
     async fn authenticate(&self, channel: &mut PqcConnection) -> Result<(), ApiError> {
         self.current()?;
         let peer = channel.peer_device().ok_or_else(failed)?;
-        let (account, _) = self.members.get(peer.public_key()).ok_or_else(failed)?;
+        let (account, grants) = self.members.get(peer.public_key()).ok_or_else(failed)?;
+        let browser =
+            account.active_role(&grants.first().ok_or_else(failed)?.device) == Some(Role::Browser);
+        let binding = channel.binding();
+        if browser {
+            channel
+                .send(&BrowserFrame::MembershipV1 {
+                    account: account.id(),
+                    head: account.head(),
+                    binding,
+                })
+                .await
+                .map_err(|_| failed())?;
+        }
         let proof: SessionProof = channel.receive().await.map_err(|_| failed())?;
-        let _session = account
+        let session = account
             .authenticate(channel, &proof)
             .map_err(|_| failed())?;
+        self.current()?;
+        if browser {
+            if session.role() != Role::Browser {
+                return Err(failed());
+            }
+            channel
+                .send(&BrowserFrame::VerifiedV1 { binding })
+                .await
+                .map_err(|_| failed())?;
+        }
         self.current()
     }
     fn authorize(
@@ -256,6 +280,26 @@ impl Receiver {
 }
 
 impl Service {
+    /// A provisioned listener cannot also act as an enrollment authority.
+    pub fn receiver_only(&self) -> bool {
+        self.receiver.is_some()
+    }
+
+    /// Used by the isolated readiness probe. Missing custody is never ready.
+    pub fn receiver_ready(&self) -> bool {
+        self.receiver.as_ref().is_some_and(|r| r.current().is_ok())
+    }
+
+    /// End even idle or backpressured sessions when the snapshot retires.
+    pub(crate) async fn wait_for_retirement(&self) {
+        let Some(receiver) = &self.receiver else {
+            return std::future::pending().await;
+        };
+        while receiver.current().is_ok() {
+            tokio::time::sleep(HEARTBEAT).await;
+        }
+    }
+
     /// The first encrypted record in provisioned mode is mandatory. A failed
     /// proof terminates the connection. No negotiation or legacy retry.
     pub(crate) async fn authenticate_channel(
@@ -265,7 +309,9 @@ impl Service {
         let Some(receiver) = &self.receiver else {
             return Ok(());
         };
-        receiver.authenticate(channel).await
+        tokio::time::timeout(Duration::from_secs(15), receiver.authenticate(channel))
+            .await
+            .map_err(|_| failed())?
     }
 
     pub(crate) fn check_channel(&self, kind: Option<&str>) -> Result<(), ApiError> {
@@ -318,15 +364,23 @@ mod tests {
         )
         .unwrap();
         let install = key();
-        let mut browser = Profile::new(*install.export_seed());
+        let mut browser = Profile::new(*key().export_seed());
+        let target = "ab".repeat(32);
         let request = browser
-            .request_browser_membership(ledger.checkpoint().head)
+            .request_library_membership(
+                target.clone(),
+                ledger.checkpoint().account,
+                ledger.checkpoint().head,
+                &install,
+            )
             .unwrap();
         let device = request.device_id();
         let approved = ledger
             .approve_browser(request, PublicKey::of(&install).unwrap().id())
             .unwrap();
-        let tip = ledger.commit(&approved).unwrap();
+        ledger.commit(&approved).unwrap();
+        let browser: Profile = serde_json::from_slice(&serde_json::to_vec(&browser).unwrap()).unwrap();
+        browser.validate().unwrap();
         let peer = install.public_key();
         let session = hex(&[39; 32]);
         let viewer = viewer::Viewer {
@@ -366,7 +420,6 @@ mod tests {
         let address = server.server_address().unwrap();
         let (c, s) = tokio::join!(client.connect_server(&address), server.accept());
         let (mut c, mut s) = (c.unwrap(), s.unwrap());
-        let proof = browser.browser_session(tip.account, tip.head, &c).unwrap();
         let receiver = verify(policy(&ledger)).unwrap();
         let pin = dir.path().join("current.sha256");
         let create = std::fs::File::create(&pin).unwrap();
@@ -380,7 +433,10 @@ mod tests {
         drop(create);
         std::fs::write(&pin, [37; 32]).unwrap();
         receiver.watch(pin.clone(), vec![37; 32]);
-        let (sent, accepted) = tokio::join!(c.send(&proof), receiver.authenticate(&mut s));
+        let (sent, accepted) = tokio::join!(
+            browser.admit_browser_library(&target, &install, &mut c),
+            receiver.authenticate(&mut s)
+        );
         sent.unwrap();
         accepted.unwrap();
         let permit = |id: &str, v| receiver.authorize(&peer, id, viewer.library, v);

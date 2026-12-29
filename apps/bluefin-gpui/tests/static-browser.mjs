@@ -580,6 +580,13 @@ try {
       await finger('Start',x,y)
       if (hold) await page.waitForTimeout(510)
       for(let i=1;i<=5;i++) await finger('Move',x+i*dx/5,y+i*dy/5)
+      // Release a stopped finger on both legs. The rail samples wall time
+      // and carries velocity for up to 65 ms. With back-to-back CDP calls
+      // two equal drags can otherwise have different flick distances.
+      if (!hold) {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+        await page.waitForTimeout(100)
+      }
       await finger(cancel?'Cancel':'End')
       await page.waitForTimeout(390)
     }
@@ -611,11 +618,27 @@ try {
         return true
       },[new Uint8Array(a),new Uint8Array(b)])
     }
-    const before=await strip()
+    // The software renderer may finish its animation after the nominal
+    // delay on a busy worker. Require consecutive matching frames without
+    // changing the pixel tolerance or sending an extra gesture.
+    const settledStrip = async () => {
+      let last = await strip()
+      const until = Date.now() + 6000
+      let stable = 0
+      while (Date.now() < until) {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+        const next = await strip()
+        stable = await sameStrip(last,next) ? stable+1 : 0
+        if (stable >= 2) return next
+        last = next
+      }
+      assert.fail('The navigation strip never settled')
+    }
+    const before=await settledStrip()
     await drag(260,803,-204,0)
-    assert(!await sameStrip(before,await strip()),'A bar swipe did not move the destinations')
+    assert(!await sameStrip(before,await settledStrip()),'A bar swipe did not move the destinations')
     await drag(50,803,204,0)
-    assert(await sameStrip(before,await strip()),'The return swipe changed the selected destination')
+    assert(await sameStrip(before,await settledStrip()),'The return swipe changed the selected destination')
     assert.deepEqual(await order(),[],'A swipe persisted a reorder')
     await drag(123,803,145,0,true,true)
     assert.deepEqual(await order(),[],'Cancelled drag persisted')
@@ -728,7 +751,8 @@ try {
     const member = () => restricted.evaluate(async () => {
       const boot = document.querySelector('script[src$="/boot.js"]').src
       const {webDeviceLinks} = await import(new URL('bluefin_gpui.js', boot))
-      const input = JSON.stringify({operation:'requestMembership',head:Array(32).fill(37)})
+      const input = JSON.stringify({operation:'requestMembership',server:'ab'.repeat(32),
+        account:Array(32).fill(19),head:Array(32).fill(37)})
       for (let i=0; i<80; i++) {
         try {
           const {membershipRequest:r} = JSON.parse(await webDeviceLinks(input,true))

@@ -26,7 +26,7 @@ The unchanged client-boundary scanner runs for all native clients. The
 release verifier reassembles the signed stdout records per step. It checks
 27 Connect, 19 Remote and 34 Screen counterexamples separately and requires
 the exact [ignored Rust test inventory](../../docs/bluefin/connect-test-exclusions.md).
-These checks cover source evidence only. Open device, relay and launcher
+These checks cover source evidence only. Open device, relay and timing
 qualification items still block deployment.
 
 The short temporary directory lets Unix socket fixtures fit the kernel path
@@ -56,14 +56,18 @@ screen and Remote proofs, migration tests, negative release checks and
 the public-source scan. Keep the checkout clean throughout both runs.
 
 The server step builds the current server, retains its SHA-256 and checks
-the executable before and after five separate process tests. Provide local
+the executable before and after six separate process tests. Provide local
 `ffmpeg` and `ffprobe` or set `BLUEFIN_TEST_FFMPEG` and `BLUEFIN_TEST_FFPROBE`.
 Each fixture uses its own synthetic identities, short-lived database and
 private host socket. The tests require an outstanding native decision and
 match its action, comparison ID and request digest before one retry.
 The approved-device test reuses a live channel after revocation, requires
 closure on the next request and confirms the other device still works.
-The private log records loopback timing samples in microseconds. The server
+The private log records loopback timing samples in microseconds.
+The isolated receiver fixture starts the binary again with a separate
+signed history and an independently provisioned policy digest. It checks
+closed HTTP account and resource routes, absence of a database grant,
+readiness and closure of an idle authenticated channel on pin withdrawal. The server
 tests include contending HTTP approval deliveries. A second relay pass
 runs with three threads and the same recovery deadline. The direct loopback
 tests do not qualify a deployed relay.
@@ -104,6 +108,11 @@ Bluefin checkout. Configure GitHub's protected `bluefin-release` environment
 and `BLUEFIN_FORGE_RUNNER` or the equivalent protected GitLab worker tagged
 `bluefin-forge`. On a mirror, provide `BLUEFIN_GITHUB_CHECKOUT` pointing
 at the matching official GitHub checkout for Forge's repository check.
+After verifying both statements the CLI refuses publication while the
+Consolidation and release acceptance section in the Connect checklist
+contains incomplete items or the test inventory has open blockers. A
+signed source result remains useful for review while deployment is on hold.
+Checklist review still requires actual evidence for each entry.
 Missing evidence must block publication. A successful status on GitHub
 alone is insufficient. Never grant untrusted pull requests these mounts.
 
@@ -113,3 +122,15 @@ available without release access. Evidence covers the tested source and
 the named checks. Continue verifying final artifact signatures, publisher
 checkpoints, deployment identity, device results and rollback readiness
 separately. No release job should infer a device approval from a CI run.
+
+## Live relay qualification
+
+Run `python3 -B gates/connect/relay-check.py --use-configured-relays` as a
+separate Forge step from the clean revision with the reviewed application
+relay policy. This opt-in check contacts the configured relays. They can see
+network addresses, ephemeral endpoint identifiers, timing and traffic volume.
+It generates its own disposable identities and listener. It exercises manual
+code resolution, delayed registration and a relay-only pinned PQ handshake
+with an Iroh network-change notification. It sends no protected resources.
+Retain the signed receipt separately. The fixture cannot certify a deployed
+NAS, relay operator logging, a physical network switch or direct fallback.

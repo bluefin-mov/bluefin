@@ -656,6 +656,17 @@ async fn serve_once(
     iroh_config: Option<&bluefin_iroh_server::Config>,
     mesh_config: Option<&mesh_connect::Config>,
 ) -> anyhow::Result<bool> {
+    // Evaluate the explicit, dedicated receiver profile before database work
+    // or opening a listener. Never fall back to the compatibility server.
+    let receiver_only = std::env::var_os("BLUEFIN_CONNECT_RECEIVER_DIR").is_some();
+    if receiver_only {
+        anyhow::ensure!(
+            mesh_config.is_some_and(|m| m.relay_callout.is_none())
+                && iroh_config.is_none()
+                && config.local_host.is_none(),
+            "A Connect receiver requires an exclusive mesh listener without a relay callout"
+        );
+    }
     // Process-wide SQLite setup must precede every open, the restore and the
     // existing-database check below included.
     ferrofin_db::init_sqlite();
@@ -846,11 +857,19 @@ async fn serve_once(
                         return Err(anyhow::Error::from(error));
                     }
                 };
-            let device_links = match bound.device_links(db.clone(), mesh_config).await {
-                Ok(links) => links,
-                Err(error) => {
-                    bound.close().await;
-                    return Err(error);
+            if account.receiver_only() != receiver_only {
+                bound.close().await;
+                anyhow::bail!("Connect receiver configuration changed during activation");
+            }
+            let device_links = if receiver_only {
+                None
+            } else {
+                match bound.device_links(db.clone(), mesh_config).await {
+                    Ok(links) => Some(links),
+                    Err(error) => {
+                        bound.close().await;
+                        return Err(error);
+                    }
                 }
             };
             Ok::<_, anyhow::Error>((bound, account, device_links))
@@ -858,11 +877,10 @@ async fn serve_once(
         .await;
         match result {
             Ok((bound, account, device_links)) => {
-                wired.state = wired
-                    .state
-                    .clone()
-                    .with_mesh_accounts(account)
-                    .with_device_links(device_links);
+                wired.state = wired.state.clone().with_mesh_accounts(account);
+                if let Some(links) = device_links {
+                    wired.state = wired.state.clone().with_device_links(links);
+                }
                 Some(bound)
             }
             Err(error) => {
@@ -942,7 +960,11 @@ async fn serve_once(
         }
         None => None,
     };
-    let discovery = start_discovery(&wired, config.discovery_bind_addr).await;
+    let discovery = if receiver_only {
+        None
+    } else {
+        start_discovery(&wired, config.discovery_bind_addr).await
+    };
     let discovery_abort = discovery
         .as_ref()
         .map(tokio::task::JoinHandle::abort_handle);
@@ -958,7 +980,23 @@ async fn serve_once(
     let mesh_app = mesh
         .as_ref()
         .map(|_| lifetime_app(router.clone(), &wired.base_url, None));
-    let app = lifetime_app(router, &wired.base_url, https_redirect(&wired));
+    // Only the authenticated mesh dispatcher receives the resource router
+    // in this profile. No HTTP header, token, web app or TV adapter can select it.
+    let app = if receiver_only {
+        let owner = wired.state.mesh_accounts().cloned().context("Missing Connect receiver")?;
+        let probes = Router::new()
+            .route("/health/live", get(|| async { axum::http::StatusCode::OK }))
+            .route("/health/ready", get(move || async move {
+                if owner.receiver_ready() {
+                    axum::http::StatusCode::OK
+                } else {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                }
+            }));
+        lifetime_app(probes, &wired.base_url, None)
+    } else {
+        lifetime_app(router, &wired.base_url, https_redirect(&wired))
+    };
     let app = match &config.local_host {
         Some(host) => host.restrict_origin(app, Arc::clone(&wired.configuration)),
         None => app,

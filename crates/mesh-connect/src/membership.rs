@@ -159,20 +159,89 @@ impl SessionProof {
     }
 }
 
+/// Sent only to an installation already listed in the receiver's verified
+/// snapshot, inside the pinned channel. Neither frame authorizes a resource.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "type", rename_all = "snake_case")]
+pub enum BrowserFrame {
+    MembershipV1 { account: Id, head: Id, binding: Id },
+    VerifiedV1 { binding: Id },
+}
+
 impl Profile {
     /// Save the updated journal before returning the public request to the
     /// trusted administrator. Repeating a pending request reuses the member
     /// key, including after a page reload. Neither private key leaves custody.
     pub fn request_browser_membership(&mut self, head: Id) -> Result<Request> {
         require(head != [0; 32])?;
-        let installation = DeviceIdentity::from_seed(self.seed)?;
+        self.browser_request(head, &DeviceIdentity::from_seed(self.seed)?)
+    }
+
+    fn browser_request(&mut self, head: Id, installation: &DeviceIdentity) -> Result<Request> {
         let member = match self.browser_member {
             Some(seed) => DeviceIdentity::from_seed(seed)?,
             None => DeviceIdentity::generate()?,
         };
-        let request = Request::signed(head, &member, &installation, Role::Browser)?;
+        let request = Request::signed(head, &member, installation, Role::Browser)?;
+        require(request.device.distinct(&request.installation))?;
         self.browser_member = Some(*member.export_seed());
         Ok(request)
+    }
+
+    /// Library handoffs already have an installation key. Keep using it so
+    /// the TLS peer is the installation approved by the native administrator.
+    pub fn request_library_membership(
+        &mut self,
+        server: String,
+        account: Id,
+        head: Id,
+        installation: &DeviceIdentity,
+    ) -> Result<Request> {
+        require(
+            account != [0; 32]
+                && head != [0; 32]
+                && server.len() == 64
+                && server
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        )?;
+        match self.browser_targets.get(&server) {
+            Some(saved) => require(*saved == account)?,
+            None => require(self.browser_targets.len() < crate::device_link_journal::MAX_PEERS)?,
+        }
+        let request = self.browser_request(head, installation)?;
+        self.browser_targets.insert(server, account);
+        Ok(request)
+    }
+
+    pub fn browser_account(&self, server: &str) -> Option<Id> {
+        self.browser_targets.get(server).copied()
+    }
+
+    /// A new transport, including a reconnect, must prove possession against
+    /// the active account head. No Javascript input can set the exporter.
+    pub async fn admit_browser_library(
+        &self,
+        server: &str,
+        installation: &DeviceIdentity,
+        channel: &mut PqcConnection,
+    ) -> Result<()> {
+        let expected = self.browser_account(server).ok_or(Error::Authentication)?;
+        let member = DeviceIdentity::from_seed(self.browser_member.ok_or(Error::Authentication)?)?;
+        let BrowserFrame::MembershipV1 {
+            account,
+            head,
+            binding,
+        } = channel.receive().await?
+        else {
+            return Err(Error::Authentication);
+        };
+        require(account == expected && head != [0; 32] && binding == channel.binding())?;
+        let proof = SessionProof::create(account, head, &member, installation, channel)?;
+        channel.send(&proof).await?;
+        require(
+            matches!(channel.receive().await?, BrowserFrame::VerifiedV1 { binding: confirmed } if confirmed == binding),
+        )
     }
 
     /// Sign only a real channel exporter, never JavaScript-supplied binding bytes.
