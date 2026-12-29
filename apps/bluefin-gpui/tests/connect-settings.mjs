@@ -24,11 +24,44 @@ try {
       contentType:'text/html',
       body:'<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"><div id="arrival" hidden><svg class="fin"></svg></div><canvas></canvas>'
     })
-    if (!['/connect.js','/files.js','/style.css','/inter-latin.woff2'].includes(pathname)) return route.abort()
+    if (!['/connect.js','/vault.js','/files.js','/style.css','/inter-latin.woff2'].includes(pathname)) return route.abort()
     const root = pathname.endsWith('.woff2') ? '../assets/inter' : '../site'
     return route.fulfill({path:fileURLToPath(new URL(root+pathname,import.meta.url))})
   })
   await page.goto('https://bluefin.mov/')
+  // Exercise real Web Crypto and IndexedDB in both engines. Concurrent
+  // first opens must agree, and stale writers cannot undo a sign-out.
+  const saved = await page.evaluate(async () => {
+    const {browserProfile} = await import('/vault.js')
+    let conflicts = 0
+    const open = () => browserProfile(() => conflicts++)
+    const [first, stale] = await Promise.all([open(),open()])
+    if (first.connect.namespace !== stale.connect.namespace ||
+        first.connect.rejoin || first.remote || first.saveProfile || first.updates) return
+    first.preferences.setItem('bluefin.gpui.rememberLinks','false')
+    await first.flush()
+    stale.preferences.setItem('bluefin.gpui.rememberLinks','true')
+    await stale.flush()
+    if (conflicts !== 1) return
+    const iv = crypto.getRandomValues(new Uint8Array(12))
+    const data = await crypto.subtle.encrypt({name:'AES-GCM',iv}, first.connect.libraryKey,
+      new TextEncoder().encode('test grant'))
+    return {namespace:first.connect.namespace, iv:[...iv], data:[...new Uint8Array(data)]}
+  })
+  assert(saved)
+  await page.reload()
+  assert(await page.evaluate(async saved => {
+    const {browserProfile} = await import('/vault.js')
+    const {connect,preferences} = await browserProfile(() => {})
+    if (!connect.restricted || connect.namespace !== saved.namespace ||
+        preferences.getItem('bluefin.gpui.rememberLinks') !== 'false') return false
+    const open = key => crypto.subtle.decrypt({name:'AES-GCM',iv:new Uint8Array(saved.iv)},
+      key, new Uint8Array(saved.data))
+    const clear = await open(connect.libraryKey)
+    try { await open(connect.deviceKey); return false } catch {}
+    return new TextDecoder().decode(clear) === 'test grant'
+  }, saved))
+  console.log('Browser link persistence, independent keys and stale-tab rejection passed.')
   await page.evaluate(async()=>{
     const ui = window.ui = await import('/connect.js')
     const files = window.files = await import('/files.js')

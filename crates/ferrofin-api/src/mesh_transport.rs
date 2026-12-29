@@ -32,6 +32,8 @@ const MAX_CONNECTIONS: usize = 64;
 /// Mesh is conservatively remote even when a current UDP hop happens to be LAN.
 #[derive(Clone, Debug)]
 pub(crate) struct MeshOrigin {
+    device_id: String,
+    user_id: uuid::Uuid,
     remote_endpoint: String,
 }
 // Only the authenticated inner session can establish a delegation parent.
@@ -40,6 +42,11 @@ pub(crate) struct MeshOrigin {
 pub(crate) struct GrantParent(pub(crate) String);
 
 impl MeshOrigin {
+    pub(crate) fn matches(&self, auth: &ferrofin_traits::options::AuthorizationInfo) -> bool {
+        auth.is_authenticated && !auth.is_api_key && !self.user_id.is_nil()
+            && auth.user_id() == self.user_id && auth.device_id.as_ref() == Some(&self.device_id)
+    }
+
     pub(crate) fn remote_endpoint(&self) -> &str {
         &self.remote_endpoint
     }
@@ -566,6 +573,8 @@ fn forwarded_request(
     );
     // Forwarded-* and claimed ConnectInfo are never imported from the client.
     request.extensions_mut().insert(MeshOrigin {
+        device_id: authorization.device_id.clone(),
+        user_id: authorization.viewer.map_or(authorization.library_user, |viewer| viewer.user),
         remote_endpoint: origin.into(),
     });
     request
@@ -771,7 +780,7 @@ async fn forward(
     // a library handoff into unrestricted access to the account router.
     let personal = authorization.viewer.is_some_and(|v| v.personal(&method, &uri));
     let read_only = limited && !personal;
-    if authorization.shared && !limited && !personal && !playback_operation(&method, &uri) {
+    if authorization.scope.shared() && !limited && !personal && !playback_operation(&method, &uri) {
         read_only_request(&mut control.request, &method, &uri)?;
     }
     let advertise = binary && control.kind == ControlKind::Control && method == Method::GET;

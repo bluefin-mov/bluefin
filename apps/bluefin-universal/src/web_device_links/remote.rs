@@ -119,7 +119,10 @@ impl HostWindow {
 
 impl Owner {
     fn enabled_for_remote(&self) -> bool {
+        // Persistence is not personal authorization. Keep restricted
+        // installations out of both the incoming inbox and host snapshots.
         ensure_current().is_ok()
+            && !super::restricted_browser()
             && self.remember
             && !self.profile.mesh_paused
             && !self.protocols_suspended

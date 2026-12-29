@@ -1926,8 +1926,8 @@ impl Bluefin {
                 let code = std::mem::take(&mut model.pairing.code);
                 #[cfg(all(target_family = "wasm", feature = "static-site"))]
                 if mesh::check_invitation(&code).is_ok() {
-                    if !host::persistent_connect() {
-                        model.note = "Use a device link for this session. Ask the owner to share a library after pairing.".into();
+                    if !host::accepts_account_invitation() {
+                        model.note = "Use a device link for this browser. Ask the owner to share a library after pairing.".into();
                         return;
                     }
                     if let Err(error) = host::remember_connect(true) {

@@ -14,7 +14,7 @@ globalThis.addEventListener('pagehide',event=>{
 })
 import { installRelease } from './release.js'
 import { prepare, warmPlayer } from './startup.js'
-import { openProfile, temporaryProfile, profileState, profileChanged, readBackup } from './vault.js'
+import { browserProfile, openProfile, temporaryProfile, profileState, profileChanged, readBackup } from './vault.js'
 import { startStream, stopStream, streamOptions, watchDecoder } from './streams.js'
 
 import { controls } from './playback.js'
@@ -114,6 +114,7 @@ const hint = document.querySelector('#hint')
 const notice = document.querySelector('#notice')
 const label = button.querySelector('span')
 const existing = document.querySelector('#existing')
+const browserButton = document.querySelector('#browser-link')
 const sessionButton = document.querySelector('#session')
 const canUsePasskeys = !!(globalThis.PublicKeyCredential && navigator.credentials?.get &&
   navigator.credentials.create && navigator.locks)
@@ -128,9 +129,11 @@ let vault
 function ready() {
   // Keep an explicit choice even if the saved authenticator is unavailable.
   // A cancelled or failed passkey request must never start a session.
+  browserButton.hidden = !!backup || !!signedSession || !navigator.locks?.request || !globalThis.indexedDB
+  browserButton.disabled = false
   if (!canUsePasskeys) {
     label.textContent = 'Connect for this session'
-    hint.textContent = 'Link a device to receive shared libraries. Locking or reloading clears this session. Saved profiles stay locked.'
+    hint.textContent = 'Only remember a private browser. Anyone using it can reopen approved libraries.'
     button.disabled = false
     return
   }
@@ -148,8 +151,8 @@ function ready() {
   hint.textContent = backup ? 'Recover this lost profile with its original passkey. If the other device is still in use, link it with Connect instead.' : signedSession ? 'Passkey verified. This provider can’t encrypt a saved profile. Settings and connections will last only until you reload or lock.' :
     state === 'pending' ? 'Confirm the passkey you just created to finish setup.' :
     state === 'temporary' ? 'Sign in with your passkey for a temporary session.' :
-    state === 'passkey' ? 'Welcome back.' :
-      'Use a passkey to save this profile, or connect just for this session.'
+    state === 'passkey' ? 'Remembered links open separately without a passkey. Only remember a private browser.' :
+      'Use a passkey or link a device. Anyone using a remembered browser can reopen approved libraries.'
   button.disabled = false
   existing.disabled = false
 }
@@ -184,7 +187,7 @@ function speed(bytes) {
 async function start(retry) {
   button.disabled = true
   restore.hidden = true
-  existing.hidden = sessionButton.hidden = true
+  existing.hidden = browserButton.hidden = sessionButton.hidden = true
   notice.textContent = ''
   restart.hidden = true
   const task = pending || prepare(manifest, retry)
@@ -298,6 +301,9 @@ window.addEventListener('pagehide', () => {
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload() })
 
 button.addEventListener('click', () => enter(false, !canUsePasskeys))
+browserButton.addEventListener('click', () => {
+  if (!browserButton.hidden && !browserButton.disabled && !backup && !signedSession) enter(false, false, true)
+})
 sessionButton.addEventListener('click', () => {
   if (!sessionButton.hidden && !sessionButton.disabled) enter(false, true)
 })
@@ -310,27 +316,29 @@ existing.addEventListener('click', () => {
 restore.onclick = () => { file.value = ''; file.click() }
 file.onchange = async () => {
   if (!file.files[0] || vault || button.disabled || profileState() !== 'new') return
-  sessionButton.disabled = restore.disabled = existing.disabled = button.disabled = true
+  browserButton.disabled = sessionButton.disabled = restore.disabled = existing.disabled = button.disabled = true
   notice.textContent = ''
   try { backup = await readBackup(file.files[0]) }
   catch { notice.textContent = 'Choose a Bluefin backup from this site.' }
   finally { file.value = ''; ready() }
 }
 
-async function enter(discover, temporary = false) {
+async function enter(discover, temporary = false, browser = false) {
   if (button.disabled) return
   if (vault) return reload ? lock() : start(true)
   button.disabled = true
-  sessionButton.disabled = restore.disabled = existing.disabled = true
-  label.textContent = temporary ? 'Opening Bluefin Connect…' : 'Waiting for passkey…'
+  browserButton.disabled = sessionButton.disabled = restore.disabled = existing.disabled = true
+  label.textContent = temporary || browser ? 'Opening Bluefin Connect…' : 'Waiting for passkey…'
   notice.textContent = ''
   try {
     const accepted = !discover && signedSession && performance.now() < signedSession.expires
     const session = signedSession
     signedSession = null
-    const request = temporary ? temporaryProfile() : accepted ? session.profile : openProfile(() => {
+    const conflict = () => {
       document.querySelector('#media-status').textContent = 'Preferences could not be saved. Reload to reopen the saved profile.'
-    }, discover, backup)
+    }
+    const request = browser ? browserProfile(conflict) : temporary ? temporaryProfile() :
+      accepted ? session.profile : openProfile(conflict, discover, backup)
     // Keep WebAuthn in the original gesture. Enrollment and confirmation
     // share one preparation, even if the user needs a second tap.
     pending ??= prepare(manifest, false, localPlayer)
@@ -357,7 +365,8 @@ async function enter(discover, temporary = false) {
       notice.textContent = 'Check site storage and reload. Your saved data has not been replaced.'
       return
     }
-    notice.textContent = error.name === 'NotSupportedError' ?
+    notice.textContent = browser ? 'Couldn’t open the saved browser link. Check site storage or connect for this session.' :
+      error.name === 'NotSupportedError' ?
       (profileState() === 'passkey' ? 'Your saved profile needs the original passkey and a provider that supports PRF encryption.' :
         'This provider couldn’t verify a profile key. Use a compatible passkey or a different passkey manager.') :
       error.name === 'NotAllowedError' ? 'Passkey request cancelled. Try again.' :

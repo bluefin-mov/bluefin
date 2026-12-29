@@ -171,7 +171,7 @@ impl Service {
             .filter(|id| id_valid(id))
             .ok_or_else(failed)?;
         let row = sqlx::query(
-            "SELECT UserId,Revoked,Expires FROM BluefinMeshSessions WHERE Id=? AND DevicePublicKey=?",
+            "SELECT UserId,Revoked,Expires,EXISTS(SELECT 1 FROM BluefinCurrentSessions c WHERE c.Id=s.Id AND c.Shared=0) AS Enrolled FROM BluefinMeshSessions s WHERE Id=? AND DevicePublicKey=?",
         ).bind(id).bind(peer).fetch_optional(&mut **tx).await.map_err(storage)?;
         if let Some(row) = row
             && row.get::<i64, _>("Revoked") == 0
@@ -187,7 +187,7 @@ impl Service {
             ).bind(user).bind(i32::from(PermissionKind::IsDisabled))
                 .bind(i32::from(PermissionKind::EnableRemoteAccess))
                 .fetch_one(&mut **tx).await.map_err(storage)?;
-            if row.get::<i64, _>("Expires") > now() && allowed {
+            if row.get::<bool, _>("Enrolled") && row.get::<i64, _>("Expires") > now() && allowed {
                 return Ok(saved);
             }
             // Expiry or proven account denial cannot revive after a clock or

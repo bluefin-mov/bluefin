@@ -683,6 +683,62 @@ try {
     await restricted.locator('#unlock:enabled').waitFor()
     assert(await restricted.evaluate(()=>!globalThis.bluefinPreferences && !globalThis.bluefinConnectStorage))
     assert.deepEqual(await owned(), lockedState)
+    // The remembered installation must survive lock with a real device
+    // journal, without gaining a passkey-derived capability.
+    await restricted.locator('#browser-link').tap()
+    await restricted.locator('body > canvas').first().waitFor()
+    const space = await restricted.evaluate(async () => {
+      const s = bluefinConnectStorage
+      if (!s.restricted || s.rejoin || s.passkeyProfile || bluefinRemote || bluefinSaveProfile ||
+          bluefinPreferences.getItem('bluefin.gpui.test') !== null) return
+      for (const key of [s.deviceKey,s.libraryKey,s.mediaKey]) {
+        if (key.extractable || key.algorithm.name !== 'AES-GCM' || key.algorithm.length !== 256) return
+      }
+      bluefinPreferences.setItem('bluefin.gpui.test','browser-only')
+      return s.namespace
+    })
+    assert.match(space,/^[A-Za-z0-9_-]{43}$/)
+    await restricted.waitForTimeout(750)
+    await restricted.touchscreen.tap(307,29)
+    await restricted.locator('#pair-show').waitFor()
+    assert(!await restricted.locator('#pair-recovery').isVisible())
+    assert(!await restricted.locator('#pair-find').isVisible())
+    await restricted.locator('#pair-show').tap()
+    await restricted.locator('#pair-qr[src]').waitFor()
+    await restricted.waitForFunction(() => bluefinPreferences.getItem('bluefin.gpui.rememberLinks') === 'true')
+    const journal = () => restricted.evaluate(async () => {
+      const request = indexedDB.open('bluefin-device-links-v1-' + bluefinConnectStorage.namespace)
+      const db = await new Promise((resolve,reject) => {
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      try {
+        const get = db.transaction('vault').objectStore('vault').get('record')
+        const record = await new Promise((resolve,reject) => {
+          get.onsuccess = () => resolve(get.result)
+          get.onerror = () => reject(get.error)
+        })
+        const bytes = await crypto.subtle.decrypt({name:'AES-GCM',iv:record.iv,
+          additionalData:new TextEncoder().encode(db.name)},bluefinConnectStorage.deviceKey,record.bytes)
+        return bytes.byteLength > 0 && record.revision
+      } finally { db.close() }
+    })
+    const journalRevision = await journal()
+    assert(journalRevision > 0)
+    await Promise.all([restricted.waitForEvent('load'), restricted.evaluate(() => dispatchEvent(new Event('bluefin-lock')))])
+    await restricted.locator('#browser-link').tap()
+    await restricted.waitForFunction(() => !!globalThis.bluefinConnectStorage)
+    assert.equal(await restricted.evaluate(() => bluefinConnectStorage.namespace),space)
+    assert.equal(await restricted.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.test')),'browser-only')
+    assert((await journal()) >= journalRevision)
+    assert.equal((await owned()).encrypted, lockedState.encrypted)
+    await restricted.reload()
+    await restricted.evaluate(space => localStorage.setItem('bluefin.restricted.v1.'+space,'{}'),space)
+    await restricted.locator('#browser-link').tap()
+    await restricted.waitForFunction(() => document.querySelector('#notice').textContent.includes('saved browser link'))
+    assert(await restricted.evaluate(() => !globalThis.bluefinConnectStorage))
+    assert.equal((await owned()).encrypted, lockedState.encrypted)
+    console.log('Remembered provider-free journal, lock, profile separation and damaged settings rejection passed.')
     await restricted.close()
     console.log('Provider-free tab, isolated device link, lock and saved-profile preservation passed.')
     await unlock()

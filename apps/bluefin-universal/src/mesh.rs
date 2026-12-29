@@ -609,6 +609,9 @@ pub fn check_invitation(code: &str) -> Result<()> {
 
 /// Prepare the exact key-bound request before any enrollment transport.
 pub async fn begin(code: String, _account_name: String, remember: bool) -> Result<Progress> {
+    if crate::web_device_links::restricted_browser() {
+        return Err("Link this browser and request a separate library grant.".into());
+    }
     let _operation = Operation::enter()?;
     let invite = parsed_invitation(&code)?;
     crate::mesh_passkey::require_device_connection(&invite)?;
@@ -732,6 +735,9 @@ fn enrollment_wire(request: &Request, resolve: bool) -> Result<Value> {
 }
 
 async fn enroll_saved(vault: &mut Vault, saved: &Saved, generation: u64) -> Result<Progress> {
+    if crate::web_device_links::restricted_browser() {
+        return Err("Link this browser and request a separate library grant.".into());
+    }
     let Phase::Enrolling {
         invite,
         request_id,

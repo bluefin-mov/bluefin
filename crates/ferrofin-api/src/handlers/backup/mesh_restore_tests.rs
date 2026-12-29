@@ -98,9 +98,13 @@ async fn seeded(
     let device = DeviceIdentity::from_seed([61; 32]).unwrap();
     let id = "ab".repeat(32);
     let created = chrono::Utc::now().timestamp_millis();
-    sqlx::query("INSERT INTO BluefinMeshSessions(Id,UserId,DevicePublicKey,DeviceLabel,DeviceId,Created,Expires) VALUES(?,?,?,?,?,?,?)")
+    sqlx::query("INSERT INTO BluefinMeshSessions(Id,UserId,DevicePublicKey,DeviceLabel,DeviceId,Created,Expires,IssuedBy,IssuedGeneration) SELECT ?,?,?,?,?,?,?,AuthorityId,Generation FROM BluefinMeshAuthority WHERE Id=1")
         .bind(&id).bind(&user).bind(device.public_key()).bind("Restore test").bind(format!("bluefin-mesh:{id}"))
         .bind(created).bind(created + 86_400_000).execute(db.writer()).await.unwrap();
+    sqlx::query("INSERT INTO BluefinMeshInvites(Id,Epoch,CapsuleHash,Intent,UserId,Expires,State,OutcomeId,ClaimedDevice)
+        SELECT randomblob(32),randomblob(32),randomblob(32),'login',UserId,Expires,'consumed',Id,DevicePublicKey
+        FROM BluefinMeshSessions WHERE Id=?")
+        .bind(&id).execute(db.writer()).await.unwrap();
     let stamp = chrono::Utc::now().to_rfc3339();
     for (device_id, token) in [
         (format!("bluefin-mesh:{id}"), MESH_TOKEN),

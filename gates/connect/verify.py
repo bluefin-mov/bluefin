@@ -23,6 +23,8 @@ INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'nat
           GRANT.parent / 'library_link.rs', GRANT.parent / 'library_link_runtime.rs',
           GRANT.parent / 'update_host.rs', GRANT.parent / 'approval_request.rs',
           ROOT / 'apps/bluefin-gpui/site/check-release.py',
+          ROOT / 'apps/bluefin-gpui/site/vault.js', ROOT / 'apps/bluefin-gpui/site/boot.js',
+          ROOT / 'apps/bluefin-gpui/src/browser.rs', ROOT / 'apps/bluefin-gpui/src/settings.rs',
           ROOT / 'apps/bluefin-universal/src/mesh_library_links.rs',
           ROOT / 'apps/bluefin-universal/src/mesh.rs',
           HERE / 'authority.in', HERE / 'Connect.tla', HERE / 'Connect.cfg', HERE / 'Membership.tla', HERE / 'Membership.cfg',
@@ -52,11 +54,14 @@ def run(out, archive=None):
         shutil.copyfile(HERE / 'authority.in', k / 'lib.rs')
         cmd = [tools['kani-driver'], 'lib.rs', '--solver', 'cadical']
         kani = forge.prove(k, tools['forge'], cmd, [GRANT.name, TRUST.name, 'lib.rs'],
-                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5)),
+                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5, receiver_scope=3)),
                            binding, name='bluefin-connect')
         for before, after, reason in [
             ('start_ms <= now_ms', 'true', 'bounded session interval'),
             ('end_ms - start_ms <= SESSION_MS', 'true', 'bounded session interval'),
+            ('generation == expected', 'true', 'current issuer and unambiguous session'),
+            ('shared == folder.is_some()', 'true', 'current issuer and unambiguous session'),
+            ('self.0 == folder', 'self.0.is_some() == folder.is_some()', 'exact library viewer'),
             ('g.scope == scope', 'true', 'exact action and resource'),
             ('now_ms < g.expires_ms', 'now_ms <= g.expires_ms', 'half-open lifetime'),
             ('|| peer.account == owner.account', '|| true', 'account boundary'),
