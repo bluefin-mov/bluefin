@@ -27,6 +27,38 @@ pub const fn session_current(start_ms: i64, end_ms: i64, now_ms: i64) -> bool {
         && end_ms - start_ms <= SESSION_MS
 }
 
+/// Admission from the receiver's verified enrollment or handoff. The
+/// service must match the authenticated device, issuer and account in the
+/// same durable lookup. This witness grants no resource operations itself.
+pub struct SessionScope(Option<u128>);
+
+impl SessionScope {
+    pub fn admit(
+        generation: u64,
+        expected: u64,
+        start: i64,
+        end: i64,
+        now: i64,
+        shared: bool,
+        folder: Option<u128>,
+    ) -> Option<Self> {
+        (generation != 0
+            && generation == expected
+            && session_current(start, end, now)
+            && shared == folder.is_some()
+            && folder != Some(0))
+            .then_some(Self(folder))
+    }
+
+    pub fn shared(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn matches_viewer(&self, folder: Option<u128>) -> bool {
+        self.0 == folder
+    }
+}
+
 /// Account and authenticated endpoint are distinct, both must match exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subject {

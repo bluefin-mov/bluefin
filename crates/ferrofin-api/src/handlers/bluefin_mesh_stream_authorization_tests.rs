@@ -25,6 +25,7 @@ async fn stream_fixture() -> (Fixture, DeviceIdentity, String, MeshAuthorization
         )
         .await
         .unwrap();
+    enrollment(&mut tx, &session).await;
     tx.commit().await.unwrap();
     mesh_test_bearer(&f, &session).await;
     let auth = f
@@ -205,6 +206,7 @@ async fn media_stream_auth_checks_parent_revocation_expiry_and_account() {
             )
             .await
             .unwrap();
+        enrollment(&mut tx, &parent).await;
         tx.commit().await.unwrap();
         delegated(&f, &device, &session, auth.library_user, Some(&parent)).await;
         let viewer = f
@@ -393,6 +395,7 @@ async fn media_stream_auth_rejects_delegation_by_a_guest_even_with_live_ancestor
             .insert_session(&mut tx, id, auth.library_user, &key, "Ancestor", now())
             .await
             .unwrap();
+        enrollment(&mut tx, id).await;
     }
     tx.commit().await.unwrap();
     delegated(&f, &device, &session, auth.library_user, Some(&parent)).await;
@@ -506,5 +509,93 @@ async fn media_stream_auth_requires_current_issuer_and_retains_scope_on_grant_cl
                 .await
                 .is_err()
         );
+    }
+}
+
+#[tokio::test]
+async fn mesh_direct_enrollment_is_required_even_with_an_existing_internal_token() {
+    for change in [
+        "DELETE FROM BluefinMeshInvites",
+        "UPDATE BluefinMeshInvites SET ClaimedDevice=randomblob(1952)",
+        "UPDATE BluefinMeshSessions SET IssuedGeneration=NULL",
+        "UPDATE BluefinMeshAuthority SET Generation=Generation+1",
+        "UPDATE BluefinMeshAuthority SET AuthorityId=randomblob(32)",
+    ] {
+        let (f, device, session, admitted) = stream_fixture().await;
+        sqlx::query(change).execute(f.db.writer()).await.unwrap();
+        assert!(
+            f.service
+                .authorization(&f.state, &device.public_key(), &session, "test")
+                .await
+                .is_err()
+        );
+        assert!(
+            f.service
+                .authorize_stream_part(&device.public_key(), &session, &admitted)
+                .await
+                .is_err()
+        );
+        // The writer must independently reject an attempt to mint a second
+        // token from the now unverified device and account pair.
+        let stamp = chrono::Utc::now().to_rfc3339();
+        let err = sqlx::query("INSERT INTO Devices(AccessToken,AppName,AppVersion,DateCreated,DateLastActivity,DateModified,DeviceId,DeviceName,IsActive,UserId) VALUES(?,?,?,?,?,?,?,?,1,?)")
+            .bind("synthetic-refused-token").bind("Bluefin").bind("1")
+            .bind(&stamp).bind(&stamp).bind(&stamp).bind(&admitted.device_id)
+            .bind("Live issuer test").bind(guid_to_db(admitted.library_user))
+            .execute(f.db.writer()).await.unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().message(),
+            "mesh device grant unavailable"
+        );
+        assert_eq!(f.sessions.mint_attempts(), 0);
+    }
+}
+
+#[tokio::test]
+async fn mesh_router_binds_the_effective_principal_and_device_to_the_admitted_origin() {
+    use crate::auth::AuthenticatedIdentity;
+    use axum::extract::FromRequestParts;
+    use ferrofin_traits::options::AuthorizationInfo;
+
+    let (f, _, _, admitted) = stream_fixture().await;
+    let user = f
+        .state
+        .users
+        .get_user_by_id(admitted.library_user)
+        .await
+        .unwrap()
+        .unwrap();
+    let verified = AuthorizationInfo {
+        user: Some(Arc::new(user)),
+        device_id: Some(admitted.device_id.clone()),
+        is_authenticated: true,
+        ..Default::default()
+    };
+    for case in ["match", "device", "account", "api-key", "portable"] {
+        let mut info = verified.clone();
+        let (mut parts, _) = crate::mesh_transport::forwarded_test_request(
+            "GET",
+            "/Users/Me",
+            vec![],
+            &admitted,
+            "test",
+            false,
+        )
+        .unwrap()
+        .into_parts();
+        match case {
+            "device" => info.device_id = Some("another-device".into()),
+            "account" => info.user = None,
+            "api-key" => info.is_api_key = true,
+            "portable" => {
+                parts
+                    .extensions
+                    .remove::<crate::mesh_transport::MeshOrigin>();
+            }
+            _ => {}
+        }
+        parts.extensions.insert(info);
+        let result = AuthenticatedIdentity::from_request_parts(&mut parts, &f.state).await;
+        assert_eq!(result.is_ok(), case == "match", "{case}");
     }
 }

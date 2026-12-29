@@ -197,7 +197,17 @@ extern "C" {
     #[wasm_bindgen(js_name = bluefinShare)]
     pub fn share();
 }
-// Only the unlocked persistent profile supplies both storage keys.
+// A remembered browser may resume signed shares. Direct account
+// invitations belong to the separate user-verified profile.
+#[cfg(feature = "static-site")]
+pub(super) fn accepts_account_invitation() -> bool {
+    use js_sys::Reflect;
+    persistent_connect()
+        && Reflect::get(&js_sys::global(), &"bluefinConnectStorage".into())
+            .and_then(|profile| Reflect::get(&profile, &"passkeyProfile".into()))
+            .is_ok_and(|flag| flag.as_bool() == Some(true))
+}
+
 // A missing binding must never select an unscoped IndexedDB vault.
 pub(super) fn persistent_connect() -> bool {
     use js_sys::Reflect;

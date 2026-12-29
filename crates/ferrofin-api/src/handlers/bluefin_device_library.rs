@@ -566,9 +566,9 @@ impl Service {
             }
             let active: i64 = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM BluefinDeviceAccess a
-                 JOIN BluefinMeshSessions s ON a.SessionId=s.Id AND a.UserId=s.UserId
+                 JOIN BluefinCurrentSessions s ON a.SessionId=s.Id AND a.UserId=s.UserId
                  AND a.DevicePublicKey=s.DevicePublicKey
-                 WHERE hex(a.Id)=upper(?) AND a.State='consumed' AND s.Revoked=0 AND s.Expires>?)",
+                 WHERE hex(a.Id)=upper(?) AND a.State='consumed' AND s.ValidUntil>?)",
             )
             .bind(&notice.registration_id)
             .bind(now_ms()? as i64)

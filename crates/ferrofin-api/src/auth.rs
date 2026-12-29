@@ -24,9 +24,9 @@
 //! - [`auth_context_layer`] — a middleware that builds a transport-agnostic
 //!   [`RequestContext`] from the request's credential headers + query, asks
 //!   `AuthorizationContext` to parse it into an [`AuthorizationInfo`], and
-//!   stashes that as a request extension. It never rejects: an anonymous request
-//!   still gets a (default) [`AuthorizationInfo`], matching the C# behaviour
-//!   where `[Authorize]` — not the context builder — enforces auth.
+//!   stashes that as a request extension. Anonymous HTTP requests get the
+//!   default [`AuthorizationInfo`]. Mesh requests must match the admitted
+//!   account and device before the route's own policy runs.
 //! - [`RequireAuth`] — a `FromRequestParts` extractor for handlers behind
 //!   `[Authorize]`. It runs `AuthService::authenticate`, yielding the
 //!   authenticated [`AuthorizationInfo`] or a `401`.
@@ -126,15 +126,15 @@ pub(crate) fn request_context(
 /// Middleware that resolves each request's [`AuthorizationInfo`] and stores it as
 /// a request extension for downstream handlers and the [`RequireAuth`] extractor.
 ///
-/// Mounted with [`axum::middleware::from_fn_with_state`]. It is non-rejecting:
+/// Mounted with [`axum::middleware::from_fn_with_state`]. For ordinary HTTP,
 /// a request that fails to parse still proceeds with a default
 /// [`AuthorizationInfo`] (`is_authenticated == false`), so public routes keep
 /// working and protected routes fail later in [`RequireAuth`].
 ///
 /// # Errors
 ///
-/// Never returns `Err`; the signature carries [`ApiError`] only so it composes
-/// with the router's other fallible layers.
+/// Rejects a portable mesh token or a different account or device than
+/// the one admitted by Connect.
 pub async fn auth_context_layer(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
@@ -160,18 +160,20 @@ pub async fn auth_context_layer(
     // Internal mesh bearer material is never a portable HTTP credential, even
     // if a future handler accidentally discloses it. Only the live TLS bridge
     // can construct this private request extension.
-    if info
-        .device_id
-        .as_deref()
-        .is_some_and(|id| id.starts_with("bluefin-mesh:"))
-        && mesh_origin.is_none()
-    {
-        return Err(ApiError::Unauthorized(
-            "Device-bound mesh session required".into(),
-        ));
-    }
+    verify_origin(&parts, &info)?;
     parts.extensions.insert(info);
     Ok(next.run(Request::from_parts(parts, body)).await)
+}
+
+fn verify_origin(parts: &Parts, info: &AuthorizationInfo) -> Result<(), ApiError> {
+    let valid = match parts.extensions.get::<crate::mesh_transport::MeshOrigin>() {
+        Some(origin) => origin.matches(info),
+        None => !info.device_id.as_deref().is_some_and(|id| id.starts_with("bluefin-mesh:")),
+    };
+    if !valid {
+        return Err(ApiError::Unauthorized("Device-bound mesh session required".into()));
+    }
+    Ok(())
 }
 
 /// Resolves credentials without applying a route's authorization policy.
@@ -184,6 +186,7 @@ async fn authenticated_info(
         .get::<AuthorizationInfo>()
         .filter(|info| info.is_authenticated)
     {
+        verify_origin(parts, info)?;
         return Ok(info.clone());
     }
     let ctx = auth_request_context(
@@ -195,6 +198,7 @@ async fn authenticated_info(
     if !info.is_authenticated {
         return Err(ApiError::Unauthorized("invalid credentials".to_owned()));
     }
+    verify_origin(parts, &info)?;
     Ok(info)
 }
 

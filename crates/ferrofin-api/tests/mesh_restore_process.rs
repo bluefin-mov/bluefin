@@ -19,7 +19,7 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::Stdio,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use bluefin_mesh_connect::{
@@ -519,6 +519,12 @@ async fn mesh_get(
         "request":{"method":"GET","path":path,"headers":headers,"body":[]}
     }});
     connection.send(&request).await.unwrap();
+    let response = read_control_response(&mut connection).await;
+    connection.close().await;
+    response
+}
+
+async fn read_control_response(connection: &mut PqcConnection) -> (u16, Vec<u8>) {
     let head: Value = connection.receive().await.unwrap();
     assert_eq!(head["body"]["type"], "response_head");
     let status = u16::try_from(head["body"]["status"].as_u64().unwrap()).unwrap();
@@ -535,7 +541,6 @@ async fn mesh_get(
         assert!(body.len() <= 1024 * 1024);
     }
     assert!(ended, "bounded response must complete");
-    connection.close().await;
     (status, body)
 }
 
@@ -1189,7 +1194,12 @@ async fn enroll_approved_receiver(
     let thief_device = DeviceIdentity::generate().unwrap();
     let thief = PqcEndpoint::client(&thief_device).await.unwrap();
     assert_rejected(&rpc(&thief, address, &enroll).await);
+    let start = Instant::now();
     let receipt = rpc(endpoint, address, &enroll).await;
+    println!(
+        "connect_loopback approved_enrollment_rpc_us={}",
+        start.elapsed().as_micros()
+    );
     assert_eq!(receipt["body"]["type"], "finish_result");
     assert_eq!(receipt["body"]["session"]["kind"], "session");
     assert!(receipt["body"]["session"].get("token").is_none());
@@ -1813,8 +1823,13 @@ async fn actual_binary_device_approval_enrolls_and_recovers_without_passkey_prof
     assert_eq!(me(&endpoint, &address, session).await["Id"], user);
     assert_eq!(rpc(&endpoint, &address, &enroll).await, receipt);
     check_library_and_media(root, &client, &base, admin, &endpoint, &address, session).await;
+    let start = Instant::now();
     restart_process(&context, &mut process).await;
     assert_eq!(me(&endpoint, &address, session).await["Id"], user);
+    println!(
+        "connect_loopback restart_through_me_us={}",
+        start.elapsed().as_micros()
+    );
     assert_eq!(
         me(&second_endpoint, &address, second_session).await["Id"],
         user
@@ -1826,7 +1841,31 @@ async fn actual_binary_device_approval_enrolls_and_recovers_without_passkey_prof
     );
     assert_approved_device_records(&context, session).await;
 
+    // A new connection is not a sufficient revocation test. Exercise the
+    // exact channel and binding which just returned authorized data.
+    let start = Instant::now();
+    let mut live = endpoint.connect_server(&address).await.unwrap();
+    let connect_us = start.elapsed().as_micros();
+    let request = control(&live, session);
+    let start = Instant::now();
+    live.send(&request).await.unwrap();
+    let (status, data) = read_control_response(&mut live).await;
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_slice::<Value>(&data).unwrap()["Id"], user);
+    let me_us = start.elapsed().as_micros();
+    let start = Instant::now();
     let revoked = revoke(&endpoint, &address, session).await;
+    live.send(&request).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), live.receive::<Value>()).await;
+    assert!(
+        matches!(result, Ok(Err(MeshError::Closed | MeshError::Network))),
+        "a retired session must close on the next operation"
+    );
+    println!(
+        "connect_loopback direct_reconnect_us={connect_us} live_me_us={me_us} revoke_through_close_us={}",
+        start.elapsed().as_micros()
+    );
+    live.close().await;
     assert_eq!(revoke(&endpoint, &address, session).await, revoked);
     denied(&endpoint, &address, session).await;
     assert_rejected(&rpc(&endpoint, &address, &enroll).await);

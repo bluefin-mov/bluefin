@@ -263,6 +263,7 @@ def production(inputs):
     control_boundary(inputs, media, ui)
     target = inputs[LINKED_BRIDGE].decode()
     for fragment in (
+        "&& !super::restricted_browser()",
         "pub struct RemoteTarget", "pub struct ScreenRoute", "Selection::new(self.peer.endpoint_id, self.peer.certificate_sha256, role)",
         "selection.admit(current.endpoint_id, current.certificate_sha256, true)",
         "self.grant.current(", "ensure_current().is_ok() && self.epoch.has_changed().is_ok()",

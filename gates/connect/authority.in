@@ -86,3 +86,29 @@ fn bounded_session() {
     kani::cover!(!permitted && now == end && start < end);
     kani::cover!(!permitted && start > now && end > start);
 }
+
+// The receiver has already matched the issuer, authenticated device and
+// enrollment in one trusted database snapshot. Prove all remaining admission
+// inputs and the exact match to the viewer used by the response writer.
+#[kani::proof]
+fn receiver_scope() {
+    let generation: u64 = kani::any();
+    let current: u64 = kani::any();
+    let start: i64 = kani::any();
+    let end: i64 = kani::any();
+    let now: i64 = kani::any();
+    let shared: bool = kani::any();
+    let folder: Option<u128> = kani::any();
+    let viewer: Option<u128> = kani::any();
+    let scope = SessionScope::admit(generation, current, start, end, now, shared, folder);
+    let valid = generation > 0 && generation == current && session_current(start, end, now)
+        && match folder { Some(id) => shared && id != 0, None => !shared };
+    assert!(scope.is_some() == valid, "current issuer and unambiguous session");
+    if let Some(scope) = scope {
+        assert!(scope.shared() == shared);
+        assert!(scope.matches_viewer(viewer) == (folder == viewer), "exact library viewer");
+        kani::cover!(shared && scope.matches_viewer(viewer));
+        kani::cover!(!shared && scope.matches_viewer(viewer));
+        kani::cover!(shared && viewer.is_some() && !scope.matches_viewer(viewer));
+    }
+}

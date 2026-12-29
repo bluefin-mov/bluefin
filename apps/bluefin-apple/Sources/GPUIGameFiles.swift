@@ -3,7 +3,6 @@ import CoreFoundation
 import CryptoKit
 import Foundation
 import UIKit
-import WebKit
 
 enum GPUIGameFileRules {
     struct Record: Sendable { let title: String; let url: URL; let digest: String; let kind: String; let limit: Int }
@@ -168,14 +167,14 @@ private final class GPUIGameRedirects: NSObject, URLSessionTaskDelegate, @unchec
         if let exportFolder { try? FileManager.default.removeItem(at:exportFolder) }
         exportFolder = nil
     }
-    private func presenter(_ view: WKWebView) -> UIViewController? {
+    private func presenter(_ view: UIView) -> UIViewController? {
         guard view.window?.isKeyWindow == true, UIApplication.shared.applicationState == .active,
               let root = view.window?.rootViewController else { return nil }
         var top = root
         while let shown = top.presentedViewController { top = shown }
         return top.isBeingDismissed ? nil : top
     }
-    private func ask(_ view: WKWebView, address: String?, automatic: Bool = false) async -> String? {
+    private func ask(_ view: UIView, address: String?, automatic: Bool = false) async -> String? {
         guard let presenter = presenter(view), dialog == nil else { return nil }
         return await withCheckedContinuation { continuation in
             promptReply = { continuation.resume(returning:$0) }
@@ -207,7 +206,7 @@ private final class GPUIGameRedirects: NSObject, URLSessionTaskDelegate, @unchec
         }
         try Task.checkCancellation(); return data
     }
-    func receive(_ input: [String:Any], view: WKWebView, reply: @escaping (Any?,String?) -> Void) {
+    func receive(_ input: [String:Any], view: UIView, reply: @escaping (Any?,String?) -> Void) {
         guard let op = input["op"] as? String else { reply(nil,"Invalid game action"); return }
         if op == "cancel" { cancel(includeShare:false); reply(["ok":true],nil); return }
         if op == "export" {

@@ -243,8 +243,8 @@ impl super::Service {
                 return Err(invalid_return());
             }
             let active: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM BluefinMeshSessions
-                 WHERE Id=? AND UserId=? AND DevicePublicKey=? AND Revoked=0 AND Expires>?)",
+                "SELECT EXISTS(SELECT 1 FROM BluefinCurrentSessions
+                 WHERE Id=? AND UserId=? AND DevicePublicKey=? AND Shared=0 AND ValidUntil>?)",
             )
             .bind(row.get::<Option<String>, _>("OutcomeId"))
             .bind(super::guid_to_db(user))

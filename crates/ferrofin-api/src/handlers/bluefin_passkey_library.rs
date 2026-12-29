@@ -49,8 +49,8 @@ impl Service {
         let _permit = self.operations.try_acquire().map_err(|_| failed())?;
         let _gate = self.gate.lock().await;
         let user: String = sqlx::query_scalar(
-            "SELECT UserId FROM BluefinMeshSessions
-            WHERE Id=? AND DevicePublicKey=? AND Revoked=0 AND Expires>?",
+            "SELECT UserId FROM BluefinCurrentSessions
+            WHERE Id=? AND DevicePublicKey=? AND ValidUntil>?",
         )
         .bind(&r.session_id)
         .bind(peer)
@@ -80,8 +80,8 @@ impl Service {
         // account's listener, even if an unrelated device supplies the same ID.
         let changed = sqlx::query(
             "INSERT INTO BluefinPasskeyLibraries(SessionId,Listener,Verifier,Sealed)
-            SELECT Id,?,?,? FROM BluefinMeshSessions WHERE Id=? AND DevicePublicKey=? AND UserId=?
-            AND Revoked=0 AND Expires>? AND ((SELECT COUNT(*) FROM BluefinPasskeyLibraries)<?
+            SELECT Id,?,?,? FROM BluefinCurrentSessions WHERE Id=? AND DevicePublicKey=? AND UserId=?
+            AND ValidUntil>? AND ((SELECT COUNT(*) FROM BluefinPasskeyLibraries)<?
               OR EXISTS (SELECT 1 FROM BluefinPasskeyLibraries WHERE SessionId=?))
             ON CONFLICT(SessionId) DO UPDATE SET Sealed=excluded.Sealed
             WHERE Listener=excluded.Listener AND Verifier=excluded.Verifier",
@@ -122,8 +122,8 @@ impl Service {
         self.live().await?;
         let row = sqlx::query(
             "SELECT s.UserId, b.Sealed FROM BluefinPasskeyLibraries b
-            JOIN BluefinMeshSessions s ON s.Id=b.SessionId
-            WHERE b.Listener=? AND b.Verifier=? AND s.Revoked=0 AND s.Expires>?",
+            JOIN BluefinCurrentSessions s ON s.Id=b.SessionId
+            WHERE b.Listener=? AND b.Verifier=? AND s.ValidUntil>?",
         )
         .bind(seed.as_slice())
         .bind(verifier.as_slice())
@@ -187,7 +187,7 @@ impl Service {
                 crate::mesh_transport::require_network(&state).is_ok() && self.live().await.is_ok();
             let seeds: Vec<[u8; 32]> = if enabled {
                 sqlx::query_scalar::<_,Vec<u8>>("SELECT b.Listener FROM BluefinPasskeyLibraries b
-                    JOIN BluefinMeshSessions s ON s.Id=b.SessionId WHERE s.Revoked=0 AND s.Expires>? LIMIT ?")
+                    JOIN BluefinCurrentSessions s ON s.Id=b.SessionId WHERE s.ValidUntil>? LIMIT ?")
                     .bind(now()).bind(LIMIT).fetch_all(self.db.pool()).await.unwrap_or_default()
                     .into_iter().filter_map(|b| b.try_into().ok()).collect()
             } else {
