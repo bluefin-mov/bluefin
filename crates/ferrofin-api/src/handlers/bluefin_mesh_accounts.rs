@@ -14,7 +14,7 @@ use axum::{
 };
 use bluefin_mesh_connect::native::{DirectRoutes, PqcEndpoint, verify_device_signature};
 use bluefin_mesh_connect::protocol::{Envelope, FinishRejectionReason, Request, Response};
-use bluefin_mesh_connect::resource_grant::{SESSION_MS, session_current};
+use bluefin_mesh_connect::resource_grant::{SESSION_MS, SessionScope, session_current};
 use bluefin_mesh_connect::{
     ConnectInvite, InviteIntent, QrAppearance, QrRenderer, QrTheme, ServerAddress,
     launch::WebLaunchBase,
@@ -106,7 +106,7 @@ fn name_valid(name: &str) -> bool {
 /// Internal server authorization. Never serialize it into a mesh response.
 pub struct MeshAuthorization {
     pub(crate) library_user: Uuid,
-    pub(crate) shared: bool,
+    pub(crate) scope: SessionScope,
     /// Server-owned account token used for internal router authorization.
     pub token: Secret,
     /// Authenticated mesh device identity supplied to the server router.
@@ -442,7 +442,9 @@ impl Service {
 
     async fn live(&self) -> Result<(), ApiError> {
         let current: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT LiveEpoch FROM BluefinMeshAuthority WHERE Id=1")
+            sqlx::query_scalar("SELECT LiveEpoch FROM BluefinMeshAuthority WHERE Id=1 AND AuthorityId=? AND Generation=?")
+                .bind(self.authority.as_slice())
+                .bind(i64::try_from(self.generation).map_err(storage)?)
                 .fetch_optional(self.db.pool())
                 .await
                 .map_err(storage)?;
@@ -453,7 +455,9 @@ impl Service {
     }
     async fn live_tx(&self, tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), ApiError> {
         let current: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT LiveEpoch FROM BluefinMeshAuthority WHERE Id=1")
+            sqlx::query_scalar("SELECT LiveEpoch FROM BluefinMeshAuthority WHERE Id=1 AND AuthorityId=? AND Generation=?")
+                .bind(self.authority.as_slice())
+                .bind(i64::try_from(self.generation).map_err(storage)?)
                 .fetch_optional(&mut **tx)
                 .await
                 .map_err(storage)?;
@@ -993,7 +997,7 @@ impl Service {
             }
             if saved["body"]["session"]["kind"]=="session" {
                 let id=saved["body"]["session"]["id"].as_str().ok_or_else(failed)?;
-                let active:Option<String>=sqlx::query_scalar("SELECT UserId FROM BluefinMeshSessions WHERE Id=? AND DevicePublicKey=? AND Revoked=0 AND Expires>?")
+                let active:Option<String>=sqlx::query_scalar("SELECT UserId FROM BluefinCurrentSessions WHERE Id=? AND DevicePublicKey=? AND ValidUntil>?")
                     .bind(id).bind(peer).bind(now()).fetch_optional(self.db.pool()).await.map_err(storage)?;
                 let unavailable: fn() -> ApiError = if matches!(request, Request::DeviceEnroll { .. }) {
                     used
@@ -1897,9 +1901,11 @@ impl Service {
         label: &str,
         created: i64,
     ) -> Result<(), ApiError> {
-        sqlx::query("INSERT INTO BluefinMeshSessions(Id,UserId,DevicePublicKey,DeviceLabel,DeviceId,Created,Expires) VALUES(?,?,?,?,?,?,?)")
+        sqlx::query("INSERT INTO BluefinMeshSessions(Id,UserId,DevicePublicKey,DeviceLabel,DeviceId,Created,Expires,IssuedBy,IssuedGeneration) VALUES(?,?,?,?,?,?,?,?,?)")
             .bind(id).bind(guid_to_db(user)).bind(peer).bind(label).bind(format!("bluefin-mesh:{id}"))
-            .bind(created).bind(created+SESSION_MS).execute(&mut **tx).await.map_err(storage)?;
+            .bind(created).bind(created.checked_add(SESSION_MS).ok_or_else(failed)?)
+            .bind(self.authority.as_slice()).bind(i64::try_from(self.generation).map_err(storage)?)
+            .execute(&mut **tx).await.map_err(storage)?;
         Ok(())
     }
     async fn status(&self, state: &AppState, peer: &[u8], handle: &str) -> Result<Value, ApiError> {
@@ -1968,10 +1974,12 @@ impl Service {
             id
         };
         let expiry: Option<i64> = sqlx::query_scalar(
-            "SELECT Expires FROM BluefinMeshSessions WHERE Id=? AND Revoked=0 AND Expires>?",
+            "SELECT ValidUntil FROM BluefinCurrentSessions WHERE Id=? AND Shared=0 AND ValidUntil>? AND DevicePublicKey=? AND UserId=?",
         )
         .bind(&id)
         .bind(now())
+        .bind(peer)
+        .bind(guid_to_db(user))
         .fetch_optional(self.db.pool())
         .await
         .map_err(storage)?;
@@ -2001,24 +2009,34 @@ impl Service {
             return Err(failed());
         }
         let row = sqlx::query(
-            "SELECT UserId,DeviceId,DeviceLabel,Shared AS shared,ValidFrom,ValidUntil
-             FROM BluefinBoundSessions WHERE Id=? AND DevicePublicKey=? AND LiveEpoch=?",
+            "SELECT UserId,DeviceId,DeviceLabel,Shared,FolderId,ValidFrom,ValidUntil,Generation
+             FROM BluefinVerifiedSessions WHERE Id=? AND DevicePublicKey=? AND LiveEpoch=? AND AuthorityId=?",
         )
         .bind(session_id)
         .bind(peer)
         .bind(self.epoch.as_slice())
+        .bind(self.authority.as_slice())
         .fetch_optional(self.db.pool())
         .await
         .map_err(storage)?
         .ok_or_else(failed)?;
-        if !session_current(row.get("ValidFrom"), row.get("ValidUntil"), now()) {
-            return Err(failed());
-        }
+        let folder = row.get::<Option<String>, _>("FolderId")
+            .map(|id| Uuid::parse_str(&id).map(|v| v.as_u128()))
+            .transpose().map_err(|_| failed())?;
+        let scope = SessionScope::admit(
+            u64::try_from(row.get::<i64, _>("Generation")).map_err(storage)?,
+            self.generation,
+            row.get("ValidFrom"),
+            row.get("ValidUntil"),
+            now(),
+            row.get("Shared"),
+            folder,
+        ).ok_or_else(failed)?;
         let user = Uuid::parse_str(&row.get::<String, _>("UserId")).map_err(|_| failed())?;
         self.account_allowed(state, user).await?;
         let library_user = user;
         let viewer = self.session_viewer(state, session_id, user).await?;
-        if row.get::<bool, _>("shared") != viewer.is_some() {
+        if !scope.matches_viewer(viewer.map(|v| v.folder.as_u128())) {
             return Err(failed());
         }
         let user = viewer.map_or(user, |v| v.user);
@@ -2043,7 +2061,7 @@ impl Service {
                     .access_token
             }
         };
-        Ok(MeshAuthorization { library_user, shared: row.get("shared"), token, device_id, viewer })
+        Ok(MeshAuthorization { library_user, scope, token, device_id, viewer })
     }
 }
 #[derive(Deserialize)]

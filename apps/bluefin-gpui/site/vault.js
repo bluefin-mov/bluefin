@@ -278,7 +278,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
   const stable = result.results.second
   const {remote, updates} = await personalAuthorities(stable, header.id, credential.response).catch(() => undefined) ?? {}
   const rejoin = await libraryReturn(stable, header.id)
-  const connect = Object.freeze({namespace: header.space ?? url64(salt), deviceKey, libraryKey, rejoin, mediaKey})
+  const connect = Object.freeze({passkeyProfile:true, namespace: header.space ?? url64(salt), deviceKey, libraryKey, rejoin, mediaKey})
   const additionalData = encoder.encode(JSON.stringify([location.origin, header]))
   let last = previous
   const values = new Map()
@@ -327,6 +327,27 @@ export async function openProfile(onConflict, discover = false, backup = null) {
   } else if (!saved) await persist()
   if (!creating) refreshPasskeyLabel(rpId, credential.response)
   localStorage.removeItem(PENDING)
+  const queue = queuedPreferences(values, persist, onConflict)
+  async function saveProfile() {
+    const {snapshot} = await import('./recovery.js')
+    await queue.flush()
+    const before = last
+    const records = await snapshot(connect)
+    if (queue.failed() || before !== last || localStorage.getItem(STORE) !== last) throw Error('Profile changed')
+    const iv = random(12)
+    const data = encoder.encode(JSON.stringify({preferences: [...values], records}))
+    try {
+      const body = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: context}, recoveryKey, data)
+      const file = new Blob([JSON.stringify({...envelope, iv: base64(iv), ciphertext: base64(new Uint8Array(body))})],
+        {type: 'application/octet-stream'})
+      if (file.size > fileLimit) throw Error('Profile too large')
+      return file
+    } finally { data.fill(0) }
+  }
+  return { preferences:queue.preferences, connect, remote, updates, saveProfile, flush:queue.flush }
+}
+
+function queuedPreferences(values, persist, onConflict) {
   let pending = Promise.resolve()
   let failed = false
   const preferences = Object.freeze({
@@ -341,23 +362,7 @@ export async function openProfile(onConflict, discover = false, backup = null) {
       })
     }
   })
-  async function saveProfile() {
-    const {snapshot} = await import('./recovery.js')
-    await pending
-    const before = last
-    const records = await snapshot(connect)
-    if (failed || before !== last || localStorage.getItem(STORE) !== last) throw Error('Profile changed')
-    const iv = random(12)
-    const data = encoder.encode(JSON.stringify({preferences: [...values], records}))
-    try {
-      const body = await crypto.subtle.encrypt({name: 'AES-GCM', iv, additionalData: context}, recoveryKey, data)
-      const file = new Blob([JSON.stringify({...envelope, iv: base64(iv), ciphertext: base64(new Uint8Array(body))})],
-        {type: 'application/octet-stream'})
-      if (file.size > fileLimit) throw Error('Profile too large')
-      return file
-    } finally { data.fill(0) }
-  }
-  return { preferences, connect, remote, updates, saveProfile, flush: () => pending }
+  return {preferences, flush:() => pending, failed:() => failed}
 }
 
 // ES256 assertions carry a DER SEQUENCE of two positive INTEGERs. Web Crypto
@@ -413,4 +418,83 @@ export function temporaryProfile() {
     }
   })
   return {temporary:true, preferences, connect:Object.freeze({temporary:true}), flush:async () => {}}
+}
+
+// A local wrapping key only. Connect still generates its own installation
+// identity, journals the peer approval and resumes each library at its issuer.
+// Any script running on this origin can use this key. It must never derive
+// account, recovery, Remote, library-return or software update authority.
+const installation = 'bluefin.restricted.v1'
+export async function browserProfile(onConflict) {
+  return navigator.locks.request(installation, async () => {
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open(installation, 1)
+      let blocked = false
+      open.onupgradeneeded = () => open.result.createObjectStore('local')
+      open.onblocked = () => { blocked = true; reject(Error('Close other Bluefin tabs')) }
+      open.onerror = () => reject(open.error)
+      open.onsuccess = () => blocked ? open.result.close() : resolve(open.result)
+    })
+    try {
+      const saved = await new Promise((resolve, reject) => {
+        const tx = db.transaction('local')
+        const read = tx.objectStore('local').get('installation')
+        tx.oncomplete = () => resolve(read.result)
+        tx.onabort = () => reject(tx.error)
+      })
+      if (saved === undefined) {
+        const bytes = random(32)
+        const key = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveKey'])
+          .finally(() => bytes.fill(0))
+        const record = {key, namespace:url64(random(32))}
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('local','readwrite')
+          tx.objectStore('local').add(record,'installation')
+          tx.oncomplete = resolve
+          tx.onabort = () => reject(tx.error)
+        })
+        return restrictedProfile(record, onConflict)
+      }
+      return restrictedProfile(saved, onConflict)
+    } finally { db.close() }
+  })
+}
+
+async function restrictedProfile({key, namespace}, onConflict) {
+  if (!(key instanceof CryptoKey) || key.extractable || key.algorithm.name !== 'HKDF' ||
+      key.usages.join() !== 'deriveKey' || typeof namespace !== 'string' ||
+      !/^[A-Za-z0-9_-]{43}$/.test(namespace)) throw Error('Invalid browser installation')
+  const salt = encoder.encode(JSON.stringify([location.origin, installation, namespace]))
+  const [deviceKey, libraryKey, mediaKey, settings] = await Promise.all(
+    ['device','library','media','settings'].map(purpose => crypto.subtle.deriveKey({
+      name:'HKDF', hash:'SHA-384', salt, info:encoder.encode(purpose)
+    }, key, {name:'AES-GCM',length:256}, false, ['encrypt','decrypt'])))
+  const connect = Object.freeze({restricted:true, namespace, deviceKey, libraryKey, mediaKey})
+  const store = installation + '.' + namespace
+  let last = localStorage.getItem(store)
+  const values = new Map()
+  if (last !== null) {
+    const {iv, body} = JSON.parse(last)
+    const clear = new Uint8Array(await crypto.subtle.decrypt({
+      name:'AES-GCM', iv:decode(iv), additionalData:salt
+    }, settings, decode(body)))
+    try {
+      for (const [k,v] of JSON.parse(new TextDecoder().decode(clear))) {
+        if (!preference(k) || typeof v !== 'string') throw Error('Invalid preference')
+        values.set(k,v)
+      }
+    } finally { clear.fill(0) }
+  }
+  async function persist() {
+    const iv = random(12)
+    const body = await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:salt},
+      settings, encoder.encode(JSON.stringify([...values])))
+    const next = JSON.stringify({iv:base64(iv),body:base64(new Uint8Array(body))})
+    await navigator.locks.request(store, () => {
+      if (localStorage.getItem(store) !== last) throw Error('Installation changed')
+      localStorage.setItem(store, next)
+      last = next
+    })
+  }
+  return {connect, ...queuedPreferences(values, persist, onConflict)}
 }

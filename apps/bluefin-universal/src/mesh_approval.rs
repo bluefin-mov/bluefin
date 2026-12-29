@@ -156,6 +156,9 @@ async fn restore_host(saved: &Saved, journal: &ReturnJournal, generation: u64) -
 
 /// The request is stored before its public QR can leave this operation.
 pub async fn request_access(remember: bool) -> Result<Value> {
+    if crate::web_device_links::restricted_browser() {
+        return Err("Use a trusted device for account enrollment.".into());
+    }
     let _operation = Operation::enter()?;
     let generation = RETURN_GENERATION.with(Cell::get);
     select_connection_storage(remember).await?;
@@ -312,6 +315,9 @@ struct OutboxOwner {
     installation_fingerprint: [u8; 32],
 }
 async fn issuer_owner() -> Result<(OutboxOwner, Rc<Connected>)> {
+    if crate::web_device_links::restricted_browser() {
+        return Err("Use a trusted device for account enrollment.".into());
+    }
     use sha2::{Digest, Sha256};
     let vault = Vault::load().await?;
     let saved = vault

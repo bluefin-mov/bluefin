@@ -365,15 +365,10 @@ impl Service {
                 .get::<Option<String>, _>("SessionId")
                 .ok_or_else(failed)?;
             let active: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM BluefinMeshSessions
-                 WHERE Id=?1 AND DevicePublicKey=?2 AND UserId=?3 AND Revoked=0 AND Expires>?4
-                 AND EXISTS (SELECT 1 FROM BluefinDeviceAccess a JOIN BluefinEligibleFolders f
-                   ON f.UserId=a.UserId AND f.FolderId=a.FolderId WHERE a.SessionId=?1)
-                 AND NOT EXISTS (SELECT 1 FROM BluefinDeviceAccess a WHERE a.SessionId=?1
-                  AND a.ParentSessionId IS NOT NULL AND (a.ApprovedExpires<=?4 OR NOT EXISTS (
-                    SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=a.ParentSessionId
-                     AND p.UserId=?3 AND p.DevicePublicKey!=?2 AND p.Revoked=0 AND p.Expires>?4
-                     AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)))))",
+                "SELECT EXISTS(SELECT 1 FROM BluefinCurrentSessions s
+                 JOIN BluefinEligibleFolders f ON f.UserId=s.UserId AND f.FolderId=s.FolderId
+                 WHERE s.Id=?1 AND s.DevicePublicKey=?2 AND s.UserId=?3 AND s.Shared=1
+                   AND s.ValidUntil>?4)",
             )
             .bind(&session)
             .bind(device.peer)
@@ -440,8 +435,8 @@ impl Service {
                AND EXISTS (SELECT 1 FROM BluefinEligibleFolders f
                  WHERE f.UserId=BluefinDeviceAccess.UserId AND f.FolderId=BluefinDeviceAccess.FolderId)
                AND (ParentSessionId IS NULL OR EXISTS (
-                 SELECT 1 FROM BluefinMeshSessions p WHERE p.Id=BluefinDeviceAccess.ParentSessionId
-                 AND p.UserId=BluefinDeviceAccess.UserId AND p.Revoked=0 AND p.Expires>=?
+                 SELECT 1 FROM BluefinCurrentSessions p WHERE p.Id=BluefinDeviceAccess.ParentSessionId
+                 AND p.UserId=BluefinDeviceAccess.UserId AND p.Shared=0 AND p.ValidUntil>=?
                  AND p.DevicePublicKey!=BluefinDeviceAccess.DevicePublicKey
                  AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)))
                AND NOT EXISTS(SELECT 1 FROM Permissions WHERE UserId=BluefinDeviceAccess.UserId AND Kind=? AND Value!=0)
@@ -767,8 +762,8 @@ impl Service {
         let mut approved_expires = now().checked_add(SESSION_MS).ok_or_else(failed)?;
         if let Some(session) = parent {
             let end: i64 = sqlx::query_scalar(
-                "SELECT Expires FROM BluefinMeshSessions p WHERE p.Id=? AND p.UserId=?
-                 AND p.Revoked=0 AND p.Expires>? AND p.DevicePublicKey!=?
+                "SELECT ValidUntil FROM BluefinCurrentSessions p WHERE p.Id=? AND p.UserId=?
+                 AND p.Shared=0 AND p.ValidUntil>? AND p.DevicePublicKey!=?
                  AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)")
                 .bind(session).bind(&own).bind(now()).bind(row.get::<Vec<u8>, _>("DevicePublicKey"))
                 .fetch_optional(&mut *tx).await.map_err(storage)?.ok_or_else(failed)?;
@@ -878,10 +873,8 @@ async fn grant_account(
     let user = own_account(auth)?;
     let Some(session) = parent else { return Ok(user) };
     let library: String = sqlx::query_scalar(
-        "SELECT s.UserId FROM BluefinMeshSessions s
-         LEFT JOIN BluefinSessionViewers v ON v.SessionId=s.Id
-         WHERE s.Id=? AND s.Revoked=0 AND s.Expires>?
-         AND CASE WHEN v.SessionId IS NULL THEN s.UserId ELSE v.ViewerId END=?",
+        "SELECT UserId FROM BluefinCurrentSessions
+         WHERE Id=? AND Shared=0 AND ValidUntil>? AND UserId=?",
     )
     .bind(&session.0.0).bind(now()).bind(guid_to_db(user))
     .fetch_optional(owner(state)?.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;

@@ -706,6 +706,11 @@ export function closeConnect() {
 }
 
 // No endpoint IDs, credentials or share codes are included in this view.
+function receiveOnly() {
+  const profile = globalThis.bluefinConnectStorage
+  return profile?.restricted || profile?.temporary
+}
+
 function deviceRow(device) {
   const row = document.createElement('article')
   row.className = 'peer'
@@ -732,6 +737,7 @@ function deviceRow(device) {
   const reset = () => {
     actions.replaceChildren()
     for (const access of device.access || []) {
+      if (access.grant && receiveOnly()) continue
       if (!access.grant && device.access.length === 1 && device.canStop) continue
       const title = (access.grant ? 'Share ' : 'Stop sharing ') + access.label
       actions.append(button(title, () => {
@@ -780,8 +786,9 @@ export function updateConnect(raw) {
   const selected = next.selectedLibrary
   const missing = next.peers && !next.libraries?.length
   text('linked-info', missing ? 'Looking for a shared library. You can close Connect while Bluefin checks.' :
+    receiveOnly() ? 'Linked. The owner approves each library separately.' :
     next.devices?.some(d => d.access?.some(a => a.grant)) ? 'Share a library with this device? Choose Share below or select Done to keep access unchanged.' : 'Your devices are linked. You can manage library access below.')
-  visible('policy',idle && !next.received && !!selected)
+  visible('policy',!receiveOnly() && !next.received && !!selected)
   text('audience',sharingNote(next))
   visible('network',idle && !next.received && !!next.peers)
   const route = next.libraryPath === 'peer' ? 'Library connected through a linked device' :
@@ -792,10 +799,11 @@ export function updateConnect(raw) {
   const recovery = ({finding:'Looking for your library with this passkey…',saved:'Library saved with your passkey.',
     unsaved:'This library is available here. Passkey recovery is unavailable.',unreachable:'No library found with this passkey yet. Linked devices will keep checking.'})[next.passkey]
   const temporary = globalThis.bluefinConnectStorage?.temporary
-  visible('passkey',(temporary || !!recovery) && !pending && !next.received)
-  text('passkey',temporary ? 'For this tab only. Locking or reloading clears these links. Ask the owner to share a library separately.' : recovery || '')
+  const restricted = globalThis.bluefinConnectStorage?.restricted
+  visible('passkey',(restricted || temporary || !!recovery) && !pending && !next.received)
+  text('passkey',restricted ? 'Approve this browser on your trusted device. Share each library separately. Anyone using this browser profile can reopen approved libraries.' : temporary ? 'For this tab only. Locking or reloading clears these links. Ask the owner to share a library separately.' : recovery || '')
   visible('storage',idle && !next.received)
-  visible('find',!temporary && idle && !next.received && (missing || next.passkey === 'unreachable'))
+  visible('find',!restricted && !temporary && idle && !next.received && (missing || next.passkey === 'unreachable'))
   visible('success',success)
   visible('install',success && document.documentElement.hasAttribute('data-installable'))
   visible('start', idle && !next.received && !success)

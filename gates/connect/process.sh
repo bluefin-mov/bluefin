@@ -37,7 +37,11 @@ for name in \
     standalone_peer::actual_binary_standalone_pairing_preserves_library_identity_and_requires_admin \
     local_owner::actual_binary_local_owner_shares_only_selected_existing_library_with_linked_peer
 do
-    cargo test --locked -p ferrofin-api --test mesh_restore_process -- --ignored --exact "$name" \
+    options=()
+    if [[ $name == actual_binary_device_approval_enrolls_and_recovers_without_passkey_profile ]]; then
+        options=(--show-output)
+    fi
+    cargo test --locked -p ferrofin-api --test mesh_restore_process -- --ignored --exact "$name" "${options[@]}" \
         | tee "$out/$name.log"
     grep -Fxq "test $name ... ok" "$out/$name.log"
 done

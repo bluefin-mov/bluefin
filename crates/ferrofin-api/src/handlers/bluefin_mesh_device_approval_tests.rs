@@ -822,12 +822,19 @@ async fn mesh_automatic_approval_return_saves_then_enrolls_the_same_key_over_rea
     let approval = ConnectInvite::parse(issued["code"].as_str().unwrap()).unwrap();
     let payload =
         json!({"deviceRequest":request,"code":issued["code"],"deliveryId":"e0".repeat(32)});
-    let (status, pending) = post_json(
-        app.clone(),
-        "/Bluefin/Accounts/Mesh/DeviceRequest/Deliver",
-        payload.clone(),
-    )
-    .await;
+    // Start two actual HTTP deliveries. The single-flight limit must
+    // refuse contention without granting a session or losing the retry.
+    let route = "/Bluefin/Accounts/Mesh/DeviceRequest/Deliver";
+    let (first, second) = tokio::join!(
+        post_json(app.clone(), route, payload.clone()),
+        post_json(app.clone(), route, payload.clone()),
+    );
+    let ((status, pending), (busy, _)) = if first.0 == StatusCode::OK {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(busy, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(status, StatusCode::OK, "{pending}");
     assert_eq!(pending["state"], "pending");
     assert_eq!(pending["requestHash"], preview["requestHash"]);
