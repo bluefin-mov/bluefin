@@ -532,6 +532,17 @@ import Network
             try? FileHandle.standardOutput.write(contentsOf: Data(("Bluefin QA " + text + "\n").utf8))
         }
         log("native=\(error?.code ?? 0) underlying=\(code ?? 0) event=\(event?.errorStatusCode ?? 0) flags=\(facts)")
+        // Distinguish the entry manifest from child routes without logging
+        // an asset URL, capability, account, media identifier or title.
+        let route = event?.uri.flatMap { URL(string: $0) }?.lastPathComponent
+        let kind = route == nil ? "unknown" : (route == "0" ? "entry" : "child")
+        let known: Set<String> = ["mkv", "mp4", "mpegts", "avi", "mov", "m4v", "webm",
+                                  "h264", "hevc", "mpeg2video", "vp9", "av1", "aac", "ac3",
+                                  "eac3", "truehd", "dts", "flac", "mp3", "opus"]
+        let codecs = ([source?.Container] + (source?.MediaStreams?.prefix(8).map { $0.Codec } ?? []))
+            .compactMap { $0?.lowercased() }.filter { known.contains($0) }.joined(separator: ",")
+        let length = (self.item.RunTimeTicks ?? 0) / 10_000_000
+        log("manifest=\(kind) seconds=\(length) formats=\(codecs)")
         guard let proxyId else { return }
         Task {
             let response: MediaFailureReply? = try? await RustBridge.call(

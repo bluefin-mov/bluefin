@@ -893,7 +893,7 @@ private struct ShelfDetail: View {
                     store.startupObservation = nil
                 }
                 guard self.receive(row ? .playPause : .select) else { log("select rejected"); return }
-                var initialPosition: Double?
+                var initialPosition: Double?, motion: Double?
                 var previousState = "", played: Double?
                 for _ in 0..<460 {
                     try? await Task.sleep(nanoseconds: 50_000_000)
@@ -925,11 +925,15 @@ private struct ShelfDetail: View {
                         played = elapsed
                         initialPosition = position
                     }
+                    if let initialPosition, motion == nil, position > initialPosition + 0.001 {
+                        motion = elapsed
+                        log("motionMs=\(Int(elapsed * 1000))")
+                    }
                     if let played, let initialPosition, elapsed - played > 8 {
                         let delta = initialPosition - Double(expected.resumeTicks) / 10_000_000
                         let progress = position - initialPosition
                         log("startMs=\(Int(played * 1000)) offsetError=\(delta) advanced=\(progress)")
-                        log(abs(delta) <= 1 && progress > 6 && playback.failure == nil
+                        log(played <= 10 && motion != nil && abs(delta) <= 1 && progress > 6 && playback.failure == nil
                             ? "resume verified" : "resume mismatch or stall")
                         store.dismissPlayback()
                         return
