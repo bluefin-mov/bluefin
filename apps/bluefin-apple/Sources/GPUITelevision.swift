@@ -831,7 +831,7 @@ private struct ShelfDetail: View {
                 guard self.clock === link, let store = self.store, store.signedIn,
                       self.remote.isUserInteractionEnabled else { log("no library"); return }
                 try? await Task.sleep(nanoseconds: 700_000_000)
-                log("initial " + focus())
+                log("initial feature=\(focus().contains("feature-start"))")
                 if ProcessInfo.processInfo.arguments.contains("--bluefin-dvr-check") {
                     do {
                         _ = try await self.library?.respond(Data(#"{"op":"recordings"}"#.utf8))
@@ -846,7 +846,7 @@ private struct ShelfDetail: View {
                     self.receive(.right)
                     try? await Task.sleep(nanoseconds: 350_000_000)
                 }
-                log("target " + focus())
+                log("target feature=\(focus().contains("feature-start"))")
                 guard focus().contains("feature-start") else { log("no feature"); return }
                 // The displayed feature can rotate or remain selected across a home
                 // refresh. Its Play button need not point at resume.first.
@@ -867,7 +867,13 @@ private struct ShelfDetail: View {
                     log("selected ms=\(Int((CACurrentMediaTime() - start) * 1000))")
                     return true
                 }
-                defer { library.resumeCheck = nil }
+                store.startupObservation = { stage in
+                    log("stage=\(stage.rawValue) ms=\(Int((CACurrentMediaTime() - start) * 1000))")
+                }
+                defer {
+                    library.resumeCheck = nil
+                    store.startupObservation = nil
+                }
                 guard self.receive(.select) else { log("select rejected"); return }
                 var initialPosition: Double?
                 var previousState = "", played: Double?
