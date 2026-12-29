@@ -532,6 +532,14 @@ try {
     await done.tap()
     await page.locator('#pair-close').tap()
     await page.locator('#connect-dialog').waitFor({state:'hidden'})
+    // The toolbar dialog now returns to Home. Enter Settings independently
+    // through More, with Settings last in this fresh profile's 17 sections.
+    await page.waitForTimeout(350)
+    await capture('home-after-connect')
+    await page.touchscreen.tap(344,802)
+    await page.waitForTimeout(350)
+    for (let i=1;i<17;++i) await page.keyboard.press('ArrowDown')
+    await page.keyboard.press('Enter')
     await page.waitForTimeout(650)
     await capture('settings')
     await page.touchscreen.tap(114,164)
