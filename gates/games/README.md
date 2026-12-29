@@ -124,3 +124,18 @@ match these lexical expressions. This is a work inventory for review and
 subsequent proofs, with no inference that a matched site has a defect or that
 an unmatched site is safe. Vendor, generated build output, fixtures and test
 folders are excluded. An absence from this report cannot establish coverage.
+
+### Scan a rendered invitation
+
+The opt-in test opens two disposable Chromium profiles, loads both pages
+from the staged build, scans the host canvas at native resolution, picks
+a game and checks the transition to a phone controller. It needs the configured
+Connect relays and a local Chromium installation for Playwright. Keep traces
+and recording off to avoid retaining the temporary invitation.
+
+```sh
+npm install --prefix "$RUN/qr" --ignore-scripts --no-audit --no-fund pngjs@7.0.0 @zxing/library@0.21.3
+export NODE_PATH="$RUN/qr/node_modules:$NODE_PATH"
+node gates/games/phone_session.mjs "$SITE" 1
+node gates/games/phone_session.mjs "$SITE" 2
+```

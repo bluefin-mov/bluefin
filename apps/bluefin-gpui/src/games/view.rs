@@ -1,6 +1,28 @@
 use super::*;
 mod art;
 
+// The high-contrast Connect scan theme renders eight source pixels per
+// module, including the quiet zone. Give each module a whole number of
+// device pixels. A fixed 180-point thumbnail blurred dense invitations.
+fn scan_size(source: i32, scale: f32, available: f32) -> f32 {
+    let modules = (source / 8).max(1) as f32;
+    let pixels = (available * scale / modules).floor().max(1.);
+    pixels * modules / scale
+}
+
+#[test]
+fn scan_modules_survive_standard_and_high_density_screens() {
+    for scale in [1., 1.25, 2., 3.] {
+        for modules in [73, 77, 81] {
+            let size = scan_size(modules * 8, scale, 344.);
+            assert!(size <= 344.);
+            let pitch = size * scale / modules as f32;
+            assert!(pitch >= 4. && (pitch - pitch.round()).abs() < 0.001);
+        }
+    }
+}
+
+
 // Android keeps A and B as Enter and Back. GpuiActivity sends X and Y
 // through the cartridge's keyboard path for independent action buttons.
 const ANDROID_TV_PAD: &str =
@@ -1368,9 +1390,26 @@ impl Bluefin {
                     .items_center()
                     .child(text(room.label(), 16., MINT));
             if let Some(qr) = &room.qr {
+                let size = if matches!(play, Play::Lobby | Play::Receive | Play::Nes(_)) {
+                    // These rooms hide the game until all requested ports are present.
+                    let reserve = if side { 170. } else { 264. };
+                    let available = (height - reserve)
+                        .max(224.)
+                        .min(width - 46.)
+                        .min(if tv { 464. } else { 344. });
+                    scan_size(qr.size(0).width.0, w.scale_factor(), available)
+                } else if tv {
+                    244.
+                } else {
+                    180.
+                };
                 invite = invite
-                    .child(img(qr.clone()).size(px(if tv { 244. } else { 180. })))
+                    .child(img(qr.clone()).flex_none().size(px(size)))
                     .child(text("Scan to join  ·  Keep this private", 14., WHITE))
+            }
+            if side && matches!(play, Play::Lobby | Play::Receive | Play::Nes(_)) {
+                stage = stage.max_w(px(width - 38.));
+                invite = invite.flex_none();
             }
             stage = stage.child(invite);
         }
