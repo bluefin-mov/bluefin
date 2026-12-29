@@ -191,7 +191,7 @@ impl Receiver {
             return Err(failed());
         }
         verified.current()?;
-        verified.watch(pin, witness, expected);
+        verified.watch(pin, witness, expected)?;
         Ok(verified)
     }
 
@@ -208,58 +208,62 @@ impl Receiver {
         })
     }
 
-    fn watch(&self, pin: PathBuf, witness: PathBuf, mut expected: Vec<u8>) {
+    fn watch(&self, pin: PathBuf, witness: PathBuf, mut expected: Vec<u8>) -> Result<(), ApiError> {
         let weak = Arc::downgrade(&self.live);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(HEARTBEAT).await;
-                let Some(live) = weak.upgrade() else { break };
-                let Ok(old) = Self::snapshot(&live) else {
-                    break;
-                };
-                let path = pin.clone();
-                let observed = witness.clone();
-                let started = Instant::now();
-                // Keep asymmetric work off the async runtime and the media
-                // path. Never renew a heartbeat until verification completes.
-                let update = tokio::task::spawn_blocking(move || {
-                    if read_private(&observed, 32)? != expected {
-                        return Err(failed());
-                    }
-                    let digest = read_private(&path, 32)?;
-                    let snapshot = if digest == expected {
-                        old
-                    } else {
-                        let next = old.successor(&path, &digest)?;
-                        if read_private(&path, 32)? != digest {
-                            return Err(failed());
-                        }
-                        remember(&observed, Some(&expected), &digest)?;
-                        if read_private(&path, 32)? != digest {
-                            return Err(failed());
-                        }
-                        Arc::new(next)
+        // One monitor per receiver. Give the custody check its own worker so
+        // long-running requests and blocking-pool jobs cannot queue it behind
+        // unrelated application work. It holds no strong reference on sleep.
+        std::thread::Builder::new()
+            .name("connect-custody".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(HEARTBEAT);
+                    let Some(live) = weak.upgrade() else { break };
+                    let Ok(old) = Self::snapshot(&live) else {
+                        break;
                     };
-                    Ok((digest, snapshot))
-                })
-                .await;
-                let Ok(mut guard) = live.lock() else { break };
-                let Ok(Ok((digest, snapshot))) = update else {
-                    *guard = None;
-                    break;
-                };
-                if !guard
-                    .as_ref()
-                    .is_some_and(|(last, _)| last.elapsed() < MAX_SILENCE)
-                    || !snapshot.valid()
-                {
-                    *guard = None;
-                    break;
+                    let started = Instant::now();
+                    // Keep asymmetric work off the async runtime and the media
+                    // path. Never renew a heartbeat until verification completes.
+                    let update = (|| {
+                        if read_private(&witness, 32)? != expected {
+                            return Err(failed());
+                        }
+                        let digest = read_private(&pin, 32)?;
+                        let snapshot = if digest == expected {
+                            old
+                        } else {
+                            let next = old.successor(&pin, &digest)?;
+                            if read_private(&pin, 32)? != digest {
+                                return Err(failed());
+                            }
+                            remember(&witness, Some(&expected), &digest)?;
+                            if read_private(&pin, 32)? != digest {
+                                return Err(failed());
+                            }
+                            Arc::new(next)
+                        };
+                        Ok((digest, snapshot))
+                    })();
+                    let Ok(mut guard) = live.lock() else { break };
+                    let Ok((digest, snapshot)) = update else {
+                        *guard = None;
+                        break;
+                    };
+                    if !guard
+                        .as_ref()
+                        .is_some_and(|(last, _)| last.elapsed() < MAX_SILENCE)
+                        || !snapshot.valid()
+                    {
+                        *guard = None;
+                        break;
+                    }
+                    expected = digest;
+                    *guard = Some((started, snapshot));
                 }
-                expected = digest;
-                *guard = Some((started, snapshot));
-            }
-        });
+            })
+            .map_err(storage)?;
+        Ok(())
     }
 
     fn snapshot(live: &Lock<Option<(Instant, Arc<Snapshot>)>>) -> Result<Arc<Snapshot>, ApiError> {
@@ -643,7 +647,9 @@ mod tests {
         }
         drop(create);
         std::fs::write(&pin, [37; 32]).unwrap();
-        receiver.watch(pin.clone(), vec![37; 32]);
+        let witness = dir.path().join("installation-head");
+        remember(&witness, None, &[37; 32]).unwrap();
+        receiver.watch(pin.clone(), witness, vec![37; 32]).unwrap();
         tokio::try_join!(
             async {
                 browser
