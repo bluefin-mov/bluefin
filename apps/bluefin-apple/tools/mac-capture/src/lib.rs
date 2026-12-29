@@ -3,6 +3,8 @@
 //! The synthetic frame generator is available only in tests and the benchmark.
 #[cfg(any(target_os = "macos", target_abi = "macabi"))]
 mod apple;
+#[cfg(any(test, target_os = "macos", target_abi = "macabi"))]
+mod delivery;
 #[cfg(any(target_os = "macos", target_abi = "macabi"))]
 pub use apple::Encoder;
 #[cfg(all(target_os = "macos", feature = "bench"))]

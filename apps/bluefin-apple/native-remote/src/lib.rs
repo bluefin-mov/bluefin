@@ -72,12 +72,12 @@ struct Queue {
     last_rtt_us: u64,
 }
 impl Queue {
-    fn available(&self) -> bool {
+    fn available(&self, encoding: usize) -> bool {
         let max = u64::from(MAX_IN_FLIGHT);
         let limit = self.min_us.map_or(2, |us| {
             (us.saturating_mul(self.fps as u64).div_ceil(1_000_000) + 1).clamp(2, max)
         });
-        self.submitted.len() < limit as usize
+        self.submitted.len() + encoding < limit as usize
     }
 }
 
@@ -110,6 +110,8 @@ impl Call {
         self.stop.notify_one();
         self.wake.notify_one();
         if let Ok(mut q) = self.state.lock() {
+            // A producer may have observed connected() before taking this lock.
+            q.fps = 0;
             q.data.clear();
             q.submitted.clear();
             q.receipts = 0;
@@ -127,10 +129,10 @@ impl Call {
             .map_or((0, 0), |q| (q.acknowledged, q.last_rtt_us))
     }
     fn next(&self) -> Option<Vec<u8>> {
+        let mut q = self.state.lock().ok()?;
         if self.ended() {
             return None;
         }
-        let mut q = self.state.lock().ok()?;
         if q.receipts > 0 {
             q.receipts -= 1;
             return Some(RENDERED.to_vec());
@@ -161,7 +163,11 @@ impl Call {
     }
     /// Only a live, single host-side producer can obtain a slot.
     pub fn can_encode(&self) -> bool {
-        self.connected() && self.state.lock().is_ok_and(|q| q.fps != 0 && q.available())
+        self.connected()
+            && self
+                .state
+                .lock()
+                .is_ok_and(|q| q.fps != 0 && q.available(0))
     }
     /// The capture queue is serial. An unexpected full queue after encode
     /// retires the call instead of silently losing a required reference frame.
@@ -190,23 +196,30 @@ impl Call {
         let Some(sample) = Sample::parse(bytes) else {
             return false;
         };
-        if !decode(sample) || self.ended() {
+        if !decode(sample) {
             return false;
         }
         let Ok(mut q) = self.state.lock() else {
             return false;
         };
-        if q.receipts >= MAX_IN_FLIGHT {
+        if self.ended() || q.receipts >= MAX_IN_FLIGHT {
             return false;
         }
         q.receipts += 1;
         self.wake.notify_one();
         true
     }
+    async fn until_stopped<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            _ = self.stop.notified() => Err(Error::Closed),
+            result = work => result,
+        }
+    }
     async fn run(
         &self,
         owner: &Owner,
-        link: LinkedScreen,
+        link: &LinkedScreen,
         role: ScreenRole,
         ready: impl FnOnce(Path),
         mut decode: impl FnMut(Sample<'_>, &dyn Fn() -> Option<bool>) -> bool,
@@ -225,17 +238,16 @@ impl Call {
             .negotiate_native_view()
             .await
             .ok_or(Error::Authentication)?;
-        if self.ended() {
-            return Err(Error::Closed);
+        {
+            let mut q = self.state.lock().map_err(|_| Error::Closed)?;
+            if self.ended() {
+                return Err(Error::Closed);
+            }
+            if role == ScreenRole::Share {
+                q.data.push_back(DISPLAY.to_vec());
+            }
+            self.connected.store(true, Ordering::Release);
         }
-        if role == ScreenRole::Share {
-            self.state
-                .lock()
-                .map_err(|_| Error::Closed)?
-                .data
-                .push_back(DISPLAY.to_vec());
-        }
-        self.connected.store(true, Ordering::Release);
         ready(Path {
             relayed: stream.relayed(),
             handshake_us: start.elapsed().as_micros() as u64,
@@ -250,7 +262,6 @@ impl Call {
                 self.wake.clone(),
             )
             .await;
-        link.close().await;
         Ok(())
     }
     /// The caller supplies the exact reviewed peer after local display selection.
@@ -266,23 +277,46 @@ impl Call {
         if self.claimed.swap(true, Ordering::AcqRel) {
             return Err(Error::Closed);
         }
-        let _retire = Retire(self);
-        if self.ended() || !(1..=1000).contains(&fps) || peer == owner.pin()? {
+        let retire = Retire(self);
+        if self.ended()
+            || !(1..=1000).contains(&fps)
+            || peer.endpoint_id == [0; 32]
+            || peer.certificate_sha256 == [0; 32]
+            || peer.endpoint_id == owner.pin()?.endpoint_id
+        {
             return Err(Error::InvalidFields);
         }
-        self.state.lock().map_err(|_| Error::Closed)?.fps = fps;
-        tokio::select! {
-            biased;
-            _=self.stop.notified()=>Err(Error::Closed),
-            result=async {
-                let inbox=ScreenInbox::listen(&owner.device,relays).await?;
-                listening(inbox.peer_route()?);
-                let (_,link)=inbox.next(&[peer]).await?;
-                let result=self.run(owner,link,ScreenRole::Share,ready,|_,_|false).await;
-                inbox.close().await;
-                result
-            }=>result,
+        {
+            let mut q = self.state.lock().map_err(|_| Error::Closed)?;
+            if self.ended() {
+                return Err(Error::Closed);
+            }
+            q.fps = fps;
         }
+        let inbox = self
+            .until_stopped(ScreenInbox::listen(&owner.device, relays))
+            .await?;
+        let result = self
+            .until_stopped(async {
+                listening(inbox.peer_route()?);
+                let link = loop {
+                    match inbox.next(&[peer]).await {
+                        // The inbox already refused an unrelated outer identity.
+                        // Only the selected device gets a single authentication attempt.
+                        Err(Error::Authentication) => continue,
+                        Ok((_, link)) => break link,
+                        Err(error) => return Err(error),
+                    }
+                };
+                self.run(owner, &link, ScreenRole::Share, ready, |_, _| false)
+                    .await
+            })
+            .await;
+        // Stop capture before awaiting transport cleanup, even on a peer
+        // disconnect. Close only the screen lease, outside the stop race.
+        drop(retire);
+        inbox.close().await;
+        result
     }
     pub async fn view(
         &self,
@@ -295,18 +329,24 @@ impl Call {
         if self.claimed.swap(true, Ordering::AcqRel) {
             return Err(Error::Closed);
         }
-        let _retire = Retire(self);
+        let retire = Retire(self);
         if self.ended() {
             return Err(Error::Closed);
         }
-        tokio::select! {
-            biased;
-            _=self.stop.notified()=>Err(Error::Closed),
-            result=async {
-                let link=LinkedScreen::open(&owner.device,relays,route,ScreenRole::View).await?;
-                self.run(owner,link,ScreenRole::View,ready,decode).await
-            }=>result
-        }
+        let link = self
+            .until_stopped(LinkedScreen::open(
+                &owner.device,
+                relays,
+                route,
+                ScreenRole::View,
+            ))
+            .await?;
+        let result = self
+            .until_stopped(self.run(owner, &link, ScreenRole::View, ready, decode))
+            .await;
+        drop(retire);
+        link.close().await;
+        result
     }
 }
 
@@ -323,6 +363,263 @@ mod tests {
             Zeroizing::new([key; 32]),
         )
         .unwrap()
+    }
+
+    fn keyframe() -> Vec<u8> {
+        let mut idr = vec![11, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+        idr.extend([
+            0, 0, 0, 2, 0x67, 1, 0, 0, 0, 2, 0x68, 1, 0, 0, 0, 2, 0x65, 1,
+        ]);
+        idr
+    }
+
+    // Use the same wildcard binding as the Apple mesh and ScreenInbox. Keep the
+    // mesh alive across calls so the confirmed route belongs to the installation.
+    async fn pair(host: &Owner, viewer: &Owner) -> (PeerRoute, PeerRoute) {
+        use mesh_connect::native::{
+            RelayPolicy,
+            device_link::{ClaimAction, ClaimState, DeviceLinkHost, claim},
+        };
+
+        let issuer = DeviceLinkHost::issue(&host.device, ([0; 4], 0).into(), vec![])
+            .await
+            .unwrap();
+        let invite = issuer.invitation();
+        let request = |action| {
+            claim(
+                invite,
+                &viewer.device,
+                RelayPolicy::direct_only(),
+                [1; 16],
+                action,
+            )
+        };
+        assert_eq!(
+            request(ClaimAction::Prepare).await.unwrap().0,
+            ClaimState::Prepared
+        );
+        assert_eq!(
+            request(ClaimAction::Confirm).await.unwrap().0,
+            ClaimState::Pending
+        );
+        let recipient = issuer.seal(None).unwrap().peer.unwrap();
+        assert_eq!(recipient, viewer.pin().unwrap());
+        issuer.seal(Some(recipient)).unwrap();
+        let (state, sender) = request(ClaimAction::Confirm).await.unwrap();
+        assert_eq!(state, ClaimState::Confirmed);
+        assert_eq!(sender, host.pin().unwrap());
+        assert_eq!(
+            request(ClaimAction::Acknowledge).await.unwrap(),
+            (ClaimState::Confirmed, sender)
+        );
+        assert!(issuer.status().unwrap().replaceable);
+        let observed = issuer.peer_address().unwrap().unwrap();
+        let to_host = PeerRoute {
+            peer: sender,
+            direct_addresses: invite.direct_addresses.clone(),
+            relay_urls: invite.relay_urls.clone(),
+        };
+        let to_viewer = PeerRoute {
+            peer: recipient,
+            direct_addresses: observed.direct_addresses,
+            relay_urls: observed.relay_urls,
+        };
+        issuer.retire().await;
+        (to_host, to_viewer)
+    }
+
+    enum Case {
+        DisconnectViewer,
+        WrongKey,
+        StopHost,
+    }
+
+    async fn call_once(a: &Owner, b: &Owner, pin: Peer, saved: &PeerRoute, case: Case) {
+        let host = Call::default();
+        let viewer = Call::default();
+        let denied = matches!(case, Case::WrongKey);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let hosting = host.host(
+            a,
+            pin,
+            vec![],
+            60,
+            |bound| {
+                assert_eq!(bound.peer, saved.peer);
+                assert!(
+                    saved
+                        .direct_addresses
+                        .iter()
+                        .any(|addr| bound.direct_addresses.contains(addr))
+                );
+                tx.send(()).unwrap();
+            },
+            |path| {
+                assert!(!denied && host.can_encode());
+                assert_eq!(path.relayed, Some(false));
+                assert!(host.submit(keyframe()));
+            },
+        );
+        let mut decoded = 0;
+        let viewing = async {
+            rx.await.unwrap();
+            if matches!(case, Case::DisconnectViewer) {
+                // A second screen listener must leave the first lease intact.
+                let duplicate = Call::default();
+                let result = duplicate
+                    .host(a, pin, vec![], 60, |_| panic!(), |_| panic!())
+                    .await;
+                assert!(matches!(result, Err(Error::ServiceInUse)));
+                assert!(duplicate.ended() && !host.ended());
+
+                // The same personal key on another device grants no access
+                // and its refused connection must leave the host listening.
+                let other = Call::default();
+                assert!(
+                    other
+                        .view(
+                            &owner(4),
+                            saved.clone(),
+                            vec![],
+                            |_| panic!(),
+                            |_, _| panic!()
+                        )
+                        .await
+                        .is_err()
+                );
+                assert!(other.ended() && !host.ended());
+            }
+            let view = viewer.view(
+                b,
+                saved.clone(),
+                vec![],
+                |_| assert!(!denied && viewer.connected()),
+                |sample, _| {
+                    assert_eq!(sample.pts_us, 1);
+                    decoded += 1;
+                    if matches!(case, Case::StopHost) {
+                        host.revoke();
+                    }
+                    true
+                },
+            );
+            if matches!(case, Case::DisconnectViewer) {
+                // Drop the viewer future mid-stream, without an explicit stop.
+                tokio::select! {
+                    result = view => panic!("viewer ended before receipt: {result:?}"),
+                    _ = async {
+                        while host.receipts().0 == 0 {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    } => {}
+                }
+            } else {
+                assert_eq!(view.await.is_err(), denied);
+            }
+        };
+        let (result, ()) = tokio::join!(hosting, viewing);
+        match case {
+            Case::WrongKey => assert!(matches!(result, Err(Error::Authentication))),
+            Case::DisconnectViewer => {
+                result.unwrap();
+                assert_eq!(host.receipts().0, 1);
+            }
+            Case::StopHost => assert!(matches!(result, Err(Error::Closed))),
+        }
+        assert_eq!(decoded, usize::from(!denied));
+        for call in [&host, &viewer] {
+            assert!(call.ended() && !call.connected() && !call.can_encode());
+            assert!(!call.submit(keyframe()));
+            let q = call.state.lock().unwrap();
+            assert_eq!(q.fps, 0);
+            assert!(q.data.is_empty() && q.submitted.is_empty() && q.receipts == 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_route_survives_disconnect_denial_and_listener_restart() {
+        use mesh_connect::native::mesh_runtime::MeshRuntime;
+        timeout(Duration::from_secs(90), async {
+            let bind = ([0; 4], 0).into();
+            let a = owner(4);
+            let b = owner(4);
+            let server = MeshRuntime::start(&a.device, bind, vec![]).await.unwrap();
+            let client = MeshRuntime::start(&b.device, bind, vec![]).await.unwrap();
+            let (saved, recipient) = pair(&a, &b).await;
+            server.set_peers(vec![recipient.clone()]).await.unwrap();
+            client.set_peers(vec![saved.clone()]).await.unwrap();
+
+            call_once(&a, &b, recipient.peer, &saved, Case::DisconnectViewer).await;
+            let wrong = Owner::new(b.device.clone(), Zeroizing::new([3; 32])).unwrap();
+            call_once(&a, &wrong, recipient.peer, &saved, Case::WrongKey).await;
+            call_once(&a, &b, recipient.peer, &saved, Case::StopHost).await;
+            assert_eq!(server.status().await.unwrap().peers[0].route, recipient);
+            server.shutdown().await;
+
+            // Keep the old direct hint stale, even if the OS reuses ports.
+            let old_port = saved.direct_addresses[0].port();
+            let retired = (std::net::Ipv4Addr::UNSPECIFIED, old_port);
+            let reserved = timeout(Duration::from_secs(3), async {
+                loop {
+                    match tokio::net::UdpSocket::bind(retired).await {
+                        Ok(socket) => break socket,
+                        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Err(e) => panic!("could not reserve retired port: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("the final Connect lease must release its socket");
+            let stale = Call::default();
+            let stop = async {
+                // Revoke after the stale dial actually reaches the retired port.
+                let mut packet = [0; 2048];
+                reserved.recv_from(&mut packet).await.unwrap();
+                stale.revoke();
+            };
+            let (dial, ()) = timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    stale.view(&b, saved.clone(), vec![], |_| panic!(), |_, _| panic!()),
+                    stop
+                )
+            })
+            .await
+            .expect("stop must interrupt a stale direct dial");
+            assert!(matches!(dial, Err(Error::Closed)));
+            assert!(stale.ended() && !stale.connected());
+
+            let seed = a.device.export_seed();
+            drop(a);
+            let restored = Owner::new(
+                DeviceIdentity::from_seed(*seed).unwrap(),
+                Zeroizing::new([4; 32]),
+            )
+            .unwrap();
+            let server = MeshRuntime::start(&restored.device, bind, vec![])
+                .await
+                .unwrap();
+            server.set_peers(vec![recipient.clone()]).await.unwrap();
+            let refreshed = client
+                .probe_discovered_peer(&server.device_announcement().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(refreshed.peer, saved.peer);
+            assert!(
+                refreshed
+                    .direct_addresses
+                    .iter()
+                    .all(|addr| addr.port() != old_port)
+            );
+            assert_eq!(client.status().await.unwrap().peers[0].route, saved);
+            client.set_peers(vec![refreshed.clone()]).await.unwrap();
+            call_once(&restored, &b, recipient.peer, &refreshed, Case::StopHost).await;
+            server.shutdown().await;
+            client.shutdown().await;
+        })
+        .await
+        .expect("paired calls and installation cleanup must be bounded");
     }
 
     #[tokio::test]
@@ -348,11 +645,7 @@ mod tests {
                     assert_eq!(path.relayed, Some(false));
                     ready.store(true, Ordering::Release);
                     assert!(host.can_encode());
-                    let mut idr = vec![11, 1, 0, 0, 0, 0, 0, 0, 0, 1];
-                    idr.extend([
-                        0, 0, 0, 2, 0x67, 1, 0, 0, 0, 2, 0x68, 1, 0, 0, 0, 2, 0x65, 1,
-                    ]);
-                    assert!(host.submit(idr));
+                    assert!(host.submit(keyframe()));
                 },
             );
             let view_task = async {
@@ -384,6 +677,34 @@ mod tests {
             assert_eq!(received.load(Ordering::Acquire), same);
             assert_eq!(ready.load(Ordering::Acquire), same);
             assert!(host.ended() && viewer.ended() && !host.can_encode());
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_or_self_pin_cannot_start_listening() {
+        let host = owner(4);
+        let local = host.pin().unwrap();
+        let peer = owner(4).pin().unwrap();
+        for invalid in [
+            Peer {
+                endpoint_id: [0; 32],
+                ..peer
+            },
+            Peer {
+                certificate_sha256: [0; 32],
+                ..peer
+            },
+            Peer {
+                endpoint_id: local.endpoint_id,
+                ..peer
+            },
+        ] {
+            let call = Call::default();
+            let result = call
+                .host(&host, invalid, vec![], 60, |_| panic!(), |_| panic!())
+                .await;
+            assert!(matches!(result, Err(Error::InvalidFields)));
+            assert!(call.ended());
         }
     }
 

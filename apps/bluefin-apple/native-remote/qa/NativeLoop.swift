@@ -111,6 +111,7 @@ struct NativeLoop {
             print("viewer_relayed=\(kind) handshake_us=\(micros)")
         },present:{pixel,pts in sink.receive(pixel,pts)})
         let producer=NativeRemoteCapture(call:capture,fps:UInt32(hz))
+        defer { withExtendedLifetime(producer) {} }
         DispatchQueue.global(qos:.userInteractive).async(group:done){
             let ok=capture.run(seed:hs,proofKey:key,route:target,approvedRelays:approved,fps:UInt32(hz))
             print("host_completed_before_stop=\(ok)")
@@ -164,12 +165,15 @@ struct NativeLoop {
         }
         let elapsed=Double(now()-start)/1e6-Double(warm)
         let rendered=sink.lock.withLock{sink.outputs}
+        // A successful submission only admits work to the hardware window.
+        // Flush the tail before waiting for transport and rendering to catch up.
+        guard producer.drain() else { capture.stop(); output.stop(); exit(6) }
         Thread.sleep(forTimeInterval:0.25)
         capture.stop()
         output.stop()
         guard done.wait(timeout:.now()+8) == .success else {exit(7)}
         print("width=\(w) height=\(h) target_hz=\(hz) duration_s=\(elapsed) warmup_s=\(warm) submitted=\(samples.count) backpressure=\(skipped)")
-        print("encode_fps=\(Double(samples.count-initial)/elapsed) \(summary(Array(samples.dropFirst(initial))))")
+        print("submit_fps=\(Double(samples.count-initial)/elapsed) \(summary(Array(samples.dropFirst(initial))))")
         if local || reflect {
             print("metal_frames=\(sink.outputs) invalid=\(sink.invalid) fps=\(Double(rendered-decodedStart)/elapsed) \(summary(Array(sink.ages.dropFirst(decodedStart))))")
             guard sink.outputs==samples.count && sink.invalid==0 && sink.ages.allSatisfy({ $0 >= 0 }) else {exit(8)}

@@ -22,10 +22,13 @@ bool bf_native_run(const BFCall *,const uint8_t *,const uint8_t *,
 #if __APPLE__
 #include <TargetConditionals.h>
 #if TARGET_OS_OSX || TARGET_OS_MACCATALYST
-/* All encoder operations must use the same serial queue. A positive result
-   means submitted, zero means skipped before encoding, negative is terminal. */
-BFEncoder *bf_native_encoder(uint32_t,uint32_t,uint32_t,uint32_t);
-int32_t bf_native_frame(const BFCall *, BFEncoder *,void *,int64_t,bool);
+/* One encoder per host call, used on one serial queue. Submission retains
+   the immutable pixel buffer as needed. Positive means accepted for encoding,
+   zero skips a raw frame, negative is terminal. Drain only a live stream.
+   Stop revokes immediately. Freeing the encoder also retires its call. */
+BFEncoder *bf_native_stream_encoder(const BFCall *,uint32_t,uint32_t,uint32_t,uint32_t);
+int32_t bf_native_submit(BFEncoder *,void *,int64_t,bool);
+bool bf_native_drain(BFEncoder *);
 void bf_native_encoder_free(BFEncoder *);
 #endif
 #endif

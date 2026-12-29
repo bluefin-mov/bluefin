@@ -74,7 +74,17 @@ struct NativeWindow {
         }
         updates.resume()
         defer { updates.cancel() }
-        panel.orderBack(nil)
+        let visible = CommandLine.arguments.contains("visible")
+        if visible {
+            guard let screen = NSScreen.screens.max(by: {
+                $0.maximumFramesPerSecond < $1.maximumFramesPerSecond
+            }) else {throw CocoaError(.featureUnsupported)}
+            let frame = screen.visibleFrame
+            panel.setFrameOrigin(NSPoint(x:frame.maxX - 972, y:frame.minY + 12))
+            panel.orderFrontRegardless()
+        } else {
+            panel.orderBack(nil)
+        }
         defer { panel.orderOut(nil); panel.close() }
         try await Task.sleep(for: .milliseconds(350))
         let owned = try await SCShareableContent.currentProcess
@@ -87,9 +97,11 @@ struct NativeWindow {
         var material = try Data(contentsOf: directory.appendingPathComponent("temporary.bin"))
         guard material.count == 96 else {throw CocoaError(.fileReadCorruptFile)}
         defer { material.resetBytes(in: 0..<material.count) }
+        let local = CommandLine.arguments.contains("local")
         let seed = material.subdata(in: 0..<32), key = material.subdata(in: 64..<96)
+        let viewerSeed = local ? material.subdata(in: 32..<64) : seed
         let target = try Data(contentsOf: directory.appendingPathComponent("viewer.json"))
-        let approved = try JSONEncoder().encode(["https://usw1-1.relay.n0.iroh.link./"])
+        let approved = try JSONEncoder().encode(local ? [] : ["https://usw1-1.relay.n0.iroh.link./"])
         let signal = Signals()
         let sender = NativeRemoteVideo(bound: { address in
             try! address.write(to: directory.appendingPathComponent("host.json"), options:.atomic)
@@ -109,17 +121,33 @@ struct NativeWindow {
             _ = sender.run(seed:seed, proofKey:key, route:target, approvedRelays:approved, fps:120)
         }
         try await signal.wait("bound")
+        let destination: Data
+        if local {
+            // Retain the actual signed peer pins. Only the local fixture's route
+            // hint changes. No discovery traffic or public relay is necessary.
+            let data = try Data(contentsOf: directory.appendingPathComponent("host.json"))
+            guard var address = try JSONSerialization.jsonObject(with: data) as? [String:Any],
+                  let sockets = address["direct_addresses"] as? [String],
+                  let port = sockets.first(where: { !$0.contains("[") })?.split(separator:":").last,
+                  UInt16(port) != nil else {throw CocoaError(.fileReadCorruptFile)}
+            address["direct_addresses"] = ["127.0.0.1:" + port]
+            destination = try JSONSerialization.data(withJSONObject: address)
+        } else { destination = target }
         DispatchQueue.global(qos:.userInteractive).async(group: jobs) {
-            _ = viewer.run(seed:seed, proofKey:key, route:target, approvedRelays:approved, fps:0)
+            _ = viewer.run(seed:viewerSeed, proofKey:key, route:destination, approvedRelays:approved, fps:0)
         }
         try await signal.wait("ready")
         try await capture.start(selection:filter,width:1920,height:1080,showCursor:false, nativeRefresh:CommandLine.arguments.contains("native"))
-        let seconds = Int(CommandLine.arguments.last!)!
+        guard let last = CommandLine.arguments.last, let seconds = Int(last), seconds > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         try await Task.sleep(for: .seconds(2))
+        let initial = capture.totals()
         let before = sink.lock.withLock {sink.outputs}
         let started = DispatchTime.now()
         try await Task.sleep(for: .seconds(seconds))
         let time = Double(DispatchTime.now().uptimeNanoseconds-started.uptimeNanoseconds)/1e9
+        let final = capture.totals()
         let after = sink.lock.withLock {sink.outputs}
         await capture.stop()
         viewer.stop()
@@ -127,7 +155,10 @@ struct NativeWindow {
             jobs.notify(queue:.main) {continuation.resume()}
         }
         let totals = capture.totals()
-        print("complete=\(totals.complete) submitted=\(totals.submitted) skipped=\(totals.skipped) screen_max_hz=\(NSScreen.main?.maximumFramesPerSecond ?? 0)")
+        let hz = panel.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 0
+        print("local=\(local) visible=\(visible) on_screen=\(source.isOnScreen) panel_visible=\(panel.occlusionState.contains(.visible))")
+        print("capture_hz=\(Double(final.complete - initial.complete) / time) measured_skip=\(final.skipped - initial.skipped) measured_submit=\(final.submitted - initial.submitted)")
+        print("complete=\(totals.complete) submitted=\(totals.submitted) skipped=\(totals.skipped) screen_max_hz=\(hz)")
         let ages = Array(sink.ages[before..<after])
         print("source=owned_panel native=\(CommandLine.arguments.contains("native")) redraw=\(render) width=1920 height=1080 target_hz=120 duration_s=\(time) warmup_s=2")
         print("metal_frames=\(sink.outputs) measured=\(ages.count) invalid=\(sink.invalid) fps=\(Double(ages.count)/time) \(summary(ages))")

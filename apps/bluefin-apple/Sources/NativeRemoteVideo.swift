@@ -136,6 +136,7 @@ final class NativeRemoteCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var count: UInt64 = 0
     private var complete: UInt64 = 0
     private var skipped: UInt64 = 0
+    private var flushScheduled = false
 
     @MainActor func totals() -> (complete: UInt64, submitted: UInt64, skipped: UInt64) {
         queue.sync { (complete, count, skipped) }
@@ -179,17 +180,42 @@ final class NativeRemoteCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
         guard status == SCFrameStatus.complete.rawValue,
             let pixel = sample.imageBuffer, sample.presentationTimeStamp.isNumeric else {return}
         complete += 1
-        _ = encode(pixel, pts: sample.presentationTimeStamp.convertScale(1_000_000, method: .default).value)
+        let pts = sample.presentationTimeStamp.convertScale(1_000_000, method: .default).value
+        if encode(pixel, pts: pts) == 1 { scheduleIdleFlush() }
     }
+
+    // A fallback encoder may buffer its last sample until another arrives.
+    // At most one timer is outstanding, even if the hardware window stalls.
+    private func scheduleIdleFlush() {
+        guard !flushScheduled else { return }
+        flushScheduled = true
+        let submitted = count
+        queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+            guard let self else { return }
+            self.flushScheduled = false
+            guard self.encoder != nil else { return }
+            if self.count == submitted { _ = self.drain() }
+            else { self.scheduleIdleFlush() }
+        }
+    }
+
+    // On the same serial producer as encode. Stop revokes without flushing.
+    func drain() -> Bool {
+        guard let encoder else { return false }
+        return bf_native_drain(encoder)
+    }
+
     // Only the serial SCStream callback or the isolated generated-frame harness calls this.
     func encode(_ pixel: CVPixelBuffer, pts: Int64) -> Int32 {
         if encoder == nil {
             let w = UInt32(CVPixelBufferGetWidth(pixel)), h = UInt32(CVPixelBufferGetHeight(pixel))
-            encoder = bf_native_encoder(w, h, fps, w >= 3840 ? 32_000_000 : 12_000_000)
+            encoder = bf_native_stream_encoder(call.handle, w, h, fps, w >= 3840 ? 32_000_000 : 12_000_000)
         }
         guard let encoder else {call.stop();return -1}
-        let submitted = bf_native_frame(call.handle, encoder, Unmanaged.passUnretained(pixel).toOpaque(), pts,
-                                        count.isMultiple(of: UInt64(fps) * 2))
+        let submitted = withExtendedLifetime(pixel) {
+            bf_native_submit(encoder, Unmanaged.passUnretained(pixel).toOpaque(), pts,
+                             count.isMultiple(of: UInt64(fps) * 2))
+        }
         if submitted == 1 {count += 1}
         if submitted == 0 {skipped += 1}
         return submitted

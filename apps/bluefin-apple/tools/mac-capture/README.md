@@ -19,20 +19,24 @@ socket or authentication path. Its benchmark accepts only generated images.
    VideoToolbox must supply a hardware H.264 encoder. The library checks
    the active encoder ID against the system's hardware encoder list and
    enables real-time operation with frame reordering disabled.
-3. Use only complete samples. Retain the latest pending sample while the
-   worker is busy, releasing any superseded sample. For each processed
-   sample call `unsafe { encoder.encode(pixel_buffer, pts_us, force_keyframe) }?`
-   with the borrowed `CVPixelBufferRef` as `*mut std::ffi::c_void`, an increasing
-   `i64` microsecond timestamp and a `bool`. The call waits for the compressed
-   sample. Keep the buffer alive through the call and never write to an
-   in-use surface. The encoder does not map the input on the CPU.
-4. Native peers negotiate AVC separately. Convert each complete access unit
-   with `into_native_packet()` for the length-prefixed wire format. A keyframe
-   contains SPS, PPS and IDR. The host skips raw samples before encoding when
-   the viewer has no capacity. It terminates on an unusable encoded reference.
-5. Stop delivery and discard queued frames when consent, selection or peer
-   authorization changes. Tear down the session on errors and recreate it
-   for a new size or format. Fail closed on incompatible frames.
+3. Attach an ordered output handler with `encoder.with_delivery(handler)?`.
+   The handler may run inline or on a VideoToolbox thread. It must return
+   promptly, avoid reentry and return false on failure. Only submit complete
+   samples with `unsafe { encoder.try_submit(pixel_buffer, pts_us, force_keyframe) }?`.
+   Pass a borrowed `CVPixelBufferRef`, an increasing microsecond timestamp
+   and a keyframe request. VideoToolbox retains the immutable surface as needed.
+   The encoder does not map its planes on the CPU. The blocking `encode` API
+   remains available on encoders without a handler.
+4. Count `pending()?` against viewer credits before submitting. The encoder
+   admits at most two pictures, including any waiting for an earlier callback.
+   A false submission result skips only a raw sample. Native peers negotiate
+   AVC separately. Convert each complete access unit with `into_native_packet()`
+   for the length-prefixed wire format. A keyframe contains SPS, PPS and IDR.
+   Terminate on an unusable reference or rejected packet.
+5. Call `drain()?` when input goes idle or a measured sequence ends. On
+   withdrawal of consent, selection or peer authorization, revoke delivery
+   immediately before tearing down the encoder. Recreate it for a new size
+   or format. Fail closed on incompatible frames.
 
 ## Reproduce with synthetic images
 
@@ -43,6 +47,20 @@ this directory. There are no third-party Rust dependencies.
 cargo test --locked --offline
 cargo run --locked --offline --release --features bench --bin mac-encode-bench -- 1920 1080 60 12000000 360
 cargo run --locked --offline --release --features bench --bin mac-encode-bench -- 3840 2160 60 32000000 360
+```
+
+Compare the same interactive encoder settings with one blocking frame
+(`--interactive`) and a two-frame window (`--async`). Prefix either mode
+with `--paced` to schedule the measured frames at the given rate. The
+paced benchmark uses an active wait on one CPU thread to avoid macOS timer
+coalescing. It keeps every input and counts submissions that start at least
+one frame interval late in `late_inputs`. The application uses no busy wait.
+Without a mode flag it retains the original blocking hardware configuration.
+
+```sh
+for mode in --interactive --async; do
+    cargo run --locked --offline --release --features bench --bin mac-encode-bench -- --paced "$mode" 1920 1080 120 12000000 1200
+done
 ```
 
 The arguments are pixel width, height, expected frame rate, target bits per
@@ -58,9 +76,11 @@ ffmpeg -v error -xerror -i synthetic.h264 -f null -
 
 The benchmark replays 16 immutable IOSurfaces with generated scrolling marks
 and a moving block. It warms up for 32 frames, then drives the encoder
-without pacing, requesting an IDR every two seconds of video time. Latency
+without pacing by default, requesting an IDR every two seconds of video time. Latency
 runs from submission through hardware completion and Annex B conversion.
-The first-frame time excludes session creation. Throughput covers the
+The separate `submit_p95_ms` measures time on the submitting thread.
+Faster submission can coexist with longer completion times when the
+hardware window is full. The first-frame time excludes session creation. Throughput covers the
 measured loop, including any optional file writes. These numbers exclude
 capture, transport, decoding and presentation. A synthetic loop cannot
 establish end-to-end Remote latency or compare quality across codecs.

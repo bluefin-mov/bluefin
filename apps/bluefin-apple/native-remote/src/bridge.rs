@@ -1,5 +1,5 @@
-//! Synchronous C boundary. The Apple caller retains the opaque handles and
-//! callback context until the last operation returns. No callback is retained.
+//! Swift callback contexts are borrowed only during the blocking run.
+//! The asynchronous encoder retains its Rust call, never a Swift callback.
 use super::*;
 use std::{ffi::c_void, panic::catch_unwind, slice};
 
@@ -9,14 +9,14 @@ type Decode =
 type Bound = extern "C" fn(*mut c_void, *const u8, usize);
 
 #[unsafe(no_mangle)]
-pub extern "C" fn bf_native_call() -> *mut Call {
+pub extern "C" fn bf_native_call() -> *mut Arc<Call> {
     Box::into_raw(Box::default())
 }
 
 /// # Safety
 /// The call must be live until this function returns.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bf_native_stop(call: *const Call) {
+pub unsafe extern "C" fn bf_native_stop(call: *const Arc<Call>) {
     if let Some(c) = unsafe { call.as_ref() } {
         c.revoke()
     }
@@ -25,7 +25,7 @@ pub unsafe extern "C" fn bf_native_stop(call: *const Call) {
 /// # Safety
 /// Exclusive ownership must have returned from the network and capture queues.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bf_native_free(call: *mut Call) {
+pub unsafe extern "C" fn bf_native_free(call: *mut Arc<Call>) {
     if !call.is_null() {
         drop(unsafe { Box::from_raw(call) })
     }
@@ -38,7 +38,7 @@ pub unsafe extern "C" fn bf_native_free(call: *mut Call) {
 /// that callback. Swift must never unwind through this ABI.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bf_native_run(
-    call: *const Call,
+    call: *const Arc<Call>,
     seed: *const [u8; 32],
     key: *const [u8; 32],
     route: *const u8,
@@ -146,55 +146,159 @@ pub unsafe extern "C" fn bf_native_run(
 mod capture {
     use super::*;
     use std::ptr;
+
+    pub struct StreamEncoder {
+        call: Arc<Call>,
+        session: Encoder,
+    }
+
+    impl Drop for StreamEncoder {
+        fn drop(&mut self) {
+            // No late callback may enqueue a reference during teardown.
+            self.call.revoke();
+        }
+    }
+
+    /// # Safety
+    /// The handle must be a live host call, with one serial capture producer.
     #[unsafe(no_mangle)]
-    pub extern "C" fn bf_native_encoder(w: u32, h: u32, hz: u32, rate: u32) -> *mut Encoder {
-        if w > 4096 || h > 4096 || w * h > 4096 * 2304 {
+    pub unsafe extern "C" fn bf_native_stream_encoder(
+        call: *const Arc<Call>,
+        w: u32,
+        h: u32,
+        hz: u32,
+        rate: u32,
+    ) -> *mut StreamEncoder {
+        let Some(call) = (unsafe { call.as_ref() }) else {
+            return ptr::null_mut();
+        };
+        if call.ended() || w > 4096 || h > 4096 || w * h > 4096 * 2304 {
             return ptr::null_mut();
         }
-        Encoder::interactive(w, h, hz, rate)
-            .map_or(ptr::null_mut(), |encoder| Box::into_raw(Box::new(encoder)))
+        let output = call.clone();
+        let session = Encoder::interactive(w, h, hz, rate).and_then(|encoder| {
+            encoder.with_delivery(move |result| {
+                if result
+                    .and_then(|unit| unit.into_native_packet())
+                    .is_ok_and(|packet| output.submit(packet))
+                {
+                    true
+                } else {
+                    output.revoke();
+                    false
+                }
+            })
+        });
+        session.map_or(ptr::null_mut(), |session| {
+            Box::into_raw(Box::new(StreamEncoder {
+                call: call.clone(),
+                session,
+            }))
+        })
     }
+
     /// # Safety
-    /// Encoder and call belong to the capture queue. The buffer must be a
-    /// complete, immutable CVPixelBuffer retained until this returns.
+    /// Encoder belongs to the serial capture queue. The buffer must be a
+    /// complete CVPixelBuffer, immutable while retained by VideoToolbox.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn bf_native_frame(
-        call: *const Call,
-        encoder: *mut Encoder,
+    pub unsafe extern "C" fn bf_native_submit(
+        encoder: *mut StreamEncoder,
         pixel: *mut c_void,
         pts: i64,
         force: bool,
     ) -> i32 {
-        let (Some(c), Some(enc)) = (unsafe { call.as_ref() }, unsafe { encoder.as_mut() }) else {
+        let Some(enc) = (unsafe { encoder.as_mut() }) else {
             return -1;
         };
+        let c = &enc.call;
         if c.ended() {
             return -1;
         }
-        if !c.can_encode() {
+        // Read pending before the transport lock. A completion transfers its
+        // credit to submitted while holding the delivery lock. A completion
+        // between these reads can only make us conservatively skip a raw frame.
+        let Ok(pending) = enc.session.pending() else {
+            c.revoke();
+            return -1;
+        };
+        if !c.connected()
+            || !c
+                .state
+                .lock()
+                .is_ok_and(|q| q.fps != 0 && q.available(pending))
+        {
             return 0;
         }
-        match unsafe { enc.encode(pixel, pts, force) }.and_then(|u| u.into_native_packet()) {
-            Ok(bytes) => {
-                if c.submit(bytes) {
-                    1
-                } else {
-                    c.revoke();
-                    -1
-                }
-            }
+        match unsafe { enc.session.try_submit(pixel, pts, force) } {
+            Ok(accepted) if !c.ended() => i32::from(accepted),
             _ => {
                 c.revoke();
                 -1
             }
         }
     }
+
+    /// # Safety
+    /// Only the serial producer may flush the tail of a live stream.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bf_native_drain(encoder: *mut StreamEncoder) -> bool {
+        let Some(enc) = (unsafe { encoder.as_mut() }) else {
+            return false;
+        };
+        if enc.call.ended() || enc.session.drain().is_err() {
+            enc.call.revoke();
+            return false;
+        }
+        !enc.call.ended()
+    }
+
     /// # Safety
     /// Called once, on the serial capture queue, after the final frame.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn bf_native_encoder_free(encoder: *mut Encoder) {
+    pub unsafe extern "C" fn bf_native_encoder_free(encoder: *mut StreamEncoder) {
         if !encoder.is_null() {
             drop(unsafe { Box::from_raw(encoder) })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_compression_and_unacknowledged_packets_share_the_window() {
+        let mut q = Queue {
+            fps: 120,
+            ..Queue::default()
+        };
+        assert!(q.available(1));
+        assert!(!q.available(2));
+        q.submitted.push_back(Instant::now());
+        assert!(q.available(0));
+        assert!(!q.available(1));
+        q.min_us = Some(50_000);
+        assert!(q.available(2));
+        q.submitted.push_back(Instant::now());
+        assert!(!q.available(2));
+    }
+
+    #[test]
+    fn late_encoder_completion_cannot_repopulate_a_stopped_call() {
+        let handle = bf_native_call();
+        // Keep the same owned call reference as the hardware output handler.
+        let call = unsafe { (*handle).clone() };
+        call.state.lock().unwrap().fps = 120;
+        call.connected.store(true, Ordering::Release);
+        let mut packet = vec![11, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        packet.extend([0, 0, 0, 2, 0x41, 1]);
+        assert!(call.submit(packet.clone()));
+        unsafe {
+            bf_native_stop(handle);
+            bf_native_free(handle);
+        }
+        assert!(!call.submit(packet));
+        let q = call.state.lock().unwrap();
+        assert!(q.data.is_empty() && q.submitted.is_empty());
     }
 }

@@ -12,8 +12,7 @@ viewing. It cannot control the operating system or host across a restart.
 Use the existing Apple build jobs with `BLUEFIN_NATIVE_REMOTE=1` for both
 the Rust core and its matching app. Provisioned builds also require
 `BLUEFIN_PASSKEY_RP_ID=bluefin.mov`. The iOS and Mac Remote entitlements are
-selected only for these builds. The expanded Apple job makes unsigned
-candidates. Verify the final signed app, provisioning profile and the
+selected only for these builds. The normal expanded Apple targets produce unsigned candidates. Verify the final signed app, provisioning profile and the
 [domain association](../../../docs/NATIVE_PASSKEY_DEPLOYMENT.md) before
 enabling distribution. Never infer domain approval from successful compilation.
 
@@ -29,17 +28,62 @@ for a new assertion when opening a native call.
 Select a confirmed device with a usable route in Remote. On the Mac, choose
 **Share this Mac** and a single system picker selection. On the viewer, choose
 **View screen** for the Mac. Both sides use the existing Connect routes and
-relay policy. Both must have a current route to the installation. Stop on
+relay policy. Both must have a current route to the installation. Reconnect starts a new attempt with a fresh route check, passkey assertion, decoder and display layer. The host must select sharing again. Stop on
 selection change, pause, retirement, backgrounding or closing the view.
 There is no wall-clock session cap. Failure deadlines and frame budgets remain.
+
+## Signed device qualification
+
+Use the provisioned project with Associated Domains and Group Activities.
+The profiles must cover the actual signed bundle identifiers and the intended
+devices. Use the Apple host build environment and the existing external build
+directories from [the host instructions](../README.md). Use fresh outputs.
+Keep the approved signing team in `BLUEFIN_APPLE_TEAM_ID` outside source.
+The optional `BLUEFIN_ALLOW_PROVISIONING_UPDATES=1` allows Xcode to manage
+development signing resources. By default no such updates are requested.
+
+From the Apple app directory, run the corresponding host tools.
+
+```sh
+export BLUEFIN_APP_PROFILE=provisioned BLUEFIN_NATIVE_REMOTE=1
+export BLUEFIN_PASSKEY_RP_ID=bluefin.mov
+BuildCore aarch64-apple-ios
+BuildCore aarch64-apple-ios-macabi
+BuildApps remote-ios
+BuildExpandedApple remote-mac-arm64
+iphone="$BLUEFIN_APP_OUT/remote-ios/Bluefin.app"
+mac="$BLUEFIN_APP_OUT/remote-mac-arm64/BluefinMac.app"
+python3 -B ../../tools/verify-remote-apple.py "$iphone" "$mac" --prepare "$RUN/association"
+```
+
+The verifier checks each signature and leaf against the embedded profile,
+the exact application identifier including its prefix, signing team, dates,
+target, RP and signed entitlement. It generates `apple-app-site-association`
+in a fresh external directory. The JSON contains only public application IDs.
+Use the entire object as the Worker JSON binding `BLUEFIN_REMOTE_WEB_CREDENTIALS`
+in the [site release](../../bluefin-gpui/site/README.md#hosting). Never publish
+the profiles, certificates or a guessed identifier. Preserve any existing
+approved identities. This two-app binding requires a separate review before
+adding another client or replacing an existing association.
+
+After publication, run the same verifier with `--check-live` instead of
+`--prepare "$RUN/association"`. The direct response and Apple CDN must both
+return the expected JSON with no redirects or sign-in. A cached CDN failure
+may outlive an origin change. Keep device qualification pending until both
+responses match. On the signed devices, verify the passkey prompt, Mac picker,
+first displayed frame, disconnect, reconnect and terminal cleanup. Check a
+different personal credential is refused and revoking the peer stops playback.
+Signed development builds are for local testing only.
 
 ## Pipeline
 
 The existing signed screen handshake authenticates the pinned devices and
 both personal proofs. A distinct codec introduction then selects H.264.
 The signed display grant precedes the first keyframe. The two-to-four frame
-window drops raw samples before encoding when needed and preserves reference
-frames. Acknowledgement follows the receiver callback. On iOS this reports
+window counts both hardware work and unacknowledged packets. Up to two
+pictures can be in compression at once. Only raw samples may be skipped.
+The ordered output queue holds completed pictures behind any earlier
+reference and retires the session on a missing or invalid completion. Acknowledgement follows the receiver callback. On iOS this reports
 decoder consumption, which can include discarding an already decoded picture
 when the display layer is busy. It does not prove scan-out.
 
@@ -101,3 +145,13 @@ and reflect modes. It has no dependency on a paid relay.
   opening path. Frame age includes both legs and offscreen GPU completion on
   one monotonic clock. It excludes physical input and scan-out. The fixture
   shares test keys out of band and does not qualify personal passkey sign-in.
+
+
+For a Mac-only capture comparison, create a fresh local fixture for each
+run using `lan_fixture local`. Run `native-window local redraw 30` then
+`native-window local redraw visible 30` in the second fixture. The visible
+option temporarily shows the generated nonactivating panel on the display
+with the highest reported refresh rate. It never changes the source filter.
+Use an unlocked desktop. Check panel visibility and screen refresh in the
+result before classifying a run. The measurement ends at offscreen Metal
+completion and does not qualify a phone, a physical display or input latency.
