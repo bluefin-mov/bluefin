@@ -8,6 +8,27 @@ type Decode =
     extern "C" fn(*mut c_void, i64, *const u8, usize, *const u8, usize, *const u8, usize) -> bool;
 type Bound = extern "C" fn(*mut c_void, *const u8, usize);
 
+// Standalone hosts and viewers can use the same installation concurrently.
+// Connect owns one endpoint per installation and rejects leases from a
+// different executor. Only the executor is shared; each call still owns its
+// authorization, queues, callbacks and cancellation. App builds continue to
+// use the account executor, including its active Connect leases.
+#[cfg(not(feature = "apple-core"))]
+fn standalone_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("bluefin-remote-io")
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn bf_native_call() -> *mut Arc<Call> {
     Box::into_raw(Box::default())
@@ -239,11 +260,7 @@ pub unsafe extern "C" fn bf_native_run_authorized(
                         return false;
                     };
                     #[cfg(not(feature = "apple-core"))]
-                    let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .enable_all()
-                        .build()
-                    else {
+                    let Some(runtime) = standalone_runtime() else {
                         return false;
                     };
                     let Some(rights) = Permissions::new(flags) else {
@@ -516,6 +533,37 @@ mod capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "apple-core"))]
+    #[test]
+    fn standalone_viewer_shares_the_listener_without_owning_its_lifetime() {
+        use mesh_connect::native::PqcEndpoint;
+        let device = DeviceIdentity::generate().unwrap();
+        let runtime = standalone_runtime().unwrap();
+        let inbox = runtime
+            .block_on(ScreenInbox::listen(&device, Vec::new()))
+            .unwrap();
+        let before = inbox.peer_route().unwrap();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    standalone_runtime().unwrap().block_on(async {
+                        let viewer = PqcEndpoint::client(&device).await.unwrap();
+                        assert_eq!(viewer.endpoint_id(), before.peer.endpoint_id);
+                        assert_eq!(viewer.certificate_sha256(), before.peer.certificate_sha256);
+                        assert_eq!(viewer.direct_addresses(), before.direct_addresses);
+                        viewer.close().await;
+                    });
+                })
+                .join()
+                .unwrap();
+        });
+        let after = inbox.peer_route().unwrap();
+        assert_eq!(after.peer, before.peer);
+        assert_eq!(after.direct_addresses, before.direct_addresses);
+        runtime.block_on(inbox.close());
+        assert!(inbox.peer_route().is_err());
+    }
 
     #[test]
     fn lost_reference_requires_an_in_budget_idr() {
