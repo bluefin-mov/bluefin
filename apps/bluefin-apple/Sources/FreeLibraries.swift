@@ -229,6 +229,30 @@ enum FreeLibraryPreferences {
     }
 }
 
+extension PreloadedSample {
+    func allowed(_ configuration: FreeLibraryConfiguration) -> Bool {
+        guard configuration.enabled else { return false }
+        let sourceID: String?
+        switch id {
+        case "sample-bunny": sourceID = "blender"
+        case "sample-carefree": sourceID = "incompetech"
+        case "sample-citizen-soldiers", "sample-m-pact": sourceID = "dvids"
+        default: sourceID = nil
+        }
+        if let sourceID, configuration.overrides[sourceID] == false ||
+            configuration.removedKeys.contains(sourceID + ":" + id) { return false }
+        if source.host == "www.dvidshub.net" && configuration.country != "US" { return false }
+        return true
+    }
+
+    static func appSelection(id: String, preferences: UserDefaults = .standard) -> Self? {
+        let configuration = FreeLibraryPreferences.current(in: preferences)
+        return visible(enabled: preferences.object(forKey: enabledPreference) as? Bool ?? true,
+                removed: preferences.string(forKey: removedPreference) ?? "")
+            .first { $0.id == id && $0.allowed(configuration) }
+    }
+}
+
 @MainActor enum FreeLibraryAPI {
     private struct CancellationReply: Decodable, Sendable { let cancelled: Bool }
     static func request<T: Decodable & Sendable>(_ operation: String, fields: [String: Any]) async throws -> T {

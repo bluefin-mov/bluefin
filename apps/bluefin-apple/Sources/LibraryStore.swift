@@ -1014,6 +1014,21 @@ struct PublicPlaybackProgress {
                 pendingPreparation = pending
                 var plan = try await pending.resolve()
                 observeStartup(.planned)
+                // Older servers ignore "subtitles off" until an edition is named.
+                // Resolve that one contradiction before opening the burn-in playlist.
+                // A current server honors Off on the first request.
+                if !recovering, item.Type != "Audio", item.Type != "TvChannel",
+                   (videoOptions ?? .init()).needsSubtitleOffCorrection(plan) {
+                    try await pending.dispose()
+                    try Task.checkCancellation()
+                    guard accountGeneration == generation, playbackRevision == revision, !signingOut else {
+                        throw CancellationError()
+                    }
+                    fields["mediaSourceId"] = plan.mediaSourceId
+                    pending = prepare(fields); preparation = pending; pendingPreparation = pending
+                    plan = try await pending.resolve()
+                    observeStartup(.replanned)
+                }
                 var admittedAsset: AVURLAsset?
                 var remux: LocalVideoSession?
                 defer { remux?.stop() }

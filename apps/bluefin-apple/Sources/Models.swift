@@ -27,6 +27,12 @@ struct VideoOptionSelection: Codable, Equatable {
     var audioStreamIndex: Int?
     var subtitleStreamIndex: Int?
     var quality: VideoQualityPreference = .automatic
+    func needsSubtitleOffCorrection(_ plan: PlaybackPlan) -> Bool {
+        mediaSourceID == nil && audioStreamIndex == nil && subtitleStreamIndex == nil &&
+            plan.playMethod == "Transcode" && plan.conversionReasons == "SubtitleCodecNotSupported" &&
+            plan.subtitleStreamIndex == -1 && plan.source?.LiveStreamId == nil &&
+            !plan.mediaSourceId.isEmpty && plan.source?.Id == plan.mediaSourceId
+    }
     var plannerFields: [String: Any] {
         var fields: [String: Any] = ["quality": quality.rawValue, "subtitleStreamIndex": subtitleStreamIndex ?? -1]
         if let mediaSourceID { fields["mediaSourceId"] = mediaSourceID }
@@ -529,16 +535,6 @@ struct PreloadedSample: Identifiable {
         return "The appearance of U.S. Department of War (DoW) visual information does not imply or constitute DoW endorsement."
     }
 
-    func appears(in scope: UnifiedSearchScope) -> Bool {
-        switch scope {
-        case .all: true
-        case .movies: item.Type == "Movie"
-        case .tvShows: item.Type == "Episode"
-        case .music: item.Type == "Audio" || item.Type == "MusicVideo"
-        default: false
-        }
-    }
-
     static let enabledPreference = "bluefin.samplePack.enabled"
     static let removedPreference = "bluefin.samplePack.removed"
 
@@ -578,28 +574,6 @@ struct PreloadedSample: Identifiable {
         guard enabled else { return [] }
         let hidden = Set(removed.split(separator: ","))
         return entries.filter { !hidden.contains(Substring($0.id)) }
-    }
-
-    func allowed(_ configuration: FreeLibraryConfiguration) -> Bool {
-        guard configuration.enabled else { return false }
-        let sourceID: String?
-        switch id {
-        case "sample-bunny": sourceID = "blender"
-        case "sample-carefree": sourceID = "incompetech"
-        case "sample-citizen-soldiers", "sample-m-pact": sourceID = "dvids"
-        default: sourceID = nil
-        }
-        if let sourceID, configuration.overrides[sourceID] == false ||
-            configuration.removedKeys.contains(sourceID + ":" + id) { return false }
-        if source.host == "www.dvidshub.net" && configuration.country != "US" { return false }
-        return true
-    }
-
-    static func appSelection(id: String, preferences: UserDefaults = .standard) -> Self? {
-        let configuration = FreeLibraryPreferences.current(in: preferences)
-        return visible(enabled: preferences.object(forKey: enabledPreference) as? Bool ?? true,
-                removed: preferences.string(forKey: removedPreference) ?? "")
-            .first { $0.id == id && $0.allowed(configuration) }
     }
 
     static func removing(_ id: String, from removed: String) -> String {
