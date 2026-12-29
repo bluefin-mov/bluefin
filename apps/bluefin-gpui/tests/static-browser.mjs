@@ -580,6 +580,13 @@ try {
       await finger('Start',x,y)
       if (hold) await page.waitForTimeout(510)
       for(let i=1;i<=5;i++) await finger('Move',x+i*dx/5,y+i*dy/5)
+      // Release a stopped finger on both legs. The rail samples wall time
+      // and carries velocity for up to 65 ms. With back-to-back CDP calls
+      // two equal drags can otherwise have different flick distances.
+      if (!hold) {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+        await page.waitForTimeout(100)
+      }
       await finger(cancel?'Cancel':'End')
       await page.waitForTimeout(390)
     }
@@ -744,7 +751,8 @@ try {
     const member = () => restricted.evaluate(async () => {
       const boot = document.querySelector('script[src$="/boot.js"]').src
       const {webDeviceLinks} = await import(new URL('bluefin_gpui.js', boot))
-      const input = JSON.stringify({operation:'requestMembership',head:Array(32).fill(37)})
+      const input = JSON.stringify({operation:'requestMembership',server:'ab'.repeat(32),
+        account:Array(32).fill(19),head:Array(32).fill(37)})
       for (let i=0; i<80; i++) {
         try {
           const {membershipRequest:r} = JSON.parse(await webDeviceLinks(input,true))

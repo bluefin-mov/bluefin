@@ -729,12 +729,15 @@ impl Owner {
     }
     async fn execute(&mut self, command: Command, screen: Option<&ConnectScreen>) -> Result<Value> {
         match command {
-            Command::RequestMembership { head } => {
+            Command::RequestMembership { server, account, head } => {
                 if !self.remember || !restricted_browser() {
                     return Err("Choose Remember this browser before requesting approval.".into());
                 }
+                let installation = crate::mesh::membership_installation().await?;
+                ensure_current()?;
                 let mut next = self.profile.clone();
-                let request = next.request_browser_membership(head).map_err(failure)?;
+                let request = next.request_library_membership(server, account, head, &installation)
+                    .map_err(failure)?;
                 self.commit(next).await?;
                 return Ok(json!({"membershipRequest": request}));
             }
@@ -916,7 +919,11 @@ impl Owner {
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 enum Command {
     Status,
-    RequestMembership { head: [u8; 32] },
+    RequestMembership {
+        server: String,
+        account: [u8; 32],
+        head: [u8; 32],
+    },
     Issue {
         #[serde(default, rename = "deviceOnly")]
         device_only: bool,

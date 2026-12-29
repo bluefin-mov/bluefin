@@ -546,6 +546,33 @@ fn current(stamp: u64) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn account_pin(server: &str) -> Option<[u8; 32]> {
+    PROFILE.with(|saved| saved.borrow().as_ref()?.profile.browser_account(server))
+}
+
+pub(super) async fn admit_browser(
+    server: &str, seed: [u8; 32], channel: &mut PqcConnection,
+) -> mesh_connect::Result<()> {
+    if account_pin(server).is_none() {
+        return Ok(());
+    }
+    let profile = PROFILE.with(|saved| {
+        let saved = saved.borrow();
+        let owner = saved.as_ref()?;
+        (owner.remember && !owner.suspended && !owner.profile.mesh_paused)
+            .then(|| owner.profile.clone())
+    }).ok_or(mesh_connect::Error::Authentication)?;
+    let installation = DeviceIdentity::from_seed(seed)?;
+    n0_future::time::timeout(
+        Duration::from_secs(15),
+        profile.admit_browser_library(server, &installation, channel)
+    ).await.map_err(|_| mesh_connect::Error::Authentication)??;
+    if account_pin(server) != profile.browser_account(server) {
+        return Err(mesh_connect::Error::Authentication);
+    }
+    Ok(())
+}
+
 /// Called immediately after profile commit, even when no Connect view is open.
 pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) {
     let key_changed = PROFILE.with(|saved| {

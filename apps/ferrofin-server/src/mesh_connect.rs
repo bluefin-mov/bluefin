@@ -281,6 +281,12 @@ impl Bound {
         app: axum::Router,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ferrofin_api::mesh_transport::Receipt> {
+        if state.mesh_accounts().is_some_and(|owner| owner.receiver_only()) {
+            // No discovery responder, standalone peer, or host control socket.
+            let result = ferrofin_api::mesh_transport::run(self.endpoint.clone(), state, app, stop).await;
+            self.close().await;
+            return result.map_err(Into::into);
+        }
         let (discovery_stop, discovery_signal) = tokio::sync::watch::channel(false);
         let discovery_state = state.clone();
         let peer_owner = state.device_links().cloned();
