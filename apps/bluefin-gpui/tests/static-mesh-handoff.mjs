@@ -287,18 +287,21 @@ async function loadClient(page) {
 let firstBrowser
 const authorizedPeers = new Map()
 async function resumeMatchedBrowsers(issuer, recipient) {
-  stage = 'Save both matching device records on the earlier release'
+  stage = 'Save a matched device and a pending recipient on the earlier release'
   const pair = [issuer, recipient]
   const records = () => Promise.all(pair.map(page => page.evaluate(async () => {
     const state = JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true))
-    return {peer:state.peers.length === 1 && state.peers[0].id, waiting:!!(state.issuing || state.pending)}
+    return {peer:state.peers.length === 1 && state.peers[0].id, pending:!!state.pending,
+      issuing:!!state.issuing, profile:bluefinConnectStorage.namespace}
   })))
   let before
   await until(async () => {
     before = await records()
-    return before.every(r => r.peer)
+    // The old library offer can hold the recipient at Confirming even
+    // though the issuer has already persisted that recipient's identity.
+    return before[0].peer && before[0].issuing && before[1].pending
   },75000)
-  assert(before.some(r => r.waiting), 'Expected an unfinished legacy invitation')
+  assert(before.every(r => r.profile))
   await Promise.all(pair.map(p => p.goto('about:blank')))
   site = resolve(upgrade)
   stage = 'Resume existing browsers with the original passkeys and no new invitation'
@@ -307,10 +310,12 @@ async function resumeMatchedBrowsers(issuer, recipient) {
     await unlock(page)
     await page.locator('#gate').waitFor({state:'detached',timeout:90000})
   }))
-  await until(async () => (await records()).every((r,i) => r.peer === before[i].peer && !r.waiting),75000)
+  await until(async () => (await records()).every((r,i) =>
+    r.peer && (!before[i].peer || r.peer === before[i].peer) &&
+    r.profile === before[i].profile && !r.pending && !r.issuing),75000)
   await until(() => issuer.evaluate(async () => (await sources()).length === 1))
   if (!await issuer.locator('#connect-dialog').isVisible()) await issuer.touchscreen.tap(307,29)
-  console.log('Both original device records resumed without another code.')
+  console.log('Both original profiles resumed the matched link without another code.')
 }
 
 async function receive(name, code, count, issuer) {

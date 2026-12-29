@@ -111,8 +111,9 @@ copy to the server in automatic mode. A guest must leave that copy unchanged.
 To test an interrupted older **Share libraries** invitation, use the previous
 static build as the argument to the three-browser check and set
 `BLUEFIN_TEST_FRIEND_UPGRADE` to the updated build directory. The test closes
-both browsers after they save the matching device records, verifies the same
-two peers on the new build, then shares the collection without a second code.
+both browsers when the sender has saved the device and the recipient is
+still waiting. It verifies that both original profiles complete the link on
+the new build and share the collection without a second code.
 
 Use `BLUEFIN_TEST_INVITE_RESTORE=1` with the same fixture on Linux to reopen an
 authenticated library while a 24-hour invitation is outstanding. The test
