@@ -2,11 +2,46 @@
 // measure the browser video compositor, not final room scanout or NAS speed.
 import assert from 'node:assert/strict'
 
-export async function measurePlayback(page, cdp, mode) {
+export async function measurePlayback(page, cdp, mode, baseline) {
   await cdp.send('Performance.enable')
-  await page.evaluate(() => {
+  await page.evaluate(room => {
     const times = window.bench = {}
     const stamp = () => performance.now()
+    if (room && window.GPUQueue) {
+      // Observe the production completion promise without adding a fence.
+      // Several render passes can share one submission. Exclude GPUI work
+      // on the same device and count the cached movie pass as a room draw.
+      const gpu = times.gpu = {submitted:0, uploads:0, peak:0, waits:[]}
+      const begin = GPUCommandEncoder.prototype.beginRenderPass
+      const copy = GPUQueue.prototype.copyExternalImageToTexture
+      const done = GPUQueue.prototype.onSubmittedWorkDone
+      let drawing = false
+      GPUCommandEncoder.prototype.beginRenderPass = function(descriptor) {
+        if (descriptor.label === 'Room and screen' || descriptor.label === 'Native full-resolution movie') {
+          drawing = true
+        }
+        return begin.call(this, descriptor)
+      }
+      GPUQueue.prototype.copyExternalImageToTexture = function(source, ...args) {
+        if (source.source instanceof HTMLVideoElement) gpu.uploads++
+        return copy.call(this, source, ...args)
+      }
+      GPUQueue.prototype.onSubmittedWorkDone = function() {
+        const work = done.call(this)
+        if (drawing) {
+          drawing = false
+          const submitted = stamp()
+          gpu.submitted++
+          gpu.peak = Math.max(gpu.peak, gpu.submitted - gpu.waits.length)
+          work.then(() => {
+            const completed = stamp()
+            gpu.waits.push(completed - submitted)
+            gpu.firstDone ??= completed
+          })
+        }
+        return work
+      }
+    }
     document.addEventListener('pointerdown', () => { times.select = stamp() }, {once:true,capture:true})
     // Install before the element receives its blob. A 'playing' event is not a presented frame.
     const observe = new MutationObserver(() => {
@@ -14,12 +49,14 @@ export async function measurePlayback(page, cdp, mode) {
       if (!video) return
       observe.disconnect()
       times.attached = stamp()
-      video.requestVideoFrameCallback((now, frame) => {
-        times.first = frame.presentationTime
+      video.requestVideoFrameCallback(function picture(now, frame) {
+        times.first ??= frame.presentationTime
+        times.presented = frame.presentedFrames
+        video.requestVideoFrameCallback(picture)
       })
     })
     observe.observe(document.documentElement,{subtree:true,childList:true,attributes:true,attributeFilter:['src']})
-  })
+  }, mode === 'on')
   await page.touchscreen.tap(74,360)
   await page.waitForFunction(()=>window.bench.first && window.bench.select,null,{timeout:30000})
   const video = page.locator('video[src^="blob:"]').first()
@@ -54,7 +91,12 @@ export async function measurePlayback(page, cdp, mode) {
   await page.waitForFunction(()=>window.bench.seeking && window.bench.seek,null,{timeout:5000})
   const snapshot = () => video.evaluate(v=>{
     const q = v.getVideoPlaybackQuality()
-    return {seconds:v.currentTime, total:q.totalVideoFrames, dropped:q.droppedVideoFrames}
+    const root = document.querySelector('#bf-room')
+    return {
+      seconds:v.currentTime, total:q.totalVideoFrames, dropped:q.droppedVideoFrames,
+      presented:window.bench.presented, gpu:window.bench.gpu, interior:root?.dataset.interior,
+      projected:v.hasAttribute('data-room-plane'), displayOnly:root?.hasAttribute('data-display-only')
+    }
   })
   const a = await snapshot()
   await page.waitForTimeout(4000)
@@ -65,9 +107,31 @@ export async function measurePlayback(page, cdp, mode) {
   assert(first >= select && seek >= press && b.seconds > a.seconds && b.total > a.total)
   assert(Math.abs(to-from-10)<1, 'Unexpected jump of '+(to-from)+' seconds')
   const render = await page.evaluate(()=>[...document.querySelectorAll("#bf-room canvas")].map(c=>[c.dataset.renderer,c.width,c.height]))
+  let room
+  if (render.some(([driver]) => driver === 'webgpu')) {
+    // Fence completions during the same four seconds as the video sample.
+    // The first one can include work that was queued before the seek.
+    const waits = b.gpu.waits.slice(a.gpu.waits.length).sort((x,y)=>x-y)
+    const middle = waits.length / 2
+    room = {
+      interior:b.interior, projected:b.projected,
+      firstGpuDoneMs:b.gpu.firstDone-select,
+      videoUploads:b.gpu.uploads-a.gpu.uploads,
+      submissions:b.gpu.submitted-a.gpu.submitted,
+      completions:waits.length,
+      medianGpuWaitMs:(waits[Math.ceil(middle)-1]+waits[Math.floor(middle)])/2,
+      peakPending:b.gpu.peak
+    }
+    assert(room.videoUploads > 0 && room.submissions > 0 && room.completions > 0,
+      'The room must continue uploading and rendering video after the seek')
+    if (!baseline && room.interior === '5') {
+      assert(a.projected && b.projected && !b.displayOnly, 'Keep the original decoder visible behind the OLED')
+      assert.equal(room.peakPending, 1, 'Leave room for the browser to present the next movie frame')
+    }
+  }
   console.log(JSON.stringify({
-    mode, render, attachMs:attached-select, firstFrameMs:first-select,
+    mode, render, room, attachMs:attached-select, firstFrameMs:first-select,
     seekMs:seek-press, jumpSeconds:to-from, advancedSeconds:b.seconds-a.seconds,
-    frames:b.total-a.total, dropped:b.dropped-a.dropped, jsHeapBytes:heap
+    frames:b.total-a.total, dropped:b.dropped-a.dropped, presented:b.presented-a.presented, jsHeapBytes:heap
   }))
 }

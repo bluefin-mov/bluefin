@@ -24,6 +24,8 @@ pub struct Pass {
     room_extent: Option<[u32; 2]>,
     #[cfg(target_family = "wasm")]
     optics: lens::Optics,
+    #[cfg(target_family = "wasm")]
+    pub(super) browser_picture: bool,
     uniform: g::Buffer,
     sampler: g::Sampler,
     maps: Vec<g::TextureView>,
@@ -276,6 +278,8 @@ impl Pass {
             room_extent: None,
             #[cfg(target_family = "wasm")]
             optics,
+            #[cfg(target_family = "wasm")]
+            browser_picture: false,
             uniform,
             sampler,
             maps,
@@ -479,7 +483,14 @@ impl Pass {
     }
 
     pub fn busy(&self) -> bool {
-        self.submitted.load(std::sync::atomic::Ordering::Relaxed) >= 2
+        let pending = self.submitted.load(std::sync::atomic::Ordering::Relaxed);
+        // Give the browser compositor a turn between lighting updates. When
+        // the room itself draws the movie, keep both frame slots available.
+        #[cfg(target_family = "wasm")]
+        if self.browser_picture {
+            return pending != 0;
+        }
+        pending >= 2
     }
     pub fn draw(
         &mut self,
@@ -647,7 +658,7 @@ impl Pass {
         #[cfg(not(target_family = "wasm"))]
         let composite = false;
         #[cfg(target_family = "wasm")]
-        let composite = s.root.has_attribute("data-composite");
+        let composite = self.browser_picture || s.root.has_attribute("data-composite");
         values[44..48].copy_from_slice(&[
             5. + s.room_id() as f32,
             f32::from(picture && s.shutdown() < 1.),

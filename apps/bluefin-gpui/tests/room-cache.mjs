@@ -1,5 +1,5 @@
 // Run against a packaged site and a synthetic local clip. No external server.
-// Usage: node tests/room-cache.mjs <site> <clip> [--baseline | --timing-off | --timing-on]
+// Usage: node tests/room-cache.mjs <site> <clip> [--baseline] [--timing-off | --timing-on]
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {readFileSync,existsSync} from 'node:fs'
@@ -54,7 +54,7 @@ async function run() {
   await page.waitForTimeout(1200)
   if (timing) {
     const {measurePlayback} = await import('./measure-playback.mjs')
-    await measurePlayback(page, cdp, timing)
+    await measurePlayback(page, cdp, timing, baseline)
     assert.deepEqual(errors, [])
     return
   }
@@ -122,7 +122,27 @@ async function run() {
   assert(sample.moved.rooms>0,'Camera changes must invalidate the room references')
   assert(sample.relit.rooms>0,'A room light change must invalidate the lighting references')
   assert(sample.switched.rooms>0 && sample.switched.movies===0,'An animated room must use the complete renderer')
-  if(!baseline) assert(sample.switched.released>=6,'Leaving the cached room must release its color, depth and aperture textures immediately')
+  if(!baseline) {
+    assert(sample.switched.released>=6,'Leaving the cached room must release its color, depth and aperture textures immediately')
+    // A seated OLED uses the same decoder for the browser plane and the
+    // lighting texture. A camera gesture must restore texture presentation.
+    const decoder = await page.locator('video[src^="blob:"]').first().elementHandle()
+    const projected = () => page.waitForFunction(v => {
+      const room = document.querySelector('#bf-room')
+      const rect = v.getBoundingClientRect()
+      return v.isConnected && v.hasAttribute('data-room-plane') &&
+        rect.width > 0 && rect.height > 0 && !room.hasAttribute('data-composite') &&
+        !room.hasAttribute('data-display-only')
+    }, decoder, {timeout:5000})
+    await projected()
+    await page.locator('#bf-room canvas').evaluate(canvas =>
+      canvas.dispatchEvent(new WheelEvent('wheel',{deltaY:-5,bubbles:true,cancelable:true})))
+    await page.waitForFunction(v => v.isConnected && !v.hasAttribute('data-room-plane') &&
+      document.querySelector('#bf-room[data-offset]'), decoder, {timeout:5000})
+    await page.locator('#bf-room [data-key=home]').evaluate(button=>button.click())
+    await projected()
+    assert(await decoder.evaluate(v=>!v.paused && v.currentTime>0))
+  }
   assert.deepEqual(errors,[])
 }
 try {await run()} finally {await browser.close()}
