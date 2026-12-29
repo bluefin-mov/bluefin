@@ -13,7 +13,7 @@ sys.path.insert(0, str(HERE.parent))
 from playback import verify as forge
 
 CORE = ROOT / 'apps/bluefin-universal/src/connect/controller.rs'
-HARNESS = HERE / 'controller.rs'
+HARNESS = HERE.parent / 'games/controller.rs'
 INPUTS = [CORE, HARNESS, Path(__file__).resolve(), HERE.parent / 'playback/verify.py',
           HERE.parent / 'playback/tools.sha256']
 COVERS = {

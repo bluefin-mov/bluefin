@@ -63,12 +63,13 @@ receipts.
 
 ## Connect controller checks
 
-The controller gate runs separately from the game library action gate. Use the
+The release batch requires a separate controller receipt alongside the game
+library action receipt. To check just the controller, use the
 same pinned tools and a fresh output directory. Omit the archive argument for
 a checkout-only run.
 
 ```sh
-python3 -B gates/games/verify_controller.py --out "$RUN/pad.json" \
+python3 -B gates/game-controllers/verify.py --out "$RUN/pad.json" \
   --source-archive "$SITE/assets/$BUILD_ID/source.tar.gz"
 rustc --edition 2024 -O gates/games/controller_bench.rs -o "$RUN/controller-bench"
 "$RUN/controller-bench"
