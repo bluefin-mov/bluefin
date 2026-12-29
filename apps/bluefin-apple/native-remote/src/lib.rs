@@ -1,4 +1,4 @@
-//! Native, view-only Remote over a personally authenticated Connect channel.
+//! Native Remote with opt-in, separately granted services over a personally authenticated Connect channel.
 //! No raw networking, device discovery, credential persistence or OS input.
 use mesh_connect::{
     Error, Result,
@@ -8,7 +8,7 @@ use mesh_connect::{
         DeviceIdentity,
         rooms::{
             LinkedScreen, ScreenInbox, ScreenRole,
-            native_avc::{DISPLAY, MAX_IN_FLIGHT, RENDERED, Sample, has_frame_credit},
+            native_avc::{Audio, MAX_IN_FLIGHT, RENDERED, Sample, has_frame_credit},
         },
     },
 };
@@ -26,6 +26,12 @@ use zeroize::Zeroizing;
 
 #[cfg(any(target_os = "macos", target_abi = "macabi"))]
 pub use bluefin_remote_mac_capture::Encoder;
+
+pub use mesh_connect::native::rooms::native_avc::Permissions;
+#[path = "../../../bluefin-gpui/desktop/host/src/protocol.rs"]
+mod protocol;
+mod services;
+pub use services::Services;
 
 pub struct Owner {
     device: DeviceIdentity,
@@ -70,14 +76,27 @@ struct Queue {
     fps: u32,
     acknowledged: u64,
     last_rtt_us: u64,
+    extras: services::Realtime,
 }
 impl Queue {
+    fn window(&self) -> usize {
+        let Some(min) = self.min_us else { return 2 };
+        let period = 1_000_000_u64.div_ceil(u64::from(self.fps.max(1)));
+        let baseline = min
+            .div_ceil(period)
+            .saturating_add(1)
+            .clamp(2, u64::from(MAX_IN_FLIGHT));
+        // Receipts measure the part after compression. With a short frame
+        // interval the two hardware slots can consume the whole window.
+        // Allow one overlapping packet only while the peer is keeping up.
+        if period < 10_000 && self.last_rtt_us < 2 * period {
+            return (baseline as usize).max(3);
+        }
+        baseline as usize
+    }
     fn available(&self, encoding: usize) -> bool {
-        let max = u64::from(MAX_IN_FLIGHT);
-        let limit = self.min_us.map_or(2, |us| {
-            (us.saturating_mul(self.fps as u64).div_ceil(1_000_000) + 1).clamp(2, max)
-        });
-        has_frame_credit(encoding, self.submitted.len(), limit as usize)
+        let limit = self.window();
+        has_frame_credit(encoding, self.submitted.len(), limit)
     }
 }
 
@@ -115,6 +134,7 @@ impl Call {
             q.data.clear();
             q.submitted.clear();
             q.receipts = 0;
+            q.extras = services::Realtime::default();
         }
     }
     pub fn ended(&self) -> bool {
@@ -136,6 +156,12 @@ impl Call {
         if q.receipts > 0 {
             q.receipts -= 1;
             return Some(RENDERED.to_vec());
+        }
+        // The signed grant always precedes media. Receipts precede input.
+        if !q.data.front().is_some_and(|v| v.first() == Some(&1))
+            && let Some(packet) = q.extras.pop()
+        {
+            return packet;
         }
         Some(q.data.pop_front().unwrap_or_default())
     }
@@ -190,7 +216,7 @@ impl Call {
         if self.ended() {
             return false;
         }
-        if bytes == [0] || bytes == DISPLAY {
+        if bytes == [0] || matches!(bytes, [1, 0..=3]) {
             return true;
         }
         let Some(sample) = Sample::parse(bytes) else {
@@ -205,6 +231,7 @@ impl Call {
         if self.ended() || q.receipts >= MAX_IN_FLIGHT {
             return false;
         }
+        q.extras.decoded = true;
         q.receipts += 1;
         self.wake.notify_one();
         true
@@ -223,19 +250,20 @@ impl Call {
         role: ScreenRole,
         ready: impl FnOnce(Path),
         mut decode: impl FnMut(Sample<'_>, &dyn Fn() -> Option<bool>) -> bool,
+        mut services: Services<impl FnMut(i64, &[u8]) -> bool>,
     ) -> Result<()> {
         let start = Instant::now();
-        let channel = link
-            .channel(|ctx| {
-                std::future::ready(if self.ended() {
-                    None
-                } else {
-                    owner.proof(&ctx)
-                })
+        // Keep the large Connect handshake off the capture and UI worker stacks.
+        let channel = Box::pin(link.channel(|ctx| {
+            std::future::ready(if self.ended() {
+                None
+            } else {
+                owner.proof(&ctx)
             })
-            .await?;
+        }))
+        .await?;
         let stream = channel
-            .negotiate_native_view()
+            .negotiate_native(services.allowed)
             .await
             .ok_or(Error::Authentication)?;
         {
@@ -243,11 +271,16 @@ impl Call {
             if self.ended() {
                 return Err(Error::Closed);
             }
+            q.extras.allowed = stream.permissions();
             if role == ScreenRole::Share {
-                q.data.push_back(DISPLAY.to_vec());
+                q.data.push_back(stream.permissions().display().to_vec());
             }
             self.connected.store(true, Ordering::Release);
         }
+        // The local adapter can use only the intersection, even after a
+        // successful authentication with a more permissive local offer.
+        services.allowed = stream.permissions();
+        let mut accepted = true;
         ready(Path {
             relayed: stream.relayed(),
             handshake_us: start.elapsed().as_micros() as u64,
@@ -255,13 +288,28 @@ impl Call {
         stream
             .run(
                 || self.next(),
-                |bytes, path| match role {
-                    ScreenRole::View => self.deliver(bytes, &mut |s| decode(s, path)),
-                    ScreenRole::Share => self.ack(bytes),
+                |bytes, path| {
+                    if self.ended() {
+                        return false;
+                    }
+                    accepted = match (role, bytes) {
+                        (ScreenRole::View, [12, ..]) => {
+                            Audio::parse(bytes).is_some_and(|a| (services.receive)(a.pts_us, a.pcm))
+                        }
+                        (ScreenRole::Share, [4, action @ ..]) => services.input(action),
+                        (ScreenRole::View, _) => self.deliver(bytes, &mut |s| decode(s, path)),
+                        (ScreenRole::Share, _) => self.ack(bytes),
+                    };
+                    accepted
                 },
                 self.wake.clone(),
             )
             .await;
+        // A failed local adapter or release must never look like an ordinary
+        // disconnect to a host waiting to re-open an approved share.
+        if !services.finish() || !accepted || self.ended() {
+            return Err(Error::Closed);
+        }
         Ok(())
     }
     /// The caller supplies the exact reviewed peer after local display selection.
@@ -273,6 +321,29 @@ impl Call {
         fps: u32,
         listening: impl FnOnce(PeerRoute),
         ready: impl FnOnce(Path),
+    ) -> Result<()> {
+        Box::pin(self.host_with(
+            owner,
+            peer,
+            relays,
+            fps,
+            listening,
+            ready,
+            Services::disabled(),
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn host_with(
+        &self,
+        owner: &Owner,
+        peer: Peer,
+        relays: Vec<String>,
+        fps: u32,
+        listening: impl FnOnce(PeerRoute),
+        ready: impl FnOnce(Path),
+        services: Services<impl FnMut(i64, &[u8]) -> bool>,
     ) -> Result<()> {
         if self.claimed.swap(true, Ordering::AcqRel) {
             return Err(Error::Closed);
@@ -300,7 +371,7 @@ impl Call {
             .until_stopped(async {
                 listening(inbox.peer_route()?);
                 let link = loop {
-                    match inbox.next(&[peer]).await {
+                    match Box::pin(inbox.next(&[peer])).await {
                         // The inbox already refused an unrelated outer identity.
                         // Only the selected device gets a single authentication attempt.
                         Err(Error::Authentication) => continue,
@@ -308,8 +379,15 @@ impl Call {
                         Err(error) => return Err(error),
                     }
                 };
-                self.run(owner, &link, ScreenRole::Share, ready, |_, _| false)
-                    .await
+                self.run(
+                    owner,
+                    &link,
+                    ScreenRole::Share,
+                    ready,
+                    |_, _| false,
+                    services,
+                )
+                .await
             })
             .await;
         // Stop capture before awaiting transport cleanup, even on a peer
@@ -326,6 +404,18 @@ impl Call {
         ready: impl FnOnce(Path),
         decode: impl FnMut(Sample<'_>, &dyn Fn() -> Option<bool>) -> bool,
     ) -> Result<()> {
+        Box::pin(self.view_with(owner, route, relays, ready, decode, Services::disabled())).await
+    }
+
+    pub async fn view_with(
+        &self,
+        owner: &Owner,
+        route: PeerRoute,
+        relays: Vec<String>,
+        ready: impl FnOnce(Path),
+        decode: impl FnMut(Sample<'_>, &dyn Fn() -> Option<bool>) -> bool,
+        services: Services<impl FnMut(i64, &[u8]) -> bool>,
+    ) -> Result<()> {
         if self.claimed.swap(true, Ordering::AcqRel) {
             return Err(Error::Closed);
         }
@@ -334,15 +424,15 @@ impl Call {
             return Err(Error::Closed);
         }
         let link = self
-            .until_stopped(LinkedScreen::open(
+            .until_stopped(Box::pin(LinkedScreen::open(
                 &owner.device,
                 relays,
                 route,
                 ScreenRole::View,
-            ))
+            )))
             .await?;
         let result = self
-            .until_stopped(self.run(owner, &link, ScreenRole::View, ready, decode))
+            .until_stopped(self.run(owner, &link, ScreenRole::View, ready, decode, services))
             .await;
         drop(retire);
         link.close().await;
@@ -723,5 +813,112 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+    #[tokio::test]
+    async fn signed_rights_gate_pcm_and_held_input_on_direct_connect() {
+        for (host_bits, view_bits) in [(0, 3), (1, 2), (2, 3), (3, 1), (3, 3), (1, 1)] {
+            let fail_button = (host_bits, view_bits) == (1, 1);
+            let a = owner(7);
+            let b = owner(7);
+            let host = Call::default();
+            let viewer = Call::default();
+            let want = Permissions::new(host_bits & view_bits).unwrap();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut events = Vec::new();
+            let mut pcm = 0;
+            let heard = Notify::new();
+            let hosting = host.host_with(
+                &a,
+                b.pin().unwrap(),
+                vec![],
+                60,
+                |route| {
+                    tx.send(route).unwrap();
+                },
+                |path| {
+                    assert_eq!(path.relayed, Some(false));
+                    assert_eq!(host.permissions(), want);
+                    assert!(!host.input(&[1]));
+                    assert!(host.submit(keyframe()));
+                },
+                Services::new(Permissions::new(host_bits).unwrap(), |_, bytes| {
+                    events.push(bytes.to_vec());
+                    if bytes == [1] && !fail_button {
+                        host.revoke();
+                    }
+                    !(fail_button && bytes == [3, 1, 1])
+                }),
+            );
+            let viewing = async {
+                viewer
+                    .view_with(
+                        &b,
+                        rx.await.unwrap(),
+                        vec![],
+                        |_| {
+                            assert_eq!(viewer.permissions(), want);
+                            assert!(!viewer.input(&[1]));
+                        },
+                        |s, _| {
+                            assert_eq!(s.pts_us, 1);
+                            true
+                        },
+                        Services::new(Permissions::new(view_bits).unwrap(), |pts, bytes| {
+                            assert_eq!(pts, 22);
+                            assert_eq!(bytes, &[11; 1920]);
+                            pcm += 1;
+                            heard.notify_one();
+                            true
+                        }),
+                    )
+                    .await
+            };
+            let controller = async {
+                while host.receipts().0 == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Start sound after the signed display has cleared the wire.
+                // On an overloaded builder the initial signature can exceed
+                // the 40 ms audio queue lifetime. Never lengthen that budget.
+                assert_eq!(host.audio(22, &[11; 1920]), want.audio());
+                if want.audio() {
+                    heard.notified().await;
+                }
+                assert!(!viewer.audio(33, &[0; 8]));
+                if want.input() {
+                    for action in [&[4, 0, 12, 23, 34][..], &[2, 4, 1], &[3, 1, 1], &[1]] {
+                        assert!(viewer.input(action));
+                    }
+                } else {
+                    assert!(!viewer.input(&[2, 4, 1]));
+                    viewer.revoke();
+                }
+            };
+            let (result, _, ()) = timeout(Duration::from_secs(15), async {
+                tokio::join!(hosting, viewing, controller)
+            })
+            .await
+            .unwrap();
+            if fail_button {
+                assert!(matches!(result, Err(Error::Closed)));
+            }
+            assert!(viewer.ended() && host.ended());
+            assert!(!viewer.input(&[1]) && !host.audio(32, &[0; 4]));
+            assert_eq!(host.permissions().bits() | viewer.permissions().bits(), 0);
+            assert_eq!(pcm, usize::from(want.audio()));
+            if want.input() {
+                assert_eq!(
+                    events,
+                    [
+                        vec![4, 0, 12, 23, 34],
+                        vec![2, 4, 1],
+                        vec![3, 1, 1],
+                        vec![1]
+                    ]
+                );
+            } else {
+                assert!(events.is_empty());
+            }
+        }
     }
 }

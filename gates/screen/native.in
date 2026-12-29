@@ -62,4 +62,33 @@ fn bounded_view_only() {
     kani::cover!(!ok && host && before.outstanding == 4 && matches!(event, Event::Picture(..)));
     kani::cover!(!ok && !host && matches!(event, Event::Picture(..)));
 }
+
+#[kani::proof]
+fn exact_native_rights() {
+    let local: u8 = kani::any();
+    let peer: u8 = kani::any();
+    let (Some(local), Some(peer)) = (Permissions::new(local), Permissions::new(peer)) else {return};
+    let both = local.common(peer);
+    assert!(both.bits() == (local.bits() & peer.bits()), "neither peer can add authority");
+    assert!(Permissions::parse(both.hello()) == Some(both));
+    let viewer: bool = kani::any();
+    let mut call = Session::new(both);
+    call.video.approved = kani::any();
+    call.seen = kani::any();
+    call.audio_pts = if kani::any() {Some(kani::any())} else {None};
+    let last = call.audio_pts;
+    let pts: i64 = kani::any();
+    let input = call.permits_input(viewer);
+    let audio = call.admit_audio(!viewer, pts);
+    assert!(input == (viewer && call.video.approved && call.seen && both.bits() & 1 == 1),
+            "input requires viewer and first picture receipt");
+    assert!(audio == (!viewer && call.video.approved && both.bits() & 2 == 2 && pts >= 0
+            && last.map_or(true, |before| before < pts)), "audio requires host grant and increasing time");
+    assert!(call.audio_pts == if audio {Some(pts)} else {last});
+    kani::cover!(audio && !both.input());
+    kani::cover!(input && !both.audio());
+    kani::cover!(!input && viewer && both.input() && !call.seen);
+    kani::cover!(!audio && both.audio() && last == Some(pts));
+    kani::cover!(both.bits() == 0 && local.bits() != 0 && peer.bits() != 0);
+}
 }

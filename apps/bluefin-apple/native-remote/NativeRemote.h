@@ -15,10 +15,16 @@ typedef void (*BFRoute)(void *,const uint8_t *,size_t);
 typedef void (*BFReady)(void *,int32_t,uint64_t);
 typedef bool (*BFRender)(void *,int64_t,const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t);
 /* Two 32-byte secrets followed by the selected peer route and independently
-   approved relays as length-delimited JSON. Zero fps selects view-only client. */
-bool bf_native_run(const BFCall *,const uint8_t *,const uint8_t *,
+   approved relays as length-delimited JSON. Zero fps selects the viewer role. */
+/* Flags 1 input, 2 system sound. Only the intersection may be signed by
+   the host. The host receives validated input, the viewer receives PCM. */
+typedef bool (*BFService)(void *,int64_t,const uint8_t *,size_t);
+uint8_t bf_native_permissions(const BFCall *);
+bool bf_native_audio(const BFCall *,int64_t,const uint8_t *,size_t);
+bool bf_native_input(const BFCall *,const uint8_t *,size_t);
+bool bf_native_run_services(const BFCall *,const uint8_t *,const uint8_t *,
                    const uint8_t *,size_t,const uint8_t *,size_t,uint32_t,
-                   void *,BFRoute,BFReady,BFRender);
+                   void *,BFRoute,BFReady,BFRender,uint8_t,BFService);
 #if __APPLE__
 #include <TargetConditionals.h>
 #if TARGET_OS_OSX || TARGET_OS_MACCATALYST

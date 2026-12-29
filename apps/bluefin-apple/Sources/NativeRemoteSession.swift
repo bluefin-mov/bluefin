@@ -104,6 +104,7 @@ extension NativeRemoteVideo {
 @available(macOS 15, *)
 @MainActor
 final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
+    private var input: NativeRemoteHostInput?
     private var video: NativeRemoteVideo?
     private var source: NativeRemoteCapture?
     private var choice: CheckedContinuation<SCContentFilter, Error>?
@@ -111,10 +112,14 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
     private var retired = false
     private var pickerOwned = false
     private var connected = false
+    private var generation = UUID()
+    private var streaming = false
     private var selected: SCContentFilter?
 
     func stop() {
         retired = true
+        input?.stop()
+        input = nil
         video?.stop()
         let pending = choice
         choice = nil
@@ -127,7 +132,7 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
         }
     }
 
-    func share(controller: AuthorizationController,
+    func share(controller: AuthorizationController, rights: NativeRemoteRights, stayAvailable: Bool,
                current: @escaping @MainActor () -> NativeRemoteLink?,
                update: @escaping @MainActor @Sendable (String) -> Void) async throws {
         guard !used, !retired, let link = current() else { throw CocoaError(.userCancelled) }
@@ -159,31 +164,68 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
             let width = Int(x * factor / 2) * 2, height = Int(y * factor / 2) * 2
             guard width > 0, height > 0 else { throw CocoaError(.featureUnsupported) }
             let fps: UInt32 = width * height > 1920 * 1080 ? 60 : 120
-            update("Starting Bluefin Connect…")
-            let call = NativeRemoteVideo(bound: { [weak self] _ in
-                Task { @MainActor in
-                    guard let self, !self.retired, self.source != nil, !self.connected else { return }
-                    update("Waiting for the selected device to connect…")
+            // Keep the selected source and owner proof only in this active,
+            // revocable sharing task. No proof is written to disk. Every new
+            // connection authenticates the selected peer and signs a new grant.
+            repeat {
+                try Task.checkCancellation()
+                guard !retired, current() == link else { throw CancellationError() }
+                let token = UUID()
+                generation = token
+                connected = false
+                streaming = false
+                update("Starting Bluefin Connect…")
+                if rights.contains(.control) {
+                    guard #available(macCatalyst 18.2, macOS 15.2, *),
+                          let device = NativeRemoteHostInput(selection: selection) else {
+                        update("Control requires a full, unmirrored display. Allow Bluefin in System Settings → Privacy & Security → Accessibility.")
+                        throw CocoaError(.featureUnsupported)
+                    }
+                    input = device
                 }
-            }, ready: { [weak self] _, _ in
-                Task { @MainActor in
-                    guard let self, !self.retired, current() == link, let filter = self.selected,
-                          let source = self.source else { self?.stop(); return }
-                    self.connected = true
-                    do {
-                        try await source.start(selection: filter, width: width, height: height)
-                        if self.retired { await source.stop() }
-                        else { update("Sharing with the selected device · View only") }
-                    } catch { self.stop() }
-                }
-            })
-            video = call
-            let capture = NativeRemoteCapture(call: call, fps: fps)
-            source = capture
-            let completed = await call.connect(link, key: key, fps: fps)
-            stop()
-            await capture.stop()
-            guard completed else { throw CancellationError() }
+                let call = NativeRemoteVideo(offered: rights, receive: { [input] _, bytes in
+                    input?.receive(bytes) ?? false
+                }, bound: { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.generation == token, !self.retired, self.source != nil, !self.connected else { return }
+                        update("Waiting for the selected device to connect…")
+                    }
+                }, ready: { [weak self] _, _ in
+                    Task { @MainActor in
+                        guard let self, self.generation == token, !self.retired else {return}
+                        guard current() == link, let filter = self.selected,
+                              let source = self.source else { self.stop(); return }
+                        self.connected = true
+                        do {
+                            try await source.start(selection: filter, width: width, height: height)
+                            if self.retired || self.generation != token { await source.stop() }
+                            else {
+                                self.streaming = true
+                                let granted = self.video?.permissions ?? []
+                                let mode = granted.contains(.control) ? "Control enabled" : "View only"
+                                update("Sharing · " + mode + (granted.contains(.sound) ? " · Sound on" : ""))
+                            }
+                        } catch { if self.generation == token { self.stop() } }
+                    }
+                })
+                video = call
+                let capture = NativeRemoteCapture(call: call, fps: fps)
+                source = capture
+                let completed = await call.connect(link, key: key, fps: fps)
+                // Retire this attempt before reopening a listener. A delayed callback
+                // from its capture or picker must never authorize the new call.
+                generation = UUID()
+                input?.stop()
+                input = nil
+                video = nil
+                source = nil
+                let active = streaming
+                await capture.stop()
+                guard completed else { throw CancellationError() }
+                guard stayAvailable, active, !retired, current() == link else { return }
+                update("Disconnected · Ready for this device to reconnect")
+                try await Task.sleep(for: .milliseconds(200))
+            } while !retired
         } onCancel: { Task { @MainActor in self.stop() } }
     }
 
@@ -267,10 +309,31 @@ private struct NativeRemoteCanvas: UIViewRepresentable {
     func updateUIView(_ view: Canvas, context: Context) { view.setNeedsLayout() }
 }
 
+private struct NativeControlSurface: UIViewRepresentable {
+    let video: NativeRemoteVideo
+    let size: CGSize
+
+    func makeUIView(context: Context) -> NativeRemoteControls {
+        let view = NativeRemoteControls(frame: .zero)
+        view.videoSize = size
+        view.send = { [weak video] action in
+            guard let video else { return false }
+            if video.input(action) {return true}
+            video.stop()
+            return false
+        }
+        return view
+    }
+    func updateUIView(_ view: NativeRemoteControls, context: Context) { view.videoSize = size }
+    static func dismantleUIView(_ view: NativeRemoteControls, coordinator: ()) {view.retire()}
+}
+
 @MainActor
 private final class NativeRemotePlayer: ObservableObject {
     let surface = NativeRemoteSurface()
-    private var call: NativeRemoteVideo?
+    private(set) var call: NativeRemoteVideo?
+    private let audio = NativeRemoteAudio()
+    private(set) var size = CGSize.zero
     enum State: Equatable {
         case authenticating, connecting, buffering, viewing, ended(String)
         var message: String {
@@ -291,9 +354,10 @@ private final class NativeRemotePlayer: ObservableObject {
         retired = true
         call?.stop()
         surface.retire()
+        audio.stop()
     }
 
-    func play(peer: BluefinDevicePeer, links: BluefinDeviceLinks, controller: AuthorizationController) async {
+    func play(peer: BluefinDevicePeer, links: BluefinDeviceLinks, controller: AuthorizationController, sound: Bool) async {
         guard !retired, let original = links.remoteLink(for: peer) else {
             state = .ended("This device is unavailable in Connect.")
             return
@@ -304,14 +368,23 @@ private final class NativeRemotePlayer: ObservableObject {
                 state = .ended("This device has disconnected.")
                 return
             }
-            let video = NativeRemoteVideo(ready: { [weak self] _, _ in
+            var requested: NativeRemoteRights = [.control]
+            if sound {
+                do {try audio.start(); requested.insert(.sound)}
+                catch {state = .ended("Sound output is unavailable. Try connecting with sound off.");return}
+            }
+            let video = NativeRemoteVideo(offered: requested, receive: { [audio] pts, pcm in
+                audio.play(pts, pcm)
+            }, ready: { [weak self] _, _ in
                 Task { @MainActor in
                     if let self, !self.retired, self.state == .connecting { self.state = .buffering }
                 }
-            }, present: { [surface, weak self] pixel, pts in
-                surface.submit(pixel, pts) {
+            }, present: { [surface, audio, weak self] pixel, pts in
+                audio.video(pts)
+                let size = CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
+                return surface.submit(pixel, pts) {
                     Task { @MainActor [weak self] in
-                        if let self, !self.retired { self.state = .viewing }
+                        if let self, !self.retired { self.size = size; self.state = .viewing }
                     }
                 }
             })
@@ -331,14 +404,25 @@ private final class NativeRemotePlayer: ObservableObject {
 struct NativeRemoteDevices: View {
     @ObservedObject private var links = BluefinDeviceLinks.shared
     @State private var selection: BluefinDevicePeer?
+    @State private var listen = false
     #if targetEnvironment(macCatalyst)
     @Environment(\.authorizationController) private var controller
     @Environment(\.scenePhase) private var phase
     @State private var host: NativeRemoteShare?
     @State private var notice = ""
+    @State private var allowInput = false
+    @State private var shareSound = false
+    @State private var stayAvailable = false
 
     private func share(_ peer: BluefinDevicePeer) {
         guard host == nil else {return}
+        var rights: NativeRemoteRights = []
+        if allowInput { rights.insert(.control) }
+        if shareSound { rights.insert(.sound) }
+        let resume = stayAvailable
+        stayAvailable = false
+        allowInput = false
+        shareSound = false
         let session = NativeRemoteShare()
         host = session
         links.bindShare(peer, host: session)
@@ -349,12 +433,12 @@ struct NativeRemoteDevices: View {
                 if host === session {host = nil}
             }
             do {
-                try await session.share(controller: controller, current: {links.remoteLink(for: peer)}) { message in
+                try await session.share(controller: controller, rights: rights, stayAvailable: resume, current: {links.remoteLink(for: peer)}) { message in
                     if host === session {notice = message}
                 }
                 notice = "Sharing ended."
             } catch {
-                notice = "Screen sharing stopped."
+                if !notice.hasPrefix("Control requires") {notice = "Screen sharing stopped."}
             }
         }
     }
@@ -368,6 +452,30 @@ struct NativeRemoteDevices: View {
             } else {
                 Text("View a shared screen using your personal passkey. Library access alone can’t start a session.")
                     .font(.subheadline).foregroundStyle(.secondary)
+                Toggle("Play shared sound", isOn: $listen)
+                #if targetEnvironment(macCatalyst)
+                if host == nil {
+                    GroupBox("When sharing this Mac") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Toggle("Share system sound", isOn: $shareSound)
+                            if shareSound {
+                                Text("Other apps may be audible even when you share just one window. Your microphone stays off.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Toggle("Allow this device to reconnect", isOn: $stayAvailable)
+                            if stayAvailable {
+                                Text("Keep this share open between connections. Stop sharing or leave Remote to end access.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Toggle("Allow keyboard and pointer control", isOn: $allowInput)
+                            if allowInput {
+                                Text("Choose a full display. The viewer can control this Mac, including the focused app. Stop sharing to revoke access.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                #endif
                 ForEach(links.peers) { peer in
                         NativeRemoteDeviceRow(peer: peer, available: links.remoteLink(for: peer) != nil, view: {selection = peer}, share: {
                             #if targetEnvironment(macCatalyst)
@@ -384,7 +492,7 @@ struct NativeRemoteDevices: View {
             if let host { Button("Stop sharing", role: .destructive) {host.stop()} }
             #endif
         }
-        .fullScreenCover(item: $selection) { NativeRemoteViewer(peer: $0, links: links) }
+        .fullScreenCover(item: $selection) { NativeRemoteViewer(peer: $0, links: links, sound: listen) }
         #if targetEnvironment(macCatalyst)
         .onDisappear {host?.stop()}
         .onChange(of: phase) { _, value in if value == .background {host?.stop()} }
@@ -445,9 +553,10 @@ private struct NativeRemoteDeviceRow: View {
 private struct NativeRemoteViewer: View {
     let peer: BluefinDevicePeer
     let links: BluefinDeviceLinks
+    let sound: Bool
     @State private var attempt = UUID()
     var body: some View {
-        NativeRemoteAttempt(peer: peer, links: links) { attempt = UUID() }
+        NativeRemoteAttempt(peer: peer, links: links, sound: sound) { attempt = UUID() }
             .id(attempt)
     }
 }
@@ -456,7 +565,9 @@ private struct NativeRemoteViewer: View {
 private struct NativeRemoteAttempt: View {
     let peer: BluefinDevicePeer
     let links: BluefinDeviceLinks
+    let sound: Bool
     let reconnect: () -> Void
+    @State private var control = false
     @Environment(\.authorizationController) private var controller
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -464,6 +575,9 @@ private struct NativeRemoteAttempt: View {
     var body: some View {
         ZStack {
             NativeRemoteCanvas(surface: player.surface).ignoresSafeArea()
+            if control, player.state == .viewing, let video = player.call, video.permissions.contains(.control) {
+                NativeControlSurface(video: video, size: player.size).ignoresSafeArea()
+            }
             if player.state != .viewing {
                 VStack(spacing: 16) {
                     Text(player.state.message).foregroundStyle(.white).multilineTextAlignment(.center)
@@ -478,10 +592,20 @@ private struct NativeRemoteAttempt: View {
             }
         }
         .overlay(alignment: .topTrailing) {
-            Button("Disconnect") { player.stop(); dismiss() }
-                .padding().background(.ultraThinMaterial, in: Capsule()).padding()
+            HStack {
+                if player.state == .viewing, let video = player.call {
+                    if video.permissions.contains(.sound) {
+                        Image(systemName: "speaker.wave.2").accessibilityLabel("Sound on")
+                    }
+                    if video.permissions.contains(.control) {
+                        Button(control ? "View only" : "Control") {control.toggle()}
+                            .accessibilityIdentifier("remoteToggleControl")
+                    }
+                }
+                Button("Disconnect", role: .destructive) { player.stop(); dismiss() }
+            }.padding().background(.ultraThinMaterial, in: Capsule()).padding()
         }
-        .task { await player.play(peer: peer, links: links, controller: controller) }
+        .task { await player.play(peer: peer, links: links, controller: controller, sound: sound) }
         .onChange(of: phase) { _, phase in
             if phase == .background { player.stop(); dismiss() }
         }

@@ -73,6 +73,38 @@ func summary(_ data:[Int64]) -> String {
     return "p50_us=\(x[(x.count-1)/2]) p95_us=\(x[(95*x.count+99)/100-1]) max_us=\(x.last!)"
 }
 
+// Loopback only. No microphone, speaker, event posting or account API.
+// These callbacks verify complete payloads after Rust has checked both grants.
+private final class ServiceProbe: @unchecked Sendable {
+    static let edges: [[UInt8]] = [[4,0,2,0,3], [3,0,1], [3,0,0], [2,4,1], [2,4,0], [1]]
+    private let lock = NSLock()
+    private var received = 0
+    private var packets = 0
+    private var last: Int64 = -1
+    func input(_ pts: Int64, _ bytes: Data) -> Bool {
+        lock.withLock {
+            guard pts == 0, received < Self.edges.count,
+                  bytes.elementsEqual(Self.edges[received]) else {return false}
+            received += 1
+            return true
+        }
+    }
+    func sound(_ pts: Int64, _ bytes: Data) -> Bool {
+        lock.withLock {
+            guard pts > last, bytes.count == 1920, bytes.allSatisfy({ $0 == 0 }) else {return false}
+            packets += 1
+            last = pts
+            return true
+        }
+    }
+    func verify() {
+        lock.withLock {
+            print("input_edges=\(received) silent_packets=\(packets)")
+            precondition(received == Self.edges.count && packets > 0)
+        }
+    }
+}
+
 #if !OWN_WINDOW
 @main
 #endif
@@ -98,7 +130,10 @@ struct NativeLoop {
         let done=DispatchGroup()
         let pixels=(0..<16).map {frame(w,h,$0)}
         let sink=Sink(w,h)
-        let capture = NativeRemoteVideo(bound: { address in
+        let probe = ServiceProbe()
+        let testServices = local && args.contains("services")
+        let features: NativeRemoteRights = testServices ? [.sound, .control] : []
+        let capture = NativeRemoteVideo(offered: features, receive: probe.input, bound: { address in
             try! address.write(to:route,options:.atomic)
             listening.signal()
         }, ready: { kind, micros in
@@ -106,7 +141,7 @@ struct NativeLoop {
             print("host_relayed=\(kind) handshake_us=\(micros)")
             connected.signal()
         })
-        let output=NativeRemoteVideo(ready: { kind, micros in
+        let output=NativeRemoteVideo(offered: features, receive: probe.sound, ready: { kind, micros in
             if local || args[1] == "lan" { precondition(kind==0) }
             print("viewer_relayed=\(kind) handshake_us=\(micros)")
         },present:{pixel,pts in sink.receive(pixel,pts)})
@@ -146,18 +181,24 @@ struct NativeLoop {
         let signal = DispatchSemaphore(value: 0)
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInteractive))
         timer.setEventHandler { @Sendable in signal.signal() }
-        if strict {
-            timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / hz), leeway: .nanoseconds(0))
-        }
-        timer.resume()
-        defer { timer.cancel() }
         var scale = mach_timebase_info_data_t()
         precondition(mach_timebase_info(&scale) == KERN_SUCCESS)
         let ticks = mach_absolute_time()
         let start=now()
+        if strict {
+            // Arm *after* taking the time origin. A dispatch tick just before a
+            // Mach deadline would otherwise defer the sample a whole period.
+            let period = (1_000_000_000 + hz - 1) / hz
+            timer.schedule(deadline: .now() + .nanoseconds(period), repeating: .nanoseconds(period), leeway: .nanoseconds(0))
+        }
+        timer.resume()
+        defer { timer.cancel() }
         var n=0
         var skipped=0
         var missed=0
+        var sent = false
+        var nextSound: Int64 = 0
+        let silence = Data(count: 1920)
         var initial=0
         var decodedStart=0
         let warm=2
@@ -176,6 +217,18 @@ struct NativeLoop {
             if pts-start>=Int64(warm)*1_000_000 && initial==0 {
                 initial=samples.count
                 decodedStart=sink.lock.withLock {sink.outputs}
+            }
+            if testServices && sink.lock.withLock({sink.outputs > 2}) {
+                precondition(capture.permissions == features && output.permissions == features)
+                if !sent {
+                    for action in ServiceProbe.edges { precondition(output.input(action)) }
+                    sent = true
+                }
+                if nextSound == 0 || pts - nextSound > 30_000 {nextSound = pts}
+                while nextSound <= pts {
+                    precondition(capture.audio(nextSound, silence))
+                    nextSound += 10_000
+                }
             }
             let status=producer.encode(pixels[n%16],pts:pts)
             if status<0 {print("accepted=\(samples.count) skipped=\(skipped) missed=\(missed) failed_frame=\(n)");capture.stop();output.stop();exit(6)}
@@ -197,6 +250,10 @@ struct NativeLoop {
         if local || reflect {
             print("metal_frames=\(sink.outputs) invalid=\(sink.invalid) fps=\(Double(rendered-decodedStart)/elapsed) \(summary(Array(sink.ages.dropFirst(decodedStart))))")
             guard sink.outputs==samples.count && sink.invalid==0 && sink.ages.allSatisfy({ $0 >= 0 }) else {exit(8)}
+        }
+        if testServices {
+            probe.verify()
+            precondition(!output.input([1]) && !capture.audio(now(), silence))
         }
         if samples.count <= hz {exit(9)}
     }

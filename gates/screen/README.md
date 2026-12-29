@@ -142,3 +142,11 @@ it checks that admitting one more picture fits both the adaptive window
 and the wire limit. Negative checks remove hardware accounting and permit
 one extra picture. The harness checks the admission calculation. Separate
 tests cover the serial producer, callback ordering and teardown.
+
+The native permission harness checks that the two offers intersect exactly.
+A viewer can send input only after approval and a picture receipt. Only an
+approved host with the sound grant may send audio, and its timestamps must
+be nonnegative and strictly increasing. Rejection preserves the last timestamp.
+The three additional negative checks broaden the grant, remove the picture
+receipt requirement and drop the sound permission check. Delivery of real
+input and audio through operating system APIs requires separate testing.

@@ -21,6 +21,7 @@ pub enum Service {
     #[default]
     Answers,
     Keypad,
+    Controller,
     Display,
     Party,
     Board,
@@ -80,11 +81,40 @@ fn clean_answer(value: &str) -> String {
         .trim()
         .to_owned()
 }
+// The display retains only the newest picture. When multiple distinct
+// pictures arrive before a draw, halve the upload budget for one second,
+// then try full rate again. Input, pause and disconnect never wait for it.
+#[derive(Default)]
+struct FrameBudget {
+    overwritten: bool,
+    next_ms: f64,
+    reduced_until_ms: f64,
+}
+impl FrameBudget {
+    fn presented(&mut self, now: f64) {
+        if self.reduced_until_ms > 0. && now >= self.reduced_until_ms {
+            // Try full rate once, even if our own throttling skipped frames.
+            self.reduced_until_ms = 0.;
+        } else if self.overwritten && self.reduced_until_ms == 0. {
+            self.reduced_until_ms = now + 1000.;
+        }
+        self.overwritten = false;
+        // Allow a little clock jitter around 60 and 30 Hz display ticks.
+        self.next_ms = now
+            + if now < self.reduced_until_ms {
+                32.
+            } else {
+                16.
+            };
+    }
+}
+
 #[derive(Default)]
 struct State {
     service: Service,
     paused: bool,
     dirty: bool,
+    budget: FrameBudget,
     code: Option<String>,
     failure: Option<&'static str>,
     seats: [Seat; 4],
@@ -93,6 +123,7 @@ struct State {
     screen: Option<[u8; 256]>,
     keys: u16,
     changed: bool,
+    disconnected: bool,
     failure_displayed: bool,
     wakes: [Arc<tokio::sync::Notify>; 4],
     party: PartyState,
@@ -101,6 +132,42 @@ struct State {
     board_revision: u16,
 }
 impl State {
+    fn disconnect(&mut self, i: usize) {
+        let seat = &mut self.seats[i];
+        seat.online = false;
+        seat.sequence = 0;
+        seat.vote = 0;
+        self.keys = 0;
+        self.board_input = None;
+        self.changed = true;
+        if matches!(self.service, Service::Display | Service::Controller) {
+            self.disconnected = true;
+        }
+        if self.service == Service::Display {
+            self.screen = None;
+            self.budget = FrameBudget::default();
+            self.dirty = true;
+        }
+    }
+
+    fn receive(&mut self, i: usize, packet: &[u8]) -> bool {
+        if !self.accept(i, packet) {
+            return false;
+        }
+        // Pixel and keypad rooms already signal work via dirty and keys.
+        // Echoing every frame sends an empty input packet back to the VM.
+        if packet != [0]
+            && !matches!(
+                self.service,
+                Service::Display | Service::Keypad | Service::Controller
+            )
+        {
+            self.changed = true;
+            self.wakes[i].notify_one();
+        }
+        true
+    }
+
     fn accept(&mut self, i: usize, frame: &[u8]) -> bool {
         if self.service == Service::Board {
             return match frame {
@@ -160,14 +227,18 @@ impl State {
                 }
                 true
             }
-            [2, seq, key @ 0..=15] if self.service == Service::Keypad && i == 0 => {
+            [2, seq, key @ 0..=15]
+                if matches!(self.service, Service::Keypad | Service::Controller) && i == 0 =>
+            {
                 if !self.paused && *seq != seat.sequence {
                     self.keys |= 1 << key;
                     seat.sequence = *seq;
                 }
                 true
             }
-            [4, high, low] if self.service == Service::Keypad && i == 0 => {
+            [4, high, low]
+                if matches!(self.service, Service::Keypad | Service::Controller) && i == 0 =>
+            {
                 if !self.paused {
                     self.keys |= u16::from_be_bytes([*high, *low]);
                 }
@@ -178,6 +249,7 @@ impl State {
             {
                 let frame = pixels.try_into().unwrap();
                 if !self.paused && self.screen != Some(frame) {
+                    self.budget.overwritten |= self.dirty && self.screen.is_some();
                     self.screen = Some(frame);
                     self.dirty = true
                 }
@@ -248,30 +320,11 @@ async fn peer(link: transport::Channel, inner: Shared, i: usize) {
     let wake = inner.lock().unwrap().wakes[i].clone();
     link.run_game(
         || Some(inner.lock().unwrap().status(i).0),
-        |packet| {
-            let mut state = inner.lock().unwrap();
-            let accepted = state.accept(i, packet);
-            if accepted && packet != [0] {
-                state.changed = true;
-                state.wakes[i].notify_one();
-            }
-            accepted
-        },
+        |packet| inner.lock().unwrap().receive(i, packet),
         wake,
     )
     .await;
-    let mut state = inner.lock().unwrap();
-    let seat = &mut state.seats[i];
-    seat.online = false;
-    seat.sequence = 0;
-    seat.vote = 0;
-    state.keys = 0;
-    state.board_input = None;
-    state.changed = true;
-    if state.service == Service::Display {
-        state.screen = None;
-        state.dirty = true
-    }
+    inner.lock().unwrap().disconnect(i);
 }
 
 async fn host(inner: Shared) -> Result<(), &'static str> {
@@ -290,6 +343,11 @@ async fn host(inner: Shared) -> Result<(), &'static str> {
     loop {
         if clients.len() >= limit {
             clients.next().await;
+            // A controller invitation grants one connection. A replacement
+            // needs a fresh invitation from the local game menu.
+            if inner.lock().unwrap().service == Service::Controller {
+                return Ok(());
+            }
             continue;
         }
         let admission = server.channel().fuse();
@@ -320,14 +378,8 @@ async fn host(inner: Shared) -> Result<(), &'static str> {
 }
 impl Room {
     pub fn start(service: Service) -> Self {
-        let inner = Shared::default();
-        {
-            let mut state = inner.lock().unwrap();
-            state.service = service;
-            state.screen = (service == Service::Keypad).then_some([0; 256]);
-        }
-        let (stop, reg) = AbortHandle::new_pair();
-        let launch = inner.clone();
+        let (room, reg) = Self::prepare(service);
+        let launch = room.inner.clone();
         let task = async move {
             if let Ok(Err(error)) = Abortable::new(host(launch.clone()), reg).await {
                 launch.lock().unwrap().failure = Some(error);
@@ -337,7 +389,7 @@ impl Room {
         wasm_bindgen_futures::spawn_local(task);
         #[cfg(not(target_family = "wasm"))]
         {
-            let errors = inner.clone();
+            let errors = room.inner.clone();
             if std::thread::Builder::new()
                 .name("game-room".into())
                 .spawn(move || {
@@ -351,31 +403,52 @@ impl Room {
                 })
                 .is_err()
             {
-                inner.lock().unwrap().failure = Some("Couldn’t start Connect.")
+                room.inner.lock().unwrap().failure = Some("Couldn’t start Connect.")
             }
         }
-        Self {
-            inner,
-            stop,
-            qr: None,
-        }
+        room
     }
-    pub fn pending(&self) -> bool {
+
+    fn prepare(service: Service) -> (Self, futures_util::future::AbortRegistration) {
+        let inner = Shared::default();
+        {
+            let mut state = inner.lock().unwrap();
+            state.service = service;
+            state.screen =
+                matches!(service, Service::Keypad | Service::Controller).then_some([0; 256]);
+        }
+        let (stop, reg) = AbortHandle::new_pair();
+        (
+            Self {
+                inner,
+                stop,
+                qr: None,
+            },
+            reg,
+        )
+    }
+    pub(super) fn connected(&self) -> bool {
+        self.inner.lock().unwrap().seats[0].online
+    }
+    pub fn pending(&self, now: f64) -> bool {
         let state = self.inner.lock().unwrap();
         state.changed
-            || (state.dirty && !state.paused)
-            || state.keys != 0
+            || (state.dirty && !state.paused && now >= state.budget.next_ms)
+            || (state.service != Service::Display && state.keys != 0)
             || state.code.is_some()
             || (state.failure.is_some() && !state.failure_displayed)
     }
-    pub fn poll(&mut self) {
-        {
+    /// Return whether a display source or controller disconnected since
+    /// the previous draw, including a disconnect followed by a fast rejoin.
+    pub fn poll(&mut self) -> bool {
+        let (code, disconnected) = {
             let mut state = self.inner.lock().unwrap();
             state.changed = false;
             state.failure_displayed = state.failure.is_some();
-        }
-        let Some(code) = self.inner.lock().unwrap().code.take() else {
-            return;
+            (state.code.take(), std::mem::take(&mut state.disconnected))
+        };
+        let Some(code) = code else {
+            return disconnected;
         };
         let base = "https://bluefin.mov".to_string();
         #[cfg(target_family = "wasm")]
@@ -393,6 +466,7 @@ impl Room {
         } else {
             self.inner.lock().unwrap().failure = Some("Couldn’t draw the invitation.");
         }
+        disconnected
     }
     pub fn label(&self) -> String {
         let state = self.inner.lock().unwrap();
@@ -403,13 +477,21 @@ impl Room {
             return "Opening Connect…".into();
         }
         let count = state.seats.iter().filter(|s| s.online).count();
+        if state.service == Service::Controller {
+            return if count == 0 {
+                "Scan to use a phone controller"
+            } else {
+                "Phone controller connected"
+            }
+            .into();
+        }
         if state.service == Service::Display {
             return if count == 0 {
-                "Scan with a phone"
+                "Scan on the device running the game"
             } else if state.screen.is_none() {
-                "Choose a game on your phone"
+                "Choose a game on the other device"
             } else {
-                "Playing from phone"
+                "Playing from another device"
             }
             .into();
         }
@@ -449,14 +531,30 @@ impl Room {
             state.board_input = None;
         }
     }
-    pub fn screen(&self) -> Option<Option<[u8; 256]>> {
+    pub fn screen(&self, now: f64) -> Option<Option<[u8; 256]>> {
         let mut state = self.inner.lock().unwrap();
-        std::mem::take(&mut state.dirty).then_some(state.screen)
+        if !state.dirty || state.paused || now < state.budget.next_ms {
+            return None;
+        }
+        state.dirty = false;
+        if state.screen.is_some() {
+            state.budget.presented(now);
+        }
+        Some(state.screen)
     }
     pub fn press(&self, key: u8) {
+        self.send_keys(1 << key);
+    }
+    pub(super) fn send_keys(&self, mask: u16) {
         let mut state = self.inner.lock().unwrap();
-        state.keys |= 1 << key;
-        state.wakes[0].notify_one();
+        if !state.paused
+            && state.screen.is_some()
+            && state.service == Service::Display
+            && !state.disconnected
+        {
+            state.keys |= mask;
+            state.wakes[0].notify_one();
+        }
     }
     pub fn present(&self, q: &Quiz) {
         let mut state = self.inner.lock().unwrap();
@@ -638,7 +736,221 @@ pub async fn play_guest(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{BEACON, BUILTINS, Games, Play, controller};
     use super::*;
+
+    fn connected(service: Service) -> Room {
+        let (room, _reg) = Room::prepare(service);
+        room.inner.lock().unwrap().seats[0].online = true;
+        room
+    }
+
+    fn input(room: &Room, keys: u16) {
+        let [high, low] = keys.to_be_bytes();
+        assert!(room.inner.lock().unwrap().receive(0, &[4, high, low]));
+    }
+
+    fn picture(room: &Room, value: u8) {
+        let mut frame = [value; 257];
+        frame[0] = 3;
+        assert!(room.inner.lock().unwrap().receive(0, &frame));
+    }
+
+    #[test]
+    fn controller_menu_is_limited_to_supported_games_and_active_displays() {
+        let mut games = Games::default();
+        for id in 0..BUILTINS {
+            games.start(id, false);
+            assert_eq!(
+                games.options().contains(&"Invite controller"),
+                matches!(id, 3..=6 | BEACON)
+            );
+        }
+        games.play = Some(Play::Display);
+        games.room = Some(connected(Service::Display));
+        assert!(!games.options().contains(&"Invite controller"));
+        picture(games.room.as_ref().unwrap(), 1);
+        games.tick(1.);
+        assert!(games.options().contains(&"Invite controller"));
+    }
+
+    #[test]
+    fn phone_drives_arcade_games_but_cannot_operate_owner_menu() {
+        for id in [3, 4, 5, 6, BEACON] {
+            let mut games = Games::default();
+            games.start(id, false);
+            let controller = connected(Service::Controller);
+            {
+                let mut state = controller.inner.lock().unwrap();
+                assert!(!state.receive(0, b"exit"));
+                assert!(!state.receive(1, &[4, 0, 32]));
+                assert!(!state.receive(0, &[3; 257]));
+                assert!(!state.receive(0, &[2, 1, 16]));
+                assert!(!state.receive(0, &[6, 0, 0, 1]));
+            }
+            games.controller = Some(controller);
+            games.tick(1.);
+            input(games.controller.as_ref().unwrap(), (1 << 4) | (1 << 5));
+            games.tick(5001.);
+            assert!(games.simulating(), "game {id}");
+            if let Some(Play::Run(run)) = &games.play {
+                assert_eq!(run.lane, 1);
+                assert!(!run.lost);
+            }
+            games.pause();
+            input(games.controller.as_ref().unwrap(), u16::MAX);
+            games.tick(5018.);
+            assert_eq!(games.pause, Some(0));
+            assert_eq!(games.controller.as_ref().unwrap().take_keys(), 0);
+            let close = games
+                .options()
+                .iter()
+                .position(|&s| s == "Close controller")
+                .unwrap();
+            games.pause_action(close);
+            assert!(games.controller.is_none() && games.active());
+        }
+    }
+
+    #[test]
+    fn arcade_controller_resolves_opposites_and_ignores_non_game_keys() {
+        let mut games = Games::default();
+        games.start(3, false);
+        let pad = connected(Service::Controller);
+        let legend = controller::legend(false);
+        assert_ne!(legend, [0; 256]);
+        pad.publish(legend);
+        input(&pad, (1 << 4) | (1 << 6) | (1 << 15));
+        games.controller = Some(pad);
+        games.tick(1.);
+        assert!(matches!(&games.play, Some(Play::Run(run)) if run.lane == 2 && !run.running));
+        assert!(games.pause.is_none());
+        input(games.controller.as_ref().unwrap(), 1 << 6);
+        games.tick(22.);
+        games.tick(42.);
+        assert!(matches!(&games.play, Some(Play::Run(run)) if run.lane == 3 && !run.running));
+    }
+
+    #[test]
+    fn display_bridges_only_keys_and_revokes_on_source_replacement() {
+        let mut games = Games::default();
+        games.play = Some(Play::Display);
+        let source = connected(Service::Display);
+        let controller = connected(Service::Controller);
+        let legend = controller::legend(true);
+        controller.publish(legend);
+        let source_state = source.inner.clone();
+        let pad_state = controller.inner.clone();
+        picture(&source, 23);
+        games.room = Some(source);
+        games.controller = Some(controller);
+        games.tick(1.);
+        assert!(games.image.is_some());
+        assert!(games.invitation_room().is_none());
+        assert_eq!(&pad_state.lock().unwrap().status(0).0[1..], &legend);
+        input(games.controller.as_ref().unwrap(), 0x8001);
+        games.room.as_ref().unwrap().press(5);
+        games.tick(2.);
+        assert_eq!(source_state.lock().unwrap().status(0).0, [3, 128, 33, 0]);
+        assert_eq!(source_state.lock().unwrap().status(0).0, [3, 0, 0, 0]);
+        games.pause();
+        input(games.controller.as_ref().unwrap(), u16::MAX);
+        games.room.as_ref().unwrap().press(6);
+        assert_eq!(source_state.lock().unwrap().status(0).0, [3, 0, 0, 1]);
+        games.pause_action(0);
+        games.tick(3.);
+        input(games.controller.as_ref().unwrap(), 0x8011);
+        source_state.lock().unwrap().disconnect(0);
+        source_state.lock().unwrap().seats[0].online = true;
+        picture(games.room.as_ref().unwrap(), 99);
+        games.tick(4.);
+        assert!(games.controller.is_none());
+        assert_eq!(source_state.lock().unwrap().status(0).0, [3, 0, 0, 0]);
+        assert_eq!(
+            games.image.as_ref().unwrap().as_bytes(0).unwrap(),
+            super::super::display([99; 256]).as_bytes(0).unwrap()
+        );
+        games.leave();
+        assert!(games.room.is_none() && games.image.is_none());
+    }
+
+    #[test]
+    fn display_drops_redundant_work_reduces_uploads_then_recovers() {
+        let source = connected(Service::Display);
+        picture(&source, 1);
+        assert_eq!(source.screen(1.), Some(Some([1; 256])));
+        picture(&source, 1);
+        assert!(!source.pending(1000.));
+        // A picture does not solicit a reverse packet.
+        assert!(
+            source.inner.lock().unwrap().wakes[0]
+                .notified()
+                .now_or_never()
+                .is_none()
+        );
+        picture(&source, 2);
+        picture(&source, 3);
+        assert_eq!(source.screen(17.), Some(Some([3; 256])));
+        picture(&source, 4);
+        assert!(!source.pending(34.));
+        assert_eq!(source.screen(34.), None);
+        source.send_keys(0x0123);
+        assert_eq!(source.inner.lock().unwrap().status(0).0, [3, 1, 35, 0]);
+        assert!(source.pending(49.));
+        assert_eq!(source.screen(49.), Some(Some([4; 256])));
+        picture(&source, 7);
+        picture(&source, 5);
+        assert_eq!(source.screen(1020.), Some(Some([5; 256])));
+        picture(&source, 6);
+        assert_eq!(source.screen(1036.), Some(Some([6; 256])));
+        source.inner.lock().unwrap().disconnect(0);
+        assert_eq!(source.screen(1037.), Some(None));
+    }
+
+    #[test]
+    fn disconnect_while_paused_removes_the_display_and_the_controller_invitation() {
+        let mut games = Games::default();
+        games.play = Some(Play::Display);
+        let source = connected(Service::Display);
+        picture(&source, 22);
+        games.room = Some(source);
+        games.tick(1.);
+        games.controller = Some(connected(Service::Controller));
+        games.pause();
+        games.pause = Some(1);
+        games
+            .room
+            .as_ref()
+            .unwrap()
+            .inner
+            .lock()
+            .unwrap()
+            .disconnect(0);
+        games.tick(2.);
+        assert!(games.image.is_none() && games.controller.is_none());
+        assert_eq!(games.pause, Some(0));
+        assert!(!games.options().contains(&"Invite controller"));
+    }
+
+    #[test]
+    fn controller_disconnect_discards_input_and_restart_closes_the_seat() {
+        let mut games = Games::default();
+        games.start(3, false);
+        let controller = connected(Service::Controller);
+        input(&controller, 1 << 5);
+        controller.inner.lock().unwrap().disconnect(0);
+        games.controller = Some(controller);
+        games.tick(1.);
+        assert!(!games.simulating());
+        assert!(games.controller.is_none());
+        games.controller = Some(connected(Service::Controller));
+        games.start(3, true);
+        assert!(games.controller.is_none());
+        games.controller = Some(connected(Service::Controller));
+        games.leave();
+        assert!(games.controller.is_none());
+    }
+
     #[test]
     fn board_guest_moves_use_actual_chess_legality() {
         let (stop, _reg) = AbortHandle::new_pair();

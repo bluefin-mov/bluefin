@@ -58,6 +58,7 @@ struct NativeWindow {
         // Compare compositor-driven animation with actual application changes.
         let updates = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
         let render = CommandLine.arguments.contains("redraw")
+        var updatesIssued = 0
         if render {
             let start = CACurrentMediaTime()
             updates.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / 120))
@@ -68,6 +69,7 @@ struct NativeWindow {
                 bar.position.x = 80 + 1000 * min(t, 1.6-t)
                 CATransaction.commit()
                 CATransaction.flush()
+                updatesIssued += 1
             }
         } else {
             bar.add(motion, forKey: "test")
@@ -142,11 +144,14 @@ struct NativeWindow {
             throw CocoaError(.fileReadCorruptFile)
         }
         try await Task.sleep(for: .seconds(2))
+        let startUpdates = updatesIssued
         let initial = capture.totals()
         let before = sink.lock.withLock {sink.outputs}
         let started = DispatchTime.now()
         try await Task.sleep(for: .seconds(seconds))
         let time = Double(DispatchTime.now().uptimeNanoseconds-started.uptimeNanoseconds)/1e9
+        let requestedUpdates = updatesIssued - startUpdates
+        let wasVisible = panel.occlusionState.contains(.visible)
         let final = capture.totals()
         let after = sink.lock.withLock {sink.outputs}
         await capture.stop()
@@ -157,6 +162,7 @@ struct NativeWindow {
         let totals = capture.totals()
         let hz = panel.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 0
         print("local=\(local) visible=\(visible) on_screen=\(source.isOnScreen) panel_visible=\(panel.occlusionState.contains(.visible))")
+        print("redraw_hz=\(Double(requestedUpdates)/time) high_refresh_eligible=\(visible && wasVisible && hz >= 120)")
         print("capture_hz=\(Double(final.complete - initial.complete) / time) measured_skip=\(final.skipped - initial.skipped) measured_submit=\(final.submitted - initial.submitted)")
         print("complete=\(totals.complete) submitted=\(totals.submitted) skipped=\(totals.skipped) screen_max_hz=\(hz)")
         let ages = Array(sink.ages[before..<after])

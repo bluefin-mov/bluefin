@@ -1,4 +1,4 @@
-//! View-only native screen stream. A separate, mutually echoed introduction
+//! Native screen stream, view-only unless both ends explicitly agree. A separate, mutually echoed introduction
 //! makes the codec unambiguous even when an older web peer is reachable.
 use super::{ProtectedScreen, ScreenRole, VIDEO_LIMIT, timeout};
 use std::{
@@ -10,7 +10,6 @@ use tokio::{
     sync::Notify,
 };
 
-const HELLO: [u8; 2] = [3, 1]; // native H.264, revision 1
 pub const DISPLAY: [u8; 2] = [1, 0]; // existing hybrid-signed view-only grant
 pub const RENDERED: [u8; 2] = [5, 11];
 pub const MAX_IN_FLIGHT: u8 = 4;
@@ -22,12 +21,51 @@ pub fn has_frame_credit(pending: usize, sent: usize, window: usize) -> bool {
     pending < limit && sent < limit - pending
 }
 
-pub struct NativeView(ProtectedScreen);
+/// Each endpoint chooses its own maximum rights before the first frame.
+/// Neither peer can add a right after the signed display grant.
+#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Permissions(u8);
+
+impl Permissions {
+    pub fn new(bits: u8) -> Option<Self> {
+        (bits <= 3).then_some(Self(bits))
+    }
+    pub fn input(self) -> bool {
+        self.0 & 1 != 0
+    }
+    pub fn audio(self) -> bool {
+        self.0 & 2 != 0
+    }
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+    pub fn display(self) -> [u8; 2] {
+        [1, self.0]
+    }
+    fn common(self, peer: Self) -> Self {
+        Self(self.0 & peer.0)
+    }
+    fn hello(self) -> [u8; 2] {
+        [3, 1 | (self.0 << 1)]
+    }
+    fn parse(hello: [u8; 2]) -> Option<Self> {
+        if hello[0] != 3 || hello[1] & 1 == 0 {
+            return None;
+        }
+        Self::new(hello[1] >> 1)
+    }
+}
+
+pub struct NativeView(ProtectedScreen, Permissions);
 
 impl ProtectedScreen {
     /// This consumes the linked personal session. A web or discovery exchange
     /// cannot be silently upgraded. No video or local input permission yet.
-    pub async fn negotiate_native_view(mut self) -> Option<NativeView> {
+    pub async fn negotiate_native_view(self) -> Option<NativeView> {
+        self.negotiate_native(Permissions::default()).await
+    }
+
+    pub async fn negotiate_native(mut self, local: Permissions) -> Option<NativeView> {
         if self.2.load(Ordering::Acquire) {
             return None;
         }
@@ -35,25 +73,30 @@ impl ProtectedScreen {
         let step = async {
             let mut reply = [0; 2];
             if self.1 == ScreenRole::View {
-                io.write_all(&HELLO).await.ok()?;
+                io.write_all(&local.hello()).await.ok()?;
                 io.flush().await.ok()?;
             }
             io.read_exact(&mut reply).await.ok()?;
-            if reply != HELLO {
+            let peer = Permissions::parse(reply)?;
+            let agreed = local.common(peer);
+            if self.1 == ScreenRole::Share {
+                io.write_all(&agreed.hello()).await.ok()?;
+                io.flush().await.ok()?;
+            } else if peer != agreed {
                 return None;
             }
-            if self.1 == ScreenRole::Share {
-                io.write_all(&HELLO).await.ok()?;
-                io.flush().await.ok()?;
-            }
-            Some(())
+            Some(agreed)
         };
-        timeout(Duration::from_secs(4), step).await.ok()??;
-        (!self.2.load(Ordering::Acquire)).then_some(NativeView(self))
+        let agreed = timeout(Duration::from_secs(4), step).await.ok()??;
+        (!self.2.load(Ordering::Acquire)).then_some(NativeView(self, agreed))
     }
 }
 
 impl NativeView {
+    pub fn permissions(&self) -> Permissions {
+        self.1
+    }
+
     /// Snapshot the actual selected path for telemetry only.
     pub fn relayed(&self) -> Option<bool> {
         self.0.0.playback_path().map(|p| p.0)
@@ -65,7 +108,7 @@ impl NativeView {
         mut receive: impl FnMut(&[u8], &dyn Fn() -> Option<bool>) -> bool,
         wake: Arc<Notify>,
     ) {
-        let mut state = Grant::default();
+        let mut state = Session::new(self.1);
         // Lazy so consumers that do not need telemetry pay no per-frame cost.
         // Only expose the path kind during the callback, never an address.
         let outer = self.0.0.outer.clone();
@@ -208,6 +251,80 @@ impl Grant {
             _ => return false,
         };
         self.admit(role, event)
+    }
+}
+
+/// Only a successfully receipted picture permits input. A screen request,
+/// an audio packet and a display grant alone never satisfy this check.
+struct Session {
+    allowed: Permissions,
+    video: Grant,
+    seen: bool,
+    audio_pts: Option<i64>,
+}
+
+impl Session {
+    fn new(allowed: Permissions) -> Self {
+        Self {
+            allowed,
+            video: Grant::default(),
+            seen: false,
+            audio_pts: None,
+        }
+    }
+
+    fn permits_input(&self, viewer: bool) -> bool {
+        viewer && self.video.approved && self.seen && self.allowed.input()
+    }
+
+    fn admit_audio(&mut self, host: bool, pts: i64) -> bool {
+        if !host
+            || !self.video.approved
+            || !self.allowed.audio()
+            || pts < 0
+            || self.audio_pts.is_some_and(|last| pts <= last)
+        {
+            return false;
+        }
+        self.audio_pts = Some(pts);
+        true
+    }
+}
+
+impl Session {
+    fn accept(&mut self, role: ScreenRole, bytes: &[u8]) -> bool {
+        match bytes {
+            [1, _] => bytes == self.allowed.display() && self.video.accept(role, &DISPLAY),
+            [4, action @ ..] => {
+                self.permits_input(role == ScreenRole::View)
+                    && matches!(action, [1] | [2, 4..=69 | 73..=82 | 224..=231, 0..=1]
+                    | [3, 0..=2, 0..=1] | [4, _, _, _, _] | [5, 1..=7 | 9..=15])
+            }
+            [12, ..] => Audio::parse(bytes)
+                .is_some_and(|s| self.admit_audio(role == ScreenRole::Share, s.pts_us)),
+            _ => {
+                let ok = self.video.accept(role, bytes);
+                if ok && bytes == RENDERED {
+                    self.seen = true;
+                }
+                ok
+            }
+        }
+    }
+}
+
+/// One bounded chunk of 48 kHz stereo signed 16-bit little-endian PCM.
+pub struct Audio<'a> {
+    pub pts_us: i64,
+    pub pcm: &'a [u8],
+}
+
+impl<'a> Audio<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (head, pcm) = bytes.split_first_chunk::<9>()?;
+        let pts_us = i64::from_be_bytes(head[1..].try_into().ok()?);
+        (head[0] == 12 && pts_us >= 0 && (4..=1920).contains(&pcm.len()) && pcm.len() % 4 == 0)
+            .then_some(Self { pts_us, pcm })
     }
 }
 

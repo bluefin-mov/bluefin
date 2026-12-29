@@ -110,6 +110,9 @@
 		24415DC1C342F2E9D6F64C72 /* KaraokeAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D9BCFE68C5BB0A2D5703231 /* KaraokeAudio.swift */; };
 		934D1E57547F22FD5B45494B /* NativeRemoteSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7FD475C5DFBA08032DDF6BA /* NativeRemoteSession.swift */; };
 		DC4D9E45C00DF98EE0B7EFB1 /* NativeRemoteVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEA19977A3EF3CB4E995071F /* NativeRemoteVideo.swift */; };
+		F67003EC5C16C1BA417D5862 /* NativeRemoteHostInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D58CBFC5CCA46A6CCB557EF7 /* NativeRemoteHostInput.swift */; };
+		D79A1F14E2171C5AE7FDD714 /* NativeRemoteControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4F83FE4E21529130D295027 /* NativeRemoteControls.swift */; };
+		8244D1955673630619CB0790 /* NativeRemoteAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B54B3509FCCF3B1454DC3C3 /* NativeRemoteAudio.swift */; };
 		2452C0F30611A1ED71C16490 /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65A3A924512AF7518F54335A /* RemoteView.swift */; };
 		24744243352FD7FC6545097C /* MediaScheduleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84B30DCC56D593C323C511A0 /* MediaScheduleTests.swift */; };
 		247718B256F5C97AA809F2F4 /* BluefinQrCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = 363C51B60AA4A6E4FADD9168 /* BluefinQrCode.swift */; };
@@ -265,6 +268,9 @@
 		56222E06A41C5E7E69126BD8 /* NativeLibraryIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 197ECAABB535B43743CCB101 /* NativeLibraryIntents.swift */; };
 		3B7D74CA6C214F18572AAC4D /* NativeRemoteSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7FD475C5DFBA08032DDF6BA /* NativeRemoteSession.swift */; };
 		A888AF8C916F954862DF463B /* NativeRemoteVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEA19977A3EF3CB4E995071F /* NativeRemoteVideo.swift */; };
+		0E547EDDE7563A942B152812 /* NativeRemoteHostInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D58CBFC5CCA46A6CCB557EF7 /* NativeRemoteHostInput.swift */; };
+		510BE231A0F95B0E975024F7 /* NativeRemoteControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4F83FE4E21529130D295027 /* NativeRemoteControls.swift */; };
+		E697979E777F42CD8CC71819 /* NativeRemoteAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B54B3509FCCF3B1454DC3C3 /* NativeRemoteAudio.swift */; };
 		566A22B89424EADAE4B6E0B6 /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65A3A924512AF7518F54335A /* RemoteView.swift */; };
 		5740E48A11C7741B27DF98B5 /* RustBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 706B3CC35EBF8FE54AD7791A /* RustBridge.swift */; };
 		575EB4F23D1B50357885BF3B /* MusicLibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D006ABB8323A0134B9F3E64C /* MusicLibraryModel.swift */; };
@@ -355,6 +361,9 @@
 		74471A32318E38F721C82B69 /* BluefinLibraryHandoffs.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAF364792E9B86421F9BAD93 /* BluefinLibraryHandoffs.swift */; };
 		868EAFC8CC314685AB597504 /* NativeRemoteSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7FD475C5DFBA08032DDF6BA /* NativeRemoteSession.swift */; };
 		FA605187D2C7B907E5832AFE /* NativeRemoteVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEA19977A3EF3CB4E995071F /* NativeRemoteVideo.swift */; };
+		0E79DF93A7EA6148F29EDD89 /* NativeRemoteHostInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D58CBFC5CCA46A6CCB557EF7 /* NativeRemoteHostInput.swift */; };
+		DE174056A154160B22CA430B /* NativeRemoteControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4F83FE4E21529130D295027 /* NativeRemoteControls.swift */; };
+		542FB9037784D26F8BDA4271 /* NativeRemoteAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B54B3509FCCF3B1454DC3C3 /* NativeRemoteAudio.swift */; };
 		74825D4BFDB2119199A90F0F /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65A3A924512AF7518F54335A /* RemoteView.swift */; };
 		7484DFC2B2094C6C18EC67D8 /* OfflineLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D285970E9B54011DA8C30BA /* OfflineLibrary.swift */; };
 		754DD2C8DC9AEACF867F4EE0 /* ConnectedLibraryDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A6EDF3E071B3C81C9B5AA2C /* ConnectedLibraryDeviceTests.swift */; };
@@ -381,6 +390,9 @@
 		7C14AC8018C950693A33002A /* KaraokeMicrophone.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7334128659740C5E2692A24 /* KaraokeMicrophone.swift */; };
 		07921FEDC98ECFAE98658891 /* NativeRemoteSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7FD475C5DFBA08032DDF6BA /* NativeRemoteSession.swift */; };
 		74FC0236C35A3516C3014931 /* NativeRemoteVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEA19977A3EF3CB4E995071F /* NativeRemoteVideo.swift */; };
+		653DE4F0D153D3B2119B278A /* NativeRemoteHostInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = D58CBFC5CCA46A6CCB557EF7 /* NativeRemoteHostInput.swift */; };
+		E82DCC89522396F85FADE3BF /* NativeRemoteControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4F83FE4E21529130D295027 /* NativeRemoteControls.swift */; };
+		BE35AC01AB0A1A0511A3D00E /* NativeRemoteAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B54B3509FCCF3B1454DC3C3 /* NativeRemoteAudio.swift */; };
 		7C7D7B5B4FF57E4060C1AD48 /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 65A3A924512AF7518F54335A /* RemoteView.swift */; };
 		7CA672BF438B0E67B72A6048 /* MusicDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = C161B9D616DEA7BA78CA3269 /* MusicDesign.swift */; };
 		7E799819B217F195785088F6 /* NativeIntegrationActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B503551C38AD609E7BD07089 /* NativeIntegrationActions.swift */; };
@@ -981,6 +993,9 @@
 		65891F5D2882F27D8036F92D /* SportsFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SportsFixtures.swift; sourceTree = "<group>"; };
 		D7FD475C5DFBA08032DDF6BA /* NativeRemoteSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRemoteSession.swift; sourceTree = "<group>"; };
 		CEA19977A3EF3CB4E995071F /* NativeRemoteVideo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRemoteVideo.swift; sourceTree = "<group>"; };
+		D58CBFC5CCA46A6CCB557EF7 /* NativeRemoteHostInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRemoteHostInput.swift; sourceTree = "<group>"; };
+		A4F83FE4E21529130D295027 /* NativeRemoteControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRemoteControls.swift; sourceTree = "<group>"; };
+		1B54B3509FCCF3B1454DC3C3 /* NativeRemoteAudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRemoteAudio.swift; sourceTree = "<group>"; };
 		65A3A924512AF7518F54335A /* RemoteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteView.swift; sourceTree = "<group>"; };
 		678A863EFC337F759772435E /* MeshImageControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeshImageControls.swift; sourceTree = "<group>"; };
 		678BDB4576F543DB77CD7E71 /* BluefinLibraryHandoffTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluefinLibraryHandoffTests.swift; sourceTree = "<group>"; };
@@ -1469,6 +1484,9 @@
 				E6F8A4C9D66135FF76C16EB9 /* PublicPeerDiagnostic.swift */,
 				D7FD475C5DFBA08032DDF6BA /* NativeRemoteSession.swift */,
 				CEA19977A3EF3CB4E995071F /* NativeRemoteVideo.swift */,
+				D58CBFC5CCA46A6CCB557EF7 /* NativeRemoteHostInput.swift */,
+				A4F83FE4E21529130D295027 /* NativeRemoteControls.swift */,
+				1B54B3509FCCF3B1454DC3C3 /* NativeRemoteAudio.swift */,
 				65A3A924512AF7518F54335A /* RemoteView.swift */,
 				873074FCB27AA53D97598AB2 /* Room.h */,
 				FA44C81D13F6F4C939BABA09 /* RoomPlayer.swift */,
@@ -2234,6 +2252,9 @@
 				F94B4A2E796B323AD9B1FAE0 /* PublicPeerDiagnostic.swift in Sources */,
 				07921FEDC98ECFAE98658891 /* NativeRemoteSession.swift in Sources */,
 				74FC0236C35A3516C3014931 /* NativeRemoteVideo.swift in Sources */,
+				653DE4F0D153D3B2119B278A /* NativeRemoteHostInput.swift in Sources */,
+				E82DCC89522396F85FADE3BF /* NativeRemoteControls.swift in Sources */,
+				BE35AC01AB0A1A0511A3D00E /* NativeRemoteAudio.swift in Sources */,
 				7C7D7B5B4FF57E4060C1AD48 /* RemoteView.swift in Sources */,
 				86EE195BFE7DEB65752C20F3 /* RoomPlayer.swift in Sources */,
 				EE026D4E47833C343D4A5890 /* RoomSurface.swift in Sources */,
@@ -2389,6 +2410,9 @@
 				95AD917CCAF8CA9503411B57 /* PublicPeerDiagnostic.swift in Sources */,
 				934D1E57547F22FD5B45494B /* NativeRemoteSession.swift in Sources */,
 				DC4D9E45C00DF98EE0B7EFB1 /* NativeRemoteVideo.swift in Sources */,
+				F67003EC5C16C1BA417D5862 /* NativeRemoteHostInput.swift in Sources */,
+				D79A1F14E2171C5AE7FDD714 /* NativeRemoteControls.swift in Sources */,
+				8244D1955673630619CB0790 /* NativeRemoteAudio.swift in Sources */,
 				2452C0F30611A1ED71C16490 /* RemoteView.swift in Sources */,
 				6D731259E896A7D6CFEBB816 /* RoomPlayer.swift in Sources */,
 				E62F47D39DC2FF86147FCB53 /* RoomSurface.swift in Sources */,
@@ -2545,6 +2569,9 @@
 				3233921C555C7B0D37CD888F /* PublicPeerDiagnostic.swift in Sources */,
 				868EAFC8CC314685AB597504 /* NativeRemoteSession.swift in Sources */,
 				FA605187D2C7B907E5832AFE /* NativeRemoteVideo.swift in Sources */,
+				0E79DF93A7EA6148F29EDD89 /* NativeRemoteHostInput.swift in Sources */,
+				DE174056A154160B22CA430B /* NativeRemoteControls.swift in Sources */,
+				542FB9037784D26F8BDA4271 /* NativeRemoteAudio.swift in Sources */,
 				74825D4BFDB2119199A90F0F /* RemoteView.swift in Sources */,
 				CA748ED5FAB676A2930726DF /* RoomPlayer.swift in Sources */,
 				26D2D4737ABF85301ABEB4DB /* RoomSurface.swift in Sources */,
@@ -2782,6 +2809,9 @@
 				8F5BFF850846678AE6E96930 /* PublicPeerDiagnostic.swift in Sources */,
 				3B7D74CA6C214F18572AAC4D /* NativeRemoteSession.swift in Sources */,
 				A888AF8C916F954862DF463B /* NativeRemoteVideo.swift in Sources */,
+				0E547EDDE7563A942B152812 /* NativeRemoteHostInput.swift in Sources */,
+				510BE231A0F95B0E975024F7 /* NativeRemoteControls.swift in Sources */,
+				E697979E777F42CD8CC71819 /* NativeRemoteAudio.swift in Sources */,
 				566A22B89424EADAE4B6E0B6 /* RemoteView.swift in Sources */,
 				A61F4EBD33F9D602558FDC6F /* RoomPlayer.swift in Sources */,
 				83294A736BFA3D9C8EE4E9D2 /* RoomSurface.swift in Sources */,

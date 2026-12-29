@@ -1,11 +1,11 @@
-# Native Remote video
+# Native Remote for Apple devices
 
-This is an opt-in, view-only Mac Catalyst and iPhone/iPad build. Existing
-browser and gateway clients keep their own negotiation. There is no Electron,
-browser extension, separate media socket or third-party desktop account in
-this path. The Mac shares one selection from the system picker. Viewing,
-system input and audio are separate permissions. This build requests only
-viewing. It cannot control the operating system or host across a restart.
+This opt-in build adds Mac Catalyst hosting and iPhone, iPad and Mac
+viewing. The Mac shares a system picker selection. The apps use Bluefin
+Connect for authenticated video, control and audio. Each service requires
+both peers to agree. Browser and gateway clients keep their own negotiation.
+The native path has no dependency on a browser, extension, separate media
+socket or third-party desktop account.
 
 ## Build and identity
 
@@ -23,17 +23,37 @@ must verify the user. The credential identifier, origin and Remote scope
 are encoded the same way as in the web vault. A passkey for a different
 account produces a different proof. No library token, provisional link or
 peer label can substitute for this proof. The private Remote key is scoped
-to the call and is never serialized to the journal. The app currently asks
+to the active share or viewer attempt and is never serialized to the journal. The app currently asks
 for a new assertion when opening a native call.
 
-Select a confirmed device with a usable route in Remote. On the Mac, choose
-**Share this Mac** and a single system picker selection. On the viewer, choose
-**View screen** for the Mac. Both sides use the existing Connect routes and
-relay policy. Both must have a current route to the installation. Reconnect starts a new attempt with a fresh route check,
-passkey assertion, decoder and display layer. The host must select sharing
-again. Stop on
-selection change, pause, retirement, backgrounding or closing the view.
-There is no wall-clock session cap. Failure deadlines and frame budgets remain.
+## Start and stop a share
+
+Choose a confirmed personal device with a usable route in Remote. On the
+Mac, select any optional permissions before choosing **Share this Mac**.
+Use the system picker to choose a screen or window. On the viewer, select
+**View screen** for that Mac. Both peers use their current Connect routes
+and relay policy. A library invitation grants no desktop privileges.
+
+- **Allow keyboard and pointer control** requires macOS permission to
+  post events and a single full, unmirrored display. The pointer maps
+  to that display. Keyboard events target the focused application, even
+  on another display. Sharing an individual window disables input.
+  On the viewer choose **Control** after receiving a picture. Switch to
+  **View only** to release held inputs. Touch supports tap, two-finger
+  secondary tap, dragging and scrolling. Hardware keyboard, mouse and
+  trackpad events share the same scoped input protocol. A controller
+  maps the D-pad to arrows, A/B to Space/Escape, X/Y to X/Y, shoulders
+  to Q/E and Menu to Return. Analog passthrough and haptics remain open.
+- **Share system sound** and **Play shared sound** must both be enabled
+  for audio. Capture excludes the sharing app and uses no microphone.
+  System sound may include audio outside a selected window.
+- **Allow this device to reconnect** keeps the selection and personal
+  proof in memory between connections to the same device while the share
+  remains active. The viewer starts a fresh attempt with its passkey.
+  Each attempt checks the current link, authenticates both peers and
+  negotiates rights again. A stopped share cannot resume after reboot.
+  Leaving Remote, stopping sharing or changing the selection retires it.
+  There is no session duration cap. Failure deadlines still apply.
 
 ## Signed device qualification
 
@@ -74,7 +94,11 @@ After publication, run the same verifier with `--check-live` instead of
 return the expected JSON with no redirects or sign-in. A cached CDN failure
 may outlive an origin change. Keep device qualification pending until both
 responses match. On the signed devices, verify the passkey prompt, Mac picker,
-first displayed frame, disconnect, reconnect and terminal cleanup. Check a
+first displayed frame, disconnect, reconnect and terminal cleanup.
+Check view-only, input only, sound only and both optional permissions.
+Verify releases during an active drag and keypress on peer loss, capture
+stop and permission withdrawal. Check sound and video sync on both
+direct and relayed connections. Check a
 different personal credential is refused and revoking the peer stops playback.
 Signed development builds are for local testing only.
 
@@ -84,7 +108,9 @@ The existing signed screen handshake authenticates the pinned devices and
 both personal proofs. A distinct codec introduction then selects H.264.
 The signed display grant precedes the first keyframe. The two-to-four frame
 window counts both hardware work and unacknowledged packets. Up to two
-pictures can be in compression at once. Only raw samples may be skipped.
+pictures can be in compression at once. For frame intervals below 10 ms,
+the sender can overlap one additional packet when the last receipt took
+less than two intervals. The four-frame maximum still applies. Only raw samples may be skipped.
 The ordered output queue holds completed pictures behind any earlier
 reference and retires the session on a missing or invalid completion.
 Acknowledgement follows the receiver callback. On iOS this reports
@@ -98,26 +124,41 @@ A native receiver checks the lengths and parameter sets before handing
 compressed data to VideoToolbox. The iOS layer accepts decoded buffers.
 The qualification renderer instead waits for a Metal command buffer.
 
+The signed display grant carries the intersection of the offered rights.
+The viewer must acknowledge a decoded frame before input is admitted.
+The receiver rejects out-of-order key and button edges. Adjacent pointer
+motion can coalesce, with no coalescing across an edge. Input older than
+100 ms in the local queue closes the connection. Rust attempts to release
+held inputs on cancellation and the host adapter retries pending releases
+at teardown within the OS permission boundary.
+
+The audio path uses 48 kHz stereo 16-bit PCM in 10 ms packets, about
+1.54 Mbit/s before framing. The sender keeps at most four packets and
+drops stale audio. The receiver uses video timestamps and a bounded
+playout timeline. Verify audible synchronization separately on hardware.
+
 ## Reproduction
 
 Run the crate tests with `cargo test --locked --lib`. Run the screen gate
 from the repository root as described in [its README](../../../gates/screen/README.md).
 Build this crate's static library with `cargo build --locked --release --features apple-core`.
 On a Mac with matching artifacts in the external Cargo target directory,
-compile the three separate qualification programs using these shell commands.
+compile the separate qualification programs using these shell commands.
 
 ```sh
 set -eu
 compile_remote_check() {
     xcrun swiftc -swift-version 6 -O -DBLUEFIN_NATIVE_REMOTE \
-        -import-objc-header NativeRemote.h ../Sources/NativeRemoteVideo.swift \
+        -import-objc-header NativeRemote.h ../Sources/NativeRemoteVideo.swift ../Sources/NativeRemoteAudio.swift \
         -L "$CARGO_TARGET_DIR/release" -lbluefin_native_remote \
         -framework Security -framework SystemConfiguration -framework Network \
         -framework IOKit -liconv -lresolv "$@"
 }
 compile_remote_check qa/NativeLoop.swift -o "$CARGO_TARGET_DIR/native-loop"
 compile_remote_check -DOWN_WINDOW qa/NativeLoop.swift qa/NativeWindow.swift -o "$CARGO_TARGET_DIR/native-window"
-compile_remote_check ../Sources/NativeRemoteSession.swift qa/PasskeyVector.swift -o "$CARGO_TARGET_DIR/passkey-vector"
+compile_remote_check ../Sources/NativeRemoteHostInput.swift qa/HostInputTest.swift -o "$CARGO_TARGET_DIR/input-test"
+compile_remote_check qa/NativeAudioTest.swift -o "$CARGO_TARGET_DIR/audio-test"
+compile_remote_check ../Sources/NativeRemoteHostInput.swift ../Sources/NativeRemoteSession.swift qa/PasskeyVector.swift -o "$CARGO_TARGET_DIR/passkey-vector"
 ```
 
 Use macOS 15 or newer. Set a matching deployment target when building. Run
@@ -157,6 +198,12 @@ This changes only the generated source in the test. Check that submitted,
 backpressure and missed deadlines add up to planned frames, including the
 two-second warm-up. Achieved FPS excludes warm-up. A successful exit checks
 ordered delivery of admitted frames. It does not guarantee the target rate.
+
+Append `services` after `strict` to send silent PCM packets and simulated
+control edges alongside generated video, for example
+`native-loop local 1920 1080 60 30 strict services`. The sink counts
+these events without posting input to the desktop. The offline adapter
+programs exercise a simulated desktop and an offline audio engine.
 
 For a Mac-only capture comparison, create a fresh local fixture for each
 run using `lan_fixture local`. Run `native-window local redraw 30` then

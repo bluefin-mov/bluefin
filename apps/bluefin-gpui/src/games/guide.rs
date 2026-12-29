@@ -8,7 +8,7 @@ impl Games {
         }
         match &self.play {
             Some(Play::Display) => {
-                return "Scan the code with your phone. Choose a CHIP-8 file you have permission to run and leave the phone page open. Move to a keypad button and press Select to send it to your phone.";
+                return "Scan on the phone or tablet that should run the game. Choose a .ch8 file you have permission to use and keep that page open. This screen receives pixels and sends game keys. To use a second phone as the keypad, choose Invite controller from Menu once the picture appears. Exit game closes both connections.";
             }
             Some(Play::Maker(_)) => {
                 return "Choose Floor, Wall, Gem, Start or Exit, then tap squares to paint. With a remote, directions move the outline and Select paints. Move below the board to choose a tool, then down again for Play test, Save, Share, Undo and Redo. Place one Start, one Exit and at least one gem with paths between them. Walk over every gem before reaching Exit. Save keeps a playable copy in My games. Share exports a level where available. Keyboard U undoes and R redoes.";

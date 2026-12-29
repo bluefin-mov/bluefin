@@ -9,6 +9,12 @@ import CoreImage
 import ScreenCaptureKit
 #endif
 
+struct NativeRemoteRights: OptionSet, Sendable {
+    let rawValue: UInt8
+    static let control = Self(rawValue: 1)
+    static let sound = Self(rawValue: 2)
+}
+
 // Each call owns one Rust connection. A caller must keep this value alive on
 // both serial queues. Stop immediately on authorization or display withdrawal.
 final class NativeRemoteVideo: @unchecked Sendable {
@@ -16,16 +22,30 @@ final class NativeRemoteVideo: @unchecked Sendable {
     let bound: @Sendable (Data) -> Void
     let ready: @Sendable (Int32, UInt64) -> Void
     let present: (@Sendable (CVPixelBuffer, Int64) -> Bool)?
+    let offered: NativeRemoteRights
+    private let receive: (@Sendable (Int64, Data) -> Bool)?
+    var permissions: NativeRemoteRights { NativeRemoteRights(rawValue: bf_native_permissions(handle)) }
     private let decoder = NativeRemoteDecoder()
-    init(bound: @escaping @Sendable (Data) -> Void = { _ in },
+    init(offered: NativeRemoteRights = [], receive: (@Sendable (Int64, Data) -> Bool)? = nil,
+         bound: @escaping @Sendable (Data) -> Void = { _ in },
          ready: @escaping @Sendable (Int32, UInt64) -> Void,
          present: (@Sendable (CVPixelBuffer, Int64) -> Bool)? = nil) {
+        self.offered = offered
+        self.receive = receive
         self.bound = bound
         self.ready = ready
         self.present = present
     }
     deinit { bf_native_free(handle) }
     func stop() { bf_native_stop(handle) }
+
+    func input(_ bytes: [UInt8]) -> Bool {
+        bytes.withUnsafeBufferPointer { bf_native_input(handle, $0.baseAddress, $0.count) }
+    }
+
+    func audio(_ pts: Int64, _ bytes: Data) -> Bool {
+        bytes.withUnsafeBytes { bf_native_audio(handle, pts, $0.bindMemory(to: UInt8.self).baseAddress, $0.count) }
+    }
 
     // Blocking. Only use on a dedicated worker, never the main thread.
     func run(seed: Data, proofKey: Data, route: Data, approvedRelays: Data, fps: UInt32) -> Bool {
@@ -38,10 +58,15 @@ final class NativeRemoteVideo: @unchecked Sendable {
                 link.decoder.receive(pts, sps, ns, pps, np, packet, count, present)
             }
         }
+        let service: BFService = { ctx, pts, data, count in
+            guard let ctx, let data else { return false }
+            let link = Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue()
+            return link.receive?(pts, Data(bytes: data, count: count)) ?? false
+        }
         return withExtendedLifetime(self) {
             seed.withUnsafeBytes { a in proofKey.withUnsafeBytes { b in
                 route.withUnsafeBytes { r in approvedRelays.withUnsafeBytes { l in
-                    bf_native_run(handle, a.bindMemory(to: UInt8.self).baseAddress,
+                    bf_native_run_services(handle, a.bindMemory(to: UInt8.self).baseAddress,
                         b.bindMemory(to: UInt8.self).baseAddress,
                         r.bindMemory(to: UInt8.self).baseAddress, r.count,
                         l.bindMemory(to: UInt8.self).baseAddress, l.count, fps,
@@ -53,7 +78,7 @@ final class NativeRemoteVideo: @unchecked Sendable {
                         }, { ctx, relay, micros in
                             guard let ctx else { return }
                             Unmanaged<NativeRemoteVideo>.fromOpaque(ctx).takeUnretainedValue().ready(relay, micros)
-                        }, present == nil ? nil : render)
+                        }, present == nil ? nil : render, offered.rawValue, receive == nil ? nil : service)
                 }}
             }}
         }
@@ -126,10 +151,11 @@ private final class NativeRemoteDecoder {
 
 #if os(macOS) || targetEnvironment(macCatalyst)
 /// The UI supplies only the filter returned by the system picker. No
-/// automatic source enumeration, audio, clipboard or system input.
+/// automatic source enumeration. Sound requires simultaneous consent.
 @available(macOS 14.0, *)
 final class NativeRemoteCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let queue = DispatchQueue(label: "mov.bluefin.remote.capture", qos: .userInteractive)
+    private let soundQueue = DispatchQueue(label: "mov.bluefin.remote.system-sound", qos: .userInteractive)
     private let call: NativeRemoteVideo
     private let fps: UInt32
     private var encoder: OpaquePointer?
@@ -155,10 +181,17 @@ final class NativeRemoteCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.minimumFrameInterval = nativeRefresh ? .zero : CMTime(value: 1, timescale: Int32(fps))
         config.queueDepth = 3
-        config.capturesAudio = false
+        let sound = call.permissions.contains(.sound)
+        config.capturesAudio = sound
+        if sound {
+            config.sampleRate = 48_000
+            config.channelCount = 2
+            config.excludesCurrentProcessAudio = true
+        }
         config.showsCursor = showCursor
         let capture = SCStream(filter: selection, configuration: config, delegate: self)
         try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        if sound { try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: soundQueue) }
         stream = capture
         do {try await capture.startCapture()} catch { await stop(); throw error }
     }
@@ -168,10 +201,19 @@ final class NativeRemoteCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
         stream = nil
         try? await current?.stopCapture()
         try? current?.removeStreamOutput(self, type: .screen)
+        try? current?.removeStreamOutput(self, type: .audio)
+        soundQueue.sync {}
         queue.sync { if let encoder {bf_native_encoder_free(encoder); self.encoder = nil} }
     }
     func stream(_ stream: SCStream, didStopWithError error: Error) { call.stop() }
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            guard call.permissions.contains(.sound) else { return }
+            if sample.isValid && sample.numSamples > 0 && !NativeRemoteAudio.capture(sample, emit: call.audio) {
+                call.stop()
+            }
+            return
+        }
         guard type == .screen, sample.isValid,
             let metadata = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],

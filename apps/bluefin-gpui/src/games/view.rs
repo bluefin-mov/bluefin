@@ -2,7 +2,8 @@ use super::*;
 
 // Android keeps A and B as Enter and Back. GpuiActivity sends X and Y
 // through the cartridge's keyboard path for independent action buttons.
-const ANDROID_TV_PAD: &str = "Controller required  ·  D-pad to move  ·  X / Y for A / B  ·  A for Start  ·  B for Menu";
+const ANDROID_TV_PAD: &str =
+    "Controller required  ·  D-pad to move  ·  X / Y for A / B  ·  A for Start  ·  B for Menu";
 
 pub(super) const MINT: u32 = 0x85f2cc;
 pub(super) const WHITE: u32 = 0xf3f8ff;
@@ -231,7 +232,10 @@ impl Bluefin {
         } else if cfg!(target_os = "tvos") {
             format!("{BUILTINS} games   ·   Siri Remote ready   ·   Right changes category")
         } else if tv {
-            format!("{} games + Game Maker   ·   TV remote ready   ·   Right changes category", BUILTINS - 1)
+            format!(
+                "{} games + Game Maker   ·   TV remote ready   ·   Right changes category",
+                BUILTINS - 1
+            )
         } else {
             format!(
                 "{} games + Game Maker   ·   {primary} or controller",
@@ -373,6 +377,7 @@ impl Bluefin {
                         MAKER=>"Create and play",
                         i if i==CLASSICS+4=>"2 players here",
                         2 if CONNECT=>"Solo or invite phones",
+                        3..=6 | BEACON if CONNECT=>"Phone controller available",
                         7|8 if CONNECT=>"2 players here or online",
                         7|8=>"2 players here",
                         _=>"Play",
@@ -398,7 +403,7 @@ impl Bluefin {
                 },
                 Row::ForgetLink(i)=>(format!("Forget source {}",i+1),bookmarks::label(g.bookmarks.links.get(i).map(String::as_str)),"Remove this saved address only".into()),
                 Row::Source=>("Add game source".into(),if cfg!(target_os="tvos"){"Enter an HTTPS address for a .bluefin-games library using the remote or your phone."}else if cfg!(target_family="wasm"){"Enter an HTTPS address for a .bluefin-games library. The server must allow this app to read the files."}else{"Copy the HTTPS address of a .bluefin-games library. Choose this to review the source before connecting."}.into(),"Verified files  ·  Duplicates kept once".into()),
-                Row::Phone=>("Use a CHIP-8 file on your phone".into(),"Scan a code, choose a .ch8 file on your phone and play it on this screen. Keep the phone page open.".into(),"Phone and your own game file required".into()),
+                Row::Phone=>("Run CHIP-8 on another device".into(),"Use a phone or tablet to run your .ch8 file. This screen shows the game. You can invite a second phone as the controller.".into(),"Bluefin Connect  ·  The file stays on the other device".into()),
                 Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
                 #[cfg(not(target_os="tvos"))]
                 Row::Files if g.system.is_some()=>("Add game files".into(),g.system.unwrap().files().into(),"Choose files from this device".into()),
@@ -657,7 +662,7 @@ impl Bluefin {
             .clamp(39., 126.);
         let play = g.play.as_ref().unwrap();
         let title = match play {
-            Play::Display => "CHIP-8 from your phone".to_string(),
+            Play::Display => "CHIP-8 display".to_string(),
             Play::Setup(route) => route.title().to_string(),
             _ => g.rows[g.index].title.clone(),
         };
@@ -733,7 +738,15 @@ impl Bluefin {
             {
                 guide = guide.child(text(controls, size - 1., MUTED));
             }
-            if g.can_invite() && g.room.is_none() {
+            if g.can_control() {
+                guide = guide.child(text(
+                    if matches!(play, Play::Display) {
+                        "Use the phone keypad or move to a key here and press Select."
+                    } else {
+                        "Menu → Invite controller. On the phone, use 2, 4, 6 and 8 to move and 5 to select."
+                    }, size - 1., MINT,
+                ));
+            } else if g.can_invite() && g.room.is_none() {
                 guide = guide.child(text(
                     "To play together, open Menu and choose Invite.",
                     size - 1.,
@@ -826,7 +839,15 @@ impl Bluefin {
                         )),
                 );
             }
-            if g.can_invite() {
+            if g.can_control() {
+                menu = menu.child(text(
+                    if matches!(play, Play::Display) {
+                        "A second phone can send game keys. Only this display receives the picture."
+                    } else {
+                        "This device runs the game. One phone can send movement and Select over Connect."
+                    }, 14., MUTED,
+                ).max_w(px(290.)).text_center());
+            } else if g.can_invite() {
                 menu = menu.child(
                     text(
                         if matches!(play,Play::Table(_)){ "Share a private code. You play first and your opponent plays on their phone." }else if matches!(play, Play::Chip(_)) {
@@ -927,10 +948,11 @@ impl Bluefin {
                     }
                 },
             ),
-            Play::Display => (
+            Play::Display if g.image.is_none() => (
                 "Bluefin Connect".into(),
-                "Choose a CHIP-8 game on your phone. Keep the page open.",
+                "Choose a .ch8 file on your phone or tablet. Keep that page open.",
             ),
+            Play::Display => ("Running on the other device".into(), ""),
             Play::Chip(b) => {
                 let profile = if b.is_super() { "Super-CHIP" } else { "CHIP-8" };
                 let hint = if tv && g.current_example().is_some() {
@@ -940,7 +962,14 @@ impl Bluefin {
                 } else {
                     "Tap a key or press 0–9 and A–F."
                 };
-                (if b.sound > 0 { format!("{profile}  ·  Pulse") } else { profile.into() }, hint)
+                (
+                    if b.sound > 0 {
+                        format!("{profile}  ·  Pulse")
+                    } else {
+                        profile.into()
+                    },
+                    hint,
+                )
             }
             Play::Nes(game) => (
                 if game.sound() {
@@ -951,7 +980,8 @@ impl Bluefin {
                 if android_tv {
                     ANDROID_TV_PAD
                 } else if search_input::touch_first() {
-                    g.current_example().map_or_else(|| game.controls(), |(_, tip)| tip)
+                    g.current_example()
+                        .map_or_else(|| game.controls(), |(_, tip)| tip)
                 } else if g.pad.status & 128 != 0 {
                     "D-pad to move  ·  A / B  ·  Start / Select  ·  Y for menu"
                 } else {
@@ -989,7 +1019,9 @@ impl Bluefin {
             })
             .child(action(
                 "game-menu",
-                if matches!(play, Play::Table(_)) && g.can_invite() && g.room.is_none() {
+                if g.can_control() && g.controller.is_none() && width > 460. {
+                    "Menu · Invite controller"
+                } else if matches!(play, Play::Table(_)) && g.can_invite() && g.room.is_none() {
                     "Menu · Invite"
                 } else if matches!(play, Play::Chip(_) | Play::Quiz(_))
                     && g.room.is_none()
@@ -1015,7 +1047,20 @@ impl Bluefin {
         if !tight && !done && !help.is_empty() {
             body = body.child(text(help, if tv { 20. } else { 15. }, MUTED).text_center())
         }
-        let inner_width = if side && g.room.is_some() {
+        let invitation = g.invitation_room();
+        let phone = g.controller.as_ref().is_some_and(room::Room::connected);
+        if phone {
+            body = body.child(text(
+                if matches!(play, Play::Display) {
+                    "Phone keypad connected"
+                } else {
+                    "Phone controller  ·  2 ↑   4 ←   6 →   8 ↓   5 Select"
+                },
+                16.,
+                MINT,
+            ));
+        }
+        let inner_width = if side && invitation.is_some() {
             (width - if tv { 304. } else { 242. }).max(260.)
         } else {
             width
@@ -1053,7 +1098,7 @@ impl Bluefin {
             Play::Run(r) => body.child(
                 self.course(
                     r,
-                    ((width - 46.) / 5.)
+                    ((inner_width - 46.) / 5.)
                         .min((height - if tight { 175. } else { 244. }) / 4.55)
                         .clamp(26., 100.),
                     cx,
@@ -1061,8 +1106,16 @@ impl Bluefin {
             ),
             Play::Quiz(q) => body.child(self.answers(q, size.min(92.), cx)),
             Play::Display if g.image.is_none() => body,
+            Play::Display if phone => {
+                let size = (inner_width - 36.).min((height - 172.) * 2.).max(160.);
+                body.child(
+                    img(g.image.as_ref().unwrap().clone())
+                        .w(px(size))
+                        .h(px(size / 2.)),
+                )
+            }
             Play::Chip(_) | Play::Display => {
-                let display = (width - if side { 284. } else { 36. })
+                let display = (inner_width - if side { 284. } else { 36. })
                     .min(if side {
                         (height - 157.) * 2.
                     } else {
@@ -1085,8 +1138,9 @@ impl Bluefin {
                 body.child(panel.child(self.game_grid(keys, cx)))
             }
             Play::Nes(game) => {
-                let controls = !android_tv && (search_input::touch_first()
-                    || cfg!(target_family = "wasm") && g.pad.status & 128 == 0);
+                let controls = !android_tv
+                    && (search_input::touch_first()
+                        || cfg!(target_family = "wasm") && g.pad.status & 128 == 0);
                 let ratio = game.aspect();
                 let horizontal = controls && width > 600. && height < 570.;
                 let h = (height
@@ -1181,16 +1235,12 @@ impl Bluefin {
             .my_auto()
             .when(!side, |d| d.flex_col())
             .child(body);
-        if let Some(room) = &g.room
-            && !(matches!(play, Play::Display) && g.image.is_some())
-        {
-            let mut invite =
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .items_center()
-                    .child(text(room.label(), 16., MINT));
+        if let Some(room) = invitation {
+            let mut invite = div().flex().flex_col().gap_2().items_center().child(
+                text(room.label(), 16., MINT)
+                    .max_w(px(if tv { 250. } else { 184. }))
+                    .text_center(),
+            );
             if let Some(qr) = &room.qr {
                 invite = invite
                     .child(img(qr.clone()).size(px(if tv { 244. } else { 180. })))

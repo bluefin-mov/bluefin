@@ -37,7 +37,7 @@ pub unsafe extern "C" fn bf_native_free(call: *mut Arc<Call>) {
 /// relay list must remain readable. All callback data is valid only during
 /// that callback. Swift must never unwind through this ABI.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn bf_native_run(
+pub unsafe extern "C" fn bf_native_run_services(
     call: *const Arc<Call>,
     seed: *const [u8; 32],
     key: *const [u8; 32],
@@ -50,6 +50,8 @@ pub unsafe extern "C" fn bf_native_run(
     bound: Option<Bound>,
     ready: Option<Feedback>,
     decode: Option<Decode>,
+    flags: u8,
+    service: Option<extern "C" fn(*mut c_void, i64, *const u8, usize) -> bool>,
 ) -> bool {
     catch_unwind(|| {
         if call.is_null()
@@ -99,6 +101,15 @@ pub unsafe extern "C" fn bf_native_run(
         else {
             return false;
         };
+        let Some(rights) = Permissions::new(flags) else {
+            return false;
+        };
+        if ((fps == 0 && rights.audio()) || (fps != 0 && rights.input())) && service.is_none() {
+            return false;
+        }
+        let services = Services::new(rights, |pts, bytes: &[u8]| {
+            service.is_some_and(|f| f(ctx, pts, bytes.as_ptr(), bytes.len()))
+        });
         let connected = |p: Path| {
             if let Some(f) = ready {
                 f(ctx, p.relayed.map_or(-1, i32::from), p.handshake_us)
@@ -106,23 +117,30 @@ pub unsafe extern "C" fn bf_native_run(
         };
         if let Some(render) = decode {
             runtime
-                .block_on(c.view(&owner, peer, urls, connected, |s, _| {
-                    let (a, b) = s.parameters.unwrap_or_default();
-                    render(
-                        ctx,
-                        s.pts_us,
-                        a.as_ptr(),
-                        a.len(),
-                        b.as_ptr(),
-                        b.len(),
-                        s.data.as_ptr(),
-                        s.data.len(),
-                    )
-                }))
+                .block_on(c.view_with(
+                    &owner,
+                    peer,
+                    urls,
+                    connected,
+                    |s, _| {
+                        let (a, b) = s.parameters.unwrap_or_default();
+                        render(
+                            ctx,
+                            s.pts_us,
+                            a.as_ptr(),
+                            a.len(),
+                            b.as_ptr(),
+                            b.len(),
+                            s.data.as_ptr(),
+                            s.data.len(),
+                        )
+                    },
+                    services,
+                ))
                 .is_ok()
         } else {
             runtime
-                .block_on(c.host(
+                .block_on(c.host_with(
                     &owner,
                     peer.peer,
                     urls,
@@ -135,11 +153,49 @@ pub unsafe extern "C" fn bf_native_run(
                         }
                     },
                     connected,
+                    services,
                 ))
                 .is_ok()
         }
     })
     .unwrap_or(false)
+}
+
+/// # Safety
+/// Borrow a live call through this getter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_permissions(call: *const Arc<Call>) -> u8 {
+    unsafe { call.as_ref() }.map_or(0, |c| c.permissions().bits())
+}
+
+/// # Safety
+/// Borrow a live call and exactly n initialized bytes for this invocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_audio(
+    call: *const Arc<Call>,
+    pts: i64,
+    data: *const u8,
+    n: usize,
+) -> bool {
+    if data.is_null() || !(4..=1920).contains(&n) {
+        return false;
+    }
+    unsafe { call.as_ref() }
+        .is_some_and(|c| c.audio(pts, unsafe { slice::from_raw_parts(data, n) }))
+}
+
+/// # Safety
+/// Borrow a live call and exactly n initialized bytes for this invocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_input(
+    call: *const Arc<Call>,
+    data: *const u8,
+    n: usize,
+) -> bool {
+    if data.is_null() || !(1..=5).contains(&n) {
+        return false;
+    }
+    unsafe { call.as_ref() }.is_some_and(|c| c.input(unsafe { slice::from_raw_parts(data, n) }))
 }
 
 #[cfg(any(target_os = "macos", target_abi = "macabi"))]
@@ -281,6 +337,23 @@ mod tests {
         assert!(q.available(2));
         q.submitted.push_back(Instant::now());
         assert!(!q.available(2));
+    }
+
+    #[test]
+    fn high_rate_overlap_retires_when_the_peer_falls_behind() {
+        let mut q = Queue {
+            fps: 120,
+            min_us: Some(4_000),
+            last_rtt_us: 7_000,
+            ..Queue::default()
+        };
+        q.submitted.push_back(Instant::now());
+        assert!(q.available(1));
+        assert!(!q.available(2));
+        q.last_rtt_us = 20_000;
+        assert!(!q.available(1));
+        q.fps = 60;
+        assert!(!q.available(1));
     }
 
     #[test]
