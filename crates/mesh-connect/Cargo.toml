@@ -87,6 +87,10 @@ name = "device-public-identity"
 required-features = ["native"]
 
 [[example]]
+name = "relay-check"
+required-features = ["native"]
+
+[[example]]
 name = "probe-connect-directory"
 required-features = ["native"]
 

@@ -9,12 +9,15 @@ whether an excluded case passed.
 - **Replay** means a separate successful Forge run using disposable fixtures.
   The 600-frame video, room latency and JSON cases ran in `more-ignored-29a`.
   Desktop recording, preferences and scroll tests ran in `gpui-extra-30a`.
-  SDL virtual devices ran in `sdl-30b`. These are additional observations
+  SDL virtual devices ran in `sdl-30b`. `ma-loopback-30b` used an isolated
+  HTTPS server and process-local test CA. The three live transport tests
+  used disposable identities, the application's two configured relays and
+  an ephemeral listener in `relay-session-30a`. These are additional observations
   outside the revision-bound default suite. Repeat them for the candidate.
 - **Block** means release qualification still needs that environment and evidence.
-  The three live relay checks need an operator-designated test relay. Launcher
-  and HTTPS checks need a disposable desktop runtime or isolated test CA.
-  Synthetic local transport tests cannot certify these environments.
+  The three launcher cases require a disposable desktop runtime, isolated
+  profile and media fixtures. The server process suite does not exercise the
+  desktop launcher's owner handshake or its media configuration.
 - **Exclude** applies to offline graphics exports, UI rendering, media decoding
   and external publisher availability. None is an authorization assertion.
   Live publisher lookups are excluded from the private Connect workflow to
@@ -22,9 +25,9 @@ whether an excluded case passed.
 
 | Rust test | Disposition | Fixture or reason supplied by the test |
 | --- | --- | --- |
-| `native::device_link::manual::tests::live_manual_code_resolves_the_saved_relay_only_invitation` | Block | requires the approved public Bluefin relays |
-| `native::device_link::peer_relay_tests::saved_peer_invitation_connects_after_late_relay_registration` | Block | late relay registration proof requires an explicitly approved relay and its own source-bound Forge run |
-| `native::relay_probe_tests::live_relay_only_pinned_pq_handshake` | Block | live relay proof requires explicit public inputs and its own source-bound Forge run |
+| `native::device_link::manual::tests::live_manual_code_resolves_the_saved_relay_only_invitation` | Replay | requires the approved public Bluefin relays |
+| `native::device_link::peer_relay_tests::saved_peer_invitation_connects_after_late_relay_registration` | Replay | late relay registration proof requires an explicitly approved relay and its own source-bound Forge run |
+| `native::relay_probe_tests::live_relay_only_pinned_pq_handshake` | Replay | live relay proof requires explicit public inputs and its own source-bound Forge run |
 | `native::rooms::linked_tests::linked_screen_protected_paced_video_and_reverse_input` | Replay | requires a synthetic 600-frame VP8 IVF stream in BLUEFIN_IVF |
 | `native::rooms::tests::game_room_loopback_latency` | Replay | manual wall-clock benchmark, run alone with --nocapture |
 | `response_part_runtime` | Replay | measures JSON processing only, no network or encryption |
@@ -37,7 +40,7 @@ whether an excluded case passed.
 | `editions::tests::publisher_pages_and_cover_art` | Exclude | reads the public publisher catalog and covers |
 | `local_media::tests::encoded_recordings_use_the_selected_stream` | Replay | set BLUEFIN_TEST_FFMPEG to an FFmpeg executable with libx264 |
 | `local_owner::tests::launcher_owner` | Block | launched by bluefin-runtime/smoke.py in a disposable home |
-| `music_assistant_desktop::api::tests::verified_loopback_https` | Block | requires isolated loopback Music Assistant HTTPS fixture and test CA |
+| `music_assistant_desktop::api::tests::verified_loopback_https` | Replay | requires isolated loopback Music Assistant HTTPS fixture and test CA |
 | `podcasts::tests::browse_live_shows_and_episodes` | Exclude | requires WGPU, publisher connectivity, BLUEFIN_RENDER_DIR and BLUEFIN_RENDER_PUBLISHER |
 | `podcasts::tests::decode_live_audio_and_video` | Exclude | live publisher connectivity and BLUEFIN_TEST_NULL_AUDIO |
 | `podcasts::tests::follow_and_unfollow_persist_across_windows` | Replay | requires an isolated XDG_CONFIG_HOME set to BLUEFIN_RENDER_DIR/settings |

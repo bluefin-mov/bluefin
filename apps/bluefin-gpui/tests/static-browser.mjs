@@ -611,11 +611,27 @@ try {
         return true
       },[new Uint8Array(a),new Uint8Array(b)])
     }
-    const before=await strip()
+    // The software renderer may finish its animation after the nominal
+    // delay on a busy worker. Require consecutive matching frames without
+    // changing the pixel tolerance or sending an extra gesture.
+    const settledStrip = async () => {
+      let last = await strip()
+      const until = Date.now() + 6000
+      let stable = 0
+      while (Date.now() < until) {
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+        const next = await strip()
+        stable = await sameStrip(last,next) ? stable+1 : 0
+        if (stable >= 2) return next
+        last = next
+      }
+      assert.fail('The navigation strip never settled')
+    }
+    const before=await settledStrip()
     await drag(260,803,-204,0)
-    assert(!await sameStrip(before,await strip()),'A bar swipe did not move the destinations')
+    assert(!await sameStrip(before,await settledStrip()),'A bar swipe did not move the destinations')
     await drag(50,803,204,0)
-    assert(await sameStrip(before,await strip()),'The return swipe changed the selected destination')
+    assert(await sameStrip(before,await settledStrip()),'The return swipe changed the selected destination')
     assert.deepEqual(await order(),[],'A swipe persisted a reorder')
     await drag(123,803,145,0,true,true)
     assert.deepEqual(await order(),[],'Cancelled drag persisted')

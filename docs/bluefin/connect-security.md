@@ -88,8 +88,8 @@ checklist below remains open wherever the evidence is narrower.
   bridge. Present the native library tabs. Hand confirmed external services
   to the OS. Keep the client-boundary scanner unchanged and run it in Forge.
 - [x] Reconcile all [41 Rust exclusions](connect-test-exclusions.md)
-  and the proof suites against signed step logs. Ten cases passed separate
-  runs, 24 have documented exclusions and seven are qualification blockers.
+  and the proof suites against signed step logs. Fourteen cases passed separate
+  runs, 24 have documented exclusions and three are qualification blockers.
 - [ ] Connect native consent UI and authenticated history exchange to the
   browser request and receipt. Enforce the same history on ordinary NAS
   sessions and all non-mesh entry points. Provision and rotate independent
@@ -339,7 +339,7 @@ against an independently trusted checkpoint before enabling restored access.
 | Surface | Enforced or exercised here | Evidence still required |
 | --- | --- | --- |
 | Direct Iroh | Shared builder requires X25519MLKEM768, pinned inner channel and authenticated peer | Capture negotiation on every installed platform and after network changes |
-| Relayed Iroh | Same application channel, allowlisted relay policy, loopback retry tests | Deployed relay and private relay interoperability, metadata and downgrade review |
+| Relayed Iroh | Strict application handshake on configured public relays with disposable endpoints, same-channel network change and late registration | Deployed relay and private relay interoperability, metadata and downgrade review |
 | Account | Signed native history, separate NAS enrollment evidence | Require the same signed history for all protected native, browser and compatibility operations |
 | Device enrollment | Peer-bound approvals, receipts, fresh native decisions on covered NAS mutations | All client entry points, restricted TV roles, ownership changes and lost-device handling |
 | Discovery | Discovery and routes confer no access | Verify hybrid authenticity, no private enumeration, logs, library titles or telemetry |

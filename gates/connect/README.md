@@ -113,3 +113,15 @@ available without release access. Evidence covers the tested source and
 the named checks. Continue verifying final artifact signatures, publisher
 checkpoints, deployment identity, device results and rollback readiness
 separately. No release job should infer a device approval from a CI run.
+
+## Live relay qualification
+
+Run `python3 -B gates/connect/relay-check.py --use-configured-relays` as a
+separate Forge step from the clean revision with the reviewed application
+relay policy. This opt-in check contacts the configured relays. They can see
+network addresses, ephemeral endpoint identifiers, timing and traffic volume.
+It generates its own disposable identities and listener. It exercises manual
+code resolution, delayed registration and a relay-only pinned PQ handshake
+with an Iroh network-change notification. It sends no protected resources.
+Retain the signed receipt separately. The fixture cannot certify a deployed
+NAS, relay operator logging, a physical network switch or direct fallback.
