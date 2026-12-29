@@ -9,9 +9,9 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 #[cfg(target_arch = "wasm32")]
-use n0_future::time::sleep;
+use n0_future::time::{Instant, sleep};
 #[cfg(not(target_arch = "wasm32"))]
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> Option<u64> {
     Some(
@@ -525,25 +525,60 @@ impl MediaBudget {
     }
 }
 
-// Send a single framed record to TLS. Inline input and acknowledgements,
-// scatter/gather larger payloads without another video-sized allocation.
-// The caller checks the grant and budget before any bytes reach the wire.
-async fn write_screen_frame(
+// Batch small messages to avoid an executor wake for every audio packet.
+// With less than one slice carried over and at most one further slice
+// before yielding, even an always-ready half handles at most 64 KiB of
+// payload and four complete frames before the other half gets a poll.
+const MEDIA_SLICE: usize = 32 * 1024;
+
+#[derive(Default)]
+struct MediaTurn {
+    frames: u8,
+    bytes: usize,
+}
+
+impl MediaTurn {
+    async fn finish(&mut self, bytes: usize) {
+        self.frames += 1;
+        self.bytes += bytes;
+        if self.frames == 4 || self.bytes >= MEDIA_SLICE {
+            *self = Self::default();
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+// A large picture keeps one length, one deadline and one final flush.
+async fn read_screen_body(
+    rx: &mut (impl tokio::io::AsyncRead + Unpin),
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    for (i, chunk) in buf.chunks_mut(MEDIA_SLICE).enumerate() {
+        if i != 0 {
+            tokio::task::yield_now().await;
+        }
+        rx.read_exact(chunk).await?;
+    }
+    Ok(())
+}
+
+// Submit the prefix and payload together to TLS, including tiny game
+// controls. Vectored writes avoid a second allocation for larger payloads.
+async fn write_prefixed(
     tx: &mut (impl tokio::io::AsyncWrite + Unpin),
+    header: &[u8],
     frame: &[u8],
 ) -> std::io::Result<()> {
     use std::io::{ErrorKind, IoSlice};
 
-    let len = u32::try_from(frame.len()).map_err(|_| ErrorKind::InvalidInput)?;
-    let header = len.to_be_bytes();
-    if frame.len() <= 6 {
-        let mut control = [0; 10];
-        control[..4].copy_from_slice(&header);
-        let packet = &mut control[..4 + frame.len()];
-        packet[4..].copy_from_slice(frame);
+    if header.len() + frame.len() <= 4 + INPUT_LIMIT {
+        let mut control = [0; 4 + INPUT_LIMIT];
+        let packet = &mut control[..header.len() + frame.len()];
+        packet[..header.len()].copy_from_slice(header);
+        packet[header.len()..].copy_from_slice(frame);
         tx.write_all(packet).await?;
     } else {
-        let mut slices = [IoSlice::new(&header), IoSlice::new(frame)];
+        let mut slices = [IoSlice::new(header), IoSlice::new(frame)];
         let mut remaining = &mut slices[..];
         while !remaining.is_empty() {
             let written = tx.write_vectored(remaining).await?;
@@ -552,6 +587,24 @@ async fn write_screen_frame(
             }
             IoSlice::advance_slices(&mut remaining, written);
         }
+    }
+    Ok(())
+}
+
+async fn write_screen_frame(
+    tx: &mut (impl tokio::io::AsyncWrite + Unpin),
+    frame: &[u8],
+    active: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    let len = u32::try_from(frame.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+    let (first, rest) = frame.split_at(frame.len().min(MEDIA_SLICE));
+    write_prefixed(tx, &len.to_be_bytes(), first).await?;
+    for chunk in rest.chunks(MEDIA_SLICE) {
+        tokio::task::yield_now().await;
+        if !active() {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        tx.write_all(chunk).await?;
     }
     tx.flush().await
 }
@@ -620,22 +673,27 @@ impl ProtectedScreen {
         let read = async {
             let mut buf = Vec::new();
             let mut budget = MediaBudget::default();
+            let mut turn = MediaTurn::default();
             while active() {
                 let Ok(Ok(len)) = timeout(Duration::from_secs(5), rx.read_u32()).await else { break };
                 let len = len as usize;
                 if !budget.admit(peer, len) { break; }
                 buf.resize(len, 0);
-                if !matches!(timeout(Duration::from_secs(3), rx.read_exact(&mut buf)).await, Ok(Ok(_)))
-                { break; }
+                let body = read_screen_body(&mut rx, &mut buf);
+                if !matches!(timeout(Duration::from_secs(3), body).await, Ok(Ok(()))) { break; }
                 let Ok(frame) = self.3.open(&buf) else { break };
                 if !accept(peer, frame) || !receive(frame) { break; }
+                turn.finish(len).await;
             }
         };
         let write = async {
             let mut budget = MediaBudget::default();
+            let mut turn = MediaTurn::default();
             while active() {
                 let Some(mut bytes) = send() else { break };
                 if bytes.is_empty() {
+                    // Repeated empty notifications also consume a turn.
+                    turn.finish(0).await;
                     let notified = wake.notified();
                     let heartbeat = sleep(Duration::from_secs(1));
                     futures_util::pin_mut!(notified, heartbeat);
@@ -646,10 +704,12 @@ impl ProtectedScreen {
                 }
                 if !accept(local, &bytes) || self.3.seal(&mut bytes).is_err()
                     || !budget.admit(local, bytes.len()) || !active() { break; }
-                let sent = timeout(Duration::from_secs(3), write_screen_frame(&mut tx, &bytes)).await;
+                let frame = write_screen_frame(&mut tx, &bytes, active);
+                let sent = timeout(Duration::from_secs(3), frame).await;
                 if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
+                turn.finish(bytes.len()).await;
             }
         };
         futures_util::pin_mut!(read, write);
@@ -663,6 +723,35 @@ enum Schedule {
     Poll,
     Screen(std::sync::Arc<tokio::sync::Notify>),
     Game(std::sync::Arc<tokio::sync::Notify>),
+}
+
+// One spare send lets an input follow an idle heartbeat, or a release
+// follow a press, without a timer tick. Each send still costs 4 ms at
+// sustained load. Idle time can never accumulate a larger burst.
+struct GamePacer(Instant);
+
+impl GamePacer {
+    const INTERVAL: Duration = Duration::from_millis(4);
+
+    fn sent(&mut self, now: Instant) {
+        self.0 = self.0.max(now) + Self::INTERVAL;
+    }
+
+    fn delay(&self, now: Instant) -> Duration {
+        self.0.saturating_duration_since(now + Self::INTERVAL)
+    }
+
+    async fn pace(&mut self) {
+        self.sent(Instant::now());
+        loop {
+            let delay = self.delay(Instant::now());
+            if delay.is_zero() {
+                break;
+            }
+            // Browser timers use whole milliseconds and can fire early.
+            sleep(Duration::from_millis(delay.as_nanos().div_ceil(1_000_000) as u64)).await;
+        }
+    }
 }
 
 impl Meeting<Screen> {
@@ -953,9 +1042,12 @@ impl<P> Channel<P> {
                 if frames > rate || !active() || !receive(&buf[..n]) {
                     break;
                 }
+                // A ready backlog must not hide a pending control or reply.
+                tokio::task::yield_now().await;
             }
         };
         let write = async {
+            let mut game = GamePacer(Instant::now());
             while active() {
                 let Some((bytes, delay)) = send() else { break; };
                 if bytes.is_empty() || bytes.len() > max {
@@ -963,8 +1055,7 @@ impl<P> Channel<P> {
                 }
                 if !matches!(
                     timeout(Duration::from_secs(5), async {
-                        tx.write_u16(bytes.len() as u16).await?;
-                        tx.write_all(&bytes).await?;
+                        write_prefixed(&mut tx, &(bytes.len() as u16).to_be_bytes(), &bytes).await?;
                         tx.flush().await
                     })
                     .await,
@@ -978,11 +1069,14 @@ impl<P> Channel<P> {
                         continue;
                     }
                     Schedule::Game(wake) => {
-                        // Bound sustained game traffic. Notify keeps one permit.
-                        sleep(Duration::from_millis(4)).await;
+                        // Notify retains one permit while the sender is paced.
+                        game.pace().await;
                         wake
                     }
-                    Schedule::Screen(wake) => wake,
+                    Schedule::Screen(wake) => {
+                        tokio::task::yield_now().await;
+                        wake
+                    }
                 };
                 let notified = wake.notified();
                 let heartbeat = sleep(Duration::from_millis(delay));
@@ -999,6 +1093,51 @@ impl<P> Channel<P> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn game_pacing_allows_two_edges_but_bounds_sustained_wakes() {
+        let start = Instant::now();
+        let mut pacer = GamePacer(start);
+        for now in [start, start + Duration::from_secs(60)] {
+            pacer.sent(now);
+            assert!(pacer.delay(now).is_zero());
+            pacer.sent(now);
+            assert_eq!(pacer.delay(now), Duration::from_millis(4));
+            assert_eq!(pacer.delay(now + Duration::from_millis(3)), Duration::from_millis(1));
+            let mut t = now;
+            for _ in 0..250 {
+                t += pacer.delay(t);
+                assert!(pacer.delay(t).is_zero());
+                pacer.sent(t);
+            }
+            assert_eq!(t - now, Duration::from_secs(1));
+        }
+    }
+
+    #[tokio::test]
+    async fn room_prefix_and_payload_survive_partial_writes() {
+        // One byte of capacity splits even a game length prefix.
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        let frames = [vec![1], vec![4; 6], vec![2; 257], vec![5; 2048]];
+        let writer = async {
+            for frame in &frames {
+                write_prefixed(&mut tx, &(frame.len() as u16).to_be_bytes(), frame).await.unwrap();
+                tx.flush().await.unwrap();
+            }
+            tx.shutdown().await.unwrap();
+        };
+        let reader = async {
+            for expected in &frames {
+                let len = rx.read_u16().await.unwrap() as usize;
+                assert_eq!(len, expected.len());
+                let mut bytes = vec![0; len];
+                rx.read_exact(&mut bytes).await.unwrap();
+                assert_eq!(&bytes, expected);
+            }
+            assert_eq!(rx.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::join!(writer, reader);
+    }
+
     #[tokio::test]
     async fn screen_frame_preserves_boundaries_across_short_writes() {
         // Three bytes forces a partial header and a split payload.
@@ -1006,7 +1145,7 @@ mod tests {
         let frames = [vec![0], vec![6, 2], vec![4; 6], vec![9; 7], vec![2; 4097]];
         let writer = async {
             for frame in &frames {
-                write_screen_frame(&mut tx, frame).await.unwrap();
+                write_screen_frame(&mut tx, frame, || true).await.unwrap();
             }
             tx.shutdown().await.unwrap();
         };
@@ -1024,10 +1163,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ready_media_yields_for_controls_by_count_and_size() {
+        let mut turn = MediaTurn::default();
+        for batch in [&[1, 1, 1, 1][..], &[MEDIA_SLICE - 1, 1], &[VIDEO_LIMIT]] {
+            let (last, others) = batch.split_last().unwrap();
+            for size in others {
+                assert!(futures_util::poll!(std::pin::pin!(turn.finish(*size))).is_ready());
+            }
+            let boundary = turn.finish(*last);
+            futures_util::pin_mut!(boundary);
+            assert!(futures_util::poll!(boundary.as_mut()).is_pending());
+            boundary.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn large_screen_write_gives_reverse_input_a_turn() {
+        let frame = vec![2; VIDEO_LIMIT];
+        let mut wire = Vec::new();
+        let active = std::cell::Cell::new(true);
+        {
+            let write = write_screen_frame(&mut wire, &frame, || active.get());
+            futures_util::pin_mut!(write);
+            // The sink is always ready. Revocation between polls must stop
+            // emission before any more of the picture is submitted.
+            assert!(futures_util::poll!(write.as_mut()).is_pending());
+            active.set(false);
+            assert_eq!(write.await.unwrap_err().kind(), std::io::ErrorKind::ConnectionAborted);
+        }
+        assert_eq!(wire.len(), MEDIA_SLICE + 4);
+    }
+
+    #[tokio::test]
+    async fn large_picture_yields_in_both_directions_without_reframing() {
+        let frame: Vec<_> = (0..VIDEO_LIMIT).map(|i| (i % 251) as u8).collect();
+        let mut wire = Vec::new();
+        write_screen_frame(&mut wire, &frame, || true).await.unwrap();
+        let mut rx = wire.as_slice();
+        assert_eq!(rx.read_u32().await.unwrap() as usize, frame.len());
+        let mut decoded = vec![0; frame.len()];
+        {
+            let read = read_screen_body(&mut rx, &mut decoded);
+            futures_util::pin_mut!(read);
+            for _ in 1..frame.len().div_ceil(MEDIA_SLICE) {
+                assert!(futures_util::poll!(read.as_mut()).is_pending());
+            }
+            read.await.unwrap();
+        }
+        assert_eq!(decoded, frame);
+        assert!(rx.is_empty());
+    }
+
+    #[tokio::test]
     async fn screen_frame_fails_closed_on_write_zero() {
         for frame in [&[0][..], &[2; 7][..]] {
             let mut full = std::io::Cursor::new(&mut [][..]);
-            let error = write_screen_frame(&mut full, frame).await.unwrap_err();
+            let error = write_screen_frame(&mut full, frame, || true).await.unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
         }
     }
@@ -1212,7 +1403,10 @@ mod tests {
             time::Instant,
         };
         const SAMPLES: usize = 64;
-        for (cadence, arrival) in [(50, 137), (25, 137), (0, 137), (0, 17)] {
+        // The last schedule injects pairs, e.g. two edges in one input tick.
+        for (cadence, arrival, batch) in [
+            (50, 137, 1), (25, 137, 1), (0, 137, 1), (0, 17, 1), (0, 17, 2),
+        ] {
             let host = Meeting::game(vec![], None).await.unwrap();
             let guest = loopback(&host, Game).await;
             let exchange = async {
@@ -1238,9 +1432,9 @@ mod tests {
                 let guest_send = || Some((vec![2, next(&input, &guest_wake), 15], cadence));
                 let guest_receive = |frame: &[u8]| {
                     let id = frame.get(1).copied().unwrap_or(0);
-                    if id != 0
-                        && let Some(start) = started.borrow_mut()[id as usize].take()
-                    {
+                    if id != 0 {
+                        assert_eq!(id as usize, samples.borrow().len() + 1);
+                        let start = started.borrow_mut()[id as usize].take().unwrap();
                         samples
                             .borrow_mut()
                             .push(Instant::now().duration_since(start));
@@ -1295,13 +1489,15 @@ mod tests {
                 // Input arrivals are independent of either sender's cadence.
                 // Each run uses identical frame sizes and deterministic load.
                 let generate = async {
-                    for id in 1..=SAMPLES {
+                    for tick in 1..=SAMPLES / batch {
                         sleep(Duration::from_millis(
-                            arrival + (id as u64 * 17 % if arrival == 17 { 7 } else { 23 }),
+                            arrival + (tick as u64 * 17 % if arrival == 17 { 7 } else { 23 }),
                         ))
                         .await;
-                        started.borrow_mut()[id] = Some(Instant::now());
-                        input.borrow_mut().push_back(id as u8);
+                        for id in (tick - 1) * batch + 1..=tick * batch {
+                            started.borrow_mut()[id] = Some(Instant::now());
+                            input.borrow_mut().push_back(id as u8);
+                        }
                         guest_wake.notify_one();
                     }
                     std::future::pending::<()>().await;
@@ -1311,7 +1507,7 @@ mod tests {
                 assert_eq!(samples.len(), SAMPLES, "all inputs must be acknowledged");
                 samples.sort_unstable();
                 eprintln!(
-                    "game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms samples={SAMPLES} p50={:.3}ms p95={:.3}ms",
+                    "game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms batch={batch} samples={SAMPLES} p50={:.3}ms p95={:.3}ms",
                     samples[SAMPLES.div_ceil(2) - 1].as_secs_f64() * 1000.,
                     samples[(SAMPLES * 95).div_ceil(100) - 1].as_secs_f64() * 1000.
                 );
@@ -1393,6 +1589,8 @@ mod linked_tests {
         let outbound = Mutex::new(VecDeque::from([vec![1,1]]));
         let feedback = Mutex::new(VecDeque::new());
         let stamps = Mutex::new(Vec::new());
+        let control_stamps = Mutex::new(VecDeque::<Instant>::new());
+        let mut control_delays = Vec::new();
         let mut delays = Vec::new();
         let mut received = 0;
         let mut controls = 0;
@@ -1403,7 +1601,9 @@ mod linked_tests {
                 || Some(outbound.lock().unwrap().pop_front().unwrap_or_default()),
                 |data| {
                     if data == [0] { return true; }
-                    assert_eq!(data, [4, 4, 0, 0, 0, 0]);
+                    assert_eq!(data, [4, 4, 0, 0, 0, controls]);
+                    let sent = control_stamps.lock().unwrap().pop_front().unwrap();
+                    control_delays.push(sent.elapsed().as_micros());
                     controls += 1;
                     controls != 60
                 }, video.clone());
@@ -1421,7 +1621,8 @@ mod linked_tests {
                     delays.push(sent.elapsed().as_micros());
                     received += 1;
                     if received % 10 == 0 {
-                        feedback.lock().unwrap().push_back(vec![4, 4, 0, 0, 0, 0]);
+                        control_stamps.lock().unwrap().push_back(Instant::now());
+                        feedback.lock().unwrap().push_back(vec![4, 4, 0, 0, 0, (received / 10 - 1) as u8]);
                         input.notify_one();
                     }
                     true
@@ -1439,6 +1640,9 @@ mod linked_tests {
         let elapsed = start.elapsed().as_secs_f64();
         assert_eq!(received,600);
         assert_eq!(controls,60);
+        control_delays.sort_unstable();
+        println!("REVERSE controls={controls} enqueue_to_verified_p50_us={} p95_us={} max_us={}",
+            control_delays[29], control_delays[56], control_delays[59]);
         delays.sort_unstable();
         println!("LOOPBACK source=720p60 frames={} controls={} seconds={:.3} fps={:.2} payload_bytes={} enqueue_to_verified_p50_us={} p95_us={} p99_us={} max_us={}",
             received,controls,elapsed,received as f64/elapsed,encoded.iter().map(Vec::len).sum::<usize>(),delays[299],delays[569],delays[593],delays[599]);
