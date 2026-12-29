@@ -22,9 +22,11 @@ Review the workflow, target commit, clean source tree, toolchain and workflow
 digest before running it. Keep a separate run ID per attempt. The workflow
 covers the Connect model and verifier, schema upgrade, NAS handoffs, stream
 revocation, native identity, update verifier, operator CLI and approval page.
-The unchanged client-boundary scanner runs for all native clients. The
+The client-boundary scanner runs for all native clients. The
 release verifier reassembles the signed stdout records per step. It checks
-27 Connect, 19 Remote and 34 Screen counterexamples separately and requires
+27 Connect, 19 Remote and 52 Screen counterexamples by step and source file.
+It rejects a missing or extra group even if another group compensates for its
+count. It also requires
 the exact [ignored Rust test inventory](../../docs/bluefin/connect-test-exclusions.md).
 These checks cover source evidence only. Open device, relay and timing
 qualification items still block deployment.

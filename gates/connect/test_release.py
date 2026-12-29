@@ -8,6 +8,31 @@ import unittest
 import release
 
 
+class MutationEvidence(unittest.TestCase):
+    def test_signed_proof_inventory_is_separated_by_suite_and_source(self):
+        def rows(name, n):
+            return ("Rejected fault in " + name + " first line\n continuation\n") * n
+
+        logs = {
+            "connect-proof": rows("resource_grant.rs", 14) + rows("trust.rs", 5)
+                             + rows("Connect.tla", 4) + rows("Membership.tla", 4),
+            "remote-proof": rows("lib.rs", 6) + rows("permissions.rs", 12) + rows("lifetime.rs", 1),
+            "screen-proof": rows("lib.rs", 36) + rows("linked_screen.rs", 9) + rows("protocol.rs", 7),
+        }
+        self.assertEqual(release.mutation_counts(logs), dict(connect=27, remote=19, screen=52))
+        screen = logs["screen-proof"]
+        for changed in [
+            {k: v for k, v in logs.items() if k != "screen-proof"},
+            {**logs, "screen-proof": screen.removeprefix(rows("lib.rs", 18))},
+            {**logs, "screen-proof": screen + rows("protocol.rs", 1)},
+            {**logs, "screen-proof": screen.replace("protocol.rs", "lib.rs", 1)},
+            {**logs, "screen-proof": screen.removeprefix(rows("lib.rs", 1)),
+             "remote-proof": logs["remote-proof"] + rows("lib.rs", 1)},
+        ]:
+            with self.assertRaisesRegex(ValueError, "Proof mutation inventory"):
+                release.mutation_counts(changed)
+
+
 class ReleaseEvidence(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
