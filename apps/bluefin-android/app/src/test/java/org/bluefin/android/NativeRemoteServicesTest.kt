@@ -56,4 +56,63 @@ class NativeRemoteServicesTest {
         assertTrue(pcm.receive(200_001, ByteArray(1920)))
         assertEquals(listOf(false, false, true), resets)
     }
+
+    @Test fun onlyTheLastPhysicalOwnerReleasesAGameKey() {
+        val sent = mutableListOf<List<Int>>()
+        val input = NativeRemoteInput { sent.add(it.map(Byte::toInt)); true }
+        val space = remoteGamepadUsage(96)!!
+        assertEquals(44, space)
+        assertTrue(input.key(44, true, 12))
+        assertTrue(input.key(space, true, 14))
+        assertTrue(input.key(space, true, 16))
+        assertTrue(input.removeDevice(14))
+        assertTrue(input.key(space, false, 16))
+        assertTrue(input.key(space, false, 99))
+        assertEquals(listOf(listOf(2, 44, 1)), sent)
+        assertTrue(input.removeDevice(12))
+        assertEquals(listOf(2, 44, 0), sent.last())
+        assertTrue(input.removeDevice(12))
+        input.close()
+        assertEquals(2, sent.size)
+        assertNull(remoteGamepadUsage(3))
+        assertNull(remoteGamepadUsage(4))
+        assertEquals(listOf(82, 81, 80, 79, 44, 41, 27, 28, 20, 8, 40),
+            listOf(19,20,21,22,96,97,99,100,102,103,108).map(::remoteGamepadUsage))
+    }
+    @Test fun stickRequiresNeutralAndReleasesBeforeItReverses() {
+        val sent = mutableListOf<List<Int>>()
+        val input = NativeRemoteInput { sent.add(it.map(Byte::toInt)); true }
+        fun move(x: Float, hat: Float = 0f) = input.directions(8, x, 0f, hat, 0f)
+        assertTrue(move(1f))
+        assertTrue(move(0f))
+        assertTrue(move(0.4f))
+        assertTrue(sent.isEmpty())
+        assertTrue(move(0.6f))
+        assertTrue(move(0.4f))
+        assertTrue(move(0.6f, -1f))
+        assertEquals(listOf(listOf(2,79,1),listOf(2,79,0),listOf(2,80,1)), sent)
+        assertTrue(input.key(80, true, 8))
+        assertTrue(move(0f))
+        assertEquals(3, sent.size)
+        assertTrue(input.key(80, false, 8))
+        assertEquals(listOf(2,80,0), sent.last())
+        assertTrue(input.release())
+        assertTrue(move(1f))
+        assertEquals(listOf(1), sent.last())
+    }
+    @Test fun unplugInvalidValuesAndQueueFailureCannotLeaveControllerEdges() {
+        val sent = mutableListOf<List<Int>>()
+        val input = NativeRemoteInput { sent.add(it.map(Byte::toInt)); sent.size < 5 }
+        fun move(x: Float, y: Float) = input.directions(1, x, y, 0f, 0f)
+        assertTrue(move(0f, 0f))
+        assertTrue(move(1f, -1f))
+        assertFalse(move(0f, Float.NaN))
+        assertEquals(listOf(listOf(2,79,1),listOf(2,82,1),listOf(2,79,0),listOf(2,82,0)), sent)
+        assertTrue(move(0f, 0f))
+        assertFalse(move(0f, 1f))
+        assertFalse(input.key(44, true, 2))
+        assertFalse(input.removeDevice(1))
+        input.close()
+        assertEquals(5, sent.size)
+    }
 }

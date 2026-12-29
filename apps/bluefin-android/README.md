@@ -481,6 +481,15 @@ visibility, the surface or the linked-device permission ends the call and
 releases its held input. A rejected or full native input queue revokes the call
 instead of losing a key-release edge. No arbitrary duration limit is imposed.
 
+Enable **Use gamepad as keyboard** together with keyboard and mouse control.
+The Mac receives the same key events as it does from the Apple viewer. D-pad
+and left stick map to arrows, A to Space, B to Escape, X and Y to those keys,
+L1 and R1 to Q and E, and Start to Return. Center the stick once after joining
+or refocusing. Releasing or unplugging one controller leaves keys held by
+other controllers and keyboards pressed. All controllers share one keyboard.
+This option sends discrete key events. Native analog precision, separate
+player seats, triggers and rumble still require a game protocol.
+
 Requested computer sound uses host-approved, 48 kHz stereo PCM. Playback has a
 bounded submission queue and uses nonblocking AudioTrack writes. A slow decoder
 or output device cannot make the worker wait for a full audio buffer. Timestamp
@@ -488,5 +497,4 @@ replay and malformed packets are rejected, and long gaps flush queued sound.
 The viewer requests no microphone permission. It closes audio with the call.
 Output timing, audible synchronization, hardware decoder behavior, touch/mouse
 mapping, actual Bluetooth keyboards and controller hardware require physical
-qualification. Native gamepad axes, a virtual keyboard and microphone transmission
-are not provided by this adapter.
+qualification. Virtual keyboard support and microphone transmission remain open.

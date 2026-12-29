@@ -1,6 +1,7 @@
 package org.bluefin.android
 
 import android.graphics.Color
+import android.hardware.input.InputManager
 import android.os.Bundle
 import android.view.Gravity
 import android.view.InputDevice
@@ -31,6 +32,12 @@ class NativeRemoteActivity : ComponentActivity() {
     private var surface: NativeRemoteSurface? = null
     private var bound = false
     private var input: NativeRemoteInput? = null
+    private var mapController = false
+    private val devices = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = Unit
+        override fun onInputDeviceRemoved(deviceId: Int) { input?.removeDevice(deviceId) }
+        override fun onInputDeviceChanged(deviceId: Int) { input?.removeDevice(deviceId) }
+    }
     private val links get() = BluefinRuntime.core(this).deviceLinks
     private val pad get() = (16 * resources.displayMetrics.density).toInt()
 
@@ -54,6 +61,7 @@ class NativeRemoteActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        getSystemService(InputManager::class.java)?.registerInputDeviceListener(devices, null)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         onBackPressedDispatcher.addCallback(this) { leave() }
         choose()
@@ -83,15 +91,28 @@ class NativeRemoteActivity : ComponentActivity() {
                     setTextColor(Color.WHITE)
                 }
                 val control = CheckBox(this@NativeRemoteActivity).apply { text = "Request keyboard and mouse"; setTextColor(Color.WHITE) }
+                val gamepad = CheckBox(this@NativeRemoteActivity).apply {
+                    text = "Use gamepad as keyboard · D-pad or left stick for arrows, A for Space, B for Escape"
+                    setTextColor(Color.WHITE)
+                    isEnabled = false
+                }
+                control.setOnCheckedChangeListener { _, checked ->
+                    gamepad.isEnabled = checked
+                    if (!checked) gamepad.isChecked = false
+                }
                 val sound = CheckBox(this@NativeRemoteActivity).apply { text = "Request computer sound"; setTextColor(Color.WHITE) }
                 if (targets.isNotEmpty()) {
                     list.addView(saved, list.childCount - 1)
                     list.addView(control, list.childCount - 1)
+                    list.addView(gamepad, list.childCount - 1)
                     list.addView(sound, list.childCount - 1)
                 }
                 for (target in targets) {
                     list.addView(action("View · ${target.peer.label}") {
-                        if (attempt == null) connect(target, saved.isChecked, (if (control.isChecked) 1 else 0) or (if (sound.isChecked) 2 else 0))
+                        if (attempt == null) {
+                            mapController = control.isChecked && gamepad.isChecked
+                            connect(target, saved.isChecked, (if (control.isChecked) 1 else 0) or (if (sound.isChecked) 2 else 0))
+                        }
                     }, list.childCount - 1)
                 }
             } catch (cancelled: CancellationException) {
@@ -122,8 +143,19 @@ class NativeRemoteActivity : ComponentActivity() {
                 else -> true
             }
         }
+        canvas.setOnFocusChangeListener { _, focused -> if (!focused) input?.release() }
         canvas.setOnGenericMotionListener { view, event ->
             val owner = input ?: return@setOnGenericMotionListener false
+            if (event.isFromSource(InputDevice.SOURCE_JOYSTICK)) {
+                if (!mapController || !view.hasFocus()) return@setOnGenericMotionListener false
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    return@setOnGenericMotionListener owner.removeDevice(event.deviceId)
+                }
+                return@setOnGenericMotionListener event.actionMasked == MotionEvent.ACTION_MOVE &&
+                    owner.directions(event.deviceId, event.getAxisValue(MotionEvent.AXIS_X),
+                        event.getAxisValue(MotionEvent.AXIS_Y), event.getAxisValue(MotionEvent.AXIS_HAT_X),
+                        event.getAxisValue(MotionEvent.AXIS_HAT_Y))
+            }
             when (event.actionMasked) {
                 MotionEvent.ACTION_HOVER_MOVE -> owner.motion(event.x, event.y, view.width, view.height)
                 MotionEvent.ACTION_SCROLL -> owner.wheel(event.getAxisValue(MotionEvent.AXIS_VSCROLL).toInt())
@@ -178,6 +210,7 @@ class NativeRemoteActivity : ComponentActivity() {
                     canvas.keepScreenOn = true
                     val completed = canvas.viewLinkedScreen(links, target, key, saved, requested, { input = it }) { w, h ->
                         status.text = if (input != null) "Control · ${target.peer.label}" else "Viewing · ${target.peer.label}"
+                        if (ratio == 0f && input != null) canvas.requestFocus()
                         ratio = w.toFloat() / h
                         fit()
                     }
@@ -205,10 +238,15 @@ class NativeRemoteActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val control = input
-        val usage = remoteKeyUsage(event.keyCode)
+        val fromPad = event.isFromSource(InputDevice.SOURCE_GAMEPAD) ||
+            event.device?.supportsSource(InputDevice.SOURCE_GAMEPAD) == true
+        val usage = if (!fromPad) remoteKeyUsage(event.keyCode)
+            else if (mapController) remoteGamepadUsage(event.keyCode) else null
         if (control != null && usage != null && surface?.hasFocus() == true &&
-            event.action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
-            if (event.repeatCount == 0) control.key(usage, event.action == KeyEvent.ACTION_DOWN)
+            (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
+            if (event.repeatCount == 0 || event.action == KeyEvent.ACTION_UP) {
+                control.key(usage, event.action == KeyEvent.ACTION_DOWN && !event.isCanceled, event.deviceId)
+            }
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -237,6 +275,7 @@ class NativeRemoteActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        getSystemService(InputManager::class.java)?.unregisterInputDeviceListener(devices)
         input?.close(); input = null
         surface?.unbind()
         attempt?.cancel()
