@@ -116,6 +116,7 @@ async fn admin_device_delete_revokes_unminted_grant_and_preserves_unrelated_devi
         )
         .await
         .unwrap();
+    enrollment(&mut tx, &other_session).await;
     tx.commit().await.unwrap();
     let (_, other_id) = session_device(&f, &other_session).await;
     bearer(&f, user, &other_id, "unrelated-mesh-bearer").await;

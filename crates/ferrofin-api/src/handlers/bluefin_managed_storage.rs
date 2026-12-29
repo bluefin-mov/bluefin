@@ -160,13 +160,13 @@ impl Service {
         }
         let (policy, _) = Policy::load().ok()?;
         let user: String = sqlx::query_scalar(
-            "SELECT s.UserId FROM BluefinMeshSessions s
+            "SELECT s.UserId FROM BluefinCurrentSessions s
              JOIN BluefinPasskeyLibraries b ON b.SessionId=s.Id
              JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
              JOIN BluefinDeviceLinkState d ON d.Id=1
              JOIN json_each(d.Peers,'$.library_handoffs') h
                ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
-             WHERE s.Id=?1 AND s.Revoked=0 AND a.ParentSessionId IS NULL
+             WHERE s.Id=?1 AND s.Shared=1 AND a.ParentSessionId IS NULL
                AND lower(hex(b.Verifier))=?2 AND json_extract(h.value,'$.introducedBy') IS NOT NULL"
         ).bind(session).bind(&policy.verifier).fetch_optional(self.db.pool()).await.ok()??;
         (Uuid::parse_str(&user).ok()? == policy.account).then_some(policy.verifier)
@@ -348,10 +348,10 @@ pub(crate) async fn membership(
     let row=sqlx::query("SELECT s.UserId, json_extract(h.value,'$.peer.endpoint_id') AS device,
         json_extract(h.value,'$.operation') AS operation,
         json_extract(h.value,'$.introducedBy') IS NULL AS direct
-        FROM BluefinMeshSessions s JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
+        FROM BluefinCurrentSessions s JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
         JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h
         ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
-        WHERE s.Id=?1 AND s.Revoked=0 AND s.Expires>?2 AND a.ParentSessionId IS NULL")
+        WHERE s.Id=?1 AND s.ValidUntil>?2 AND a.ParentSessionId IS NULL")
         .bind(&session).bind(now()).fetch_optional(service.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
     if Uuid::parse_str(&row.get::<String, _>("UserId")).ok() != Some(policy.account) {
         return Err(failed());
@@ -419,7 +419,7 @@ impl Service {
                JOIN BluefinSessionViewers v ON v.SessionId=b.SessionId AND v.VerifiedKey=b.Verifier
                JOIN BluefinScopedViewers x ON x.SessionId=v.SessionId AND x.ViewerId=v.ViewerId
                WHERE b.SessionId=s.Id AND lower(hex(b.Verifier))=?2) AS bound
-             FROM BluefinMeshSessions s JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
+             FROM BluefinCurrentSessions s JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
              JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h
              ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
              WHERE s.Id=?1 AND a.ParentSessionId IS NULL")

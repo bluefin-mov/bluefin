@@ -100,10 +100,10 @@ impl Service {
         state.users.update_policy(user, &policy).await?;
         let count = sqlx::query(
             "INSERT INTO BluefinSessionViewers (SessionId,ViewerId)
-             SELECT s.Id,? FROM BluefinMeshSessions s
+             SELECT s.Id,? FROM BluefinCurrentSessions s
              JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.UserId=s.UserId
              JOIN BluefinEligibleFolders f ON f.UserId=s.UserId AND f.FolderId=a.FolderId
-             WHERE s.Id=? AND s.UserId=? AND s.Revoked=0 AND s.Expires>?",
+             WHERE s.Id=? AND s.UserId=? AND s.Shared=1 AND s.ValidUntil>?",
         )
         .bind(guid_to_db(user))
         .bind(session)
@@ -149,10 +149,10 @@ impl Service {
         self.live_tx(&mut tx).await?;
         let row = sqlx::query(
             "SELECT s.UserId, v.ViewerId, v.VerifiedKey, b.Verifier, p.ViewerId AS known
-             FROM BluefinMeshSessions s JOIN BluefinSessionViewers v ON v.SessionId=s.Id
+             FROM BluefinCurrentSessions s JOIN BluefinSessionViewers v ON v.SessionId=s.Id
              LEFT JOIN BluefinPasskeyLibraries b ON b.SessionId=s.Id
              LEFT JOIN BluefinPasskeyViewers p ON p.LibraryId=s.UserId AND p.Verifier=?1
-             WHERE s.Id=?2 AND s.DevicePublicKey=?3 AND s.Revoked=0 AND s.Expires>?4",
+             WHERE s.Id=?2 AND s.DevicePublicKey=?3 AND s.Shared=1 AND s.ValidUntil>?4",
         )
         .bind(key.as_slice())
         .bind(session)
@@ -232,12 +232,12 @@ impl Service {
         self.live_tx(&mut tx).await?;
         let account = guid_to_db(library);
         let rows = sqlx::query(
-            "SELECT s.Id,json_extract(h.value,'$.peer.endpoint_id') AS endpoint,s.Created,v.VerifiedAt,v.VerifiedKey,v.ViewerId
-             FROM BluefinMeshSessions s JOIN BluefinSessionViewers v ON v.SessionId=s.Id
+            "SELECT s.Id,json_extract(h.value,'$.peer.endpoint_id') AS endpoint,s.ValidFrom AS Created,v.VerifiedAt,v.VerifiedKey,v.ViewerId
+             FROM BluefinCurrentSessions s JOIN BluefinSessionViewers v ON v.SessionId=s.Id
              JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.State='consumed'
              JOIN BluefinDeviceLinkState d ON d.Id=1 JOIN json_each(d.Peers,'$.library_handoffs') h
                 ON json_extract(h.value,'$.notice.registrationId')=lower(hex(a.Id))
-             WHERE s.Revoked=0 AND s.Expires>?1 AND s.UserId=?2 AND a.ParentSessionId IS NULL
+             WHERE s.Shared=1 AND s.ValidUntil>?1 AND s.UserId=?2 AND a.ParentSessionId IS NULL
                AND v.VerifiedKey IS NOT NULL AND v.VerifiedAt>?3 AND v.ViewerId IS NOT NULL
                AND json_extract(h.value,'$.introducedBy') IS NULL
                AND json_extract(h.value,'$.approved')=1 AND json_extract(h.value,'$.withdrawn')=0

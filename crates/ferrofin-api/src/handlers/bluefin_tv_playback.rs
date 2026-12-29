@@ -1624,7 +1624,7 @@ mod permission_router_tests {
         endpoint: &str,
         media: bool,
     ) -> axum::extract::Request {
-        let (_, _, device) = SESSIONS
+        let (_, viewer, device) = SESSIONS
             .iter()
             .find(|(known, _, _)| *known == token)
             .unwrap();
@@ -1633,8 +1633,10 @@ mod permission_router_tests {
             path,
             body,
             &super::super::bluefin_mesh_accounts::MeshAuthorization {
-                library_user: Uuid::nil(),
-                shared: false,
+                library_user: *viewer,
+                scope: bluefin_mesh_connect::resource_grant::SessionScope::admit(
+                    1, 1, 1, 3, 2, false, None,
+                ).unwrap(),
                 token: token.into(),
                 device_id: (*device).into(),
                 viewer: None,

@@ -13,17 +13,22 @@ impl Service {
         session: &str,
         admitted: &MeshAuthorization,
     ) -> Result<(), ApiError> {
-        if peer.len() != 1952 || !id_valid(session) {
+        if peer.len() != 1952
+            || !id_valid(session)
+            || !admitted
+                .scope
+                .matches_viewer(admitted.viewer.map(|v| v.folder.as_u128()))
+        {
             return Err(failed());
         }
         let viewer = admitted.viewer.map(|v| guid_to_db(v.user));
         let (start, end) = sqlx::query_as::<_, (i64, i64)>(
-            r#"SELECT s.ValidFrom, s.ValidUntil FROM BluefinBoundSessions s
+            r#"SELECT s.ValidFrom, s.ValidUntil FROM BluefinVerifiedSessions s
                 JOIN Users owner ON owner.Id=s.UserId
                 JOIN Users effective ON effective.Id=COALESCE(?6,s.UserId)
                 LEFT JOIN BluefinSessionViewers v ON v.SessionId=s.Id
                 WHERE s.Id=?1 AND s.DevicePublicKey=?2 AND s.FolderId IS ?3
-                  AND s.Shared=?12 AND s.LiveEpoch=?4 AND s.UserId=?5 AND s.DeviceId=?11
+                  AND s.AuthorityId=?13 AND s.Generation=?14 AND s.Shared=?12 AND s.LiveEpoch=?4 AND s.UserId=?5 AND s.DeviceId=?11
                   AND ((?6 IS NULL AND s.Shared=0)
                     OR (?6 IS NOT NULL AND s.Shared=1 AND v.ViewerId=?6
                         AND v.CanRequest=?7 AND v.CanStore=?8
@@ -50,7 +55,9 @@ impl Service {
         .bind(i32::from(PermissionKind::EnableRemoteAccess))
         .bind(i32::from(PermissionKind::IsDisabled))
         .bind(&admitted.device_id)
-        .bind(admitted.shared)
+        .bind(admitted.scope.shared())
+        .bind(self.authority.as_slice())
+        .bind(i64::try_from(self.generation).map_err(storage)?)
         .fetch_optional(self.db.pool())
         .await
         .map_err(storage)?

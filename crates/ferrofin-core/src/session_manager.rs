@@ -3066,7 +3066,7 @@ impl FerrofinSessionManager {
             .await
             .map_err(|_| ServiceError::unauthorized("managed challenge unavailable"))
         } else if mesh {
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM BluefinMeshSessions WHERE DeviceId=? AND Revoked=0 AND Expires>unixepoch()*1000")
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM BluefinCurrentSessions WHERE DeviceId=?")
                 .bind(device_id).fetch_one(self.db.pool()).await.map_err(db_err)?;
             if count != 1 {
                 return Err(ServiceError::unauthorized("mesh grant unavailable"));

@@ -1036,6 +1036,19 @@ fn start_pump() {
     });
 }
 
+// This is a local ceiling on what the browser can request. The receiver
+// still checks the live grant and any required independent native approval.
+pub(crate) fn restricted_browser() -> bool {
+    let global = js_sys::global();
+    match js_sys::Reflect::get(&global, &"bluefinConnectStorage".into()) {
+        // Non-static hosts supply their own installation bridge.
+        Ok(value) if value.is_undefined() => false,
+        Ok(value) => !js_sys::Reflect::get(&value, &"passkeyProfile".into())
+            .is_ok_and(|flag| flag.as_bool() == Some(true)),
+        Err(_) => true,
+    }
+}
+
 pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {
     dispatch_for_screen(input, remember, None).await
 }
@@ -1048,6 +1061,15 @@ pub(crate) async fn dispatch_for_screen(
         return Err("Device request size limit.".into());
     }
     let command: Command = serde_json::from_str(input).map_err(|_| "Invalid device operation.")?;
+    if restricted_browser() && matches!(
+        command,
+        Command::Issue { device_only: false, .. }
+            | Command::Claim { device_only: false, .. }
+            | Command::AutomaticSharing { enabled: true, .. }
+            | Command::LibraryAccess { grant: true, .. }
+    ) {
+        return Err("Use a trusted device to grant access.".into());
+    }
     // The receipt pump holds the same owner across transport awaits.
     // A passive status refresh must not replace a valid pending claim with
     // a transient busy error or stop future reconciliation. No retries of

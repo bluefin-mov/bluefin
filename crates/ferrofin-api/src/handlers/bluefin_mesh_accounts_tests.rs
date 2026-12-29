@@ -1666,6 +1666,13 @@ async fn signed_in_mesh_session(f: &Fixture, device: &DeviceIdentity) -> String 
     session
 }
 
+async fn enrollment(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, id: &str) {
+    sqlx::query("INSERT INTO BluefinMeshInvites(Id,Epoch,CapsuleHash,Intent,UserId,Expires,State,OutcomeId,ClaimedDevice)
+        SELECT randomblob(32),randomblob(32),randomblob(32),'login',UserId,Expires,'consumed',Id,DevicePublicKey
+        FROM BluefinMeshSessions WHERE Id=?")
+        .bind(id).execute(&mut **tx).await.unwrap();
+}
+
 async fn mesh_test_bearer(f: &Fixture, session: &str) {
     let row = sqlx::query("SELECT coalesce(v.ViewerId,s.UserId) AS UserId,s.DeviceId
         FROM BluefinMeshSessions s LEFT JOIN BluefinSessionViewers v ON v.SessionId=s.Id WHERE s.Id=?")

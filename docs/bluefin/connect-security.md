@@ -74,6 +74,24 @@ checklist below remains open wherever the evidence is narrower.
 
 ## Consolidation and release acceptance
 
+- [x] Bind direct NAS sessions to the exact consumed login or approved
+  signup, issuing authority and generation. Migration 0075 preserves matching
+  records. It cannot promote an orphan, a viewer or an internal token. Check
+  current enrollment for delegated parents, passkey returns, storage,
+  viewer creation, response reads and the internal token writer. The router
+  must match the admitted account or viewer and device even on a cached hit.
+- [x] Offer **Remember this browser** without a provider. Derive separate
+  nonextractable journal, grant, local media and preference keys from a
+  browser-local key using HKDF-SHA-384. Preserve the encrypted device
+  journal across lock. Require a separate library grant. Block direct account
+  invitations, onward library grants and publishing a Remote directory from
+  this restricted profile. Keep temporary and personal profiles separate.
+- [ ] Qualify end-to-end approval on a physical trusted device, automatic
+  library return after an actual disconnection, and browser revocation at
+  every issuer. The remembered installation does not yet participate in
+  the signed native account history. Browser storage can be cleared and
+  same-origin scripts can use the key. Site data loss requires linking again.
+
 - [x] Enforce the same NAS admission and streaming checks through migration
   0074 and the Connect lifetime predicate. Require the exact authenticated
   peer, live issuer and generation, the original viewer folder and a direct,
@@ -97,9 +115,9 @@ checklist below remains open wherever the evidence is narrower.
   revision in the release workflows, web signing and Apple package preparation.
   Check producer, workflow, logs and revision. Reject missing or partial records.
 - [ ] Require one verified account history at every service entry point,
-  including legacy NAS logins. Complete provider-free persistent browser
-  access with native approval. Refuse guest desktop control until an isolated
-  OS session can be enforced. Qualify biometrics and physical key custody.
+  including legacy NAS logins. Require native approval for every browser
+  enrollment. Keep guest desktop input disabled until a separate OS session
+  can be enforced. Qualify biometrics and physical key custody.
 - [ ] Run the actual replacement and recovery journey. Create an identity on
   iPhone, approve Duo, M4, Apple TV and headless NAS individually, reconnect
   without repeated prompts, grant three independent people selected libraries,
@@ -234,8 +252,9 @@ against an independently trusted checkpoint before enabling restored access.
   sessions do not yet universally require it. Local biometric/PIN confirmation,
   approved recovery export, trusted checkpoint persistence and delivery of
   changes to all devices remain integration work. Browser sessions can pair
-  without a passkey. Saved profiles and personal Remote still use passkey
-  proofs. A browser click cannot provide independent native verification.
+  without a passkey and remember approved links in a separate local profile.
+  Personal Remote and portable profile recovery still use passkey proofs.
+  A browser click cannot provide independent native verification.
   Partitioned endpoints cannot promise instant revocation.
 - The Apple installation migrates on read after a round trip. Other Connect
   Keychain items upgrade on write. Hardware-sealed values need the same
@@ -245,6 +264,43 @@ against an independently trusted checkpoint before enabling restored access.
 - Current bounds are 1,024 distinct membership entries, 16,384 changes per
   ledger and up to eight named recovery administrators. Secure history
   compaction and policy rotation at those bounds need qualification.
+
+## First-party cryptographic coverage and release gates
+
+| Surface | Enforced or exercised here | Evidence still required |
+| --- | --- | --- |
+| Direct Iroh | Shared builder requires X25519MLKEM768, pinned inner channel and authenticated peer | Capture negotiation on every installed platform and after network changes |
+| Relayed Iroh | Same application channel, allowlisted relay policy, loopback retry tests | Deployed relay and private relay interoperability, metadata and downgrade review |
+| Account | Signed native history, separate NAS enrollment evidence | Require the same signed history for all protected native, browser and compatibility operations |
+| Device enrollment | Peer-bound approvals, receipts, fresh native decisions on covered NAS mutations | All client entry points, restricted TV roles, ownership changes and lost-device handling |
+| Discovery | Discovery and routes confer no access | Verify hybrid authenticity, no private enumeration, logs, library titles or telemetry |
+| Browser | Local AES-256-GCM custody, Connect library grant and peer channels | Qualify application-layer PQ on all paths and independently trusted code delivery |
+| HTTPS | Conventional website and compatibility origins remain separate | Enforce and measure hybrid negotiation on all first-party endpoints |
+| Libraries | Exact folder, viewer, direct sponsor and current generation on NAS | Three independent people, multiple libraries on each client, concurrent playback and withdrawal |
+| Remote | Personal proof, exact device pins, signed host grants and separate input gate | Verify every host and adapter, host revocation and restricted guest OS environments |
+| Recovery | Native signed replacement history and bounded trustee model | Hardware replacement, conflicting replicas, rollback and independent checkpoints |
+| Updates | Hybrid manifests and separate signed producer evidence | Verify final binaries, publisher pins, installation, rollback and external storefront boundaries |
+| Credential storage | Encrypted records, optional Apple hardware wrapping, Android key creation policy | Physical biometrics, existing-key rotation, TPM and unattended server restart |
+
+The NAS enrollment view trusts the server database and its clock. It
+checks the account, installation, grant and issuing authority against local
+records. It cannot establish that a whole database snapshot is the latest
+history. A missing binding denies access. Require a fresh approved enrollment
+instead of editing an old record. Compatibility HTTP retains its own
+authentication and must never accept internal Connect tokens. Native approval
+covers the listed sensitive mutations. Moving every protected legacy path
+onto the native ledger remains a release blocker.
+
+The compiled-server qualification records single loopback samples in
+microseconds for the approved enrollment RPC, process restart through the
+first identity read, direct reconnect, a request on the open channel, and
+revocation through rejection on that same channel. These are diagnostic
+samples. Before rollout, collect distributions for first and repeated direct
+and relayed connections, end-to-end approval including user interaction,
+vault and ledger loading, actual NAS browsing, playback startup and throughput,
+Remote input to display, active withdrawal, CPU, memory, battery and network
+use. Test private infrastructure with public discovery and relay services
+disabled. Keep endpoint details, account IDs and traces out of public reports.
 
 ## Verification record
 
@@ -256,9 +312,11 @@ against an independently trusted checkpoint before enabling restored access.
   migration, scoped NAS behavior, typed authority and native release tests.
   Keep the signed local evidence private. A GitHub status can point to its
   statement digest.
-- `gates/connect/verify.py` checks the Rust grant, trust and NAS lifetime
-  predicates with six, five and three Kani reachability conditions respectively.
-  Twenty deliberately incorrect variants were rejected. The recovery model
+- `gates/connect/verify.py` checks the Rust grant, trust, NAS lifetime and
+  receiver predicates with six, five, three and three Kani reachability
+  conditions respectively. The receiver proof assumes an authenticated peer
+  and a trusted database lookup. SQL, middleware and process tests exercise
+  those assumptions separately. Twenty-three incorrect variants were rejected. The recovery model
   explored 5,696 distinct states with two replacement candidates, two of
   three trustees, a serialized head and delayed proofs. The first TLA+ model
   explored 7,056 distinct states across two independently revocable libraries. It checks
@@ -281,16 +339,14 @@ against an independently trusted checkpoint before enabling restored access.
   GPUI tests, 180 desktop tests and 584 Android JVM tests passed. The Android
   ARM64 JNI and WASM checks passed. The M4 exercised only synthetic credentials.
   No physical Android, iPhone, TV or NAS installation is certified by these runs.
-- The separate native integration suite passed 69 tests. Three approval
-  fixtures previously raced for the server's one delivery permit. Running
-  those fixtures one at a time retains the live limit and protocol deadlines.
-- In a concurrent run the relay notification burst fixture missed its
-  two-second deadline. An isolated rerun passed. The CI job runs the timing
-  fixtures serially without increasing their deadlines.
-- The client-boundary scanner stops on the existing Apple game-file adapter
-  on both this checkout and upstream `d26425e7e`. The separate native release
-  build, Apple device tests, full browser handoff and deployed infrastructure
-  remain unqualified. A green local test is not a release.
+- The approval return fixture races two HTTP requests against the single
+  production delivery permit, then retries after durable acknowledgement.
+  Independent fixtures share the single permit in turn. A dedicated Forge
+  step repeats relay recovery with three threads and the original two-second
+  deadline. This is local concurrency evidence only.
+- The Apple game-file adapter now accepts a UIKit view. The unchanged
+  client-boundary scanner still rejects the separate GPUI WebKit host.
+  Whole-client native qualification and deployment remain open.
 
 ## Receiver and custody inventory
 

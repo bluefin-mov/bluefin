@@ -39,8 +39,16 @@ the video into GPU textures against presented video frame callbacks. It
 allows two frames at the sampling boundaries. Keep the standard test for
 high-density layout coverage.
 
-The static player can connect for one session without a passkey.
-A saved encrypted profile uses a passkey. Neither choice requires an Apple account. Packaging drops WebAssembly debug names and
+The player offers temporary sessions and remembered browser links without
+a passkey. Remember a link only in a private browser profile. Anyone with
+that profile can reopen approved libraries after lock. Connect retains a
+nonextractable installation wrapping key in IndexedDB and encrypts settings
+and link records separately. Clearing site data loses the link. Withdraw
+access on the approving device first. Same-origin code can still use these
+keys. The remembered profile cannot grant another library, open personal
+Remote, or export a recovery backup. A separate optional passkey profile
+supports those personal features subject to the relevant server approvals.
+Packaging drops WebAssembly debug names and
 producer metadata and verifies the compressed player. Compare the byte
 counts of `bluefin.wasm.bin` and its decompressed module separately.
 The static release also offers a smaller HTTP Brotli representation. Its exact

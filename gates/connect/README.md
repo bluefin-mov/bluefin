@@ -54,7 +54,12 @@ the executable before and after five separate process tests. Provide local
 Each fixture uses its own synthetic identities, short-lived database and
 private host socket. The tests require an outstanding native decision and
 match its action, comparison ID and request digest before one retry.
-The direct loopback tests do not qualify a deployed relay.
+The approved-device test reuses a live channel after revocation, requires
+closure on the next request and confirms the other device still works.
+The private log records loopback timing samples in microseconds. The server
+tests include contending HTTP approval deliveries. A second relay pass
+runs with three threads and the same recovery deadline. The direct loopback
+tests do not qualify a deployed relay.
 
 The platform step requires the GPUI Linux development libraries, the
 `wasm32-unknown-unknown` and `aarch64-linux-android` Rust targets, Android
