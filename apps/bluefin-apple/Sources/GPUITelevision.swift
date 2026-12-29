@@ -895,9 +895,14 @@ private struct ShelfDetail: View {
                 guard self.receive(row ? .playPause : .select) else { log("select rejected"); return }
                 var initialPosition: Double?, motion: Double?
                 var previousState = "", played: Double?
+                var lastSample = 0.0, maxSampleGap = 0.0, lastBytes: Int64 = 0
+                var lastRequests = 0, lastTransfer = 0.0
+                var firstData = false, firstBuffer = false
                 for _ in 0..<460 {
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     let elapsed = CACurrentMediaTime() - start
+                    maxSampleGap = max(maxSampleGap, elapsed - lastSample)
+                    lastSample = elapsed
                     guard library.current, self.library === library, !declined else { return }
                     guard let expected = selection, let playback = store.playback else {
                         if elapsed > 10 { log(selection == nil ? "no selection" : "no player"); return }
@@ -911,10 +916,26 @@ private struct ShelfDetail: View {
                     }
                     // A remuxed or windowed stream may start at media time zero.
                     let position = playback.lyricPositionSeconds
+                    // Record only numeric milestones and aggregate transport costs.
+                    // A stalled main actor must be visible in the timing evidence.
+                    let access = native?.accessLog()?.events.last
+                    let requests = access?.numberOfMediaRequests ?? 0
+                    let received = access?.numberOfBytesTransferred ?? 0
+                    let transfer = access?.transferDuration ?? 0
+                    let hasBuffer = native?.loadedTimeRanges.contains { $0.timeRangeValue.duration.seconds > 0 } ?? false
+                    let grew = !firstBuffer && hasBuffer
+                    let arrived = !firstData && received > 0
+                    if grew || arrived || requests != lastRequests || received < lastBytes || transfer < lastTransfer {
+                        log("transfer ms=\(Int(elapsed * 1000)) requests=\(requests) bytes=\(received) activeSeconds=\(transfer) firstBytes=\(arrived) firstBuffer=\(grew)")
+                    }
+                    firstData = firstData || arrived
+                    firstBuffer = firstBuffer || grew
+                    lastBytes = received
+                    lastRequests = requests
+                    lastTransfer = transfer
                     if state != previousState || Int(elapsed * 20) % 40 == 0 {
                         let errors = native?.errorLog()?.events.suffix(2).map { $0.errorStatusCode } ?? []
                         let span = native?.loadedTimeRanges.first?.timeRangeValue
-                        let access = native?.accessLog()?.events.last
                         let method = ["DirectPlay", "DirectStream", "Transcode"].contains(playback.playMethod) ? playback.playMethod : "other"
                         log("path=\(method) dropped=\(access?.numberOfDroppedVideoFrames ?? -1) stalls=\(access?.numberOfStalls ?? -1)")
                         log("buffer=\(span?.start.seconds ?? -1) duration=\(span?.duration.seconds ?? -1) bytes=\(access?.numberOfBytesTransferred ?? 0) requests=\(access?.numberOfMediaRequests ?? 0) errors=\(errors)")
@@ -928,6 +949,7 @@ private struct ShelfDetail: View {
                     if let initialPosition, motion == nil, position > initialPosition + 0.001 {
                         motion = elapsed
                         log("motionMs=\(Int(elapsed * 1000))")
+                        log("motion sampleGapMaxMs=\(Int(maxSampleGap * 1000)) bytes=\(received) requests=\(requests) transferSeconds=\(transfer)")
                     }
                     if let played, let initialPosition, elapsed - played > 8 {
                         let delta = initialPosition - Double(expected.resumeTicks) / 10_000_000

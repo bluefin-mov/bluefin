@@ -82,10 +82,9 @@ async fn write_binary_part(
     let len = 1 + data.map_or(0, <[u8]>::len);
     header[..4].copy_from_slice(&(len as u32).to_be_bytes());
     header[4] = u8::from(data.is_some());
-    io.write_all(&header).await.map_err(handshake_error)?;
-    if let Some(bytes) = data {
-        io.write_all(bytes).await.map_err(handshake_error)?;
-    }
+    crate::framing::write_prefixed(io, &header, data.unwrap_or_default())
+        .await
+        .map_err(handshake_error)?;
     io.flush().await.map_err(handshake_error)
 }
 

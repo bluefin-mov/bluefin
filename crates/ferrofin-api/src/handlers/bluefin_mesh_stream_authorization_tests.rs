@@ -1,7 +1,10 @@
 use super::*;
 
 async fn stream_fixture() -> (Fixture, DeviceIdentity, String, MeshAuthorization) {
-    let f = Fixture::new().await;
+    stream_fixture_on(Fixture::new().await).await
+}
+
+async fn stream_fixture_on(f: Fixture) -> (Fixture, DeviceIdentity, String, MeshAuthorization) {
     let user = f
         .state
         .users
@@ -597,5 +600,50 @@ async fn mesh_router_binds_the_effective_principal_and_device_to_the_admitted_or
         parts.extensions.insert(info);
         let result = AuthenticatedIdentity::from_request_parts(&mut parts, &f.state).await;
         assert_eq!(result.is_ok(), case == "match", "{case}");
+    }
+}
+
+// Optional paired measurement of just the per-record policy path. Use a
+// file-backed fixture, interleave the variants and exclude setup and writes.
+#[tokio::test]
+async fn media_stream_auth_rechecks_every_record_on_a_file_backed_pool() {
+    let (f, device, session, auth) = stream_fixture_on(Fixture::file_backed().await).await;
+    let key = device.public_key();
+    let measure = std::env::var_os("BLUEFIN_PROFILE_RECORDS").is_some();
+    let records = if measure {
+        5_218_347usize.div_ceil(bluefin_mesh_connect::protocol::RESPONSE_CHUNK_BYTES)
+    } else {
+        2
+    };
+    for idle in [false, true, true, false] {
+        let begin = std::time::Instant::now();
+        for _ in 0..records {
+            if idle {
+                f.service
+                    .authorize_stream_part(&key, &session, &auth)
+                    .await
+                    .unwrap();
+            } else {
+                f.service
+                    .authorize_record::<false>(&key, &session, &auth)
+                    .await
+                    .unwrap();
+            }
+        }
+        if measure {
+            eprintln!(
+                "record-policy idle_first={idle} records={records} elapsed_us={}",
+                begin.elapsed().as_micros()
+            );
+        }
+    }
+    policy(&f, auth.library_user, PermissionKind::IsDisabled, true).await;
+    for _ in 0..3 {
+        assert!(
+            f.service
+                .authorize_stream_part(&key, &session, &auth)
+                .await
+                .is_err()
+        );
     }
 }

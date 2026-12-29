@@ -44,7 +44,7 @@ SHELL = (APP / "main.cjs", APP / "policy.cjs", APP / "preload.cjs", APP / "packa
 GRANTS = ROOMS.with_name("resource_grant.rs")
 NATIVE = ROOMS.with_name("native_avc.rs")
 NATIVE_HARNESS = HERE / "native.in"
-FILES = (NATIVE, NATIVE_HARNESS, GRANTS, DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
+FILES = (ROOMS.with_name("framing.rs"), NATIVE, NATIVE_HARNESS, GRANTS, DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
 COVERS = dict(device_introduction_is_bounded=4, app_command_scope=5, linked_media_authority=9, control_frame_is_exact_and_bounded=10, **{"native::exact_native_rights": 5, "native::bounded_capture_credits": 4, "native::bounded_view_only": 6, "display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
 COVERS = dict(sorted(COVERS.items()))
 PROTOCOL_FAULTS = (

@@ -13,6 +13,19 @@ impl Service {
         session: &str,
         admitted: &MeshAuthorization,
     ) -> Result<(), ApiError> {
+        self.authorize_record::<true>(peer, session, admitted).await
+    }
+
+    // The read pool has no on-acquire hooks. An idle handle can execute
+    // the fresh statement directly, without an extra worker ping. Never
+    // hold the handle across network I/O, or reuse the previous decision.
+    // The ordinary queued path still owns capacity and acquisition timeouts.
+    pub(super) async fn authorize_record<const IDLE_FIRST: bool>(
+        &self,
+        peer: &[u8],
+        session: &str,
+        admitted: &MeshAuthorization,
+    ) -> Result<(), ApiError> {
         if peer.len() != 1952
             || !id_valid(session)
             || !admitted
@@ -23,7 +36,7 @@ impl Service {
         }
         self.check_membership(peer, session, admitted.library_user, admitted.viewer)?;
         let viewer = admitted.viewer.map(|v| guid_to_db(v.user));
-        let (start, end) = sqlx::query_as::<_, (i64, i64)>(
+        let query = sqlx::query_as::<_, (i64, i64)>(
             r#"SELECT s.ValidFrom, s.ValidUntil FROM BluefinVerifiedSessions s
                 JOIN Users owner ON owner.Id=s.UserId
                 JOIN Users effective ON effective.Id=COALESCE(?6,s.UserId)
@@ -58,9 +71,12 @@ impl Service {
         .bind(&admitted.device_id)
         .bind(admitted.scope.shared())
         .bind(self.authority.as_slice())
-        .bind(i64::try_from(self.generation).map_err(storage)?)
-        .fetch_optional(self.db.pool())
-        .await
+        .bind(i64::try_from(self.generation).map_err(storage)?);
+        let pool = self.db.pool();
+        let (start, end) = match IDLE_FIRST.then(|| pool.try_acquire()).flatten() {
+            Some(mut reader) => query.fetch_optional(&mut *reader).await,
+            None => query.fetch_optional(pool).await,
+        }
         .map_err(storage)?
         .ok_or_else(failed)?;
         if !session_current(start, end, now()) {

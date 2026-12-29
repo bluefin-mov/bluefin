@@ -18,6 +18,7 @@ TRUST = GRANT.with_name('trust.rs')
 INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'native/manifest.rs',
           GRANT.parent / 'native/updates.rs', GRANT.parent / 'native/review.rs',
           GRANT.parent / 'native/tls.rs', GRANT.parent / 'transport.rs', GRANT.parent / 'watch.rs',
+          GRANT.parent / 'framing.rs', GRANT.parent / 'library_forward.rs', GRANT.parent / 'account/mesh_proxy.rs',
           GRANT.parent / 'membership.rs', GRANT.parent / 'device_link_journal.rs',
           GRANT.parent / 'account/authority.rs', GRANT.parent / 'account/authority/operation.rs',
           GRANT.parent / 'account/authority/ledger.rs', GRANT.parent / 'account/mesh_connection.rs',

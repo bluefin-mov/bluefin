@@ -577,34 +577,7 @@ async fn read_screen_body(
     Ok(())
 }
 
-// Submit the prefix and payload together to TLS, including tiny game
-// controls. Vectored writes avoid a second allocation for larger payloads.
-async fn write_prefixed(
-    tx: &mut (impl tokio::io::AsyncWrite + Unpin),
-    header: &[u8],
-    frame: &[u8],
-) -> std::io::Result<()> {
-    use std::io::{ErrorKind, IoSlice};
-
-    if header.len() + frame.len() <= 4 + INPUT_LIMIT {
-        let mut control = [0; 4 + INPUT_LIMIT];
-        let packet = &mut control[..header.len() + frame.len()];
-        packet[..header.len()].copy_from_slice(header);
-        packet[header.len()..].copy_from_slice(frame);
-        tx.write_all(packet).await?;
-    } else {
-        let mut slices = [IoSlice::new(header), IoSlice::new(frame)];
-        let mut remaining = &mut slices[..];
-        while !remaining.is_empty() {
-            let written = tx.write_vectored(remaining).await?;
-            if written == 0 {
-                return Err(ErrorKind::WriteZero.into());
-            }
-            IoSlice::advance_slices(&mut remaining, written);
-        }
-    }
-    Ok(())
-}
+use crate::framing::write_prefixed;
 
 async fn write_screen_frame(
     tx: &mut (impl tokio::io::AsyncWrite + Unpin),
