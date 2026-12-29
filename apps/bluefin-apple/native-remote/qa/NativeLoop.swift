@@ -212,6 +212,16 @@ struct NativeLoop {
         var nextSound: Int64 = 0
         let silence = Data(count: 1920)
         var initial=0
+        // A call can end between any two callbacks. Reject an incomplete
+        // measurement with a reason rather than trapping in the producer.
+        func disconnected(_ reason: String) -> Never {
+            let count = sink.lock.withLock { sink.outputs }
+            print("incomplete=\(reason) source_tick=\(n) rendered=\(count) backpressure=\(skipped) missed=\(missed)")
+            capture.stop()
+            output.stop()
+            _ = done.wait(timeout: .now()+8)
+            exit(10)
+        }
         var decodedStart=0
         let warm=2
         while n<(duration+warm)*hz {
@@ -231,14 +241,17 @@ struct NativeLoop {
                 decodedStart=sink.lock.withLock {sink.outputs}
             }
             if testServices && sink.lock.withLock({sink.outputs > 2}) {
-                precondition(capture.permissions == features && output.permissions == features)
+                guard capture.permissions == features else { disconnected("host_grant_ended") }
+                guard output.permissions == features else { disconnected("viewer_grant_ended") }
                 if !sent {
-                    for action in ServiceProbe.edges { precondition(output.input(action)) }
+                    for action in ServiceProbe.edges {
+                        guard output.input(action) else { disconnected("input_rejected") }
+                    }
                     sent = true
                 }
                 if nextSound == 0 || pts - nextSound > 30_000 {nextSound = pts}
                 while nextSound <= pts {
-                    precondition(capture.audio(nextSound, silence))
+                    guard capture.audio(nextSound, silence) else { disconnected("audio_rejected") }
                     nextSound += 10_000
                 }
             }

@@ -261,6 +261,32 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_revoked_input_cannot_trigger_a_clean_reconnect() {
+        for expired in [false, true] {
+            let call = Call::default();
+            call.connected
+                .store(true, std::sync::atomic::Ordering::Release);
+            {
+                let mut q = call.state.lock().unwrap();
+                q.extras.allowed = Permissions::new(1).unwrap();
+                q.extras.decoded = true;
+                assert!(q.extras.enqueue_action(&[2, 4, 0]));
+                assert!(q.extras.enqueue_action(&[2, 5, 1]));
+                if expired {
+                    q.extras.pending[0].0 -= Duration::from_secs(1);
+                } else {
+                    q.extras.allowed = Permissions::default();
+                }
+            }
+            assert_eq!(call.next(), None);
+            assert!(call.ended() && !call.connected());
+            assert!(!call.permissions().input());
+            assert!(call.state.lock().unwrap().extras.pending.is_empty());
+            assert!(!call.input(&[2, 5, 1]));
+        }
+    }
+
+    #[test]
     fn no_audio_without_grant_and_bounded_pcm() {
         let mut q = Realtime::default();
         assert!(!q.enqueue_audio(1, &[0; 1920]));

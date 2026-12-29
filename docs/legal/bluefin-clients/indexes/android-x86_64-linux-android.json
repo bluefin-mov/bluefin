@@ -5373,6 +5373,262 @@
         "../third-party/texts/fa3e1d232edd7124e4512acdba1abcb55d1ad55222e1c8e6b5a1e45eb59a904d.txt"
       ],
       "reference": "https://crates.io/crates/zeroize_derive/1.5.0"
+    },
+    {
+      "package": "age",
+      "version": "0.13.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/age/0.13.0"
+    },
+    {
+      "package": "age-core",
+      "version": "0.13.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/age-core/0.13.0"
+    },
+    {
+      "package": "bech32",
+      "version": "0.12.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/bech32/0.12.0"
+    },
+    {
+      "package": "bluefin-native-remote",
+      "version": "0.1.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://github.com/bluefin-mov/bluefin"
+    },
+    {
+      "package": "cookie-factory",
+      "version": "0.3.3",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/cookie-factory/0.3.3"
+    },
+    {
+      "package": "fluent",
+      "version": "0.17.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/fluent/0.17.0"
+    },
+    {
+      "package": "fluent-bundle",
+      "version": "0.16.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/fluent-bundle/0.16.0"
+    },
+    {
+      "package": "fluent-langneg",
+      "version": "0.13.1",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/fluent-langneg/0.13.1"
+    },
+    {
+      "package": "fluent-syntax",
+      "version": "0.12.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/fluent-syntax/0.12.0"
+    },
+    {
+      "package": "futures",
+      "version": "0.3.34",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/futures/0.3.34"
+    },
+    {
+      "package": "futures-executor",
+      "version": "0.3.34",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/futures-executor/0.3.34"
+    },
+    {
+      "package": "hpke",
+      "version": "0.15.3",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/hpke/0.15.3"
+    },
+    {
+      "package": "i18n-embed",
+      "version": "0.16.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/i18n-embed/0.16.0"
+    },
+    {
+      "package": "intl-memoizer",
+      "version": "0.5.3",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/intl-memoizer/0.5.3"
+    },
+    {
+      "package": "intl_pluralrules",
+      "version": "7.0.2",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/intl_pluralrules/7.0.2"
+    },
+    {
+      "package": "io_tee",
+      "version": "0.1.1",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/io_tee/0.1.1"
+    },
+    {
+      "package": "nom",
+      "version": "8.0.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/nom/8.0.0"
+    },
+    {
+      "package": "p521",
+      "version": "0.14.1",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/p521/0.14.1"
+    },
+    {
+      "package": "pbkdf2",
+      "version": "0.13.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/pbkdf2/0.13.0"
+    },
+    {
+      "package": "redb",
+      "version": "5.0.1",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/redb/5.0.1"
+    },
+    {
+      "package": "rust-embed",
+      "version": "8.14.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/rust-embed/8.14.0"
+    },
+    {
+      "package": "rust-embed-utils",
+      "version": "8.14.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/rust-embed-utils/8.14.0"
+    },
+    {
+      "package": "salsa20",
+      "version": "0.11.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/salsa20/0.11.0"
+    },
+    {
+      "package": "same-file",
+      "version": "1.0.6",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/same-file/1.0.6"
+    },
+    {
+      "package": "scrypt",
+      "version": "0.12.0",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/scrypt/0.12.0"
+    },
+    {
+      "package": "secrecy",
+      "version": "0.10.3",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/secrecy/0.10.3"
+    },
+    {
+      "package": "turboshake",
+      "version": "0.7.1",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/turboshake/0.7.1"
+    },
+    {
+      "package": "type-map",
+      "version": "0.5.1",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/type-map/0.5.1"
+    },
+    {
+      "package": "unic-langid",
+      "version": "0.9.6",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/unic-langid/0.9.6"
+    },
+    {
+      "package": "unic-langid-impl",
+      "version": "0.9.6",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/unic-langid-impl/0.9.6"
+    },
+    {
+      "package": "walkdir",
+      "version": "2.5.1",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/walkdir/2.5.1"
+    },
+    {
+      "package": "x-wing",
+      "version": "0.1.1",
+      "texts": [
+        "../third-party/texts/86647de11665a63b6c2e74dce56826f8ee84821521ef354027e39605e1f074df.txt"
+      ],
+      "reference": "https://crates.io/crates/x-wing/0.1.1"
     }
   ],
   "mesh_source_supplement": "../third-party/mesh-protocol-sources-20261201.json",

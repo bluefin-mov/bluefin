@@ -196,6 +196,13 @@ impl Call {
         if !q.data.front().is_some_and(|v| v.first() == Some(&1))
             && let Some(packet) = q.extras.pop()
         {
+            // An expired input edge or withdrawn grant is terminal, not a
+            // clean disconnect eligible for a new viewer attempt. Unlock
+            // before revoke clears the rest of the call's owned queues.
+            if packet.is_none() {
+                drop(q);
+                self.revoke();
+            }
             return packet;
         }
         Some(q.data.pop_front().unwrap_or_default())
