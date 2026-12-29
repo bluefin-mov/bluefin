@@ -450,6 +450,9 @@ impl Games {
         for room in self.room.iter().chain(&self.controller) {
             room.pause(true);
         }
+        if let Some(Play::Chip(vm)) = &mut self.play {
+            vm.release_keys();
+        }
         if let Some(Play::Nes(game)) = &mut self.play {
             game.silence()
         }
@@ -736,7 +739,12 @@ impl Games {
                 room.publish(controller::legend(matches!(self.play, Some(Play::Display))));
                 self.controller = Some(room);
             }
-            "Close controller" => self.controller = None,
+            "Close controller" => {
+                if let Some(source) = &self.room {
+                    source.revoke_controller();
+                }
+                self.controller = None;
+            }
             "Close room" => {
                 self.room = None;
                 if let Some(Play::Table(t)) = &mut self.play {
@@ -1253,7 +1261,7 @@ impl Bluefin {
             if pressed & 32 == 0 {
                 for (bit, action) in [(4, "left"), (8, "right"), (2, "down"), (17, "enter")] {
                     if pressed & bit != 0 {
-                        game.key(action, &mut self.games.cursor);
+                        game.key(action);
                     }
                 }
                 key = None;

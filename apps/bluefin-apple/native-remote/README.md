@@ -22,9 +22,9 @@ Remote also requires the personal web passkey's PRF output. AuthenticationServic
 must verify the user. The credential identifier, origin and Remote scope
 are encoded the same way as in the web vault. A passkey for a different
 account produces a different proof. No library token, provisional link or
-peer label can substitute for this proof. The private Remote key is scoped
-to the active share or viewer attempt and is never serialized to the journal. The app currently asks
-for a new assertion when opening a native call.
+peer label can substitute for this proof. The personal Remote key stays out of
+the Connect journal. Each viewer opening and initial host enrollment
+requires a verified personal assertion.
 
 ## Start and stop a share
 
@@ -54,6 +54,31 @@ and relay policy. A library invitation grants no desktop privileges.
   negotiates rights again. A stopped share cannot resume after reboot.
   Leaving Remote, stopping sharing or changing the selection retires it.
   There is no session duration cap. Failure deadlines still apply.
+
+## Saved Mac shares
+
+In the opt-in Catalyst build, **Restore sharing when Bluefin opens** is
+a separate host decision. Select the intended device and a full display.
+Enable **Connect to a saved Mac share** on the viewer. Both actions require
+the personal passkey for enrollment. Only after an authenticated session
+starts does the host store a verifier scoped to the ordered installation
+identities and certificate pins. Storage requires device-local Keychain
+protection and Secure Enclave wrapping. No raw passkey output is saved.
+
+Bluefin can reopen the listener after login when the app becomes active.
+The approved viewer, installation, display identity, geometry, OS access
+and Connect link must still match. The negotiated service set bounds
+subsequent offers. A changed display or missing serial prevents restoration.
+Use **Stop and remove** in the app banner to revoke. Pausing Connect,
+forgetting the viewer or signing out also removes the saved share.
+Bringing Bluefin to the background stops the host. This does not install
+a login item or provide access at the login screen.
+
+After a clean disconnect with video, an active saved viewer can make up
+to three fresh attempts. Each uses a new wire grant and new media surfaces.
+A failed authentication, changed link or cancellation ends recovery.
+The saved-share path still needs signed physical qualification, including
+Keychain deletion and restoration across an actual reboot.
 
 ## Signed device qualification
 

@@ -33,6 +33,9 @@ impl Games {
         // A new display source, even one that connected before this tick,
         // never inherits an invitation or input from the previous session.
         if source_left || controller_left {
+            if let Some(source) = &self.room {
+                source.revoke_controller();
+            }
             self.controller = None;
             if paused {
                 self.pause = Some(0);
@@ -50,23 +53,13 @@ impl Games {
         }
         if let Some(Play::Display) = &self.play {
             if let Some(source) = &self.room {
-                source.send_keys(mask);
+                source.forward_keys(mask);
             }
             return;
         }
 
-        // Match the physical positions on the existing Connect hex keypad.
-        // Resolve opposite directions to neutral. Movement precedes the
-        // action so a combined direction and jump can share one packet.
-        for (negative, positive, a, b) in [(4, 6, "left", "right"), (2, 8, "up", "down")] {
-            match (mask & (1 << negative) != 0, mask & (1 << positive) != 0) {
-                (true, false) => self.arcade_input(a),
-                (false, true) => self.arcade_input(b),
-                _ => {}
-            }
-        }
-        if mask & (1 << 5) != 0 {
-            self.arcade_input("enter");
+        for key in arcade_keys(mask) {
+            self.arcade_input(key);
         }
     }
 
@@ -74,27 +67,35 @@ impl Games {
     // menus, starts titles, edits saves and launches external applications.
     pub(super) fn arcade_input(&mut self, key: &str) {
         match self.play.as_mut() {
-            Some(Play::Arcade(game)) => game.key(key, &mut self.cursor),
-            Some(Play::Run(run)) => match key {
-                "enter" | "space" => {
+            Some(Play::Arcade(game)) => game.key(key),
+            Some(Play::Run(run)) => {
+                if matches!(key, "enter" | "space") {
                     self.last = 0.;
-                    run.running = !run.running;
                 }
-                "left" | "a" => run.lane = run.lane.saturating_sub(1),
-                "right" | "d" => run.lane = (run.lane + 1).min(4),
-                _ => {
-                    if let Some(lane) = key
-                        .strip_prefix("lane-")
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .filter(|i| *i < 5)
-                    {
-                        run.lane = lane;
-                    }
-                }
-            },
+                run.key(key);
+            }
             _ => {}
         }
     }
+}
+
+// Both execution sites use the same five keypad positions. Resolve opposing
+// directions to neutral and apply movement before a simultaneous jump.
+pub(super) fn arcade_keys(mask: u16) -> impl Iterator<Item = &'static str> {
+    let axis =
+        |a: u8, b: u8, negative, positive| match (mask & (1u16 << a) != 0, mask & (1u16 << b) != 0)
+        {
+            (true, false) => Some(negative),
+            (false, true) => Some(positive),
+            _ => None,
+        };
+    [
+        axis(4, 6, "left", "right"),
+        axis(2, 8, "up", "down"),
+        (mask & (1 << 5) != 0).then_some("enter"),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 // Render a fixed diagram using the existing 64 × 32 keypad preview. This

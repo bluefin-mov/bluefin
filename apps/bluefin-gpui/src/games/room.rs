@@ -122,6 +122,9 @@ struct State {
     answer: u8,
     screen: Option<[u8; 256]>,
     keys: u16,
+    // Kept separate until serialization so withdrawing the controller
+    // cannot erase a simultaneous key pressed on the display itself.
+    forwarded: u16,
     changed: bool,
     disconnected: bool,
     failure_displayed: bool,
@@ -138,6 +141,7 @@ impl State {
         seat.sequence = 0;
         seat.vote = 0;
         self.keys = 0;
+        self.forwarded = 0;
         self.board_input = None;
         self.changed = true;
         if matches!(self.service, Service::Display | Service::Controller) {
@@ -283,7 +287,8 @@ impl State {
             return (bytes, 125);
         }
         if self.service == Service::Display {
-            let [a, b] = std::mem::take(&mut self.keys).to_be_bytes();
+            let [a, b] = (std::mem::take(&mut self.keys) | std::mem::take(&mut self.forwarded))
+                .to_be_bytes();
             (vec![3, a, b, self.paused as u8], 25)
         } else if let Some(pixels) = self.screen {
             let mut frame = vec![2];
@@ -528,6 +533,7 @@ impl Room {
         state.paused = value;
         if value {
             state.keys = 0;
+            state.forwarded = 0;
             state.board_input = None;
         }
     }
@@ -545,14 +551,27 @@ impl Room {
     pub fn press(&self, key: u8) {
         self.send_keys(1 << key);
     }
+    pub(super) fn revoke_controller(&self) {
+        self.inner.lock().unwrap().forwarded = 0;
+    }
+    pub(super) fn forward_keys(&self, mask: u16) {
+        self.display_input(mask, true);
+    }
     pub(super) fn send_keys(&self, mask: u16) {
+        self.display_input(mask, false);
+    }
+    fn display_input(&self, mask: u16, forwarded: bool) {
         let mut state = self.inner.lock().unwrap();
         if !state.paused
             && state.screen.is_some()
             && state.service == Service::Display
             && !state.disconnected
         {
-            state.keys |= mask;
+            if forwarded {
+                state.forwarded |= mask;
+            } else {
+                state.keys |= mask;
+            }
             state.wakes[0].notify_one();
         }
     }
@@ -657,6 +676,14 @@ impl Room {
             state.wakes[0].notify_one();
         }
     }
+}
+
+// Reuse the same physical pad sampling, dead zone and focus checks as
+// local Games. Guest input can only represent the D-pad and primary button.
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = gameGuestButtons)]
+pub fn game_guest_buttons() -> u32 {
+    super::controllers() & 31
 }
 
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -872,6 +899,37 @@ mod tests {
         );
         games.leave();
         assert!(games.room.is_none() && games.image.is_none());
+    }
+
+    #[test]
+    fn controller_withdrawal_clears_only_unsent_guest_keys() {
+        let mut games = Games::default();
+        games.play = Some(Play::Display);
+        let source = connected(Service::Display);
+        picture(&source, 1);
+        games.room = Some(source);
+        games.controller = Some(connected(Service::Controller));
+        games.tick(1.);
+        let pad = games.controller.as_ref().unwrap();
+        input(pad, 0xffff);
+        games.tick(2.);
+        games.room.as_ref().unwrap().press(5);
+        games
+            .controller
+            .as_ref()
+            .unwrap()
+            .inner
+            .lock()
+            .unwrap()
+            .disconnect(0);
+        games.tick(3.);
+        assert!(games.controller.is_none());
+        let source = games.room.as_ref().unwrap();
+        assert_eq!(source.inner.lock().unwrap().status(0).0, [3, 0, 32, 0]);
+        source.forward_keys(0xffff);
+        source.pause(true);
+        source.pause(false);
+        assert_eq!(source.inner.lock().unwrap().status(0).0, [3, 0, 0, 0]);
     }
 
     #[test]

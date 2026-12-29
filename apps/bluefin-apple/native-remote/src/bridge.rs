@@ -13,6 +13,64 @@ pub extern "C" fn bf_native_call() -> *mut Arc<Call> {
     Box::into_raw(Box::default())
 }
 
+/// Zero means the prior attempt cannot be resumed automatically.
+#[unsafe(no_mangle)]
+pub extern "C" fn bf_native_retry_ms(
+    attempts: u8,
+    picture: bool,
+    same: bool,
+    clean: bool,
+    cancelled: bool,
+) -> u32 {
+    mesh_connect::native::rooms::native_avc::retry_delay_ms(
+        attempts, picture, same, clean, cancelled,
+    )
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// The two 32-byte inputs and route must remain readable. The separate
+/// 32-byte output must be writable and exclusive for the entire call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bf_native_saved_key(
+    seed: *const [u8; 32],
+    key: *const [u8; 32],
+    route: *const u8,
+    len: usize,
+    hosting: bool,
+    result: *mut [u8; 32],
+) -> bool {
+    if result.is_null() {
+        return false;
+    }
+    unsafe {
+        result.write([0; 32]);
+    }
+    if seed.is_null() || key.is_null() || route.is_null() || !(1..=8192).contains(&len) {
+        return false;
+    }
+    catch_unwind(|| {
+        let (seed, key, bytes) = unsafe { (&*seed, &*key, slice::from_raw_parts(route, len)) };
+        let Ok(route) = serde_json::from_slice::<PeerRoute>(bytes) else {
+            return false;
+        };
+        if route.validate().is_err() {
+            return false;
+        }
+        let Ok(scoped) = DeviceIdentity::from_seed(*seed)
+            .and_then(|device| Owner::new(device, Zeroizing::new(*key)))
+            .and_then(|owner| owner.saved_share_key(route.peer, hosting))
+        else {
+            return false;
+        };
+        unsafe {
+            result.write(*scoped);
+        }
+        true
+    })
+    .unwrap_or(false)
+}
+
 /// # Safety
 /// The call must be live until this function returns.
 #[unsafe(no_mangle)]
@@ -353,6 +411,12 @@ mod tests {
         q.last_rtt_us = 20_000;
         assert!(!q.available(1));
         q.fps = 60;
+        assert!(q.available(1));
+        assert!(!q.available(2));
+        q.last_rtt_us = 33_334;
+        assert!(!q.available(1));
+        q.fps = 30;
+        q.last_rtt_us = 5_000;
         assert!(!q.available(1));
     }
 

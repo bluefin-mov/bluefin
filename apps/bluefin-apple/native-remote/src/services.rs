@@ -3,10 +3,8 @@ use super::{
     Call, Permissions,
     protocol::{self, Action, Held},
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use mesh_connect::native::rooms::native_avc::{Pending, pending_packet};
+use std::{collections::VecDeque, time::Instant};
 
 pub struct Services<F: FnMut(i64, &[u8]) -> bool> {
     pub(super) allowed: Permissions,
@@ -86,11 +84,11 @@ impl Realtime {
     // of applying stale keyboard/button edges or silently losing releases.
     pub fn pop(&mut self) -> Option<Option<Vec<u8>>> {
         while let Some((at, bytes)) = self.pending.pop_front() {
-            if bytes[0] == 4 {
-                return Some((at.elapsed() < Duration::from_millis(100)).then_some(bytes));
-            }
-            if at.elapsed() < Duration::from_millis(40) {
-                return Some(Some(bytes));
+            let age = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+            match pending_packet(self.allowed, bytes[0], age) {
+                Pending::Send => return Some(Some(bytes)),
+                Pending::DiscardAudio => continue,
+                Pending::Stop => return Some(None),
             }
         }
         None
@@ -197,6 +195,7 @@ impl Call {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     #[test]
     fn cancellation_releases_only_the_calls_held_inputs() {
         for press in [[2, 4, 1], [3, 2, 1]] {
@@ -242,6 +241,25 @@ mod tests {
         q.pending[0].0 -= Duration::from_secs(1);
         assert_eq!(q.pop(), Some(None));
     }
+    #[test]
+    fn queued_packets_cannot_outlive_their_grant() {
+        let mut q = Realtime {
+            allowed: Permissions::new(3).unwrap(),
+            decoded: true,
+            ..Default::default()
+        };
+        assert!(q.enqueue_audio(1, &[0; 1920]));
+        q.pending[0].0 -= Duration::from_secs(1);
+        assert_eq!(q.pop(), None);
+        assert!(q.enqueue_action(&[2, 4, 0]));
+        q.allowed = Permissions::default();
+        assert_eq!(q.pop(), Some(None));
+        q.allowed = Permissions::new(2).unwrap();
+        assert!(q.enqueue_audio(2, &[0; 1920]));
+        q.allowed = Permissions::default();
+        assert_eq!(q.pop(), Some(None));
+    }
+
     #[test]
     fn no_audio_without_grant_and_bounded_pcm() {
         let mut q = Realtime::default();

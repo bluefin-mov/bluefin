@@ -237,6 +237,8 @@ struct BluefinStorageBackup: Codable, Sendable {
     #if BLUEFIN_NATIVE_REMOTE && os(iOS)
     private var remote: (peer: BluefinDevicePeer, video: NativeRemoteVideo?, stop: @MainActor () -> Void)?
 
+    var hasRemoteCall: Bool { remote != nil }
+
     // No provisional peers, locator claims, library invitations or device-code credentials.
     func remoteLink(for peer: BluefinDevicePeer) -> NativeRemoteLink? {
         let encoder = JSONEncoder()
@@ -347,6 +349,9 @@ struct BluefinStorageBackup: Codable, Sendable {
 
     func setMeshPaused(_ paused: Bool) throws {
         guard var current = profile else { throw claimFailure("unavailable") }
+        #if BLUEFIN_NATIVE_REMOTE && targetEnvironment(macCatalyst)
+        if paused { SavedMacShare.shared.revoke() }
+        #endif
         current.meshPaused = paused
         try writeProfile(current)
     }
@@ -729,6 +734,9 @@ struct BluefinStorageBackup: Codable, Sendable {
         if case .confirming(let confirming)? = profile?.pendingClaim?.phase, confirming == peer {
             throw BluefinError.message("This device is finishing a link. Wait for it to finish before removing it.")
         }
+        #if BLUEFIN_NATIVE_REMOTE && targetEnvironment(macCatalyst)
+        try SavedMacShare.shared.forget(peer)
+        #endif
         try BluefinLibraryLinks.shared.removePeer(peer)
         busy = true
         #if BLUEFIN_NATIVE_REMOTE && os(iOS)

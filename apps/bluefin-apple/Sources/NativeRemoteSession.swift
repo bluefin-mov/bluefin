@@ -62,6 +62,15 @@ enum NativeRemotePasskey {
             info: Data("Bluefin Remote session proof v1".utf8), outputByteCount: 32)
     }
 
+    static func saved(_ proof: SymmetricKey, link: NativeRemoteLink, hosting: Bool) throws -> SymmetricKey {
+        var root = proof.withUnsafeBytes { Data($0) }
+        defer { root.resetBytes(in: 0..<root.count) }
+        guard var data = NativeRemoteVideo.savedKey(seed: link.seed, root: root, route: link.route, hosting: hosting)
+        else { throw CocoaError(.userCancelled) }
+        defer { data.resetBytes(in: 0..<data.count) }
+        return SymmetricKey(data: data)
+    }
+
     @MainActor static func unlock(_ controller: AuthorizationController) async throws -> SymmetricKey {
         guard Bundle.main.object(forInfoDictionaryKey: "BluefinPasskeyRelyingPartyID") as? String == rp else {
             throw CocoaError(.featureUnsupported)
@@ -98,6 +107,50 @@ extension NativeRemoteVideo {
 #if os(macOS) || targetEnvironment(macCatalyst)
 @preconcurrency import ScreenCaptureKit
 
+// The saved display identity excludes transient coordinates as a sole identifier.
+// A display with no serial can be used for an attended share only.
+struct RemoteDisplayPin: Codable, Equatable, Sendable {
+    let vendor, model, serial: UInt32
+    let frame: CGRect
+
+    var valid: Bool {
+        vendor != 0 && model != 0 && serial != 0 && serial != UInt32.max &&
+            frame.width > 0 && frame.height > 0 && [frame.minX, frame.minY, frame.maxX, frame.maxY].allSatisfy(\.isFinite)
+    }
+
+    @MainActor static func pin(_ display: SCDisplay) -> Self? {
+        let id = display.displayID
+        let value = Self(vendor: CGDisplayVendorNumber(id), model: CGDisplayModelNumber(id),
+                         serial: CGDisplaySerialNumber(id), frame: display.frame)
+        guard value.valid, CGDisplayIsInMirrorSet(id) == 0, CGDisplayBounds(id) == display.frame else { return nil }
+        return value
+    }
+
+    @MainActor static func pin(_ filter: SCContentFilter) -> Self? {
+        guard #available(macOS 15.2, macCatalyst 18.2, *),
+              filter.style == .display, filter.includeMenuBar,
+              filter.includedApplications.isEmpty, filter.includedWindows.isEmpty,
+              filter.includedDisplays.count == 1, let screen = filter.includedDisplays.first,
+              screen.frame.size == filter.contentRect.size else { return nil }
+        return pin(screen)
+    }
+
+    @MainActor func selection() async throws -> SCContentFilter {
+        guard valid, CGPreflightScreenCaptureAccess() else {throw CocoaError(.featureUnsupported)}
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let candidates = content.displays.filter {
+            CGDisplayVendorNumber($0.displayID) == vendor && CGDisplayModelNumber($0.displayID) == model &&
+            CGDisplaySerialNumber($0.displayID) == serial
+        }
+        guard candidates.count == 1, let screen = candidates.first, Self.pin(screen) == self else {
+            throw CocoaError(.featureUnsupported)
+        }
+        let filter = SCContentFilter(display: screen, excludingWindows: [])
+        guard Self.pin(filter) == self else {throw CocoaError(.featureUnsupported)}
+        return filter
+    }
+}
+
 // A native Mac scene owns this session and calls stop on loss of its
 // selected Connect peer, logout or closing the scene. No screen is captured
 // while waiting for the matching viewer to prove possession of the key.
@@ -114,6 +167,7 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
     private var connected = false
     private var generation = UUID()
     private var streaming = false
+    private var savedRights: NativeRemoteRights?
     private var selected: SCContentFilter?
 
     func stop() {
@@ -132,28 +186,52 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
         }
     }
 
-    func share(controller: AuthorizationController, rights: NativeRemoteRights, stayAvailable: Bool,
+    func share(controller: AuthorizationController?, rights: NativeRemoteRights, stayAvailable: Bool,
+               restored: (RemoteDisplayPin, SymmetricKey)? = nil,
+               save: (@MainActor (RemoteDisplayPin, SymmetricKey, NativeRemoteRights) throws -> Void)? = nil,
                current: @escaping @MainActor () -> NativeRemoteLink?,
                update: @escaping @MainActor @Sendable (String) -> Void) async throws {
         guard !used, !retired, let link = current() else { throw CocoaError(.userCancelled) }
         used = true
         defer { stop(); video = nil; selected = nil; source = nil }
-        let key = try await NativeRemotePasskey.unlock(controller)
+        let key: SymmetricKey
+        if let restored {
+            guard controller == nil, save == nil else {throw CocoaError(.userCancelled)}
+            key = restored.1
+        } else {
+            guard let controller else {throw CocoaError(.userCancelled)}
+            let root = try await NativeRemotePasskey.unlock(controller)
+            key = try save == nil ? root : NativeRemotePasskey.saved(root, link: link, hosting: true)
+        }
         try Task.checkCancellation()
         guard current() == link, !retired else { throw CancellationError() }
         try await withTaskCancellationHandler {
-            let picker = SCContentSharingPicker.shared
-            guard !picker.isActive else { throw CocoaError(.featureUnsupported) }
-            pickerOwned = true
-            picker.add(self)
-            picker.isActive = true
-            update("Choose a screen or window to share.")
-            selected = try await withCheckedThrowingContinuation { pending in
-                choice = pending
-                picker.present()
+            if let restored {
+                selected = try await restored.0.selection()
+            } else {
+                let picker = SCContentSharingPicker.shared
+                guard !picker.isActive else { throw CocoaError(.featureUnsupported) }
+                pickerOwned = true
+                picker.add(self)
+                picker.isActive = true
+                update("Choose a screen or window to share.")
+                selected = try await withCheckedThrowingContinuation { pending in
+                    choice = pending
+                    picker.present()
+                }
             }
             try Task.checkCancellation()
             guard current() == link, !retired, let selection = selected else { throw CancellationError() }
+            let pin = RemoteDisplayPin.pin(selection)
+            if save != nil || restored != nil {
+                guard let pin, CGPreflightScreenCaptureAccess(), restored == nil || pin == restored?.0 else {
+                    update("Saved sharing requires screen recording permission and a full, unmirrored display with a hardware serial number.")
+                    throw CocoaError(.featureUnsupported)
+                }
+                // Use exactly the same complete-display filter for enrolment and restoration.
+                self.selected = try await pin.selection()
+                guard current() == link, !retired else { throw CancellationError() }
+            }
             let size = selection.contentRect.size
             let scale = CGFloat(selection.pointPixelScale)
             let x = size.width * scale, y = size.height * scale
@@ -164,18 +242,22 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
             let width = Int(x * factor / 2) * 2, height = Int(y * factor / 2) * 2
             guard width > 0, height > 0 else { throw CocoaError(.featureUnsupported) }
             let fps: UInt32 = width * height > 1920 * 1080 ? 60 : 120
-            // Keep the selected source and owner proof only in this active,
-            // revocable sharing task. No proof is written to disk. Every new
-            // connection authenticates the selected peer and signs a new grant.
+            // Only a device-scoped verifier is eligible for protected storage.
+            // Recheck the live pin before every new capture and signed grant.
             repeat {
                 try Task.checkCancellation()
                 guard !retired, current() == link else { throw CancellationError() }
+                if save != nil || restored != nil {
+                    guard CGPreflightScreenCaptureAccess(), let approved = self.selected,
+                          RemoteDisplayPin.pin(approved) == pin else {throw CancellationError()}
+                }
                 let token = UUID()
                 generation = token
                 connected = false
                 streaming = false
                 update("Starting Bluefin Connect…")
-                if rights.contains(.control) {
+                let offered = savedRights ?? rights
+                if offered.contains(.control) {
                     guard #available(macCatalyst 18.2, macOS 15.2, *),
                           let device = NativeRemoteHostInput(selection: selection) else {
                         update("Control requires a full, unmirrored display. Allow Bluefin in System Settings → Privacy & Security → Accessibility.")
@@ -183,7 +265,7 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
                     }
                     input = device
                 }
-                let call = NativeRemoteVideo(offered: rights, receive: { [input] _, bytes in
+                let call = NativeRemoteVideo(offered: offered, receive: { [input] _, bytes in
                     input?.receive(bytes) ?? false
                 }, bound: { [weak self] _ in
                     Task { @MainActor in
@@ -197,11 +279,24 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
                               let source = self.source else { self.stop(); return }
                         self.connected = true
                         do {
+                            if save != nil || restored != nil {
+                                guard let pin, RemoteDisplayPin.pin(filter) == pin, CGPreflightScreenCaptureAccess()
+                                else {self.stop(); return}
+                            }
                             try await source.start(selection: filter, width: width, height: height)
-                            if self.retired || self.generation != token { await source.stop() }
+                            if self.retired || self.generation != token || current() != link {
+                                await source.stop()
+                            }
                             else {
+                                guard let granted = self.video?.permissions, granted.isSubset(of: offered) else {
+                                    self.stop()
+                                    return
+                                }
+                                if let save, let pin, self.savedRights == nil {
+                                    try save(pin, key, granted)
+                                    self.savedRights = granted
+                                }
                                 self.streaming = true
-                                let granted = self.video?.permissions ?? []
                                 let mode = granted.contains(.control) ? "Control enabled" : "View only"
                                 update("Sharing · " + mode + (granted.contains(.sound) ? " · Sound on" : ""))
                             }
@@ -222,9 +317,10 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
                 let active = streaming
                 await capture.stop()
                 guard completed else { throw CancellationError() }
-                guard stayAvailable, active, !retired, current() == link else { return }
+                let delay = bf_native_retry_ms(0, active, current() == link, completed, retired || Task.isCancelled)
+                guard stayAvailable, delay > 0 else { return }
                 update("Disconnected · Ready for this device to reconnect")
-                try await Task.sleep(for: .milliseconds(200))
+                try await Task.sleep(for: .milliseconds(Int(delay)))
             } while !retired
         } onCancel: { Task { @MainActor in self.stop() } }
     }
@@ -330,9 +426,10 @@ private struct NativeControlSurface: UIViewRepresentable {
 
 @MainActor
 private final class NativeRemotePlayer: ObservableObject {
-    let surface = NativeRemoteSurface()
+    @Published private(set) var surface = NativeRemoteSurface()
+    private var generation = UUID()
     private(set) var call: NativeRemoteVideo?
-    private let audio = NativeRemoteAudio()
+    private var audio = NativeRemoteAudio()
     private(set) var size = CGSize.zero
     enum State: Equatable {
         case authenticating, connecting, buffering, viewing, ended(String)
@@ -357,54 +454,284 @@ private final class NativeRemotePlayer: ObservableObject {
         audio.stop()
     }
 
-    func play(peer: BluefinDevicePeer, links: BluefinDeviceLinks, controller: AuthorizationController, sound: Bool) async {
+    func play(peer: BluefinDevicePeer, links: BluefinDeviceLinks, controller: AuthorizationController, sound: Bool, saved: Bool) async {
         guard !retired, let original = links.remoteLink(for: peer) else {
             state = .ended("This device is unavailable in Connect.")
             return
         }
         do {
-            let key = try await NativeRemotePasskey.unlock(controller)
-            guard !retired, !Task.isCancelled, original == links.remoteLink(for: peer) else {
-                state = .ended("This device has disconnected.")
-                return
-            }
-            var requested: NativeRemoteRights = [.control]
-            if sound {
-                do {try audio.start(); requested.insert(.sound)}
-                catch {state = .ended("Sound output is unavailable. Try connecting with sound off.");return}
-            }
-            let video = NativeRemoteVideo(offered: requested, receive: { [audio] pts, pcm in
-                audio.play(pts, pcm)
-            }, ready: { [weak self] _, _ in
-                Task { @MainActor in
-                    if let self, !self.retired, self.state == .connecting { self.state = .buffering }
+            let root = try await NativeRemotePasskey.unlock(controller)
+            let key = try saved ? NativeRemotePasskey.saved(root, link: original, hosting: false) : root
+            var retries: UInt8 = 0
+            while !retired && !Task.isCancelled {
+                guard original == links.remoteLink(for: peer), !links.hasRemoteCall else {
+                    state = .ended("This device has disconnected or is already in use.")
+                    return
                 }
-            }, present: { [surface, audio, weak self] pixel, pts in
-                audio.video(pts)
-                let size = CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
-                return surface.submit(pixel, pts) {
-                    Task { @MainActor [weak self] in
-                        if let self, !self.retired { self.size = size; self.state = .viewing }
+                let token = UUID()
+                generation = token
+                var requested: NativeRemoteRights = [.control]
+                if sound {
+                    do {try audio.start(); requested.insert(.sound)}
+                    catch {state = .ended("Sound output is unavailable. Try connecting with sound off.");return}
+                }
+                let video = NativeRemoteVideo(offered: requested, receive: { [audio] pts, pcm in
+                    audio.play(pts, pcm)
+                }, ready: { [weak self] _, _ in
+                    Task { @MainActor in
+                        if let self, self.generation == token, !self.retired, self.state == .connecting { self.state = .buffering }
                     }
+                }, present: { [surface, audio, weak self] pixel, pts in
+                    audio.video(pts)
+                    let size = CGSize(width: CVPixelBufferGetWidth(pixel), height: CVPixelBufferGetHeight(pixel))
+                    return surface.submit(pixel, pts) {
+                        Task { @MainActor [weak self] in
+                            if let self, self.generation == token, !self.retired { self.size = size; self.state = .viewing }
+                        }
+                    }
+                })
+                call = video
+                links.bindRemote(peer, video: video, surfaceStop: { [weak self] in
+                    if let self, self.generation == token {self.stop()}
+                })
+                state = .connecting
+                let completed = await video.connect(original, key: key, fps: 0)
+                // Invalidate pending decode callbacks before releasing this call.
+                let viewed = state == .viewing
+                generation = UUID()
+                links.releaseRemote(video)
+                audio.stop()
+                surface.retire()
+                call = nil
+                let wait = bf_native_retry_ms(retries, viewed, original == links.remoteLink(for: peer),
+                                              completed, retired || Task.isCancelled)
+                guard saved, wait > 0 else {
+                    state = .ended(completed ? "Sharing ended." : "Couldn’t connect. Check that your Mac is sharing with this device.")
+                    return
                 }
-            })
-            call = video
-            links.bindRemote(peer, video: video, surfaceStop: { [weak self] in self?.stop() })
-            defer { links.releaseRemote(video); stop(); call = nil }
-            state = .connecting
-            let completed = await video.connect(original, key: key, fps: 0)
-            state = .ended(completed ? "Sharing ended." : "Couldn’t connect. Check that your Mac is sharing with this device.")
+                retries += 1
+                state = .connecting
+                do { try await Task.sleep(for: .milliseconds(Int(wait))) } catch {return}
+                guard !retired, !Task.isCancelled else { return }
+                surface = NativeRemoteSurface()
+                audio = NativeRemoteAudio()
+                size = .zero
+            }
         } catch {
             state = .ended("Passkey verification didn’t finish. Use the same personal Bluefin passkey on both devices.")
         }
     }
 }
 
+#if targetEnvironment(macCatalyst)
+import Security
+
+/// One owner-approved display and viewer. This item is never synchronized or
+/// read by the library, discovery, browser or backup paths.
+@MainActor final class SavedMacShare: ObservableObject {
+    static let shared = SavedMacShare()
+    private struct Record: Codable {
+        let viewer: BluefinDevicePeer
+        let installation: Data
+        let display: RemoteDisplayPin
+        let rights: UInt8
+        let verifier: Data
+    }
+    private let item: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "mov.bluefin.remote.saved-host.v1",
+        kSecAttrAccount as String: "approved-viewer",
+        kSecAttrSynchronizable as String: false,
+        kSecUseDataProtectionKeychain as String: true
+    ]
+    private var current: NativeRemoteShare?
+    private var viewer: BluefinDevicePeer?
+    private var enrolled = false
+    private var suspended = false
+    private let disarmed = "BluefinSavedRemoteRemovalPending"
+
+    func suspend() {
+        guard let host = current else {return}
+        host.stop()
+        BluefinDeviceLinks.shared.releaseShare(host)
+        current = nil
+        viewer = nil
+        enrolled = false
+        status = nil
+    }
+
+    func dismiss() {
+        guard !occupied else {return}
+        status = nil
+    }
+
+    @Published private(set) var status: String?
+    var occupied: Bool { current != nil || enrolled }
+    private func persist(_ record: Record) throws {
+        var clear = try JSONEncoder().encode(record)
+        defer { clear.resetBytes(in: 0..<clear.count) }
+        let blob = try BluefinCredentialProtection.protect(clear, query: item)
+        guard BluefinCredentialProtection.sealed(blob) else {throw CocoaError(.featureUnsupported)}
+        var add = item
+        add[kSecValueData as String] = blob
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        guard SecItemAdd(add as CFDictionary, nil) == errSecSuccess else {throw CocoaError(.fileWriteNoPermission)}
+        enrolled = true
+    }
+
+    private func read() throws -> Record? {
+        var request = item
+        request[kSecReturnData as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        var value: CFTypeRef?
+        let result = SecItemCopyMatching(request as CFDictionary, &value)
+        if result == errSecItemNotFound { return nil }
+        guard result == errSecSuccess, let data = value as? Data,
+              BluefinCredentialProtection.sealed(data) else { throw CocoaError(.fileReadNoPermission) }
+        var clear = try BluefinCredentialProtection.open(data, query: item, limit: 4096)
+        defer { clear.resetBytes(in: 0..<clear.count) }
+        let record = try JSONDecoder().decode(Record.self, from: clear)
+        guard record.verifier.count == 32, record.installation.count == 32,
+              record.display.valid, record.rights <= 3 else {throw CocoaError(.coderReadCorrupt)}
+        return record
+    }
+
+    // Revoke the local listener before touching storage. Keep a visible
+    // retry action if a locked or inaccessible Keychain prevents deletion.
+    @discardableResult func revoke() -> Bool {
+        UserDefaults.standard.set(true, forKey: disarmed)
+        suspended = true
+        current?.stop()
+        current = nil
+        viewer = nil
+        let result = SecItemDelete(item as CFDictionary)
+        guard result == errSecSuccess || result == errSecItemNotFound else {
+            enrolled = true
+            status = "Stopped here. Unlock the Mac and retry removal before reopening Bluefin."
+            return false
+        }
+        UserDefaults.standard.removeObject(forKey: disarmed)
+        enrolled = false
+        status = nil
+        return true
+    }
+
+    func forget(_ peer: BluefinDevicePeer) throws {
+        if try viewer == peer || read()?.viewer == peer {
+            guard revoke() else {throw CocoaError(.fileWriteNoPermission)}
+        }
+    }
+
+    func restore(_ links: BluefinDeviceLinks) {
+        guard Bundle.main.object(forInfoDictionaryKey: "BluefinPasskeyRelyingPartyID") as? String == "bluefin.mov" else {return}
+        if UserDefaults.standard.bool(forKey: disarmed) {revoke(); return}
+        guard !suspended, !occupied, !links.meshPaused, !links.hasRemoteCall else { return }
+        do {
+            guard let saved = try read() else {return}
+            enrolled = true
+            viewer = saved.viewer
+            guard let link = links.remoteLink(for: saved.viewer),
+                  Data(SHA256.hash(data: link.seed)) == saved.installation else {
+                status = "Saved sharing is paused. The approved Connect device is unavailable."
+                return
+            }
+            start(peer: saved.viewer, links: links, rights: .init(rawValue: saved.rights),
+                  controller: nil, restored: (saved.display, SymmetricKey(data: saved.verifier)))
+        } catch {
+            status = "Saved sharing is locked or unreadable. No desktop is being shared."
+        }
+    }
+
+    func enroll(peer: BluefinDevicePeer, links: BluefinDeviceLinks,
+                rights: NativeRemoteRights, controller: AuthorizationController) {
+        guard !occupied, !links.hasRemoteCall, !UserDefaults.standard.bool(forKey: disarmed) else {return}
+        do {
+            guard try read() == nil else {
+                enrolled = true
+                status = "Remove the saved share before granting a new one."
+                return
+            }
+        } catch {
+            status = "Unlock the Mac to manage saved sharing."
+            return
+        }
+        suspended = false
+        start(peer: peer, links: links, rights: rights, controller: controller, restored: nil)
+    }
+
+    private func start(peer: BluefinDevicePeer, links: BluefinDeviceLinks, rights: NativeRemoteRights,
+                       controller: AuthorizationController?, restored: (RemoteDisplayPin, SymmetricKey)?) {
+        guard let link = links.remoteLink(for: peer) else {return}
+        let host = NativeRemoteShare()
+        current = host
+        viewer = peer
+        links.bindShare(peer, host: host)
+        status = restored == nil ? "Verifying your passkey…" : "Checking the saved display…"
+        Task { @MainActor in
+            defer {
+                links.releaseShare(host)
+                if current === host {
+                    current = nil
+                    if enrolled {
+                        status = "Saved sharing stopped. Remove the saved share or retry after checking permissions."
+                    } else if status?.hasPrefix("Saved sharing requires") != true {
+                        status = "Sharing ended without saving access."
+                    }
+                }
+            }
+            do {
+                let save: @MainActor (RemoteDisplayPin, SymmetricKey, NativeRemoteRights) throws -> Void = {
+                    pin, key, agreed in
+                    guard self.current === host, !self.suspended,
+                          links.remoteLink(for: peer) == link else {throw CancellationError()}
+                    if !self.enrolled {
+                        try self.persist(Record(viewer: peer, installation: Data(SHA256.hash(data: link.seed)),
+                                                display: pin, rights: agreed.rawValue,
+                                                verifier: key.withUnsafeBytes { Data($0) }))
+                    }
+                }
+                try await host.share(controller: controller, rights: rights, stayAvailable: true,
+                    restored: restored, save: restored == nil ? save : nil,
+                    current: { links.remoteLink(for: peer) }) { message in
+                        if self.current === host {self.status = message}
+                    }
+            } catch { host.stop() }
+        }
+    }
+
+    func retry() {
+        guard current == nil && enrolled && !suspended else {return}
+        enrolled = false
+        restore(.shared)
+    }
+    var canRetry: Bool { current == nil && enrolled && !suspended }
+}
+
+struct SavedShareStatus: View {
+    @ObservedObject private var share = SavedMacShare.shared
+    var body: some View {
+        if let status = share.status {
+            HStack {
+                Label(status, systemImage: "display.2").font(.callout)
+                if share.canRetry { Button("Retry") {share.retry()} }
+                if share.occupied {
+                    Button("Stop and remove", role: .destructive) {share.revoke()}
+                } else {
+                    Button("Dismiss") {share.dismiss()}
+                }
+            }.padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+}
+#endif
+
+
 @MainActor
 struct NativeRemoteDevices: View {
     @ObservedObject private var links = BluefinDeviceLinks.shared
     @State private var selection: BluefinDevicePeer?
     @State private var listen = false
+    @State private var savedViewer = false
     #if targetEnvironment(macCatalyst)
     @Environment(\.authorizationController) private var controller
     @Environment(\.scenePhase) private var phase
@@ -413,6 +740,8 @@ struct NativeRemoteDevices: View {
     @State private var allowInput = false
     @State private var shareSound = false
     @State private var stayAvailable = false
+    @State private var saveAfterLogin = false
+    @ObservedObject private var savedShare = SavedMacShare.shared
 
     private func share(_ peer: BluefinDevicePeer) {
         guard host == nil else {return}
@@ -423,6 +752,12 @@ struct NativeRemoteDevices: View {
         stayAvailable = false
         allowInput = false
         shareSound = false
+        if saveAfterLogin {
+            saveAfterLogin = false
+            notice = ""
+            savedShare.enroll(peer: peer, links: links, rights: rights, controller: controller)
+            return
+        }
         let session = NativeRemoteShare()
         host = session
         links.bindShare(peer, host: session)
@@ -453,8 +788,9 @@ struct NativeRemoteDevices: View {
                 Text("View a shared screen using your personal passkey. Library access alone can’t start a session.")
                     .font(.subheadline).foregroundStyle(.secondary)
                 Toggle("Play shared sound", isOn: $listen)
+                Toggle("Connect to a saved Mac share", isOn: $savedViewer)
                 #if targetEnvironment(macCatalyst)
-                if host == nil {
+                if host == nil && !savedShare.occupied {
                     GroupBox("When sharing this Mac") {
                         VStack(alignment: .leading, spacing: 8) {
                             Toggle("Share system sound", isOn: $shareSound)
@@ -462,8 +798,14 @@ struct NativeRemoteDevices: View {
                                 Text("Other apps may be audible even when you share just one window. Your microphone stays off.")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
-                            Toggle("Allow this device to reconnect", isOn: $stayAvailable)
-                            if stayAvailable {
+                            Toggle("Restore sharing when Bluefin opens", isOn: $saveAfterLogin)
+                            if saveAfterLogin {
+                                Text("After you sign in to this Mac and open Bluefin, this entire display can be shared again with the same device. Choose a full display and turn on ‘Connect to a saved Mac share’ on the viewer. Use Stop and remove to revoke access.")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            } else {
+                                Toggle("Allow this device to reconnect", isOn: $stayAvailable)
+                            }
+                            if stayAvailable && !saveAfterLogin {
                                 Text("Keep this share open between connections. Stop sharing or leave Remote to end access.")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
@@ -483,7 +825,7 @@ struct NativeRemoteDevices: View {
                             #endif
                         })
                         #if targetEnvironment(macCatalyst)
-                        .disabled(host != nil)
+                        .disabled(host != nil || savedShare.occupied)
                         #endif
                 }
             }
@@ -492,7 +834,7 @@ struct NativeRemoteDevices: View {
             if let host { Button("Stop sharing", role: .destructive) {host.stop()} }
             #endif
         }
-        .fullScreenCover(item: $selection) { NativeRemoteViewer(peer: $0, links: links, sound: listen) }
+        .fullScreenCover(item: $selection) { NativeRemoteViewer(peer: $0, links: links, sound: listen, saved: savedViewer) }
         #if targetEnvironment(macCatalyst)
         .onDisappear {host?.stop()}
         .onChange(of: phase) { _, value in if value == .background {host?.stop()} }
@@ -554,9 +896,10 @@ private struct NativeRemoteViewer: View {
     let peer: BluefinDevicePeer
     let links: BluefinDeviceLinks
     let sound: Bool
+    let saved: Bool
     @State private var attempt = UUID()
     var body: some View {
-        NativeRemoteAttempt(peer: peer, links: links, sound: sound) { attempt = UUID() }
+        NativeRemoteAttempt(peer: peer, links: links, sound: sound, saved: saved) { attempt = UUID() }
             .id(attempt)
     }
 }
@@ -566,6 +909,7 @@ private struct NativeRemoteAttempt: View {
     let peer: BluefinDevicePeer
     let links: BluefinDeviceLinks
     let sound: Bool
+    let saved: Bool
     let reconnect: () -> Void
     @State private var control = false
     @Environment(\.authorizationController) private var controller
@@ -574,7 +918,7 @@ private struct NativeRemoteAttempt: View {
     @StateObject private var player = NativeRemotePlayer()
     var body: some View {
         ZStack {
-            NativeRemoteCanvas(surface: player.surface).ignoresSafeArea()
+            NativeRemoteCanvas(surface: player.surface).id(ObjectIdentifier(player.surface)).ignoresSafeArea()
             if control, player.state == .viewing, let video = player.call, video.permissions.contains(.control) {
                 NativeControlSurface(video: video, size: player.size).ignoresSafeArea()
             }
@@ -605,7 +949,10 @@ private struct NativeRemoteAttempt: View {
                 Button("Disconnect", role: .destructive) { player.stop(); dismiss() }
             }.padding().background(.ultraThinMaterial, in: Capsule()).padding()
         }
-        .task { await player.play(peer: peer, links: links, controller: controller, sound: sound) }
+        .task { await player.play(peer: peer, links: links, controller: controller, sound: sound, saved: saved) }
+        .onChange(of: player.state) { _, state in
+            if state != .viewing { control = false }
+        }
         .onChange(of: phase) { _, phase in
             if phase == .background { player.stop(); dismiss() }
         }

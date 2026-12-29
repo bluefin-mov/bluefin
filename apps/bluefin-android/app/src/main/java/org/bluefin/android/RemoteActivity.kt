@@ -2,6 +2,7 @@ package org.bluefin.android
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
@@ -111,6 +112,18 @@ class RemoteActivity : ComponentActivity() {
         form.addView(personal)
         form.addView(status)
         form.addView(label("Your browser handles sign-in. Use your own browser profile and sign out there when finished."))
+        if (Build.VERSION.SDK_INT >= 28 &&
+            getString(R.string.bluefin_passkey_relying_party_id) == NativeRemotePasskey.RP) {
+            form.addView(action("View a linked screen in Bluefin") {
+                session.openPersonal({
+                    startActivity(Intent(this, NativeRemoteActivity::class.java))
+                    true
+                }) {
+                    status.text = "The native viewer is unavailable."
+                    status.visibility = View.VISIBLE
+                }
+            })
+        }
         val gateway = action("Use Moonlight Web gateway") { gatewayForm() }
         if (Build.VERSION.SDK_INT >= 28) {
             form.addView(gateway)

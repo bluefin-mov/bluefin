@@ -353,10 +353,13 @@ name = "bluefin-android-jni"
 version = "0.1.0"
 dependencies = [
  "bluefin-apple-core",
+ "bluefin-native-remote",
  "jni 0.21.1",
  "jni 0.22.4",
+ "mesh-connect",
  "rustls-platform-verifier",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -431,6 +434,22 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "bluefin-native-remote"
+version = "0.1.0"
+dependencies = [
+ "bluefin-remote-mac-capture",
+ "mesh-connect",
+ "ring",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "bluefin-remote-mac-capture"
+version = "0.1.0"
 
 [[package]]
 name = "bluefin-sync-play"

@@ -119,6 +119,51 @@ class DeviceLinkCoordinatorTest {
             requestId = { ("%032x").format(counter++) }, automaticObservation = false)
     }
 
+    @Test fun remoteRequiresCurrentSavedPinAndUsableApprovedRoute() = runBlocking {
+        val store = Store()
+        val links = coordinator(store, Port())
+        val route = DevicePeerRoute(peer, directAddresses = listOf("192.0.2.1:443"))
+        val saved = DeviceLinkProfile(seed).remember(peer, route)
+        fun replace(profile: DeviceLinkProfile) {
+            store.compareAndSet(store.value.revision, profile.json().toString(), null)
+        }
+        replace(saved)
+        val selected = links.remoteTargets().single()
+        replace(saved.copy(meshEnabled = false))
+        assertTrue(links.remoteTargets().isEmpty())
+        replace(saved)
+        var started = false
+        assertTrue(runCatching {
+            links.withRemoteLink(selected, {}) { started = true; true }
+        }.isFailure)
+        assertFalse(started)
+        replace(saved.copy(peerRoutes = listOf(DevicePeerRoute(peer))))
+        assertTrue(links.remoteTargets().isEmpty())
+        replace(saved.copy(peerRoutes = listOf(route.copy(relayUrls = listOf("https://relay.example.org/")))))
+        assertTrue(links.remoteTargets().isEmpty())
+        replace(DeviceLinkProfile(seed, incoming = DeviceLinkIncoming("09".repeat(16),
+            "MC1-SYNTHETIC", "confirming", peer, libraryPeerAddress = route)))
+        assertTrue(links.remoteTargets().isEmpty())
+    }
+
+    @Test fun forgettingPeerRevokesLiveViewerBeforeRemoval() = runBlocking {
+        val store = Store()
+        val route = DevicePeerRoute(peer, directAddresses = listOf("192.0.2.1:443"))
+        store.compareAndSet(0, DeviceLinkProfile(seed).remember(peer, route).json().toString(), null)
+        val links = coordinator(store, Port())
+        val selected = links.remoteTargets().single()
+        var revoked = false
+        links.withRemoteLink(selected, {
+            assertTrue(peer in checkNotNull(store.profile()).peers)
+            revoked = true
+        }) {
+            runBlocking { links.forget(peer) }
+            revoked
+        }
+        assertTrue(revoked)
+        assertTrue(links.remoteTargets().isEmpty())
+    }
+
     @Test fun connectionKeepsObservingBeyondTheOldThreeMinuteScreenWindow() = runBlocking {
         val store = Store(); val port = Port()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)

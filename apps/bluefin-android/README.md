@@ -25,26 +25,41 @@ Back returns without relaunching. With no compatible default browser, verify
 that the menu offers recovery and **Done** remains reachable. On a TV without
 passkey support, open the same link on a phone or computer using your passkey.
 
-### Native video receiver (integration pending)
+### View a linked screen in Bluefin
 
-Android has a view-only rendering adapter for the native AVC stream. It has
-no connection action. The app still needs an owner-passkey-bound personal
-session and a JNI bridge to the protected Rust viewer. A library login,
-gateway approval or return from the browser cannot start this decoder.
+Build the JNI library with the matching Android sources. The native action
+requires Android 9 or later and `-PbluefinPasskeyRelyingPartyId=bluefin.mov`.
+For distribution, verify the signed app's Digital Asset Links association
+with that domain and a Credential Manager provider that returns the WebAuthn
+PRF extension. Builds without that relying party retain the browser option.
 
-The intended consumer binds a visible, focused `NativeRemoteSurface` on the UI
-thread and closes the returned `NativeRemoteVideo` on the serial call worker.
-Its `render` method takes the Rust render callback's microsecond timestamp,
-SPS, PPS and four-byte-length AVCC picture. Absent parameter sets use empty
-arrays. It checks dimensions with Media3, reuses playback's hardware decoder
-selection policy and writes Annex B into MediaCodec's input buffer. Only a
-matching frame-rendered callback can return success. Loss of visibility,
-focus or surface invalidates the binding. The eventual call owner must also
-stop the transport on revocation and close the receiver on every exit.
+Link both devices through Bluefin Connect, resume device connections and
+start screen sharing on the host for this Android device. Open **Remote →
+View a linked screen in Bluefin**, select the linked computer and verify the
+same personal passkey used on the host. If the Mac chose to restore this
+share, turn on **Connect to a saved Mac share** before selecting the Mac.
+The viewer derives a verifier specific to this pair of devices and never
+falls back to the regular proof. This Android viewer receives video
+only. It offers no control or audio. Disconnect, leaving the viewer, losing
+focus or the secure surface, pausing Connect or forgetting the peer stops
+the call. Reconnecting requires a new selection and passkey assertion.
 
-`NativeRemoteVideoTest` exercises the parser, conversion, reconfiguration
-and receipt rules with a JVM decoder double. Device decoding, presentation
-timing, lifecycle transitions and end-to-end sessions remain unqualified.
+The non-exported viewer runs in the main app process. The isolated browser
+menu passes no identity, URL or credentials. The viewer checks a fresh
+challenge, the installed app signing origin, the relying party and user
+verification before deriving the same scoped proof as the web vault. It
+rechecks the protected journal revision and confirmed peer route after the
+prompt. A missing PRF, provisional route, library session or gateway approval
+cannot start a call. The shared Rust viewer verifies both peers and delivers
+AVC directly to the secure MediaCodec surface. Frame credit follows the
+matching frame-rendered callback. No proof is saved for a later call.
+
+Host tests cover the shared derivation vector, rejection cases, journal
+changes, cancellation and frame handling. On a matched signed package verify
+the actual passkey prompt, first picture, disconnect, revocation during
+connection and playback, foreground loss and fresh reconnect. Check a
+different personal credential fails. Device decoding, timing and end-to-end
+operation require separate qualification.
 
 ### Optional Moonlight Web gateway
 

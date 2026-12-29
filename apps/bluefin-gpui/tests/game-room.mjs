@@ -77,12 +77,60 @@ try {
   await page.getByRole('button',{name:'F',exact:true}).tap()
   await page.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')))
   assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await page.getByRole('button',{name:'Show direction pad'}).tap()
+  await page.getByRole('button',{name:'Left',exact:true}).tap()
+  await page.getByRole('button',{name:'Action',exact:true}).tap()
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,48])
+  await page.getByRole('button',{name:'Right',exact:true}).tap()
+  await page.evaluate(()=>window.dispatchEvent(new Event('blur')))
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await page.evaluate(()=>{
+    window.buttons=[]
+    Object.defineProperty(navigator,'getGamepads',{value:()=>[{
+      connected:true,mapping:'standard',axes:[0,0],
+      buttons:Array.from({length:17},(_,i)=>({pressed:window.buttons.includes(i)}))
+    }]})
+  })
+  const sample = buttons => page.evaluate(async buttons=>{
+    window.buttons=buttons
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))
+  }, buttons)
+  await sample([])
+  await sample([0,1,9,15])
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[4,0,96])
+  await sample([0,1,9,15])
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await sample([])
+  await sample([14,15])
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  await sample([])
+  await sample([14])
+  await page.evaluate(()=>window.dispatchEvent(new Event('gamepaddisconnected')))
+  await sample([14])
+  assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+  for (const title of ['Reef Run','Prism Break','Current Runner','Star Catch','Beacon Sprint']) {
+    await start()
+    await page.evaluate(()=>window.peer([3,0,0,0]))
+    assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+    await page.getByRole('button',{name:title,exact:true}).tap()
+    await page.waitForFunction(()=>window.packet().length===257)
+    const idle=await page.evaluate(()=>window.packet())
+    assert.equal(idle[0],3)
+    assert.equal(await page.locator('#keys button').count(),5)
+    await page.evaluate(()=>window.peer([3,0,96,0]))
+    await page.waitForFunction(idle=>window.packet().some((v,i)=>v!==idle[i]),idle)
+    await page.evaluate(()=>window.peer([3,0,0,1]))
+    await page.getByRole('button',{name:'Action',exact:true}).tap()
+    assert.deepEqual(await page.evaluate(()=>window.packet()),[0])
+    await page.tap('#leave')
+    assert.equal(await page.locator('#keys button').count(),0)
+  }
   await start()
   await page.evaluate(()=>window.peer([3,0,0,0]))
   // Original fixture waits for a key, then draws its hexadecimal digit.
   await page.setInputFiles('input',{name:'input.ch8',mimeType:'application/octet-stream',
     buffer:Buffer.from([0xf0,0x0a,0xf0,0x29,0xd1,0x25,0x12,0x06])})
-  await page.waitForSelector('#keys button')
+  await page.waitForSelector('#keys.hex button')
   await page.evaluate(()=>window.peer([3,0,8,0]))
   await page.waitForTimeout(100)
   assert((await page.evaluate(()=>window.vmSteps)) > 1,
@@ -102,13 +150,13 @@ try {
   await page.evaluate(()=>window.peer([3,0,0,0]))
   await page.setInputFiles('input',{name:'again.ch8',mimeType:'application/octet-stream',
     buffer:Buffer.from([0x60,3,0xf0,0x29,0xd1,0x25,0x12,0x06])})
-  await page.waitForSelector('#keys button')
+  await page.waitForSelector('#keys.hex button')
   await page.waitForTimeout(60)
   // Reconnect clears the previous host's paused state.
   assert.equal((await page.evaluate(()=>window.packet())).length,257)
   assert.deepEqual(outside,[])
   assert.deepEqual(errors,[])
-  console.log('Guest admission, answers, keypad, remote VM frames, pause and teardown passed.')
+  console.log('Guest admission, answers, physical and virtual controls, all five arcade games, remote VM frames, pause and teardown passed.')
 } finally {
   await browser.close()
 }

@@ -9,6 +9,8 @@ typedef struct BFEncoder BFEncoder;
    callback context through the blocking run. Stop may be called concurrently.
    Free once, after network and capture queues are both done. */
 BFCall *bf_native_call(void);
+uint32_t bf_native_retry_ms(uint8_t,bool,bool,bool,bool);
+bool bf_native_saved_key(const uint8_t *,const uint8_t *,const uint8_t *,size_t,bool,uint8_t *);
 void bf_native_stop(const BFCall *);
 void bf_native_free(BFCall *);
 typedef void (*BFRoute)(void *,const uint8_t *,size_t);

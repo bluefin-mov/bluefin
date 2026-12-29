@@ -36,6 +36,26 @@ final class NativeRemoteVideo: @unchecked Sendable {
         self.ready = ready
         self.present = present
     }
+    // A saved share has a different key on every ordered device pair.
+    // Never pass the personal proof root to persistent storage.
+    static func savedKey(seed: Data, root: Data, route: Data, hosting: Bool) -> Data? {
+        guard seed.count == 32, root.count == 32 else { return nil }
+        var result = Data(count: 32)
+        let ok = seed.withUnsafeBytes { device in
+            root.withUnsafeBytes { proof in
+                route.withUnsafeBytes { peer in
+                    result.withUnsafeMutableBytes { output in
+                        bf_native_saved_key(device.bindMemory(to: UInt8.self).baseAddress,
+                            proof.bindMemory(to: UInt8.self).baseAddress,
+                            peer.bindMemory(to: UInt8.self).baseAddress, route.count, hosting,
+                            output.bindMemory(to: UInt8.self).baseAddress)
+                    }
+                }
+            }
+        }
+        return ok ? result : nil
+    }
+
     deinit { bf_native_free(handle) }
     func stop() { bf_native_stop(handle) }
 

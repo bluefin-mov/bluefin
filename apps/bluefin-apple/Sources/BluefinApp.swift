@@ -113,6 +113,9 @@ struct RootView: View {
             #endif
         }
         .bluefinScreenSurface()
+        #if BLUEFIN_NATIVE_REMOTE && targetEnvironment(macCatalyst)
+        .safeAreaInset(edge: .top) { SavedShareStatus() }
+        #endif
         #if os(iOS) && !targetEnvironment(macCatalyst)
         .background {
             if #available(iOS 17.0, *) {
@@ -125,6 +128,9 @@ struct RootView: View {
             if #available(iOS 17.0, *) { SportsLiveActivity.shared.invalidate() }
         }
         .onChange(of: store.signingOut) { signingOut in
+            #if BLUEFIN_NATIVE_REMOTE && targetEnvironment(macCatalyst)
+            if signingOut { SavedMacShare.shared.revoke() }
+            #endif
             if #available(iOS 17.0, *), signingOut { SportsLiveActivity.shared.invalidate() }
         }
         .sheet(item: $liveActivityGame) { event in
@@ -202,6 +208,11 @@ struct RootView: View {
         .task {
             BluefinPeerNearby.shared.setForeground(scenePhase != .background)
             await BluefinDeviceLinks.shared.startMesh()
+            #if BLUEFIN_NATIVE_REMOTE && targetEnvironment(macCatalyst)
+            if scenePhase == .active && !store.signingOut && !store.preview {
+                SavedMacShare.shared.restore(.shared)
+            }
+            #endif
             MeshRevocationQueue.shared.watchConnectivity()
             Task { await MeshRevocationQueue.shared.retry() }
             NativeIntegrations.attach(to: store)
@@ -234,10 +245,16 @@ struct RootView: View {
         .onChange(of: scenePhase) { phase in
             BluefinPeerNearby.shared.setForeground(phase != .background)
             if phase == .inactive { BluefinConnectBackground.prepareForTransfer() }
+            #if BLUEFIN_NATIVE_REMOTE && targetEnvironment(macCatalyst)
+            if phase == .background { SavedMacShare.shared.suspend() }
+            #endif
             if phase == .background { BluefinConnectBackground.enteredBackground() }
             if phase == .active {
                 BluefinConnectBackground.returnedToForeground()
                 BluefinDeviceLinks.shared.load()
+                #if BLUEFIN_NATIVE_REMOTE && targetEnvironment(macCatalyst)
+                if !store.signingOut && !store.preview { SavedMacShare.shared.restore(.shared) }
+                #endif
                 BluefinLibraryLinks.shared.bind(store)
                 store.appleMusic.refreshIfConnected()
                 Task { await MeshRevocationQueue.shared.retry() }

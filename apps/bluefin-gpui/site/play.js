@@ -9,36 +9,102 @@ let mode = 0, round = 0, closed = false
 let pending = []
 const choose = $('#choose'), picker = $('input')
 let game, last, animation, latest, mask = 0, remoteKeys = 0, paused = false
+let selection = 0, arcade, physical = 0, armed = false
+const titles = [
+  ['reef', 'Reef Run', 'Steer through the gaps. Action starts or pauses.'],
+  ['prism', 'Prism Break', 'Move the paddle. Action serves or pauses.'],
+  ['current', 'Current Runner', 'Steer to collect pearls. Action starts or pauses.'],
+  ['stars', 'Star Catch', 'Catch crosses and dodge blocks. Action starts or pauses.'],
+  ['beacon', 'Beacon Sprint', 'Run left or right. Down stops. Action jumps. Reach the flag.']
+]
+const layout = document.createElement('button')
+layout.hidden = true
+layout.style.marginTop = '12px'
+keys.after(layout)
+let directions = false
+
+const focused = () => !document.hidden && document.hasFocus()
+const playing = () => !closed && !paused && focused() && (mode === 2 || mode === 3 && !!game)
+function releaseInputs() {
+  physical = mask = remoteKeys = 0
+  armed = false
+  game?.release?.()
+  last = performance.now()
+}
+
+function press(bits) {
+  if (!playing() || !bits) return
+  if (mode === 3) mask |= bits
+  else {
+    remoteKeys |= bits
+    module.wakeGameGuest?.()
+  }
+}
+
+// Input is a set of bounded presses. Require neutral on entry and after
+// interruption, and never repeat an action just because a button is held.
+function samplePad() {
+  if (!playing()) return
+  const held = module.gameGuestButtons?.() ?? 0
+  if (!held) armed = true
+  const edge = held & ~physical
+  physical = held
+  if (!armed || !edge) return
+  let bits = 0
+  if ((held & 3) !== 3) {
+    if (edge & 1) bits |= 1 << 2
+    if (edge & 2) bits |= 1 << 8
+  }
+  if ((held & 12) !== 12) {
+    if (edge & 4) bits |= 1 << 4
+    if (edge & 8) bits |= 1 << 6
+  }
+  if (edge & 16) bits |= 1 << 5
+  press(bits)
+}
+
+function gameStatus() {
+  status.textContent = paused ? 'Paused on the other screen.' :
+    arcade ? arcade[2] : 'Playing on the other screen. Keep this page open.'
+}
+
+function startGame(next, title) {
+  selection++
+  game = next
+  arcade = title
+  latest = undefined
+  releaseInputs()
+  choose.hidden = true
+  $('h1').textContent = title?.[1] ?? 'CHIP-8'
+  gameStatus()
+  buttons(!!arcade)
+}
+
 choose.onclick = () => picker.click()
 picker.onchange = async () => {
   const file = picker.files[0]
   picker.value = ''
-  if (!file || closed || mode !== 3) return
+  if (!file || closed || mode !== 3 || game) return
+  const attempt = ++selection
   try {
     if (!/\.ch8$/i.test(file.name) || file.size < 2 || file.size > 3584) throw Error()
     const bytes = new Uint8Array(await file.arrayBuffer())
-    if (closed || mode !== 3) return
-    game?.free()
-    game = undefined
-    game = new module.PocketGame(bytes)
-    latest = undefined
-    mask = 0
-    last = performance.now()
-    choose.hidden = true
-    status.textContent = 'Playing on the other screen. Keep this page open.'
-    controls(3)
+    if (attempt !== selection || closed || mode !== 3) return
+    if (bytes.length !== file.size) throw Error()
+    startGame(new module.PocketGame(bytes))
   } catch {
-    status.textContent = 'Choose a classic CHIP-8 file up to 3,584 bytes.'
+    if (attempt === selection) status.textContent = 'Choose a classic CHIP-8 file up to 3,584 bytes.'
   }
 }
 // Compute follows the display refresh rate. A congested connection reads only
 // the newest screen, so stale video frames never accumulate in an app queue.
 function advance(now) {
   animation = requestAnimationFrame(advance)
+  samplePad()
   if (game && mode === 3) {
     const delta = Math.min(50, Math.max(0, now - last))
     last = now
-    if (paused || document.hidden) { mask = 0; return }
+    if (!playing()) { mask = 0; return }
     const frame = game.step(delta, mask)
     mask = 0
     if (frame.length === 257) {
@@ -48,16 +114,13 @@ function advance(now) {
       }
       return
     }
-    game.free()
-    game = undefined
-    choose.hidden = false
-    keys.replaceChildren()
-    status.textContent = 'Stopped. Choose a compatible CHIP-8 game.'
+    close()
+    status.textContent = 'Game stopped. Scan a fresh invitation to choose another program.'
   }
 }
 function send() {
   if (closed) return null
-  if (document.hidden) return new Uint8Array([0])
+  if (document.hidden || ((mode === 2 || mode === 3) && !focused())) return new Uint8Array([0])
   if (game && mode === 3) return paused ? new Uint8Array([0]) : latest ?? new Uint8Array([0])
   if (mode === 2 && remoteKeys) {
     const frame = new Uint8Array([4, remoteKeys >> 8, remoteKeys & 255])
@@ -70,7 +133,12 @@ function send() {
 function finish(message) {
   cancelAnimationFrame(animation)
   latest = undefined
-  mask = remoteKeys = 0
+  selection++
+  releaseInputs()
+  arcade = undefined
+  layout.hidden = true
+  keys.style.gridTemplateColumns = ''
+  keys.classList.remove('hex')
   paused = false
   game?.free()
   game = undefined
@@ -92,31 +160,81 @@ function finish(message) {
   mode = round = 0
 }
 
+function buttons(directional) {
+  directions = directional
+  layout.hidden = !!arcade
+  layout.textContent = directional ? 'Show hex keypad' : 'Show direction pad'
+  keys.replaceChildren()
+  keys.classList.add('hex')
+  keys.style.gridTemplateColumns = directional ? 'repeat(3,1fr)' : ''
+  const labels = directional ? ['2', '4', '5', '6', '8'] : Array.from('123C456D789EA0BF')
+  const names = {2:'↑', 4:'←', 5:'Action', 6:'→', 8:'↓'}
+  const accessible = {2:'Up', 4:'Left', 5:'Action', 6:'Right', 8:'Down'}
+  for (const label of labels) {
+    const bit = 1 << parseInt(label, 16)
+    const button = document.createElement('button')
+    button.textContent = directional ? names[label] : label
+    if (directional) {
+      button.setAttribute('aria-label', accessible[label])
+      button.style.minHeight = '12dvh'
+      if (label === '2' || label === '8') button.style.gridColumn = '2'
+      if (label === '4') button.style.gridColumn = '1'
+    }
+    button.style.touchAction = 'none'
+    button.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !playing()) return
+      button.setPointerCapture(event.pointerId)
+      press(bit)
+    })
+    button.addEventListener('pointercancel', () => {
+      mask &= ~bit
+      remoteKeys &= ~bit
+    })
+    // Keyboard and accessibility activation have no preceding pointerdown.
+    button.addEventListener('click', event => {
+      if (event.detail === 0) press(bit)
+    })
+    keys.append(button)
+  }
+}
+layout.onclick = () => {
+  if (!playing()) return
+  releaseInputs()
+  buttons(!directions)
+}
+
 function controls(kind) {
   mode = kind
   keys.replaceChildren()
   $('main').classList.add('play')
   canvas.hidden = kind !== 2
-  keys.classList.toggle('hex', kind !== 1)
-  if (kind === 3 && !game) {
+  if (kind === 3) {
     $('h1').textContent = 'Play from this phone'
-    status.textContent = 'Choose a CHIP-8 game you have permission to use. The file stays here. The other screen receives pixels and can press game keys.'
+    status.textContent = 'Choose a game to run here. The other screen gets pixels and can press game keys. Keep this page open. Only use files you have permission to play.'
     choose.hidden = false
+    for (const title of titles) {
+      const button = document.createElement('button')
+      button.textContent = title[1]
+      button.style.fontSize = '1.05rem'
+      button.style.minHeight = '64px'
+      button.onclick = () => {
+        if (closed || mode !== 3 || game) return
+        startGame(module.PocketArcade.choose(title[0]), title)
+      }
+      keys.append(button)
+    }
     return
   }
-  const labels = kind !== 1 ? '123C456D789EA0BF' : 'ABCD'
-  Array.from(labels).forEach((label, i) => {
+  if (kind === 2) {
+    buttons(false)
+    return
+  }
+  Array.from('ABCD').forEach((label, i) => {
     const button = document.createElement('button')
     button.textContent = label
     button.addEventListener('click', () => {
-      if (kind === 1) {
-        pending = [[1, round, i + 1]]
-        for (const key of keys.children) key.setAttribute('aria-pressed', String(button === key))
-      } else if (kind === 3) {
-        if (!paused) mask |= 1 << parseInt(label,16)
-      } else {
-        remoteKeys |= 1 << parseInt(label,16)
-      }
+      pending = [[1, round, i + 1]]
+      for (const key of keys.children) key.setAttribute('aria-pressed', String(button === key))
       module.wakeGameGuest?.()
     })
     keys.append(button)
@@ -212,11 +330,12 @@ function receive(frame) {
   if (mode && mode !== frame[0]) throw Error()
   if (!mode) controls(frame[0])
   if (mode === 3) {
-    paused = frame[3] === 1
-    if (paused) mask = 0
+    const nextPaused = frame[3] === 1
+    if (paused !== nextPaused) releaseInputs()
+    paused = nextPaused
     if (game) {
-      status.textContent = paused ? 'Paused on the other screen.' : 'Playing on the other screen. Keep this page open.'
-      if (!paused) mask |= (frame[1] << 8) | frame[2]
+      gameStatus()
+      if (playing()) mask |= (frame[1] << 8) | frame[2]
     }
   } else if (mode === 1) {
     const [, seat, turn, vote, answer, score] = frame
@@ -232,7 +351,7 @@ function receive(frame) {
     })
   } else {
     $('h1').textContent = 'Remote keypad'
-    status.textContent = 'The game runs on the host.'
+    status.textContent = 'Use touch or a gamepad. Directions press 2, 4, 6 and 8. Action presses 5.'
     for (let i = 0; i < 2048; ++i) {
       const on = frame[1 + (i >> 3)] & (128 >> (i % 8))
       const j = i * 4
@@ -273,10 +392,11 @@ function close() {
 }
 leave.onclick = close
 window.addEventListener('pagehide',close)
+window.addEventListener('blur', releaseInputs)
+window.addEventListener('gamepaddisconnected', releaseInputs)
 document.addEventListener('visibilitychange', () => {
   pending = []
-  mask = remoteKeys = 0
-  last = performance.now()
+  releaseInputs()
   module?.wakeGameGuest?.()
 })
 if (!/^bfg1-[A-Za-z0-9_-]{128}$/.test(code) || window.top !== window || !isSecureContext) {

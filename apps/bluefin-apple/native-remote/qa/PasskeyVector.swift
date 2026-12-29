@@ -44,6 +44,23 @@ import CryptoKit
         cross["crossOrigin"] = true
         let nested = try accepted(cross, nonce)
         precondition(!nested)
+        let pin = RemoteDisplayPin(vendor: 1, model: 2, serial: 3, frame: CGRect(x: -80, y: 0, width: 80, height: 60))
+        let recovered = try JSONDecoder().decode(RemoteDisplayPin.self, from: JSONEncoder().encode(pin))
+        precondition(pin.valid && recovered == pin)
+        for serial in [UInt32(0), .max] {
+            precondition(!RemoteDisplayPin(vendor: 1, model: 2, serial: serial, frame: pin.frame).valid)
+        }
+        precondition(!RemoteDisplayPin(vendor: 1, model: 2, serial: 3, frame: .zero).valid)
+        precondition(!RemoteDisplayPin(vendor: 1, model: 2, serial: 3, frame: .null).valid)
+        for flags in 0..<16 {
+            for attempt in UInt8(0)...4 {
+                let delay = bf_native_retry_ms(attempt, flags & 1 != 0, flags & 2 != 0,
+                                               flags & 4 != 0, flags & 8 != 0)
+                let expected: UInt32 = flags == 7 && attempt < 3 ? 250 << attempt : 0
+                precondition(delay == expected)
+            }
+        }
+        print("Display pin validation and 80 recovery cases passed")
         print("Remote derivation, assertion binding and eleven invalid cases passed")
     }
 }

@@ -125,6 +125,13 @@ struct NativeLoop {
         let target=try Data(contentsOf:dir.appendingPathComponent("viewer.json"))
         let route=dir.appendingPathComponent("host.json")
         let approved = try JSONEncoder().encode((args[1] == "fallback" || reflect) ? ["https://usw1-1.relay.n0.iroh.link./"] : [])
+        let saved = local && args.contains("saved")
+        let hostProof = saved ? NativeRemoteVideo.savedKey(seed: hs, root: key, route: target, hosting: true)! : key
+        if saved {
+            precondition(hostProof != key)
+            precondition(NativeRemoteVideo.savedKey(seed: hs, root: key, route: target, hosting: false) != hostProof)
+            precondition(NativeRemoteVideo.savedKey(seed: hs, root: key, route: Data(), hosting: true) == nil)
+        }
         let listening=DispatchSemaphore(value:0)
         let connected=DispatchSemaphore(value:0)
         let done=DispatchGroup()
@@ -148,7 +155,7 @@ struct NativeLoop {
         let producer=NativeRemoteCapture(call:capture,fps:UInt32(hz))
         defer { withExtendedLifetime(producer) {} }
         DispatchQueue.global(qos:.userInteractive).async(group:done){
-            let ok=capture.run(seed:hs,proofKey:key,route:target,approvedRelays:approved,fps:UInt32(hz))
+            let ok=capture.run(seed:hs,proofKey:hostProof,route:target,approvedRelays:approved,fps:UInt32(hz))
             print("host_completed_before_stop=\(ok)")
         }
         guard listening.wait(timeout:.now()+15) == .success else {capture.stop();exit(4)}
@@ -167,8 +174,13 @@ struct NativeLoop {
             let port=sockets.first { !$0.contains("[") }!.split(separator:":").last!
             target["direct_addresses"] = ["127.0.0.1:" + port]
             let r=try JSONSerialization.data(withJSONObject:target)
+            let viewerProof = saved ? NativeRemoteVideo.savedKey(seed: vs, root: key, route: r, hosting: false)! : key
+            if saved {
+                precondition(viewerProof == hostProof)
+                print("pair_scoped=true")
+            }
             DispatchQueue.global(qos:.userInteractive).async(group:done) {
-                let ok=output.run(seed:vs,proofKey:key,route:r,approvedRelays:approved,fps:0)
+                let ok=output.run(seed:vs,proofKey:viewerProof,route:r,approvedRelays:approved,fps:0)
                 print("viewer_completed_before_stop=\(ok)")
             }
         }

@@ -773,7 +773,7 @@ class CoreClient private constructor(private val context: Context?, store: Clean
     }
 
     // Application-reviewed routes, independent of imported invitation fields.
-    private fun meshRelays() = JSONArray(listOf("https://use1-1.relay.n0.iroh.link./", "https://usw1-1.relay.n0.iroh.link./"))
+    private fun meshRelays() = JSONArray(approvedMeshRelays)
 
     private fun meshRequest(operation: String, fields: JSONObject): JSONObject {
         val input = JSONObject(fields.toString()).put("operation", operation).put("clientPlatform", "android")

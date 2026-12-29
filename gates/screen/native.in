@@ -91,4 +91,42 @@ fn exact_native_rights() {
     kani::cover!(!audio && both.audio() && last == Some(pts));
     kani::cover!(both.bits() == 0 && local.bits() != 0 && peer.bits() != 0);
 }
+
+#[kani::proof]
+fn restart_requires_clean_end() {
+    let n: u8 = kani::any();
+    let picture: bool = kani::any();
+    let same: bool = kani::any();
+    let clean: bool = kani::any();
+    let cancelled: bool = kani::any();
+    let next = retry_delay_ms(n, picture, same, clean, cancelled);
+    assert!(next.is_some() == (n < 3 && picture && same && clean && !cancelled),
+            "fresh attempts require the same live link and a clean prior picture session");
+    if let Some(delay) = next {
+        assert!(delay == (250u32 << n));
+    }
+    kani::cover!(next == Some(250));
+    kani::cover!(next == Some(1000));
+    kani::cover!(next.is_none() && picture && same && !clean);
+    kani::cover!(next.is_none() && picture && cancelled && clean && same);
+}
+
+#[kani::proof]
+fn pending_services_recheck_rights() {
+    let Some(grant) = Permissions::new(kani::any()) else {return};
+    let kind: u8 = kani::any();
+    let age: u64 = kani::any();
+    let action = pending_packet(grant, kind, age);
+    let input = kind == 4 && grant.bits() & 1 != 0;
+    let audio = kind == 12 && grant.bits() & 2 != 0;
+    assert!((action == Pending::Send) == ((input && age <= 99) || (audio && age <= 39)),
+            "only live authorized input and audio may drain");
+    assert!((action == Pending::DiscardAudio) == (audio && age >= 40),
+            "an input release can never be silently discarded");
+    kani::cover!(input && age == 99 && action == Pending::Send);
+    kani::cover!(input && age == 100 && action == Pending::Stop);
+    kani::cover!(audio && age == 39 && action == Pending::Send);
+    kani::cover!(audio && age == 40 && action == Pending::DiscardAudio);
+    kani::cover!(grant.bits() == 0 && age == 0 && kind == 12 && action == Pending::Stop);
+}
 }

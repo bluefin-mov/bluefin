@@ -54,21 +54,21 @@ def function(path, name):
     return matches[0]
 
 
-def prove(folder, tool, command, files, expected, source, *, name='bluefin-playback'):
+def prove(folder, tool, command, files, expected, source, *, name='bluefin-playback', timeout_seconds=360):
     # Forge hashes compact JSON in declaration order, with sorted map keys.
     (folder / "source.sha256").write_text(source)
     files.append("source.sha256")
     contract = dict(checker_sha256=digest(Path(command[0]).read_bytes()),
                     inputs={f: digest((folder / f).read_bytes()) for f in sorted(files)},
                     obligation=expected)
-    step = dict(proof=contract, id='verify', argv=command, cwd=None, env={}, timeout_seconds=360)
+    step = dict(proof=contract, id='verify', argv=command, cwd=None, env={}, timeout_seconds=timeout_seconds)
     workflow = dict(schema='omnidia-forge-local-ci/v1', name=name,
                     workdir=str(folder), steps=[step])
     path = folder.parent / 'workflow.json'
     path.write_text(json.dumps(workflow))
     pin = fingerprint(workflow)
     result = subprocess.run([tool, '--ephemeral', 'ci', 'run', path, '--require-proof', pin],
-                            cwd=folder, capture_output=True, text=True, timeout=420)
+                            cwd=folder, capture_output=True, text=True, timeout=timeout_seconds + 60)
     require(result.returncode == 0, result.stderr[-1800:] + result.stdout[-1000:])
     report = json.loads(result.stdout)
     receipt, = report['receipts']
