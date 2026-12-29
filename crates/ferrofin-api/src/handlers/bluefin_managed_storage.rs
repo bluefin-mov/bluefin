@@ -414,6 +414,24 @@ impl Service {
         let check = || async {
             let auth = self.authorization(state, peer, &r.session, origin).await?;
             let read_only = self.library_read_only(&r.session).await?;
+            // Browser shares are outside the NAS's local device roster.
+            // Only the verified viewer can use their own encrypted namespace.
+            // This path can never act as the pinned storage administrator.
+            if let Some(viewer) = auth.viewer.filter(|v| v.friend_access) {
+                if viewer.library != policy.account || !viewer.storage || !signed {
+                    return Err(failed());
+                }
+                let confirmed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM BluefinSessionViewers v
+                     JOIN BluefinScopedViewers x ON x.SessionId=v.SessionId AND x.ViewerId=v.ViewerId
+                     WHERE v.SessionId=? AND v.ViewerId=? AND v.VerifiedKey=? AND v.CanStore=1)")
+                    .bind(&r.session).bind(guid_to_db(viewer.user)).bind(digest(&r.key).as_slice())
+                    .fetch_one(self.db.pool()).await.map_err(storage)?;
+                if !confirmed {
+                    return Err(failed());
+                }
+                return Ok((false, true, Some(viewer.user)));
+            }
             let row=sqlx::query("SELECT s.UserId, json_extract(h.value,'$.introducedBy') IS NULL AS direct,
              EXISTS(SELECT 1 FROM BluefinPasskeyLibraries b
                JOIN BluefinSessionViewers v ON v.SessionId=b.SessionId AND v.VerifiedKey=b.Verifier
@@ -460,7 +478,8 @@ impl Service {
             // A relayed catalog alone never grants disk space.
             let reply = if writer {
                 let media = true;
-                let info = capacity::report(self, root, space, policy.quota, media).await?;
+                let mut info = capacity::report(self, root, space, policy.quota, media).await?;
+                info["personal"] = json!(personal.is_some());
                 if check().await? != (owner, true, personal) { return Err(failed()); }
                 info
             } else {

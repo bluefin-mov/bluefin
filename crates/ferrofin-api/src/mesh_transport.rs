@@ -800,6 +800,9 @@ async fn forward(
         service.playback_pin(&control.session_id).await
     } else { None };
     if read_only {
+        let friend_playback = authorization
+            .viewer
+            .is_some_and(|v| v.transcode(&method, &uri));
         let signed = if let Some(proof) = &control.playback {
             if !playback_operation(&method, &uri) || !proof.verifies(
                 pin.as_deref().ok_or_else(denied)?,
@@ -808,7 +811,7 @@ async fn forward(
             ) { return Err(denied()); }
             true
         } else { false };
-        if !signed {
+        if !signed && !friend_playback {
             read_only_request(&mut control.request, &method, &uri)?;
         } else if uri.path().to_ascii_lowercase().ends_with("/playbackinfo") {
             let mut body: Value = serde_json::from_slice(&control.request.body).map_err(|_| malformed())?;

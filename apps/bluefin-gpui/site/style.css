@@ -712,3 +712,13 @@ body[data-opaque] :is(#video-settings,#update,#media-status,#playback-notice,#ro
 @media(prefers-reduced-transparency:reduce),(prefers-contrast:more){
   #video-settings {--panel:#111825;background:#111825;-webkit-backdrop-filter:none;backdrop-filter:none}
 }
+
+/* Keep the selected device and its consent controls together on a phone. */
+:is(#connect-dialog,#media-storage) .peer label {
+  flex:1 1 100%;min-width:0;margin-top:.65rem;font-size:.85rem;font-weight:600
+}
+:is(#connect-dialog,#media-storage) .peer select {
+  display:block;max-width:100%;width:100%;min-height:44px;margin:.35rem 0;padding:.5rem;
+  border:1px solid var(--ring);border-radius:10px;background:var(--tile);color:inherit;font-size:1rem
+}
+#connect-dialog :is(#pair-message,#pair-linked-info,.peer) {overflow-wrap:anywhere}

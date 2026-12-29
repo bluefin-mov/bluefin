@@ -7,10 +7,19 @@ use mesh_connect::{
 };
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Collection {
+    pub folder_id: uuid::Uuid,
+    pub friend_access: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Consent {
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<Collection>,
     pub route: LibraryRoute,
     pub recipient_fingerprint: Option<String>,
     pub completed_registration: Option<String>,
@@ -71,7 +80,8 @@ impl Book {
             }
             if let Some(consent) = &intent.consent {
                 consent.route.validate().map_err(|_| invalid())?;
-                if consent.scope.is_empty()
+                if consent.collection.is_some_and(|c| c.folder_id.is_nil())
+                    || consent.scope.is_empty()
                     || consent.scope.len() > 16_384
                     || consent
                         .recipient_fingerprint
@@ -136,6 +146,7 @@ impl Book {
                 cancelled: false,
                 consent: Some(Consent {
                     scope,
+                    collection: None,
                     route,
                     recipient_fingerprint: None,
                     completed_registration: None,
@@ -188,6 +199,37 @@ impl Book {
         }
         Ok(changed)
     }
+    /// A pre-picker browser could tie several implicit offers to one pairing.
+    /// Preserve the confirmed peer and any receipts, but never retry an
+    /// unreviewed grant or make device confirmation depend on its approval.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn separate_browser_pairing(&mut self) -> Result<()> {
+        let mut empty = std::collections::BTreeMap::new();
+        for intent in &mut self.intents {
+            if !intent.cancelled
+                && intent.consent.as_ref().is_some_and(|c| {
+                    c.collection.is_none() && !c.available && c.completed_registration.is_none()
+                })
+            {
+                intent.consent = None;
+            }
+            if intent.consent.is_none() {
+                let key = (intent.operation.clone(), intent.installation);
+                let binding = (intent.peer, intent.cancelled);
+                if empty.insert(key, binding).is_some_and(|old| old != binding) {
+                    return Err(invalid());
+                }
+            }
+        }
+        self.intents.retain(|i| {
+            i.consent.is_some()
+                || empty
+                    .remove(&(i.operation.clone(), i.installation))
+                    .is_some()
+        });
+        Ok(())
+    }
+
     pub(crate) fn ready(
         &self,
         operation: &str,
@@ -410,6 +452,41 @@ mod tests {
             endpoint_id: [13; 32],
             certificate_sha256: [14; 32],
         }
+    }
+    #[test]
+    fn library_handoff_legacy_browser_finishes_link_without_granting() {
+        let mut book = Book::default();
+        let op = operation([1; 16]);
+        let installation = [2; 32];
+        let second = LibraryRoute::new(
+            route().server_address,
+            "second-account".into(),
+            "Second library".into(),
+        )
+        .unwrap();
+        book.capture_many(
+            op.clone(),
+            installation,
+            vec![("first".into(), route()), ("second".into(), second)],
+        )
+        .unwrap();
+        assert_eq!(book.intents.len(), 2);
+        book.bind(&op, installation, peer()).unwrap();
+        assert!(!book.ready(&op, installation, peer()).unwrap());
+        book.separate_browser_pairing().unwrap();
+        book.validate().unwrap();
+        assert!(book.ready(&op, installation, peer()).unwrap());
+        assert_eq!(book.intents.len(), 1);
+        assert!(
+            book.offers(installation, &[peer()], Some("first"))
+                .is_empty()
+        );
+        let mut other = peer();
+        other.endpoint_id = [15; 32];
+        assert!(book.bind(&op, installation, other).is_err());
+        book.intents[0].cancelled = true;
+        book.separate_browser_pairing().unwrap();
+        assert!(!book.ready(&op, installation, peer()).unwrap());
     }
     #[test]
     fn library_handoff_preserves_original_scope_and_explicit_absence() {

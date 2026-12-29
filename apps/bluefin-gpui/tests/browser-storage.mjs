@@ -153,7 +153,7 @@ try {
     await unlock('profile-'+person,person.charCodeAt(0))
     await page.evaluate(({local,offers})=>{
       const GiB = 1024**3
-      Object.defineProperty(navigator.storage,'estimate',{value:async()=>({quota:(local+1)*GiB,usage:GiB})})
+      Object.defineProperty(navigator.storage,'estimate',{writable:true,value:async()=>({quota:(local+1)*GiB,usage:GiB})})
       const reports = window.reports = Object.fromEntries(Object.entries(offers).map(
         ([id,[gib,populated,writable]])=>[id,{available:gib*GiB,populated,writable}]
       ))
@@ -191,7 +191,28 @@ try {
     assert.deepEqual(await writes(),['start','append','finish'].map(op=>[expected,op]))
     assert.equal(await page.evaluate(()=>files.fileRows()),'[]')
     if(person!=='B') continue
-    await page.evaluate(async()=>{log.length=0;reports.A.offline=true;await save()})
+    // Prefer our own writable library over a much larger sponsored space.
+    await page.evaluate(async()=>{log.length=0;reports.A.personal=true;await save()})
+    assert.deepEqual(await writes(),['start','append','finish'].map(op=>['B',op]))
+    await page.evaluate(async()=>{
+      log.length=0
+      const estimate = navigator.storage.estimate
+      navigator.storage.estimate = async()=>({quota:0,usage:0})
+      reports.B.writable=reports.C.writable=false
+      await save()
+      navigator.storage.estimate=estimate
+    })
+    assert.deepEqual(await writes(),['start','append','finish'].map(op=>['A',op]))
+    await page.evaluate(async()=>{log.length=0;await save()})
+    assert.deepEqual(await writes(),[])
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),1)
+    await page.evaluate(async()=>{
+      log.length=0
+      reports.B.writable=reports.C.writable=true
+      delete reports.A.personal
+      reports.A.offline=true
+      await save()
+    })
     assert.deepEqual(await writes(),['start','append','finish'].map(op=>['B',op]))
     await page.evaluate(async()=>{
       log.length=0
@@ -202,7 +223,7 @@ try {
       await save()
     })
     assert.deepEqual(await writes(),[])
-    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),1)
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),2)
     await page.evaluate(async()=>{
       log.length=0
       reports.B.writable=true
@@ -210,14 +231,14 @@ try {
       await save()
     })
     assert.deepEqual(await writes(),[['B','start']])
-    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),2)
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),3)
     assert.equal(await page.evaluate(async()=>{
       log.length=0
       reports.B.reject='append'
       return save().then(()=>false,()=>true)
     }),true)
     assert.deepEqual(await writes(),['start','append','delete'].map(op=>['B',op]))
-    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),2)
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),3)
     await page.evaluate(()=>{delete reports.B.reject;openStorage()})
     await selector.selectOption('local')
     await page.getByText('Done',{exact:true}).click()
@@ -234,7 +255,7 @@ try {
       files.setStorageHost(null,'')
       return save(plan).then(()=>false,()=>true)
     }),true)
-    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),3)
+    assert.equal(await page.evaluate(()=>JSON.parse(files.fileRows()).length),4)
   }
   console.log(engine,'automatic storage, private profile grants, fallback, revocation, and pinned destinations passed')
   assert.deepEqual(errors,[])

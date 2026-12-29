@@ -10,6 +10,44 @@ The DOM shell delegates invitation parsing, image decoding, QR rendering, key ge
 
 The platform's exclusive-owner mechanism follows the [Web Locks specification](https://w3c.github.io/web-locks/). It uses conditional acquisition and never steals a live lock or substitutes an expiring timer lease for endpoint ownership.
 
+## Share a collection from the browser
+
+If the other screen already appears under **Connect → Linked devices**, use
+that link. Compare the short device label with the recipient before sharing.
+For a new link, both people confirm the matching numbers. **Device linked**
+means that the two installations recognize each other. A 24-hour code sets
+the time limit for accepting that invitation.
+
+1. In the browser signed in to the library owner account, find the intended
+   device and choose **Share**. A recently confirmed device appears first.
+2. Select one movie, TV or music collection. Check the access level and choose
+   **Confirm sharing**. A collection must be eligible under the current
+   library policy. A missing collection or a changed account stops the grant.
+3. On the trusted library host, match the displayed review ID, collection,
+   recipient and permissions. Approve the request within two minutes.
+   Keep both screens open while Connect retries. The recipient can open the
+   library once it appears. A read-only viewer cannot invite another viewer.
+
+| Access | What the recipient can do |
+| --- | --- |
+| Friend | Browse the selected collection, play media with server transcoding when permitted, submit requests through their own configured provider account, save private encrypted copies where managed storage is enabled and invite a read-only viewer of the same collection. |
+| Read only | Browse the selected collection and directly play compatible files. No requests, transcoding, storage writes or further sharing. |
+
+Neither choice gives Remote access, machine control or storage administration.
+A friend’s invitation requires a separate review on the original host.
+Withdrawing the friend’s access also ends that invitation and its active streams.
+A previous browser invitation with an unfinished implicit offer can finish
+linking without making a new grant. Use **Share** to choose the collection.
+
+The request service needs its own mapping for the viewer. It applies the
+configured approval, quota and download rules. Accepted titles appear in the
+server administrator’s activity feed. A search or a replay of the same request
+does not add activity. Downloads that populate the server library follow its
+storage policy. For private encrypted copies the browser first checks for
+space on the recipient’s own device or writable library. A sponsored space
+is a fallback. A personal passkey can restore an existing saved viewer on
+another installation. A separate invitation does not prove common ownership.
+
 ## Native desktop owner
 
 The desktop fin and Connect button open the same standalone link flow. The large
@@ -234,8 +272,8 @@ policy. Do not publish the status response, which can contain invitation
 data. The setting cannot grant shell access, arbitrary file writes or an
 unrestricted compute service.
 
-A library owner can authorize several recipients independently. A linked
-guest cannot extend the grant to someone else. Changing the route preserves
+A library owner can authorize several recipients independently. Only a
+reviewed friend grant permits a single further level of read-only viewers. Changing the route preserves
 those restrictions. Removing the original link withdraws its dependent
 grants. An approval issued from a permitted account session records that
 parent. Children expire no later than that session, and revoking the parent

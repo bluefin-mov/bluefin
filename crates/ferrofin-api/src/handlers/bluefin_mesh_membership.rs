@@ -269,7 +269,8 @@ impl Receiver {
             viewer: v.user.as_u128(),
             folder: v.folder.as_u128(),
         };
-        if v.library != library
+        if v.friend_access
+            || v.library != library
             || !self.members.get(peer).is_some_and(|(_, bindings)| {
                 bindings.iter().any(|b| {
                     let pinned = LibraryBinding {
@@ -397,6 +398,7 @@ mod tests {
             user: Uuid::new_v4(),
             folder: Uuid::new_v4(),
             requests: false,
+            friend_access: false,
             storage: false,
         };
         let at = now();

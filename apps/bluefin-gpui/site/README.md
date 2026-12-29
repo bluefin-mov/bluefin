@@ -85,6 +85,19 @@ node tests/standalone-connect.mjs /tmp/bluefin-static --short --decline
 node tests/standalone-connect.mjs /tmp/bluefin-static --nearby
 ```
 
+For the three-browser check, configure the disposable server binary, its
+checksum, media tools and test relay as described in the header of
+`tests/static-mesh-handoff.mjs`. Run the following with a local static build.
+
+```sh
+BLUEFIN_TEST_FRIENDS=1 BLUEFIN_TEST_SHORT_WEB=1 node tests/static-mesh-handoff.mjs /tmp/bluefin-static
+```
+
+The test compares the browser review with the disposable host’s pending
+request before approval. It checks the account, selected movie, requested byte
+range and permissions across reloads. It uses a different passkey for each
+browser and exercises direct playback after both issuers close.
+
 A QR photo is read locally. The camera action uses the system photo
 picker. The site never opens a camera stream. Browsers with Web Bluetooth
 can read a six-character public locator from a nearby Apple mobile

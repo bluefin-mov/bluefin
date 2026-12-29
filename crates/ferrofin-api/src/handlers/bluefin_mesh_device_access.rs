@@ -83,6 +83,7 @@ fn access_reply(
 fn approval_reply(row: &SqliteRow) -> Value {
     json!({
         "state":"approved",
+        "friendAccess":row.get::<bool, _>("FriendAccess"),
         "folderId":row.get::<Option<String>, _>("FolderId"),
         "registrationId":hex(&row.get::<Vec<u8>, _>("Id")),
         "recipientFingerprint":hex(&digest(&row.get::<Vec<u8>, _>("DevicePublicKey"))),
@@ -436,9 +437,11 @@ impl Service {
                  WHERE f.UserId=BluefinDeviceAccess.UserId AND f.FolderId=BluefinDeviceAccess.FolderId)
                AND (ParentSessionId IS NULL OR EXISTS (
                  SELECT 1 FROM BluefinCurrentSessions p WHERE p.Id=BluefinDeviceAccess.ParentSessionId
-                 AND p.UserId=BluefinDeviceAccess.UserId AND p.Shared=0 AND p.ValidUntil>=?
+                 AND p.UserId=BluefinDeviceAccess.UserId AND p.ValidUntil>=?
                  AND p.DevicePublicKey!=BluefinDeviceAccess.DevicePublicKey
-                 AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)))
+                 AND (p.Shared=0 OR (BluefinDeviceAccess.FriendAccess=0 AND EXISTS (
+                     SELECT 1 FROM BluefinFriendSponsors b WHERE b.Id=p.Id
+                     AND b.FolderId=BluefinDeviceAccess.FolderId)))))
                AND NOT EXISTS(SELECT 1 FROM Permissions WHERE UserId=BluefinDeviceAccess.UserId AND Kind=? AND Value!=0)
                AND EXISTS(SELECT 1 FROM Permissions WHERE UserId=BluefinDeviceAccess.UserId AND Kind=? AND Value!=0)",
         )
@@ -528,6 +531,7 @@ impl Service {
             None,
             ApproveInput {
                 folder_id: Some(folder_id.ok_or_else(failed)?),
+                friend_access: false,
                 registration_id: notice.registration_id.clone(),
                 request_id: approval_request.to_owned(),
                 recipient_fingerprint: notice.recipient_fingerprint.clone(),
@@ -562,8 +566,10 @@ impl Service {
         self.withdraw_access(
             state,
             user,
+            None,
             ApproveInput {
                 folder_id: None,
+                friend_access: false,
                 registration_id: notice.registration_id.clone(),
                 request_id: approval_request.to_owned(),
                 recipient_fingerprint: notice.recipient_fingerprint.clone(),
@@ -641,6 +647,7 @@ impl Service {
         &self,
         state: &AppState,
         user: Uuid,
+        friend_parent: Option<&str>,
         input: ApproveInput,
     ) -> Result<Value, ApiError> {
         let registration = id(&input.registration_id)?;
@@ -665,6 +672,11 @@ impl Service {
             .map_err(storage)?
             .ok_or_else(failed)?;
         let own = guid_to_db(user);
+        if friend_parent.is_some()
+            && row.get::<Option<String>, _>("ParentSessionId").as_deref() != friend_parent
+        {
+            return Err(failed());
+        }
         if !self.access_authority_matches(&row)
             || digest(&row.get::<Vec<u8>, _>("DevicePublicKey")) != fingerprint
             || row
@@ -756,26 +768,28 @@ impl Service {
             return Err(failed());
         }
         let own = guid_to_db(user);
-        // A viewer, even one with storage rights, cannot issue another
-        // handoff. Recheck the authenticated parent inside the writer fence
-        // before both an original approval and an idempotent retry.
-        let mut approved_expires = now().checked_add(SESSION_MS).ok_or_else(failed)?;
-        if let Some(session) = parent {
-            let end: i64 = sqlx::query_scalar(
-                "SELECT ValidUntil FROM BluefinCurrentSessions p WHERE p.Id=? AND p.UserId=?
-                 AND p.Shared=0 AND p.ValidUntil>? AND p.DevicePublicKey!=?
-                 AND NOT EXISTS (SELECT 1 FROM BluefinSharedSessions x WHERE x.SessionId=p.Id)")
-                .bind(session).bind(&own).bind(now()).bind(row.get::<Vec<u8>, _>("DevicePublicKey"))
-                .fetch_optional(&mut *tx).await.map_err(storage)?.ok_or_else(failed)?;
-            approved_expires = approved_expires.min(end);
-        }
+        // Check the exact parent again inside the writer transaction, including
+        // on replay. A friend may issue only a read-only child of this folder.
         let folder = guid_to_db(
             select_folder(&mut tx, user, input.folder_id)
                 .await?
                 .folder_id,
         );
+        let mut approved_expires = now().checked_add(SESSION_MS).ok_or_else(failed)?;
+        if let Some(session) = parent {
+            let end: i64 = sqlx::query_scalar(
+                "SELECT ValidUntil FROM BluefinCurrentSessions p WHERE p.Id=? AND p.UserId=?
+                 AND p.ValidUntil>? AND p.DevicePublicKey!=?
+                 AND (p.Shared=0 OR (?=0 AND EXISTS (
+                     SELECT 1 FROM BluefinFriendSponsors b WHERE b.Id=p.Id AND b.FolderId=?)))")
+                .bind(session).bind(&own).bind(now()).bind(row.get::<Vec<u8>, _>("DevicePublicKey"))
+                .bind(input.friend_access).bind(&folder)
+                .fetch_optional(&mut *tx).await.map_err(storage)?.ok_or_else(failed)?;
+            approved_expires = approved_expires.min(end);
+        }
         let saved_state: String = row.get("State");
         if matches!(saved_state.as_str(), "approved" | "consumed")
+            && row.get::<bool, _>("FriendAccess") == input.friend_access
             && row.get::<Option<String>, _>("FolderId").as_deref() == Some(folder.as_str())
             && row.get::<Option<String>, _>("ParentSessionId").as_deref() == parent
             && row.get::<Option<String>, _>("UserId").as_deref() == Some(own.as_str())
@@ -802,12 +816,12 @@ impl Service {
             return Err(failed());
         }
         let changed = sqlx::query(
-            "UPDATE BluefinDeviceAccess SET State='approved',UserId=?,ApprovalRequestId=?,ApprovedExpires=?,ParentSessionId=?,FolderId=?
+            "UPDATE BluefinDeviceAccess SET State='approved',UserId=?,ApprovalRequestId=?,ApprovedExpires=?,ParentSessionId=?,FolderId=?,FriendAccess=?
              WHERE Id=? AND State='pending' AND Expires>?
                AND NOT EXISTS(SELECT 1 FROM Permissions WHERE UserId=? AND Kind=? AND Value!=0)
                AND EXISTS(SELECT 1 FROM Permissions WHERE UserId=? AND Kind=? AND Value!=0)",
         )
-        .bind(&own).bind(operation.to_vec()).bind(approved_expires).bind(parent).bind(&folder).bind(registration.to_vec()).bind(now())
+        .bind(&own).bind(operation.to_vec()).bind(approved_expires).bind(parent).bind(&folder).bind(input.friend_access).bind(registration.to_vec()).bind(now())
         .bind(&own).bind(i32::from(PermissionKind::IsDisabled))
         .bind(&own).bind(i32::from(PermissionKind::EnableRemoteAccess))
         .execute(&mut *tx).await.map_err(storage)?.rows_affected();
@@ -834,6 +848,8 @@ struct PreviewInput {
 #[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ApproveInput {
+    #[serde(default)]
+    friend_access: bool,
     folder_id: Option<Uuid>,
     registration_id: String,
     request_id: String,
@@ -863,8 +879,8 @@ async fn preview(
     ))
 }
 
-// Delegation always carries the original library grant, never the
-// viewer account. Only the authenticated transport supplies GrantParent.
+// Only the authenticated transport supplies GrantParent. Resolve the
+// library separately from the effective viewer for a read-only introduction.
 async fn grant_account(
     state: &AppState,
     auth: &ferrofin_traits::options::AuthorizationInfo,
@@ -873,12 +889,29 @@ async fn grant_account(
     let user = own_account(auth)?;
     let Some(session) = parent else { return Ok(user) };
     let library: String = sqlx::query_scalar(
-        "SELECT UserId FROM BluefinCurrentSessions
-         WHERE Id=? AND Shared=0 AND ValidUntil>? AND UserId=?",
+        "SELECT p.UserId FROM BluefinCurrentSessions p
+         WHERE p.Id=?1 AND p.ValidUntil>?2 AND ((p.Shared=0 AND p.UserId=?3)
+           OR EXISTS (SELECT 1 FROM BluefinFriendSponsors b WHERE b.Id=p.Id AND b.ViewerId=?3))",
     )
     .bind(&session.0.0).bind(now()).bind(guid_to_db(user))
     .fetch_optional(owner(state)?.db.pool()).await.map_err(storage)?.ok_or_else(failed)?;
     Uuid::parse_str(&library).map_err(|_| failed())
+}
+
+// A browser must be able to name the collection before sending a share
+// offer. A friend sees only the collection in their own narrowed policy.
+async fn libraries(
+    State(state): State<AppState>,
+    parent: Option<axum::Extension<crate::mesh_transport::GrantParent>>,
+    RequireAuth(auth): RequireAuth,
+) -> Result<Json<Value>, ApiError> {
+    let library = grant_account(&state, &auth, parent.as_ref()).await?;
+    let user = own_account(&auth)?;
+    let service = owner(&state)?;
+    service.account_allowed(&state, user).await?;
+    let mut result = service.local_folder_choices(user).await?;
+    result["allowFriendAccess"] = json!(library == user);
+    Ok(Json(result))
 }
 
 async fn approve(
@@ -895,17 +928,29 @@ async fn approve(
 
 async fn withdraw(
     State(state): State<AppState>,
+    parent: Option<axum::Extension<crate::mesh_transport::GrantParent>>,
     RequireAuth(auth): RequireAuth,
     Json(input): Json<ApproveInput>,
 ) -> Result<Json<Value>, ApiError> {
-    let user = own_account(&auth)?;
+    let library = grant_account(&state, &auth, parent.as_ref()).await?;
+    let friend = if own_account(&auth)? == library {
+        None
+    } else {
+        Some(parent.as_ref().ok_or_else(failed)?.0.0.as_str())
+    };
     Ok(Json(
-        owner(&state)?.withdraw_access(&state, user, input).await?,
+        owner(&state)?
+            .withdraw_access(&state, library, friend, input)
+            .await?,
     ))
 }
 
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
+        .route(
+            "/Bluefin/Accounts/Mesh/DeviceAccess/Libraries",
+            get(libraries),
+        )
         .route("/Bluefin/Accounts/Mesh/DeviceAccess/Preview", post(preview))
         .route("/Bluefin/Accounts/Mesh/DeviceAccess/Approve", post(approve))
         .route(

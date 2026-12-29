@@ -12,6 +12,18 @@ use zeroize::Zeroizing;
 #[cfg(target_arch = "wasm32")]
 pub use crate::web_device_links::remote::HostWindow;
 #[cfg(target_arch = "wasm32")]
+pub use crate::library_handoff::Collection;
+
+#[cfg(target_arch = "wasm32")]
+pub struct ShareChoices {
+    pub folders: Vec<(Collection, String)>,
+    pub allow_friend: bool,
+}
+#[cfg(target_arch = "wasm32")]
+pub async fn share_choices(route: String) -> Result<ShareChoices> {
+    crate::mesh::library_links::share_choices(&route).await
+}
+#[cfg(target_arch = "wasm32")]
 pub use crate::web_device_links::remote::{IncomingScreen, RemoteTarget, ScreenRoute};
 #[cfg(target_arch = "wasm32")]
 pub use mesh_connect::browser::watch::{AppCommand, ScreenIntent};
@@ -44,7 +56,7 @@ pub enum Action {
     #[cfg(target_arch = "wasm32")]
     StopSharing(String),
     #[cfg(target_arch = "wasm32")]
-    LibraryAccess(String, String, bool),
+    LibraryAccess(String, String, Option<Collection>),
     #[cfg(target_arch = "wasm32")]
     AutomaticSharing(String, bool),
     #[cfg(target_arch = "wasm32")]
@@ -353,8 +365,8 @@ impl Devices {
             Action::AutomaticSharing(route, enabled) => {
                 json!({"operation":"automaticSharing","route":route,"enabled":enabled})
             }
-            Action::LibraryAccess(id, route, grant) => {
-                json!({"operation":"libraryAccess","id":id,"route":route,"grant":grant})
+            Action::LibraryAccess(id, route, collection) => {
+                json!({"operation":"libraryAccess","id":id,"route":route,"grant":collection.is_some(),"collection":collection})
             }
             Action::StopSharing(id) => json!({"operation":"stopSharing","id":id}),
             Action::ShowDeviceOnly(seconds) => {

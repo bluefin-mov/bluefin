@@ -8,6 +8,7 @@ pub(crate) struct Viewer {
     pub(crate) folder: Uuid,
     pub(crate) user: Uuid,
     pub(crate) requests: bool,
+    pub(crate) friend_access: bool,
     pub(crate) storage: bool,
 }
 
@@ -20,7 +21,7 @@ impl Service {
         library: Uuid,
     ) -> Result<Option<Viewer>, ApiError> {
         let row = sqlx::query(
-            "SELECT v.SessionId, v.ViewerId, v.CanRequest, v.CanStore,
+            "SELECT v.SessionId, v.ViewerId, v.CanRequest, v.CanStore, a.FriendAccess,
                     f.FolderId, x.ViewerId IS NOT NULL AS scoped
              FROM BluefinDeviceAccess a
              LEFT JOIN BluefinSessionViewers v ON v.SessionId=a.SessionId
@@ -34,6 +35,7 @@ impl Service {
         .map_err(storage)?;
         // Account sign-in already authenticates a viewer directly.
         let Some(row) = row else { return Ok(None) };
+        let friend = row.get::<bool, _>("FriendAccess");
         let folder = row
             .get::<Option<String>, _>("FolderId")
             .and_then(|id| Uuid::parse_str(&id).ok())
@@ -52,6 +54,7 @@ impl Service {
                 folder,
                 user,
                 requests: row.get("CanRequest"),
+                friend_access: friend,
                 storage: row.get("CanStore"),
             }));
         }
@@ -99,8 +102,8 @@ impl Service {
         policy.password_reset_provider_id = account.password_reset_provider_id;
         state.users.update_policy(user, &policy).await?;
         let count = sqlx::query(
-            "INSERT INTO BluefinSessionViewers (SessionId,ViewerId)
-             SELECT s.Id,? FROM BluefinCurrentSessions s
+            "INSERT INTO BluefinSessionViewers (SessionId,ViewerId,CanRequest,CanStore)
+             SELECT s.Id,?,a.FriendAccess,a.FriendAccess FROM BluefinCurrentSessions s
              JOIN BluefinDeviceAccess a ON a.SessionId=s.Id AND a.UserId=s.UserId
              JOIN BluefinEligibleFolders f ON f.UserId=s.UserId AND f.FolderId=a.FolderId
              WHERE s.Id=? AND s.UserId=? AND s.Shared=1 AND s.ValidUntil>?",
@@ -122,8 +125,9 @@ impl Service {
             library,
             folder,
             user,
-            requests: false,
-            storage: false,
+            requests: friend,
+            friend_access: friend,
+            storage: friend,
         }))
     }
 }
