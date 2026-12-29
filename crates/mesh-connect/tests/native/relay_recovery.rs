@@ -332,6 +332,31 @@ async fn a_network_notification_burst_recovers_one_surviving_relay_dial() {
         }
     }
     let elapsed = started.elapsed();
+    // A queued hint must not suppress an independent later change. Keep
+    // the first window intact, then require another fully replaced socket.
+    if settled {
+        let remaining = *live.first().unwrap();
+        let next = timeout(RECOVERY_WINDOW, async {
+            endpoint.network_change().await;
+            loop {
+                match relay.events.recv().await.expect("live relay fixture") {
+                    RelayEvent::Held { attempt } => {
+                        live.insert(attempt);
+                    }
+                    RelayEvent::Closed { attempt } => {
+                        live.remove(&attempt);
+                    }
+                    RelayEvent::Rejected { .. } => panic!("fixture rejected a held upgrade"),
+                }
+                if live.len() == 1 && !live.contains(&remaining) && *live.first().unwrap() > latest
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(next.is_ok(), "a later network change was lost");
+    }
     let current_id = endpoint.id();
     connecting.abort();
     let _ = connecting.await;

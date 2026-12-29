@@ -88,8 +88,23 @@ checklist below remains open wherever the evidence is narrower.
   bridge. Present the native library tabs. Hand confirmed external services
   to the OS. Keep the client-boundary scanner unchanged and run it in Forge.
 - [x] Reconcile all [41 Rust exclusions](connect-test-exclusions.md)
-  and the proof suites against signed step logs. Seventeen cases passed separate
-  runs, 23 have documented exclusions and one timing case remains blocked.
+  and the proof suites against signed step logs. Seventeen cases passed
+  separate runs, 23 have documented exclusions and one timing case remains
+  blocked under load despite passing a repeat with CPU affinity.
+- [x] Test the packaged Chromium and WebKit clients against a native ledger.
+  Require independent browser stores, key continuity after locking,
+  unrelated installation denial, replay refusal, revocation and no external
+  requests during this operation. The test uses a simulated pairing decision.
+- [x] Exercise a fresh viewer grant with the normal NAS router, an independent
+  pin, a recovered browser journal and a new proof on each connection.
+  The positive test uses a Rust client and a synthetic collection.
+- [x] Rehearse replacement with a disposable encrypted account, a fresh
+  installation and offline recovery. Preserve account identity, retire
+  both old members and reject the old backup at the new checkpoint. A
+  reference rolled back together with its backup cannot detect that rollback.
+- [x] Combine pending network hints before the interface scan. Keep the
+  two-second recovery limit for 64 notifications and require another fresh
+  dial on a subsequent independent notification.
 - [ ] Connect native consent UI and authenticated history exchange to the
   browser request and receipt. Enforce the same history on ordinary NAS
   sessions and all non-mesh entry points. Provision and rotate independent
@@ -302,6 +317,22 @@ Ordinary installations still use their current compatibility routes. They
 need migration and a trusted configuration before this restriction can be
 made mandatory. Separate TV transports, personal Remote, the native consent
 UI and installed-browser approval delivery still require qualification.
+
+## Replacing all installations
+
+On a verified native installation, provide `Ledger::restore` a fresh vault
+key and installation, a new ledger path, a trusted checkpoint, public
+signed history, the offline archive and the separate recovery credential.
+The native host must validate the reference head independently, serialize
+replacement with other changes and protect the replacement wrapping key.
+The method checks the history, issues a new root-approved administrator
+and writes a fresh encrypted ledger. It never overwrites the old ledger.
+Reopen the new vault, independently advance the reference head and retire
+old receiver policies before declaring recovery complete. Enrollment alone
+does not restore library, storage or Remote permission. Retain valid grants
+for explicit reauthorization and preserve backups through verification.
+The disconnected old copy still works with a stale pin. Recovery beyond
+the supported history and membership limits needs a separate migration.
 
 ## Migration and operational limits
 
