@@ -437,9 +437,10 @@ async fn stream_response(
         .write_all(output.as_bytes())
         .await
         .map_err(|_| failure())?;
+    let mut scratch = Vec::new();
     loop {
         let Some(bytes) = connection
-            .receive_response_part(binary)
+            .receive_response_part_into(binary, &mut scratch)
             .await
             .map_err(|_| failure())?
         else {
@@ -461,7 +462,7 @@ async fn stream_response(
                 .await
                 .map_err(|_| failure())?;
         }
-        tokio::time::timeout(Duration::from_secs(20), local.write_all(&bytes))
+        tokio::time::timeout(Duration::from_secs(20), local.write_all(bytes))
             .await
             .map_err(|_| failure())?
             .map_err(|_| failure())?;
