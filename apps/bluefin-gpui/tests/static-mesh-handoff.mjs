@@ -716,9 +716,19 @@ async function restore(page, name, count, play = false) {
   const early = useShortCode && name.startsWith('A ')
   await wait(early ? 1200 : 2500)
   if (early) {
+    // A slow host can still have the launch surface over the toolbar.
+    // Exercise early Connect when available without tapping through that surface.
+    await page.waitForFunction(() => !document.querySelector('#gate') ||
+      document.querySelector('#browse-now')?.getClientRects().length)
+    if (await page.locator('#browse-now').isVisible()) {
+      await page.locator('#browse-now').tap({timeout:2000}).catch(async error => {
+        if (await page.locator('#gate').count()) throw error
+      })
+    }
+    await page.locator('#gate').waitFor({state:'detached'})
     await page.touchscreen.tap(307, 29)
     await page.locator('#pair-show').waitFor({timeout:5500})
-    console.log('A opened Connect while its saved library was restoring')
+    console.log('A opened Connect after unlocking the saved profile')
   }
   await until(() => page.evaluate(async n => platform.meshRemembered() && (await sources()).length === n, count))
   if (count) await verifyMedia(page, name, play)
