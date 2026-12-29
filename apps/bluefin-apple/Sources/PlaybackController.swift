@@ -516,6 +516,35 @@ import Network
         return "This stream could not be played. \(guidance)"
     }
 
+    #if DEBUG && os(tvOS)
+    // A successful recovery replaces both the player and its proxy. Collect
+    // bounded facts before that happens, without holding up the fallback.
+    private func observeStartupFailure(_ item: AVPlayerItem) {
+        let event = item.errorLog()?.events.last
+        let message = event?.errorComment?.lowercased() ?? ""
+        let kinds = ["playlist", "manifest", "segment", "decoder", "codec", "format",
+                     "http", "unsupported", "invalid", "parse", "range", "bandwidth",
+                     "continuity", "timed out", "variant", "response", "track", "media file"]
+        let facts = kinds.filter { message.contains($0) }.joined(separator: ",")
+        let error = item.error as NSError?
+        let code = (error?.userInfo[NSUnderlyingErrorKey] as? NSError)?.code
+        func log(_ text: String) {
+            try? FileHandle.standardOutput.write(contentsOf: Data(("Bluefin QA " + text + "\n").utf8))
+        }
+        log("native=\(error?.code ?? 0) underlying=\(code ?? 0) event=\(event?.errorStatusCode ?? 0) flags=\(facts)")
+        guard let proxyId else { return }
+        Task {
+            let response: MediaFailureReply? = try? await RustBridge.call(
+                "playbackProxyFailure", fields: ["proxyId": proxyId])
+            if let detail = response?.failure {
+                log("proxy=\(detail.stage.rawValue) status=\(detail.upstreamStatus ?? 0) playlist=\(detail.playlist == true)")
+            } else {
+                log(response == nil ? "proxy=unknown" : "proxy=clear")
+            }
+        }
+    }
+    #endif
+
     private func ownsObservedItem(_ native: AVPlayerItem) -> Bool {
         guard currentNativeItem === native else { return false }
         // AVQueuePlayer can eject a failed song before its KVO callback reaches
@@ -531,6 +560,11 @@ import Network
                 guard let self, !self.stopped, self.ownsObservedItem(playerItem) else { return }
                 self.isPlaying = self.item.Type == "Audio" ? self.player.rate > 0 : self.player.timeControlStatus == .playing
                 if playerItem.status == .failed {
+                    #if DEBUG && os(tvOS)
+                    if ProcessInfo.processInfo.arguments.contains("--bluefin-resume-check") {
+                        self.observeStartupFailure(playerItem)
+                    }
+                    #endif
                     if self.recoverVideo() { return }
                     var message = self.isSharedSong ? "This shared song is no longer available."
                         : Self.streamFailureMessage(for: playerItem)

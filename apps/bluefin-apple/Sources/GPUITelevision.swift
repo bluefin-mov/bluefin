@@ -848,6 +848,24 @@ private struct ShelfDetail: View {
                 }
                 log("target feature=\(focus().contains("feature-start"))")
                 guard focus().contains("feature-start") else { log("no feature"); return }
+                // A featured recommendation can be unplayed. In row mode use
+                // the real Play key on the first focused Home card. Shelf order
+                // is customizable, so still validate the resulting handle below.
+                let row = ProcessInfo.processInfo.arguments.contains("--bluefin-resume-row")
+                if row {
+                    for _ in 0..<80 where store.loading || store.home.resume.isEmpty {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                    }
+                    guard self.clock === link, library.current, store.playback == nil,
+                          focus().contains("Home page feature-start") else { log("unavailable"); return }
+                    for _ in 0..<3 {
+                        guard self.receive(.down) else { break }
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        if focus().contains("Home page card-") { break }
+                    }
+                    guard focus().contains("Home page card-") else { log("no card"); return }
+                    log("row focused")
+                }
                 // The displayed feature can rotate or remain selected across a home
                 // refresh. Its Play button need not point at resume.first.
                 let candidates = store.home.resume
@@ -860,7 +878,7 @@ private struct ShelfDetail: View {
                           let saved = candidates.first(where: { MediaItem.matchesID(item.Id, $0.Id) }),
                           saved.resumeTicks == item.resumeTicks else {
                         declined = true
-                        log("skipped selection without matching resume point")
+                        log(item.resumeTicks == 0 ? "skipped unplayed selection" : "skipped inconsistent selection")
                         return false
                     }
                     selection = item
@@ -874,7 +892,7 @@ private struct ShelfDetail: View {
                     library.resumeCheck = nil
                     store.startupObservation = nil
                 }
-                guard self.receive(.select) else { log("select rejected"); return }
+                guard self.receive(row ? .playPause : .select) else { log("select rejected"); return }
                 var initialPosition: Double?
                 var previousState = "", played: Double?
                 for _ in 0..<460 {
