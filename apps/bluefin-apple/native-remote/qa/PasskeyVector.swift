@@ -23,6 +23,27 @@ import CryptoKit
         precondition((try? NativeRemotePasskey.key(material, id: id, authenticator: noVerification)) == nil)
         precondition((try? NativeRemotePasskey.key(material, id: Data(), authenticator: header)) == nil)
         precondition((try? NativeRemotePasskey.key(material, id: id, authenticator: Data())) == nil)
-        print("Web-compatible derivation and five rejected invalid cases passed")
+        let nonce = Data(repeating: 0xff, count: 32)
+        let encoded = String(repeating: "_", count: 42) + "8"
+        let input = ["type":"webauthn.get", "challenge":encoded, "origin":"https://bluefin.mov"]
+        func accepted(_ fields: [String:Any], _ expected: Data) throws -> Bool {
+            NativeRemotePasskey.matches(try JSONSerialization.data(withJSONObject: fields), challenge: expected)
+        }
+        let positive = try accepted(input, nonce)
+        precondition(positive)
+        let replay = try accepted(input, Data(repeating: 1, count: 32))
+        precondition(!replay)
+        for (field, value) in [("type", "webauthn.create"), ("challenge", encoded + "="),
+                                ("origin", "https://example.org"), ("crossOrigin", "false")] {
+            var invalid = input
+            invalid[field] = value
+            let matched = try accepted(invalid, nonce)
+            precondition(!matched)
+        }
+        var cross: [String:Any] = input
+        cross["crossOrigin"] = true
+        let nested = try accepted(cross, nonce)
+        precondition(!nested)
+        print("Remote derivation, assertion binding and eleven invalid cases passed")
     }
 }

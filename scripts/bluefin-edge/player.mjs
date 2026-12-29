@@ -5,10 +5,30 @@
 import availability from './availability.mjs'
 import {appleMusicToken} from './apple-music-token.mjs'
 
+// Only a release binding generated from the two signed apps can supply IDs.
+// Never infer an app ID from a request, a bundle name or a team ID.
+const association = '/.well-known/apple-app-site-association'
+function appleAssociation(request, env) {
+  const reject = () => new Response(null, {status:404, headers:{'Cache-Control':'no-store'}})
+  if (request.url !== 'https://bluefin.mov' + association ||
+      !['GET','HEAD'].includes(request.method)) return reject()
+  const apps = env?.BLUEFIN_REMOTE_WEB_CREDENTIALS?.webcredentials?.apps
+  if (!Array.isArray(apps) || apps.length !== 2 ||
+      !apps.every(id => typeof id === 'string' && /^[A-Z0-9]{10}\.mov\.bluefin\.app(?:\.mac)?$/.test(id)) ||
+      apps.filter(id => id.endsWith('.mac')).length !== 1) return reject()
+  const body = JSON.stringify({webcredentials:{apps}})
+  return new Response(request.method === 'HEAD' ? null : body, {headers:{
+    'Cache-Control':'public, max-age=300, no-transform',
+    'Content-Type':'application/json', 'Content-Length':String(body.length),
+    'X-Content-Type-Options':'nosniff', 'Referrer-Policy':'no-referrer'
+  }})
+}
+
 const compressedPlayer = /^\/assets\/[a-f0-9]{24}\/bluefin\.wasm\.br\.bin$/
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url)
+    if (url.pathname === association) return appleAssociation(request, env)
     if (url.pathname === '/catalog/apple-music/token') {
       // Workers may represent an empty POST as a stream. Verify EOF before
       // passing the same empty request shape as a native browser fetch.

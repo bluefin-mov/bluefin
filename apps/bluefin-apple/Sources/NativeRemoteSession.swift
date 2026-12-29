@@ -30,6 +30,25 @@ enum NativeRemotePasskey {
     private static let rp = "bluefin.mov"
     private static let origin = "https://bluefin.mov"
 
+    private struct Assertion: Decodable {
+        let type: String
+        let challenge: String
+        let origin: String
+        let crossOrigin: Bool?
+    }
+
+    // AuthenticationServices supplies the assertion. Bind this exact response
+    // to the request before deriving the key used in the peer proof.
+    static func matches(_ clientData: Data, challenge: Data) -> Bool {
+        guard challenge.count == 32, clientData.count <= 8192,
+              let data = try? JSONDecoder().decode(Assertion.self, from: clientData),
+              data.type == "webauthn.get", data.origin == origin, data.crossOrigin != true else {return false}
+        let expected = challenge.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return data.challenge == expected
+    }
+
     // Same PRF salt, credential ID encoding and HKDF scope as vault.js.
     static func key(_ material: SymmetricKey, id: Data, authenticator: Data) throws -> SymmetricKey {
         guard !id.isEmpty, id.count <= 1023, material.bitCount == 256,
@@ -53,6 +72,7 @@ enum NativeRemotePasskey {
         request.userVerificationPreference = .required
         request.prf = .inputValues(.init(saltInput1: Data(("bluefin/library-return/1 " + origin).utf8)))
         guard case .passkeyAssertion(let assertion) = try await controller.performRequest(request),
+              matches(assertion.rawClientDataJSON, challenge: challenge),
               let material = assertion.prf?.first else {throw CocoaError(.userCancelled)}
         try Task.checkCancellation()
         return try key(material, id: assertion.credentialID, authenticator: assertion.rawAuthenticatorData)
@@ -90,6 +110,7 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
     private var used = false
     private var retired = false
     private var pickerOwned = false
+    private var connected = false
     private var selected: SCContentFilter?
 
     func stop() {
@@ -108,7 +129,7 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
 
     func share(controller: AuthorizationController,
                current: @escaping @MainActor () -> NativeRemoteLink?,
-               publish: @escaping @Sendable (Data) -> Void) async throws {
+               update: @escaping @MainActor @Sendable (String) -> Void) async throws {
         guard !used, !retired, let link = current() else { throw CocoaError(.userCancelled) }
         used = true
         defer { stop(); video = nil; selected = nil; source = nil }
@@ -121,6 +142,7 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
             pickerOwned = true
             picker.add(self)
             picker.isActive = true
+            update("Choose a screen or window to share.")
             selected = try await withCheckedThrowingContinuation { pending in
                 choice = pending
                 picker.present()
@@ -137,13 +159,21 @@ final class NativeRemoteShare: NSObject, SCContentSharingPickerObserver {
             let width = Int(x * factor / 2) * 2, height = Int(y * factor / 2) * 2
             guard width > 0, height > 0 else { throw CocoaError(.featureUnsupported) }
             let fps: UInt32 = width * height > 1920 * 1080 ? 60 : 120
-            let call = NativeRemoteVideo(bound: publish, ready: { [weak self] _, _ in
+            update("Starting Bluefin Connect…")
+            let call = NativeRemoteVideo(bound: { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, !self.retired, self.source != nil, !self.connected else { return }
+                    update("Waiting for the selected device to connect…")
+                }
+            }, ready: { [weak self] _, _ in
                 Task { @MainActor in
                     guard let self, !self.retired, current() == link, let filter = self.selected,
                           let source = self.source else { self?.stop(); return }
+                    self.connected = true
                     do {
                         try await source.start(selection: filter, width: width, height: height)
                         if self.retired { await source.stop() }
+                        else { update("Sharing with the selected device · View only") }
                     } catch { self.stop() }
                 }
             })
@@ -187,6 +217,7 @@ private final class NativeRemoteSurface: @unchecked Sendable {
     private let renderer: AVSampleBufferVideoRenderer
     private let lock = NSLock()
     private var stopped = false
+    private var hasEnqueued = false
 
     @MainActor init() {
         layer.videoGravity = .resizeAspect
@@ -197,7 +228,7 @@ private final class NativeRemoteSurface: @unchecked Sendable {
         lock.withLock { stopped = true; renderer.flush(removingDisplayedImage: true) }
     }
 
-    func submit(_ pixel: CVPixelBuffer, _ pts: Int64) -> Bool {
+    func submit(_ pixel: CVPixelBuffer, _ pts: Int64, firstFrame: () -> Void) -> Bool {
         lock.withLock {
             guard !stopped, renderer.status != .failed else {return false}
             guard renderer.isReadyForMoreMediaData else {return true}
@@ -213,6 +244,7 @@ private final class NativeRemoteSurface: @unchecked Sendable {
                 let first = attachments.first else {return false}
             first[kCMSampleAttachmentKey_DisplayImmediately] = true
             renderer.enqueue(sample)
+            if !hasEnqueued { hasEnqueued = true; firstFrame() }
             return true
         }
     }
@@ -239,34 +271,58 @@ private struct NativeRemoteCanvas: UIViewRepresentable {
 private final class NativeRemotePlayer: ObservableObject {
     let surface = NativeRemoteSurface()
     private var call: NativeRemoteVideo?
-    @Published var status = "Verifying your passkey…"
+    enum State: Equatable {
+        case authenticating, connecting, buffering, viewing, ended(String)
+        var message: String {
+            switch self {
+            case .authenticating: "Verifying your passkey…"
+            case .connecting: "Connecting to your computer…"
+            case .buffering: "Waiting for the first frame…"
+            case .viewing: ""
+            case .ended(let message): message
+            }
+        }
+    }
+    @Published private(set) var state = State.authenticating
     private var retired = false
 
     func stop() {
+        guard !retired else {return}
         retired = true
         call?.stop()
         surface.retire()
     }
 
     func play(peer: BluefinDevicePeer, links: BluefinDeviceLinks, controller: AuthorizationController) async {
-        guard !retired, let original = links.remoteLink(for: peer) else {status = "This device is unavailable.";return}
+        guard !retired, let original = links.remoteLink(for: peer) else {
+            state = .ended("This device is unavailable in Connect.")
+            return
+        }
         do {
             let key = try await NativeRemotePasskey.unlock(controller)
             guard !retired, !Task.isCancelled, original == links.remoteLink(for: peer) else {
-                status = "This device has disconnected."
+                state = .ended("This device has disconnected.")
                 return
             }
             let video = NativeRemoteVideo(ready: { [weak self] _, _ in
-                Task { @MainActor in if let self, !self.retired { self.status = "" } }
-            }, present: { [surface] pixel, pts in surface.submit(pixel, pts) })
+                Task { @MainActor in
+                    if let self, !self.retired, self.state == .connecting { self.state = .buffering }
+                }
+            }, present: { [surface, weak self] pixel, pts in
+                surface.submit(pixel, pts) {
+                    Task { @MainActor [weak self] in
+                        if let self, !self.retired { self.state = .viewing }
+                    }
+                }
+            })
             call = video
             links.bindRemote(peer, video: video, surfaceStop: { [weak self] in self?.stop() })
-            defer { links.releaseRemote(video); stop() }
-            status = "Connecting to your computer…"
+            defer { links.releaseRemote(video); stop(); call = nil }
+            state = .connecting
             let completed = await video.connect(original, key: key, fps: 0)
-            status = completed ? "Sharing ended." : "This computer isn’t sharing a compatible screen."
+            state = .ended(completed ? "Sharing ended." : "Couldn’t connect. Check that your Mac is sharing with this device.")
         } catch {
-            status = "Use the same personal Bluefin passkey on both devices."
+            state = .ended("Passkey verification didn’t finish. Use the same personal Bluefin passkey on both devices.")
         }
     }
 }
@@ -286,18 +342,15 @@ struct NativeRemoteDevices: View {
         let session = NativeRemoteShare()
         host = session
         links.bindShare(peer, host: session)
-        notice = "Choose what to share with this device."
+        notice = "Verifying your passkey…"
         Task { @MainActor in
             defer {
                 links.releaseShare(session)
                 if host === session {host = nil}
             }
             do {
-                try await session.share(controller: controller, current: {links.remoteLink(for: peer)}) { _ in
-                    // The existing Connect journal already has this installation's route.
-                    Task { @MainActor in
-                        if host === session {notice = "Ready for your device. Keep Remote open."}
-                    }
+                try await session.share(controller: controller, current: {links.remoteLink(for: peer)}) { message in
+                    if host === session {notice = message}
                 }
                 notice = "Sharing ended."
             } catch {
@@ -308,10 +361,15 @@ struct NativeRemoteDevices: View {
     #endif
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if !links.meshPaused {
+            if links.meshPaused {
+                Label("Resume Bluefin Connect to use Remote.", systemImage: "pause.circle")
+            } else if links.peers.isEmpty {
+                Label("Link your computer in Bluefin Connect to see it here.", systemImage: "desktopcomputer")
+            } else {
+                Text("View a shared screen using your personal passkey. Library access alone can’t start a session.")
+                    .font(.subheadline).foregroundStyle(.secondary)
                 ForEach(links.peers) { peer in
-                    if links.remoteLink(for: peer) != nil {
-                        NativeRemoteDeviceRow(peer: peer, view: {selection = peer}, share: {
+                        NativeRemoteDeviceRow(peer: peer, available: links.remoteLink(for: peer) != nil, view: {selection = peer}, share: {
                             #if targetEnvironment(macCatalyst)
                             share(peer)
                             #endif
@@ -319,7 +377,6 @@ struct NativeRemoteDevices: View {
                         #if targetEnvironment(macCatalyst)
                         .disabled(host != nil)
                         #endif
-                    }
                 }
             }
             #if targetEnvironment(macCatalyst)
@@ -337,13 +394,15 @@ struct NativeRemoteDevices: View {
 
 private struct NativeRemoteDeviceRow: View {
     let peer: BluefinDevicePeer
+    let available: Bool
     let view: () -> Void
     let share: () -> Void
     @AppStorage private var alias: String
     @State private var editing = false
     @State private var draft = ""
-    init(peer: BluefinDevicePeer, view: @escaping () -> Void, share: @escaping () -> Void) {
+    init(peer: BluefinDevicePeer, available: Bool, view: @escaping () -> Void, share: @escaping () -> Void) {
         self.peer = peer
+        self.available = available
         self.view = view
         self.share = share
         let key = SHA256.hash(data: Data(peer.endpointID + peer.certificateSHA256))
@@ -359,13 +418,21 @@ private struct NativeRemoteDeviceRow: View {
                 Button {draft = alias;editing = true} label: { Image(systemName: "pencil") }
                     .accessibilityLabel("Name this device")
             }
-            HStack {
-                Button("View screen", action: view)
-                #if targetEnvironment(macCatalyst)
-                Button("Share this Mac", action: share)
-                #endif
-            }.buttonStyle(.bordered)
+            if available {
+                HStack {
+                    Button(action: view) { Label("View screen", systemImage: "rectangle.on.rectangle") }
+                        .buttonStyle(.borderedProminent).accessibilityIdentifier("remoteViewScreen")
+                    #if targetEnvironment(macCatalyst)
+                    Button("Share this Mac", action: share)
+                        .buttonStyle(.bordered).accessibilityIdentifier("remoteShareMac")
+                    #endif
+                }
+            } else {
+                Label("No current Connect route", systemImage: "network.slash")
+                    .foregroundStyle(.secondary).font(.subheadline)
+            }
         }
+        .padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
         .alert("Name this device", isPresented: $editing) {
             TextField("Device name", text: $draft)
             Button("Save") { alias = String(draft.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48)) }
@@ -378,6 +445,18 @@ private struct NativeRemoteDeviceRow: View {
 private struct NativeRemoteViewer: View {
     let peer: BluefinDevicePeer
     let links: BluefinDeviceLinks
+    @State private var attempt = UUID()
+    var body: some View {
+        NativeRemoteAttempt(peer: peer, links: links) { attempt = UUID() }
+            .id(attempt)
+    }
+}
+
+@MainActor
+private struct NativeRemoteAttempt: View {
+    let peer: BluefinDevicePeer
+    let links: BluefinDeviceLinks
+    let reconnect: () -> Void
     @Environment(\.authorizationController) private var controller
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
@@ -385,7 +464,18 @@ private struct NativeRemoteViewer: View {
     var body: some View {
         ZStack {
             NativeRemoteCanvas(surface: player.surface).ignoresSafeArea()
-            if !player.status.isEmpty { Text(player.status).padding().foregroundStyle(.white) }
+            if player.state != .viewing {
+                VStack(spacing: 16) {
+                    Text(player.state.message).foregroundStyle(.white).multilineTextAlignment(.center)
+                    if case .ended = player.state {
+                        Button("Reconnect") { player.stop(); reconnect() }
+                            .buttonStyle(.borderedProminent).disabled(phase != .active)
+                            .accessibilityIdentifier("remoteReconnect")
+                    } else {
+                        ProgressView().tint(.white)
+                    }
+                }.padding()
+            }
         }
         .overlay(alignment: .topTrailing) {
             Button("Disconnect") { player.stop(); dismiss() }
