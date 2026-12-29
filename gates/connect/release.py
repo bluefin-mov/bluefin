@@ -164,7 +164,7 @@ def check(commit):
             print("Verified all 256 game loopback acknowledgements", file=sys.stderr)
         if name == "bluefin-connect":
             counts, ignored, blockers = inventory(receipt, digests[-1])
-            require(counts == dict(connect=32, remote=19, screen=34), "Proof mutation totals changed")
+            require(counts == dict(connect=39, remote=19, screen=34), "Proof mutation totals changed")
             print(f"Signed mutation counts {counts}, total {sum(counts.values())}", file=sys.stderr)
             print(f"Reviewed {ignored} ignored tests, {blockers} open qualification blockers", file=sys.stderr)
     require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),

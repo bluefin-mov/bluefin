@@ -787,7 +787,26 @@ try {
     assert(await a.evaluate(async () => (await platform.recentMeshHome('0'.repeat(64))) === undefined))
     console.log('Protected Home metadata saved. Different account scope returned no rows.')
   }
-  if (automaticStorage) {
+  if (env.BLUEFIN_TEST_INVITE_RESTORE === '1') {
+    stage = 'Restore verified Home while a 24-hour invitation is open'
+    await a.touchscreen.tap(307,29)
+    await a.locator('#pair-expiry').selectOption('86400')
+    await a.locator('#pair-show').tap()
+    await a.locator('#pair-qr[src]').waitFor()
+    const original = await a.locator('#pair-link').inputValue()
+    assert(original.length > 0)
+    await a.reload({waitUntil:'domcontentloaded'})
+    await unlock(a)
+    await a.locator('#gate').waitFor({state:'detached'})
+    await verifyMedia(a,'Restored library with invitation open')
+    await a.touchscreen.tap(307,29)
+    await a.locator('#pair-qr[src]').waitFor()
+    assert(original === await a.locator('#pair-link').inputValue(), 'Invitation changed on reload')
+    checkGrants(1)
+    assert.deepEqual(failures,[])
+    clearTimeout(timer)
+    console.log('Home reopened with the same library and the original invitation still open.')
+  } else if (automaticStorage) {
     await automaticStorageTest(a)
     assert.deepEqual(failures, [])
     clearTimeout(timer)

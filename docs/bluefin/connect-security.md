@@ -146,7 +146,9 @@ checklist below remains open wherever the evidence is narrower.
 - [x] Offer **Remember this browser** without a provider. Derive separate
   nonextractable journal, grant, local media and preference keys from a
   browser-local key using HKDF-SHA-384. Preserve the encrypted device
-  journal across lock. Require a separate library grant. Block direct account
+  journal across lock. Recheck the saved library even with an outstanding
+  invitation. Its owner still checks the session and returns the current
+  user. Require a separate library grant. Block direct account
   invitations, onward library grants and publishing a Remote directory from
   this restricted profile. Keep temporary and personal profiles separate.
 - [ ] Qualify end-to-end approval on a physical trusted device, automatic
@@ -486,8 +488,12 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
   variants brought the breakdown to 27, 19 and 34 (80 total) at
   `fa79e035b`. Two additional Kani harnesses cover listener selection and
   non-expanding lease updates. Their six reachability checks bring the
-  total to 26. The candidate requires 32, 19 and 34 rejected variants
-  (85 total). These predicates do not cover the file system or OS.
+  total to 26. A third bounded model explores 956 distinct states for
+  approval, staged publication, restore, expiry and two successive
+  withdrawals. It assumes trusted signatures, monotonic time and an
+  independent pin. It rejects seven mutations. The candidate requires
+  39, 19 and 34 rejected variants (92 total). These checks do not model
+  the file system, OS, scheduling fairness or full protocol implementation.
   The release verifier checks each signed step separately. These counts
   measure specific counterexamples, not percentages of coverage. The recovery model
   explored 5,696 distinct states with two replacement candidates, two of
