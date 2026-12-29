@@ -41,6 +41,8 @@ unsafe extern "C" {
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
     pub static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: Obj;
+    pub static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: Obj;
+    pub static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: Obj;
     pub static kVTCompressionPropertyKey_EncoderID: Obj;
     pub static kVTVideoEncoderList_EncoderID: Obj;
     pub static kVTVideoEncoderList_IsHardwareAccelerated: Obj;

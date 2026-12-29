@@ -456,7 +456,14 @@ user data, keys and installed services.
 
 ## Remote on linked devices
 
-Choose **Remote** in More or Settings. On iPhone and iPad, **Open personal
+Choose **Remote** in More or Settings. The opt-in
+[native Remote build](native-remote/README.md) adds direct Connect sessions
+to the personal device list on iPhone, iPad and Mac Catalyst. The Mac can
+offer display sharing, input and system audio. This build requires signed
+passkey support on both devices. A public web link and the optional gateway
+are available under **Browser and gateway options**.
+
+In the standard app on iPhone and iPad, **Open personal
 Remote** presents the website in Safari Services. **Open in default browser**
 is also available and is the primary action on Mac Catalyst. If your devices
 are already linked in a Safari profile, choose **Copy link for Safari** and

@@ -80,6 +80,16 @@ impl Frame {
         }
     }
 
+    pub fn try_submit(
+        &self,
+        encoder: &mut Encoder,
+        pts_us: i64,
+        force: bool,
+    ) -> Result<bool, Error> {
+        // SAFETY: the frame is immutable and VideoToolbox retains it as needed.
+        unsafe { encoder.try_submit(self.0.0, pts_us, force) }
+    }
+
     pub fn encode(
         &self,
         encoder: &mut Encoder,
@@ -108,6 +118,39 @@ mod tests {
                 Err(Error::Configuration)
             ));
         }
+    }
+
+    #[test]
+    fn bounded_stream_delivers_tail_and_forced_idr_in_order() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let mut enc = Encoder::interactive(1280, 720, 120, 5_000_000)
+            .unwrap()
+            .with_delivery(move |unit| tx.try_send(unit).is_ok())
+            .unwrap();
+        for i in 1..=2 {
+            // Drop the caller's reference immediately after each submission.
+            assert!(
+                Frame::new(1280, 720, i)
+                    .unwrap()
+                    .try_submit(&mut enc, i as i64, false)
+                    .unwrap()
+            );
+        }
+        enc.drain().unwrap();
+        assert_eq!(enc.pending(), Ok(0));
+        for i in 1..=2 {
+            let unit = rx.try_recv().unwrap().unwrap();
+            assert_eq!(unit.pts_us, i);
+            assert_eq!(unit.keyframe, i == 1);
+        }
+        assert!(
+            Frame::new(1280, 720, 3)
+                .unwrap()
+                .try_submit(&mut enc, 3, true)
+                .unwrap()
+        );
+        enc.drain().unwrap();
+        assert!(rx.try_recv().unwrap().unwrap().keyframe);
     }
 
     #[test]

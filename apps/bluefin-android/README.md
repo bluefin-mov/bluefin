@@ -25,6 +25,27 @@ Back returns without relaunching. With no compatible default browser, verify
 that the menu offers recovery and **Done** remains reachable. On a TV without
 passkey support, open the same link on a phone or computer using your passkey.
 
+### Native video receiver (integration pending)
+
+Android has a view-only rendering adapter for the native AVC stream. It has
+no connection action. The app still needs an owner-passkey-bound personal
+session and a JNI bridge to the protected Rust viewer. A library login,
+gateway approval or return from the browser cannot start this decoder.
+
+The intended consumer binds a visible, focused `NativeRemoteSurface` on the UI
+thread and closes the returned `NativeRemoteVideo` on the serial call worker.
+Its `render` method takes the Rust render callback's microsecond timestamp,
+SPS, PPS and four-byte-length AVCC picture. Absent parameter sets use empty
+arrays. It checks dimensions with Media3, reuses playback's hardware decoder
+selection policy and writes Annex B into MediaCodec's input buffer. Only a
+matching frame-rendered callback can return success. Loss of visibility,
+focus or surface invalidates the binding. The eventual call owner must also
+stop the transport on revocation and close the receiver on every exit.
+
+`NativeRemoteVideoTest` exercises the parser, conversion, reconfiguration
+and receipt rules with a JVM decoder double. Device decoding, presentation
+timing, lifecycle transitions and end-to-end sessions remain unqualified.
+
 ### Optional Moonlight Web gateway
 
 On Android 9 or later, choose **Use Moonlight Web gateway** to open the

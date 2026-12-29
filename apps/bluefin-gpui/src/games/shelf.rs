@@ -248,7 +248,12 @@ impl Games {
                 rows.push(Route(self::Route::Host));
                 rows.extend([2, 1].map(Game));
             }
-            Group::Retro => rows.extend((CLASSICS..PARTIES).map(Game)),
+            Group::Retro => {
+                rows.extend((CLASSICS..PARTIES).map(Game));
+                if CONNECT {
+                    rows.push(Phone)
+                }
+            }
             Group::Emulators => self.system_rows(&mut rows),
             Group::Pc => {
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]

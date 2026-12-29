@@ -42,8 +42,10 @@ SHELL = (APP / "main.cjs", APP / "policy.cjs", APP / "preload.cjs", APP / "packa
          WAYLAND / "src/main.rs", WAYLAND / "src/output.rs", WAYLAND / "Cargo.lock", WAYLAND / "Cargo.toml",
          PROTOCOL.parents[1] / "Cargo.lock", PROTOCOL.parents[1] / "Cargo.toml")
 GRANTS = ROOMS.with_name("resource_grant.rs")
-FILES = (GRANTS, DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
-COVERS = dict(device_introduction_is_bounded=4, app_command_scope=5, linked_media_authority=9, control_frame_is_exact_and_bounded=10, **{"display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
+NATIVE = ROOMS.with_name("native_avc.rs")
+NATIVE_HARNESS = HERE / "native.in"
+FILES = (NATIVE, NATIVE_HARNESS, GRANTS, DISPLAY, *SHELL, *PLATFORM, HOST, EXTENSION, MANIFEST, PROTOCOL, CONTROL, HELD, ROOMS, BRIDGE, LINKED_BRIDGE, OWNER, UI, SETTINGS, VAULT, MEDIA, HARNESS, LINKED, LINKED_HARNESS, PASSKEY, HERE / "verify.py", PLAYBACK / "verify.py", PLAYBACK / "tools.sha256")
+COVERS = dict(device_introduction_is_bounded=4, app_command_scope=5, linked_media_authority=9, control_frame_is_exact_and_bounded=10, **{"native::exact_native_rights": 5, "native::bounded_capture_credits": 4, "native::bounded_view_only": 6, "display::exact_display": 5, "protocol::proof::control_held_transition_is_exact": 7, "protocol::proof::control_release_and_non_edges": 3}, linked_callbacks_observe_retirement=4, linked_passkey_gate_inductive=8, linked_personal_passkeys_both_required=5, linked_grant_stays_exact_and_revoked=7, linked_selection_is_exact=7, one_description_per_direction=4, other_rooms_stay_reusable=2, screen_attempt_is_terminal=3)
 COVERS = dict(sorted(COVERS.items()))
 PROTOCOL_FAULTS = (
     ("control_frame_is_exact_and_bounded", "[0] => Action::Pulse", "[0, ..] => Action::Pulse", "native input needs exact width kind and bounded payload"),
@@ -75,6 +77,22 @@ LINKED_FAULTS = (
      "authority always checks exact live identity certificate and revocation"),
 )
 FAULTS = (
+    ("native::exact_native_rights", "Self(self.0 & peer.0)", "Self(self.0 | peer.0)",
+     "neither peer can add authority"),
+    ("native::exact_native_rights", "self.seen && self.allowed.input()", "self.allowed.input()",
+     "input requires viewer and first picture receipt"),
+    ("native::exact_native_rights", "|| !self.allowed.audio()", "|| false",
+     "audio requires host grant and increasing time"),
+    ("native::bounded_capture_credits", "sent < limit - pending", "sent < limit",
+     "compression and transport must share all picture credits"),
+    ("native::bounded_capture_credits", "sent < limit - pending", "sent <= limit - pending",
+     "compression and transport must share all picture credits"),
+    ("native::bounded_view_only", "if self.approved", "if true",
+     "only fresh approved pictures and earned viewer receipts cross"),
+    ("native::bounded_view_only", "self.last.map_or(key, |last| pts > last)", "self.last.map_or(true, |last| pts >= last)",
+     "only fresh approved pictures and earned viewer receipts cross"),
+    ("native::bounded_view_only", "(View, Event::Rendered) if", "(_, Event::Rendered) if",
+     "only fresh approved pictures and earned viewer receipts cross"),
     ("device_introduction_is_bounded", "0 => Self::Identify", "0 => Self::Preview",
      "discovery cannot request live media"),
     ("linked_media_authority", "self.picture = false;", "self.picture = true;",
@@ -317,6 +335,18 @@ def run(out, archive):
     require(ROOT not in out.parents and not out.exists(), "Expected a new external receipt file")
     inputs = read_inputs()
     source = production(inputs) + "\n" + inputs[LINKED_HARNESS].decode() + "\n" + inputs[CONTROL].decode()
+    avc = inputs[NATIVE].decode()
+    bound, = re.findall(r"^pub const MAX_IN_FLIGHT: u8 = .*?;$", avc, re.M)
+    credit, = re.findall(r"^pub fn has_frame_credit\(.*?^\}", avc, re.M | re.S)
+    grant, = re.findall(r"^#\[derive\(Default, Debug, PartialEq, Eq, Clone, Copy\)\]\nstruct Grant .*?^impl Grant \{.*?^\}", avc, re.M | re.S)
+    perms, = re.findall(r"^#\[derive\(Default, Debug, PartialEq, Eq, Clone, Copy\)\]\npub struct Permissions.*?^impl Permissions \{.*?^\}", avc, re.M | re.S)
+    services, = re.findall(r"^struct Session \{.*?^impl Session \{.*?^\}", avc, re.M | re.S)
+    for fragment in ("state.accept(role, frame)", "Session::new(self.1)", "if ok && bytes == RENDERED",
+                     "self.permits_input(role == ScreenRole::View)", "self.admit_audio(role == ScreenRole::Share",
+                     "bytes == self.allowed.display()", "self.admit(role, event)", "Sample::parse(bytes)",
+                     "Event::Picture(s.pts_us, s.parameters.is_some())"):
+        require(fragment in avc, "Missing native screen grant binding")
+    source += "\n" + inputs[NATIVE_HARNESS].decode().replace("// PRODUCTION_NATIVE_GRANT", bound + "\n" + credit + "\n" + grant + "\n" + perms + "\n" + services)
     # Extract the actual constructor, rectangle and selection logic without
     # linking the platform FFI or making assumptions about monitor ordering.
     platform = inputs[PLATFORM[0]].decode()

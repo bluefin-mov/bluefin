@@ -194,6 +194,24 @@ struct RemoteView: View {
             Text("Scan with your phone’s camera or open this link on a computer. Personal Remote runs on that device. Apple TV has no web browser.")
             Text(verbatim: PersonalRemote.url.absoluteString).font(.headline)
             #endif
+            #if BLUEFIN_NATIVE_REMOTE && os(iOS)
+            if Bundle.main.object(forInfoDictionaryKey: "BluefinPasskeyRelyingPartyID") as? String == "bluefin.mov" {
+                NativeRemoteDevices()
+            }
+            #endif
+            #if BLUEFIN_NATIVE_REMOTE && os(iOS)
+            DisclosureGroup("Browser and gateway options") {
+                otherConnections
+            }
+            #else
+            otherConnections
+            #endif
+            Button("Done") { dismiss() }.bluefinActionStyle()
+        }
+    }
+
+    private var otherConnections: some View {
+        VStack(alignment: .leading, spacing: 14) {
             Text("Unlock bluefin.mov on both devices with the same personal passkey. Choose your device in Remote. If it’s missing, link it in Connect.")
             #if !os(tvOS)
             browserActions
@@ -213,7 +231,6 @@ struct RemoteView: View {
             }
             .bluefinActionStyle()
             .accessibilityIdentifier("openRemoteGateway")
-            Button("Done") { dismiss() }.bluefinActionStyle()
         }
     }
 

@@ -1,7 +1,9 @@
-//! Build unsigned candidates or archive and export an external TestFlight candidate.
+//! Build unsigned candidates, a signed Remote device app, or archive and export an external TestFlight candidate.
 //! Run only inside the admitted Apple build job, after BuildCore.rs.
 #[path = "LegalResources.rs"]
 mod legal_resources;
+#[path = "PasskeyConfiguration.rs"]
+mod passkey_configuration;
 use std::{
     env,
     error::Error,
@@ -204,15 +206,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         requested.as_deref(),
         Some("testflight-ios" | "testflight-tvos")
     );
+    let signed_remote = requested.as_deref() == Some("remote-ios");
     let selection = requested.as_deref().map(|value| {
-        if testflight {
+        if signed_remote {
+            "ios"
+        } else if testflight {
             value.trim_start_matches("testflight-")
         } else {
             value
         }
     });
     if env::args().len() > 2 || selection.is_some_and(|s| !targets.iter().any(|t| t.0 == s)) {
-        return Err("Supply ios-sim, ios, tvos-sim, tvos, testflight-ios, testflight-tvos, or no argument for unsigned candidates".into());
+        return Err("Supply remote-ios, ios-sim, ios, tvos-sim, tvos, testflight-ios, testflight-tvos, or no argument for unsigned candidates".into());
     }
     let release = if testflight {
         Some(ReleaseSettings::from_env()?)
@@ -273,7 +278,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         if !library.join("libbluefin_apple_core.a").is_file() {
             return Err(format!("Missing {triple} core").into());
         }
-        let candidate = if testflight {
+        let candidate = if signed_remote {
+            "remote-ios".to_owned()
+        } else if testflight {
             format!("testflight-{name}")
         } else {
             name.to_owned()
@@ -281,9 +288,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let data = derived.join(&candidate);
         let destination = output.join(&candidate);
         let archive = destination.join(format!("{scheme}.xcarchive"));
-        if testflight {
+        if testflight || signed_remote {
             if data.exists() {
-                return Err("TestFlight archiving requires fresh derived data".into());
+                return Err("Signed apps require fresh derived data".into());
             }
             fs::create_dir(&destination)?;
         }
@@ -312,6 +319,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "BLUEFIN_LEGAL_FILELIST_DIR={}",
                 legal_tool.lists.display()
             ));
+        if scheme == "Bluefin" && env::var("BLUEFIN_NATIVE_REMOTE").as_deref() == Ok("1") {
+            if passkey_configuration::from_env(true)?.as_deref() != Some("bluefin.mov") {
+                return Err(
+                    "Native Remote requires the matching bluefin.mov passkey identity".into(),
+                );
+            }
+            command.args([
+                "BLUEFIN_REMOTE_DOMAIN=bluefin.mov",
+                "BLUEFIN_IOS_ENTITLEMENTS=BluefinRemote.entitlements",
+                "OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1",
+            ]);
+        }
         if let Some(build) = &build_number {
             command.arg(format!("CURRENT_PROJECT_VERSION={build}"));
         }
@@ -332,6 +351,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 command.arg("-allowProvisioningUpdates");
             }
             command.arg("archive");
+        } else if signed_remote {
+            passkey_configuration::configure_remote_signing(&mut command)?;
+            command.arg("build");
         } else {
             command.arg("CODE_SIGNING_ALLOWED=NO").arg("build");
         }
@@ -346,8 +368,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
             continue;
         }
-        fs::create_dir_all(&destination)?;
         let bundle = format!("{scheme}.app");
+        if signed_remote {
+            passkey_configuration::retain_signed(
+                &data.join("Build/Products").join(products).join(&bundle),
+                &destination.join(&bundle),
+            )?;
+            continue;
+        }
+        fs::create_dir_all(&destination)?;
         copy_tree(
             &data.join("Build/Products").join(products).join(&bundle),
             &destination.join(&bundle),

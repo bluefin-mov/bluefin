@@ -2,6 +2,9 @@
 #define BLUEFIN_H
 #include <stddef.h>
 #include <stdint.h>
+#if defined(BLUEFIN_NATIVE_REMOTE)
+#include "../native-remote/NativeRemote.h"
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif

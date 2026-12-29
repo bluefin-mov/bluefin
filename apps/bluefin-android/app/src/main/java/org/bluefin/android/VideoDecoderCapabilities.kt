@@ -7,6 +7,11 @@ import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Shared playback and Remote decoder selection. Android 8 and 9 lack the platform flag. */
+internal fun MediaCodecInfo.isHardwareVideoDecoder(): Boolean = !isEncoder &&
+    (if (Build.VERSION.SDK_INT >= 29) isHardwareAccelerated else
+        !name.startsWith("OMX.google.") && !name.startsWith("c2.android."))
+
 /** Query complete codec formats; HDR additionally requires the active display. */
 internal fun videoDecoderProfiles(codecs: Array<MediaCodecInfo>, displayRanges: Set<String> = emptySet()): JSONArray {
     val result = JSONArray()
@@ -27,10 +32,8 @@ internal fun videoDecoderProfiles(codecs: Array<MediaCodecInfo>, displayRanges: 
     val hdrProfiles = setOf(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10,
         MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus,
         MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10, MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus)
-    for (codec in codecs.filter { !it.isEncoder }) {
-        val hardware = if (Build.VERSION.SDK_INT >= 29) codec.isHardwareAccelerated else
-            !codec.name.startsWith("OMX.google.") && !codec.name.startsWith("c2.android.")
-        if (!hardware) continue
+    for (codec in codecs) {
+        if (!codec.isHardwareVideoDecoder()) continue
         for ((mime, profile, nativeProfile) in definitions) {
             if (mime !in codec.supportedTypes) continue
             val caps = runCatching { codec.getCapabilitiesForType(mime) }.getOrNull() ?: continue

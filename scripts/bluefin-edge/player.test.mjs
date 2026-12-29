@@ -119,3 +119,39 @@ test('MusicKit accepts a verified empty Worker stream and still rejects content 
   assert.equal((await post('x')).status,404)
   assert.equal((await post('x',origin,'1')).status,404)
 })
+
+const association = 'https://bluefin.mov/.well-known/apple-app-site-association'
+const ios = 'ABCDE12345.mov.bluefin.app'
+const mac = 'ABCDE12345.mov.bluefin.app.mac'
+function identity(...apps) {
+  return {BLUEFIN_REMOTE_WEB_CREDENTIALS:{webcredentials:{apps}}}
+}
+test('serve only verified release webcredentials on the exact Apple endpoint', async () => {
+  const env = identity(ios, mac)
+  env.BLUEFIN_REMOTE_WEB_CREDENTIALS.other = true
+  const expected = JSON.stringify(identity(ios,mac).BLUEFIN_REMOTE_WEB_CREDENTIALS)
+  for (const method of ['GET','HEAD']) {
+    const reply = await worker.fetch(new Request(association, {method,
+      headers:{Authorization:'test',Cookie:'test',Range:'bytes=0-1'}}),env)
+    assert.equal(reply.status,200)
+    assert.equal(reply.headers.get('Content-Type'),'application/json')
+    assert.equal(reply.headers.get('Content-Length'),String(expected.length))
+    assert.equal(reply.headers.get('Location'),null)
+    assert.equal(reply.headers.get('Set-Cookie'),null)
+    assert.equal(await reply.text(),method === 'GET' ? expected : '')
+  }
+})
+test('deny unconfigured, incomplete, wildcard and unrelated Apple identities', async () => {
+  for (const env of [{},identity(),identity(mac),identity(ios,ios),identity(mac,mac),
+    identity(ios,mac,ios),identity(ios,mac+'\n'),identity(ios,'*.mov.bluefin.app.mac'),
+    identity(ios,mac+'.other'),identity(ios, [mac]),identity(ios,null)]) {
+    const reply = await worker.fetch(new Request(association),env)
+    assert.equal(reply.status,404)
+    assert.equal(reply.headers.get('Cache-Control'),'no-store')
+  }
+  for (const req of [new Request(association+'?apps=test'),new Request(association+'?'),
+    new Request(association,{method:'POST'}),new Request(association.replace('https:', 'http:')),
+    new Request(association.replace('bluefin.mov','example.org'))]) {
+    assert.equal((await worker.fetch(req,identity(ios,mac))).status,404)
+  }
+})

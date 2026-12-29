@@ -4,6 +4,7 @@ mod arcade;
 mod boards;
 mod bookmarks;
 mod collection;
+mod controller;
 mod extras;
 mod guide;
 mod maker;
@@ -259,6 +260,7 @@ pub(super) struct Games {
     pad: Pad,
     last: f64,
     room: Option<room::Room>,
+    controller: Option<room::Room>,
     image: Option<Arc<RenderImage>>,
     uploaded: Option<Arc<RenderImage>>,
     invitation: Option<Arc<RenderImage>>,
@@ -334,6 +336,7 @@ impl Default for Games {
             pad: Default::default(),
             last: 0.,
             room: None,
+            controller: None,
             image: None,
             uploaded: None,
             invitation: None,
@@ -420,11 +423,8 @@ impl Games {
             *previous = current.cloned();
         }
         retire(w, &mut self.uploaded, self.image.as_ref());
-        retire(
-            w,
-            &mut self.invitation,
-            self.room.as_ref().and_then(|room| room.qr.as_ref()),
-        );
+        let qr = self.invitation_room().and_then(|room| room.qr.clone());
+        retire(w, &mut self.invitation, qr.as_ref());
     }
     // Idle menus and remote screens legitimately receive no frames for
     // several seconds. Only a local simulation can fall behind its clock.
@@ -447,6 +447,9 @@ impl Games {
     }
     fn pause(&mut self) {
         self.pause = Some(0);
+        for room in self.room.iter().chain(&self.controller) {
+            room.pause(true);
+        }
         if let Some(Play::Nes(game)) = &mut self.play {
             game.silence()
         }
@@ -504,6 +507,7 @@ impl Games {
         self.play = None;
         self.image = None;
         self.room = None;
+        self.controller = None;
         self.pause = None;
         self.guiding = false;
         self.last = 0.;
@@ -525,6 +529,13 @@ impl Games {
         }
         if self.index == CLASSICS && matches!(self.play, Some(Play::Chip(_))) {
             items.push("Reset cave puzzle");
+        }
+        if self.can_control() {
+            items.push(if self.controller.is_some() {
+                "Close controller"
+            } else {
+                "Invite controller"
+            });
         }
         if self.can_invite() {
             items.push(if self.room.is_some() {
@@ -561,6 +572,8 @@ impl Games {
         items
     }
     fn start(&mut self, index: usize, restart: bool) {
+        self.controller = None;
+        self.room = None;
         self.access.activate();
         #[cfg(target_family = "wasm")]
         import::cancel_game_imports();
@@ -718,6 +731,12 @@ impl Games {
                     vm.press(4)
                 }
             }
+            "Invite controller" => {
+                let room = room::Room::start(room::Service::Controller);
+                room.publish(controller::legend(matches!(self.play, Some(Play::Display))));
+                self.controller = Some(room);
+            }
+            "Close controller" => self.controller = None,
             "Close room" => {
                 self.room = None;
                 if let Some(Play::Table(t)) = &mut self.play {
@@ -731,13 +750,14 @@ impl Games {
                 }
             }
             "Invite phones" => {
-                self.room = Some(room::Room::start(
-                    if matches!(self.play, Some(Play::Chip(_))) {
-                        room::Service::Keypad
-                    } else {
-                        room::Service::Answers
-                    },
-                ))
+                let room = if let Some(Play::Chip(vm)) = &self.play {
+                    let room = room::Room::start(room::Service::Keypad);
+                    room.publish(vm.frame());
+                    room
+                } else {
+                    room::Room::start(room::Service::Answers)
+                };
+                self.room = Some(room);
             }
             _ => {}
         }
@@ -767,20 +787,21 @@ impl Games {
             (now - self.last).max(0.)
         };
         self.last = now;
-        if let Some(room) = self.room.as_mut() {
-            room.poll();
-            room.pause(self.pause.is_some())
-        }
+        self.poll_rooms();
         if self.pause.is_some() {
             return;
         }
         if delta > 750. && self.simulating() {
             self.pause();
-            if let Some(room) = &self.room {
-                room.pause(true)
-            }
             return;
         }
+        // A phone can start an idle game after minutes without a redraw.
+        let delta = if self.controller.is_some() && !self.simulating() {
+            0.
+        } else {
+            delta
+        };
+        self.controller_input();
         let sharing = self.sharing();
         match self.play.as_mut() {
             Some(Play::Nes(game)) => {
@@ -789,7 +810,7 @@ impl Games {
                 }
             }
             Some(Play::Display) => {
-                if let Some(frame) = self.room.as_ref().and_then(room::Room::screen) {
+                if let Some(frame) = self.room.as_ref().and_then(|room| room.screen(now)) {
                     self.image = frame.map(display);
                 }
             }
@@ -831,14 +852,13 @@ impl Games {
                     }
                 }
                 m.tick(delta);
-                // Publish the first frame reflecting this input, even when the
-                // guest joined an already stationary game.
-                let frame = m.frame();
-                if let Some(room) = &self.room {
-                    room.publish(frame)
-                }
+                // An invitation seeds the initial preview. A stationary game
+                // needs no further packing or Super-CHIP downsampling.
                 if std::mem::take(&mut m.dirty) {
                     self.image = Some(if m.is_super() {
+                        if let Some(room) = &self.room {
+                            room.publish(m.frame());
+                        }
                         let (width, height) = m.dimensions();
                         let mut out =
                             image::RgbaImage::new((width * 2) as u32, (height * 2) as u32);
@@ -862,6 +882,10 @@ impl Games {
                         }
                         Arc::new(RenderImage::new([image::Frame::new(out)]))
                     } else {
+                        let frame = m.frame();
+                        if let Some(room) = &self.room {
+                            room.publish(frame);
+                        }
                         display(frame)
                     });
                 }
@@ -1072,7 +1096,7 @@ impl Bluefin {
                         }
                     }
                 }
-                Play::Arcade(game) => game.key(key, &mut g.cursor),
+                Play::Arcade(_) | Play::Run(_) => g.arcade_input(key),
                 Play::Table(game) => {
                     if g.room.is_none()
                         || game.finished()
@@ -1100,22 +1124,6 @@ impl Bluefin {
                         board.flip(g.cursor)
                     } else if let Some(d) = direction {
                         g.cursor = boards::step(g.cursor, d).unwrap_or(g.cursor)
-                    }
-                }
-                Play::Run(run) => {
-                    if select {
-                        g.last = 0.;
-                        run.running = !run.running
-                    } else if let Some(lane) = key
-                        .strip_prefix("lane-")
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .filter(|i| *i < 5)
-                    {
-                        run.lane = lane;
-                    } else if key == "left" || key == "a" {
-                        run.lane = run.lane.saturating_sub(1)
-                    } else if key == "right" || key == "d" {
-                        run.lane = (run.lane + 1).min(4)
                     }
                 }
                 Play::Quiz(q) => {
@@ -1290,7 +1298,14 @@ impl Bluefin {
                 let pending = status != g.pad.status || status & 15 != 0 && now >= g.pad.repeat;
                 let moving = g.pause.is_none() && g.simulating();
                 let sync = status & 512 == 0 && !app.searching && g.source_due(now).is_some();
-                if pending || moving || sync || g.room.as_ref().is_some_and(room::Room::pending) {
+                if pending
+                    || moving
+                    || sync
+                    || g.room
+                        .iter()
+                        .chain(&g.controller)
+                        .any(|room| room.pending(now))
+                {
                     g.pad.sample = Some(status);
                     cx.notify();
                     return false;

@@ -1,0 +1,94 @@
+// Prove each transition from every valid credit, approval and timestamp state.
+// Packet parsing, OS callbacks and concurrent revocation have separate tests.
+mod native {
+use super::ScreenRole;
+// PRODUCTION_NATIVE_GRANT
+
+#[kani::proof]
+fn bounded_capture_credits() {
+    let (pending, sent, window): (usize, usize, usize) = kani::any();
+    let ok = has_frame_credit(pending, sent, window);
+    let used = pending as u128 + sent as u128;
+    assert!(ok == (used < 4 && used < window as u128),
+            "compression and transport must share all picture credits");
+    kani::cover!(ok && pending == 1 && sent == 2);
+    kani::cover!(!ok && pending == 2 && sent == 2 && window > 4);
+    kani::cover!(!ok && pending == 1 && sent == 1 && window == 2);
+    kani::cover!(!ok && pending == usize::MAX && sent == usize::MAX);
+}
+
+#[kani::proof]
+fn bounded_view_only() {
+    let mut grant = Grant {
+        approved: kani::any(),
+        last: if kani::any() { Some(kani::any()) } else { None },
+        outstanding: kani::any(),
+    };
+    kani::assume(grant.outstanding <= 4);
+    kani::assume(grant.last.map_or(grant.outstanding == 0, |p| p >= 0 && grant.approved));
+    let before = grant;
+    let host: bool = kani::any();
+    let role = if host { ScreenRole::Share } else { ScreenRole::View };
+    let (pts, key): (i64, bool) = kani::any();
+    let event = match kani::any::<u8>() {
+        0 => Event::Heartbeat, 1 => Event::Display, 2 => Event::Rendered,
+        _ => Event::Picture(pts, key),
+    };
+    let ok = grant.admit(role, event);
+    let expected = match event {
+        Event::Heartbeat => true,
+        Event::Display => host && !before.approved,
+        Event::Rendered => !host && before.outstanding != 0,
+        Event::Picture(..) => host && before.approved && before.outstanding != 4 && pts >= 0
+            && match before.last { None => key, Some(last) => last < pts },
+    };
+    assert!(expected == ok, "only fresh approved pictures and earned viewer receipts cross");
+    assert!(grant.outstanding <= 4 && (!before.approved || grant.approved));
+    if !ok { assert!(grant == before); }
+    else {
+        let mut desired = before;
+        match event {
+            Event::Heartbeat => {}
+            Event::Display => desired.approved = true,
+            Event::Rendered => desired.outstanding -= 1,
+            Event::Picture(..) => { desired.outstanding += 1; desired.last = Some(pts); }
+        }
+        assert!(grant == desired, "accepted transitions change only their own credits and picture state");
+    }
+    kani::cover!(ok && matches!(event, Event::Display));
+    kani::cover!(ok && matches!(event, Event::Rendered));
+    kani::cover!(ok && matches!(event, Event::Picture(..)) && before.last.is_none());
+    kani::cover!(ok && matches!(event, Event::Picture(..)) && !key);
+    kani::cover!(!ok && host && before.outstanding == 4 && matches!(event, Event::Picture(..)));
+    kani::cover!(!ok && !host && matches!(event, Event::Picture(..)));
+}
+
+#[kani::proof]
+fn exact_native_rights() {
+    let local: u8 = kani::any();
+    let peer: u8 = kani::any();
+    let (Some(local), Some(peer)) = (Permissions::new(local), Permissions::new(peer)) else {return};
+    let both = local.common(peer);
+    assert!(both.bits() == (local.bits() & peer.bits()), "neither peer can add authority");
+    assert!(Permissions::parse(both.hello()) == Some(both));
+    let viewer: bool = kani::any();
+    let mut call = Session::new(both);
+    call.video.approved = kani::any();
+    call.seen = kani::any();
+    call.audio_pts = if kani::any() {Some(kani::any())} else {None};
+    let last = call.audio_pts;
+    let pts: i64 = kani::any();
+    let input = call.permits_input(viewer);
+    let audio = call.admit_audio(!viewer, pts);
+    assert!(input == (viewer && call.video.approved && call.seen && both.bits() & 1 == 1),
+            "input requires viewer and first picture receipt");
+    assert!(audio == (!viewer && call.video.approved && both.bits() & 2 == 2 && pts >= 0
+            && last.map_or(true, |before| before < pts)), "audio requires host grant and increasing time");
+    assert!(call.audio_pts == if audio {Some(pts)} else {last});
+    kani::cover!(audio && !both.input());
+    kani::cover!(input && !both.audio());
+    kani::cover!(!input && viewer && both.input() && !call.seen);
+    kani::cover!(!audio && both.audio() && last == Some(pts));
+    kani::cover!(both.bits() == 0 && local.bits() != 0 && peer.bits() != 0);
+}
+}

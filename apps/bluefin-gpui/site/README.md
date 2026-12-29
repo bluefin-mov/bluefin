@@ -608,9 +608,13 @@ For Workers Static Assets, deploy `scripts/bluefin-edge/player.mjs` as the
 entry module with `site/availability.mjs` and `site/apple-music-token.mjs` under
 their respective filenames. Keep the existing `SCORES` binding and bind assets as
 `ASSETS`. Set `run_worker_first` to
-`["/assets/<build-id>/bluefin.wasm.br.bin", "/remote.html", "/catalog/apple-music/token"]` using the current build ID.
+`["/assets/<build-id>/bluefin.wasm.br.bin", "/remote.html", "/catalog/apple-music/token", "/.well-known/apple-app-site-association"]` using the current build ID.
 The second route serves the inert return link for old Remote bookmarks.
 The third serves the MusicKit developer token only for configured origins.
+The fourth requires the verified JSON binding `BLUEFIN_REMOTE_WEB_CREDENTIALS`
+from [the two signed Remote apps](../../bluefin-apple/native-remote/README.md#signed-device-qualification).
+Without it that path returns an uncached 404. Keep the file out of static assets,
+retain the existing HTTPS policy and confirm both the origin and Apple CDN.
 Check that a GET returns 200 without redirecting and run
 `node tests/remote-static.mjs --live --receiver` on the published build.
 Omit the static Content-Encoding rule for that backing object. The worker
