@@ -1207,7 +1207,8 @@ mod tests {
     #[ignore = "manual wall-clock benchmark, run alone with --nocapture"]
     async fn game_room_loopback_latency() {
         use std::{
-            cell::{Cell, RefCell},
+            cell::RefCell,
+            collections::VecDeque,
             time::Instant,
         };
         const SAMPLES: usize = 64;
@@ -1216,13 +1217,25 @@ mod tests {
             let guest = loopback(&host, Game).await;
             let exchange = async {
                 let (server, client) = tokio::join!(host.channel(), guest.channel());
-                let input = Cell::new(0u8);
-                let acknowledged = Cell::new(0u8);
+                // This measures every input, even if the executor was delayed
+                // across two arrivals. A single latest-value slot loses samples.
+                // Each side queues at most SAMPLES distinct IDs. Re-arm the
+                // coalescing wake while work remains. Zero is an idle frame.
+                let input = RefCell::new(VecDeque::with_capacity(SAMPLES));
+                let acknowledged = RefCell::new(VecDeque::with_capacity(SAMPLES));
+                let next = |queue: &RefCell<VecDeque<u8>>, wake: &tokio::sync::Notify| {
+                    let mut pending = queue.borrow_mut();
+                    let id = pending.pop_front().unwrap_or(0);
+                    if !pending.is_empty() {
+                        wake.notify_one();
+                    }
+                    id
+                };
                 let started = RefCell::new([None; SAMPLES + 1]);
                 let samples = RefCell::new(Vec::with_capacity(SAMPLES));
                 let guest_wake = std::sync::Arc::new(tokio::sync::Notify::new());
                 let host_wake = std::sync::Arc::new(tokio::sync::Notify::new());
-                let guest_send = || Some((vec![2, input.get(), 15], cadence));
+                let guest_send = || Some((vec![2, next(&input, &guest_wake), 15], cadence));
                 let guest_receive = |frame: &[u8]| {
                     let id = frame.get(1).copied().unwrap_or(0);
                     if id != 0
@@ -1253,12 +1266,12 @@ mod tests {
                 let host_send = || {
                     let mut pixels = vec![0; 257];
                     pixels[0] = 2;
-                    pixels[1] = acknowledged.get();
+                    pixels[1] = next(&acknowledged, &host_wake);
                     Some((pixels, cadence))
                 };
                 let host_receive = |frame: &[u8]| {
-                    if let [2, id, 15] = frame {
-                        acknowledged.set(*id);
+                    if let [2, id, 15] = frame && *id != 0 {
+                        acknowledged.borrow_mut().push_back(*id);
                         host_wake.notify_one();
                     }
                     true
@@ -1288,7 +1301,7 @@ mod tests {
                         ))
                         .await;
                         started.borrow_mut()[id] = Some(Instant::now());
-                        input.set(id as u8);
+                        input.borrow_mut().push_back(id as u8);
                         guest_wake.notify_one();
                     }
                     std::future::pending::<()>().await;

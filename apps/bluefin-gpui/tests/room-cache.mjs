@@ -1,5 +1,5 @@
 // Run against a packaged site and a synthetic local clip. No external server.
-// Usage: node tests/room-cache.mjs <site> <clip> [--baseline]
+// Usage: node tests/room-cache.mjs <site> <clip> [--baseline | --timing-off | --timing-on]
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {readFileSync,existsSync} from 'node:fs'
@@ -20,7 +20,9 @@ const browser = await chromium.launch({args:[
   '--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=vulkan','--enable-webgl',
   '--ignore-gpu-blocklist','--enable-unsafe-webgpu','--enable-features=Vulkan','--disable-vulkan-surface'
 ]})
-try {
+const timing = process.argv.slice(4).find(v=>v.startsWith('--timing-'))?.slice(9)
+async function run() {
+  assert(timing === undefined || ['on', 'off'].includes(timing))
   const context = await browser.newContext({serviceWorkers:'block', viewport:{width:390,height:844}, deviceScaleFactor:3, isMobile:true, hasTouch:true})
   const page = await context.newPage()
   const errors = []
@@ -44,12 +46,18 @@ try {
   await page.waitForFunction(()=>typeof bluefinPreferences!=='undefined')
   console.log('Disposable passkey ready')
   await page.locator('canvas').first().waitFor({state:'visible'})
-  await page.evaluate(()=>bluefinPreferences.setItem('bluefin.gpui.rooms','on'))
+  await page.evaluate(mode=>bluefinPreferences.setItem('bluefin.gpui.rooms',mode),timing ?? 'on')
   const picker = page.waitForEvent('filechooser')
   await page.touchscreen.tap(169,32)
   await (await picker).setFiles(file)
   console.log('Synthetic clip selected')
   await page.waitForTimeout(1200)
+  if (timing) {
+    const {measurePlayback} = await import('./measure-playback.mjs')
+    await measurePlayback(page, cdp, timing)
+    assert.deepEqual(errors, [])
+    return
+  }
   await page.touchscreen.tap(74,360)
   await page.waitForFunction(()=>[...document.querySelectorAll('video')].some(v=>v.src.startsWith('blob:') && v.videoWidth && v.currentTime>.1))
   await page.waitForSelector('#bf-room[data-ready]',{timeout:60000})
@@ -116,4 +124,5 @@ try {
   assert(sample.switched.rooms>0 && sample.switched.movies===0,'An animated room must use the complete renderer')
   if(!baseline) assert(sample.switched.released>=6,'Leaving the cached room must release its color, depth and aperture textures immediately')
   assert.deepEqual(errors,[])
-} finally {await browser.close()}
+}
+try {await run()} finally {await browser.close()}
