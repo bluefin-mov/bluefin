@@ -96,6 +96,17 @@ def summarize(logs):
     return counts, len(rows), sum(tag == "Block" for _, tag, _ in reviewed)
 
 
+def require_qualification(checklist, blockers):
+    # Both signing and release entry points use this CLI. Source verification
+    # alone cannot clear a device, recovery or infrastructure blocker.
+    section = "## Consolidation and release acceptance"
+    require(checklist.count(section) == 1, "Missing Connect acceptance checklist")
+    rows = checklist.split(section)[1].split("\n## ", 1)[0].splitlines()
+    tasks = [s for s in rows if s.startswith("- ")]
+    require(tasks and all(s.startswith("- [x] ") for s in tasks) and not blockers,
+            "Connect qualification remains open")
+
+
 def check(commit):
     require(re.fullmatch("[0-9a-f]{40}", commit) and command("git", "rev-parse", "HEAD") == commit,
             "Release checkout does not match the requested commit")
@@ -126,13 +137,15 @@ def check(commit):
             print(f"Reviewed {ignored} ignored tests, {blockers} open qualification blockers", file=sys.stderr)
     require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),
             "Release checkout changed during verification")
-    return digests
+    return digests, blockers
 
 
 if __name__ == "__main__":
     try:
         require(len(sys.argv) == 2, "Expected the release commit")
-        print("Verified Bluefin Connect release evidence", check(sys.argv[1]))
+        evidence, blockers = check(sys.argv[1])
+        print("Verified Bluefin Connect source evidence", evidence)
+        require_qualification((ROOT / "docs/bluefin/connect-security.md").read_text(), blockers)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         # Never echo the signed logs, command lines or credentials.
         sys.exit("Release refused. " + (str(error) if type(error) is ValueError else type(error).__name__))

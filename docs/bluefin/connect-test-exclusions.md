@@ -7,17 +7,23 @@ reason requires a new review. Passing the inventory check says nothing about
 whether an excluded case passed.
 
 - **Replay** means a separate successful Forge run using disposable fixtures.
-  The 600-frame video, room latency and JSON cases ran in `more-ignored-29a`.
-  Desktop recording, preferences and scroll tests ran in `gpui-extra-30a`.
-  SDL virtual devices ran in `sdl-30b`. `ma-loopback-30b` used an isolated
+  The 600-frame video and JSON cases passed in `paced-replay-30b`.
+  Desktop recording, preferences, decoding and scroll tests ran in
+  `gpui-extra-30b`. The owner handshake and restart passed in
+  `desktop-owner-30a` and the settings and video round trip passed in
+  `desktop-settings-30a`, each with a disposable desktop profile.
+  `desktop-sing-30b` exercised generated music, seeking, the animated
+  mini player and Sing through the launcher. The test draws frames until
+  the dock transition completes and retains the player and session checks.
+  SDL virtual devices ran in `sdl-30c`. `ma-loopback-30c` used an isolated
   HTTPS server and process-local test CA. The three live transport tests
   used disposable identities, the application's two configured relays and
-  an ephemeral listener in `relay-session-30a`. These are additional observations
+  an ephemeral listener in `relay-session-30b`. These are additional observations
   outside the revision-bound default suite. Repeat them for the candidate.
 - **Block** means release qualification still needs that environment and evidence.
-  The three launcher cases require a disposable desktop runtime, isolated
-  profile and media fixtures. The server process suite does not exercise the
-  desktop launcher's owner handshake or its media configuration.
+  Recheck the room timings on an isolated CPU. All four game cases passed
+  an earlier run. Two heavily loaded replays missed acknowledgements with
+  17 ms input spacing. The test still requires all 64 acknowledgements.
 - **Exclude** applies to offline graphics exports, UI rendering, media decoding
   and external publisher availability. None is an authorization assertion.
   Live publisher lookups are excluded from the private Connect workflow to
@@ -29,7 +35,7 @@ whether an excluded case passed.
 | `native::device_link::peer_relay_tests::saved_peer_invitation_connects_after_late_relay_registration` | Replay | late relay registration proof requires an explicitly approved relay and its own source-bound Forge run |
 | `native::relay_probe_tests::live_relay_only_pinned_pq_handshake` | Replay | live relay proof requires explicit public inputs and its own source-bound Forge run |
 | `native::rooms::linked_tests::linked_screen_protected_paced_video_and_reverse_input` | Replay | requires a synthetic 600-frame VP8 IVF stream in BLUEFIN_IVF |
-| `native::rooms::tests::game_room_loopback_latency` | Replay | manual wall-clock benchmark, run alone with --nocapture |
+| `native::rooms::tests::game_room_loopback_latency` | Block | manual wall-clock benchmark, run alone with --nocapture |
 | `response_part_runtime` | Replay | measures JSON processing only, no network or encryption |
 | `cabinets::scene_tests::export_architecture` | Exclude | offline Cycles visibility export |
 | `cabinets::scene_tests::export_table_optics` | Exclude | offline Cycles asset export |
@@ -39,7 +45,7 @@ whether an excluded case passed.
 | `cinema::tests::rendered_art_keeps_all_edges_on_phone_tablet_and_tv` | Exclude | requires a WGPU adapter |
 | `editions::tests::publisher_pages_and_cover_art` | Exclude | reads the public publisher catalog and covers |
 | `local_media::tests::encoded_recordings_use_the_selected_stream` | Replay | set BLUEFIN_TEST_FFMPEG to an FFmpeg executable with libx264 |
-| `local_owner::tests::launcher_owner` | Block | launched by bluefin-runtime/smoke.py in a disposable home |
+| `local_owner::tests::launcher_owner` | Replay | launched by bluefin-runtime/smoke.py in a disposable home |
 | `music_assistant_desktop::api::tests::verified_loopback_https` | Replay | requires isolated loopback Music Assistant HTTPS fixture and test CA |
 | `podcasts::tests::browse_live_shows_and_episodes` | Exclude | requires WGPU, publisher connectivity, BLUEFIN_RENDER_DIR and BLUEFIN_RENDER_PUBLISHER |
 | `podcasts::tests::decode_live_audio_and_video` | Exclude | live publisher connectivity and BLUEFIN_TEST_NULL_AUDIO |
@@ -47,7 +53,7 @@ whether an excluded case passed.
 | `previews::tests::reviewed_catalog_previews_decode` | Exclude | publisher connectivity |
 | `public_search::audio::tests::live_archive_recording_and_reader` | Exclude | checks live public editions with the publisher and requires BLUEFIN_TEST_NULL_AUDIO |
 | `public_search::tests::live_catalog_windows_and_artwork` | Exclude | performs anonymous publisher searches and cover requests |
-| `quality::tests::decoder_reports_the_playing_tracks_of_generated_media` | Exclude | requires ffmpeg and libmpv |
+| `quality::tests::decoder_reports_the_playing_tracks_of_generated_media` | Replay | requires ffmpeg and libmpv |
 | `reading::tests::live_archive_books_read_without_a_country_selection` | Exclude | live CC0 publisher and an isolated default profile |
 | `reading::tests::live_books_shelf_opens_turns_and_closes_on_phone_and_tv` | Exclude | live publisher and an isolated US test profile with Gutenberg enabled |
 | `requests::catalog::tests::live_film_person_film` | Exclude | anonymous catalog requests to an explicit local test origin |
@@ -56,8 +62,8 @@ whether an excluded case passed.
 | `requests::listings::tests::live_storefront_lookup` | Exclude | contacts Wikidata and Apple for a public title |
 | `requests::open::tests::live_title_person_projects` | Exclude | contacts Wikipedia and Wikidata |
 | `requests::world::tests::live_browse` | Exclude | Reads six public catalog pages and their continuation from the publishers |
-| `settings::tests::local_runtime_round_trip` | Block | requires a fresh isolated Bluefin runtime and disposable test library |
-| `sing::acceptance::local_round_trip` | Block | requires the isolated launcher, generated music and libmpv |
+| `settings::tests::local_runtime_round_trip` | Replay | requires a fresh isolated Bluefin runtime and disposable test library |
+| `sing::acceptance::local_round_trip` | Replay | requires the isolated launcher, generated music and libmpv |
 | `sports::tests::capture_sports` | Exclude | requires a WGPU adapter and BLUEFIN_RENDER_DIR |
 | `sports::tests::connected_guide_replay` | Exclude | requires a private guide and scoreboard replay directory |
 | `sports::tests::court_position_matches_the_measured_location_after_layout` | Exclude | requires a WGPU adapter |
