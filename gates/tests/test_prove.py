@@ -44,6 +44,9 @@ class ProofBatch(unittest.TestCase):
         for kind in prove.BACKENDS[driver.parent.name]:
             contract = dict(inputs={'source.sha256': prove.sha(prove.fingerprint(sources).encode())},
                             obligation={'kind': kind})
+            if driver.parent.name == 'connect' and kind == 'tlc':
+                model = 'Connect' if len(report['proofs']) == 1 else 'Membership'
+                contract['inputs'].update({model + ext: 'fixture' for ext in ('.tla', '.cfg')})
             proof = dict(contract=contract, receipt={'contract_sha256': prove.fingerprint(contract)})
             report['proofs'].append(proof)
         if '--source-archive' in argv:
@@ -56,11 +59,21 @@ class ProofBatch(unittest.TestCase):
         report = json.loads((self.out / 'proofs.json').read_text())
         self.assertEqual(self.calls, list(prove.CLIENTS))
         self.assertIn('connect', self.calls)
+        self.assertIn('game-controllers', self.calls)
         self.assertEqual(report['source_archive_sha256'], prove.digest(self.archive))
         self.assertEqual(report['scope'], 'web')
         for gate in self.calls:
             self.assertEqual(report['gates'][gate]['receipt_sha256'],
                              prove.digest(self.out / (gate + '-proofs.json')))
+
+    def test_both_connect_models_are_required(self):
+        def duplicate(report):
+            if self.calls[-1] == 'connect':
+                report['proofs'][2] = report['proofs'][1]
+        self.change = duplicate
+        with self.assertRaisesRegex(ValueError, 'Missing Membership'):
+            prove.run(self.out, self.archive)
+        self.assertFalse((self.out / 'proofs.json').exists())
 
     def test_checkout_requires_server_and_refuses_repeat(self):
         prove.run(self.out)

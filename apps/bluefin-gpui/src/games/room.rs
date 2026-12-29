@@ -1,7 +1,9 @@
 //! Host-authoritative game rooms. Neither direction accepts a title, path,
 //! URL, application command or arbitrary key. No device-link scopes.
 use super::boards::Quiz;
+use crate::motion;
 use bluefin_universal::connect::games as transport;
+use bluefin_universal::connect::games::{Controller, Ports};
 use futures_util::{
     FutureExt, StreamExt,
     future::{AbortHandle, Abortable},
@@ -11,6 +13,8 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 struct Seat {
+    controller: Controller,
+    echo: Option<[u8; 2]>,
     online: bool,
     vote: u8,
     score: u8,
@@ -21,10 +25,25 @@ pub enum Service {
     #[default]
     Answers,
     Keypad,
-    Controller,
+    Buttons,
+    SharedKeypad,
     Display,
     Party,
     Board,
+    Controller(Ports),
+    Picker,
+    Receive,
+}
+impl Service {
+    // Both second-phone invitations are single-use. Only SharedKeypad
+    // is allowed to receive the picture from the display source.
+    fn secondary(self) -> bool {
+        matches!(self, Self::Buttons | Self::SharedKeypad)
+    }
+
+    fn keypad(self) -> bool {
+        self == Self::Keypad || self.secondary()
+    }
 }
 #[derive(Default, Clone)]
 pub(super) struct PartyState {
@@ -109,8 +128,26 @@ impl FrameBudget {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Layout {
+    #[default]
+    Classic = 0,
+    MasterSystem = 1,
+    GameGear = 2,
+    Sg1000 = 3,
+    PcEngine = 4,
+}
 #[derive(Default)]
 struct State {
+    layout: Layout,
+    inbox: super::transfer::Inbox,
+    delivery: Option<super::delivery::Delivery>,
+    probe_at: Option<f64>,
+    probe_rtt: Option<u32>,
+    probe_requested: bool,
+    terminated: bool,
+    choice: Option<super::samples::System>,
     service: Service,
     paused: bool,
     dirty: bool,
@@ -122,6 +159,8 @@ struct State {
     answer: u8,
     screen: Option<[u8; 256]>,
     keys: u16,
+    published: Option<u16>,
+    key_frame: Option<u16>,
     changed: bool,
     disconnected: bool,
     failure_displayed: bool,
@@ -135,12 +174,25 @@ impl State {
     fn disconnect(&mut self, i: usize) {
         let seat = &mut self.seats[i];
         seat.online = false;
+        seat.controller = Controller::default();
+        seat.echo = None;
         seat.sequence = 0;
         seat.vote = 0;
+        self.wakes[i] = Default::default();
+        if let Some(writer) = self.delivery.as_mut() {
+            writer.cancel();
+            self.terminated = true;
+        }
+        self.probe_at = None;
+        self.probe_rtt = None;
+        self.probe_requested = false;
+        self.choice = None;
+        self.inbox = Default::default();
         self.keys = 0;
+        self.key_frame = None;
         self.board_input = None;
         self.changed = true;
-        if matches!(self.service, Service::Display | Service::Controller) {
+        if self.service == Service::Display || self.service.secondary() {
             self.disconnected = true;
         }
         if self.service == Service::Display {
@@ -157,18 +209,73 @@ impl State {
         // Pixel and keypad rooms already signal work via dirty and keys.
         // Echoing every frame sends an empty input packet back to the VM.
         if packet != [0]
-            && !matches!(
-                self.service,
-                Service::Display | Service::Keypad | Service::Controller
-            )
+            && !self.service.keypad()
+            && !matches!(self.service, Service::Display | Service::Controller(_))
         {
             self.changed = true;
-            self.wakes[i].notify_one();
+            if self.service != Service::Receive || self.inbox.ready() || self.probe_requested {
+                self.wakes[i].notify_one();
+            }
         }
         true
     }
 
     fn accept(&mut self, i: usize, frame: &[u8]) -> bool {
+        if self.service == Service::Receive {
+            if i != 0 || !self.seats[0].online {
+                return false;
+            }
+            if frame == [11] {
+                if let Some(start) = self.probe_at.take() {
+                    self.probe_rtt = Some(((motion::now() - start).max(0.) * 1000.).ceil() as u32);
+                } else if self.probe_rtt.is_none() {
+                    self.probe_requested = true;
+                }
+                return true;
+            }
+            return self.inbox.accept(frame);
+        }
+        if self.service == Service::Picker {
+            if i != 0 || !self.seats[0].online {
+                return false;
+            }
+            return match frame {
+                [0] => true,
+                [8, n] if (*n as usize) < super::samples::System::PHONE.len() => {
+                    if !self.paused && self.choice.is_none() {
+                        self.choice = Some(super::samples::System::PHONE[*n as usize]);
+                    }
+                    true
+                }
+                _ => false,
+            };
+        }
+        if let Service::Controller(ports) = self.service {
+            if ports.port(i).is_none() || !self.seats[i].online {
+                return false;
+            }
+            if let [13, a, b, c, d, ok @ 0..=1] = frame {
+                if let Some(writer) = &mut self.delivery {
+                    let ack = writer.ack(u32::from_be_bytes([*a, *b, *c, *d]), *ok == 1);
+                    self.wakes[i].notify_one();
+                    self.changed = true;
+                    return ack;
+                }
+                return false;
+            }
+            let ok = frame == [0]
+                || self.seats[i]
+                    .controller
+                    .accept(frame, self.paused, motion::now());
+            if ok
+                && let [7, hi, lo, _, _] = frame
+                && lo % 16 == 0
+            {
+                self.seats[i].echo = Some([*hi, *lo]);
+                self.wakes[i].notify_one();
+            }
+            return ok;
+        }
         if self.service == Service::Board {
             return match frame {
                 [0] => true,
@@ -227,18 +334,26 @@ impl State {
                 }
                 true
             }
-            [2, seq, key @ 0..=15]
-                if matches!(self.service, Service::Keypad | Service::Controller) && i == 0 =>
-            {
+            [2, seq, key @ 0..=15] if self.service.keypad() && i == 0 => {
                 if !self.paused && *seq != seat.sequence {
                     self.keys |= 1 << key;
                     seat.sequence = *seq;
                 }
                 true
             }
-            [4, high, low]
-                if matches!(self.service, Service::Keypad | Service::Controller) && i == 0 =>
-            {
+            [14, a, b, high, low] if self.service == Service::Keypad && i == 0 => {
+                if !self.paused && self.published.is_some() {
+                    let at = u16::from_be_bytes([*a, *b]);
+                    if self.keys == 0 {
+                        self.key_frame = Some(at);
+                    } else if self.key_frame != Some(at) {
+                        self.key_frame = None;
+                    }
+                    self.keys |= u16::from_be_bytes([*high, *low]);
+                }
+                true
+            }
+            [4, high, low] if self.service.keypad() && i == 0 => {
                 if !self.paused {
                     self.keys |= u16::from_be_bytes([*high, *low]);
                 }
@@ -259,7 +374,29 @@ impl State {
         }
     }
     fn status(&mut self, i: usize) -> (Vec<u8>, u64) {
-        let seat = &self.seats[i];
+        let seat = &mut self.seats[i];
+        if self.service == Service::Receive {
+            if std::mem::take(&mut self.probe_requested) {
+                self.probe_at = Some(motion::now());
+                return (vec![11], 1000);
+            }
+            return (vec![9, self.inbox.ready() as u8], 1000);
+        }
+        if self.service == Service::Picker {
+            return (vec![8, self.paused as u8], 1000);
+        }
+        if let Service::Controller(ports) = self.service {
+            if let Some(packet) = self.delivery.as_mut().and_then(|w| w.packet()) {
+                self.wakes[i].notify_one();
+                return (packet, 0);
+            }
+            let port = ports.port(i).expect("admitted controller");
+            let mut status = vec![7, port as u8, self.paused as u8, self.layout as u8];
+            if let Some(serial) = seat.echo.take() {
+                status.extend_from_slice(&serial);
+            }
+            return (status, 1000);
+        }
         if self.service == Service::Board {
             let mut bytes = self.board.clone().unwrap_or_else(|| {
                 let mut b = vec![6, 0, 0, 0, 0, 0, 64, 1];
@@ -288,6 +425,9 @@ impl State {
         } else if let Some(pixels) = self.screen {
             let mut frame = vec![2];
             frame.extend_from_slice(&pixels);
+            if let Some(id) = self.published {
+                frame.extend(id.to_be_bytes());
+            }
             (frame, 25)
         } else {
             (
@@ -328,11 +468,23 @@ async fn peer(link: transport::Channel, inner: Shared, i: usize) {
 }
 
 async fn host(inner: Shared) -> Result<(), &'static str> {
+    #[cfg(all(
+        target_family = "wasm",
+        not(any(feature = "static-site", feature = "web-admin"))
+    ))]
+    let server = transport::embedded_host().await?;
+    #[cfg(any(
+        not(target_family = "wasm"),
+        feature = "static-site",
+        feature = "web-admin"
+    ))]
     let server = transport::open(None).await?;
     let limit = {
         let mut state = inner.lock().unwrap();
         state.code = server.invitation();
-        if matches!(state.service, Service::Answers | Service::Party) {
+        if let Service::Controller(ports) = state.service {
+            ports.capacity()
+        } else if matches!(state.service, Service::Answers | Service::Party) {
             4
         } else {
             1
@@ -341,11 +493,14 @@ async fn host(inner: Shared) -> Result<(), &'static str> {
     let mut clients = FuturesUnordered::new();
     // Preserve one in-flight admission when another guest disconnects.
     loop {
+        if inner.lock().unwrap().terminated {
+            return Ok(());
+        }
         if clients.len() >= limit {
             clients.next().await;
             // A controller invitation grants one connection. A replacement
             // needs a fresh invitation from the local game menu.
-            if inner.lock().unwrap().service == Service::Controller {
+            if inner.lock().unwrap().service.secondary() {
                 return Ok(());
             }
             continue;
@@ -382,7 +537,13 @@ impl Room {
         let launch = room.inner.clone();
         let task = async move {
             if let Ok(Err(error)) = Abortable::new(host(launch.clone()), reg).await {
-                launch.lock().unwrap().failure = Some(error);
+                let mut state = launch.lock().unwrap();
+                state.failure = Some(error);
+                for i in 0..state.seats.len() {
+                    if state.seats[i].online {
+                        state.disconnect(i);
+                    }
+                }
             }
         };
         #[cfg(target_family = "wasm")]
@@ -414,8 +575,7 @@ impl Room {
         {
             let mut state = inner.lock().unwrap();
             state.service = service;
-            state.screen =
-                matches!(service, Service::Keypad | Service::Controller).then_some([0; 256]);
+            state.screen = service.keypad().then_some([0; 256]);
         }
         let (stop, reg) = AbortHandle::new_pair();
         (
@@ -429,6 +589,9 @@ impl Room {
     }
     pub(super) fn connected(&self) -> bool {
         self.inner.lock().unwrap().seats[0].online
+    }
+    pub(super) fn shares_picture(&self) -> bool {
+        self.inner.lock().unwrap().service == Service::SharedKeypad
     }
     pub fn pending(&self, now: f64) -> bool {
         let state = self.inner.lock().unwrap();
@@ -451,7 +614,7 @@ impl Room {
             return disconnected;
         };
         let base = "https://bluefin.mov".to_string();
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
         let base = web_sys::window()
             .and_then(|w| w.location().origin().ok())
             .filter(|s| {
@@ -477,11 +640,38 @@ impl Room {
             return "Opening Connect…".into();
         }
         let count = state.seats.iter().filter(|s| s.online).count();
-        if state.service == Service::Controller {
+        if state.service == Service::SharedKeypad {
+            return "Scan to see the game and use the keypad".into();
+        }
+        if state.service == Service::Buttons {
             return if count == 0 {
                 "Scan to use a phone controller"
             } else {
                 "Phone controller connected"
+            }
+            .into();
+        }
+        if let Service::Controller(ports) = state.service {
+            return match ports {
+                Ports::One => "Player 1 · Phone controller",
+                Ports::Two => "Player 2 · Phone controller",
+                Ports::Both if state.seats[0].online => "Player 2 · Scan to join",
+                Ports::Both => "Player 1 · Scan to join",
+            }
+            .into();
+        }
+        if state.service == Service::Receive {
+            return if count == 0 {
+                "Scan to send one cartridge".into()
+            } else {
+                state.inbox.label()
+            };
+        }
+        if state.service == Service::Picker {
+            return if count == 0 {
+                "Scan to choose a game"
+            } else {
+                "Choose a game on your phone"
             }
             .into();
         }
@@ -517,6 +707,145 @@ impl Room {
         let voted = state.seats.iter().filter(|s| s.vote != 0).count();
         format!("{count} of 4 joined  ·  {voted} answered")
     }
+    // Consume the single permission to choose a bundled sample. From here
+    // this channel is input-only, even if another guest reconnects.
+    pub fn claim_game(&self) -> Option<super::samples::System> {
+        let mut state = self.inner.lock().unwrap();
+        if state.service != Service::Picker || state.paused || !state.seats[0].online {
+            return None;
+        }
+        let choice = state.choice.take()?;
+        state.service = Service::Controller(Ports::One);
+        state.wakes[0].notify_one();
+        Some(choice)
+    }
+    pub fn received(&self) -> bool {
+        let state = self.inner.lock().unwrap();
+        state.service == Service::Receive && state.seats[0].online && state.inbox.ready()
+    }
+    pub(super) fn accept_cartridge(&self) -> Option<(super::transfer::Received, Service)> {
+        let mut state = self.inner.lock().unwrap();
+        if state.service != Service::Receive
+            || state.paused
+            || !state.seats[0].online
+            || !state.inbox.ready()
+        {
+            return None;
+        }
+        let mut inbox = std::mem::take(&mut state.inbox);
+        let rtt = state.probe_rtt;
+        // Host consumes one complete approved transfer. Do not hold the
+        // network lock while validating a cartridge or profiling a core.
+        let owner = state.wakes[0].clone();
+        drop(state);
+        let received = inbox.take()?;
+        use super::transfer::Source;
+        let service = match (&received.source, &received.cart) {
+            (Source::Adaptive(cost), super::Personal::Chip(bytes)) => {
+                let placement = super::delivery::place(bytes, *cost, rtt)?;
+                if placement.execution == transport::Endpoint::Peer {
+                    Service::Display
+                } else {
+                    Service::Keypad
+                }
+            }
+            (Source::Adaptive(_), _) => return None,
+            _ => Service::Controller(Ports::One),
+        };
+        let mut state = self.inner.lock().unwrap();
+        if state.service != Service::Receive
+            || !state.seats[0].online
+            || !Arc::ptr_eq(&owner, &state.wakes[0])
+            || state.paused
+        {
+            return None;
+        }
+        state.service = service;
+        if matches!(received.source, Source::Phone(_)) {
+            state.delivery = Some(Default::default());
+        }
+        if service == Service::Keypad {
+            state.screen = Some([0; 256]);
+        }
+        owner.notify_one();
+        Some((received, service))
+    }
+    pub fn portable_checkpoint(&self, data: Option<Vec<u8>>) -> &'static str {
+        let mut state = self.inner.lock().unwrap();
+        if state.terminated {
+            return "Phone disconnected. Reopen the game from your phone.";
+        }
+        let Some(writer) = &mut state.delivery else {
+            return "No phone save session.";
+        };
+        if let Some(bytes) = data {
+            writer.enqueue(bytes);
+        }
+        let pending = writer.pending();
+        if writer.failed {
+            return "Phone save failed. Your previous save is unchanged.";
+        }
+        if pending {
+            state.wakes[0].notify_one();
+            "Saving to phone… Wait before exiting."
+        } else {
+            "Phone storage connected"
+        }
+    }
+    pub fn ended(&self) -> bool {
+        self.inner.lock().unwrap().terminated
+    }
+    pub fn phone_one(&self) -> bool {
+        matches!(
+            self.inner.lock().unwrap().service,
+            Service::Controller(Ports::One | Ports::Both)
+        )
+    }
+    // Snapshot admission and both ports under the same lock. Don't consume a
+    // short tap at 120 Hz until the 50/60 Hz console can actually sample it.
+    pub fn pads(&self, now: f64, due: bool, layout: Layout) -> Option<([u32; 2], u8)> {
+        let mut state = self.inner.lock().unwrap();
+        if state.layout != layout {
+            state.layout = layout;
+            for wake in &state.wakes {
+                wake.notify_one()
+            }
+        }
+        let mut result = [0; 2];
+        let mut connected = 0;
+        if let Service::Controller(ports) = state.service {
+            if state.failure.is_some()
+                || state.paused
+                || state.seats[..ports.capacity()].iter().any(|s| !s.online)
+            {
+                for seat in &mut state.seats {
+                    seat.controller.clear();
+                }
+                return None;
+            }
+            for (i, seat) in state.seats[..ports.capacity()].iter_mut().enumerate() {
+                if seat.online
+                    && let Some(port) = ports.port(i)
+                {
+                    connected |= 1 << port;
+                    if due {
+                        result[port] = seat.controller.sample(now)
+                    }
+                }
+            }
+        }
+        Some((result, connected))
+    }
+    pub fn inviting(&self) -> bool {
+        let state = self.inner.lock().unwrap();
+        match state.service {
+            Service::Receive => !state.seats[0].online,
+            Service::Controller(ports) => {
+                state.failure.is_some() || state.seats[..ports.capacity()].iter().any(|s| !s.online)
+            }
+            _ => true,
+        }
+    }
     pub fn pause(&self, value: bool) {
         let mut state = self.inner.lock().unwrap();
         if state.paused != value {
@@ -527,13 +856,27 @@ impl Room {
         }
         state.paused = value;
         if value {
+            state.choice = None;
+            for seat in &mut state.seats {
+                seat.controller.clear();
+            }
             state.keys = 0;
+            state.key_frame = None;
             state.board_input = None;
         }
     }
+    pub fn republish(&self) {
+        self.inner.lock().unwrap().dirty = true;
+    }
     pub fn screen(&self, now: f64) -> Option<Option<[u8; 256]>> {
         let mut state = self.inner.lock().unwrap();
-        if !state.dirty || state.paused || now < state.budget.next_ms {
+        // A replacement may arrive between poll and screen. Wait until
+        // poll has revoked the previous source's secondary invitation.
+        if !state.dirty
+            || state.paused
+            || now < state.budget.next_ms
+            || (state.disconnected && state.screen.is_some())
+        {
             return None;
         }
         state.dirty = false;
@@ -550,6 +893,7 @@ impl Room {
         if !state.paused
             && state.screen.is_some()
             && state.service == Service::Display
+            && state.seats[0].online
             && !state.disconnected
         {
             state.keys |= mask;
@@ -650,10 +994,22 @@ impl Room {
     pub fn take_keys(&self) -> u16 {
         std::mem::take(&mut self.inner.lock().unwrap().keys)
     }
-    pub fn publish(&self, pixels: [u8; 256]) {
+    pub fn timed_keys(&self) -> (Option<u16>, u16) {
         let mut state = self.inner.lock().unwrap();
-        if state.screen != Some(pixels) {
-            state.screen = Some(pixels);
+        (state.key_frame.take(), std::mem::take(&mut state.keys))
+    }
+    pub fn publish(&self, pixels: [u8; 256]) {
+        self.publish_at(Some(pixels), None)
+    }
+    pub fn publish_at(&self, pixels: Option<[u8; 256]>, id: Option<u16>) {
+        let mut state = self.inner.lock().unwrap();
+        let changed = pixels.is_some() && pixels != state.screen;
+        let timed = state.published.is_none() && id.is_some();
+        state.published = id;
+        if changed {
+            state.screen = pixels;
+        }
+        if changed || timed {
             state.wakes[0].notify_one();
         }
     }
@@ -699,7 +1055,18 @@ pub async fn play_guest(
                 }
                 let frame = js_sys::Uint8Array::new(&value);
                 if frame.length() > 3
+                    && !(frame.length() == 6 && frame.get_index(0) == 9 && frame.get_index(1) <= 5)
+                    && !(frame.length() == 10
+                        && frame.get_index(0) == 9
+                        && matches!(frame.get_index(1), 1 | 6))
+                    && !(frame.length() == 6 && frame.get_index(0) == 13 && frame.get_index(5) <= 1)
+                    && !(frame.length() <= 2048 && frame.get_index(0) == 10)
+                    && !(frame.length() == 5
+                        && frame.get_index(0) == 7
+                        && u16::from_be_bytes([frame.get_index(3), frame.get_index(4)]) & !0x1c1f
+                            == 0)
                     && !(frame.length() == 4 && frame.get_index(0) == 6 && frame.get_index(3) <= 67)
+                    && !(frame.length() == 5 && frame.get_index(0) == 14)
                     && !(frame.length() == 257 && frame.get_index(0) == 3)
                     && !(frame.length() <= 256 && frame.get_index(0) == 5)
                 {
@@ -710,14 +1077,21 @@ pub async fn play_guest(
             |bytes| {
                 if !matches!(
                     bytes,
-                    [1, 1..=4, 1..=8, 0..=4, 0..=4, 0..=8] | [3, _, _, 0..=1]
-                ) && !(bytes.len() == 72
-                    && bytes[0] == 6
-                    && bytes[3..6].iter().all(|&v| v <= 1)
-                    && bytes[6] <= 64
-                    && bytes[7] <= 1
-                    && bytes[8..].iter().all(|c| b".pnbrqkPNBRQKcC".contains(c)))
-                    && !(bytes.len() == 257 && bytes[0] == 2)
+                    [1, 1..=4, 1..=8, 0..=4, 0..=4, 0..=8]
+                        | [3, _, _, 0..=1]
+                        | [7, 0..=1, 0..=1, 0..=4]
+                        | [7, 0..=1, 0..=1, 0..=4, _, _]
+                        | [8, 0..=1]
+                        | [9, 0..=1]
+                        | [11]
+                ) && !((7..=2048).contains(&bytes.len()) && bytes[0] == 12 && bytes[5] <= 1)
+                    && !(bytes.len() == 72
+                        && bytes[0] == 6
+                        && bytes[3..6].iter().all(|&v| v <= 1)
+                        && bytes[6] <= 64
+                        && bytes[7] <= 1
+                        && bytes[8..].iter().all(|c| b".pnbrqkPNBRQKcC".contains(c)))
+                    && !(matches!(bytes.len(), 257 | 259) && bytes[0] == 2)
                     && !(bytes.len() <= 2048 && bytes.first() == Some(&5))
                 {
                     return false;
@@ -769,9 +1143,14 @@ mod tests {
         games.play = Some(Play::Display);
         games.room = Some(connected(Service::Display));
         assert!(!games.options().contains(&"Invite controller"));
+        assert!(!games.options().contains(&"Invite a keypad"));
         picture(games.room.as_ref().unwrap(), 1);
         games.tick(1.);
         assert!(games.options().contains(&"Invite controller"));
+        assert!(games.options().contains(&"Invite a keypad"));
+        games.controller = Some(connected(Service::Buttons));
+        assert!(games.options().contains(&"Close controller"));
+        assert!(!games.options().contains(&"Invite a keypad"));
     }
 
     #[test]
@@ -779,7 +1158,7 @@ mod tests {
         for id in [3, 4, 5, 6, BEACON] {
             let mut games = Games::default();
             games.start(id, false);
-            let controller = connected(Service::Controller);
+            let controller = connected(Service::Buttons);
             {
                 let mut state = controller.inner.lock().unwrap();
                 assert!(!state.receive(0, b"exit"));
@@ -787,6 +1166,9 @@ mod tests {
                 assert!(!state.receive(0, &[3; 257]));
                 assert!(!state.receive(0, &[2, 1, 16]));
                 assert!(!state.receive(0, &[6, 0, 0, 1]));
+                assert!(!state.receive(0, &[7, 0, 1, 0, 16]));
+                assert!(!state.receive(0, &[8, 0]));
+                assert!(!state.receive(0, &[14, 0, 1, 0, 1]));
             }
             games.controller = Some(controller);
             games.tick(1.);
@@ -816,7 +1198,7 @@ mod tests {
     fn arcade_controller_resolves_opposites_and_ignores_non_game_keys() {
         let mut games = Games::default();
         games.start(3, false);
-        let pad = connected(Service::Controller);
+        let pad = connected(Service::Buttons);
         let legend = controller::legend(false);
         assert_ne!(legend, [0; 256]);
         pad.publish(legend);
@@ -836,7 +1218,7 @@ mod tests {
         let mut games = Games::default();
         games.play = Some(Play::Display);
         let source = connected(Service::Display);
-        let controller = connected(Service::Controller);
+        let controller = connected(Service::Buttons);
         let legend = controller::legend(true);
         controller.publish(legend);
         let source_state = source.inner.clone();
@@ -915,7 +1297,7 @@ mod tests {
         picture(&source, 22);
         games.room = Some(source);
         games.tick(1.);
-        games.controller = Some(connected(Service::Controller));
+        games.controller = Some(connected(Service::Buttons));
         games.pause();
         games.pause = Some(1);
         games
@@ -936,19 +1318,343 @@ mod tests {
     fn controller_disconnect_discards_input_and_restart_closes_the_seat() {
         let mut games = Games::default();
         games.start(3, false);
-        let controller = connected(Service::Controller);
+        let controller = connected(Service::Buttons);
         input(&controller, 1 << 5);
         controller.inner.lock().unwrap().disconnect(0);
         games.controller = Some(controller);
         games.tick(1.);
         assert!(!games.simulating());
         assert!(games.controller.is_none());
-        games.controller = Some(connected(Service::Controller));
+        games.controller = Some(connected(Service::Buttons));
         games.start(3, true);
         assert!(games.controller.is_none());
-        games.controller = Some(connected(Service::Controller));
+        games.controller = Some(connected(Service::Buttons));
         games.leave();
         assert!(games.controller.is_none());
+    }
+
+    fn fixture(service: Service) -> Room {
+        Room::prepare(service).0
+    }
+    #[test]
+    fn controller_seats_wait_and_short_taps_are_consumed_only_by_emulated_frames() {
+        let room = fixture(Service::Controller(Ports::Both));
+        {
+            let mut s = room.inner.lock().unwrap();
+            assert!(!s.accept(1, &[7, 0, 1, 0, 8]));
+            s.seats[0].online = true;
+        }
+        assert_eq!(room.pads(motion::now(), true, Layout::Classic), None);
+        assert!(room.inviting());
+        {
+            let mut s = room.inner.lock().unwrap();
+            s.seats[1].online = true;
+            assert!(!s.accept(0, &[8, 1]));
+            assert!(s.accept(0, &[7, 0, 1, 0, 16]));
+            assert!(s.accept(0, &[7, 0, 2, 0, 0]));
+            assert!(s.accept(1, &[7, 0, 1, 0, 4]));
+        }
+        assert!(!room.inviting());
+        assert_eq!(
+            room.pads(motion::now(), false, Layout::Classic),
+            Some(([0, 0], 3))
+        );
+        assert_eq!(
+            room.pads(motion::now(), true, Layout::Classic),
+            Some(([16, 4], 3))
+        );
+        assert_eq!(
+            room.pads(motion::now(), true, Layout::Classic),
+            Some(([0, 4], 3))
+        );
+        room.pause(true);
+        assert_eq!(room.pads(motion::now(), true, Layout::Classic), None);
+        room.pause(false);
+        assert_eq!(
+            room.pads(motion::now(), true, Layout::Classic),
+            Some(([0, 0], 3))
+        );
+        room.inner.lock().unwrap().seats[0].online = false;
+        assert_eq!(room.pads(motion::now(), true, Layout::Classic), None);
+    }
+
+    #[test]
+    fn phone_choice_launches_only_a_bundled_game_then_becomes_input_only() {
+        use super::super::{Games, Play};
+        for (ordinal, system) in super::super::samples::System::PHONE.iter().enumerate() {
+            let mut games = Games::default();
+            games.play = Some(Play::Lobby);
+            let room = fixture(Service::Picker);
+            {
+                let mut state = room.inner.lock().unwrap();
+                assert!(!state.accept(0, &[8, 0]));
+                state.seats[0].online = true;
+                assert_eq!(state.status(0).0, [8, 0]);
+                assert!(!state.accept(0, &[8, 7]));
+                assert!(!state.accept(0, &[8, 0, 0]));
+                assert!(!state.accept(1, &[8, 0]));
+                assert!(state.accept(0, &[8, ordinal as u8]));
+            }
+            games.room = Some(room);
+            games.tick(motion::now());
+            assert_eq!(games.current_example(), system.example());
+            let room = games.room.as_ref().unwrap();
+            {
+                let mut state = room.inner.lock().unwrap();
+                assert_eq!(state.status(0).0, [7, 0, 0, 0]);
+                assert!(!state.accept(0, &[8, 0]));
+                assert!(state.accept(0, &[7, 0, 1, 0, 16]));
+            }
+            games.tick(motion::now());
+            assert!(games.image.is_some());
+            games.leave();
+            assert!(games.room.is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "uses the configured Connect relay with two ephemeral identities"]
+    fn live_phone_pad() {
+        // No library, file names, device IDs, durable credentials or invitation in logs.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                    let host = transport::open(None).await.unwrap();
+                    let code = host.invitation().unwrap();
+                    let guest = transport::open(Some(&code)).await.unwrap();
+                    let (a, b) = futures_util::future::join(host.channel(), guest.channel()).await;
+                    let room = fixture(Service::Controller(Ports::Two));
+                    room.inner.lock().unwrap().seats[0].online = true;
+                    let serving = peer(a.unwrap(), room.inner.clone(), 0);
+                    let receipt = std::cell::Cell::new(false);
+                    let guest = b.unwrap().run_game(
+                        || Some(vec![7, 0, 1, 0, 16]),
+                        |message| {
+                            receipt.set(message == [7, 1, 0, 0]);
+                            receipt.get()
+                        },
+                        Arc::default(),
+                    );
+                    let check = async {
+                        loop {
+                            if receipt.get()
+                                && room.pads(motion::now(), true, Layout::Classic)
+                                    == Some(([0, 16], 2))
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                        }
+                    };
+                    futures_util::pin_mut!(serving, guest, check);
+                    futures_util::select! {
+                        _=serving.fuse()=>panic!("host ended"),
+                        _=guest.fuse()=>panic!("guest ended"),
+                        _=check.fuse()=>{}
+                    }
+                })
+                .await
+                .unwrap();
+            });
+    }
+    #[test]
+    fn receiving_one_cartridge_requires_confirmation_and_cannot_repeat() {
+        use super::super::{Games, Play};
+        let mut g = Games::default();
+        for _ in 0..2 {
+            g.play = Some(Play::Receive);
+            let room = fixture(Service::Receive);
+            {
+                let mut state = room.inner.lock().unwrap();
+                state.seats[0].online = true;
+                assert!(!state.accept(0, &[7, 0, 0, 0, 1]));
+                assert!(state.accept(0, &[9, 1, 0, 0, 128, 0]));
+                let mut data = vec![0; 32768];
+                data[0x100..0x102].copy_from_slice(&[0x18, 0xfe]);
+                for part in data.chunks(2047) {
+                    let mut frame = vec![10];
+                    frame.extend_from_slice(part);
+                    assert!(state.accept(0, &frame));
+                }
+            }
+            assert!(room.received());
+            g.room = Some(room);
+            g.tick(motion::now());
+            assert!(matches!(g.play, Some(Play::Receive)));
+            g.receive_cartridge();
+            assert!(matches!(g.play, Some(Play::Nes(_))));
+            let mut state = g.room.as_ref().unwrap().inner.lock().unwrap();
+            assert!(!state.accept(0, &[9, 1, 0, 0, 128, 0]));
+            assert!(state.accept(0, &[7, 0, 1, 0, 8]));
+            drop(state);
+            assert_eq!(g.personal.len(), 1);
+            g.leave();
+        }
+    }
+
+    #[test]
+    #[ignore = "needs BLUEFIN_TEST_SITE and the configured Connect relay"]
+    fn live_cartridge() {
+        live_transfer("host");
+    }
+    #[test]
+    #[ignore = "requires staged browser and a temporary Connect room"]
+    fn live_portable() {
+        live_transfer("portable");
+    }
+    #[test]
+    #[ignore = "requires staged browser and a temporary Connect room"]
+    fn live_adaptive() {
+        live_transfer("adaptive");
+    }
+
+    fn live_transfer(kind: &str) {
+        use super::super::{Games, Play};
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+        let mut g = Games::default();
+        let room = Room::start(Service::Receive);
+        let start = Instant::now();
+        let code = loop {
+            if let Some(code) = room.inner.lock().unwrap().code.take() {
+                break code;
+            }
+            assert!(start.elapsed() < Duration::from_secs(25), "no invitation");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut guest = Command::new("node")
+            .arg("tests/live-cartridge.mjs")
+            .arg(kind)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        guest
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(code.as_bytes())
+            .unwrap();
+        g.room = Some(room);
+        g.play = Some(Play::Receive);
+        let mut pressed = false;
+        let mut released = false;
+        loop {
+            if start.elapsed() > Duration::from_secs(85) {
+                let _ = guest.kill();
+                let _ = guest.wait();
+                panic!("timed out waiting for phone")
+            }
+            let r = g.room.as_ref().unwrap();
+            if r.received() {
+                g.receive_cartridge();
+                if kind == "adaptive" {
+                    assert!(matches!(g.play, Some(Play::Chip(_) | Play::Display)));
+                } else {
+                    assert!(
+                        matches!(&g.play, Some(Play::Nes(c)) if c.is_portable()==(kind=="portable"))
+                    );
+                }
+                g.tick(motion::now());
+            } else if kind == "adaptive" {
+                g.tick(motion::now());
+                pressed |= g.image.is_some();
+                released = true;
+            } else if kind == "portable" && released {
+                if g.pause.is_none() {
+                    g.pause();
+                    g.tick(motion::now());
+                }
+            } else if let Some(([input, _], 1)) = r.pads(motion::now(), true, Layout::Classic) {
+                if input == 16 {
+                    pressed = true
+                }
+                if pressed && input == 0 {
+                    released = true
+                }
+            }
+            if let Some(status) = guest.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pressed && released);
+        assert_eq!(g.personal.len(), 1);
+        g.leave();
+    }
+
+    #[test]
+    fn execution_display_and_controller_are_independent() {
+        use super::super::{Games, Play};
+        let mut g = Games::default();
+        let worker = fixture(Service::Display);
+        let keypad = fixture(Service::SharedKeypad);
+        for room in [&worker, &keypad] {
+            room.inner.lock().unwrap().seats[0].online = true;
+        }
+        g.play = Some(Play::Display);
+        g.room = Some(worker);
+        g.controller = Some(keypad);
+        let mut pixels = [3; 257];
+        pixels[42] = 201;
+        let w = g.room.as_ref().unwrap().inner.clone();
+        let k = g.controller.as_ref().unwrap().inner.clone();
+        assert!(w.lock().unwrap().accept(0, &pixels));
+        assert!(k.lock().unwrap().accept(0, &[4, 0, 4]));
+        g.tick(1.);
+        assert_eq!(w.lock().unwrap().status(0).0, [3, 0, 4, 0]);
+        assert_eq!(k.lock().unwrap().status(0).0[42], 201);
+        assert!(g.image.is_some());
+        assert!(!k.lock().unwrap().accept(0, &pixels));
+        assert!(!w.lock().unwrap().accept(0, &[4, 0, 1]));
+        g.pause();
+        g.tick(2.);
+        assert!(k.lock().unwrap().accept(0, &[4, 0, 8]));
+        g.pause_action(0);
+        g.tick(3.);
+        assert_eq!(w.lock().unwrap().status(0).0, [3, 0, 0, 0]);
+        assert!(g.options().contains(&"Disconnect keypad"));
+        assert!(!g.options().contains(&"Invite controller"));
+        // A new source can arrive between polling and drawing a frame.
+        w.lock().unwrap().disconnect(0);
+        w.lock().unwrap().seats[0].online = true;
+        picture(g.room.as_ref().unwrap(), 98);
+        assert!(g.room.as_ref().unwrap().screen(30.).is_none());
+        g.tick(31.);
+        assert!(g.controller.is_none());
+        assert_eq!(k.lock().unwrap().status(0).0[42], 201);
+        g.leave();
+        assert!(g.room.is_none() && g.controller.is_none());
+    }
+
+    #[test]
+    fn timed_keypad_keeps_frame_ids_and_steps_the_vm_once_per_tick() {
+        let mut g = Games::default();
+        let mut vm = super::super::chip::Machine::new(&[0x12, 0]).unwrap();
+        vm.sound = 3;
+        g.play = Some(Play::Chip(Box::new(vm)));
+        g.room = Some(connected(Service::Keypad));
+        let state = g.room.as_ref().unwrap().inner.clone();
+        g.tick(1.);
+        let frame = state.lock().unwrap().status(0).0;
+        assert_eq!(frame.len(), 259);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .receive(0, &[14, frame[257], frame[258], 0, 4])
+        );
+        g.tick(18.);
+        assert!(matches!(&g.play, Some(Play::Chip(vm)) if vm.sound == 2));
+        let next = state.lock().unwrap().status(0).0;
+        assert_eq!(&frame[..257], &next[..257]);
+        assert_ne!(&frame[257..], &next[257..]);
     }
 
     #[test]

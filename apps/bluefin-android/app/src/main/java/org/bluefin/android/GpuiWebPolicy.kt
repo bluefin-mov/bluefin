@@ -144,6 +144,10 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         if (service != null && (url == "$service/Bluefin/Public/YouTube/Highlights" ||
             gpuiYouTubeCatalog(url, service))) return GpuiRoute.NETWORK
         if (url.startsWith("$origin/") || !catalogPublicHttps(url)) return GpuiRoute.DENY
+        // Only the Connect latency probes need an HTTP route. WebSockets
+        // are restricted by the document's connect-src policy below.
+        if (url == "https://use1-1.relay.n0.iroh.link/ping" ||
+            url == "https://usw1-1.relay.n0.iroh.link/ping") return GpuiRoute.NETWORK
         // Media-only requests from the native decoder. Fetch, script and
         // navigation requests never inherit the station media permission.
         if (destination == "audio" || destination == "video") return GpuiRoute.NETWORK
@@ -198,7 +202,7 @@ internal class GpuiWebPolicy(configuredOrigin: String) {
         val media = mediaHosts.joinToString(" ") { "https://$it" }
         return "default-src 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; " +
             "script-src 'self' 'wasm-unsafe-eval' 'sha256-${digest(module)}'; style-src 'unsafe-inline'; img-src data:; " +
-            "worker-src $worker; connect-src 'self' https://all.api.radio-browser.info/json/stations/search https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ " +
+            "worker-src $worker; connect-src 'self' https://use1-1.relay.n0.iroh.link/ping wss://use1-1.relay.n0.iroh.link/relay https://usw1-1.relay.n0.iroh.link/ping wss://usw1-1.relay.n0.iroh.link/relay https://all.api.radio-browser.info/json/stations/search https://en.wikipedia.org/w/api.php https://query.wikidata.org/sparql https://upload.wikimedia.org/wikipedia/ https://thumb.wikimedia.org/wikipedia/ https://video.blender.org/lazy-static/thumbnails/ " +
             "https://i.ytimg.com/vi/ https://a.espncdn.com/i/teamlogos/ https://itunes.apple.com/lookup https://itunes.apple.com/search https://image.tmdb.org/t/p/ https://is1-ssl.mzstatic.com/image/thumb/ https://is2-ssl.mzstatic.com/image/thumb/ https://is3-ssl.mzstatic.com/image/thumb/ https://is4-ssl.mzstatic.com/image/thumb/ https://is5-ssl.mzstatic.com/image/thumb/; media-src https: ${base}bluefin-media/ $media https://*.archive.org " +
             "https://www3.nhk.or.jp/nhkworld/upld/medias/en/radio/news/ https://www3.nhk.or.jp/nhkworld/lesson/en/mp3/ https://voa-audio.voanews.eu/vle/ https://cdn.eso.org/videos/hd_and_apple/ https://media.podcasts.ox.ac.uk"
     }

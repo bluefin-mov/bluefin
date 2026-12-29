@@ -10,11 +10,11 @@ python3 -B gates/games/verify.py --out "$RUN/game-package-proofs.json" \
 ```
 
 The gate imports the entire production `games/resources.rs` module. Kani checks
-all `u64` serial values and arbitrary authorization flags. The ten harnesses
-have twenty-five required cover points. Forge checks the proof-bearing workflow,
+all `u64` serial values and arbitrary authorization flags. The eleven harnesses
+have thirty required cover points. Forge checks the proof-bearing workflow,
 checker digest, source map, generated verifier input and successful receipt.
 The driver rechecks source and tool hashes before writing the receipt. Optional
-archive verification requires matching copies of the five covered production
+archive verification requires matching copies of the six covered production
 files. The archive and release artifact hashes belong with the receipt.
 
 The induction harness checks the default state and one arbitrary transition
@@ -43,7 +43,7 @@ the retained bytes, the loop calls the checked operations, and each visited row
 appends at most once. They do not prove the allocator, HTTP client, JSON parser,
 JavaScript implementation or loop refinement.
 
-The driver also mutates nine decisions in temporary files. Every mutation must
+The driver also mutates eleven decisions in temporary files. Every mutation must
 produce its intended counterexample. A compiler failure, missing assertion
 failure or successful mutated proof fails the gate.
 
@@ -61,6 +61,55 @@ correctness. Existing playback and Music proofs cover their own stated
 contracts. No repository-wide formal verification claim follows from these
 receipts.
 
+## Connect controller checks
+
+The release batch requires a separate controller receipt alongside the game
+library action receipt. To check just the controller, use the
+same pinned tools and a fresh output directory. Omit the archive argument for
+a checkout-only run.
+
+```sh
+python3 -B gates/game-controllers/verify.py --out "$RUN/pad.json" \
+  --source-archive "$SITE/assets/$BUILD_ID/source.tar.gz"
+rustc --edition 2024 -O gates/games/controller_bench.rs -o "$RUN/controller-bench"
+"$RUN/controller-bench"
+python3 -B gates/games/frames/run.py "$RUN/frames"
+```
+
+Forge checks six Kani harnesses and eleven required cover points against the
+production decoder. Two seats cannot own the same offered port. An invalid
+first snapshot produces no input. Opposing directions cancel. Replaying a
+snapshot cannot renew the initial 500 ms hold. A pause clears pending input.
+Every accepted cartridge chunk fits the transport and remaining declared
+length. Placement must exclude ineligible offers. Save acknowledgements must respect the active writer and revision. The driver also requires counterexamples from five faulty variants.
+These checks assume the host already admitted the channel, assigned the seat
+and supplied a monotonic clock. They do not establish network identity, clock
+accuracy, scheduling deadlines or correctness of the external emulator.
+
+The controller microbenchmark excludes I/O. The frame check needs the
+player's locked dependencies in the offline Cargo cache. It runs original
+Master System, Game Gear, SG-1000 and PC Engine cartridges with scripted
+inputs, verifies visible responses and sound sample production, and reports
+900 timings per system after a 20-frame warmup. The timer includes the core
+and RGBA generation. It excludes the test player's pixel analysis, save I/O,
+GPU upload, audio playback, transport and display. A frame over budget in
+this test is not a measured display drop. Compare the same hardware, workload,
+power settings and background load.
+
+From the GPUI directory, use the staged public bundle and the Playwright
+environment described in the site guide. The two ignored tests below open
+temporary game rooms using the configured relays. The browser receives a
+disposable invitation through a pipe and sends a synthetic cartridge.
+
+```sh
+node tests/phone-controller.mjs
+BLUEFIN_CONTROLLER_ENGINE=webkit node tests/phone-controller.mjs
+node tests/game-room.mjs "$SITE"
+node tests/games-library.mjs "$SITE"
+BLUEFIN_TEST_SITE="$SITE" cargo test --locked --features render-tests --lib \
+  games::room::tests::live_ -- --ignored --test-threads=1
+```
+
 ## Repository resource inventory
 
 ```sh
@@ -76,3 +125,18 @@ match these lexical expressions. This is a work inventory for review and
 subsequent proofs, with no inference that a matched site has a defect or that
 an unmatched site is safe. Vendor, generated build output, fixtures and test
 folders are excluded. An absence from this report cannot establish coverage.
+
+### Scan a rendered invitation
+
+The opt-in test opens two disposable Chromium profiles, loads both pages
+from the staged build, scans the host canvas at native resolution, picks
+a game and checks the transition to a phone controller. It needs the configured
+Connect relays and a local Chromium installation for Playwright. Keep traces
+and recording off to avoid retaining the temporary invitation.
+
+```sh
+npm install --prefix "$RUN/qr" --ignore-scripts --no-audit --no-fund pngjs@7.0.0 @zxing/library@0.21.3
+export NODE_PATH="$RUN/qr/node_modules:$NODE_PATH"
+node gates/games/phone_session.mjs "$SITE" 1
+node gates/games/phone_session.mjs "$SITE" 2
+```

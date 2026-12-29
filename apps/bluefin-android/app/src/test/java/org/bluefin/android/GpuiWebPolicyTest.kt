@@ -409,6 +409,17 @@ class GpuiWebPolicyTest {
         assertFalse(tv.csp == phone.csp)
     }
 
+    @Test fun gameRelayProbesAreOnlyPublicGets() {
+        for (name in listOf("use1-1", "usw1-1")) {
+            val url = "https://$name.relay.n0.iroh.link/ping"
+            assertEquals(GpuiRoute.NETWORK, policy.route(url, "GET", false))
+            assertEquals(GpuiRoute.DENY, policy.route(url, "POST", false))
+            assertEquals(GpuiRoute.DENY, policy.route(url, "GET", true))
+            assertEquals(GpuiRoute.DENY, policy.route(url, "GET", false, setOf("Authorization")))
+            assertEquals(GpuiRoute.DENY, policy.route("$url/other", "GET", false))
+        }
+    }
+
     @Test fun scriptHashCoversTheExactModuleAndNoNetworkScriptSourceIsAdded() {
         val index = "<script type=\"module\">\r\nawait import('./bluefin_gpui.js')\r\n</script>"
         val seed = gpuiSourceSeed(FreeLibraryAccess(true, emptySet(), "US"), true)
@@ -418,6 +429,7 @@ class GpuiWebPolicyTest {
         val hash = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(module.toByteArray()))
         assertTrue("script-src 'self' 'wasm-unsafe-eval' 'sha256-$hash';" in document.csp)
         val expectedConnections = setOf(
+            "https://use1-1.relay.n0.iroh.link/ping", "wss://use1-1.relay.n0.iroh.link/relay", "https://usw1-1.relay.n0.iroh.link/ping", "wss://usw1-1.relay.n0.iroh.link/relay",
             "'self'", "https://video.blender.org/lazy-static/thumbnails/",
             "https://all.api.radio-browser.info/json/stations/search",
             "https://en.wikipedia.org/w/api.php", "https://query.wikidata.org/sparql",

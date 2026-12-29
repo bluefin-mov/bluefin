@@ -5,6 +5,7 @@ mod boards;
 mod bookmarks;
 mod collection;
 mod controller;
+mod delivery;
 mod extras;
 mod guide;
 mod maker;
@@ -13,9 +14,11 @@ mod network;
 mod party;
 mod resources;
 mod samples;
+mod saves;
 mod shelf;
 mod source_sync;
 mod table;
+mod transfer;
 #[cfg(target_os = "tvos")]
 mod tv_console;
 use samples::System;
@@ -30,6 +33,7 @@ mod library;
 mod nes;
 mod room;
 mod view;
+use bluefin_universal::connect::games::Ports;
 use boards::{Light, Pairs, Quiz, Run, seed};
 use import::Personal;
 use serde_json::{Value, json};
@@ -166,6 +170,8 @@ enum Play {
     Table(Box<table::Table>),
     Party(Box<party::Party>),
     Setup(shelf::Route),
+    Lobby,
+    Receive,
     Display,
     Light(Light),
     Pairs(Pairs),
@@ -246,6 +252,7 @@ pub(super) struct Games {
     index: usize,
     cursor: usize,
     pause: Option<usize>,
+    menu_scroll: gpui::ScrollHandle,
     guiding: bool,
     access: resources::Gate,
     bookmarks: bookmarks::Bookmarks,
@@ -261,7 +268,11 @@ pub(super) struct Games {
     last: f64,
     room: Option<room::Room>,
     controller: Option<room::Room>,
+    timeline: chip::Timeline,
+    pub(super) theater: bool,
     image: Option<Arc<RenderImage>>,
+    preview: Option<Arc<RenderImage>>,
+    preview_upload: Option<Arc<RenderImage>>,
     uploaded: Option<Arc<RenderImage>>,
     invitation: Option<Arc<RenderImage>>,
     suspended: Option<(usize, Box<nes::Console>)>,
@@ -327,6 +338,7 @@ impl Default for Games {
             index: 0,
             cursor: 0,
             pause: None,
+            menu_scroll: Default::default(),
             guiding: false,
             draft,
             levels,
@@ -337,7 +349,11 @@ impl Default for Games {
             last: 0.,
             room: None,
             controller: None,
+            timeline: Default::default(),
+            theater: false,
             image: None,
+            preview: None,
+            preview_upload: None,
             uploaded: None,
             invitation: None,
             suspended: None,
@@ -369,15 +385,15 @@ impl Games {
             Personal::MemoryNes(_) | Personal::MemoryHandheld(_) | Personal::MemoryCart(..)
                 if cfg!(target_os = "tvos") || android_tv() =>
             {
-                "Game controller required"
+                "Phone or controller"
             }
             Personal::MemoryCart(kind, _) => return format!("{}  ·  Play here", kind.name()),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Personal::Cart(kind, _) => return format!("{}  ·  Session only", kind.name()),
+            Personal::Cart(kind, _) => return format!("{}  ·  Local play", kind.name()),
             Personal::MemoryNes(_) => "NES  ·  Play here",
             Personal::MemoryHandheld(_) => "Game Boy or Game Boy Color  ·  Play here",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Personal::Handheld(_) => "Game Boy or Game Boy Color  ·  Session only",
+            Personal::Handheld(_) => "Game Boy or Game Boy Color  ·  Local play",
             Personal::Chip(_) | Personal::SuperChip(_) => "Play here  ·  No controller required",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Steam(_) => "Steam required  ·  Controls vary by game",
@@ -394,9 +410,9 @@ impl Games {
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Nes(..) => {
                 if self.suspended.as_ref().is_some_and(|(i, _)| *i == index) {
-                    "Resume here  ·  Session only"
+                    "Resume here  ·  Local play"
                 } else {
-                    "Play here  ·  Session only"
+                    "Play here  ·  Local play"
                 }
             }
         }
@@ -422,7 +438,11 @@ impl Games {
             }
             *previous = current.cloned();
         }
+        if self.suspended.is_none() {
+            self.preview = None;
+        }
         retire(w, &mut self.uploaded, self.image.as_ref());
+        retire(w, &mut self.preview_upload, self.preview.as_ref());
         let qr = self.invitation_room().and_then(|room| room.qr.clone());
         retire(w, &mut self.invitation, qr.as_ref());
     }
@@ -446,7 +466,9 @@ impl Games {
         }
     }
     fn pause(&mut self) {
+        self.timeline.clear();
         self.pause = Some(0);
+        self.menu_scroll.scroll_to_item(0);
         for room in self.room.iter().chain(&self.controller) {
             room.pause(true);
         }
@@ -500,11 +522,16 @@ impl Games {
         self.access.activate();
         if let Some(Play::Nes(mut game)) = self.play.take() {
             game.suspend();
-            if !game.stopped {
+            if game.save_failed() {
+                self.notice = "Battery save failed. Your previous save is unchanged.".into();
+            }
+            if !game.stopped && !game.is_portable() {
+                self.preview = self.image.take();
                 self.suspended = Some((self.index, game));
             }
         }
         self.play = None;
+        self.timeline.clear();
         self.image = None;
         self.room = None;
         self.controller = None;
@@ -517,37 +544,143 @@ impl Games {
     fn sharing(&self) -> bool {
         self.pad.status & 256 != 0
     }
+    fn receive_cartridge(&mut self) {
+        let Some((
+            transfer::Received {
+                title,
+                cart: game,
+                source,
+            },
+            service,
+        )) = self.room.as_ref().and_then(room::Room::accept_cartridge)
+        else {
+            self.leave();
+            self.notice = "Unsupported cartridge. Check its format and try again.".into();
+            return;
+        };
+        let index = self
+            .personal
+            .iter()
+            .position(|p| import::same(p, &game))
+            .unwrap_or(self.personal.len());
+        if let transfer::Source::Phone(battery) = source {
+            let Personal::MemoryHandheld(bytes) = game else {
+                self.leave();
+                return;
+            };
+            let Some(mut console) = nes::Console::portable(bytes.clone(), battery) else {
+                self.leave();
+                self.notice = "The phone save is incompatible with this cartridge.".into();
+                return;
+            };
+            self.add(title, Personal::MemoryHandheld(bytes));
+            if index >= self.personal.len() {
+                self.leave();
+                return;
+            }
+            self.index = BUILTINS + index;
+            console.resume(self.pad.status);
+            self.play = Some(Play::Nes(console));
+            self.image = None;
+            self.last = 0.;
+            return;
+        }
+        self.add(title, game);
+        if index < self.personal.len() && matches!(source, transfer::Source::Adaptive(_)) {
+            if service == room::Service::Display {
+                self.play = Some(Play::Display);
+                self.cursor = 5;
+            } else {
+                self.start(BUILTINS + index, false);
+            }
+            return;
+        }
+        if index < self.personal.len() {
+            self.start(BUILTINS + index, false);
+        }
+        if !matches!(self.play, Some(Play::Nes(_))) {
+            self.leave();
+            self.notice =
+                "Couldn’t load the cartridge. Check the format and library limits.".into();
+        }
+    }
     fn can_invite(&self) -> bool {
-        CONNECT
-            && (matches!(self.play, Some(Play::Quiz(_) | Play::Chip(_)))
-                || matches!(&self.play, Some(Play::Table(t)) if t.remote_board().is_some() && !t.finished()))
+        matches!(self.play, Some(Play::Nes(_)))
+            || CONNECT
+                && (matches!(self.play, Some(Play::Quiz(_) | Play::Chip(_)))
+                    || matches!(&self.play, Some(Play::Table(t)) if t.remote_board().is_some() && !t.finished()))
     }
     fn options(&self) -> Vec<&'static str> {
         let mut items = vec!["Resume"];
-        if !matches!(self.play, Some(Play::Display)) {
+        let portable = matches!(&self.play,Some(Play::Nes(g)) if g.is_portable());
+        if !portable && !matches!(self.play, Some(Play::Display | Play::Lobby | Play::Receive)) {
             items.push("Restart")
+        }
+        if self.can_control() {
+            if let Some(controller) = &self.controller {
+                items.push(if controller.shares_picture() {
+                    "Disconnect keypad"
+                } else {
+                    "Close controller"
+                });
+            } else {
+                items.push("Invite controller");
+                if matches!(self.play, Some(Play::Display)) {
+                    items.push("Invite a keypad");
+                }
+            }
         }
         if self.index == CLASSICS && matches!(self.play, Some(Play::Chip(_))) {
             items.push("Reset cave puzzle");
         }
-        if self.can_control() {
-            items.push(if self.controller.is_some() {
-                "Close controller"
+        if let Some(Play::Nes(console)) = &self.play {
+            items.push(if console.scanlines {
+                "Turn off scanlines"
             } else {
-                "Invite controller"
+                "Turn on scanlines"
             });
         }
-        if self.can_invite() {
-            items.push(if self.room.is_some() {
-                "Close room"
-            } else if matches!(self.play, Some(Play::Table(_))) {
-                "Invite opponent"
+        if let Some(Play::Nes(console)) = &self.play {
+            items.push("Switch flat / theater");
+            if self.room.is_none() {
+                items.push(if console.rewind_enabled() {
+                    "Disable rewind"
+                } else {
+                    "Enable rewind"
+                });
+                if console.supports_run_ahead() {
+                    items.push(if console.run_ahead() {
+                        "Disable run-ahead"
+                    } else {
+                        "Enable run-ahead"
+                    });
+                }
+                if console.can_rewind() {
+                    items.push("Rewind up to 5 seconds");
+                }
+            }
+        }
+        if !portable && self.can_invite() {
+            if let Some(Play::Nes(console)) = &self.play
+                && self.room.is_none()
+            {
+                items.push("Use phone as Player 1");
+                if console.supports_second_pad() {
+                    items.extend(["Use phone as Player 2", "Use two phones"]);
+                }
             } else {
-                "Invite phones"
-            })
+                items.push(if self.room.is_some() {
+                    "Close room"
+                } else if matches!(self.play, Some(Play::Table(_))) {
+                    "Invite opponent"
+                } else {
+                    "Invite phones"
+                })
+            }
         }
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-        if matches!(self.play, Some(Play::Nes(_)))
+        if !portable
+            && matches!(self.play, Some(Play::Nes(_)))
             && matches!(
                 self.personal.get(self.index.saturating_sub(BUILTINS)),
                 Some(Personal::Nes(_) | Personal::Handheld(_) | Personal::Cart(..))
@@ -573,7 +706,11 @@ impl Games {
     }
     fn start(&mut self, index: usize, restart: bool) {
         self.controller = None;
-        self.room = None;
+        // A confirmed cartridge or sample keeps the room that just
+        // switched from transfer or selection to game input.
+        if restart || !matches!(self.play, Some(Play::Receive | Play::Lobby)) {
+            self.room = None;
+        }
         self.access.activate();
         #[cfg(target_family = "wasm")]
         import::cancel_game_imports();
@@ -581,6 +718,7 @@ impl Games {
         self.network.cancel();
         self.pause = None;
         self.image = None;
+        self.timeline.clear();
         self.index = index;
         self.cursor = 0;
         self.last = 0.;
@@ -646,10 +784,8 @@ impl Games {
                         Play::Chip(Box::new(vm))
                     }
                     Some(personal) if personal.console() => {
-                        #[cfg(target_os = "tvos")]
-                        if self.pad.read() & 128 == 0 {
-                            self.notice="Pair a game controller in Apple TV Settings to play this cartridge.".into();
-                            return;
+                        if restart && let Some(Play::Nes(game)) = &mut self.play {
+                            game.checkpoint();
                         }
                         let cached = (!restart
                             && self.suspended.as_ref().is_some_and(|(i, _)| *i == index))
@@ -679,6 +815,15 @@ impl Games {
                         // Drain the previous console before attaching the replacement.
                         drop(self.play.take());
                         game.resume(self.pad.status);
+                        // Offer a scoped phone invitation when the TV has no physical pad.
+                        if self.room.is_none()
+                            && (cfg!(target_os = "tvos") || android_tv())
+                            && self.pad.read() & 128 == 0
+                            && !cfg!(test)
+                        {
+                            self.room =
+                                Some(room::Room::start(room::Service::Controller(Ports::One)));
+                        }
                         Play::Nes(game)
                     }
                     Some(
@@ -732,15 +877,64 @@ impl Games {
                 }
             }
             "Invite controller" => {
-                let room = room::Room::start(room::Service::Controller);
+                let room = room::Room::start(room::Service::Buttons);
                 room.publish(controller::legend(matches!(self.play, Some(Play::Display))));
                 self.controller = Some(room);
             }
-            "Close controller" => self.controller = None,
+            "Close controller" | "Disconnect keypad" => self.controller = None,
+            "Turn on scanlines" | "Turn off scanlines" => {
+                if let Some(Play::Nes(console)) = &mut self.play {
+                    console.scanlines = !console.scanlines;
+                }
+            }
+            "Switch flat / theater" => self.theater = !self.theater,
+            "Enable run-ahead" | "Disable run-ahead" => {
+                if let Some(Play::Nes(console)) = &mut self.play
+                    && self.room.is_none()
+                {
+                    console.set_run_ahead(label == "Enable run-ahead");
+                }
+            }
+            "Disable rewind" | "Enable rewind" | "Rewind up to 5 seconds" => {
+                if let Some(Play::Nes(console)) = &mut self.play
+                    && self.room.is_none()
+                {
+                    if label.starts_with("Rewind") {
+                        if !console.rewind() {
+                            self.notice = "That rewind point could not be restored.".into();
+                        }
+                    } else {
+                        console.set_rewind(label == "Enable rewind");
+                        if label == "Enable rewind" && !console.can_rewind() {
+                            console.set_rewind(false);
+                            self.notice = "Rewind is unavailable for this cartridge.".into();
+                        }
+                    }
+                }
+            }
             "Close room" => {
+                self.timeline.clear();
                 self.room = None;
                 if let Some(Play::Table(t)) = &mut self.play {
                     t.set_remote(false)
+                }
+            }
+            "Use phone as Player 1" | "Use phone as Player 2" | "Use two phones" => {
+                if let Some(Play::Nes(console)) = &mut self.play {
+                    console.set_rewind(false);
+                    console.set_run_ahead(false);
+                }
+                let ports = match label {
+                    "Use phone as Player 2" => Ports::Two,
+                    "Use two phones" => Ports::Both,
+                    _ => Ports::One,
+                };
+                self.room = Some(room::Room::start(room::Service::Controller(ports)));
+            }
+            "Invite a keypad" => {
+                self.controller = Some(room::Room::start(room::Service::SharedKeypad));
+                if let Some(worker) = &self.room {
+                    worker.republish();
                 }
             }
             "Invite opponent" => {
@@ -760,6 +954,13 @@ impl Games {
                 self.room = Some(room);
             }
             _ => {}
+        }
+        if self.pause.is_none()
+            && label != "Resume"
+            && label != "Restart"
+            && let Some(Play::Nes(game)) = &mut self.play
+        {
+            game.resume(self.pad.status)
         }
     }
     #[cfg(all(test, feature = "render-tests"))]
@@ -788,11 +989,41 @@ impl Games {
         };
         self.last = now;
         self.poll_rooms();
+        if let Some(Play::Nes(console)) = &mut self.play
+            && console.is_portable()
+            && let Some(room) = &self.room
+        {
+            if room.ended() {
+                self.leave();
+                self.notice =
+                    "Phone disconnected. Your last confirmed phone save is available there.".into();
+                return;
+            }
+            let status = room.portable_checkpoint(console.take_portable_save());
+            if self.pause.is_some() {
+                self.notice = if console.save_failed() {
+                    "No compatible battery save available."
+                } else {
+                    status
+                }
+                .into();
+            }
+        }
         if self.pause.is_some() {
             return;
         }
         if delta > 750. && self.simulating() {
             self.pause();
+            return;
+        }
+        if matches!(self.play, Some(Play::Lobby)) {
+            if let Some(system) = self.room.as_ref().and_then(room::Room::claim_game) {
+                self.play_example(system);
+                if !matches!(self.play, Some(Play::Nes(_))) {
+                    self.leave();
+                    self.notice = "Couldn’t open that game. Try it from Emulators.".into();
+                }
+            }
             return;
         }
         // A phone can start an idle game after minutes without a redraw.
@@ -805,12 +1036,31 @@ impl Games {
         let sharing = self.sharing();
         match self.play.as_mut() {
             Some(Play::Nes(game)) => {
-                if let Some(frame) = game.tick(delta, self.pad.status) {
+                let Some((phones, assigned)) =
+                    self.room.as_ref().map_or(Some(([0, 0], 0)), |room| {
+                        room.pads(now, game.frame_due(delta), game.layout())
+                    })
+                else {
+                    return;
+                };
+                game.second_pad(phones[1]);
+                let local = if assigned & 1 != 0 {
+                    0
+                } else {
+                    self.pad.status
+                };
+                if let Some(frame) = game.tick(delta, local | phones[0]) {
                     self.image = Some(frame)
                 }
             }
             Some(Play::Display) => {
                 if let Some(frame) = self.room.as_ref().and_then(|room| room.screen(now)) {
+                    if let Some(pixels) = frame
+                        && let Some(keypad) = &self.controller
+                        && keypad.shares_picture()
+                    {
+                        keypad.publish(pixels);
+                    }
                     self.image = frame.map(display);
                 }
             }
@@ -843,22 +1093,19 @@ impl Games {
                 }
             }
             Some(Play::Chip(m)) => {
-                if let Some(room) = &self.room {
-                    let keys = room.take_keys();
-                    for k in 0..16 {
-                        if keys & (1 << k) != 0 {
-                            m.press(k)
-                        }
-                    }
-                }
-                m.tick(delta);
-                // An invitation seeds the initial preview. A stationary game
-                // needs no further packing or Super-CHIP downsampling.
+                let preview = if let Some(room) = &self.room {
+                    let (at, keys) = room.timed_keys();
+                    let id = self.timeline.advance(m, delta, at, keys);
+                    // Keep frame IDs current without repacking stationary pixels.
+                    let pixels = m.dirty.then(|| m.frame());
+                    room.publish_at(pixels, Some(id));
+                    pixels
+                } else {
+                    m.tick(delta);
+                    None
+                };
                 if std::mem::take(&mut m.dirty) {
                     self.image = Some(if m.is_super() {
-                        if let Some(room) = &self.room {
-                            room.publish(m.frame());
-                        }
                         let (width, height) = m.dimensions();
                         let mut out =
                             image::RgbaImage::new((width * 2) as u32, (height * 2) as u32);
@@ -882,11 +1129,7 @@ impl Games {
                         }
                         Arc::new(RenderImage::new([image::Frame::new(out)]))
                     } else {
-                        let frame = m.frame();
-                        if let Some(room) = &self.room {
-                            room.publish(frame);
-                        }
-                        display(frame)
+                        display(preview.unwrap_or_else(|| m.frame()))
                     });
                 }
             }
@@ -961,6 +1204,21 @@ impl Bluefin {
             Row::CancelSource => {
                 self.games.network.cancel();
                 self.selected = 0;
+            }
+            Row::Remote => {
+                self.browse(Shelf::Remote);
+                self.changed(cx);
+                return;
+            }
+            Row::Receive => {
+                self.games.play = Some(Play::Receive);
+                self.games.image = None;
+                self.games.room = Some(room::Room::start(room::Service::Receive));
+            }
+            Row::PhonePlay => {
+                self.games.play = Some(Play::Lobby);
+                self.games.image = None;
+                self.games.room = Some(room::Room::start(room::Service::Picker));
             }
             Row::Phone => {
                 self.games.play = Some(Play::Display);
@@ -1061,7 +1319,10 @@ impl Bluefin {
             } else if select {
                 self.game_option(i, cx)
             } else if let Some(d) = direction {
-                g.pause = Some((i + if d % 2 == 0 { n - 1 } else { 1 }) % n)
+                let index = (i + if d % 2 == 0 { n - 1 } else { 1 }) % n;
+                g.pause = Some(index);
+                g.menu_scroll
+                    .scroll_to_item(index + 1 + usize::from(!g.notice.is_empty()));
             }
         } else if let Some(Play::Setup(route)) = g.play {
             if back {
@@ -1069,6 +1330,8 @@ impl Bluefin {
             } else if select {
                 route.open(g, cx)
             }
+        } else if back && matches!(g.play, Some(Play::Receive | Play::Lobby)) {
+            g.leave()
         } else if back {
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             if matches!(g.play, Some(Play::External)) {
@@ -1079,6 +1342,10 @@ impl Bluefin {
             g.pause()
         } else if g.finished() {
             if select {
+                if matches!(&g.play,Some(Play::Nes(c)) if c.is_portable()) {
+                    g.pause();
+                    return;
+                }
                 g.room = None;
                 g.start(g.index, true)
             }
@@ -1146,6 +1413,10 @@ impl Bluefin {
                         }
                     }
                 }
+                Play::Receive if select && g.room.as_ref().is_some_and(room::Room::received) => {
+                    g.receive_cartridge();
+                }
+                Play::Receive | Play::Lobby => {}
                 Play::Display => {
                     if let Some(d) = direction {
                         g.cursor = boards::step(g.cursor, d).unwrap_or(g.cursor)
@@ -1173,7 +1444,11 @@ impl Bluefin {
                         vm.press(k as u8)
                     }
                 }
-                Play::Nes(game) => game.key(key, true),
+                Play::Nes(game) => {
+                    if !g.room.as_ref().is_some_and(room::Room::phone_one) {
+                        game.key(key, true)
+                    }
+                }
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 Play::External => {
                     if select {

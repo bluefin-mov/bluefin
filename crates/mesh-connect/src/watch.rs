@@ -1434,9 +1434,15 @@ mod tests {
         };
         const SAMPLES: usize = 64;
         // The last schedule injects pairs, e.g. two edges in one input tick.
-        for (cadence, arrival, batch) in [
+        let schedules = [
             (50, 137, 1), (25, 137, 1), (0, 137, 1), (0, 17, 1), (0, 17, 2),
-        ] {
+        ];
+        let schedules: &[(u64, u64, usize)] = if std::env::var_os("BLUEFIN_PROFILE_GAME").is_some() {
+            &[(0, 17, 1), (0, 1, 1), (0, 17, 2)]
+        } else {
+            &schedules
+        };
+        for &(cadence, arrival, batch) in schedules {
             let host = Meeting::game(vec![], None).await.unwrap();
             let guest = loopback(&host, Game).await;
             let exchange = async {
@@ -1459,15 +1465,24 @@ mod tests {
                 let samples = RefCell::new(Vec::with_capacity(SAMPLES));
                 let guest_wake = std::sync::Arc::new(tokio::sync::Notify::new());
                 let host_wake = std::sync::Arc::new(tokio::sync::Notify::new());
-                let guest_send = || Some((vec![2, next(&input, &guest_wake), 15], cadence));
+                let stamps = RefCell::new([[None; 3]; SAMPLES + 1]);
+                let guest_send = || {
+                    let id = next(&input, &guest_wake);
+                    stamps.borrow_mut()[id as usize][0] = Some(Instant::now());
+                    Some((vec![2, id, 15], cadence))
+                };
                 let guest_receive = |frame: &[u8]| {
                     let id = frame.get(1).copied().unwrap_or(0);
                     if id != 0 {
                         assert_eq!(id as usize, samples.borrow().len() + 1);
                         let start = started.borrow_mut()[id as usize].take().unwrap();
-                        samples
-                            .borrow_mut()
-                            .push(Instant::now().duration_since(start));
+                        let now = Instant::now();
+                        let [Some(sent), Some(received), Some(replied)] = stamps.borrow()[id as usize]
+                        else { panic!("missing controller stage") };
+                        samples.borrow_mut().push([
+                            now - start, sent - start, received - sent,
+                            replied - received, now - replied,
+                        ]);
                     }
                     samples.borrow().len() < SAMPLES
                 };
@@ -1491,10 +1506,12 @@ mod tests {
                     let mut pixels = vec![0; 257];
                     pixels[0] = 2;
                     pixels[1] = next(&acknowledged, &host_wake);
+                    stamps.borrow_mut()[pixels[1] as usize][2] = Some(Instant::now());
                     Some((pixels, cadence))
                 };
                 let host_receive = |frame: &[u8]| {
                     if let [2, id, 15] = frame && *id != 0 {
+                        stamps.borrow_mut()[*id as usize][1] = Some(Instant::now());
                         acknowledged.borrow_mut().push_back(*id);
                         host_wake.notify_one();
                     }
@@ -1521,7 +1538,7 @@ mod tests {
                 let generate = async {
                     for tick in 1..=SAMPLES / batch {
                         sleep(Duration::from_millis(
-                            arrival + (tick as u64 * 17 % if arrival == 17 { 7 } else { 23 }),
+                            arrival + (tick as u64 * 17 % if arrival == 17 { 7 } else if arrival == 1 { 4 } else { 23 }),
                         ))
                         .await;
                         for id in (tick - 1) * batch + 1..=tick * batch {
@@ -1535,12 +1552,14 @@ mod tests {
                 tokio::select! { _=guest_task=>{}, _=host_task=>{}, _=generate=>{} }
                 let mut samples = samples.into_inner();
                 assert_eq!(samples.len(), SAMPLES, "all inputs must be acknowledged");
-                samples.sort_unstable();
-                eprintln!(
-                    "game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms batch={batch} samples={SAMPLES} p50={:.3}ms p95={:.3}ms",
-                    samples[SAMPLES.div_ceil(2) - 1].as_secs_f64() * 1000.,
-                    samples[(SAMPLES * 95).div_ceil(100) - 1].as_secs_f64() * 1000.
-                );
+                for (i, stage) in ["round_trip", "wake", "outbound", "reply", "return"].iter().enumerate() {
+                    samples.sort_unstable_by_key(|s| s[i]);
+                    let ms = |p: usize| samples[(SAMPLES * p).div_ceil(100) - 1][i].as_secs_f64() * 1000.;
+                    eprintln!(
+                        "game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms batch={batch} samples={SAMPLES} stage={stage} p50={:.3}ms p95={:.3}ms p99={:.3}ms max={:.3}ms",
+                        ms(50), ms(95), ms(99), ms(100),
+                    );
+                }
             };
             timeout(Duration::from_secs(30), exchange).await.unwrap();
             host.close().await;

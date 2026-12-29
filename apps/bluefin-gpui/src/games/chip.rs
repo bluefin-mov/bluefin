@@ -27,7 +27,9 @@ pub(super) const FONT: [u8; 80] = [
     0xf0, 0xe0, 0x90, 0x90, 0x90, 0xe0, 0xf0, 0x80, 0xf0, 0x80, 0xf0, 0xf0, 0x80, 0xf0, 0x80, 0x80,
 ];
 
+#[derive(Clone)]
 pub struct Machine {
+    pressed: u16,
     ram: [u8; 4096],
     v: [u8; 16],
     stack: [usize; 16],
@@ -82,6 +84,7 @@ impl Machine {
             dirty: true,
             time: 0.,
             keys: [0; 16],
+            pressed: 0,
             random: super::boards::seed(),
             stopped: false,
             instructions: 12,
@@ -199,10 +202,12 @@ impl Machine {
     }
     pub fn press(&mut self, key: u8) {
         if let Some(t) = self.keys.get_mut(key as usize) {
+            self.pressed |= 1 << key;
             *t = 8
         }
     }
     pub fn tick(&mut self, ms: f64) {
+        self.pressed = 0;
         self.time += ms.clamp(0., 100.);
         while self.time >= 1000. / 60. && !self.stopped {
             self.time -= 1000. / 60.;
@@ -637,4 +642,95 @@ impl PocketGame {
         packet.extend_from_slice(&self.0.frame());
         packet
     }
+}
+
+// The host is authoritative. An invited keypad can refer only to a frame
+// already shown. Never deserialize a machine snapshot supplied by a peer.
+#[derive(Default)]
+pub(super) struct Timeline {
+    history: std::collections::VecDeque<Step>,
+    frame: u16,
+}
+struct Step {
+    before: Machine,
+    frame: u16,
+    keys: u16,
+    delta: f64,
+}
+impl Timeline {
+    pub fn clear(&mut self) {
+        self.history.clear();
+        self.frame = self.frame.wrapping_add(1);
+    }
+    pub fn advance(&mut self, m: &mut Machine, delta: f64, at: Option<u16>, mut keys: u16) -> u16 {
+        const LIMIT: usize = 8;
+        if self.history.capacity() < LIMIT {
+            self.history.reserve(LIMIT);
+        }
+        let local = std::mem::take(&mut m.pressed);
+        if keys != 0
+            && let Some(at) = at
+            && let Some(index) = self.history.iter().position(|s| s.frame == at)
+        {
+            // Limit both re-simulation work and wall-clock correction. A late
+            // press beyond the window still works as ordinary immediate input.
+            if self.history.range(index..).map(|s| s.delta).sum::<f64>() <= 100. {
+                *m = self.history[index].before.clone();
+                self.history[index].keys |= keys;
+                for step in self.history.range_mut(index..) {
+                    step.before = m.clone();
+                    Self::apply(m, step.keys, step.delta);
+                }
+                m.dirty = true;
+                keys = 0;
+            }
+        }
+        if self.history.len() == LIMIT {
+            self.history.pop_front();
+        }
+        keys |= local;
+        self.history.push_back(Step {
+            before: m.clone(),
+            frame: self.frame,
+            keys,
+            delta,
+        });
+        Self::apply(m, keys, delta);
+        self.frame = self.frame.wrapping_add(1);
+        self.frame
+    }
+    fn apply(m: &mut Machine, keys: u16, delta: f64) {
+        for k in 0..16 {
+            if keys & (1 << k) != 0 {
+                m.press(k);
+            }
+        }
+        m.tick(delta)
+    }
+}
+#[test]
+fn late_key_replays_only_the_correct_interval() {
+    // Increment V1 each step while key 3 is held.
+    let init = || {
+        let mut m = Machine::new(&[0x60, 3, 0xe0, 0xa1, 0x71, 1, 0x12, 2]).unwrap();
+        m.instructions = 3;
+        m
+    };
+    let (mut on_time, mut late) = (init(), init());
+    let (mut a, mut b) = (Timeline::default(), Timeline::default());
+    for n in 0..6 {
+        a.advance(&mut on_time, 17., Some(1), if n == 1 { 8 } else { 0 });
+        b.advance(&mut late, 17., Some(1), if n == 4 { 8 } else { 0 });
+    }
+    assert!(late.v[1] > 0);
+    assert_eq!(
+        (on_time.v, on_time.keys, on_time.pc),
+        (late.v, late.keys, late.pc)
+    );
+    b.clear();
+    assert!(b.history.is_empty());
+    for _ in 0..25 {
+        b.advance(&mut late, 17., None, 0);
+    }
+    assert_eq!(b.history.len(), 8);
 }
