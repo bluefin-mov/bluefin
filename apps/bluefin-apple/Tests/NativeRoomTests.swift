@@ -28,7 +28,7 @@ import XCTest
     func testStagedRoomsIncludeTunerReceiversAndAllSixReflectionMaps() throws {
         // iOS keeps the staged folder. Xcode flattens the tvOS resources.
         let geometry = Bundle.main.url(forResource: "furnishings", withExtension: "bin",
-                                       subdirectory: "GPUIWeb/dist") ??
+                                       subdirectory: "NativeRooms") ??
                        Bundle.main.url(forResource: "furnishings", withExtension: "bin")
         #if !BLUEFIN_GPUI_TV
         try XCTSkipIf(geometry == nil, "Optional room player is not staged")

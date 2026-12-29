@@ -16,4 +16,7 @@ Secrets.xcconfig
 Private/
 BluefinPersonal.xcodeproj/
 /GPUIWeb/dist/
-/GPUIWeb/.staging.*/
+/.native-rooms.*/
+
+/NativeRooms/*
+!/NativeRooms/README.md

@@ -31,36 +31,22 @@ streams. Older 32-bit iOS hardware and Apple TV generations without tvOS
 cannot run these targets. Simulator success cannot qualify hardware decoding,
 HDR output, AirPlay, PiP, or Siri Remote behavior on a physical Apple TV.
 
-## Shared GPUI interface
+## Native application boundary
 
-The iOS, iPadOS and Mac Catalyst apps can present the same Rust GPUI
-WebAssembly release as the browser. From this directory, stage the contents
-of a trusted Bluefin GPUI web release before the normal Xcode build.
+The Apple app uses native library navigation, Connect, playback and account
+storage. A previously staged web player cannot select a different entry point.
+The standalone browser client has its own storage and permissions. An approved
+Music Assistant web address and an external Moonlight link open in the system
+browser after confirmation. The destination owns its sign-in, cookies and
+redirects. Close the external session there. No Bluefin token is forwarded.
 
-```sh
-tools/stage-gpui-web.sh /path/to/bluefin-gpui-web
-xcodegen generate
-```
-
-Use the unpacked release directory containing `index.html`, `bluefin_gpui.js`,
-`bluefin_gpui_bg.wasm`, `LICENSE` and `font-notices.txt`. Releases that import
-wasm-bindgen snippets also need `snippets/<package-hash>/*.js` and
-`media-worker.js`. The stager copies the referenced modules with their relative
-paths intact. It uses the release README for credits or the adjacent GPUI
-source README if necessary. Generated files in `GPUIWeb/dist` are ignored by
-Git. A fresh checkout without staged assets retains the native app alone.
-
-To open GPUI at launch on iPhone or iPad, append
-`'OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_GPUI_FIRST'` to the
-`xcodebuild` command after staging the release. **Settings → Switch to Apple
-interface** returns to the native library for the rest of that session.
-Without the bundle, Bluefin opens the native library directly. The separate
-[Metal TV project](../bluefin-gpui/tvos/README.md) opens GPUI with a fixed
-sidebar. It needs no extra launch flag.
+For native rooms, run `tools/stage-gpui-web.sh /path/to/bluefin-gpui-web`.
+This extracts only named textures and geometry. Keep scripts, HTML and WASM
+out of the application. Use `BLUEFIN_ROOMS` for native Metal room playback.
 
 ### Shared video rooms
 
-Stage the player before generating either Apple project. The GPUI iPhone and
+Stage the room assets before generating either Apple project. The iPhone and
 Apple TV builds link the same Rust mesh builder, WGSL shaders, lights, camera
 and fixed seat layout that the browser uses. AVFoundation remains responsible
 for decoding and progress. Core Video supplies a Metal texture for each new
@@ -84,9 +70,10 @@ On a button remote, select Zoom, press Up or Down, and select again to
 keep that magnification. Run `GPUIRemoteInputTests` for drag cancellation,
 click handling, and bounds.
 
-To reopen GPUI, choose **Settings → Experimental → Open Bluefin GPUI**. In a release
-with the **Bluefin Connect** action, tap it to open the native Connect sheet
-for the current account. Choose **Invite a device**. Enter the six letters
+### Native Connect
+
+Open **Bluefin Connect** from the library menu or More in the native app.
+Choose **Invite a device**. Enter the six letters
 and numbers on the other device. The dash appears automatically. Choose
 **Connect**, then confirm the comparison on both devices when the
 characters match. **QR options → Copy six characters only** copies the
@@ -119,28 +106,6 @@ device count and remove the test peer. A physical remote is needed to
 judge finger travel. The simulator remote supplies button events. Replay
 the short strokes and fast flicks in `GPUIRemoteInputTests` as well.
 
-The shared client can detect this host with
-`window.location.protocol === 'bluefin-gpui:'`. During the tap, dispatch
-`window.dispatchEvent(new Event('bluefin-connect'))`. A main-frame script
-in WebKit’s isolated content world checks user activation and sends only
-`null` to Swift. The host requires the exact active document and session
-origin. This one-way action only presents the native sheet. Invitations, QR
-images, codes and account credentials stay in the Apple app.
-
-WebKit runs the bundled client on a fresh app-only origin for each account.
-The host retains validated public source switches, layout, sport order and
-public favorites across presentations. It never copies the browser's full
-storage. Approved publisher media, art and podcast directories can supply
-public content. Publisher links require confirmation.
-
-The app projects signed-in library pages into temporary handles. The player,
-credentials, artwork fetches, channel favorites, recording timers and request
-tickets stay in the native host. Changing accounts invalidates these handles.
-The app also provides bounded public reads for the guide, books and sports.
-The media worker cannot run on the private origin. The separate
-[Metal TV build](../bluefin-gpui/tvos/README.md) uses the same Rust view in a
-UIKit window with Siri Remote controls. Neither build hosts a full server.
-
 For the focused app-hosted checks, use the matching simulator Rust archive
 and the normal Apple legal resources tool and file lists. The build helpers
 prepare these automatically. For a direct Xcode invocation from this directory,
@@ -156,16 +121,12 @@ xcodebuild -project Bluefin.xcodeproj -scheme Bluefin \
   -destination "platform=iOS Simulator,id=$SIMULATOR_ID" -derivedDataPath "$CACHE/ios" \
   ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
   BLUEFIN_RUST_LIB_DIR="$IOS_SIM_LIB" BLUEFIN_LEGAL_RESOURCES_TOOL="$LEGAL" \
-  BLUEFIN_LEGAL_FILELIST_DIR="$CACHE/lists" test -only-testing:BluefinTests/GPUIWebHostTests
+  BLUEFIN_LEGAL_FILELIST_DIR="$CACHE/lists" test -only-testing:BluefinTests/NativeHostTests
 ```
 
-With assets staged, the app-hosted tests wait for the GPUI canvas and input
-handler, check the Connect event with and without simulated user activation,
-verify script and connection restrictions, then reorder two tabs through
-Rust's keyboard handler. Check for zero skipped tests when validating a
-packaged build. To test an updated bundle, repeat the staging command and
-the Xcode test above. Check the button itself by tapping **Bluefin Connect**
-once and confirming that **Enter a code** and **Show my code** are available.
+The app-hosted checks cover native library handles, publisher destinations,
+retired accounts and the absence of a bundled web application. Exercise
+**Bluefin Connect** from the native library menu with a disposable profile.
 
 ## Build with Xcode
 
@@ -508,7 +469,7 @@ Unlock bluefin.mov with the same personal passkey on both devices, then
 select a linked device in Remote. Use Connect in that browser profile to link
 a missing device. The native library sign-in cannot grant desktop access.
 
-**Use Moonlight Web** opens a separate gateway viewer, including on Apple TV.
+**Use Moonlight Web** opens the system browser after review. Apple TV retains its native gateway viewer.
 Use your own paired gateway and an HTTPS Desktop link with the exact path
 `/stream.html?hostId=1&appId=2` and your own IDs. The gateway cannot use
 the bluefin.mov host. Review the address and mapping before connecting.
