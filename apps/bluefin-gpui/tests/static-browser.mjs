@@ -580,6 +580,11 @@ try {
       await finger('Start',x,y)
       if (hold) await page.waitForTimeout(510)
       for(let i=1;i<=5;i++) await finger('Move',x+i*dx/5,y+i*dy/5)
+      // Release the two scrolling gestures at rest. Strip ignores momentum
+      // after 65 ms without motion. A busy renderer can deliver the same
+      // distance at different speeds, producing different snap positions.
+      // Keep long-press reorders and cancellation on their original timing.
+      if (!hold && !cancel) await page.waitForTimeout(100)
       await finger(cancel?'Cancel':'End')
       await page.waitForTimeout(390)
     }
