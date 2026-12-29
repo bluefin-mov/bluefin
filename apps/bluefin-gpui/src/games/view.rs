@@ -1,4 +1,5 @@
 use super::*;
+use gpui::AnimationExt;
 mod art;
 
 // The high-contrast Connect scan theme renders eight source pixels per
@@ -21,7 +22,6 @@ fn scan_modules_survive_standard_and_high_density_screens() {
         }
     }
 }
-
 
 // Android keeps A and B as Enter and Back. GpuiActivity sends X and Y
 // through the cartridge's keyboard path for independent action buttons.
@@ -361,9 +361,35 @@ impl Bluefin {
                     _ => None,
                 };
                 if let Some((title, description, index)) = feature {
-                    let picture = art::for_entry(entry, g)
-                        .map(|system| art::system(system, 84.))
-                        .unwrap_or_else(|| cover(index, 84.));
+                    let last = g
+                        .suspended
+                        .as_ref()
+                        .filter(|(slot, _)| matches!(entry,Row::Game(i) if i == *slot))
+                        .and_then(|(_, console)| {
+                            g.preview.as_ref().map(|image| (image, console.aspect()))
+                        });
+                    let picture = if let Some((frame, aspect)) = last {
+                        div()
+                            .flex_none()
+                            .overflow_hidden()
+                            .rounded(px(10.))
+                            .child(img(frame.clone()).w(px(84. * aspect)).h(px(84.)))
+                    } else {
+                        art::for_entry(entry, g)
+                            .map(|system| art::system(system, 84.))
+                            .unwrap_or_else(|| cover(index, 84.))
+                    };
+                    let picture = if motion::reduced(cx) {
+                        picture.into_any_element()
+                    } else {
+                        picture
+                            .with_animation(
+                                ("console-focus", self.selected),
+                                gpui::Animation::new(std::time::Duration::from_millis(180)),
+                                |picture, t| picture.opacity(0.4 + 0.6 * t),
+                            )
+                            .into_any_element()
+                    };
                     header = header.child(
                         div()
                             .id("game-feature")
@@ -388,7 +414,9 @@ impl Bluefin {
                                     .gap_1()
                                     .child(
                                         text(
-                                            if g.group == Group::Retro {
+                                            if last.is_some() {
+                                                "RESUME FROM THIS FRAME"
+                                            } else if g.group == Group::Retro {
                                                 "RETRO COLLECTION"
                                             } else if g.group == Group::Emulators {
                                                 "YOUR CONSOLE COLLECTION"
@@ -534,7 +562,7 @@ impl Bluefin {
                 Row::ForgetLink(i)=>(format!("Forget source {}",i+1),bookmarks::label(g.bookmarks.links.get(i).map(String::as_str)),"Remove this saved address only".into()),
                 Row::Source=>("Add game source".into(),if cfg!(target_os="tvos"){"Enter an HTTPS address for a .bluefin-games library using the remote or your phone."}else if cfg!(target_family="wasm"){"Enter an HTTPS address for a .bluefin-games library. The server must allow this app to read the files."}else{"Copy the HTTPS address of a .bluefin-games library. Choose this to review the source before connecting."}.into(),"Verified files  ·  Duplicates kept once".into()),
                 Row::Remote=>("Bluefin Remote".into(),"Choose a linked screen or open a paired Moonlight Web gateway to control your gaming PC.".into(),"Desktop play needs a paired gateway".into()),
-                Row::Receive=>("Receive a cartridge from a phone".into(),"Scan a private code. Send one supported cartridge to this screen and use the phone to play.".into(),"Only send games you are allowed to transfer".into()),
+                Row::Receive=>("Receive a cartridge from a phone".into(),"Scan a private code. Send a cartridge or CHIP-8 game to this screen and use the phone to play.".into(),"Only send games you are allowed to transfer".into()),
                 Row::PhonePlay=>("Play with a phone".into(),"Scan this screen, choose one of seven included games on your phone and use it as your controller.".into(),"1 player  ·  No download or game file needed".into()),
                 Row::Phone=>("Use a CHIP-8 file on your phone".into(),"Scan a code, choose a .ch8 file on your phone and play it on this screen. Keep the phone page open.".into(),"Phone and your own game file required".into()),
                 Row::Route(r)=>(r.title().into(),r.explanation().into(),r.action().into()),
@@ -809,7 +837,17 @@ impl Bluefin {
                 linear_color_stop(rgb(0x061321), 1.),
             ))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
+            .on_key_down(cx.listener(|app, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "r"
+                    && !event.is_held
+                    && matches!(app.games.play, Some(Play::Nes(_)))
+                {
+                    app.games.theater = !app.games.theater;
+                    cx.notify();
+                } else {
+                    Self::key(app, event, window, cx);
+                }
+            }))
             .flex()
             .flex_col()
             .text_color(rgb(WHITE))
@@ -894,12 +932,16 @@ impl Bluefin {
         }
         if let Some(i) = g.pause {
             let mut menu = div()
+                .id("game-pause-options")
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap_2()
                 .flex_none()
-                .my_auto()
+                .max_h(px((height - 32.).max(100.)))
+                .overflow_y_scroll()
+                .track_scroll(&g.menu_scroll)
+                .py_2()
                 .child(
                     text("Paused", if tight { 22. } else { 30. }, WHITE)
                         .font_weight(FontWeight::BOLD),
@@ -932,14 +974,24 @@ impl Bluefin {
                 );
             }
             if let Play::Nes(game) = play {
-                menu = menu.child(text(game.engine(), 14., MINT)).child(
-                    div()
-                        .id("engine-license")
-                        .w(px((width - 48.).clamp(220., 600.)))
-                        .max_h(px(110.))
-                        .overflow_y_scroll()
-                        .child(text(game.notices(), 13., MUTED)),
-                );
+                menu = menu
+                    .child(text(
+                        if game.is_portable() {
+                            "Game Boy · Saves on the connected phone"
+                        } else {
+                            game.engine()
+                        },
+                        14.,
+                        MINT,
+                    ))
+                    .child(
+                        div()
+                            .id("engine-license")
+                            .w(px((width - 48.).clamp(220., 600.)))
+                            .max_h(px(110.))
+                            .overflow_y_scroll()
+                            .child(text(game.notices(), 13., MUTED)),
+                    );
             }
             if let Play::Chip(_) = play
                 && (CLASSICS..PARTIES).contains(&g.index)
@@ -1073,7 +1125,7 @@ impl Bluefin {
             ),
             Play::Receive => (
                 "From your phone".into(),
-                "Only accept your own transfer. The game stays in this session. Battery saves stay on this screen.",
+                "Only accept your own game. Choose phone or screen saves for Game Boy before sending.",
             ),
             Play::Lobby => (
                 "Play on this screen".into(),
@@ -1178,6 +1230,34 @@ impl Bluefin {
                 "escape",
                 cx,
             ));
+        let heading = if matches!(play, Play::Nes(_)) && width >= 580. {
+            heading.child(
+                div()
+                    .id("game-room")
+                    .h(px(44.))
+                    .px_3()
+                    .rounded_full()
+                    .bg(rgb(PANEL))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(text(
+                        if self.games.theater {
+                            "Flat"
+                        } else {
+                            "Theater"
+                        },
+                        16.,
+                        WHITE,
+                    ))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.games.theater = !app.games.theater;
+                        cx.notify();
+                    })),
+            )
+        } else {
+            heading
+        };
         content = content.child(heading);
         let mut body = div().flex().flex_col().items_center().flex_none().gap_2();
         if !status.is_empty() {
@@ -1189,7 +1269,9 @@ impl Bluefin {
         if !tight && !done && !help.is_empty() {
             body = body.child(text(help, if tv { 20. } else { 15. }, MUTED).text_center())
         }
-        let inviting = g.room.as_ref().is_some_and(room::Room::inviting);
+        let invitation = g.keypad.as_ref().or(g.room.as_ref());
+        let inviting = invitation.is_some_and(room::Room::inviting)
+            && !(matches!(play, Play::Display) && g.image.is_some() && g.keypad.is_none());
         let inner_width = if side && inviting {
             (width - if tv { 304. } else { 242. }).max(260.)
         } else {
@@ -1297,7 +1379,11 @@ impl Bluefin {
                 if let Some(frame) = &g.image
                     && !inviting
                 {
-                    panel = panel.child(img(frame.clone()).w(px(h * ratio)).h(px(h)))
+                    panel = panel.child(if self.games.theater {
+                        self.room.game_picture(frame.clone(), h * ratio, h, ratio)
+                    } else {
+                        div().child(img(frame.clone()).w(px(h * ratio)).h(px(h)))
+                    })
                 }
                 if controls {
                     panel = panel.child(console_pad(cx))
@@ -1378,9 +1464,8 @@ impl Bluefin {
             .my_auto()
             .when(!side, |d| d.flex_col())
             .child(body);
-        if let Some(room) = &g.room
+        if let Some(room) = invitation
             && inviting
-            && !(matches!(play, Play::Display) && g.image.is_some())
         {
             let mut invite =
                 div()
@@ -1393,10 +1478,11 @@ impl Bluefin {
                 let size = if matches!(play, Play::Lobby | Play::Receive | Play::Nes(_)) {
                     // These rooms hide the game until all requested ports are present.
                     let reserve = if side { 170. } else { 264. };
-                    let available = (height - reserve)
-                        .max(224.)
-                        .min(width - 46.)
-                        .min(if tv { 464. } else { 344. });
+                    let available = (height - reserve).max(224.).min(width - 46.).min(if tv {
+                        464.
+                    } else {
+                        344.
+                    });
                     scan_size(qr.size(0).width.0, w.scale_factor(), available)
                 } else if tv {
                     244.
@@ -1484,4 +1570,136 @@ fn console_pad(cx: &mut Context<Bluefin>) -> gpui::Div {
         panel = panel.child(strip);
     }
     panel
+}
+
+#[cfg(test)]
+mod theater_tests {
+    use super::*;
+    use gpui::{HeadlessAppContext, KeyDownEvent, Keystroke, PlatformInput};
+
+    #[test]
+    fn theater_switch_preserves_cartridge_and_menu_selection_stays_visible() {
+        for (width, height) in [(390., 844.), (844., 390.), (1280., 720.)] {
+            let mut app = HeadlessAppContext::new(gpui_platform::bench_text_system());
+            let window = app
+                .open_window(gpui::size(px(width), px(height)), |w, cx| {
+                    cx.new(|cx| {
+                        let mut root = Bluefin::new(w, cx);
+                        root.browse(Shelf::Games);
+                        root.in_menu = false;
+                        root.games.play_example(samples::System::Nes);
+                        root
+                    })
+                })
+                .unwrap();
+            let original = window
+                .update(&mut app, |root, _, _| {
+                    let Some(Play::Nes(game)) = &root.games.play else {
+                        panic!()
+                    };
+                    &**game as *const _ as usize
+                })
+                .unwrap();
+            app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+                .unwrap();
+            // Send the actual focused input event so the presentation shortcut
+            // runs through the same listener as an external keyboard.
+            for _ in 0..2 {
+                app.update_window(window.into(), |_, w, cx| {
+                    w.dispatch_event(
+                        PlatformInput::KeyDown(KeyDownEvent {
+                            keystroke: Keystroke::parse("r").unwrap(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                    w.draw(cx).clear(cx)
+                })
+                .unwrap();
+                window
+                    .update(&mut app, |root, _, _| {
+                        let Some(Play::Nes(game)) = &root.games.play else {
+                            panic!()
+                        };
+                        assert_eq!(&**game as *const _ as usize, original);
+                    })
+                    .unwrap();
+            }
+            window
+                .update(&mut app, |root, _, cx| {
+                    assert!(!root.games.theater);
+                    root.game_key("escape", cx);
+                })
+                .unwrap();
+            app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+                .unwrap();
+            // Moving to every menu action must scroll its actual hit bounds
+            // into view on both phone orientations and a TV viewport.
+            for _ in 0..12 {
+                window
+                    .update(&mut app, |root, _, cx| root.game_key("down", cx))
+                    .unwrap();
+                app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+                    .unwrap();
+                window
+                    .update(&mut app, |root, _, _| {
+                        let selected = root.games.pause.unwrap();
+                        let child = selected + 1 + usize::from(!root.games.notice.is_empty());
+                        let scroll = &root.games.menu_scroll;
+                        let bounds = scroll.bounds_for_item(child).unwrap();
+                        let y = bounds.bottom() + scroll.offset().y;
+                        assert!(y <= px(height), "option below viewport at {y:?}");
+                    })
+                    .unwrap();
+            }
+            let (point, before) = window
+                .update(&mut app, |root, _, _| {
+                    let index = root
+                        .games
+                        .options()
+                        .iter()
+                        .position(|label| *label == "Switch flat / theater")
+                        .unwrap();
+                    root.games
+                        .menu_scroll
+                        .scroll_to_item(index + 1 + usize::from(!root.games.notice.is_empty()));
+                    (index, root.games.theater)
+                })
+                .unwrap();
+            app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+                .unwrap();
+            let center = window
+                .update(&mut app, |root, _, _| {
+                    root.games
+                        .menu_scroll
+                        .bounds_for_item(point + 1 + usize::from(!root.games.notice.is_empty()))
+                        .unwrap()
+                        .center()
+                        + root.games.menu_scroll.offset()
+                })
+                .unwrap();
+            for phase in [gpui::TouchPhase::Started, gpui::TouchPhase::Ended] {
+                app.update_window(window.into(), |_, w, cx| {
+                    w.dispatch_event(
+                        PlatformInput::Touch(gpui::TouchEvent {
+                            id: gpui::TouchId(1),
+                            phase,
+                            position: center,
+                            predicted_position: None,
+                            force: None,
+                        }),
+                        cx,
+                    );
+                    w.draw(cx).clear(cx);
+                })
+                .unwrap();
+            }
+            window
+                .update(&mut app, |root, _, _| {
+                    assert_ne!(root.games.theater, before)
+                })
+                .unwrap();
+        }
+    }
 }

@@ -21,8 +21,12 @@ COVERS = {
     'controller_authority_expires': 2,
     'pause_revokes_pending_input': 1,
     'ports_have_unique_owners': 2,
+    'only_an_authorized_compatible_worker_can_execute': 2,
+    'revoked_save_writer_cannot_commit_or_restart': 2,
 }
 FAULTS = [
+    ('only_an_authorized_compatible_worker_can_execute', '|| !self.granted', '|| false', 'a worker must be authorized'),
+    ('revoked_save_writer_cannot_commit_or_restart', 'self.revoked = true;', 'self.revoked = false;', 'a revoked writer cannot start again'),
     ('controller_authority_expires', '1..=32767', '0..=32767', 'a duplicate cannot extend a hold'),
     ('pause_revokes_pending_input', 'if !paused {', 'if true {', 'paused input stays revoked'),
     ('a_received_chunk_never_overflows_or_crosses_the_declared_size', 'len <= 2047',
@@ -56,7 +60,7 @@ def run(out, archive):
         command = [tools['kani-driver'], 'lib.rs', '--solver', 'cadical']
         report['proofs'].append(forge.prove(
             folder, tools['forge'], command, ['lib.rs', 'protocol.rs'],
-            dict(kind='kani', harnesses=COVERS), forge.fingerprint(sources),
+            dict(kind='kani', harnesses=dict(sorted(COVERS.items()))), forge.fingerprint(sources),
             name='bluefin-game-controllers'))
         for name, before, after, reason in FAULTS:
             forge.reject(folder, command + ['--harness', name], 'protocol.rs', before, after,

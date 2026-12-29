@@ -4,6 +4,7 @@ mod arcade;
 mod boards;
 mod bookmarks;
 mod collection;
+mod delivery;
 mod extras;
 mod guide;
 mod maker;
@@ -250,6 +251,7 @@ pub(super) struct Games {
     index: usize,
     cursor: usize,
     pause: Option<usize>,
+    menu_scroll: gpui::ScrollHandle,
     guiding: bool,
     access: resources::Gate,
     bookmarks: bookmarks::Bookmarks,
@@ -264,7 +266,12 @@ pub(super) struct Games {
     pad: Pad,
     last: f64,
     room: Option<room::Room>,
+    keypad: Option<room::Room>,
+    timeline: chip::Timeline,
+    pub(super) theater: bool,
     image: Option<Arc<RenderImage>>,
+    preview: Option<Arc<RenderImage>>,
+    preview_upload: Option<Arc<RenderImage>>,
     uploaded: Option<Arc<RenderImage>>,
     invitation: Option<Arc<RenderImage>>,
     suspended: Option<(usize, Box<nes::Console>)>,
@@ -330,6 +337,7 @@ impl Default for Games {
             index: 0,
             cursor: 0,
             pause: None,
+            menu_scroll: Default::default(),
             guiding: false,
             draft,
             levels,
@@ -339,7 +347,12 @@ impl Default for Games {
             pad: Default::default(),
             last: 0.,
             room: None,
+            keypad: None,
+            timeline: Default::default(),
+            theater: false,
             image: None,
+            preview: None,
+            preview_upload: None,
             uploaded: None,
             invitation: None,
             suspended: None,
@@ -424,11 +437,18 @@ impl Games {
             }
             *previous = current.cloned();
         }
+        if self.suspended.is_none() {
+            self.preview = None;
+        }
         retire(w, &mut self.uploaded, self.image.as_ref());
+        retire(w, &mut self.preview_upload, self.preview.as_ref());
         retire(
             w,
             &mut self.invitation,
-            self.room.as_ref().and_then(|room| room.qr.as_ref()),
+            self.keypad
+                .as_ref()
+                .or(self.room.as_ref())
+                .and_then(|room| room.qr.as_ref()),
         );
     }
     // Idle menus and remote screens legitimately receive no frames for
@@ -451,7 +471,9 @@ impl Games {
         }
     }
     fn pause(&mut self) {
+        self.timeline.clear();
         self.pause = Some(0);
+        self.menu_scroll.scroll_to_item(0);
         if let Some(room) = &self.room {
             room.pause(true);
         }
@@ -508,11 +530,14 @@ impl Games {
             if game.save_failed() {
                 self.notice = "Battery save failed. Your previous save is unchanged.".into();
             }
-            if !game.stopped {
+            if !game.stopped && !game.is_portable() {
+                self.preview = self.image.take();
                 self.suspended = Some((self.index, game));
             }
         }
         self.play = None;
+        self.keypad = None;
+        self.timeline.clear();
         self.image = None;
         self.room = None;
         self.pause = None;
@@ -525,7 +550,15 @@ impl Games {
         self.pad.status & 256 != 0
     }
     fn receive_cartridge(&mut self) {
-        let Some((title, game)) = self.room.as_ref().and_then(room::Room::accept_cartridge) else {
+        let Some((
+            transfer::Received {
+                title,
+                cart: game,
+                source,
+            },
+            service,
+        )) = self.room.as_ref().and_then(room::Room::accept_cartridge)
+        else {
             self.leave();
             self.notice = "Unsupported cartridge. Check its format and try again.".into();
             return;
@@ -535,7 +568,38 @@ impl Games {
             .iter()
             .position(|p| import::same(p, &game))
             .unwrap_or(self.personal.len());
+        if let transfer::Source::Phone(battery) = source {
+            let Personal::MemoryHandheld(bytes) = game else {
+                self.leave();
+                return;
+            };
+            let Some(mut console) = nes::Console::portable(bytes.clone(), battery) else {
+                self.leave();
+                self.notice = "The phone save is incompatible with this cartridge.".into();
+                return;
+            };
+            self.add(title, Personal::MemoryHandheld(bytes));
+            if index >= self.personal.len() {
+                self.leave();
+                return;
+            }
+            self.index = BUILTINS + index;
+            console.resume(self.pad.status);
+            self.play = Some(Play::Nes(console));
+            self.image = None;
+            self.last = 0.;
+            return;
+        }
         self.add(title, game);
+        if index < self.personal.len() && matches!(source, transfer::Source::Adaptive(_)) {
+            if service == room::Service::Display {
+                self.play = Some(Play::Display);
+                self.cursor = 5;
+            } else {
+                self.start(BUILTINS + index, false);
+            }
+            return;
+        }
         if index < self.personal.len() {
             self.start(BUILTINS + index, false);
         }
@@ -553,8 +617,16 @@ impl Games {
     }
     fn options(&self) -> Vec<&'static str> {
         let mut items = vec!["Resume"];
-        if !matches!(self.play, Some(Play::Display | Play::Lobby | Play::Receive)) {
+        let portable = matches!(&self.play,Some(Play::Nes(g)) if g.is_portable());
+        if !portable && !matches!(self.play, Some(Play::Display | Play::Lobby | Play::Receive)) {
             items.push("Restart")
+        }
+        if matches!(self.play, Some(Play::Display)) && self.image.is_some() {
+            items.push(if self.keypad.is_some() {
+                "Disconnect keypad"
+            } else {
+                "Invite a keypad"
+            });
         }
         if self.index == CLASSICS && matches!(self.play, Some(Play::Chip(_))) {
             items.push("Reset cave puzzle");
@@ -566,7 +638,27 @@ impl Games {
                 "Turn on scanlines"
             });
         }
-        if self.can_invite() {
+        if let Some(Play::Nes(console)) = &self.play {
+            items.push("Switch flat / theater");
+            if self.room.is_none() {
+                items.push(if console.rewind_enabled() {
+                    "Disable rewind"
+                } else {
+                    "Enable rewind"
+                });
+                if console.supports_run_ahead() {
+                    items.push(if console.run_ahead() {
+                        "Disable run-ahead"
+                    } else {
+                        "Enable run-ahead"
+                    });
+                }
+                if console.can_rewind() {
+                    items.push("Rewind up to 5 seconds");
+                }
+            }
+        }
+        if !portable && self.can_invite() {
             if let Some(Play::Nes(console)) = &self.play
                 && self.room.is_none()
             {
@@ -585,7 +677,8 @@ impl Games {
             }
         }
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-        if matches!(self.play, Some(Play::Nes(_)))
+        if !portable
+            && matches!(self.play, Some(Play::Nes(_)))
             && matches!(
                 self.personal.get(self.index.saturating_sub(BUILTINS)),
                 Some(Personal::Nes(_) | Personal::Handheld(_) | Personal::Cart(..))
@@ -617,6 +710,7 @@ impl Games {
         self.network.cancel();
         self.pause = None;
         self.image = None;
+        self.timeline.clear();
         self.index = index;
         self.cursor = 0;
         self.last = 0.;
@@ -779,13 +873,43 @@ impl Games {
                     console.scanlines = !console.scanlines;
                 }
             }
+            "Switch flat / theater" => self.theater = !self.theater,
+            "Enable run-ahead" | "Disable run-ahead" => {
+                if let Some(Play::Nes(console)) = &mut self.play
+                    && self.room.is_none()
+                {
+                    console.set_run_ahead(label == "Enable run-ahead");
+                }
+            }
+            "Disable rewind" | "Enable rewind" | "Rewind up to 5 seconds" => {
+                if let Some(Play::Nes(console)) = &mut self.play
+                    && self.room.is_none()
+                {
+                    if label.starts_with("Rewind") {
+                        if !console.rewind() {
+                            self.notice = "That rewind point could not be restored.".into();
+                        }
+                    } else {
+                        console.set_rewind(label == "Enable rewind");
+                        if label == "Enable rewind" && !console.can_rewind() {
+                            console.set_rewind(false);
+                            self.notice = "Rewind is unavailable for this cartridge.".into();
+                        }
+                    }
+                }
+            }
             "Close room" => {
+                self.timeline.clear();
                 self.room = None;
                 if let Some(Play::Table(t)) = &mut self.play {
                     t.set_remote(false)
                 }
             }
             "Use phone as Player 1" | "Use phone as Player 2" | "Use two phones" => {
+                if let Some(Play::Nes(console)) = &mut self.play {
+                    console.set_rewind(false);
+                    console.set_run_ahead(false);
+                }
                 let ports = match label {
                     "Use phone as Player 2" => Ports::Two,
                     "Use two phones" => Ports::Both,
@@ -793,6 +917,13 @@ impl Games {
                 };
                 self.room = Some(room::Room::start(room::Service::Controller(ports)));
             }
+            "Invite a keypad" => {
+                self.keypad = Some(room::Room::start(room::Service::Keypad));
+                if let Some(worker) = &self.room {
+                    worker.republish();
+                }
+            }
+            "Disconnect keypad" => self.keypad = None,
             "Invite opponent" => {
                 if let Some(Play::Table(t)) = &mut self.play {
                     t.set_remote(true);
@@ -843,9 +974,33 @@ impl Games {
             (now - self.last).max(0.)
         };
         self.last = now;
+        if let Some(keypad) = self.keypad.as_mut() {
+            keypad.poll();
+            keypad.pause(self.pause.is_some());
+        }
         if let Some(room) = self.room.as_mut() {
             room.poll();
             room.pause(self.pause.is_some())
+        }
+        if let Some(Play::Nes(console)) = &mut self.play
+            && console.is_portable()
+            && let Some(room) = &self.room
+        {
+            if room.ended() {
+                self.leave();
+                self.notice =
+                    "Phone disconnected. Your last confirmed phone save is available there.".into();
+                return;
+            }
+            let status = room.portable_checkpoint(console.take_portable_save());
+            if self.pause.is_some() {
+                self.notice = if console.save_failed() {
+                    "No compatible battery save available."
+                } else {
+                    status
+                }
+                .into();
+            }
         }
         if self.pause.is_some() {
             return;
@@ -888,8 +1043,24 @@ impl Games {
                 }
             }
             Some(Play::Display) => {
-                if let Some(frame) = self.room.as_ref().and_then(room::Room::screen) {
-                    self.image = frame.map(display);
+                if let Some(worker) = &self.room {
+                    if let Some(frame) = worker.screen() {
+                        if let Some(pixels) = frame {
+                            if let Some(keypad) = &self.keypad {
+                                keypad.publish(pixels);
+                            }
+                        } else {
+                            // A subsequent execution peer must not inherit an old keypad.
+                            self.keypad = None;
+                        }
+                        self.image = frame.map(display);
+                    }
+                    if let Some(keypad) = &self.keypad {
+                        let keys = keypad.take_keys();
+                        if keys != 0 {
+                            worker.forward(keys);
+                        }
+                    }
                 }
             }
             Some(Play::Extra(game)) => game.tick(delta),
@@ -922,20 +1093,13 @@ impl Games {
             }
             Some(Play::Chip(m)) => {
                 if let Some(room) = &self.room {
-                    let keys = room.take_keys();
-                    for k in 0..16 {
-                        if keys & (1 << k) != 0 {
-                            m.press(k)
-                        }
-                    }
+                    let (at, keys) = room.timed_keys();
+                    let id = self.timeline.advance(m, delta, at, keys);
+                    room.publish_at(m.frame(), Some(id));
+                } else {
+                    m.tick(delta);
                 }
-                m.tick(delta);
-                // Publish the first frame reflecting this input, even when the
-                // guest joined an already stationary game.
                 let frame = m.frame();
-                if let Some(room) = &self.room {
-                    room.publish(frame)
-                }
                 if std::mem::take(&mut m.dirty) {
                     self.image = Some(if m.is_super() {
                         let (width, height) = m.dimensions();
@@ -1151,7 +1315,10 @@ impl Bluefin {
             } else if select {
                 self.game_option(i, cx)
             } else if let Some(d) = direction {
-                g.pause = Some((i + if d % 2 == 0 { n - 1 } else { 1 }) % n)
+                let index = (i + if d % 2 == 0 { n - 1 } else { 1 }) % n;
+                g.pause = Some(index);
+                g.menu_scroll
+                    .scroll_to_item(index + 1 + usize::from(!g.notice.is_empty()));
             }
         } else if let Some(Play::Setup(route)) = g.play {
             if back {
@@ -1171,6 +1338,10 @@ impl Bluefin {
             g.pause()
         } else if g.finished() {
             if select {
+                if matches!(&g.play,Some(Play::Nes(c)) if c.is_portable()) {
+                    g.pause();
+                    return;
+                }
                 g.room = None;
                 g.start(g.index, true)
             }
@@ -1414,7 +1585,12 @@ impl Bluefin {
                 let pending = status != g.pad.status || status & 15 != 0 && now >= g.pad.repeat;
                 let moving = g.pause.is_none() && g.simulating();
                 let sync = status & 512 == 0 && !app.searching && g.source_due(now).is_some();
-                if pending || moving || sync || g.room.as_ref().is_some_and(room::Room::pending) {
+                if pending
+                    || moving
+                    || sync
+                    || g.keypad.as_ref().is_some_and(room::Room::pending)
+                    || g.room.as_ref().is_some_and(room::Room::pending)
+                {
                     g.pad.sample = Some(status);
                     cx.notify();
                     return false;

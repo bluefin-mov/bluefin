@@ -10,6 +10,7 @@ enum Format {
     GameGear,
     Sg1000,
     PcEngine,
+    Chip,
 }
 impl Format {
     fn decode(tag: u8) -> Option<Self> {
@@ -20,6 +21,7 @@ impl Format {
             3 => Self::GameGear,
             4 => Self::Sg1000,
             5 => Self::PcEngine,
+            6 => Self::Chip,
             _ => return None,
         })
     }
@@ -30,6 +32,7 @@ impl Format {
             Self::MasterSystem => ("sms", 4194304, "Master System"),
             Self::GameGear => ("gg", 4194304, "Game Gear"),
             Self::Sg1000 => ("sg", 4194304, "SG-1000"),
+            Self::Chip => ("chip", 3584, "CHIP-8"),
             Self::PcEngine => ("pce", 4194304, "PC Engine"),
         }
     }
@@ -38,6 +41,8 @@ impl Format {
 pub(super) struct Inbox(Option<Transfer>);
 struct Transfer {
     format: Format,
+    rom: usize,
+    extra: Option<u32>,
     expected: usize,
     bytes: Vec<u8>,
 }
@@ -46,7 +51,7 @@ impl Inbox {
     pub(super) fn accept(&mut self, frame: &[u8]) -> bool {
         match frame {
             [0] => true,
-            [9, tag, a, b, c, d] if self.0.is_none() => {
+            [9, tag, a, b, c, d, tail @ ..] if self.0.is_none() => {
                 let Some(format) = Format::decode(*tag) else {
                     return false;
                 };
@@ -54,12 +59,31 @@ impl Inbox {
                 if !(2..=format.profile().1).contains(&expected) {
                     return false;
                 }
+                let rom = expected;
+                let (extra, more) = match (format, tail) {
+                    (Format::Chip, [a, b, c, d]) => (Some(u32::from_be_bytes([*a, *b, *c, *d])), 0),
+                    (Format::Chip, _) => return false,
+                    (Format::Handheld, [a, b, c, d]) => {
+                        let size = u32::from_be_bytes([*a, *b, *c, *d]);
+                        if size > 256 * 1024 {
+                            return false;
+                        }
+                        (Some(size), size as usize)
+                    }
+                    (_, []) => (None, 0),
+                    _ => return false,
+                };
+                let Some(expected) = rom.checked_add(more).filter(|&n| n <= 8388608) else {
+                    return false;
+                };
                 let mut bytes = Vec::new();
                 if bytes.try_reserve_exact(expected).is_err() {
                     return false;
                 }
                 self.0 = Some(Transfer {
                     format,
+                    rom,
+                    extra,
                     expected,
                     bytes,
                 });
@@ -87,7 +111,11 @@ impl Inbox {
         };
         let name = t.format.profile().2;
         if self.ready() {
-            format!("{}  ·  {} bytes", name, t.expected)
+            match (t.format, t.extra) {
+                (Format::Handheld, Some(_)) => format!("{name} · {} bytes · Save to phone", t.rom),
+                (Format::Chip, _) => format!("{name} · {} bytes · Auto-select device", t.rom),
+                _ => format!("{name} · {} bytes", t.expected),
+            }
         } else {
             format!(
                 "Receiving {}  ·  {}%",
@@ -96,15 +124,25 @@ impl Inbox {
             )
         }
     }
-    pub(super) fn take(&mut self) -> Option<(String, Personal)> {
+    pub(super) fn take(&mut self) -> Option<Received> {
         if !self.ready() {
             return None;
         }
-        let t = self.0.take()?;
+        let mut t = self.0.take()?;
+        let battery = t.bytes.split_off(t.rom);
         let (kind, _, system) = t.format.profile();
         let key = super::saves::identity(kind, &t.bytes);
         let cart = Games::parse_bytes(kind, t.bytes)?;
-        Some((format!("{} · {}", system, &key[..8]), cart))
+        let source = match (t.format, t.extra) {
+            (Format::Chip, Some(us)) => Source::Adaptive(us),
+            (Format::Handheld, Some(_)) => Source::Phone(battery),
+            _ => Source::Host,
+        };
+        Some(Received {
+            title: format!("{} · {}", system, &key[..8]),
+            cart,
+            source,
+        })
     }
 }
 #[cfg(test)]
@@ -135,4 +173,15 @@ mod tests {
         assert!(!fits(4, usize::MAX, 1));
         assert!(!fits(8388608, 8388607, usize::MAX));
     }
+}
+
+pub(super) struct Received {
+    pub title: String,
+    pub cart: Personal,
+    pub source: Source,
+}
+pub(super) enum Source {
+    Host,
+    Phone(Vec<u8>),
+    Adaptive(u32),
 }

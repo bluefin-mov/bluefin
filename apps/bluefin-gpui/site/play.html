@@ -29,13 +29,32 @@ canvas{width:100%;image-rendering:pixelated;background:#07111e;margin-bottom:12p
 #keys.controller .dpad{display:grid;grid-template-columns:repeat(3,1fr);align-self:center}
 #keys.controller button[data-pad]{touch-action:none;min-height:var(--pad-size);padding:6px;font-size:1.35rem;border:1px solid #365c73;box-shadow:0 4px 0 #061523}
 .dpad button:nth-child(1){grid-column:2}.dpad button:nth-child(2){grid-column:1;grid-row:2}.dpad button:nth-child(3){grid-column:2;grid-row:2}.dpad button:nth-child(4){grid-column:3;grid-row:2}
-.pad-actions{display:flex;align-items:center;gap:12px;justify-content:center}.pad-actions.swapped{flex-direction:row-reverse}
+.pad-actions{display:flex;align-items:center;gap:var(--pad-gap,12px);justify-content:center}.pad-actions.swapped{flex-direction:row-reverse}
 #keys.controller .pad-actions button{width:var(--pad-size);border-radius:50%;color:#85f2cc}.pad-system{grid-column:1/-1;display:flex;justify-content:center;gap:20px}#keys.controller .pad-system button{min-height:44px;font-size:.9rem;padding:10px 24px}
 .controller-tip{grid-column:1/-1;font-size:.8rem;margin:0}.pad-settings{grid-column:1/-1;text-align:left;color:#c1d7e8;font-size:.85rem}.pad-settings label{display:flex;align-items:center;gap:10px;margin:12px 0}.pad-settings input[type=range]{flex:1}#keys.controller .pad-settings button{min-height:44px;font-size:.9rem}
 @media(orientation:landscape) and (max-height:540px){main.controller-mode{display:block;max-width:900px;padding-top:8px;padding-bottom:8px}main.controller-mode h1{display:block;font-size:1rem;margin:0}main.controller-mode #status{margin:4px;font-size:.8rem}main.controller-mode #keys{grid-template-columns:1fr 1fr 1fr;gap:4px 26px;--pad-size:68px}main.controller-mode .pad-system{grid-column:2;grid-row:1;flex-direction:column;gap:12px}main.controller-mode .dpad{grid-column:1;grid-row:1}main.controller-mode .pad-actions{grid-column:3;grid-row:1}main.controller-mode .controller-tip{display:none}main.controller-mode .pad-settings{grid-column:1/3}main.controller-mode #leave{margin-top:8px;min-height:38px;font-size:.8rem}}
 #keys.catalog button{min-height:76px;font-size:1rem;line-height:1.3;padding:10px 6px;background:linear-gradient(145deg,#234763,#162d46);border:1px solid #34536a}
 #keys.catalog small{display:block;font-weight:500;color:#85f2cc;margin-top:5px}
 #keys.catalog button:focus-visible{outline:3px solid #85f2cc}
+
+#keys.controller{--pad-body:#213f59;--pad-ink:#f3f8ff;--pad-accent:#85f2cc;--pad-line:#365c73;background:linear-gradient(145deg,#294554aa,#0b1b29cc);border:1px solid #476271;border-radius:30px;padding:18px 12px;box-shadow:inset 0 1px 0 #ffffff30,0 16px 50px #0004}
+#keys.controller[data-skin=classic],#keys.controller[data-skin=ivory]{--pad-body:#d5d6cb;--pad-ink:#26313b;--pad-accent:#a72f4f;--pad-line:#b2b7b0;background:linear-gradient(145deg,#e7e7de,#b3b9b2)}
+#keys.controller[data-skin=sega]{--pad-body:#242735;--pad-ink:#edf4ff;--pad-accent:#92bdfb;--pad-line:#5e6474;background:linear-gradient(145deg,#41414c,#171b27)}
+#keys.controller[data-skin=pocket]{--pad-body:#303959;--pad-ink:#fafbff;--pad-accent:#ffa55e;--pad-line:#626d93;background:linear-gradient(145deg,#363f64,#1d2340)}
+#keys.controller[data-skin=engine]{--pad-body:#e2d6c1;--pad-ink:#352b2c;--pad-accent:#b32b36;--pad-line:#a99184;background:linear-gradient(145deg,#eee6d6,#bfb19b)}
+#keys.controller[data-skin=arcade]{--pad-body:#281d3f;--pad-ink:#fff;--pad-accent:#ffcf56;--pad-line:#a978c7;background:linear-gradient(145deg,#4e2d65,#161d3a)}
+#keys.controller .console-label{grid-column:1/-1;text-transform:uppercase;letter-spacing:.16em;font-size:.72rem;font-weight:750;color:var(--pad-ink)}
+#keys.controller button[data-pad]{background:var(--pad-body);color:var(--pad-ink);border-color:var(--pad-line);box-shadow:inset 0 1px 2px #ffffff30,0 4px 0 #0005}
+#keys.controller .pad-actions button{color:var(--pad-accent);font-weight:800}
+#keys.controller button[data-pad][aria-pressed=true]{background:var(--pad-accent);color:var(--pad-body);transform:translateY(2px);box-shadow:inset 0 2px 4px #0003,0 2px 0 #0005}
+#keys.controller .pad-actions{transform:rotate(-10deg)}
+#keys.controller .pad-connection,#keys.controller .controller-tip{grid-column:1/-1;font-size:.75rem;color:var(--pad-ink);margin:0}
+#keys.controller .pad-settings{color:var(--pad-ink)}
+#keys.controller .pad-settings select{max-width:65%;min-height:40px;border:1px solid var(--pad-line);border-radius:8px;background:var(--pad-body);color:var(--pad-ink);font:inherit;padding:6px}
+#keys.controller .pad-settings p{font-size:.75rem;color:var(--pad-ink)}
+#keys.controller.left-handed .dpad{grid-column:2;grid-row:2}#keys.controller.left-handed .pad-actions{grid-column:1;grid-row:2}
+@media(orientation:landscape) and (max-height:540px){main.controller-mode #keys{padding:10px 12px;gap:4px 20px}main.controller-mode #keys .console-label{display:none}main.controller-mode #keys .pad-connection{grid-column:1/-1;font-size:.7rem}main.controller-mode #keys.left-handed .dpad{grid-column:3;grid-row:1}main.controller-mode #keys.left-handed .pad-actions{grid-column:1;grid-row:1}}
+@media(prefers-reduced-motion:reduce){#keys.controller button[data-pad][aria-pressed=true]{transform:none}}
 </style>
 <main>
 <header>BLUEFIN &nbsp; / &nbsp; GAME NIGHT</header>

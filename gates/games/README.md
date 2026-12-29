@@ -76,12 +76,12 @@ rustc --edition 2024 -O gates/games/controller_bench.rs -o "$RUN/controller-benc
 python3 -B gates/games/frames/run.py "$RUN/frames"
 ```
 
-Forge checks four Kani harnesses and seven required cover points against the
+Forge checks six Kani harnesses and eleven required cover points against the
 production decoder. Two seats cannot own the same offered port. An invalid
 first snapshot produces no input. Opposing directions cancel. Replaying a
 snapshot cannot renew the initial 500 ms hold. A pause clears pending input.
 Every accepted cartridge chunk fits the transport and remaining declared
-length. The driver also requires counterexamples from three faulty variants.
+length. Placement must exclude ineligible offers. Save acknowledgements must respect the active writer and revision. The driver also requires counterexamples from five faulty variants.
 These checks assume the host already admitted the channel, assigned the seat
 and supplied a monotonic clock. They do not establish network identity, clock
 accuracy, scheduling deadlines or correctness of the external emulator.

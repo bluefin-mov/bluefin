@@ -104,6 +104,9 @@ enum Hardware {
 }
 pub struct Console {
     hardware: Hardware,
+    rewind: Rewind,
+    portable: bool,
+    portable_save: Option<Vec<u8>>,
     save_key: String,
     last_save: Option<Vec<u8>>,
     save_age: f64,
@@ -119,6 +122,50 @@ pub struct Console {
     pub stopped: bool,
     pub scanlines: bool,
     running: bool,
+}
+
+// Rewind is opt-in. Capture at most twice per emulated second, retaining at
+// most 16 seconds. No imported state or cartridge can enter this queue.
+#[derive(Default)]
+struct Rewind {
+    enabled: bool,
+    frames: u8,
+    bytes: usize,
+    states: std::collections::VecDeque<Vec<u8>>,
+}
+impl Rewind {
+    fn push(&mut self, bytes: Vec<u8>) {
+        const LIMIT: usize = 16 * 1024 * 1024;
+        if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+            return;
+        }
+        while self.bytes + bytes.len() > LIMIT || self.states.len() >= 32 {
+            let Some(old) = self.states.pop_front() else {
+                break;
+            };
+            self.bytes -= old.len();
+        }
+        self.bytes += bytes.len();
+        self.states.push_back(bytes);
+    }
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let bytes = self.states.pop_back()?;
+        self.bytes -= bytes.len();
+        Some(bytes)
+    }
+}
+
+fn crt_pixel(pixel: &mut [u8; 4], x: usize, dark_row: bool) {
+    let phosphor = x % 3;
+    for (channel, value) in pixel[..3].iter_mut().enumerate() {
+        if channel != phosphor {
+            *value -= *value / 8;
+        }
+        if dark_row {
+            *value -= *value / 4;
+        }
+    }
+    pixel.swap(0, 2);
 }
 
 impl Drop for Console {
@@ -162,6 +209,21 @@ impl Console {
         ))
     }
     pub fn handheld(data: Vec<u8>) -> Option<Box<Self>> {
+        Self::handheld_inner(data, None)
+    }
+    pub fn portable(data: Vec<u8>, save: Vec<u8>) -> Option<Box<Self>> {
+        if save.len() > 256 * 1024 {
+            return None;
+        }
+        Self::handheld_inner(data, Some(save))
+    }
+    pub fn is_portable(&self) -> bool {
+        self.portable
+    }
+    pub fn take_portable_save(&mut self) -> Option<Vec<u8>> {
+        self.portable_save.take()
+    }
+    fn handheld_inner(data: Vec<u8>, portable: Option<Vec<u8>>) -> Option<Box<Self>> {
         if !handheld_supported(&data) {
             return None;
         }
@@ -174,19 +236,29 @@ impl Console {
             Model::default()
         };
         let mut gb = Box::new(GameBoy::with_cartridge(model, cart, None).ok()?);
-        let loaded = saves::load(&key);
+        let is_portable = portable.is_some();
+        let loaded = if let Some(save) = portable {
+            (!save.is_empty()).then_some(save)
+        } else {
+            saves::load(&key)
+        };
         let blocked = loaded.as_ref().is_some_and(|bytes| {
             gb.import_sav(bytes, vibe_emu_core::cartridge::BatteryClock::Emulated)
                 .is_err()
         });
+        if is_portable && blocked {
+            return None;
+        }
         let audio = gb.enable_audio(48000);
-        Some(Self::from_hardware(
+        let mut console = Self::from_hardware(
             Hardware::Handheld(gb, audio, color),
             1000. * 70224. / 4194304.,
             key,
             loaded,
             blocked,
-        ))
+        );
+        console.portable = is_portable;
+        Some(console)
     }
     pub fn cartridge(kind: cartridge::Kind, data: Vec<u8>) -> Option<Box<Self>> {
         let key = cartridge::save_identity(kind, &data);
@@ -258,7 +330,10 @@ impl Console {
     ) -> Box<Self> {
         Box::new(Self {
             hardware,
+            rewind: Rewind::default(),
             last_save,
+            portable: false,
+            portable_save: None,
             save_blocked,
             save_key,
             save_age: 0.,
@@ -274,6 +349,103 @@ impl Console {
             scanlines: false,
             running: false,
         })
+    }
+    pub fn supports_run_ahead(&self) -> bool {
+        matches!(self.hardware, Hardware::Nes(_))
+    }
+    pub fn run_ahead(&self) -> bool {
+        matches!(&self.hardware, Hardware::Nes(deck) if deck.run_ahead() == 1)
+    }
+    /// One speculative frame. This doubles NES simulation work and is opt-in.
+    pub fn set_run_ahead(&mut self, enabled: bool) {
+        if let Hardware::Nes(deck) = &mut self.hardware {
+            deck.set_run_ahead(usize::from(enabled));
+        }
+    }
+    pub fn rewind_enabled(&self) -> bool {
+        self.rewind.enabled
+    }
+    pub fn can_rewind(&self) -> bool {
+        !self.rewind.states.is_empty()
+    }
+    pub fn set_rewind(&mut self, enabled: bool) {
+        self.rewind = Rewind {
+            enabled,
+            ..Default::default()
+        };
+        if enabled {
+            self.capture_rewind();
+        }
+    }
+    fn snapshot(&mut self) -> Option<Vec<u8>> {
+        match &mut self.hardware {
+            Hardware::Cartridge(cart) => cart.snapshot(),
+            Hardware::Nes(deck) => {
+                if deck.serialized_state_len().ok()? > 2 * 1024 * 1024 {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                deck.serialize_state(&mut bytes).ok()?;
+                Some(bytes)
+            }
+            Hardware::Handheld(gb, ..) => gb.save_state_at(std::time::SystemTime::UNIX_EPOCH).ok(),
+        }
+    }
+    fn capture_rewind(&mut self) {
+        if let Some(bytes) = self
+            .snapshot()
+            .filter(|b| !b.is_empty() && b.len() <= 2 * 1024 * 1024)
+        {
+            self.rewind.push(bytes);
+        } else {
+            // Unsupported or oversized states must not repeatedly serialize
+            // every half second on the gameplay thread.
+            self.rewind = Rewind::default();
+        }
+    }
+    /// Return about five emulated seconds, or to the earliest retained state.
+    /// This keeps the battery journal's expected revision so stale writers
+    /// cannot replace a newer save after a rewind.
+    pub fn rewind(&mut self) -> bool {
+        if !self.rewind.enabled || !self.can_rewind() {
+            return false;
+        }
+        let mut selected = None;
+        for _ in 0..10 {
+            if let Some(bytes) = self.rewind.pop() {
+                selected = Some(bytes);
+            } else {
+                break;
+            }
+        }
+        let Some(bytes) = selected else {
+            return false;
+        };
+        let restored = match &mut self.hardware {
+            Hardware::Cartridge(cart) => cart.restore(&bytes),
+            Hardware::Nes(deck) => deck.deserialize_state(&bytes).is_ok(),
+            Hardware::Handheld(gb, samples, _) => {
+                let ok = gb.load_state(&bytes).is_ok();
+                while samples.pop_stereo().is_some() {}
+                ok
+            }
+        };
+        if !restored {
+            self.set_rewind(false);
+            return false;
+        }
+        self.keyboard = 0;
+        self.pulses = 0;
+        self.second_pad(0);
+        self.blocked = u32::MAX;
+        self.elapsed = self.step;
+        self.rewind.frames = 0;
+        self.save_age = 0.;
+        self.stopped = false;
+        if let Some(audio) = &self.audio {
+            audio.clear();
+        }
+        true
     }
     /// Battery RAM is saved separately from the cartridge and machine state.
     /// A failed write preserves the prior two versions and is retried later.
@@ -291,6 +463,18 @@ impl Console {
                 return !self.save_failed;
             }
         };
+        if self.portable {
+            self.save_failed = data.as_ref().is_some_and(|d| d.len() > 256 * 1024);
+            if !self.save_failed {
+                if let Some(data) = data.filter(|d| !d.is_empty()) {
+                    if self.last_save.as_ref() != Some(&data) {
+                        self.last_save = Some(data.clone());
+                        self.portable_save = Some(data);
+                    }
+                }
+            }
+            return !self.save_failed;
+        }
         self.save_failed = data
             .filter(|d| !d.is_empty())
             .is_some_and(|d| !saves::save(&self.save_key, &d, &mut self.last_save));
@@ -453,6 +637,13 @@ impl Console {
                 }
             }
         }
+        if self.rewind.enabled {
+            self.rewind.frames = self.rewind.frames.saturating_add(frames as u8);
+            if self.rewind.frames >= 30 {
+                self.rewind.frames = 0;
+                self.capture_rewind();
+            }
+        }
         let frame = match &mut self.hardware {
             Hardware::Cartridge(cart) => {
                 let v = &mut cart.video;
@@ -472,16 +663,12 @@ impl Console {
         if !self.scanlines {
             return Some(image_for(frame));
         }
-        // Fuse the optional shadow rows with GPUI's required RGBA to BGRA swizzle.
+        // RGB phosphor mask and alternating beam rows share the required
+        // RGBA to BGRA pass. No extra image, GPU readback or history buffer.
         let mut frame = frame;
-        for (i, row) in frame.rows_mut().enumerate() {
-            for p in row {
-                p.0.swap(0, 2);
-                if i % 2 != 0 {
-                    for c in &mut p.0[..3] {
-                        *c -= *c / 4;
-                    }
-                }
+        for (y, row) in frame.rows_mut().enumerate() {
+            for (x, pixel) in row.enumerate() {
+                crt_pixel(&mut pixel.0, x, y % 2 != 0);
             }
         }
         Some(Arc::new(RenderImage::new([image::Frame::new(frame)])))
@@ -496,6 +683,173 @@ mod tests {
             };
             deck
         }
+    }
+    #[test]
+    fn crt_phosphors_preserve_alpha_black_and_channel_order() {
+        let mut red = [255, 0, 0, 123];
+        crt_pixel(&mut red, 0, false);
+        assert_eq!(red, [0, 0, 255, 123]);
+        let mut black = [0, 0, 0, 255];
+        crt_pixel(&mut black, 2, true);
+        assert_eq!(black, [0, 0, 0, 255]);
+        for x in 0..3 {
+            let mut bright = [255, 255, 255, 211];
+            let mut dark = bright;
+            crt_pixel(&mut bright, x, false);
+            crt_pixel(&mut dark, x, true);
+            assert_eq!(bright[3], 211);
+            assert_eq!(dark[3], 211);
+            assert_eq!(bright[2 - x], 255);
+            assert_eq!(dark[2 - x], 192);
+            assert!(dark[..3].iter().zip(&bright[..3]).all(|(d, b)| d < b));
+        }
+    }
+    #[test]
+    fn portable_handheld_battery_is_checked_and_drained_only_at_checkpoints() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut rom = vec![0; 32768];
+                rom[0x100..0x102].copy_from_slice(&[0x18, 0xfe]);
+                rom[0x147] = 9;
+                rom[0x149] = 2;
+                assert!(Console::portable(rom.clone(), vec![0; 1]).is_none());
+                assert!(Console::portable(rom.clone(), vec![0; 256 * 1024 + 1]).is_none());
+                let initial = vec![7; 8192];
+                let mut console = Console::portable(rom.clone(), initial.clone()).unwrap();
+                assert!(console.is_portable());
+                assert_eq!(console.last_save, Some(initial));
+                assert!(console.take_portable_save().is_none());
+                assert!(console.checkpoint());
+                assert!(console.take_portable_save().is_none());
+                let Hardware::Handheld(gb, ..) = &mut console.hardware else {
+                    panic!();
+                };
+                let changed = vec![8; 8192];
+                gb.import_sav(&changed, vibe_emu_core::cartridge::BatteryClock::Emulated)
+                    .unwrap();
+                assert!(console.take_portable_save().is_none());
+                console.silence();
+                assert_eq!(console.take_portable_save(), Some(changed));
+                assert!(console.take_portable_save().is_none());
+                assert!(console.checkpoint());
+                assert!(console.take_portable_save().is_none());
+                let mut blank = Console::portable(rom, vec![]).unwrap();
+                assert!(blank.checkpoint());
+                assert_eq!(blank.take_portable_save().unwrap().len(), 8192);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[test]
+    fn rewind_releases_memory_and_returns_to_an_earlier_frame() {
+        let mut queue = Rewind::default();
+        for _ in 0..50 {
+            queue.push(vec![1; 1024 * 1024]);
+        }
+        assert_eq!(queue.states.len(), 16);
+        assert_eq!(queue.bytes, 16 * 1024 * 1024);
+        queue.push(vec![2; 2 * 1024 * 1024 + 1]);
+        assert_eq!(queue.states.len(), 16);
+        while queue.pop().is_some() {}
+        assert_eq!(queue.bytes, 0);
+        assert!(queue.states.is_empty());
+
+        let mut game = Console::new(&fixture()).unwrap();
+        assert!(!game.rewind_enabled());
+        game.set_rewind(true);
+        assert!(game.can_rewind());
+        let start = game.deck().frame_number();
+        for _ in 0..65 {
+            game.tick(17., 16);
+        }
+        assert!(game.deck().frame_number() > start + 60);
+        assert!(game.rewind());
+        assert_eq!(game.deck().frame_number(), start);
+        assert_eq!(game.keyboard, 0);
+        assert_eq!(game.pulses, 0);
+        assert_eq!(game.second_pad, 0);
+        assert!(!game.can_rewind());
+        game.set_rewind(false);
+        assert_eq!(game.rewind.bytes, 0);
+        assert!(!game.rewind());
+    }
+    #[test]
+    fn nes_run_ahead_preserves_authoritative_frame_count() {
+        let mut regular = Console::new(&fixture()).unwrap();
+        let mut speculative = Console::new(&fixture()).unwrap();
+        speculative.set_run_ahead(true);
+        assert!(speculative.run_ahead());
+        for _ in 0..6 {
+            regular.tick(17., 16);
+            speculative.tick(17., 16);
+        }
+        assert_eq!(
+            regular.deck().frame_number(),
+            speculative.deck().frame_number()
+        );
+        speculative.set_run_ahead(false);
+        assert!(!speculative.run_ahead());
+    }
+    #[test]
+    fn handheld_rewind_restores_same_machine_cycle() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let mut rom = vec![0; 32768];
+                rom[0x100..0x102].copy_from_slice(&[0x18, 0xfe]);
+                let mut game = Console::handheld(rom).unwrap();
+                game.set_rewind(true);
+                let before = game.snapshot().unwrap();
+                for _ in 0..4 {
+                    game.tick(17., 0);
+                }
+                assert_ne!(game.snapshot().unwrap(), before);
+                assert!(game.rewind());
+                assert_eq!(game.snapshot().unwrap(), before);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+    #[test]
+    fn sega_and_hucard_rewind_replays_the_same_pixels() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                for kind in [
+                    cartridge::Kind::MasterSystem,
+                    cartridge::Kind::GameGear,
+                    cartridge::Kind::Sg1000,
+                    cartridge::Kind::PcEngine,
+                ] {
+                    let mut games = Games::default();
+                    games.play_example(System::Cart(kind));
+                    let Some(Play::Nes(console)) = &mut games.play else {
+                        panic!();
+                    };
+                    let Hardware::Cartridge(player) = &mut console.hardware else {
+                        panic!();
+                    };
+                    for _ in 0..3 {
+                        player.frame(0).unwrap();
+                    }
+                    let state = player.snapshot().unwrap();
+                    player.frame(16).unwrap();
+                    let expected = player.video.pixels.clone();
+                    for _ in 0..3 {
+                        player.frame(0).unwrap();
+                    }
+                    assert!(player.restore(&state));
+                    player.frame(16).unwrap();
+                    assert_eq!(player.video.pixels, expected);
+                    assert!(!player.restore(&[]));
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
     #[test]
     fn battery_ram_restores_without_a_machine_snapshot_or_rom() {

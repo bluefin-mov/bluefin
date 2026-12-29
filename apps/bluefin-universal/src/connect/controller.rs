@@ -110,3 +110,89 @@ mod tests {
         assert_eq!(p.sample(512.), 0);
     }
 }
+
+/// The authority for a session is still the admitted game channel. Numbers
+/// describe candidate routes inside that session, never addresses or commands.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    Screen,
+    Peer,
+}
+#[derive(Debug, Copy, Clone)]
+pub struct Offer {
+    pub endpoint: Endpoint,
+    pub compatible: bool,
+    pub granted: bool,
+    pub available: bool,
+    pub core_us: u32,
+    pub transport_us: u32,
+}
+impl Offer {
+    fn cost(self) -> Option<u64> {
+        if !self.compatible || !self.granted || !self.available {
+            return None;
+        }
+        Some(u64::from(self.core_us) + u64::from(self.transport_us))
+    }
+}
+/// A launch is consumed once. Callers cannot clone a running allocation.
+#[derive(Debug)]
+pub struct Placement {
+    pub display: Endpoint,
+    pub controller: Endpoint,
+    pub storage: Endpoint,
+    pub execution: Endpoint,
+}
+impl Placement {
+    pub fn select(
+        display: Endpoint,
+        controller: Endpoint,
+        storage: Endpoint,
+        a: Offer,
+        b: Offer,
+    ) -> Option<Self> {
+        let execution = match (a.cost(), b.cost()) {
+            (None, None) => return None,
+            (Some(_), None) => a.endpoint,
+            (None, Some(_)) => b.endpoint,
+            (Some(x), Some(y)) if y < x || (x == y && b.endpoint == display) => b.endpoint,
+            _ => a.endpoint,
+        };
+        Some(Self {
+            display,
+            controller,
+            storage,
+            execution,
+        })
+    }
+}
+
+/// Each portable writer belongs to the one admitted channel that supplied the
+/// cartridge. An acknowledgement commits exactly one outstanding revision.
+#[derive(Debug, Default)]
+pub struct SaveWriter {
+    revision: u32,
+    pending: bool,
+    revoked: bool,
+}
+impl SaveWriter {
+    pub fn begin(&mut self) -> Option<u32> {
+        if self.revoked || self.pending {
+            return None;
+        }
+        self.revision = self.revision.checked_add(1)?;
+        self.pending = true;
+        Some(self.revision)
+    }
+    pub fn commit(&mut self, revision: u32) -> bool {
+        if self.revoked || !self.pending || self.revision != revision {
+            return false;
+        }
+        self.pending = false;
+        true
+    }
+    pub fn revoke(&mut self) {
+        self.revoked = true;
+        self.pending = false;
+    }
+}

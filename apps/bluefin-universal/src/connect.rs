@@ -521,7 +521,7 @@ mod controller;
 
 /// A temporary game invitation grants no library or installation capability.
 pub mod games {
-    pub use super::controller::{Controller, Ports, accepts_chunk};
+    pub use super::controller::{Controller, Endpoint, Offer, Placement, Ports, SaveWriter, accepts_chunk};
     #[cfg(target_arch = "wasm32")]
     use mesh_connect::browser::watch as rooms;
     #[cfg(not(target_arch = "wasm32"))]

@@ -278,6 +278,72 @@ impl Player {
         })
     }
 
+    /// Internal checkpoints stay with this player and never accept imported state.
+    pub(super) fn snapshot(&self) -> Option<Vec<u8>> {
+        let bytes = match &self.core {
+            Core::Sega(core) => bincode::encode_to_vec(
+                (core.to_save_state(), &self.save.data),
+                bincode::config::standard(),
+            )
+            .ok()?,
+            Core::HuCard(core) => bincode::encode_to_vec(
+                (core.to_save_state(), &self.save.data),
+                bincode::config::standard(),
+            )
+            .ok()?,
+        };
+        (bytes.len() <= 2 * 1024 * 1024).then_some(bytes)
+    }
+    pub(super) fn restore(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() > 2 * 1024 * 1024 {
+            return false;
+        }
+        let config = bincode::config::standard().with_limit::<2097152>();
+        let data = match &mut self.core {
+            Core::Sega(core) => {
+                let Ok(((state, data), used)) = bincode::decode_from_slice::<
+                    (<SmsGgEmulator as EmulatorTrait>::SaveState, Option<Vec<u8>>),
+                    _,
+                >(bytes, config) else {
+                    return false;
+                };
+                if used != bytes.len() {
+                    return false;
+                }
+                core.load_state(state);
+                if core.force_render(&mut self.video).is_err() {
+                    return false;
+                }
+                data
+            }
+            Core::HuCard(core) => {
+                let Ok(((state, data), used)) = bincode::decode_from_slice::<
+                    (
+                        <PcEngineEmulator as EmulatorTrait>::SaveState,
+                        Option<Vec<u8>>,
+                    ),
+                    _,
+                >(bytes, config) else {
+                    return false;
+                };
+                if used != bytes.len() {
+                    return false;
+                }
+                core.load_state(state);
+                if core.force_render(&mut self.video).is_err() {
+                    return false;
+                }
+                data
+            }
+        };
+        // Preserve the persisted revision as the expected write generation.
+        // Only the emulated timeline and its pending battery bytes rewind.
+        self.save.dirty = self.save.data != data;
+        self.save.data = data;
+        self.sound.0.clear();
+        self.second_pad = 0;
+        true
+    }
     pub fn checkpoint(&mut self) -> bool {
         if !self.save.dirty {
             return true;

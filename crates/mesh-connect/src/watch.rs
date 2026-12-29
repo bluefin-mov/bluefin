@@ -659,6 +659,20 @@ impl ProtectedScreen {
     }
 }
 
+// Permit a rapid press, release and direction change after idle. Sustained
+// traffic stays below the receiver's independent 256 messages/second bound.
+#[derive(Default)]
+struct GamePacer {
+    debt: Duration,
+}
+impl GamePacer {
+    fn delay(&mut self, elapsed: Duration) -> Duration {
+        const PACKET: Duration = Duration::from_millis(4);
+        self.debt = self.debt.saturating_sub(elapsed) + PACKET;
+        self.debt.saturating_sub(PACKET * 2)
+    }
+}
+
 enum Schedule {
     Poll,
     Screen(std::sync::Arc<tokio::sync::Notify>),
@@ -956,6 +970,14 @@ impl<P> Channel<P> {
             }
         };
         let write = async {
+            #[cfg(target_arch = "wasm32")]
+            use n0_future::time::Instant;
+            #[cfg(not(target_arch = "wasm32"))]
+            use std::time::Instant;
+            let mut sent_at = Instant::now();
+            let mut pacer = GamePacer::default();
+            // One framing buffer per game channel, shared by successive sends.
+            let mut game_frame = [0u8; 2050];
             while active() {
                 let Some((bytes, delay)) = send() else { break; };
                 if bytes.is_empty() || bytes.len() > max {
@@ -963,8 +985,15 @@ impl<P> Channel<P> {
                 }
                 if !matches!(
                     timeout(Duration::from_secs(5), async {
-                        tx.write_u16(bytes.len() as u16).await?;
-                        tx.write_all(&bytes).await?;
+                        if matches!(schedule, Schedule::Game(_)) {
+                            let n = bytes.len();
+                            game_frame[..2].copy_from_slice(&(n as u16).to_be_bytes());
+                            game_frame[2..n + 2].copy_from_slice(&bytes);
+                            tx.write_all(&game_frame[..n + 2]).await?;
+                        } else {
+                            tx.write_u16(bytes.len() as u16).await?;
+                            tx.write_all(&bytes).await?;
+                        }
                         tx.flush().await
                     })
                     .await,
@@ -978,8 +1007,14 @@ impl<P> Channel<P> {
                         continue;
                     }
                     Schedule::Game(wake) => {
-                        // Bound sustained game traffic. Notify keeps one permit.
-                        sleep(Duration::from_millis(4)).await;
+                        // Charge only for recent writes. During idle there is no
+                        // extra wake-up, and a held permit sees the newest state.
+                        let now = Instant::now();
+                        let delay = pacer.delay(now.duration_since(sent_at));
+                        sent_at = now;
+                        if !delay.is_zero() {
+                            sleep(delay).await;
+                        }
                         wake
                     }
                     Schedule::Screen(wake) => wake,
@@ -1201,6 +1236,20 @@ mod tests {
         assert!(!direction.accept(&[1]));
     }
 
+    #[test]
+    fn game_pacer_bounds_bursts_and_recovers_after_idle() {
+        let mut pacer = GamePacer::default();
+        let mut now = Duration::ZERO;
+        let mut elapsed = Duration::ZERO;
+        for count in 1..=256 {
+            elapsed = pacer.delay(elapsed);
+            if count < 3 { assert!(elapsed.is_zero()); }
+            now += elapsed;
+        }
+        assert!(now >= Duration::from_secs(1));
+        assert_eq!(pacer.delay(Duration::from_millis(50)), Duration::ZERO);
+    }
+
     /// Compares only direct-channel input-to-frame acknowledgement timing.
     /// Excludes pairing, device input, rendering, relay transit and display latency.
     #[tokio::test]
@@ -1210,8 +1259,10 @@ mod tests {
             cell::{Cell, RefCell},
             time::Instant,
         };
-        const SAMPLES: usize = 64;
-        for (cadence, arrival) in [(50, 137), (25, 137), (0, 137), (0, 17)] {
+        const SAMPLES: usize = 220;
+        let profile = std::env::var_os("BLUEFIN_PROFILE_GAME").is_some();
+        let cases: &[(u64, u64)] = if profile { &[(0, 17), (0, 1)] } else { &[(50, 137), (25, 137), (0, 137), (0, 17)] };
+        for &(cadence, arrival) in cases {
             let host = Meeting::game(vec![], None).await.unwrap();
             let guest = loopback(&host, Game).await;
             let exchange = async {
@@ -1222,15 +1273,19 @@ mod tests {
                 let samples = RefCell::new(Vec::with_capacity(SAMPLES));
                 let guest_wake = std::sync::Arc::new(tokio::sync::Notify::new());
                 let host_wake = std::sync::Arc::new(tokio::sync::Notify::new());
-                let guest_send = || Some((vec![2, input.get(), 15], cadence));
+                let stamps = RefCell::new([[None; 3]; SAMPLES + 1]);
+                let guest_send = || {
+                    stamps.borrow_mut()[input.get() as usize][0].get_or_insert_with(Instant::now);
+                    Some((vec![2, input.get(), 15], cadence))
+                };
                 let guest_receive = |frame: &[u8]| {
                     let id = frame.get(1).copied().unwrap_or(0);
                     if id != 0
                         && let Some(start) = started.borrow_mut()[id as usize].take()
                     {
-                        samples
-                            .borrow_mut()
-                            .push(Instant::now().duration_since(start));
+                        let now = Instant::now();
+                        let [Some(sent), Some(received), Some(replied)] = stamps.borrow()[id as usize] else { panic!("missing stage") };
+                        samples.borrow_mut().push([now - start, sent - start, received - sent, replied - received, now - replied]);
                     }
                     samples.borrow().len() < SAMPLES
                 };
@@ -1254,10 +1309,12 @@ mod tests {
                     let mut pixels = vec![0; 257];
                     pixels[0] = 2;
                     pixels[1] = acknowledged.get();
+                    stamps.borrow_mut()[pixels[1] as usize][2].get_or_insert_with(Instant::now);
                     Some((pixels, cadence))
                 };
                 let host_receive = |frame: &[u8]| {
                     if let [2, id, 15] = frame {
+                        stamps.borrow_mut()[*id as usize][1].get_or_insert_with(Instant::now);
                         acknowledged.set(*id);
                         host_wake.notify_one();
                     }
@@ -1284,26 +1341,28 @@ mod tests {
                 let generate = async {
                     for id in 1..=SAMPLES {
                         sleep(Duration::from_millis(
-                            arrival + (id as u64 * 17 % if arrival == 17 { 7 } else { 23 }),
+                            arrival + (id as u64 * 17 % if arrival == 17 { 7 } else if arrival == 1 { 4 } else { 23 }),
                         ))
                         .await;
                         started.borrow_mut()[id] = Some(Instant::now());
                         input.set(id as u8);
                         guest_wake.notify_one();
                     }
-                    std::future::pending::<()>().await;
+                    sleep(Duration::from_secs(2)).await;
                 };
                 tokio::select! { _=guest_task=>{}, _=host_task=>{}, _=generate=>{} }
                 let mut samples = samples.into_inner();
-                assert_eq!(samples.len(), SAMPLES, "all inputs must be acknowledged");
-                samples.sort_unstable();
-                eprintln!(
-                    "game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms samples={SAMPLES} p50={:.3}ms p95={:.3}ms",
-                    samples[SAMPLES.div_ceil(2) - 1].as_secs_f64() * 1000.,
-                    samples[(SAMPLES * 95).div_ceil(100) - 1].as_secs_f64() * 1000.
-                );
+                // A newer state can supersede unsent input. Account for every
+                // missing acknowledgement instead of waiting indefinitely.
+                let n = samples.len();
+                assert!(n > 0 && started.borrow()[SAMPLES].is_none(), "final input never acknowledged");
+                for (i, stage) in ["round_trip", "wake", "outbound", "reply", "return"].iter().enumerate() {
+                    samples.sort_unstable_by_key(|s| s[i]);
+                    let ms = |p: usize| samples[(n * p).div_ceil(100usize) - 1][i].as_secs_f64() * 1000.;
+                    eprintln!("cadence={cadence} arrival={arrival} stage={stage} ack={n}/{SAMPLES} p50={:.3} p95={:.3} p99={:.3} max={:.3} ms", ms(50), ms(95), ms(99), ms(100));
+                }
             };
-            timeout(Duration::from_secs(30), exchange).await.unwrap();
+            timeout(Duration::from_secs(90), exchange).await.unwrap();
             host.close().await;
             guest.close().await;
         }

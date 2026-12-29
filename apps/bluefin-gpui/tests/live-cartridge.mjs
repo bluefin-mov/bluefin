@@ -5,7 +5,7 @@ import {createRequire} from 'node:module'
 import {readFileSync, existsSync} from 'node:fs'
 import {join, extname} from 'node:path'
 const {chromium}=createRequire(import.meta.url)('playwright')
-const site=process.env.BLUEFIN_TEST_SITE
+const site=process.env.BLUEFIN_TEST_SITE, kind=process.argv[2]
 const code=readFileSync(0,'utf8').trim()
 if(!/^bfg1-[A-Za-z0-9_-]{128}$/.test(code))throw Error('No test invitation')
 const origin='https://bluefin.mov'
@@ -30,13 +30,22 @@ try {
  let checksum=0;for(let i=0x134;i<=0x14c;i++)checksum=(checksum-rom[i]-1)&255
  rom[0x14d]=checksum
  const upload=page.locator('#keys input[type=file]')
+ if(kind==='adaptive'){
+   await upload.setInputFiles({name:'user.ch8',mimeType:'application/octet-stream',buffer:Buffer.from([0x60,3,0xf0,0x29,0xd1,0x25,0x12,6])})
+   await page.getByRole('button',{name:'Send to screen'}).tap()
+   await page.getByRole('button',{name:'F',exact:true}).tap()
+   await page.waitForTimeout(450)
+ }else{
  await upload.setInputFiles({name:'local-fixture.gb',mimeType:'application/octet-stream',buffer:rom})
+ if(kind==='portable')await page.getByText('Keep saves on this phone',{exact:false}).click()
  await page.getByRole('button',{name:'Send to screen'}).tap()
  await page.getByRole('heading',{name:'Player 1 controller'}).waitFor({timeout:15000})
  await page.keyboard.down('x')
  await page.waitForTimeout(650)
  await page.keyboard.up('x')
  await page.waitForTimeout(250)
+ if(kind==='portable')await page.getByText('Saved to this phone · revision 1').waitFor({timeout:15000})
+ }
  assert.deepEqual(problems,[])
  await page.tap('#leave')
 } catch {
