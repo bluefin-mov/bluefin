@@ -1471,7 +1471,7 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
     let mut f = Fixture::new().await;
     let (server, address) = configure_real_mesh_router(&mut f).await;
     let owner = media_account(&f, "library_user").await;
-    let device = DeviceIdentity::from_seed([190; 32]).unwrap();
+    let device = DeviceIdentity::generate().unwrap();
     let (active, viewer, profile) = provision_shared_viewer(&f, &device, owner).await;
     let session = active.as_str();
     let principal = guid_to_db(viewer.user);
@@ -1804,7 +1804,7 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
     let mut f = Fixture::new().await;
     let (server, address) = configure_real_mesh_router(&mut f).await;
     let owner = media_account(&f, "library_user").await;
-    let device = DeviceIdentity::from_seed([190; 32]).unwrap();
+    let device = DeviceIdentity::generate().unwrap();
     let (active, viewer, _) = provision_shared_viewer(&f, &device, owner).await;
     let session = active.as_str();
     let root = f.directory.path();
