@@ -1268,6 +1268,9 @@ fn coatReturn(surface:vec4f,cosine:f32)->vec3f {
 fn bodyReturn(surface:vec4f,cosine:f32)->vec3f {
     return (1.-coatReturn(surface,cosine))*(1.-step(.5,surface.r));
 }
+// The Penthouse has no cinema projection or other rooms' materials.
+// Specialize only those invariants. Camera, lights, film and time stay live.
+override PENTHOUSE:bool=false;
 @fragment fn fs(i:Vertex)->@location(0) vec4f {
     var houseLamp=localBulb(i);
     if(scene.media.x==5. && i.ledFlux.w>0. && houseLamp.w>0.){
@@ -1283,9 +1286,9 @@ fn bodyReturn(surface:vec4f,cosine:f32)->vec3f {
     if(lookingGlass){observer.x=2.*(-7.621)-observer.x;}
     var n=normalize(i.n.xyz);let v=normalize(observer-p);
     let tint=houseLamp.rgb*houseLamp.rgb;let level=houseLamp.w;
-    let cinema=scene.effects.z>.5;
+    let cinema=!PENTHOUSE && scene.effects.z>.5;
     let hasPicture=scene.media.y>.5;
-    let era=i32(scene.media.x);
+    let era=select(i32(scene.media.x),10,PENTHOUSE);
     var a=i.base;var rough=.61;var shine=.046;
     var emission=vec3f(0.);
     let pitch=max(.00001,length(vec2f(dpdx(uv.y),dpdy(uv.y))));

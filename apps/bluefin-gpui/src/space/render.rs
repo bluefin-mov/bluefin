@@ -517,8 +517,9 @@ impl Renderer {
         source: Vec<u8>,
         tv: Vec<u8>,
         album: Option<&RenderImage>,
+        first: usize,
     ) -> Result<Self, JsValue> {
-        if let Some(pass) = gpu::Pass::new(canvas, &source, &tv, album).await {
+        if let Some(pass) = gpu::Pass::new(canvas, &source, &tv, album, first).await {
             canvas.set_attribute("data-renderer", "webgpu")?;
             return Ok(Self::create(Driver::Gpu(Box::new(pass)), source, tv));
         }
@@ -615,6 +616,9 @@ impl Renderer {
             .unwrap_or_else(|| image::RgbaImage::new(1, 1));
         if !self.upload_pixels(13, &probe) {
             return false;
+        }
+        if let Driver::Gpu(gpu) = &mut self.driver {
+            gpu.select_room(id);
         }
         self.wall = Some(id);
         true

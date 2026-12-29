@@ -2,16 +2,16 @@
 // measure the browser video compositor, not final room scanout or NAS speed.
 import assert from 'node:assert/strict'
 
-export async function measurePlayback(page, cdp, mode, baseline) {
+export async function measurePlayback(page, cdp, mode, baseline, motion = false) {
   await cdp.send('Performance.enable')
   await page.evaluate(room => {
-    const times = window.bench = {}
+    const times = window.bench = {pictures:[]}
     const stamp = () => performance.now()
     if (room && window.GPUQueue) {
       // Observe the production completion promise without adding a fence.
       // Several render passes can share one submission. Exclude GPUI work
       // on the same device and count the cached movie pass as a room draw.
-      const gpu = times.gpu = {submitted:0, uploads:0, peak:0, waits:[]}
+      const gpu = times.gpu = {submitted:0, uploads:0, peak:0, waits:[], draws:[]}
       const begin = GPUCommandEncoder.prototype.beginRenderPass
       const copy = GPUQueue.prototype.copyExternalImageToTexture
       const done = GPUQueue.prototype.onSubmittedWorkDone
@@ -31,10 +31,13 @@ export async function measurePlayback(page, cdp, mode, baseline) {
         if (drawing) {
           drawing = false
           const submitted = stamp()
+          const draw = {submitted}
+          gpu.draws.push(draw)
           gpu.submitted++
           gpu.peak = Math.max(gpu.peak, gpu.submitted - gpu.waits.length)
           work.then(() => {
             const completed = stamp()
+            draw.completed = completed
             gpu.waits.push(completed - submitted)
             gpu.firstDone ??= completed
           })
@@ -52,6 +55,7 @@ export async function measurePlayback(page, cdp, mode, baseline) {
       video.requestVideoFrameCallback(function picture(now, frame) {
         times.first ??= frame.presentationTime
         times.presented = frame.presentedFrames
+        times.pictures.push(frame.presentationTime)
         video.requestVideoFrameCallback(picture)
       })
     })
@@ -93,15 +97,15 @@ export async function measurePlayback(page, cdp, mode, baseline) {
     const q = v.getVideoPlaybackQuality()
     const root = document.querySelector('#bf-room')
     return {
-      seconds:v.currentTime, total:q.totalVideoFrames, dropped:q.droppedVideoFrames,
-      presented:window.bench.presented, gpu:window.bench.gpu, interior:root?.dataset.interior,
+      at:performance.now(), seconds:v.currentTime, total:q.totalVideoFrames, dropped:q.droppedVideoFrames,
+      pictures:window.bench.pictures, presented:window.bench.presented, gpu:window.bench.gpu, interior:root?.dataset.interior,
       projected:v.hasAttribute('data-room-plane'), displayOnly:root?.hasAttribute('data-display-only')
     }
   })
   const a = await snapshot()
   await page.waitForTimeout(4000)
   const b = await snapshot()
-  const {select,attached,first,press,seek,to,from} = await page.evaluate(()=>window.bench)
+  const {select,attached,first,press,seeking,seek,to,from} = await page.evaluate(()=>window.bench)
   const {metrics} = await cdp.send('Performance.getMetrics')
   const heap = metrics.find(m => m.name === 'JSHeapUsedSize').value
   assert(first >= select && seek >= press && b.seconds > a.seconds && b.total > a.total)
@@ -115,7 +119,8 @@ export async function measurePlayback(page, cdp, mode, baseline) {
     const middle = waits.length / 2
     room = {
       interior:b.interior, projected:b.projected,
-      firstGpuDoneMs:b.gpu.firstDone-select,
+      firstSubmitMs:b.gpu.draws[0]?.submitted-select, firstGpuDoneMs:b.gpu.firstDone-select,
+      worstGpuWaitMs:waits.at(-1),
       videoUploads:b.gpu.uploads-a.gpu.uploads,
       submissions:b.gpu.submitted-a.gpu.submitted,
       completions:waits.length,
@@ -129,9 +134,67 @@ export async function measurePlayback(page, cdp, mode, baseline) {
       assert.equal(room.peakPending, 1, 'Leave room for the browser to present the next movie frame')
     }
   }
-  console.log(JSON.stringify({
-    mode, render, room, attachMs:attached-select, firstFrameMs:first-select,
+  const pictures = b.pictures.slice(Math.max(0,a.pictures.length-1))
+  const gaps = pictures.slice(1).map((t,i)=>t-pictures[i])
+  const result = {
+    mode, render, room, sampleMs:b.at-a.at, pressToSeekingMs:seeking-press,
+    videoCallbacks:gaps.length, worstCallbackGapMs:gaps.length ? Math.max(...gaps) : null,
+    attachMs:attached-select, firstFrameMs:first-select,
     seekMs:seek-press, jumpSeconds:to-from, advancedSeconds:b.seconds-a.seconds,
     frames:b.total-a.total, dropped:b.dropped-a.dropped, presented:b.presented-a.presented, jsHeapBytes:heap
-  }))
+  }
+  if (motion) {
+    assert(room && b.projected, 'Camera timing requires a projected WebGPU picture')
+    result.camera = await cameraTiming(video)
+  }
+  console.log(JSON.stringify(result))
+}
+
+// Measure a separate camera phase so smooth seated playback cannot hide
+// stalled input. Ignore completions submitted before the gesture began.
+async function cameraTiming(video) {
+  const sample = await video.evaluate(async v => {
+    const room = document.querySelector('#bf-room')
+    const canvas = room.querySelector('canvas')
+    const {gpu} = window.bench
+    const next = () => new Promise(resolve=>requestAnimationFrame(resolve))
+    const start = performance.now()
+    const before = v.getVideoPlaybackQuality()
+    const from = gpu.draws.length
+    const uploads = gpu.uploads
+    const presented = window.bench.presented
+    const sizes = new Set()
+    let steps = 0
+    while (performance.now()-start < 3000) {
+      canvas.dispatchEvent(new WheelEvent('wheel', {
+        deltaY: steps++ % 30 < 20 ? -4 : 4, bubbles:true, cancelable:true
+      }))
+      await next()
+      sizes.add(canvas.width+'x'+canvas.height)
+    }
+    const end = performance.now()
+    const after = v.getVideoPlaybackQuality()
+    const draws = gpu.draws.slice(from).filter(draw=>draw.completed)
+    const active = {
+      durationMs:end-start, steps, sizes:[...sizes], completions:draws.length,
+      firstSubmitMs:draws[0]?.submitted-start, firstDoneMs:draws[0]?.completed-start,
+      frames:after.totalVideoFrames-before.totalVideoFrames,
+      dropped:after.droppedVideoFrames-before.droppedVideoFrames,
+      presented:window.bench.presented-presented, uploads:gpu.uploads-uploads,
+      peakPending:gpu.peak, offset:room.hasAttribute('data-offset') && !v.hasAttribute('data-room-plane')
+    }
+    const recenter = performance.now()
+    const home = gpu.draws.length
+    room.querySelector('[data-key=home]').click()
+    while (!v.hasAttribute('data-room-plane') || !gpu.draws[home]?.completed) {
+      if (performance.now()-recenter > 5000) throw Error('Recenter failed to restore the projected picture')
+      await next()
+    }
+    return {...active, recenterMs:gpu.draws[home].completed-recenter,
+      playing:v.isConnected && !v.paused && v.videoWidth > 0}
+  })
+  assert(sample.offset && sample.playing, 'Zoom and recenter must keep the original decoder playing')
+  assert(sample.completions > 0 && sample.peakPending <= 2, 'Camera frames need bounded GPU progress')
+  assert(sample.uploads > 0 && sample.uploads <= sample.presented+2, 'Do not upload duplicate pictures on camera input')
+  return sample
 }

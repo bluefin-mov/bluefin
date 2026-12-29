@@ -1,5 +1,5 @@
 // Run against a packaged site and a synthetic local clip. No external server.
-// Usage: node tests/room-cache.mjs <site> <clip> [--baseline] [--timing-off | --timing-on]
+// Usage: node tests/room-cache.mjs <site> <clip> [--baseline] [--timing-off | --timing-on [--motion]]
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {readFileSync,existsSync} from 'node:fs'
@@ -7,6 +7,7 @@ import {resolve,join,extname} from 'node:path'
 const {chromium} = createRequire(import.meta.url)('playwright')
 const root = resolve(process.argv[2]), file = resolve(process.argv[3])
 const baseline = process.argv.includes('--baseline')
+const motion = process.argv.includes('--motion')
 const origin = 'https://bluefin.mov'
 const rules = readFileSync(join(root,'_headers'),'utf8').split('\n')
 const headers = {}
@@ -23,6 +24,7 @@ const browser = await chromium.launch({args:[
 const timing = process.argv.slice(4).find(v=>v.startsWith('--timing-'))?.slice(9)
 async function run() {
   assert(timing === undefined || ['on', 'off'].includes(timing))
+  assert(!motion || (timing === 'on' && !baseline), '--motion requires --timing-on without --baseline')
   const context = await browser.newContext({serviceWorkers:'block', viewport:{width:390,height:844}, deviceScaleFactor:3, isMobile:true, hasTouch:true})
   const page = await context.newPage()
   const errors = []
@@ -54,7 +56,7 @@ async function run() {
   await page.waitForTimeout(1200)
   if (timing) {
     const {measurePlayback} = await import('./measure-playback.mjs')
-    await measurePlayback(page, cdp, timing, baseline)
+    await measurePlayback(page, cdp, timing, baseline, motion)
     assert.deepEqual(errors, [])
     return
   }
