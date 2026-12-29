@@ -81,9 +81,16 @@ characteristic read, then performs a real short-code connection.
 node tests/standalone-connect.mjs /tmp/bluefin-static --photo
 node tests/standalone-connect.mjs /tmp/bluefin-static --image --screenshot
 node tests/standalone-connect.mjs /tmp/bluefin-static --image --resume
+node tests/standalone-connect.mjs /tmp/bluefin-static --image --restart-recipient --continuous --duration
 node tests/standalone-connect.mjs /tmp/bluefin-static --short --decline
 node tests/standalone-connect.mjs /tmp/bluefin-static --nearby
 ```
+
+The restart check closes the issuer before the recipient accepts a first
+24-hour invitation. The recipient must reach Home on reload and keep the
+pending link while the issuer is away. To exercise an upgrade, pass the
+older build as the site argument and set `BLUEFIN_UPGRADE_SITE` to the new
+build. Both browsers reopen with the updated files and their original vaults.
 
 For the three-browser check, configure the disposable server binary, its
 checksum, media tools and test relay as described in the header of
