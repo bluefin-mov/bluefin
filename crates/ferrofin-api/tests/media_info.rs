@@ -1429,6 +1429,44 @@ async fn track_picks_without_a_media_source_id_apply_to_no_version() {
 }
 
 #[tokio::test]
+async fn subtitles_off_survives_automatic_edition_selection_without_burning_in_a_default() {
+    let item_id = Uuid::from_u128(0xABCD);
+    let mut profile = web_profile();
+    profile["SubtitleProfiles"] = serde_json::json!([]);
+    let with_default = |id: &str| {
+        let mut source = version(id, "aac");
+        source.default_subtitle_stream_index = Some(3);
+        source
+    };
+    for choice in [None, Some(3), Some(-1)] {
+        let mut body = serde_json::json!({"DeviceProfile": profile, "StartTimeTicks": 490_000_000});
+        if let Some(index) = choice {
+            body["SubtitleStreamIndex"] = serde_json::json!(index);
+        }
+        let json = post_versions(
+            item_id,
+            versioned(vec![
+                with_default("alt"),
+                with_default(&item_id.simple().to_string()),
+            ]),
+            &body,
+        )
+        .await;
+        let sources = json["MediaSources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        for source in sources {
+            let off = choice == Some(-1);
+            assert_eq!(
+                source["DefaultSubtitleStreamIndex"],
+                if off { -1 } else { 3 }
+            );
+            assert_eq!(source["SupportsDirectPlay"], off);
+            assert_eq!(source["TranscodingUrl"].is_null(), off);
+        }
+    }
+}
+
+#[tokio::test]
 async fn unknown_media_source_id_reports_no_compatible_stream() {
     let item_id = Uuid::from_u128(0xABCD);
     let json = post_versions(

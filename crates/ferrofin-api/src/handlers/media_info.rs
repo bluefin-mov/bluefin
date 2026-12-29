@@ -650,8 +650,9 @@ async fn set_device_specific_data(
             || source.video_stream().is_none(),
             |kind| kind.eq_ignore_ascii_case("Audio"),
         );
-        // SetDeviceSpecificData applies the track picks only to the version
-        // the client named; every other version negotiates its defaults.
+        // A track number belongs to one edition. "Off" is independent of
+        // edition: losing it here can select a default subtitle and force a
+        // full video transcode just to burn it in during automatic selection.
         let requested = request.media_source_id.as_deref().is_some_and(|id| {
             source
                 .id
@@ -663,7 +664,7 @@ async fn set_device_specific_data(
         } else {
             StreamSelection {
                 audio_stream_index: None,
-                subtitle_stream_index: None,
+                subtitle_stream_index: request.selection.subtitle_stream_index.filter(|&i| i == -1),
                 ..request.selection
             }
         };
