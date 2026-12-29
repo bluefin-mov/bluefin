@@ -621,7 +621,7 @@ async fn sanitized_response_body(
     } else if manifest {
         sanitize_manifest(&bytes, secret)?
     } else {
-        if contains(&bytes, secret.as_bytes()) {
+        if memchr::memmem::find(&bytes, secret.as_bytes()).is_some() {
             return Err(denied());
         }
         bytes.to_vec()
@@ -885,6 +885,9 @@ async fn forward(
         if binary { headers.push((FRAME_HEADER.into(), "binary-v1".into())); }
         connection.send(&json!({"version":1,"body":{"type":"response_head","status":status,"headers":headers}})).await.map_err(transport)?;
         let secret = authorization.token.expose().as_bytes();
+        // Precompute the byte search once per response. Keep the overlap
+        // until the following chunk rules out a match crossing a boundary.
+        let guard = memchr::memmem::Finder::new(secret);
         let mut pending = Vec::with_capacity(CHUNK + secret.len());
         let mut stream = response.into_body().into_data_stream();
         loop {
@@ -895,10 +898,7 @@ async fn forward(
             let data = data.map_err(|_| unavailable())?;
             for piece in data.chunks(CHUNK) {
                 pending.extend_from_slice(piece);
-                if contains(&pending, secret) {
-                    return Err(denied());
-                }
-                let send_len = pending.len().saturating_sub(secret.len().saturating_sub(1));
+                let send_len = releasable_prefix(&guard, &pending).ok_or_else(denied)?;
                 if send_len > 0 {
                     require_network(state)?;
                     service
@@ -955,8 +955,15 @@ fn public_headers(input: &axum::http::HeaderMap) -> Vec<(String, String)> {
         .take(32)
         .collect()
 }
-fn contains(bytes: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && bytes.windows(needle.len()).any(|w| w == needle)
+fn releasable_prefix(guard: &memchr::memmem::Finder<'_>, bytes: &[u8]) -> Option<usize> {
+    if guard.find(bytes).is_some() {
+        return None;
+    }
+    Some(
+        bytes
+            .len()
+            .saturating_sub(guard.needle().len().saturating_sub(1)),
+    )
 }
 fn sanitize_json(value: &mut Value, secret: &str) -> Result<(), ApiError> {
     match value {
@@ -1246,6 +1253,41 @@ mod tests {
                 json_body: None,
             };
             assert!(validate_request(&request, false).is_err(), "{path}");
+        }
+    }
+    #[test]
+    fn media_window_preserves_all_bytes_and_withholds_matches_across_records() {
+        let needle = b"fixture-boundary";
+        let guard = memchr::memmem::Finder::new(needle);
+        assert_eq!(
+            releasable_prefix(&memchr::memmem::Finder::new(b""), b"anything"),
+            None
+        );
+        for split in 0..=needle.len() {
+            let mut pending = vec![0xff; CHUNK - split];
+            pending.extend_from_slice(&needle[..split]);
+            let sent = releasable_prefix(&guard, &pending);
+            if split == needle.len() {
+                assert!(sent.is_none());
+                continue;
+            }
+            let n = sent.unwrap();
+            assert!(n <= CHUNK - split);
+            pending.drain(..n);
+            pending.extend_from_slice(&needle[split..]);
+            assert_eq!(releasable_prefix(&guard, &pending), None);
+        }
+        let clean = [b"fixture-boundar".repeat(1200), vec![0, 0xff]].concat();
+        for step in [1, 7, CHUNK] {
+            let (mut output, mut pending) = (Vec::new(), Vec::new());
+            for piece in clean.chunks(step) {
+                pending.extend_from_slice(piece);
+                let n = releasable_prefix(&guard, &pending).unwrap();
+                assert!(n <= CHUNK);
+                output.extend(pending.drain(..n));
+            }
+            output.extend(pending);
+            assert_eq!(output, clean);
         }
     }
     #[test]
