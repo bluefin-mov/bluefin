@@ -178,6 +178,8 @@ try {
       return openPanel()
     }))
     await denied.evaluate(() => readyLink())
+    assert(await denied.getByRole('button', {name:'Movies'}).isDisabled())
+    assert(await denied.evaluate(() => eventLink('media', Uint8Array.of(10,1))))
     await click(denied, 'Movies')
     assert.deepEqual(await denied.evaluate(() => [...eventLink('poll','')]), [6,2])
     assert.equal(await denied.evaluate(() => picks),0)
@@ -294,6 +296,102 @@ try {
       await click(viewer, 'Return to Bluefin')
       await sender.close()
     }
+
+    // The native codec has taken the frames, so encodeQueueSize is zero
+    // even while the chip is busy. Model a one-frame latest-only source.
+    const paced = await fixture()
+    await pair(paced)
+    await paced.evaluate(() => {
+      const canvas = document.createElement('canvas')
+      canvas.getContext('2d').fillRect(0, 0, 1, 1)
+      let latest, reader, now = 1
+      window.submitted = []
+      window.configs = []
+      window.MediaStreamTrackProcessor = class {
+        constructor({maxBufferSize}) {
+          if (maxBufferSize !== 1) throw Error('Unbounded capture')
+          const deliver = () => {
+            if (!reader || !latest) return
+            reader({value:latest})
+            reader = latest = undefined
+          }
+          window.pushFrame = timestamp => {
+            latest?.close()
+            latest = new VideoFrame(canvas, {timestamp, displayWidth:1920, displayHeight:1080})
+            deliver()
+          }
+          this.readable = {getReader:() => ({
+            read:() => new Promise(resolve => { reader = resolve; deliver() }),
+            async cancel() { latest?.close(); reader?.({}) }
+          })}
+        }
+      }
+      window.VideoEncoder = class {
+        static async isConfigSupported(config) { return {supported:config.hardwareAcceleration === 'prefer-hardware'} }
+        encodeQueueSize = 0
+        pending = []
+        constructor(callbacks) { this.callbacks = callbacks; window.codec = this }
+        configure(c) { configs.push([c.width, c.height, c.hardwareAcceleration ?? 'auto']) }
+        encode(frame, {keyFrame}) {
+          submitted.push([frame.timestamp, keyFrame])
+          this.pending.push({type:keyFrame ? 'key' : 'delta', timestamp:frame.timestamp, byteLength:1, copyTo() {}})
+        }
+        flush() { return new Promise((resolve,reject) => { this.finish = resolve; this.reject = reject }) }
+        drain(dropLast, elapsed = 100) {
+          now += elapsed
+          if (dropLast) this.pending.pop()
+          for (const chunk of this.pending.splice(0)) this.callbacks.output(chunk)
+          this.finish()
+        }
+        close() { this.state = 'closed'; this.reject?.(new Error('Closed')) }
+      }
+      Object.defineProperty(performance,'now',{value:() => now})
+    })
+    await click(paced, 'Choose a screen')
+    const push = n => paced.evaluate(n => pushFrame(n), n)
+    for (const n of [1,2,3,4]) await push(n)
+    assert.deepEqual(await paced.evaluate(() => submitted), [[1,true],[2,false]])
+    await paced.evaluate(() => codec.drain(true)) // Realtime encoder dropped the second input.
+    await push(5)
+    await paced.evaluate(() => codec.drain(false))
+    await push(6)
+    // No more changes. The final image must still be encoded on credit.
+    assert.deepEqual(await paced.evaluate(() => submitted.map(([t]) => t)), [1,2,4,5])
+    assert.deepEqual(await paced.evaluate(() => Array.from({length:4}, () => eventLink('poll','')[0])), [1,2,2,2])
+    assert(await paced.evaluate(() => eventLink('media', Uint8Array.of(5,2))))
+    assert.deepEqual(await paced.evaluate(() => submitted.at(-1)), [6,false])
+    await paced.evaluate(() => { codec.close(); codec.callbacks.error() })
+    await push(7)
+    assert.deepEqual(await paced.evaluate(() => [configs,submitted.at(-1)]),
+      [[[1920,1080,'prefer-hardware'],[1920,1080,'auto']], [7,true]])
+    // Clear the remaining receipts, then model two saturated software
+    // batches followed by sustained recovery with credit on every output.
+    assert.deepEqual(await paced.evaluate(async () => {
+      const ack = () => {
+        if (!eventLink('media', Uint8Array.of(5,2))) throw Error('Lost credit')
+      }
+      ack()
+      ack()
+      for (let i = 0; i < 242; i++) {
+        if (i) { pushFrame(7 + i * 2); await Promise.resolve() }
+        pushFrame(8 + i * 2)
+        await Promise.resolve()
+        codec.drain(false, i < 2 ? 200 : 5)
+        await Promise.resolve()
+        for (let j = 0; j < 2; j++) {
+          if (eventLink('poll','')[0] !== 2) throw Error('Lost video')
+          ack()
+        }
+        await Promise.resolve()
+      }
+      pushFrame(491)
+      await Promise.resolve()
+      return [configs.slice(2), submitted.filter(([, key]) => key).map(([t]) => t)]
+    }), [[], [1,7,127,247,367,487]])
+    await paced.evaluate(() => window.dispatchEvent(new Event('bluefin-lock')))
+    assert.deepEqual(await paced.evaluate(() => [surface.active, codec.state, stopped, eventLink('poll','')]),
+      [false,'closed',1,null])
+    await paced.close()
 
     // A successful handshake with only audio must not leave the viewer
     // connected indefinitely. Negotiate a real video track but send no frames.
