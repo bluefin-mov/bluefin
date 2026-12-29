@@ -637,6 +637,28 @@ async fn media_stream_auth_rechecks_every_record_on_a_file_backed_pool() {
             );
         }
     }
+    // A cached plan must still evaluate all values on every record. Exercise
+    // both readers with changed bindings before the durable revocation below.
+    let other = DeviceIdentity::from_seed([45; 32]).unwrap().public_key();
+    let wrong_session = hex(&[46; 32]);
+    for _ in 0..3 {
+        assert!(
+            f.service
+                .authorize_stream_part(&other, &session, &auth)
+                .await
+                .is_err()
+        );
+        assert!(
+            f.service
+                .authorize_stream_part(&key, &wrong_session, &auth)
+                .await
+                .is_err()
+        );
+        f.service
+            .authorize_stream_part(&key, &session, &auth)
+            .await
+            .unwrap();
+    }
     policy(&f, auth.library_user, PermissionKind::IsDisabled, true).await;
     for _ in 0..3 {
         assert!(
