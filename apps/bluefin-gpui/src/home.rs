@@ -280,13 +280,16 @@ impl Bluefin {
         let mut personal = Vec::new();
         let mut public = Vec::new();
         let featured = self.feature(tiles);
-        for &t in tiles {
-            if continuing(t) {
-                if !featured.is_some_and(|f| std::ptr::eq(f, t)) {
-                    resume.push(t);
-                }
-                continue;
+        // arrange_home puts every continuation before the mixed lanes.
+        // Only inspect that prefix for resume state. Rechecking every
+        // library title here would repeat the history and server lookups.
+        let mut titles = tiles.iter().copied().peekable();
+        while let Some(t) = titles.next_if(|t| continuing(t)) {
+            if !featured.is_some_and(|f| std::ptr::eq(f, t)) {
+                resume.push(t);
             }
+        }
+        for t in titles {
             if self.library_member(t) {
                 personal.push(t);
             } else {
@@ -326,8 +329,11 @@ impl Bluefin {
             };
             (section, kind)
         });
-        // A large library can have thousands of items but only a few
-        // distinct shelf names. Allocate a title only when a group is born.
+        // Index collection names without changing first-seen shelf order.
+        let mut names = std::collections::HashMap::new();
+        if let Some((name, _)) = groups.first() {
+            names.insert(name.clone(), 0);
+        }
         let mut mine: Vec<(Shelf, usize)> = Vec::new();
         for (owned, list) in [(true, personal), (false, public)] {
             for t in list {
@@ -358,16 +364,14 @@ impl Bluefin {
                         continue;
                     }
                     generated = format!("My {}", t.shelf.title());
-                    let index = groups
-                        .iter()
-                        .position(|(s, _)| s == &generated)
-                        .unwrap_or(groups.len());
+                    let index = names.get(&generated).copied().unwrap_or(groups.len());
                     mine.push((t.shelf, index));
                     &generated
                 };
-                if let Some((_, row)) = groups.iter_mut().find(|(name, _)| name == title) {
-                    row.push(t);
+                if let Some(&index) = names.get(title) {
+                    groups[index].1.push(t);
                 } else {
+                    names.insert(title.to_owned(), groups.len());
                     groups.push((title.to_owned(), vec![t]));
                 }
             }

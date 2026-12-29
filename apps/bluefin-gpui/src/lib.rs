@@ -1244,6 +1244,14 @@ impl Bluefin {
                 }
                 _ => return,
             }
+            if matches!(key, "up" | "down")
+                && !self.data_pending
+                && self.rails.reveal_title(&self.scroll, self.selected)
+            {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             self.scroll.scroll_to_item(self.selected / columns + 1);
         }
         cx.stop_propagation();
@@ -1955,24 +1963,32 @@ impl Bluefin {
                 .iter()
                 .all(|t| surface::bundled_film(t).is_some())
             && groups[1].1.iter().all(|t| t.shelf == Shelf::Music);
-        // The section list always has one child per Home group. Measure the
-        // placeholders too so a jump in either direction uses current bounds,
-        // even when the rail itself has not been painted for many frames.
         let single_column = home && !columns && !cfg!(target_os = "tvos");
         let sections = self.rails.home_sections.clone();
-        if single_column {
-            page = page.on_children_prepainted(move |bounds, _, _| {
+        let window = surface::RowWindow::new(
+            viewport.filter(|_| single_column),
+            &sections.borrow(),
+            groups.len(),
+            px(40.),
+        );
+        if single_column && window.range.len() == groups.len() {
+            let scroll = self.scroll.clone();
+            page = page.on_children_prepainted(move |mut bounds, _, _| {
+                // Nested section bounds already include the page translation.
+                for row in &mut bounds {
+                    row.origin.y -= scroll.offset().y;
+                }
                 *sections.borrow_mut() = bounds;
             });
         }
-        let measured = self.rails.home_sections.borrow();
-        let recycle = single_column && measured.len() == groups.len();
+        page = page.children(window.before);
         let mut leading = None;
-        for (index, (title, rows)) in groups.into_iter().enumerate() {
-            if recycle && viewport.is_some_and(|v| v.outside_home(measured[index], true)) {
-                page = page.child(div().flex_none().h(measured[index].size.height));
-                continue;
-            }
+        for (index, (title, rows)) in groups
+            .into_iter()
+            .enumerate()
+            .skip(window.range.start)
+            .take(window.range.len())
+        {
             let mode = if editable {
                 self.shelves.mode(self.shelf, &title)
             } else {
@@ -2411,7 +2427,7 @@ impl Bluefin {
                 page = page.child(section);
             }
         }
-        page
+        page.children(window.after)
     }
     fn has_library_page(&self) -> bool {
         self.library.has_more() || self.on_device.has_more() || self.attached.has_more()
@@ -3440,8 +3456,22 @@ impl Bluefin {
                 .children(more_library)
                 .children(more_editions);
         }
-        let mut previous = None;
-        for (index, item) in filtered.iter().enumerate() {
+        // Keep the header and pagination controls as ordinary scroll children.
+        // Measure complete blocks on a new layout, then lay out only the
+        // viewport and its artwork buffer, even after a long jump.
+        let window = self.rails.title_window(&self.scroll, viewport, filtered.len());
+        list = list.children(window.before);
+        let section = |item: &Tile| {
+            if item.category == "People" {
+                "People"
+            } else if item.shelf == Shelf::Live {
+                "Channels"
+            } else {
+                item.shelf.title()
+            }
+        };
+        for index in window.range {
+            let item = filtered[index];
             let selected = !cfg!(target_os = "tvos")
                 && index == self.selected
                 && !self.in_menu
@@ -3455,38 +3485,19 @@ impl Bluefin {
                 .flex_col()
                 .flex_none()
                 .gap_2();
-            let section = if item.category == "People" {
-                "People"
-            } else if item.shelf == Shelf::Live {
-                "Channels"
-            } else {
-                item.shelf.title()
-            };
-            let new_section = previous != Some(section);
-            previous = Some(section);
-            // Keep one child per result for keyboard scroll_to_item. The
-            // header occupies index zero and section headings live in blocks.
-            if !selected
-                && let Some(viewport) = viewport
-                && let Some(bounds) = self.scroll.bounds_for_item(index + 1)
-                && viewport.distant(bounds, false)
-            {
-                list = list.child(div().flex_none().h(bounds.size.height));
-                continue;
-            }
-            if new_section
-                && (self.shelf == Shelf::Home || self.shelf == Shelf::Search)
+            if (self.shelf == Shelf::Home || self.shelf == Shelf::Search)
                 && self.sort == Sort::Featured
+                && (index == 0 || section(filtered[index - 1]) != section(item))
             {
                 block = block.child(
                     div()
                         .pt_3()
                         .text_xl()
                         .font_weight(FontWeight::BOLD)
-                        .child(section),
+                        .child(section(item)),
                 );
             }
-            let tile = surface::Target::from(*item);
+            let tile = surface::Target::from(item);
             let action_tile = tile.clone();
             let mut row = div()
                 .id(("title", index))
@@ -3642,7 +3653,7 @@ impl Bluefin {
                 }));
             list = list.child(block.child(row));
         }
-        list.children(more_library).children(more_editions).child(
+        list.children(window.after).children(more_library).children(more_editions).child(
             div()
                 .py_3()
                 .text_xs()

@@ -796,7 +796,7 @@ fn long_jumps_preserve_extents_and_first_tap_matches_the_new_view() {
             }
         }
         let (x, y, expected) = if all {
-            let row = p.read(|r| r.scroll.bounds_for_item(150).unwrap());
+            let row = p.read(|r| r.rails.title_bounds(&r.scroll, 149).unwrap());
             (100., f32::from(row.center().y - total), "sample-149")
         } else {
             let row = p.read(|r| r.rails.handle("Collection 14").bounds());
@@ -814,6 +814,111 @@ fn long_jumps_preserve_extents_and_first_tap_matches_the_new_view() {
             Some(expected)
         );
     }
+}
+
+#[test]
+fn virtual_titles_preserve_wrapping_sections_artwork_and_first_tap() {
+    let mut p = library_phone(200, true);
+    let id = uuid::Uuid::from_u128(123);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            for (i, tile) in ui.library.rows.iter_mut().enumerate() {
+                if i % 3 == 0 {
+                    tile.title = "A long title that needs another line in portrait".into();
+                    tile.subtitle = "A long subtitle that needs a second line too".into();
+                } else {
+                    tile.subtitle.clear();
+                }
+                if (100..140).contains(&i) {
+                    tile.shelf = Shelf::Series;
+                }
+            }
+            ui.library.rows[108].id = id.to_string();
+            ui.changed(cx);
+        })
+        .unwrap();
+    p.draw();
+    let scroll = p.read(|ui| ui.scroll.clone());
+    let rows: Vec<_> = p.read(|ui| {
+        (0..200)
+            .map(|i| ui.rails.title_bounds(&scroll, i).unwrap())
+            .collect()
+    });
+    let extent = scroll.max_offset();
+    assert!(rows[99].size.height > rows[98].size.height);
+    assert!(rows[100].size.height > rows[101].size.height);
+    for i in [195, 5, 100, 139, 108] {
+        scroll.set_offset(point(px(0.), px(390.) - rows[i].center().y));
+        p.draw();
+        assert_eq!(scroll.max_offset(), extent);
+        assert!(
+            scroll.children_count() < 24,
+            "hidden rows should share spacers"
+        );
+        for row in &rows {
+            let y = row.center().y + scroll.offset().y;
+            if (px(0.)..px(844.)).contains(&y) {
+                assert!(
+                    (0..scroll.children_count()).any(|i| scroll.bounds_for_item(i) == Some(*row)),
+                    "missing or moved row {row:?} at {y:?}"
+                );
+            }
+        }
+    }
+    let offset = scroll.offset();
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.library.seed_cover(
+                id,
+                image_for(image::RgbaImage::from_pixel(
+                    180,
+                    260,
+                    image::Rgba([32, 64, 128, 255]),
+                )),
+            );
+            cx.notify();
+        })
+        .unwrap();
+    p.draw();
+    assert_eq!(scroll.max_offset(), extent);
+    assert_eq!(scroll.offset(), offset);
+    assert!((0..scroll.children_count()).any(|i| scroll.bounds_for_item(i) == Some(rows[108])));
+    p.tap(100., 390.);
+    assert!(p.read(|ui| ui.detail.as_ref().is_some_and(|t| t.id == id.to_string())));
+}
+
+#[test]
+fn title_keys_reveal_the_logical_selection_after_a_touch_jump() {
+    let mut p = library_phone(160, true);
+    p.window
+        .update(&mut p.app, |ui, _, cx| {
+            ui.in_menu = false;
+            ui.selected = 120;
+            cx.notify();
+        })
+        .unwrap();
+    p.draw();
+    let scroll = p.read(|ui| ui.scroll.clone());
+    let rows: Vec<_> = p.read(|ui| {
+        (0..160)
+            .map(|i| ui.rails.title_bounds(&scroll, i).unwrap())
+            .collect()
+    });
+    let passes = p.read(|ui| ui.data_passes);
+    for (offset, key, index) in [(px(0.), "down", 121), (-scroll.max_offset().y, "up", 120)] {
+        scroll.set_offset(point(px(0.), offset));
+        p.draw();
+        dispatch(&mut p, key);
+        assert_eq!(p.read(|ui| ui.selected), index);
+        assert_eq!(p.read(|ui| ui.data_passes), passes);
+        assert!(scroll.children_count() < 24);
+        let row = rows[index];
+        assert!((0..scroll.children_count()).any(|i| scroll.bounds_for_item(i) == Some(row)));
+        assert!(row.top() + scroll.offset().y >= scroll.bounds().top());
+        assert!(row.bottom() + scroll.offset().y <= scroll.bounds().bottom());
+    }
+    dispatch(&mut p, "i");
+    assert!(p.read(|ui| ui.detail.as_ref().is_some_and(|t| t.id == "sample-120")));
 }
 
 #[test]

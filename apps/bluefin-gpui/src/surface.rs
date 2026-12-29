@@ -20,6 +20,8 @@ pub(super) struct Rails {
     handles: RefCell<HashMap<String, Rail>>,
     measured: Cell<Option<(f32, f32, Pixels)>>,
     pub home_sections: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    titles: RefCell<Vec<Bounds<Pixels>>>,
+    title_count: Cell<usize>,
 }
 impl Rails {
     pub fn clear(&mut self) {
@@ -29,6 +31,8 @@ impl Rails {
     pub fn invalidate(&self) {
         self.measured.set(None);
         self.home_sections.borrow_mut().clear();
+        self.titles.borrow_mut().clear();
+        self.title_count.set(0);
     }
 
     // The first layout measures real rows, including wrapped titles. During
@@ -46,6 +50,55 @@ impl Rails {
             previous,
         })
     }
+
+    pub fn title_window(
+        &self,
+        page: &ScrollHandle,
+        viewport: Option<Viewport>,
+        count: usize,
+    ) -> RowWindow {
+        let mut rows = self.titles.borrow_mut();
+        // A new layout has one direct child per complete block, preceded by
+        // its header. Read that geometry once, before collapsing hidden runs.
+        if self.title_count.replace(count) != count || viewport.is_none() {
+            rows.clear();
+        } else if rows.is_empty() {
+            rows.extend((1..=count).filter_map(|i| page.bounds_for_item(i)));
+        }
+        RowWindow::new(viewport, &rows, count, px(240.))
+    }
+
+    pub fn title_bounds(&self, page: &ScrollHandle, index: usize) -> Option<Bounds<Pixels>> {
+        if index >= self.title_count.get() {
+            return None;
+        }
+        let rows = self.titles.borrow();
+        if rows.is_empty() {
+            // The first keyboard event can precede the first scroll frame.
+            page.bounds_for_item(index + 1)
+        } else {
+            rows.get(index).copied()
+        }
+    }
+
+    // A keyboard move can follow a touch jump, leaving the selection far
+    // outside the rendered slice. Reveal the logical row before choosing the
+    // next slice, using the same minimum displacement as scroll_to_item.
+    pub fn reveal_title(&self, page: &ScrollHandle, index: usize) -> bool {
+        let Some(row) = self.title_bounds(page, index) else {
+            return false;
+        };
+        let view = page.bounds();
+        let mut offset = page.offset();
+        if row.size.height > view.size.height || row.top() + offset.y < view.top() {
+            offset.y = view.top() - row.top();
+        } else if row.bottom() + offset.y > view.bottom() {
+            offset.y = view.bottom() - row.bottom();
+        }
+        page.set_offset(offset);
+        true
+    }
+
     pub fn handle(&self, name: &str) -> ScrollHandle {
         self.layout(name).scroll
     }
@@ -63,6 +116,46 @@ pub(super) struct Viewport {
     bounds: Bounds<Pixels>,
     offset: Pixels,
     previous: Pixels,
+}
+
+// One spacer per hidden run. Use the two measured edges so all internal
+// gaps, wrapped captions and section headings retain their exact extents.
+// Coordinates are unscrolled, including for nested Home sections.
+pub(super) struct RowWindow {
+    pub range: Range<usize>,
+    pub before: Option<gpui::Div>,
+    pub after: Option<gpui::Div>,
+}
+
+impl RowWindow {
+    pub fn new(
+        viewport: Option<Viewport>,
+        rows: &[Bounds<Pixels>],
+        count: usize,
+        margin: Pixels,
+    ) -> Self {
+        let Some(page) = viewport.filter(|_| rows.len() == count) else {
+            return Self {
+                range: 0..count,
+                before: None,
+                after: None,
+            };
+        };
+        let start = rows.partition_point(|r| r.bottom() + page.offset < page.bounds.top() - margin);
+        let end = rows.partition_point(|r| r.top() + page.offset <= page.bounds.bottom() + margin);
+        let space = |run: &[Bounds<Pixels>]| {
+            Some(
+                div()
+                    .flex_none()
+                    .h(run.last()?.bottom() - run.first()?.top()),
+            )
+        };
+        Self {
+            range: start..end,
+            before: space(&rows[..start]),
+            after: space(&rows[end..]),
+        }
+    }
 }
 
 pub(super) fn vertical_space(count: usize, height: f32) -> gpui::Div {
