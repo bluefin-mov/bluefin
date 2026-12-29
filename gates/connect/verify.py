@@ -18,7 +18,7 @@ TRUST = GRANT.with_name('trust.rs')
 INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'native/manifest.rs',
           GRANT.parent / 'native/updates.rs', GRANT.parent / 'native/review.rs',
           GRANT.parent / 'native/tls.rs', GRANT.parent / 'transport.rs', GRANT.parent / 'watch.rs',
-          GRANT.parent / 'membership.rs', GRANT.parent / 'device_link_journal.rs',
+          GRANT.parent / 'personal_screen.rs', GRANT.parent / 'membership.rs', GRANT.parent / 'membership_consent.rs', GRANT.parent / 'device_link_journal.rs',
           GRANT.parent / 'account/authority.rs', GRANT.parent / 'account/authority/operation.rs',
           GRANT.parent / 'account/authority/ledger.rs', GRANT.parent / 'account/mesh_connection.rs',
           GRANT.parent / 'library_link.rs', GRANT.parent / 'library_link_runtime.rs',
@@ -55,9 +55,14 @@ def run(out, archive=None):
         shutil.copyfile(HERE / 'authority.in', k / 'lib.rs')
         cmd = [tools['kani-driver'], 'lib.rs', '--solver', 'cadical']
         kani = forge.prove(k, tools['forge'], cmd, [GRANT.name, TRUST.name, 'lib.rs'],
-                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5, pinned_library=3, receiver_scope=3)),
+                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5, pinned_library=3, receiver_activation=3, receiver_rotation=3, receiver_scope=3)),
                            binding, name='bluefin-connect')
         for before, after, reason in [
+            ('mesh && !compatibility', 'mesh', 'signed listener by default'),
+            ('!provisioned && !adopted', '!provisioned', 'no compatibility after adoption'),
+            ('!provisioned && !adopted', '!adopted', 'no standalone after adoption'),
+            ('sequence >= prior', 'true', 'no extended lease or stale head'),
+            ('next.1 <= old.1', 'true', 'no extended lease or stale head'),
             ('start_ms <= now_ms', 'true', 'bounded session interval'),
             ('end_ms - start_ms <= SESSION_MS', 'true', 'bounded session interval'),
             ('generation == expected', 'true', 'current issuer and unambiguous session'),

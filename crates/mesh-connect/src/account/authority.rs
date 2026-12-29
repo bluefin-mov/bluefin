@@ -184,6 +184,9 @@ impl Account {
             .filter(|d| !d.revoked)
             .map(|d| d.installation.pq.as_slice())
     }
+    pub(crate) fn active_installation_id(&self, device: &Id) -> Option<Id> {
+        self.devices.get(device).filter(|m| !m.revoked).map(|m| m.installation.id())
+    }
     pub fn active_role(&self, device: &Id) -> Option<Role> {
         self.devices
             .get(device)
@@ -362,6 +365,27 @@ impl Account {
         }
         self.head = head;
     }
+    /// For a pinned outgoing channel the peer certificate is obtained from
+    /// the TLS stream, while incoming channels carry an authenticated device.
+    /// Both also need current membership and both proofs of key possession.
+    #[cfg(feature = "mesh-protocols")]
+    pub(crate) fn authenticate_personal(
+        &self,
+        proof: &SessionProof,
+        binding: Id,
+        endpoint: Id,
+        certificate_key: &[u8],
+    ) -> Result<()> {
+        let member = self.devices.get(&proof.device).ok_or(Error::Authentication)?;
+        require(!member.revoked
+            && matches!(member.role, Role::Administrator | Role::Personal)
+            && member.installation.ed == endpoint
+            && member.installation.pq == certificate_key)?;
+        let message = session_message(self.id(), self.head, proof.device, binding);
+        member.installation.verify(&message, &proof.installation_proof)?;
+        member.device.verify(&message, &proof.device_proof)
+    }
+
     /// The server checks the authenticated installation as well as the device
     /// signature. A TLS exporter is unique to this connection and service.
     pub fn authenticate<'a>(

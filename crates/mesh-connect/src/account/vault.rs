@@ -22,6 +22,8 @@ pub enum Record {
     ServerIdentity,
     Membership(u64),
     MemberSecret,
+    MembershipAnchor,
+    MembershipDelivery(u64),
 }
 
 impl Record {
@@ -34,6 +36,8 @@ impl Record {
             Self::ServerIdentity => (5, 0),
             Self::Membership(n) => (6, n),
             Self::MemberSecret => (7, 0),
+            Self::MembershipAnchor => (8, 0),
+            Self::MembershipDelivery(n) => (9, n),
         };
         let mut bytes = [kind; 9];
         bytes[1..].copy_from_slice(&revision.to_be_bytes());

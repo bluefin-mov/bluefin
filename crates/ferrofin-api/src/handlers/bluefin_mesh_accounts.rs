@@ -324,7 +324,7 @@ impl Service {
         }
         let configuration =
             configuration::Configuration::legacy(published_url, web_launch_url, native_config)?;
-        Self::activate(db, address, configuration).await
+        Self::activate(db, address, configuration, None).await
     }
 
     /// Activates built-in key Connect without requiring platform credentials.
@@ -353,13 +353,32 @@ impl Service {
             web_launch_url,
             native_config,
         )?;
-        Self::activate(db, address, configuration).await
+        Self::activate(db, address, configuration, None).await
+    }
+
+    /// Activate a signed receiver without platform login or an issuance profile.
+    ///
+    /// # Errors
+    ///
+    /// Any missing or invalid custody, history or issuer state aborts activation.
+    pub async fn new_signed_receiver(
+        db: Database,
+        address: ServerAddress,
+        directory: std::path::PathBuf,
+    ) -> Result<Arc<Self>, ApiError> {
+        address.validate().map_err(|_| failed())?;
+        if address.service != SERVICE {
+            return Err(failed());
+        }
+        let configuration = configuration::Configuration::builtin(None, &address, None, None)?;
+        Self::activate(db, address, configuration, Some(directory)).await
     }
 
     async fn activate(
         db: Database,
         address: ServerAddress,
         configuration: configuration::Configuration,
+        directory: Option<std::path::PathBuf>,
     ) -> Result<Arc<Self>, ApiError> {
         let configuration::Configuration {
             webauthn,
@@ -393,7 +412,12 @@ impl Service {
         let authority: Vec<u8> = row.get("AuthorityId");
         let authority = authority.try_into().map_err(|_| failed())?;
         let generation = u64::try_from(row.get::<i64, _>("Generation")).map_err(storage)?;
-        let receiver = membership::Receiver::configured(address.identity(), authority, generation).await?;
+        let receiver = match directory {
+            Some(dir) => Some(membership::Receiver::from_directory(
+                dir, address.identity(), authority, generation,
+            ).await?),
+            None => None,
+        };
         tx.commit().await.map_err(storage)?;
         Ok(Arc::new(Self {
             receiver,

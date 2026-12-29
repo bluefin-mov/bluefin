@@ -180,6 +180,7 @@ impl Process {
             "secret_seed_file": root.join("identity/key"),
             "bind_address": address,
             "relay_urls": relays,
+            "compatibility_only": receiver.is_none(),
             "allow_experimental_pqc": true
         });
         if native {
@@ -217,7 +218,9 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
         if let Some(policy) = receiver {
-            command.env("BLUEFIN_CONNECT_RECEIVER_DIR", policy);
+            if policy != root.join("identity/membership") {
+                command.env("BLUEFIN_CONNECT_RECEIVER_DIR", policy);
+            }
         } else {
             let directory = root.join("local-owner");
             std::fs::create_dir_all(&directory).unwrap();

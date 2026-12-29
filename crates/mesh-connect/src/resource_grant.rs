@@ -253,3 +253,35 @@ pub fn authorize(
 #[cfg(test)]
 #[path = "resource_grant_tests.rs"]
 mod tests;
+
+/// Pre-listener selection. Choosing Signed still requires successful account
+/// replay. Nothing may turn a missing or invalid policy into an issuer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiverMode {
+    Standalone,
+    Compatibility,
+    Signed,
+}
+
+impl ReceiverMode {
+    pub fn select(mesh: bool, compatibility: bool, provisioned: bool, adopted: bool) -> Option<Self> {
+        if mesh && !compatibility {
+            Some(Self::Signed)
+        } else if !provisioned && !adopted {
+            match (mesh, compatibility) {
+                (true, true) => Some(Self::Compatibility),
+                (false, false) => Some(Self::Standalone),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Live policy delivery cannot restore an earlier head or extend access.
+/// The caller separately checks every signature and the exact old prefix.
+pub fn narrows_lease(old: (i64, i64), next: (i64, i64), prior: u64, sequence: u64) -> bool {
+    prior > 0 && sequence >= prior && old.0 > 0 && next.0 >= old.0
+        && next.0 < next.1 && next.1 <= old.1
+}

@@ -1826,7 +1826,7 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
         .approve_browser(request, PublicKey::of(&device).unwrap().id())
         .unwrap();
     let tip = ledger.commit(&approval).unwrap();
-    let mut strict = Service::new(f.db.clone(), "https://accounts.example", address.clone())
+    let strict = Service::new(f.db.clone(), "https://accounts.example", address.clone())
         .await
         .unwrap();
     let at = now();
@@ -1855,16 +1855,9 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
             .write_all(data)
             .unwrap();
     }
-    let receiver = membership::Receiver::from_directory(
-        root.to_path_buf(),
-        target.clone(),
-        strict.authority,
-        strict.generation,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    Arc::get_mut(&mut strict).unwrap().receiver = Some(receiver);
+    let strict = Service::new_signed_receiver(f.db.clone(), address.clone(), root.to_path_buf())
+        .await
+        .unwrap();
     let library = Arc::new(AccessLibraryFixture {
         user: viewer.user.into(),
     });
@@ -1904,4 +1897,111 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
     client.close().await;
     stop.send(true).unwrap();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn mesh_device_access_reviewed_alias_reopens_as_a_private_viewer() {
+    let mut f = Fixture::file_backed().await;
+    let library = media_account(&f, "reviewed_library").await;
+    let music = Uuid::new_v4();
+    seed_collection(&f.db, music, "music").await;
+    let device = DeviceIdentity::generate().unwrap();
+    let peer = device.public_key();
+    let session = hex(&[51; 32]);
+    let scope = Uuid::new_v4();
+    let mut tx = f.db.writer().begin().await.unwrap();
+    f.service
+        .insert_session(&mut tx, &session, library, &peer, "Fixture", now())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO BluefinDeviceAccess(Id,RegisterRequestId,RegisterRequestHash,AuthorityId,AuthorityGeneration,
+        DevicePublicKey,DeviceLabel,ShortCode,Created,Expires,State,UserId,ApprovalRequestId,ApprovedExpires,
+        SessionId,ResolveRequestId,ResolveRequestHash)
+        SELECT randomblob(32),randomblob(32),zeroblob(32),IssuedBy,IssuedGeneration,DevicePublicKey,
+        DeviceLabel,'ABCD1234',Created,Expires,'consumed',UserId,randomblob(32),Expires,Id,randomblob(32),zeroblob(32)
+        FROM BluefinMeshSessions WHERE Id=?").bind(&session).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO BluefinSessionViewers(SessionId,ViewerId,CanRequest,VerifiedKey)
+        VALUES(?,?,1,zeroblob(32))",
+    )
+    .bind(&session)
+    .bind(guid_to_db(library))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO BluefinRetainedGrants(SessionId,Registration,ScopeId,Folders,CanRequest,CanStore)
+        SELECT SessionId,Id,?,?,1,0 FROM BluefinDeviceAccess WHERE SessionId=?")
+        .bind(guid_to_db(scope)).bind(format!("{},{}",guid_to_db(MOVIES),guid_to_db(music)))
+        .bind(&session).execute(&mut *tx).await.unwrap();
+    sqlx::query(
+        "INSERT INTO BluefinPasskeyViewers(LibraryId,Verifier,ViewerId) VALUES(?1,zeroblob(32),?1)",
+    )
+    .bind(guid_to_db(library))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO BluefinPasskeyLibraries(SessionId,Listener,Verifier,Sealed) VALUES(?,randomblob(32),zeroblob(32),?)")
+        .bind(&session).bind("fixture".repeat(16)).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let viewer = f
+        .service
+        .session_viewer(&f.state, &session, library)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(viewer.user, library);
+    assert!(viewer.requests && !viewer.storage);
+    let user = f
+        .state
+        .users
+        .get_user_by_id(viewer.user)
+        .await
+        .unwrap()
+        .unwrap();
+    let policy = f
+        .state
+        .users
+        .get_user_dto(&user, None)
+        .await
+        .unwrap()
+        .policy
+        .unwrap();
+    assert_eq!(policy.enabled_folders, vec![MOVIES, music]);
+    assert!(
+        !policy.enable_all_folders && !policy.is_administrator && !policy.enable_live_tv_access
+    );
+    mesh_test_bearer(&f, &session).await;
+    reopened(&mut f).await;
+    let auth = f
+        .service
+        .authorization(&f.state, &peer, &session, "fixture")
+        .await
+        .unwrap();
+    assert_eq!(auth.viewer.unwrap().user, viewer.user);
+    f.service
+        .prove_viewer(&session, &peer, &[0; 32])
+        .await
+        .unwrap();
+    f.service
+        .authorize_stream_part(&peer, &session, &auth)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM BaseItems WHERE Id=?")
+        .bind(guid_to_db(music))
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    seed_collection(&f.db, music, "music").await;
+    assert!(
+        f.service
+            .authorize_stream_part(&peer, &session, &auth)
+            .await
+            .is_err()
+    );
+    assert!(
+        f.service
+            .authorization(&f.state, &peer, &session, "fixture")
+            .await
+            .is_err()
+    );
 }

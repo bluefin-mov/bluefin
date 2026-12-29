@@ -116,7 +116,7 @@ async function startFixture() {
   writeFileSync(join(root, 'config/network.json'), JSON.stringify({ AutoDiscovery: false, EnableRemoteAccess: true }))
   writeFileSync(join(root, 'mesh.json'), JSON.stringify({
     secret_seed_file: join(root, 'identity/key'), bind_address: '127.0.0.1:' + udp.address().port,
-    relay_urls: [relay], allow_experimental_pqc: true
+    relay_urls: [relay], compatibility_only: true, allow_experimental_pqc: true
   }))
   tcp.close()
   udp.close()

@@ -20,13 +20,20 @@ whether an excluded case passed.
   used disposable identities, the application's two configured relays and
   an ephemeral listener in `relay-session-30b`. These are additional observations
   outside the revision-bound default suite. Repeat them for the candidate.
-- **Block** means release qualification still needs that environment and evidence.
-  Recheck the room timings on an isolated CPU. All four game cases passed
+- **Block** means a release still needs that environment and evidence.
+- **Measure** requires separate signed evidence for the exact commit from
+  [the dedicated Forge workflow](../../gates/connect/latency.json). Missing,
+  failed, incomplete or wrong-revision measurements block qualification.
+  All four game cases passed
   an earlier run. Two heavily loaded replays missed acknowledgements with
   17 ms input spacing. The test still requires all 64 acknowledgements.
   `room-replay-30c` passed all schedules with affinity to three shared CPUs.
   The 17 ms case measured p50 3.864 ms and p95 12.476 ms for acknowledgement
-  on loopback. This does not resolve the loaded failures or measure display.
+  on loopback. A separate unpinned run on the original source passed all
+  256 acknowledgements, with p50 9.415 ms and p95 31.843 ms at 17 ms input
+  spacing. Historical results cannot clear a candidate. This measures
+  loopback acknowledgement, excludes display and does not guarantee delivery
+  under arbitrary host contention.
 - **Exclude** applies to offline graphics exports, UI rendering, media decoding
   and external publisher availability. None is an authorization assertion.
   Live publisher lookups are excluded from the private Connect workflow to
@@ -38,7 +45,7 @@ whether an excluded case passed.
 | `native::device_link::peer_relay_tests::saved_peer_invitation_connects_after_late_relay_registration` | Replay | late relay registration proof requires an explicitly approved relay and its own source-bound Forge run |
 | `native::relay_probe_tests::live_relay_only_pinned_pq_handshake` | Replay | live relay proof requires explicit public inputs and its own source-bound Forge run |
 | `native::rooms::linked_tests::linked_screen_protected_paced_video_and_reverse_input` | Replay | requires a synthetic 600-frame VP8 IVF stream in BLUEFIN_IVF |
-| `native::rooms::tests::game_room_loopback_latency` | Block | manual wall-clock benchmark, run alone with --nocapture |
+| `native::rooms::tests::game_room_loopback_latency` | Measure | manual wall-clock benchmark, run alone with --nocapture |
 | `response_part_runtime` | Replay | measures JSON processing only, no network or encryption |
 | `cabinets::scene_tests::export_architecture` | Exclude | offline Cycles visibility export |
 | `cabinets::scene_tests::export_table_optics` | Exclude | offline Cycles asset export |

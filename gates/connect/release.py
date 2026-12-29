@@ -65,7 +65,7 @@ def verify(forge, receipt, commit, key, workflow, github, name):
     return digest
 
 
-def inventory(receipt, digest):
+def signed_logs(receipt, digest):
     # Only interpret the exact statement already verified by the pinned Forge
     # binary. Reassemble byte chunks by stream before splitting test lines.
     payload = base64.b64decode(json.loads(receipt.read_bytes())["payload"], validate=True)
@@ -78,12 +78,37 @@ def inventory(receipt, digest):
             require(entry["attempt"] == 1, "Unexpected retry in test logs")
             if entry["stream"] == "stdout":
                 logs.setdefault(entry["step"], bytearray()).extend(entry["bytes"])
-    return summarize({k: v.decode() for k, v in logs.items()})
+    return {k: v.decode() for k, v in logs.items()}
+
+
+def inventory(receipt, digest):
+    return summarize(signed_logs(receipt, digest))
+
+
+ROOM = "native::rooms::tests::game_room_loopback_latency"
+
+
+def check_latency(logs):
+    # Cargo exits successfully for an empty filter. Require all four distinct
+    # schedules, the original test and a single successful execution.
+    import math
+    log = logs.get("room", "")
+    require(log.count(f"test {ROOM} ... ") == 1 and
+            len(re.findall(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", log, re.M)) == 1,
+            "Missing exact gaming benchmark")
+    samples = re.findall(
+        r"game loopback cadence=(\d+)ms \(0=event-driven\) arrival_base=(\d+)ms "
+        r"samples=64 p50=(\d+\.\d{3})ms p95=(\d+\.\d{3})ms$", log, re.M)
+    require(log.count("game loopback cadence=") == len(samples) == 4
+            and sorted((int(c), int(a)) for c, a, _, _ in samples)
+            == [(0, 17), (0, 137), (25, 137), (50, 137)]
+            and all(0 <= float(m) <= float(p) and math.isfinite(float(p))
+                    for _, _, m, p in samples), "Incomplete gaming benchmark evidence")
 
 
 def summarize(logs):
     path = ROOT / "docs/bluefin/connect-test-exclusions.md"
-    reviewed = re.findall(r"^\| `([^`]+)` \| (Replay|Block|Exclude) \| (.+) \|$", path.read_text(), re.M)
+    reviewed = re.findall(r"^\| `([^`]+)` \| (Replay|Block|Exclude|Measure) \| (.+) \|$", path.read_text(), re.M)
     expected = [(name, reason) for name, _, reason in reviewed]
     rows = [row for log in logs.values() for row in
             re.findall(r"^test (\S+) \.\.\. ignored, (.+)$", log, re.M)]
@@ -91,6 +116,8 @@ def summarize(logs):
                   re.findall(r"^test result: ok\. \d+ passed; 0 failed; (\d+) ignored;", log, re.M))
     require(len(rows) == ignored == len(set(expected)) and sorted(expected) == sorted(rows)
             and ignored > 0, "Unreviewed or missing Rust test exclusion")
+    require([name for name, tag, _ in reviewed if tag == "Measure"] == [ROOM],
+            "Unexpected benchmark inventory")
     counts = {step: len(re.findall(r"^Rejected fault in ", logs[step + "-proof"], re.M))
               for step in ("connect", "remote", "screen")}
     return counts, len(rows), sum(tag == "Block" for _, tag, _ in reviewed)
@@ -103,7 +130,8 @@ def require_qualification(checklist, blockers):
     require(checklist.count(section) == 1, "Missing Connect acceptance checklist")
     rows = checklist.split(section)[1].split("\n## ", 1)[0].splitlines()
     tasks = [s for s in rows if s.startswith("- ")]
-    require(tasks and all(s.startswith("- [x] ") for s in tasks) and not blockers,
+    require(tasks and all(s.startswith("- [x] ") for s in tasks) and not blockers
+            and not any(line.lstrip().startswith("- [ ]") for line in checklist.splitlines()),
             "Connect qualification remains open")
 
 
@@ -120,8 +148,9 @@ def check(commit):
     for name, prefix, definition, evidence in [
         ("bluefin-connect", "BLUEFIN_FORGE", "forge.json", "run.prov"),
         ("bluefin-apple-connect", "BLUEFIN_APPLE_FORGE", "apple.json", "apple.prov"),
+        ("bluefin-game-latency", "BLUEFIN_LATENCY_FORGE", "latency.json", "latency.prov"),
     ]:
-        key = pin(prefix + "_PUBLIC_KEY")
+        key = pin("BLUEFIN_FORGE_PUBLIC_KEY" if name == "bluefin-game-latency" else prefix + "_PUBLIC_KEY")
         workflow = pin(prefix + "_WORKFLOW_SHA256")
         receipt = folder / commit / evidence
         require(receipt.is_file() and receipt.resolve().parent == folder / commit
@@ -130,9 +159,12 @@ def check(commit):
         current = json.loads(command(forge, "--ephemeral", "ci", "check", "gates/connect/" + definition))
         require(current["definition_sha256"] == workflow, "Workflow differs from protected pin for " + name)
         digests.append(verify(forge, receipt, commit, key, workflow, github, name))
+        if name == "bluefin-game-latency":
+            check_latency(signed_logs(receipt, digests[-1]))
+            print("Verified all 256 game loopback acknowledgements", file=sys.stderr)
         if name == "bluefin-connect":
             counts, ignored, blockers = inventory(receipt, digests[-1])
-            require(counts == dict(connect=27, remote=19, screen=34), "Proof mutation totals changed")
+            require(counts == dict(connect=32, remote=19, screen=34), "Proof mutation totals changed")
             print(f"Signed mutation counts {counts}, total {sum(counts.values())}", file=sys.stderr)
             print(f"Reviewed {ignored} ignored tests, {blockers} open qualification blockers", file=sys.stderr)
     require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),

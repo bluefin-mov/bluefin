@@ -390,6 +390,12 @@ impl View {
         for peer in &snapshot.peers {
             ui.horizontal_wrapped(|ui| {
                 ui.label(desktop_device_links::label(peer));
+                if snapshot.browser_review.is_none() && ui.add_enabled(
+                    ready && snapshot.pending.is_none() && snapshot.invitation.is_none(),
+                    egui::Button::new("Review browser"),
+                ).clicked() {
+                    self.send(Command::ReviewBrowser(*peer));
+                }
                 if ui
                     .add_enabled(
                         ready
@@ -404,9 +410,25 @@ impl View {
                 }
             });
         }
+        if let Some((peer, decision)) = snapshot.browser_review {
+            ui.group(|ui| {
+                ui.label(format!("Browser approval for {}", desktop_device_links::label(&peer)));
+                if let Some(id) = decision {
+                    ui.label("Approve this linked browser only if you requested it. Libraries require separate permission. Remote and administration stay off.");
+                    if ui.add_enabled(ready, egui::Button::new("Approve this browser")).clicked() {
+                        self.send(Command::DecideBrowser(Some(id)));
+                    }
+                } else {
+                    ui.label("On that browser, choose Request browser approval.");
+                }
+                if ui.add_enabled(ready, egui::Button::new("Cancel approval")).clicked() {
+                    self.send(Command::DecideBrowser(None));
+                }
+            });
+        }
         self.audio(ui, snapshot, ready);
         self.protocols(ui, snapshot, ready);
-        ui.small("Linked devices can connect to your available libraries automatically. You can leave this screen; saved connections resume when Bluefin returns.");
+        ui.small("Linking a device does not share a library. Choose access separately for each device.");
         if self.picker.is_some() {
             ui.label("Waiting for the file picker…");
         }

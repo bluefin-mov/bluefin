@@ -2,6 +2,9 @@
 //! Temporary meetings use ephemeral identity. Linked screens use existing device
 //! pins and the installation endpoint, without opening a library session.
 use super::*;
+#[cfg(all(feature = "native-account", not(target_arch = "wasm32")))]
+#[path = "personal_screen.rs"]
+pub mod personal;
 use crate::resource_grant::{self as grant, Operation, Scope};
 use base64_022::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::select;
@@ -235,12 +238,8 @@ impl LinkedScreen {
          &viewer, &sharer, &binding].concat()
     }
 
-    async fn establish<F, Fut>(&self, prove: &F) -> Result<ProtectedScreen>
-    where
-        F: Fn(Vec<u8>) -> Fut,
-        Fut: Future<Output = Option<[u8; 32]>>,
-    {
-        let mut connection = match self.role {
+    async fn pinned_channel(&self) -> Result<PqcConnection> {
+        let connection = match self.role {
             ScreenRole::View => self.endpoint.connect_server(&self.route.address(Self::SERVICE)?).await?,
             ScreenRole::Share => {
                 let pending = match &self.incoming {
@@ -261,6 +260,15 @@ impl LinkedScreen {
                 connection
             }
         };
+        Ok(connection)
+    }
+
+    async fn establish<F, Fut>(&self, prove: &F) -> Result<ProtectedScreen>
+    where
+        F: Fn(Vec<u8>) -> Fut,
+        Fut: Future<Output = Option<[u8; 32]>>,
+    {
+        let mut connection = self.pinned_channel().await?;
         let binding = connection.binding();
         let mut authorization = LinkedAuthorization::new(self.role);
         // Distinct fixed-length role and installation context prevents a Share
@@ -308,7 +316,7 @@ impl LinkedScreen {
     }
 }
 
-// Bound to the linked passkey protocol. A temporary meeting never produces this type.
+// Only mutual personal authentication can produce this type. Temporary meetings cannot.
 pub struct ProtectedScreen(
     PqcConnection,
     ScreenRole,
@@ -324,6 +332,8 @@ struct ScreenProof {
     binding: [u8; 32],
     signer: Option<DeviceIdentity>,
     host_key: Vec<u8>,
+    #[cfg(all(feature = "native-account", not(target_arch = "wasm32")))]
+    lease: Option<personal::Lease>,
 }
 impl ScreenProof {
     fn new(link: &LinkedScreen, connection: &PqcConnection) -> Result<Self> {
@@ -334,6 +344,8 @@ impl ScreenProof {
             ScreenRole::Share => Ok(Self {
                 host: local, viewer: remote, binding,
                 signer: Some(link.endpoint.identity.clone()), host_key: vec![],
+                #[cfg(all(feature = "native-account", not(target_arch = "wasm32")))]
+                lease: None,
             }),
             ScreenRole::View => {
                 let library_link::forward::Wire::Direct(stream, _) = &connection.stream else {
@@ -342,9 +354,21 @@ impl ScreenProof {
                 let cert = stream.get_ref().1.peer_certificates()
                     .and_then(|certs| certs.first()).ok_or(Error::Authentication)?;
                 let host_key = tls::certificate_key(cert).map_err(|_| Error::Authentication)?;
-                Ok(Self { host: remote, viewer: local, binding, signer: None, host_key })
+                Ok(Self { host: remote, viewer: local, binding, signer: None, host_key,
+                    #[cfg(all(feature = "native-account", not(target_arch = "wasm32")))]
+                    lease: None,
+                })
             }
         }
+    }
+
+    fn permitted(&self, frame: &[u8]) -> bool {
+        #[cfg(all(feature = "native-account", not(target_arch = "wasm32")))]
+        if let Some(lease) = &self.lease {
+            return lease.permits(frame);
+        }
+        let _ = frame;
+        true
     }
 
     fn message(&self, grant: &[u8]) -> Vec<u8> {
@@ -563,7 +587,7 @@ impl ProtectedScreen {
         -> Option<(u8, Option<(ScreenIntent, Self)>)>
     {
         use std::sync::atomic::Ordering;
-        if self.2.load(Ordering::Acquire) || !(1..=9).contains(&platform) { return None; }
+        if !self.3.permitted(&[]) || self.2.load(Ordering::Acquire) || !(1..=9).contains(&platform) { return None; }
         let io = self.0.stream.io();
         let exchange = async {
             let mut hello = [0; 2];
@@ -592,7 +616,7 @@ impl ProtectedScreen {
         if intent == ScreenIntent::Identify && self.1 == ScreenRole::Share {
             timeout(Duration::from_secs(2), self.0.close()).await.ok()?;
         }
-        if self.2.load(Ordering::Acquire) { return None; }
+        if !self.3.permitted(&[]) || self.2.load(Ordering::Acquire) { return None; }
         Some((peer, match intent {
             ScreenIntent::Identify => None,
             ScreenIntent::Controls | ScreenIntent::Preview => Some((intent, self)),
@@ -614,7 +638,7 @@ impl ProtectedScreen {
         let active = || !revoked.load(std::sync::atomic::Ordering::Acquire);
         let grant = std::sync::Mutex::new(MediaGrant::default());
         let accept = |role, frame: &[u8]| {
-            active() && grant.lock().is_ok_and(|mut g| g.accept(role, frame))
+            self.3.permitted(frame) && active() && grant.lock().is_ok_and(|mut g| g.accept(role, frame))
         };
         let (mut rx, mut tx) = tokio::io::split(self.0.stream.io());
         let read = async {
@@ -1441,6 +1465,45 @@ mod linked_tests {
     // nonextractable in WebCrypto; these synthetic bytes exercise agreement.
     fn proof(context: Vec<u8>) -> impl Future<Output = Option<[u8; 32]>> {
         async move { Some(Sha256::new().chain_update(b"test personal key").chain_update(context).finalize().into()) }
+    }
+
+    #[cfg(all(feature = "native-account", feature = "update-host"))]
+    #[tokio::test]
+    async fn personal_screen_requires_both_members_an_exact_live_grant_and_host_choice() {
+        use crate::account::{authority::{Action, Request, Role, ledger::Ledger}, vault::VaultKey};
+        use grant::{Grant, Liveness, Subject};
+        let temp = tempfile::tempdir().unwrap();
+        let (viewer, host, owner) = fixture(false, false, false).await;
+        let host_key = &host.endpoint.identity;
+        let peer_key = &viewer.endpoint.identity;
+        let (mut authority, _) = Ledger::create(&temp.path().join("host"), VaultKey::generate().unwrap(), host_key).unwrap();
+        let member = DeviceIdentity::generate().unwrap();
+        let request = Request::prepare(authority.checkpoint().head, &member, peer_key, Role::Personal).unwrap();
+        let change = authority.approve(Action::Enroll(Box::new(request))).unwrap();
+        let current = authority.commit(&change).unwrap();
+        let other = Ledger::join(&temp.path().join("viewer"), VaultKey::generate().unwrap(), member, peer_key,
+            current, authority.public_root(), (1..=2).map(|i| authority.change(i))).unwrap();
+        let subject = |endpoint| Subject { account: current.account, endpoint };
+        let view = Grant {
+            id: [8;32], issuer: subject(host.endpoint.endpoint_id()), subject: subject(viewer.endpoint.endpoint_id()),
+            resource: host.endpoint.endpoint_id(), generation: 1, scope: Scope::RemoteView,
+            not_before_ms: now_ms().unwrap()-1, expires_ms: now_ms().unwrap()+60000,
+        };
+        let policy = || personal::Policy { current, grants: vec![(view, Liveness::Active { generation: 1 })] };
+        let (publisher, receiver) = tokio::sync::watch::channel(policy());
+        let (a,b) = tokio::join!(viewer.personal_channel(&other, receiver.clone()), host.personal_channel(&authority, receiver));
+        let (a,b) = (a.unwrap(),b.unwrap());
+        assert!(b.3.permitted(&[1,0]));
+        assert!(!a.3.permitted(&[1,1]) && !a.3.permitted(&[1,2]));
+        assert!(!b.3.permitted(&[4,0]) && !b.3.permitted(&[10,1]));
+        assert!(!MediaGrant::default().allows::<grant::RemoteView>());
+        let mut stale = policy();
+        stale.grants[0].1 = Liveness::Revoked;
+        publisher.send(stale).unwrap();
+        publisher.send(policy()).unwrap();
+        assert!(!a.3.permitted(&[1,0]) && !b.3.permitted(&[0]));
+        drop((a,b));
+        tokio::join!(host.close(), viewer.close(), owner.close());
     }
 
     async fn fixture(wrong_endpoint: bool, wrong_sender_cert: bool, wrong_viewer_cert: bool)

@@ -1,6 +1,7 @@
 //! Independently provisioned NAS policy. The operator keeps the current
 //! digest outside database backups. Mesh peers never supply pins or grants.
-//! A change to the digest retires this whole snapshot until reactivation.
+//! Live updates can withdraw individual grants. They cannot add authority,
+//! extend a lease, or move to a different signed branch.
 use super::*;
 use bluefin_mesh_connect::{
     account::authority::{
@@ -41,7 +42,7 @@ struct Registration {
     bindings: Vec<Binding>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Binding {
     session: String,
@@ -52,11 +53,18 @@ struct Binding {
 }
 
 pub(super) struct Receiver {
+    live: Arc<Lock<Option<(Instant, Arc<Snapshot>)>>>,
+}
+
+struct Snapshot {
+    server: String,
+    authority: [u8; 32],
+    generation: u64,
+    tips: HashMap<[u8; 32], Checkpoint>,
     members: HashMap<Vec<u8>, (Arc<Account>, Vec<Binding>)>,
     start: i64,
     end: i64,
     deadline: Instant,
-    last_confirmed: Arc<Lock<Option<Instant>>>,
 }
 
 fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, ApiError> {
@@ -84,23 +92,12 @@ fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, ApiError> {
 }
 
 impl Receiver {
-    pub(super) async fn configured(
-        server: String,
-        authority: [u8; 32],
-        generation: u64,
-    ) -> Result<Option<Self>, ApiError> {
-        let Some(dir) = std::env::var_os("BLUEFIN_CONNECT_RECEIVER_DIR") else {
-            return Ok(None);
-        };
-        Self::from_directory(PathBuf::from(dir), server, authority, generation).await
-    }
-
     pub(super) async fn from_directory(
         dir: PathBuf,
         server: String,
         authority: [u8; 32],
         generation: u64,
-    ) -> Result<Option<Self>, ApiError> {
+    ) -> Result<Self, ApiError> {
         if !dir.is_absolute() {
             return Err(failed());
         }
@@ -126,7 +123,7 @@ impl Receiver {
         }
         verified.current()?;
         verified.watch(pin, expected);
-        Ok(Some(verified))
+        Ok(verified)
     }
 
     fn verify(
@@ -136,95 +133,77 @@ impl Receiver {
         generation: u64,
         at: i64,
     ) -> Result<Self, ApiError> {
-        let start = policy.valid_from_ms;
-        let end = policy.valid_until_ms;
-        if policy.server != server
-            || policy.authority != authority
-            || policy.generation != generation
-            || start <= 0
-            || at < start
-            || at >= end
-            || end - start > MAX_VALIDITY_MS
-            || policy.accounts.is_empty()
-        {
-            return Err(failed());
-        }
-        let deadline = Instant::now() + Duration::from_millis((end - at) as u64);
-        let mut members = HashMap::new();
-        let mut seen = std::collections::HashSet::new();
-        for r in policy.accounts {
-            if !seen.insert(r.checkpoint.account) || r.bindings.is_empty() {
-                return Err(failed());
-            }
-            let account = Arc::new(r.history.verify(r.checkpoint).map_err(|_| failed())?);
-            for b in r.bindings {
-                if !id_valid(&b.session)
-                    || b.library.is_nil()
-                    || b.viewer.is_nil()
-                    || b.folder.is_nil()
-                    || b.library == b.viewer
-                    || !matches!(
-                        account.active_role(&b.device),
-                        Some(Role::Personal | Role::Player | Role::Browser | Role::Administrator)
-                    )
-                {
-                    return Err(failed());
-                }
-                let public = account.active_installation(&b.device).ok_or_else(failed)?;
-                let (issuer, bindings) = members
-                    .entry(public.to_vec())
-                    .or_insert_with(|| (Arc::clone(&account), Vec::new()));
-                if !Arc::ptr_eq(issuer, &account) || bindings.len() >= 256 {
-                    return Err(failed());
-                }
-                bindings.push(b);
-            }
-        }
+        let snapshot = Snapshot::verify(policy, server, authority, generation, at, None)?;
         Ok(Self {
-            members,
-            start,
-            end,
-            deadline,
-            last_confirmed: Arc::new(Lock::new(Some(Instant::now()))),
+            live: Arc::new(Lock::new(Some((Instant::now(), Arc::new(snapshot))))),
         })
     }
 
-    fn watch(&self, pin: PathBuf, expected: Vec<u8>) {
-        let weak = Arc::downgrade(&self.last_confirmed);
+    fn watch(&self, pin: PathBuf, mut expected: Vec<u8>) {
+        let weak = Arc::downgrade(&self.live);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(HEARTBEAT).await;
                 let Some(live) = weak.upgrade() else { break };
+                let Ok(old) = Self::snapshot(&live) else {
+                    break;
+                };
                 let path = pin.clone();
                 let started = Instant::now();
-                let ok = matches!(tokio::task::spawn_blocking(move||read_private(&path,32)).await,Ok(Ok(actual)) if actual==expected);
-                let Ok(mut last) = live.lock() else { break };
-                if !ok || !last.is_some_and(|t| t.elapsed() < MAX_SILENCE) {
-                    *last = None;
+                // Keep asymmetric work off the async runtime and the media
+                // path. Never renew a heartbeat until verification completes.
+                let update = tokio::task::spawn_blocking(move || {
+                    let digest = read_private(&path, 32)?;
+                    let snapshot = if digest == expected {
+                        old
+                    } else {
+                        let next = old.successor(&path, &digest)?;
+                        if read_private(&path, 32)? != digest {
+                            return Err(failed());
+                        }
+                        Arc::new(next)
+                    };
+                    Ok((digest, snapshot))
+                })
+                .await;
+                let Ok(mut guard) = live.lock() else { break };
+                let Ok(Ok((digest, snapshot))) = update else {
+                    *guard = None;
+                    break;
+                };
+                if !guard
+                    .as_ref()
+                    .is_some_and(|(last, _)| last.elapsed() < MAX_SILENCE)
+                    || !snapshot.valid()
+                {
+                    *guard = None;
                     break;
                 }
-                *last = Some(started);
+                expected = digest;
+                *guard = Some((started, snapshot));
             }
         });
     }
 
-    fn current(&self) -> Result<(), ApiError> {
-        if !(self.start..self.end).contains(&now())
-            || Instant::now() >= self.deadline
-            || !self
-                .last_confirmed
-                .lock()
-                .map_err(|_| failed())?
-                .is_some_and(|t| t.elapsed() < MAX_SILENCE)
+    fn snapshot(live: &Lock<Option<(Instant, Arc<Snapshot>)>>) -> Result<Arc<Snapshot>, ApiError> {
+        let mut guard = live.lock().map_err(|_| failed())?;
+        if let Some((last, snapshot)) = guard.as_ref()
+            && last.elapsed() < MAX_SILENCE
+            && snapshot.valid()
         {
-            return Err(failed());
+            return Ok(Arc::clone(snapshot));
         }
-        Ok(())
+        *guard = None;
+        Err(failed())
+    }
+
+    fn current(&self) -> Result<Arc<Snapshot>, ApiError> {
+        Self::snapshot(&self.live)
     }
     async fn authenticate(&self, channel: &mut PqcConnection) -> Result<(), ApiError> {
-        self.current()?;
+        let initial = self.current()?;
         let peer = channel.peer_device().ok_or_else(failed)?;
-        let (account, grants) = self.members.get(peer.public_key()).ok_or_else(failed)?;
+        let (account, grants) = initial.members.get(peer.public_key()).ok_or_else(failed)?;
         let browser =
             account.active_role(&grants.first().ok_or_else(failed)?.device) == Some(Role::Browser);
         let binding = channel.binding();
@@ -242,7 +221,9 @@ impl Receiver {
         let session = account
             .authenticate(channel, &proof)
             .map_err(|_| failed())?;
-        self.current()?;
+        if !Arc::ptr_eq(&initial, &self.current()?) {
+            return Err(failed());
+        }
         if browser {
             if session.role() != Role::Browser {
                 return Err(failed());
@@ -252,7 +233,10 @@ impl Receiver {
                 .await
                 .map_err(|_| failed())?;
         }
-        self.current()
+        if !Arc::ptr_eq(&initial, &self.current()?) {
+            return Err(failed());
+        }
+        Ok(())
     }
     fn authorize(
         &self,
@@ -261,7 +245,7 @@ impl Receiver {
         library: Uuid,
         viewer: Option<viewer::Viewer>,
     ) -> Result<(), ApiError> {
-        self.current()?;
+        let current = self.current()?;
         let v = viewer.ok_or_else(failed)?;
         use bluefin_mesh_connect::resource_grant::LibraryBinding;
         let observed = LibraryBinding {
@@ -270,7 +254,7 @@ impl Receiver {
             folder: v.folder.as_u128(),
         };
         if v.library != library
-            || !self.members.get(peer).is_some_and(|(_, bindings)| {
+            || !current.members.get(peer).is_some_and(|(_, bindings)| {
                 bindings.iter().any(|b| {
                     let pinned = LibraryBinding {
                         library: b.library.as_u128(),
@@ -287,6 +271,120 @@ impl Receiver {
     }
 }
 
+impl Snapshot {
+    fn valid(&self) -> bool {
+        (self.start..self.end).contains(&now()) && Instant::now() < self.deadline
+    }
+
+    fn successor(&self, pin: &Path, expected: &[u8]) -> Result<Self, ApiError> {
+        let raw = read_private(&pin.with_file_name("members.json"), MAX_RECORD_BYTES)?;
+        if digest(&raw).as_slice() != expected {
+            return Err(failed());
+        }
+        Self::verify(
+            serde_json::from_slice(&raw).map_err(|_| failed())?,
+            &self.server,
+            self.authority,
+            self.generation,
+            now(),
+            Some(self),
+        )
+    }
+
+    fn verify(
+        policy: Policy,
+        server: &str,
+        authority: [u8; 32],
+        generation: u64,
+        at: i64,
+        previous: Option<&Self>,
+    ) -> Result<Self, ApiError> {
+        let start = policy.valid_from_ms;
+        let end = policy.valid_until_ms;
+        if policy.server != server
+            || policy.authority != authority
+            || policy.generation != generation
+            || start <= 0
+            || at < start
+            || at >= end
+            || end - start > MAX_VALIDITY_MS
+            || policy.accounts.is_empty()
+        {
+            return Err(failed());
+        }
+        let deadline = Instant::now() + Duration::from_millis((end - at) as u64);
+        let mut members = HashMap::new();
+        let mut tips = HashMap::new();
+        let mut sessions = std::collections::HashSet::new();
+        for r in policy.accounts {
+            if tips.insert(r.checkpoint.account, r.checkpoint).is_some() || r.bindings.is_empty() {
+                return Err(failed());
+            }
+            let prior = match previous {
+                Some(snapshot) => *snapshot
+                    .tips
+                    .get(&r.checkpoint.account)
+                    .ok_or_else(failed)?,
+                None => r.checkpoint,
+            };
+            if let Some(old) = previous
+                && !bluefin_mesh_connect::resource_grant::narrows_lease(
+                    (old.start, old.end),
+                    (start, end),
+                    prior.sequence,
+                    r.checkpoint.sequence,
+                )
+            {
+                return Err(failed());
+            }
+            let account = Arc::new(
+                r.history
+                    .verify_extension(prior, r.checkpoint)
+                    .map_err(|_| failed())?,
+            );
+            for b in r.bindings {
+                if !id_valid(&b.session)
+                    || !sessions.insert(b.session.clone())
+                    || b.library.is_nil()
+                    || b.viewer.is_nil()
+                    || b.folder.is_nil()
+                    || b.library == b.viewer
+                    || !matches!(
+                        account.active_role(&b.device),
+                        Some(Role::Personal | Role::Player | Role::Browser | Role::Administrator)
+                    )
+                {
+                    return Err(failed());
+                }
+                let public = account.active_installation(&b.device).ok_or_else(failed)?;
+                if let Some(old) = previous {
+                    let (owner, grants) = old.members.get(public).ok_or_else(failed)?;
+                    if owner.id() != account.id() || !grants.contains(&b) {
+                        return Err(failed());
+                    }
+                }
+                let (issuer, bindings) = members
+                    .entry(public.to_vec())
+                    .or_insert_with(|| (Arc::clone(&account), Vec::new()));
+                if !Arc::ptr_eq(issuer, &account) || bindings.len() >= 256 {
+                    return Err(failed());
+                }
+                bindings.push(b);
+            }
+        }
+        Ok(Self {
+            server: policy.server,
+            authority,
+            generation,
+            tips,
+            members,
+            start,
+            end,
+            deadline: previous.map_or(deadline, |old| deadline.min(old.deadline)),
+        })
+    }
+}
+
 impl Service {
     /// A provisioned listener cannot also act as an enrollment authority.
     pub fn receiver_only(&self) -> bool {
@@ -299,11 +397,18 @@ impl Service {
     }
 
     /// End even idle or backpressured sessions when the snapshot retires.
-    pub(crate) async fn wait_for_retirement(&self) {
+    pub(crate) async fn wait_for_retirement(&self, peer: &[u8], session: Option<&str>) {
         let Some(receiver) = &self.receiver else {
             return std::future::pending().await;
         };
-        while receiver.current().is_ok() {
+        while let Ok(snapshot) = receiver.current() {
+            let Some((_, grants)) = snapshot.members.get(peer) else {
+                break;
+            };
+            if session.is_some_and(|id| !grants.iter().any(|grant| grant.session == id)) {
+                break;
+            }
+            drop(snapshot);
             tokio::time::sleep(HEARTBEAT).await;
         }
     }
@@ -522,5 +627,165 @@ mod tests {
         assert!(verify(policy(&ledger)).is_err());
         drop((c, s));
         tokio::join!(client.close(), server.close());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mesh_signed_withdrawal_preserves_unrelated_grants_and_rejects_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let key = || DeviceIdentity::generate().unwrap();
+        let at = now();
+        let mut accounts = Vec::new();
+        let mut checks = Vec::new();
+        let mut owners = Vec::new();
+        for (guest, count) in [2, 1, 3].into_iter().enumerate() {
+            let installation = key();
+            let (mut ledger, _) = Ledger::create(
+                &root.path().join(format!("owner-{guest}")),
+                VaultKey::generate().unwrap(),
+                &key(),
+            )
+            .unwrap();
+            let mut profile = Profile::new(*key().export_seed());
+            let request = profile
+                .request_library_membership(
+                    "ab".repeat(32),
+                    ledger.checkpoint().account,
+                    ledger.checkpoint().head,
+                    &installation,
+                )
+                .unwrap();
+            let device = request.device_id();
+            let approval = ledger
+                .approve_browser(request, PublicKey::of(&installation).unwrap().id())
+                .unwrap();
+            let tip = ledger.commit(&approval).unwrap();
+            let mut bindings = vec![];
+            for _ in 0..count {
+                let viewer = viewer::Viewer {
+                    library: Uuid::new_v4(),
+                    user: Uuid::new_v4(),
+                    folder: Uuid::new_v4(),
+                    requests: false,
+                    storage: false,
+                };
+                let id = hex(&[checks.len() as u8 + 1; 32]);
+                bindings.push(
+                    json!({"session":id,"device":device,"library":viewer.library,
+                    "viewer":viewer.user,"folder":viewer.folder}),
+                );
+                checks.push((installation.public_key(), id, viewer));
+            }
+            accounts.push(json!({"checkpoint":tip, "history":ledger.history(3).unwrap(), "bindings":bindings}));
+            owners.push((ledger, device));
+        }
+        let original = json!({"server":"nas", "authority":vec![71;32], "generation":7,
+            "valid_from_ms":at,"valid_until_ms":at+600000,"accounts":accounts});
+        let publish = |value: &Value| {
+            use std::io::Write as _;
+            let raw = serde_json::to_vec(value).unwrap();
+            for (name, bytes) in [
+                ("members.json", raw.as_slice()),
+                ("current.sha256", digest(&raw).as_slice()),
+            ] {
+                let path = root.path().join("pending");
+                let mut options = std::fs::OpenOptions::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.create_new(true).write(true).open(&path).unwrap();
+                file.write_all(bytes).unwrap();
+                file.sync_all().unwrap();
+                std::fs::rename(path, root.path().join(name)).unwrap();
+            }
+        };
+        publish(&original);
+        let receiver =
+            Receiver::from_directory(root.path().to_path_buf(), "nas".into(), [71; 32], 7)
+                .await
+                .unwrap();
+        let allowed = |peer: usize, grant: usize| {
+            let (_, session, viewer) = &checks[grant];
+            receiver
+                .authorize(&checks[peer].0, session, viewer.library, Some(*viewer))
+                .is_ok()
+        };
+        for i in 0..6 {
+            for j in 0..6 {
+                assert_eq!(allowed(i, j), checks[i].0 == checks[j].0);
+            }
+        }
+        let next = |value: Value| {
+            Snapshot::verify(
+                serde_json::from_value(value).unwrap(),
+                "nas",
+                [71; 32],
+                7,
+                now(),
+                Some(&*receiver.current().unwrap()),
+            )
+        };
+        let mut expanded = original.clone();
+        expanded["valid_until_ms"] = json!(at + 600001);
+        assert!(next(expanded).is_err());
+        let mut swapped = original.clone();
+        swapped["accounts"][0]["bindings"][0]["folder"] = json!(Uuid::new_v4());
+        assert!(next(swapped).is_err());
+        let mut narrowed = original.clone();
+        narrowed["accounts"][0]["bindings"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        publish(&narrowed);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while allowed(0, 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for i in 1..6 {
+            assert!(allowed(i, i));
+        }
+        assert!(next(original.clone()).is_err());
+        // A signed successor changes the account tip. A concurrent branch,
+        // a stale tip and a revived binding must each be refused.
+        let (ledger, device) = &mut owners[1];
+        let old = ledger.checkpoint();
+        let action = ledger.approve(Action::Revoke(*device)).unwrap();
+        let tip = ledger.commit(&action).unwrap();
+        let history = ledger.history(4).unwrap();
+        assert!(history.verify_extension(old, tip).is_ok());
+        let mut fork = old;
+        fork.head[0] ^= 1;
+        assert!(history.verify_extension(fork, tip).is_err());
+        assert!(history.verify_extension(tip, old).is_err());
+        let mut invalid = narrowed.clone();
+        invalid["accounts"][1]["checkpoint"] = json!(tip);
+        invalid["accounts"][1]["history"] = json!(history);
+        assert!(next(invalid).is_err());
+        narrowed["accounts"].as_array_mut().unwrap().remove(1);
+        publish(&narrowed);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while allowed(2, 2) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for i in [1, 3, 4, 5] {
+            assert!(allowed(i, i));
+        }
+        publish(&original);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while receiver.current().is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        publish(&narrowed);
+        assert!(receiver.current().is_err());
     }
 }

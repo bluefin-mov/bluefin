@@ -13,6 +13,10 @@ each operation. Only a separate account ceremony can establish ownership.
 This applies to the owner's devices too. No public relay, LAN membership,
 code, content hash, discovery record, session label or peer cache is an ACL.
 
+The [55-item work queue](connect-work.md) maps every open criterion at
+`fa79e035b` to its implementation, evidence and dependencies. Keep each
+acceptance decision open until all of its parts have evidence.
+
 ## Implemented and exercised in this change
 
 These checks refer to the named implementation. The end-to-end release
@@ -89,8 +93,9 @@ checklist below remains open wherever the evidence is narrower.
   to the OS. Keep the client-boundary scanner unchanged and run it in Forge.
 - [x] Reconcile all [41 Rust exclusions](connect-test-exclusions.md)
   and the proof suites against signed step logs. Seventeen cases passed
-  separate runs, 23 have documented exclusions and one timing case remains
-  blocked under load despite passing a repeat with CPU affinity.
+  separate runs and 23 have documented exclusions. The gaming benchmark
+  requires a third signed statement for each candidate. Check the test
+  name, one completion and all 256 acknowledgements over four schedules.
 - [x] Test the packaged Chromium and WebKit clients against a native ledger.
   Require independent browser stores, key continuity after locking,
   unrelated installation denial, replay refusal, revocation and no external
@@ -105,6 +110,15 @@ checklist below remains open wherever the evidence is narrower.
 - [x] Combine pending network hints before the interface scan. Keep the
   two-second recovery limit for 64 notifications and require another fresh
   dial on a subsequent independent notification.
+- [x] Exercise a provisioned desktop approver and a paired browser journal
+  on the pinned consent channel. Require a decision for the pending
+  transcript. Seal the signed change and independent checkpoint before
+  confirmation. Recover interruptions immediately before and after commit.
+  This test drives the native handler with disposable keys.
+- [x] Exercise native personal screen admission using independent member
+  and installation proofs under one head, a watched per-computer policy
+  and the existing signed host choices. Test view-only denial of input and
+  audio, and withdrawal even if the same policy immediately returns.
 - [ ] Connect native consent UI and authenticated history exchange to the
   browser request and receipt. Enforce the same history on ordinary NAS
   sessions and all non-mesh entry points. Provision and rotate independent
@@ -164,7 +178,7 @@ checklist below remains open wherever the evidence is narrower.
 - [x] Require separate signed Linux and Apple Forge evidence for the same
   revision in the release workflows, web signing and Apple package preparation.
   Check producer, workflow, logs and revision. Reject missing or partial records.
-  The release command verifies both source statements before refusing
+  The release command verifies all three statements before refusing
   publication if this section or the test inventory still has open blockers.
   A successful source status cannot substitute for device qualification.
 - [ ] Require one verified account history at every service entry point,
@@ -265,13 +279,28 @@ checklist below remains open wherever the evidence is narrower.
 
 ## Provisioned NAS receiver
 
-This profile is for an isolated candidate with existing scoped sessions.
-Deploying it to an ordinary installation would deny clients that lack the
-first-record proof. Keep production unchanged until the migration is tested.
+The configured mesh listener requires signed membership by default.
+Provision the private `membership` directory beside the configured seed
+or specify the absolute directory below. Missing files prevent startup.
+On a previously unprovisioned installation, `compatibility_only: true`
+in the mesh JSON explicitly selects the existing migration service. It
+cannot coexist with provisioning or follow adoption. Signed activation
+leaves a durable marker in both the seed and data directories. A surviving
+marker prevents reverting to the compatibility service by dropping the
+mesh configuration. Do not remove these markers.
+
+An unadopted standalone server can still use the existing HTTP service.
+The new listener denies clients that lack the first-record proof. Keep
+production unchanged until the client and entitlement migration is tested.
 
 1. A trusted native administrator verifies the person and paired installation,
-   approves the browser request and commits the change. Retain the resulting
-   checkpoint independently. The remembered WASM client requests membership
+   approves the browser request and commits the change. The desktop reviewer
+   requires prior installation via `provision_browser_approver` with an
+   independently verified checkpoint and a local administrator member.
+   Select the paired installation on both sides. The encrypted decision
+   journal can finish a previously confirmed transition after interruption.
+   A sealed delivery file is a pending local change. It cannot activate
+   access at the NAS. Retain the resulting checkpoint independently. The remembered WASM client requests membership
    for an exact server identity and account ID using the existing NAS
    installation and an independent member key. Never derive trust from
    either browser-supplied ID. Export only the public `Ledger::history` over
@@ -302,21 +331,21 @@ first-record proof. Keep production unchanged until the migration is tested.
    liveness and readiness probes. The protected router stays on the mesh.
    Membership does not admit storage, passkey restoration, account enrollment,
    Remote or a session without its matching local library grant.
-5. Changing or removing the external pin retires the snapshot. The local
-   monitor polls every 200 ms and denies after one second without confirmation.
-   Idle and blocked connections also watch the snapshot. Readiness fails
-   on retirement. Reload requires reactivation. Advance the pin on revocation.
-   A whole-policy rotation interrupts other sessions on this receiver.
-   Per-member incremental updates and independent clock assurance remain open.
+5. Stage the new private `members.json` first, then atomically replace
+   the independent digest. The monitor polls every 200 ms and requires
+   confirmation within one second. It replays signed history through the
+   exact old and new heads. The update can remove bindings or accounts.
+   It cannot add a binding, change its viewer or folder, extend the lease
+   or introduce a competing branch. Removed sessions lose their authority
+   even when idle or blocked. Unchanged bindings can continue. An invalid
+   replacement, a missing pin or a stale monitor retires the receiver.
+   Require trusted reactivation to add grants or renew the lifetime.
 
-The profile requires trusted startup configuration, local file permissions,
-a current clock at activation and a separately maintained pin. Omission of
-the configuration selects the existing migration path. Restoring or removing
-the independent trust state as well as the database is outside this guarantee.
-Ordinary installations still use their current compatibility routes. They
-need migration and a trusted configuration before this restriction can be
-made mandatory. Separate TV transports, personal Remote, the native consent
-UI and installed-browser approval delivery still require qualification.
+This assumes trusted startup configuration, private directories, a current
+clock at activation and an independent pin. Restoring the external custody
+state along with the database is outside this guarantee. Installed native
+approval, independent pin distribution, TV, personal Remote, storage and
+ordinary account migration require separate qualification.
 
 ## Replacing all installations
 
@@ -342,10 +371,12 @@ does not authorize media. Reissue any previous automatic share explicitly.
 The server retires automatic handoffs and global resource defaults. Valid
 explicit shares remain subject to live parent checks and expiry. A NAS grant
 now records one collection. See [the folder selection procedure](standalone-device-links.md#first-sign-in-for-a-headless-library).
-An existing grant survives migration only when the sponsor has one explicitly
-enabled eligible folder and any assigned viewer has a matching restricted
-policy. Reapprove broad, ambiguous or owner-linked shares. A single collection
-in an unrestricted catalog is insufficient proof of past consent. The local
+For active schema 71 shares use the
+[reviewed roster procedure](standalone-device-links.md#keep-a-known-household-connected-during-the-schema-71-upgrade).
+Review the entire roster before cutover. Preserve only the exact eligible
+set, isolate owner aliases and keep existing parent and expiry checks.
+A missing required review stops migration. A broader past policy does
+not authorize future folders. The local
 journal supports one active selection per sponsor and peer. Multi-library
 selection on all client surfaces remains open.
 
@@ -377,7 +408,10 @@ against an independently trusted checkpoint before enabling restored access.
   approved recovery export, trusted checkpoint persistence and delivery of
   changes to all devices remain integration work. Browser sessions can pair
   without a passkey and remember approved links in a separate local profile.
-  Personal Remote and portable profile recovery still use passkey proofs.
+  Personal browser Remote and portable profile recovery still use provider
+  proofs. The native personal channel requires signed membership and a
+  trusted live policy publisher. Product clients must explicitly select it.
+  There is no protocol fallback. Restricted browsers cannot request it.
   A browser click cannot provide independent native verification.
   Partitioned endpoints cannot promise instant revocation.
 - The Apple installation migrates on read after a round trip. Other Connect
@@ -449,7 +483,11 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
   those assumptions separately. At `3713a1ba2`, the signed Linux logs contain
   23 rejected variants for Connect, 19 for Remote and 34 for Screen. Their
   sum is 76. Playback was a separate run. Four additional read-only receiver
-  variants bring the current required breakdown to 27, 19 and 34 (80 total).
+  variants brought the breakdown to 27, 19 and 34 (80 total) at
+  `fa79e035b`. Two additional Kani harnesses cover listener selection and
+  non-expanding lease updates. Their six reachability checks bring the
+  total to 26. The candidate requires 32, 19 and 34 rejected variants
+  (85 total). These predicates do not cover the file system or OS.
   The release verifier checks each signed step separately. These counts
   measure specific counterexamples, not percentages of coverage. The recovery model
   explored 5,696 distinct states with two replacement candidates, two of

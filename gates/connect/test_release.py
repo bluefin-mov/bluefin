@@ -67,10 +67,50 @@ class ReleaseEvidence(unittest.TestCase):
         release.require_qualification(complete, 0)
         for document, blockers in [
             ("", 0), (section, 0), (complete + section, 0), (complete, 1),
+            (complete + "\n## Integration\n- [ ] Recovery\n", 0),
             (complete + "- [ ] Physical custody\n", 0), (complete + "- Unknown\n", 0)
         ]:
             with self.subTest(document=document, blockers=blockers), self.assertRaises(ValueError):
                 release.require_qualification(document, blockers)
+
+    def test_exact_measurement_is_required(self):
+        text = "test " + release.ROOM + " ... "
+        for cadence, arrival in [(0, 17), (0, 137), (25, 137), (50, 137)]:
+            text += (f"game loopback cadence={cadence}ms (0=event-driven) arrival_base={arrival}ms "
+                     "samples=64 p50=1.000ms p95=2.000ms\n")
+        text += "ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 1 filtered out;\n"
+        release.check_latency({"room":text})
+        for invalid in ["", text + text, text.replace("64", "63"), text.replace("17ms", "137ms"),
+                        text.replace("1 passed", "0 passed"), text.replace(release.ROOM, "different"),
+                        text.replace("2.000ms", "0.999ms")]:
+            with self.assertRaises(ValueError):
+                release.check_latency({"room":invalid})
+
+    def test_qualification_cannot_relabel_sensitive_or_mixed_changes(self):
+        import qualify
+        layout = "apps/bluefin-gpui/src/player_layout.rs"
+        browser = "crates/mesh-connect/src/membership_consent.rs"
+        self.assertEqual(qualify.eligible("application", [layout]), qualify.COMMON)
+        self.assertIn("migration", qualify.eligible("browser-approval", [browser]))
+        for category, paths in [
+            ("application", []), ("application", [layout,browser]), ("application",[browser]),
+            ("application",["gates/connect/release.py"]), ("unknown",[layout]),
+            ("browser-approval",[browser,"crates/mesh-connect/src/account/authority.rs"]),
+            ("application",["apps/bluefin-gpui/src/../src/player_layout.rs"]),
+        ]:
+            with self.assertRaises(ValueError):
+                qualify.eligible(category, paths)
+        digests = ["a"*64, "b"*64, "c"*64]
+        record = dict(schema="bluefin-qualification/v1", category="application", base="a"*40,
+                      commit=self.commit, files=[layout], evidence=dict.fromkeys(qualify.COMMON,"e"*64),
+                      statements=digests, artifact_sha256=qualify.sha(self.receipt))
+        def confirm(**change):
+            return qualify.confirm({**record, **change},self.commit,self.receipt,digests,[layout])
+        self.assertEqual(confirm(), qualify.COMMON)
+        for patch in [dict(files=[]),dict(statements=digests[:2]),dict(evidence={}),
+                      dict(artifact_sha256="0"*64),dict(commit="0"*40),dict(category="browser-approval")]:
+            with self.assertRaises(ValueError):
+                confirm(**patch)
 
     def test_missing_evidence(self):
         with self.assertRaises(subprocess.CalledProcessError):

@@ -9,6 +9,8 @@ use crate::{Error, Result, device_link_journal::Profile};
 use crate::{native::identity::verify_hybrid, protocol::ML_DSA_65_PUBLIC_KEY_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha384};
+#[path = "membership_consent.rs"]
+pub mod consent;
 type Id = [u8; 32];
 fn require(valid: bool) -> Result<()> {
     valid.then_some(()).ok_or(Error::Authentication)
