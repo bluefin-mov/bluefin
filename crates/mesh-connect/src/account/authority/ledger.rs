@@ -29,14 +29,14 @@ pub struct History {
     changes: Vec<Change>,
 }
 impl History {
-    pub fn verify(self, expected: Checkpoint) -> Result<Account> {
+    pub fn verify(&self, expected: Checkpoint) -> Result<Account> {
         require(
             (1..=LIMIT).contains(&expected.sequence)
                 && self.changes.len() as u64 == expected.sequence,
         )?;
-        let mut account = Account::new(self.root, expected.account)?;
-        for change in self.changes {
-            account.apply(&change)?;
+        let mut account = Account::new(self.root.clone(), expected.account)?;
+        for change in &self.changes {
+            account.apply(change)?;
         }
         require(account.head() == expected.head)?;
         Ok(account)
@@ -97,6 +97,35 @@ impl Ledger {
             [Ok(first)],
         )?;
         Ok((ledger, kit))
+    }
+
+    /// Recover to a fresh installation after native user verification. The
+    /// current checkpoint must come from independent custody, not the archive
+    /// or the server supplying the history. Publish the new checkpoint only
+    /// after this returns and the host has protected its new wrapping key.
+    /// No old member credential, root key or resource grant is imported.
+    pub fn restore(
+        path: &Path,
+        key: VaultKey,
+        installation: &DeviceIdentity,
+        trusted: Checkpoint,
+        history: History,
+        kit: &Recovery,
+    ) -> Result<Self> {
+        require(trusted.sequence < LIMIT)?;
+        let account = history.verify(trusted)?;
+        let member = DeviceIdentity::generate()?;
+        let request = Request::prepare(trusted.head, &member, installation, Role::Administrator)?;
+        let root = Root::recover(trusted.account, &kit.archive, &kit.credential)?;
+        let replacement = root.approve(&account, Action::Recover(Box::new(request)))?;
+        drop(root);
+        let next = Checkpoint {
+            account: trusted.account,
+            head: account.verify_change(&replacement)?,
+            sequence: trusted.sequence + 1,
+        };
+        let records = history.changes.into_iter().chain([replacement]).map(Ok);
+        Self::join(path, key, member, installation, next, history.root, records)
     }
 
     /// Import the exact chain authorized by the trusted native approver, one
@@ -423,6 +452,64 @@ mod tests {
         drop((c, s, owner));
         tokio::join!(client.close(), server.close());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replace_every_device_from_a_pinned_backup_without_restoring_authority() {
+        let mut random = [0; 16];
+        getrandom::fill(&mut random).unwrap();
+        let source =
+            std::env::temp_dir().join(format!("bluefin-{}.redb", uuid::Uuid::from_bytes(random)));
+        let dest = source.with_extension("replacement.redb");
+        let fresh = || DeviceIdentity::generate().unwrap();
+        let local = || VaultKey::generate().unwrap();
+        let old_install = fresh();
+        let old_key = local();
+        let copy =
+            |key: &VaultKey| VaultKey::from_bytes(Zeroizing::new(*key.for_storage())).unwrap();
+        let (mut original, kit) = Ledger::create(&source, copy(&old_key), &old_install).unwrap();
+        let admin = original.device_id().unwrap();
+        let initial = original.checkpoint();
+        let player = fresh();
+        let request = Request::prepare(initial.head, &player, &fresh(), Role::Player).unwrap();
+        let approve = original.approve(Action::Enroll(Box::new(request))).unwrap();
+        let at = original.commit(&approve).unwrap();
+        let bytes = serde_json::to_vec(&original.history(2).unwrap()).unwrap();
+        let history = || serde_json::from_slice::<History>(&bytes).unwrap();
+        drop(original);
+
+        let install = fresh();
+        assert!(Ledger::restore(&dest, local(), &install, initial, history(), &kit).is_err());
+        let other = Root::create().unwrap().1;
+        assert!(Ledger::restore(&dest, local(), &install, at, history(), &other).is_err());
+        assert!(Ledger::restore(&dest, local(), &old_install, at, history(), &kit).is_err());
+        assert!(!dest.exists());
+        let new_key = local();
+        let replacement =
+            Ledger::restore(&dest, copy(&new_key), &install, at, history(), &kit).unwrap();
+        let current = replacement.checkpoint();
+        assert_eq!(current.account, at.account);
+        assert_eq!(current.sequence, 3);
+        assert!(Ledger::restore(&dest, local(), &fresh(), at, history(), &kit).is_err());
+        drop(replacement);
+        drop(kit);
+        let reopened = Ledger::open(&dest, new_key, current, &install).unwrap();
+        let active = reopened.history(3).unwrap().verify(current).unwrap();
+        assert!(active.active_role(&admin).is_none());
+        assert!(
+            active
+                .active_role(&PublicKey::of(&player).unwrap().id())
+                .is_none()
+        );
+        assert!(active.active_role(&reopened.device_id().unwrap()) == Some(Role::Administrator));
+        assert!(history().verify(current).is_err());
+        assert!(Ledger::open(&source, copy(&old_key), current, &old_install).is_err());
+        // A stale reference and the matching backup still agree with each other.
+        // This is why the host must protect its latest checkpoint separately.
+        assert!(Ledger::open(&source, old_key, at, &old_install).is_ok());
+        drop(reopened);
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_file(dest).unwrap();
     }
 
     #[test]

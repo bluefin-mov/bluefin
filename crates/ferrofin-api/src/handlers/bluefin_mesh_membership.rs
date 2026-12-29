@@ -92,7 +92,15 @@ impl Receiver {
         let Some(dir) = std::env::var_os("BLUEFIN_CONNECT_RECEIVER_DIR") else {
             return Ok(None);
         };
-        let dir = PathBuf::from(dir);
+        Self::from_directory(PathBuf::from(dir), server, authority, generation).await
+    }
+
+    pub(super) async fn from_directory(
+        dir: PathBuf,
+        server: String,
+        authority: [u8; 32],
+        generation: u64,
+    ) -> Result<Option<Self>, ApiError> {
         if !dir.is_absolute() {
             return Err(failed());
         }
@@ -353,7 +361,7 @@ mod tests {
         native::DeviceIdentity,
     };
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn mesh_signed_browser_admission_pins_session_scope_and_retires_on_change() {
         let dir = tempfile::tempdir().unwrap();
         let key = || DeviceIdentity::generate().unwrap();
@@ -379,7 +387,8 @@ mod tests {
             .approve_browser(request, PublicKey::of(&install).unwrap().id())
             .unwrap();
         ledger.commit(&approved).unwrap();
-        let browser: Profile = serde_json::from_slice(&serde_json::to_vec(&browser).unwrap()).unwrap();
+        let browser: Profile =
+            serde_json::from_slice(&serde_json::to_vec(&browser).unwrap()).unwrap();
         browser.validate().unwrap();
         let peer = install.public_key();
         let session = hex(&[39; 32]);
@@ -433,12 +442,21 @@ mod tests {
         drop(create);
         std::fs::write(&pin, [37; 32]).unwrap();
         receiver.watch(pin.clone(), vec![37; 32]);
-        let (sent, accepted) = tokio::join!(
-            browser.admit_browser_library(&target, &install, &mut c),
-            receiver.authenticate(&mut s)
-        );
-        sent.unwrap();
-        accepted.unwrap();
+        tokio::try_join!(
+            async {
+                browser
+                    .admit_browser_library(&target, &install, &mut c)
+                    .await
+                    .map_err(|_| "browser proof")
+            },
+            async {
+                receiver
+                    .authenticate(&mut s)
+                    .await
+                    .map_err(|_| "receiver proof")
+            }
+        )
+        .unwrap();
         let permit = |id: &str, v| receiver.authorize(&peer, id, viewer.library, v);
         permit(&session, Some(viewer)).unwrap();
         assert!(permit(&session, None).is_err());
