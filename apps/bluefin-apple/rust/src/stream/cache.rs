@@ -101,6 +101,89 @@ impl Fill {
     }
 }
 
+pub(super) async fn lookup(
+    cache: &Arc<Mutex<Cache>>,
+    id: usize,
+    range: Option<&str>,
+) -> Option<Hit> {
+    if let Ok(reader) = cache.try_lock() {
+        return reader.lookup(id, range);
+    }
+    let cache = Arc::clone(cache);
+    let range = range.map(str::to_owned);
+    tokio::task::spawn_blocking(move || cache.lock().ok()?.lookup(id, range.as_deref()))
+        .await
+        .ok()?
+}
+
+// One writer owns the Fill cursor. While the blocking pool commits one
+// extent, the decoder can consume the next 256 KiB. A second full batch
+// applies backpressure. No per-record task queue or cross-session file.
+const BATCH: usize = 256 * 1024;
+enum Cursor {
+    Ready(Fill),
+    Writing(tokio::task::JoinHandle<Option<(Fill, Vec<u8>)>>),
+}
+pub(super) struct Writer<'a> {
+    cache: &'a Arc<Mutex<Cache>>,
+    cursor: Option<Cursor>,
+    pending: Vec<u8>,
+}
+
+impl<'a> Writer<'a> {
+    pub(super) fn new(
+        cache: &'a Arc<Mutex<Cache>>,
+        id: usize,
+        response: &reqwest::Response,
+        paired: bool,
+    ) -> Option<Self> {
+        Some(Self {
+            cache,
+            cursor: Some(Cursor::Ready(Fill::new(id, response, paired)?)),
+            pending: Vec::new(),
+        })
+    }
+
+    pub(super) async fn enqueue(&mut self, mut data: &[u8]) -> Option<()> {
+        while !data.is_empty() {
+            let n = data.len().min(BATCH - self.pending.len());
+            self.pending.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if self.pending.len() == BATCH {
+                self.submit().await?;
+            }
+        }
+        Some(())
+    }
+
+    async fn submit(&mut self) -> Option<()> {
+        let (mut fill, spare) = match self.cursor.take()? {
+            Cursor::Ready(fill) => (fill, Vec::new()),
+            Cursor::Writing(task) => task.await.ok()??,
+        };
+        if self.pending.len() as u64 > fill.remaining() {
+            return None;
+        }
+        let mut batch = std::mem::replace(&mut self.pending, spare);
+        let cache = Arc::clone(self.cache);
+        self.cursor = Some(Cursor::Writing(tokio::task::spawn_blocking(move || {
+            cache.lock().ok()?.append(&mut fill, &batch)?;
+            batch.clear();
+            Some((fill, batch))
+        })));
+        Some(())
+    }
+
+    pub(super) async fn finish(mut self) {
+        if !self.pending.is_empty() && self.submit().await.is_none() {
+            return;
+        }
+        if let Some(Cursor::Writing(task)) = self.cursor {
+            let _ = task.await;
+        }
+    }
+}
+
 impl Cache {
     pub(super) fn open(root: Option<&str>) -> Option<Arc<Mutex<Self>>> {
         let tmp = std::env::temp_dir().canonicalize().ok();

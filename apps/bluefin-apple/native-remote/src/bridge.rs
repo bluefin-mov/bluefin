@@ -228,7 +228,7 @@ mod capture {
         let Some(call) = (unsafe { call.as_ref() }) else {
             return ptr::null_mut();
         };
-        if call.ended() || w > 4096 || h > 4096 || w * h > 4096 * 2304 {
+        if w > 4096 || h > 4096 || w * h > 4096 * 2304 || !call.claim_encoder() {
             return ptr::null_mut();
         }
         let output = call.clone();
@@ -236,7 +236,7 @@ mod capture {
             encoder.with_delivery(move |result| {
                 if result
                     .and_then(|unit| unit.into_native_packet())
-                    .is_ok_and(|packet| output.submit(packet))
+                    .is_ok_and(|packet| output.complete_encoding(packet))
                 {
                     true
                 } else {
@@ -270,23 +270,15 @@ mod capture {
         if c.ended() {
             return -1;
         }
-        // Read pending before the transport lock. A completion transfers its
-        // credit to submitted while holding the delivery lock. A completion
-        // between these reads can only make us conservatively skip a raw frame.
-        let Ok(pending) = enc.session.pending() else {
-            c.revoke();
-            return -1;
-        };
-        if !c.connected()
-            || !c
-                .state
-                .lock()
-                .is_ok_and(|q| q.fps != 0 && q.available(pending))
-        {
+        if !c.reserve_encoding() {
             return 0;
         }
         match unsafe { enc.session.try_submit(pixel, pts, force) } {
-            Ok(accepted) if !c.ended() => i32::from(accepted),
+            Ok(false) if !c.ended() => {
+                c.cancel_encoding();
+                0
+            }
+            Ok(true) if !c.ended() => 1,
             _ => {
                 c.revoke();
                 -1
@@ -321,6 +313,90 @@ mod capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn host() -> Call {
+        let call = Call::default();
+        call.state.lock().unwrap().fps = 120;
+        call.connected.store(true, Ordering::Release);
+        call
+    }
+
+    fn delta() -> Vec<u8> {
+        let mut packet = vec![11, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        packet.extend([0, 0, 0, 2, 0x41, 1]);
+        packet
+    }
+
+    #[test]
+    fn hardware_completion_transfers_admission_credit_and_time() {
+        let call = host();
+        assert!(call.reserve_encoding());
+        assert!(call.reserve_encoding());
+        assert!(!call.reserve_encoding());
+        assert!(!call.can_encode());
+        let admitted = call.state.lock().unwrap().encoding[0];
+        assert!(call.complete_encoding(delta()));
+        assert!(!call.reserve_encoding());
+        let q = call.state.lock().unwrap();
+        assert_eq!(q.encoding.len(), 1);
+        assert_eq!(q.submitted.front(), Some(&admitted));
+        drop(q);
+        assert!(call.ack(&RENDERED));
+        assert!(call.reserve_encoding());
+    }
+
+    #[test]
+    fn shrinking_window_preserves_already_reserved_references() {
+        let call = host();
+        {
+            let mut q = call.state.lock().unwrap();
+            q.min_us = Some(4_000);
+            q.last_rtt_us = 7_000;
+        }
+        for _ in 0..3 {
+            assert!(call.reserve_encoding());
+        }
+        call.state.lock().unwrap().last_rtt_us = 20_000;
+        assert!(!call.reserve_encoding());
+        for _ in 0..3 {
+            assert!(call.complete_encoding(delta()));
+        }
+        assert!(!call.can_encode());
+        assert!(call.ack(&RENDERED));
+        assert!(call.ack(&RENDERED));
+        assert!(call.can_encode());
+    }
+
+    #[test]
+    fn rejected_raw_picture_releases_only_its_reservation() {
+        let call = host();
+        assert!(call.reserve_encoding());
+        assert!(call.reserve_encoding());
+        assert!(call.complete_encoding(delta()));
+        call.cancel_encoding();
+        assert_eq!(call.state.lock().unwrap().submitted.len(), 1);
+        assert!(call.can_encode());
+        assert!(!call.complete_encoding(delta()));
+        assert!(call.reserve_encoding());
+        call.revoke();
+        assert!(!call.complete_encoding(delta()));
+        assert!(!call.reserve_encoding());
+        let q = call.state.lock().unwrap();
+        assert!(q.encoding.is_empty() && q.data.is_empty() && q.submitted.is_empty());
+    }
+
+    #[test]
+    fn hardware_encoder_is_exclusive_to_one_connected_host() {
+        let call = Call::default();
+        assert!(!call.claim_encoder());
+        call.connected.store(true, Ordering::Release);
+        assert!(!call.claim_encoder());
+        call.state.lock().unwrap().fps = 120;
+        assert!(call.claim_encoder());
+        assert!(!call.claim_encoder());
+        call.revoke();
+        assert!(!call.claim_encoder());
+    }
 
     #[test]
     fn pending_compression_and_unacknowledged_packets_share_the_window() {

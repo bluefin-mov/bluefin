@@ -70,6 +70,7 @@ impl Owner {
 #[derive(Default)]
 struct Queue {
     data: VecDeque<Vec<u8>>,
+    encoding: VecDeque<Instant>,
     submitted: VecDeque<Instant>,
     receipts: u8,
     min_us: Option<u64>,
@@ -86,8 +87,8 @@ impl Queue {
             .div_ceil(period)
             .saturating_add(1)
             .clamp(2, u64::from(MAX_IN_FLIGHT));
-        // Receipts measure the part after compression. With a short frame
-        // interval the two hardware slots can consume the whole window.
+        // With a short frame interval the two hardware slots can consume the
+        // whole window, even when compression and peer consumption keep up.
         // Allow one overlapping packet only while the peer is keeping up.
         if period < 10_000 && self.last_rtt_us < 2 * period {
             return (baseline as usize).max(3);
@@ -96,7 +97,11 @@ impl Queue {
     }
     fn available(&self, encoding: usize) -> bool {
         let limit = self.window();
-        has_frame_credit(encoding, self.submitted.len(), limit)
+        has_frame_credit(
+            encoding.saturating_add(self.encoding.len()),
+            self.submitted.len(),
+            limit,
+        )
     }
 }
 
@@ -105,6 +110,7 @@ pub struct Call {
     claimed: AtomicBool,
     stopped: AtomicBool,
     connected: AtomicBool,
+    encoder_claimed: AtomicBool,
     state: Mutex<Queue>,
     wake: Arc<Notify>,
     stop: Notify,
@@ -132,6 +138,7 @@ impl Call {
             // A producer may have observed connected() before taking this lock.
             q.fps = 0;
             q.data.clear();
+            q.encoding.clear();
             q.submitted.clear();
             q.receipts = 0;
             q.extras = services::Realtime::default();
@@ -195,6 +202,46 @@ impl Call {
                 .lock()
                 .is_ok_and(|q| q.fps != 0 && q.available(0))
     }
+    fn claim_encoder(&self) -> bool {
+        self.state.lock().is_ok_and(|q| {
+            self.connected() && q.fps != 0 && !self.encoder_claimed.swap(true, Ordering::AcqRel)
+        })
+    }
+    /// Reserve transport capacity before hardware sees the raw picture. Its
+    /// completion transfers the same credit, including its admission time.
+    fn reserve_encoding(&self) -> bool {
+        let Ok(mut q) = self.state.lock() else {
+            return false;
+        };
+        if !self.connected() || q.fps == 0 || !q.available(0) {
+            return false;
+        }
+        q.encoding.push_back(Instant::now());
+        true
+    }
+    fn cancel_encoding(&self) {
+        if let Ok(mut q) = self.state.lock() {
+            q.encoding.pop_back();
+        }
+    }
+    fn complete_encoding(&self, frame: Vec<u8>) -> bool {
+        if Sample::parse(&frame).is_none() {
+            return false;
+        }
+        let Ok(mut q) = self.state.lock() else {
+            return false;
+        };
+        if !self.connected() || q.fps == 0 {
+            return false;
+        }
+        let Some(admitted) = q.encoding.pop_front() else {
+            return false;
+        };
+        q.submitted.push_back(admitted);
+        q.data.push_back(frame);
+        self.wake.notify_one();
+        true
+    }
     /// The capture queue is serial. An unexpected full queue after encode
     /// retires the call instead of silently losing a required reference frame.
     pub fn submit(&self, frame: Vec<u8>) -> bool {
@@ -204,7 +251,14 @@ impl Call {
         let Ok(mut q) = self.state.lock() else {
             return false;
         };
-        if self.ended() || q.fps == 0 || q.submitted.len() >= usize::from(MAX_IN_FLIGHT) {
+        if self.ended()
+            || q.fps == 0
+            || !has_frame_credit(
+                q.encoding.len(),
+                q.submitted.len(),
+                usize::from(MAX_IN_FLIGHT),
+            )
+        {
             return false;
         }
         q.submitted.push_back(Instant::now());

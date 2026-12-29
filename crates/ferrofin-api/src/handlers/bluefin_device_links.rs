@@ -552,6 +552,10 @@ impl Service {
             _ => return Err(network(Error::InvalidMessage)),
         }
         self.save(owner, next).await?;
+        // A durable phase transition is progress, not a retry. Keep the
+        // backoff above for failures and authenticated Pending replies, but
+        // let the next poll start the next phase immediately.
+        owner.next_attempt = Instant::now();
         owner.error = None;
         Ok(())
     }
@@ -1100,6 +1104,99 @@ mod tests {
         })
         .await
         .expect("both Bluefin installations must commit and acknowledge the same link");
+    }
+
+    async fn completed_claim(owner: &mut Owner, result: bluefin_mesh_connect::Result<ClaimState>) {
+        let pending = owner.profile.pending.as_ref().unwrap();
+        let peer = pending.peer();
+        owner.attempt = Some(ClaimAttempt {
+            request: pending.request_id,
+            phase: pending.phase,
+            task: tokio::spawn(async move { result.map(|state| (state, peer)) }),
+        });
+        while !owner.attempt.as_ref().unwrap().task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_successful_claim_progression_does_not_wait_for_failure_backoff() {
+        let issuer = peer(database().await, 101).await;
+        let receiver = peer(database().await, 102).await;
+        let invite = command(
+            &issuer,
+            Command::Issue {
+                lifetime_seconds: 1_800,
+            },
+        )
+        .await;
+        command(
+            &receiver,
+            Command::Claim {
+                code: invite.code.unwrap(),
+            },
+        )
+        .await;
+        let mut owner = receiver.owner.lock().await;
+        for (reply, next_phase) in [
+            (ClaimState::Prepared, Some(Phase::Confirming)),
+            (ClaimState::Confirmed, Some(Phase::Acknowledging)),
+            (ClaimState::Confirmed, None),
+        ] {
+            completed_claim(&mut owner, Ok(reply)).await;
+            receiver.advance(&mut owner).await.unwrap();
+            assert_eq!(owner.profile.pending.as_ref().map(|p| p.phase), next_phase);
+            assert!(
+                owner.next_attempt <= Instant::now(),
+                "durable progress must not incur failure backoff"
+            );
+            // Immediately starting the next phase must remain possible even
+            // when no clock time has elapsed since saving its predecessor.
+            if next_phase.is_some() {
+                receiver.advance(&mut owner).await.unwrap();
+                assert!(owner.attempt.is_some());
+                owner.attempt.take();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mesh_pending_and_failed_claims_keep_the_retry_backoff() {
+        let issuer = peer(database().await, 103).await;
+        let receiver = peer(database().await, 104).await;
+        let invite = command(
+            &issuer,
+            Command::Issue {
+                lifetime_seconds: 1_800,
+            },
+        )
+        .await;
+        command(
+            &receiver,
+            Command::Claim {
+                code: invite.code.unwrap(),
+            },
+        )
+        .await;
+        let mut owner = receiver.owner.lock().await;
+        for phase in [Phase::Preparing, Phase::Confirming, Phase::Acknowledging] {
+            owner.profile.pending.as_mut().unwrap().phase = phase;
+            let before = Instant::now();
+            completed_claim(&mut owner, Err(Error::Authentication)).await;
+            assert!(receiver.advance(&mut owner).await.is_err());
+            assert!(owner.next_attempt >= before + Duration::from_secs(3));
+            receiver.advance(&mut owner).await.unwrap();
+            assert!(owner.attempt.is_none());
+            assert_eq!(owner.profile.pending.as_ref().unwrap().phase, phase);
+            if phase != Phase::Preparing {
+                completed_claim(&mut owner, Ok(ClaimState::Pending)).await;
+                receiver.advance(&mut owner).await.unwrap();
+                assert!(owner.next_attempt >= before + Duration::from_secs(3));
+                receiver.advance(&mut owner).await.unwrap();
+                assert!(owner.attempt.is_none());
+                assert_eq!(owner.profile.pending.as_ref().unwrap().phase, phase);
+            }
+        }
     }
 
     #[tokio::test]

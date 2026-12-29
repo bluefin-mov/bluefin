@@ -681,7 +681,12 @@ async fn transfer(
                 .iter()
                 .any(|ext| path.ends_with(ext))
     });
-    let cached = cache.and_then(|c| c.lock().ok()?.lookup(id, range.as_deref()));
+    // A proxy runs on a single Tokio thread. Never block another decoder
+    // request behind a disk write on that thread.
+    let cached = match cache {
+        Some(c) => cache::lookup(c, id, range.as_deref()).await,
+        None => None,
+    };
     if let Some(hit) = cached {
         *started = true;
         return hit.send(socket).await;
@@ -758,34 +763,24 @@ async fn transfer(
         *started = true;
         write(socket, headers.as_bytes()).await?;
         if !head {
-            let mut fill = cache
-                .filter(|_| !playlist)
-                .and_then(|_| cache::Fill::new(id, &response,
-                    state.tunnel.as_ref().is_some_and(|t| t.uses_device_account())));
-            // Send network bytes immediately. Amortize blocking file writes
-            // across the mesh transport's small authenticated records.
-            const BATCH: usize = 256 * 1024;
-            let mut pending = Vec::new();
+            let mut writer = cache.filter(|_| !playlist).and_then(|cache| {
+                let paired = state.tunnel.as_ref().is_some_and(|t| t.uses_device_account());
+                cache::Writer::new(cache, id, &response, paired)
+            });
             while let Some(chunk) = response.chunk().await.map_err(|_| err("Stream failed"))? {
                 for block in chunk.chunks(32768) {
                     write(socket, block).await?;
                 }
-                if let (Some(cache), Some(part)) = (cache, fill.as_ref()) {
-                    pending.extend_from_slice(&chunk);
-                    if pending.len() >= BATCH || part.remaining() <= pending.len() as u64 {
-                        let cache = Arc::clone(cache);
-                        let batch = std::mem::take(&mut pending);
-                        let current = fill.take();
-                        fill = tokio::task::spawn_blocking(move || {
-                            let mut part = current?;
-                            cache.lock().ok()?.append(&mut part, &batch)?;
-                            Some(part)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
+                if let Some(active) = &mut writer {
+                    if active.enqueue(&chunk).await.is_none() {
+                        writer = None;
                     }
                 }
+            }
+            // Publish the last extent before EOF so an immediate replay can
+            // hit it. Cache failure never invalidates a delivered response.
+            if let Some(active) = writer {
+                active.finish().await;
             }
         }
     }

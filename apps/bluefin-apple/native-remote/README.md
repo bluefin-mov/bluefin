@@ -107,7 +107,10 @@ Signed development builds are for local testing only.
 The existing signed screen handshake authenticates the pinned devices and
 both personal proofs. A distinct codec introduction then selects H.264.
 The signed display grant precedes the first keyframe. The two-to-four frame
-window counts both hardware work and unacknowledged packets. Up to two
+window reserves capacity before handing a raw picture to hardware and counts
+both hardware work and unacknowledged packets. Ordered completion transfers
+the same credit to the transport queue. Receipt timings include compression
+from raw-picture admission. Each call permits one hardware encoder. Up to two
 pictures can be in compression at once. For frame intervals below 10 ms,
 the sender can overlap one additional packet when the last receipt took
 less than two intervals. The four-frame maximum still applies. Only raw samples may be skipped.

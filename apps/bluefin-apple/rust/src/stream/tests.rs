@@ -1181,3 +1181,34 @@ fn cached_video_seek_only_reuses_complete_ranges_in_one_session() {
         stop(&id).unwrap();
     }
 }
+
+#[test]
+fn video_cache_replays_across_inflight_batches_after_origin_closes() {
+    let _guard = SERIAL.lock().unwrap();
+    let listener = Listener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let size = 3 * 256 * 1024 + 151;
+    let bytes: String = (0..size).map(|i| char::from(b'a' + (i % 23) as u8)).collect();
+    let sent = bytes.clone();
+    let upstream = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            let mut b = [0];
+            socket.read_exact(&mut b).unwrap();
+            request.push(b[0]);
+        }
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n").unwrap();
+        for block in sent.as_bytes().chunks(8191) {
+            socket.write_all(block).unwrap();
+        }
+    });
+    let remote = Url::parse(&format!("http://{address}/Videos/i/stream.mp4")).unwrap();
+    let (id, url) = start_media(remote, "/Videos/i/".into(), "Bearer fixture".into(), None, true, None).unwrap();
+    assert!(fetch(&url, "GET", "").ends_with(&bytes));
+    upstream.join().unwrap();
+    let replay = fetch(&url, "GET", "Range: bytes=262130-\r\n");
+    assert!(replay.starts_with("HTTP/1.1 206"));
+    assert_eq!(replay.split_once("\r\n\r\n").unwrap().1, &bytes[262130..]);
+    stop(&id).unwrap();
+}

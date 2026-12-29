@@ -898,6 +898,28 @@ private struct ShelfDetail: View {
                 var lastSample = 0.0, maxSampleGap = 0.0, lastBytes: Int64 = 0
                 var lastRequests = 0, lastTransfer = 0.0
                 var firstData = false, firstBuffer = false
+                // Clock movement, readiness of an attached layer and a new room
+                // picture are different observations. None measures display scanout.
+                func outputStage(_ view: UIView, _ player: AVPlayer) -> String? {
+                    guard !view.isHidden, view.alpha > 0.01, view.window != nil,
+                          !view.bounds.isEmpty else { return nil }
+                    if let screen = view as? RoomSurface.Screen, screen.owner.player === player,
+                       screen.hasPresentedFrame, screen.submittedNewPicture { return "roomPictureSubmitted" }
+                    func ready(_ layer: CALayer) -> Bool {
+                        guard let video = layer as? AVPlayerLayer else { return false }
+                        return video.player === player && !video.isHidden && video.opacity > 0
+                            && !video.bounds.isEmpty && video.isReadyForDisplay
+                    }
+                    if ready(view.layer) || view.layer.sublayers?.contains(where: ready) == true {
+                        return "layerReady"
+                    }
+                    for child in view.subviews {
+                        if let stage = outputStage(child, player) { return stage }
+                    }
+                    return nil
+                }
+                weak var observedItem: AVPlayerItem?
+                var output: String?
                 for _ in 0..<460 {
                     try? await Task.sleep(nanoseconds: 50_000_000)
                     let elapsed = CACurrentMediaTime() - start
@@ -913,6 +935,19 @@ private struct ShelfDetail: View {
                     let state = "match=\(MediaItem.matchesID(playback.item.Id, expected.Id)) status=\(native?.status.rawValue ?? -1) rateState=\(player.timeControlStatus.rawValue) started=\(playback.started) recovery=\(playback.recoveringVideo) failure=\(playback.failure != nil) ranges=\(native?.loadedTimeRanges.count ?? 0)"
                     guard MediaItem.matchesID(playback.item.Id, expected.Id) else {
                         log("wrong item"); return
+                    }
+                    if observedItem !== native {
+                        observedItem = native
+                        output = nil
+                    }
+                    if output == nil, native?.status == .readyToPlay {
+                        for surface in window.windowScene?.windows ?? [window] {
+                            if let stage = outputStage(surface, player) {
+                                output = stage
+                                log("output=\(stage) ms=\(Int((CACurrentMediaTime() - start) * 1000))")
+                                break
+                            }
+                        }
                     }
                     // A remuxed or windowed stream may start at media time zero.
                     let position = playback.lyricPositionSeconds
@@ -955,7 +990,8 @@ private struct ShelfDetail: View {
                         let delta = initialPosition - Double(expected.resumeTicks) / 10_000_000
                         let progress = position - initialPosition
                         log("startMs=\(Int(played * 1000)) offsetError=\(delta) advanced=\(progress)")
-                        log(played <= 10 && motion != nil && abs(delta) <= 1 && progress > 6 && playback.failure == nil
+                        if output == nil { log("missing video output evidence") }
+                        log(output != nil && played <= 10 && motion != nil && abs(delta) <= 1 && progress > 6 && playback.failure == nil
                             ? "resume verified" : "resume mismatch or stall")
                         store.dismissPlayback()
                         return

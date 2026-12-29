@@ -490,6 +490,9 @@ struct RoomSurface: UIViewRepresentable {
             failures = 0
             currentKind = -1
         }
+        #if DEBUG && os(tvOS)
+        private(set) var submittedNewPicture = false
+        #endif
         var hasPresentedFrame: Bool { status == true && item != nil && item === owner.player.currentItem }
         private func report(_ ok: Bool) {
             if status != ok { status = ok; owner.ready(ok) }
@@ -502,6 +505,9 @@ struct RoomSurface: UIViewRepresentable {
                   UIApplication.shared.applicationState == .active,
                   let native = owner.player.currentItem, schedule.begin(targetTime) else { return }
             if item !== native {
+                #if DEBUG && os(tvOS)
+                submittedNewPicture = false
+                #endif
                 if let output { item?.remove(output) }
                 item = native
                 sampleStart = nil
@@ -591,6 +597,9 @@ struct RoomSurface: UIViewRepresentable {
                     return
                 }
                 if case .presented(_, let picture) = result {
+                    #if DEBUG && os(tvOS)
+                    if picture { submittedNewPicture = true }
+                    #endif
                     measure(picture)
                 } else if sampleStart != nil {
                     measure(false)
