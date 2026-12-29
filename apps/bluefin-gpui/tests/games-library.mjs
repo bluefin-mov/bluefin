@@ -19,13 +19,15 @@ function handheld(color=false) {
   const rom=Buffer.alloc(32768),cpu=[],labels=new Map(),jumps=[]
   const emit=(...bytes)=>cpu.push(...bytes),label=name=>labels.set(name,cpu.length)
   const branch=(op,name)=>{emit(op,0);jumps.push([cpu.length-1,name])}
+  // Increment a battery RAM boot counter before touching the display.
+  emit(0x21,0,0xa0,0x34)
   emit(0xf3,0x31,0xfe,0xff,0xaf,0xe0,0x40,0x21,0,0x80,0x06,16,0x3e,0xff)
   label('tile');emit(0x22,0x05);branch(0x20,'tile');emit(0x3e,0x91,0xe0,0x40)
   label('loop');emit(0x3e,0x10,0xe0,0,0xf0,0,0xf0,0,0xe6,1);branch(0x28,'pressed')
   emit(0x3e,0xe4,0xe0,0x47,0x3e,0x86,0xe0,0x68,0x3e,0xe0,0xe0,0x69,0x3e,3,0xe0,0x69);branch(0x18,'loop')
   label('pressed');emit(0xaf,0xe0,0x47,0x3e,0x86,0xe0,0x68,0x3e,0xff,0xe0,0x69,0x3e,0x7f,0xe0,0x69);branch(0x18,'loop')
   for(const [at,name] of jumps){const offset=labels.get(name)-at-1;assert(offset>=-128&&offset<=127);cpu[at]=offset&255}
-  rom.set([0xc3,0x50,1],0x100);rom.set(Buffer.from('BLUEFIN TEST'),0x134);rom[0x143]=color?0x80:0;rom.set(cpu,0x150)
+  rom.set([0xc3,0x50,1],0x100);rom.set(Buffer.from('BLUEFIN TEST'),0x134);rom[0x143]=color?0x80:0;rom[0x147]=9;rom[0x149]=2;rom.set(cpu,0x150)
   let sum=0;for(let i=0x134;i<=0x14c;i++)sum=(sum-rom[i]-1)&255;rom[0x14d]=sum
   return rom
 }
@@ -204,6 +206,10 @@ try{
     await exit()
   }
   await key('ArrowRight',7)
+  const ramKey=createHash('sha256').update('gb').update(Buffer.of(0)).update(gb).digest('hex')
+  const revisions=()=>page.evaluate(key=>JSON.parse(bluefinPreferences.getItem('bluefin.gpui.battery.v1')||'{}').entries?.[key],ramKey)
+  const original=(await revisions())?.current
+  assert.equal(original?.data?.length,16384,'missing 8 KiB Game Boy battery')
   await snap('personal-consoles')
   const personalCount=()=>page.screenshot({clip:{x:20,y:175,width:320,height:24}})
   const countBefore=await personalCount()
@@ -258,8 +264,21 @@ try{
   await page.waitForFunction(()=>JSON.parse(bluefinPreferences.getItem('bluefin.gpui.puzzles.v1')||'[]')[5]?.length===0)
   await snap('source-forgotten')
   page.off('dialog',approve)
+  // Load the same bytes under a fresh document. The boot counter must
+  // increment from the previously saved value, not from the power-on value.
+  await page.goto('about:blank')
+  await open()
+  assert.deepEqual((await revisions()).current,original)
+  await key('ArrowRight',4)
+  await upload('gb',gb)
+  await page.waitForTimeout(650)
+  await exit()
+  const entries=await revisions()
+  assert.deepEqual(entries.previous,original)
+  assert.equal(entries.current.sequence,original.sequence+1)
+  assert.equal(parseInt(entries.current.data.slice(0,2),16),(parseInt(original.data.slice(0,2),16)+1)&255)
   assert(!JSON.stringify(await ctx.storageState()).includes('private-fixture'))
   assert.deepEqual(unexpected,[])
   assert.deepEqual(errors,[])
-  console.log('Boards, Maker recovery, NES, GB and GBC rendered input, source dedup, explicit remember, refresh and forget passed')
+  console.log('Boards, Maker recovery, NES, GB and GBC rendered input, battery restoration, source dedup, explicit remember, refresh and forget passed')
 }finally{await browser.close()}

@@ -40,6 +40,9 @@ pub(super) enum Row {
     Systems,
     SystemPage(usize),
     Phone,
+    PhonePlay,
+    Remote,
+    Receive,
     Source,
     RememberLink,
     Reload(usize),
@@ -247,10 +250,12 @@ impl Games {
                 #[cfg(all(target_family = "wasm", not(feature = "static-site")))]
                 rows.push(Route(self::Route::Host));
                 rows.extend([2, 1].map(Game));
+                rows.push(PhonePlay);
             }
             Group::Retro => rows.extend((CLASSICS..PARTIES).map(Game)),
             Group::Emulators => self.system_rows(&mut rows),
             Group::Pc => {
+                rows.push(Remote);
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 rows.push(Route(self::Route::BigPicture));
                 #[cfg(target_family = "wasm")]
@@ -305,6 +310,7 @@ impl Games {
                 if !cfg!(target_family = "wasm") || browser_desktop() {
                     rows.push(Route(self::Route::Octo));
                 }
+                rows.push(Receive);
                 if CONNECT {
                     rows.push(Phone)
                 }

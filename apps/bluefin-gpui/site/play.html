@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="dark">
-<title>Game night · Bluefin</title>
+<title>Play together · Bluefin</title>
 <style>
 @font-face{font-family:Inter;src:url(/assets/BUILD_ID/inter-latin.woff2)}
 *{box-sizing:border-box}
@@ -25,6 +25,17 @@ button:disabled{cursor:default;opacity:.6}
 #board{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1;margin:12px 0}#board[hidden]{display:none}#board .square{padding:0;min-height:0;min-width:0;border-radius:0;font-size:1.5rem;border:2px solid transparent}#board .dark{background:#436778}#board .light{background:#b7cad5}#board .black-piece{color:#101c31;text-shadow:0 0 2px #fff}#board .white-piece{color:white;text-shadow:0 1px 3px #000}#board .square[aria-pressed=true]{border-color:#ffca60;background:#268e77}#board .square:disabled{opacity:1}#promote{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
 canvas{width:100%;image-rendering:pixelated;background:#07111e;margin-bottom:12px}
 @media(orientation:landscape) and (max-height:540px){main{width:min(100%,800px)}main.play{display:grid;gap:4px 12px;grid-template-columns:1fr 1fr;align-items:center}main.play header,main.play h1{display:none}#keys{grid-column:2;grid-row:1/span 4}}
+#keys.controller{display:grid;grid-template-columns:1fr 1fr;gap:18px 12px;--pad-size:80px;user-select:none;-webkit-user-select:none}
+#keys.controller .dpad{display:grid;grid-template-columns:repeat(3,1fr);align-self:center}
+#keys.controller button[data-pad]{touch-action:none;min-height:var(--pad-size);padding:6px;font-size:1.35rem;border:1px solid #365c73;box-shadow:0 4px 0 #061523}
+.dpad button:nth-child(1){grid-column:2}.dpad button:nth-child(2){grid-column:1;grid-row:2}.dpad button:nth-child(3){grid-column:2;grid-row:2}.dpad button:nth-child(4){grid-column:3;grid-row:2}
+.pad-actions{display:flex;align-items:center;gap:12px;justify-content:center}.pad-actions.swapped{flex-direction:row-reverse}
+#keys.controller .pad-actions button{width:var(--pad-size);border-radius:50%;color:#85f2cc}.pad-system{grid-column:1/-1;display:flex;justify-content:center;gap:20px}#keys.controller .pad-system button{min-height:44px;font-size:.9rem;padding:10px 24px}
+.controller-tip{grid-column:1/-1;font-size:.8rem;margin:0}.pad-settings{grid-column:1/-1;text-align:left;color:#c1d7e8;font-size:.85rem}.pad-settings label{display:flex;align-items:center;gap:10px;margin:12px 0}.pad-settings input[type=range]{flex:1}#keys.controller .pad-settings button{min-height:44px;font-size:.9rem}
+@media(orientation:landscape) and (max-height:540px){main.controller-mode{display:block;max-width:900px;padding-top:8px;padding-bottom:8px}main.controller-mode h1{display:block;font-size:1rem;margin:0}main.controller-mode #status{margin:4px;font-size:.8rem}main.controller-mode #keys{grid-template-columns:1fr 1fr 1fr;gap:4px 26px;--pad-size:68px}main.controller-mode .pad-system{grid-column:2;grid-row:1;flex-direction:column;gap:12px}main.controller-mode .dpad{grid-column:1;grid-row:1}main.controller-mode .pad-actions{grid-column:3;grid-row:1}main.controller-mode .controller-tip{display:none}main.controller-mode .pad-settings{grid-column:1/3}main.controller-mode #leave{margin-top:8px;min-height:38px;font-size:.8rem}}
+#keys.catalog button{min-height:76px;font-size:1rem;line-height:1.3;padding:10px 6px;background:linear-gradient(145deg,#234763,#162d46);border:1px solid #34536a}
+#keys.catalog small{display:block;font-weight:500;color:#85f2cc;margin-top:5px}
+#keys.catalog button:focus-visible{outline:3px solid #85f2cc}
 </style>
 <main>
 <header>BLUEFIN &nbsp; / &nbsp; GAME NIGHT</header>

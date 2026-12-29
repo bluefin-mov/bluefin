@@ -302,3 +302,7 @@ pub(super) fn save_game(value: serde_json::Value) -> bool {
     prefs.gpui_puzzles = Some(value);
     save_preferences(&prefs).is_ok()
 }
+
+#[path = "battery.rs"]
+mod battery;
+pub(super) use battery::{game_battery_read, game_battery_write};

@@ -12,9 +12,11 @@ mod network;
 mod party;
 mod resources;
 mod samples;
+mod saves;
 mod shelf;
 mod source_sync;
 mod table;
+mod transfer;
 #[cfg(target_os = "tvos")]
 mod tv_console;
 use samples::System;
@@ -29,6 +31,7 @@ mod library;
 mod nes;
 mod room;
 mod view;
+use bluefin_universal::connect::games::Ports;
 use boards::{Light, Pairs, Quiz, Run, seed};
 use import::Personal;
 use serde_json::{Value, json};
@@ -165,6 +168,8 @@ enum Play {
     Table(Box<table::Table>),
     Party(Box<party::Party>),
     Setup(shelf::Route),
+    Lobby,
+    Receive,
     Display,
     Light(Light),
     Pairs(Pairs),
@@ -366,15 +371,15 @@ impl Games {
             Personal::MemoryNes(_) | Personal::MemoryHandheld(_) | Personal::MemoryCart(..)
                 if cfg!(target_os = "tvos") || android_tv() =>
             {
-                "Game controller required"
+                "Phone or controller"
             }
             Personal::MemoryCart(kind, _) => return format!("{}  ·  Play here", kind.name()),
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Personal::Cart(kind, _) => return format!("{}  ·  Session only", kind.name()),
+            Personal::Cart(kind, _) => return format!("{}  ·  Local play", kind.name()),
             Personal::MemoryNes(_) => "NES  ·  Play here",
             Personal::MemoryHandheld(_) => "Game Boy or Game Boy Color  ·  Play here",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
-            Personal::Handheld(_) => "Game Boy or Game Boy Color  ·  Session only",
+            Personal::Handheld(_) => "Game Boy or Game Boy Color  ·  Local play",
             Personal::Chip(_) | Personal::SuperChip(_) => "Play here  ·  No controller required",
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Steam(_) => "Steam required  ·  Controls vary by game",
@@ -391,9 +396,9 @@ impl Games {
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             Personal::Nes(..) => {
                 if self.suspended.as_ref().is_some_and(|(i, _)| *i == index) {
-                    "Resume here  ·  Session only"
+                    "Resume here  ·  Local play"
                 } else {
-                    "Play here  ·  Session only"
+                    "Play here  ·  Local play"
                 }
             }
         }
@@ -447,6 +452,9 @@ impl Games {
     }
     fn pause(&mut self) {
         self.pause = Some(0);
+        if let Some(room) = &self.room {
+            room.pause(true);
+        }
         if let Some(Play::Nes(game)) = &mut self.play {
             game.silence()
         }
@@ -497,6 +505,9 @@ impl Games {
         self.access.activate();
         if let Some(Play::Nes(mut game)) = self.play.take() {
             game.suspend();
+            if game.save_failed() {
+                self.notice = "Battery save failed. Your previous save is unchanged.".into();
+            }
             if !game.stopped {
                 self.suspended = Some((self.index, game));
             }
@@ -513,27 +524,65 @@ impl Games {
     fn sharing(&self) -> bool {
         self.pad.status & 256 != 0
     }
+    fn receive_cartridge(&mut self) {
+        let Some((title, game)) = self.room.as_ref().and_then(room::Room::accept_cartridge) else {
+            self.leave();
+            self.notice = "Unsupported cartridge. Check its format and try again.".into();
+            return;
+        };
+        let index = self
+            .personal
+            .iter()
+            .position(|p| import::same(p, &game))
+            .unwrap_or(self.personal.len());
+        self.add(title, game);
+        if index < self.personal.len() {
+            self.start(BUILTINS + index, false);
+        }
+        if !matches!(self.play, Some(Play::Nes(_))) {
+            self.leave();
+            self.notice =
+                "Couldn’t load the cartridge. Check the format and library limits.".into();
+        }
+    }
     fn can_invite(&self) -> bool {
-        CONNECT
-            && (matches!(self.play, Some(Play::Quiz(_) | Play::Chip(_)))
-                || matches!(&self.play, Some(Play::Table(t)) if t.remote_board().is_some() && !t.finished()))
+        matches!(self.play, Some(Play::Nes(_)))
+            || CONNECT
+                && (matches!(self.play, Some(Play::Quiz(_) | Play::Chip(_)))
+                    || matches!(&self.play, Some(Play::Table(t)) if t.remote_board().is_some() && !t.finished()))
     }
     fn options(&self) -> Vec<&'static str> {
         let mut items = vec!["Resume"];
-        if !matches!(self.play, Some(Play::Display)) {
+        if !matches!(self.play, Some(Play::Display | Play::Lobby | Play::Receive)) {
             items.push("Restart")
         }
         if self.index == CLASSICS && matches!(self.play, Some(Play::Chip(_))) {
             items.push("Reset cave puzzle");
         }
-        if self.can_invite() {
-            items.push(if self.room.is_some() {
-                "Close room"
-            } else if matches!(self.play, Some(Play::Table(_))) {
-                "Invite opponent"
+        if let Some(Play::Nes(console)) = &self.play {
+            items.push(if console.scanlines {
+                "Turn off scanlines"
             } else {
-                "Invite phones"
-            })
+                "Turn on scanlines"
+            });
+        }
+        if self.can_invite() {
+            if let Some(Play::Nes(console)) = &self.play
+                && self.room.is_none()
+            {
+                items.push("Use phone as Player 1");
+                if console.supports_second_pad() {
+                    items.extend(["Use phone as Player 2", "Use two phones"]);
+                }
+            } else {
+                items.push(if self.room.is_some() {
+                    "Close room"
+                } else if matches!(self.play, Some(Play::Table(_))) {
+                    "Invite opponent"
+                } else {
+                    "Invite phones"
+                })
+            }
         }
         #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
         if matches!(self.play, Some(Play::Nes(_)))
@@ -633,10 +682,8 @@ impl Games {
                         Play::Chip(Box::new(vm))
                     }
                     Some(personal) if personal.console() => {
-                        #[cfg(target_os = "tvos")]
-                        if self.pad.read() & 128 == 0 {
-                            self.notice="Pair a game controller in Apple TV Settings to play this cartridge.".into();
-                            return;
+                        if restart && let Some(Play::Nes(game)) = &mut self.play {
+                            game.checkpoint();
                         }
                         let cached = (!restart
                             && self.suspended.as_ref().is_some_and(|(i, _)| *i == index))
@@ -666,6 +713,15 @@ impl Games {
                         // Drain the previous console before attaching the replacement.
                         drop(self.play.take());
                         game.resume(self.pad.status);
+                        // Offer a scoped phone invitation when the TV has no physical pad.
+                        if self.room.is_none()
+                            && (cfg!(target_os = "tvos") || android_tv())
+                            && self.pad.read() & 128 == 0
+                            && !cfg!(test)
+                        {
+                            self.room =
+                                Some(room::Room::start(room::Service::Controller(Ports::One)));
+                        }
                         Play::Nes(game)
                     }
                     Some(
@@ -718,11 +774,24 @@ impl Games {
                     vm.press(4)
                 }
             }
+            "Turn on scanlines" | "Turn off scanlines" => {
+                if let Some(Play::Nes(console)) = &mut self.play {
+                    console.scanlines = !console.scanlines;
+                }
+            }
             "Close room" => {
                 self.room = None;
                 if let Some(Play::Table(t)) = &mut self.play {
                     t.set_remote(false)
                 }
+            }
+            "Use phone as Player 1" | "Use phone as Player 2" | "Use two phones" => {
+                let ports = match label {
+                    "Use phone as Player 2" => Ports::Two,
+                    "Use two phones" => Ports::Both,
+                    _ => Ports::One,
+                };
+                self.room = Some(room::Room::start(room::Service::Controller(ports)));
             }
             "Invite opponent" => {
                 if let Some(Play::Table(t)) = &mut self.play {
@@ -740,6 +809,13 @@ impl Games {
                 ))
             }
             _ => {}
+        }
+        if self.pause.is_none()
+            && label != "Resume"
+            && label != "Restart"
+            && let Some(Play::Nes(game)) = &mut self.play
+        {
+            game.resume(self.pad.status)
         }
     }
     #[cfg(all(test, feature = "render-tests"))]
@@ -781,10 +857,33 @@ impl Games {
             }
             return;
         }
+        if matches!(self.play, Some(Play::Lobby)) {
+            if let Some(system) = self.room.as_ref().and_then(room::Room::claim_game) {
+                self.play_example(system);
+                if !matches!(self.play, Some(Play::Nes(_))) {
+                    self.leave();
+                    self.notice = "Couldn’t open that game. Try it from Emulators.".into();
+                }
+            }
+            return;
+        }
         let sharing = self.sharing();
         match self.play.as_mut() {
             Some(Play::Nes(game)) => {
-                if let Some(frame) = game.tick(delta, self.pad.status) {
+                let Some((phones, assigned)) =
+                    self.room.as_ref().map_or(Some(([0, 0], 0)), |room| {
+                        room.pads(now, game.frame_due(delta), game.layout())
+                    })
+                else {
+                    return;
+                };
+                game.second_pad(phones[1]);
+                let local = if assigned & 1 != 0 {
+                    0
+                } else {
+                    self.pad.status
+                };
+                if let Some(frame) = game.tick(delta, local | phones[0]) {
                     self.image = Some(frame)
                 }
             }
@@ -938,6 +1037,21 @@ impl Bluefin {
                 self.games.network.cancel();
                 self.selected = 0;
             }
+            Row::Remote => {
+                self.browse(Shelf::Remote);
+                self.changed(cx);
+                return;
+            }
+            Row::Receive => {
+                self.games.play = Some(Play::Receive);
+                self.games.image = None;
+                self.games.room = Some(room::Room::start(room::Service::Receive));
+            }
+            Row::PhonePlay => {
+                self.games.play = Some(Play::Lobby);
+                self.games.image = None;
+                self.games.room = Some(room::Room::start(room::Service::Picker));
+            }
             Row::Phone => {
                 self.games.play = Some(Play::Display);
                 self.games.cursor = 5;
@@ -1045,6 +1159,8 @@ impl Bluefin {
             } else if select {
                 route.open(g, cx)
             }
+        } else if back && matches!(g.play, Some(Play::Receive | Play::Lobby)) {
+            g.leave()
         } else if back {
             #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
             if matches!(g.play, Some(Play::External)) {
@@ -1138,6 +1254,10 @@ impl Bluefin {
                         }
                     }
                 }
+                Play::Receive if select && g.room.as_ref().is_some_and(room::Room::received) => {
+                    g.receive_cartridge();
+                }
+                Play::Receive | Play::Lobby => {}
                 Play::Display => {
                     if let Some(d) = direction {
                         g.cursor = boards::step(g.cursor, d).unwrap_or(g.cursor)
@@ -1165,7 +1285,11 @@ impl Bluefin {
                         vm.press(k as u8)
                     }
                 }
-                Play::Nes(game) => game.key(key, true),
+                Play::Nes(game) => {
+                    if !g.room.as_ref().is_some_and(room::Room::phone_one) {
+                        game.key(key, true)
+                    }
+                }
                 #[cfg(not(any(target_family = "wasm", target_os = "tvos")))]
                 Play::External => {
                     if select {

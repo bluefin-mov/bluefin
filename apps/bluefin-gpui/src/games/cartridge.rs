@@ -68,6 +68,8 @@ pub struct Player {
     core: Core,
     pub video: Video,
     pub sound: Sound,
+    save: Session,
+    second_pad: u32,
 }
 
 #[derive(Default)]
@@ -124,23 +126,46 @@ impl AudioOutput for Sound {
     }
 }
 
-// SRAM remains in the emulated cartridge throughout play and suspension.
-// Like Bluefin's other console players, ending a session discards it.
-struct Session;
+// Core save callbacks update a bounded memory buffer. Persistence happens on
+// checkpoints rather than on the emulation thread for each SRAM write.
+struct Session {
+    key: String,
+    data: Option<Vec<u8>>,
+    saved: Option<Vec<u8>>,
+    dirty: bool,
+}
 impl SaveWriter for Session {
     type Err = &'static str;
-    fn load_bytes(&mut self, _: &str) -> Result<Vec<u8>, Self::Err> {
-        Err("New session")
+    fn load_bytes(&mut self, ext: &str) -> Result<Vec<u8>, Self::Err> {
+        if ext != "sav" {
+            return Err("Unsupported save kind");
+        }
+        self.data.clone().ok_or("No saved battery")
     }
-    fn persist_bytes(&mut self, _: &str, _: &[u8]) -> Result<(), Self::Err> {
+    fn persist_bytes(&mut self, ext: &str, data: &[u8]) -> Result<(), Self::Err> {
+        if ext != "sav" || data.len() > 256 * 1024 {
+            return Err("Unsupported save kind or size");
+        }
+        if self.data.as_deref() != Some(data) {
+            self.data = Some(data.to_vec());
+            self.dirty = true;
+        }
         Ok(())
     }
     fn load_serialized<D: bincode::Decode<()>>(&mut self, _: &str) -> Result<D, Self::Err> {
-        Err("New session")
+        Err("No serialized saves")
     }
     fn persist_serialized<E: bincode::Encode>(&mut self, _: &str, _: E) -> Result<(), Self::Err> {
-        Ok(())
+        Err("No serialized saves")
     }
+}
+pub(super) fn save_identity(kind: Kind, rom: &[u8]) -> String {
+    let rom = if rom.len() % 1024 == 512 {
+        &rom[512..]
+    } else {
+        rom
+    };
+    super::saves::identity(kind.name(), rom)
 }
 
 fn advance<E: EmulatorTrait>(
@@ -148,13 +173,14 @@ fn advance<E: EmulatorTrait>(
     inputs: E::Inputs,
     video: &mut Video,
     sound: &mut Sound,
+    save: &mut Session,
 ) -> Option<()> {
     let mut poller = ConstantInputPoller(&inputs);
     sound.0.clear();
     // A tick advances at least one CPU cycle. Cap runaway frames, including
     // programs that reconfigure display timing before vertical blank.
     for _ in 0..160_000 {
-        match core.tick(video, sound, &mut poller, &mut Session).ok()? {
+        match core.tick(video, sound, &mut poller, save).ok()? {
             TickEffect::FrameRendered => return Some(()),
             TickEffect::None => {}
         }
@@ -167,6 +193,14 @@ impl Player {
         if !kind.accepts(rom.len()) {
             return None;
         }
+        let key = save_identity(kind, &rom);
+        let data = super::saves::load(&key);
+        let mut save = Session {
+            saved: data.clone(),
+            data,
+            key,
+            dirty: false,
+        };
         if rom.len() % 1024 == 512 {
             rom.drain(..512);
         }
@@ -198,10 +232,7 @@ impl Player {
                     allow_simultaneous_run_select: false,
                 };
                 Core::HuCard(Box::new(PcEngineEmulator::create(
-                    rom,
-                    None,
-                    config,
-                    &mut Session,
+                    rom, None, config, &mut save,
                 )))
             }
             _ => {
@@ -229,8 +260,7 @@ impl Player {
                     allow_opposing_joypad_directions: false,
                     cheat_codes: vec![],
                 };
-                let mut sega =
-                    SmsGgEmulator::create(Some(rom), None, hardware, config, &mut Session);
+                let mut sega = SmsGgEmulator::create(Some(rom), None, hardware, config, &mut save);
                 sega.update_audio_output_frequency(48_000);
                 Core::Sega(Box::new(sega))
             }
@@ -243,9 +273,34 @@ impl Player {
                 ..Default::default()
             },
             sound: Sound::default(),
+            save,
+            second_pad: 0,
         })
     }
 
+    pub fn checkpoint(&mut self) -> bool {
+        if !self.save.dirty {
+            return true;
+        }
+        let Some(data) = &self.save.data else {
+            return true;
+        };
+        if data.is_empty() {
+            self.save.dirty = false;
+            return true;
+        }
+        if !super::saves::save(&self.save.key, data, &mut self.save.saved) {
+            return false;
+        }
+        self.save.dirty = false;
+        true
+    }
+    pub fn supports_second_pad(&self) -> bool {
+        matches!(self.kind, Kind::MasterSystem | Kind::Sg1000)
+    }
+    pub fn second_pad(&mut self, state: u32) {
+        self.second_pad = if self.supports_second_pad() { state } else { 0 };
+    }
     pub fn frame(&mut self, held: u32) -> Option<()> {
         let down = |bit: u32| held & bit != 0;
         match &mut self.core {
@@ -258,7 +313,19 @@ impl Player {
                 input.p1.button1 = down(16);
                 input.p1.button2 = down(4096);
                 input.pause = down(1024);
-                advance(core.as_mut(), input, &mut self.video, &mut self.sound)
+                input.p2.up = self.second_pad & 1 != 0;
+                input.p2.down = self.second_pad & 2 != 0;
+                input.p2.left = self.second_pad & 4 != 0;
+                input.p2.right = self.second_pad & 8 != 0;
+                input.p2.button1 = self.second_pad & 16 != 0;
+                input.p2.button2 = self.second_pad & 4096 != 0;
+                advance(
+                    core.as_mut(),
+                    input,
+                    &mut self.video,
+                    &mut self.sound,
+                    &mut self.save,
+                )
             }
             Core::HuCard(core) => {
                 let mut input = pce_config::PceInputs::default();
@@ -270,7 +337,13 @@ impl Player {
                 input.p1.button2 = down(4096);
                 input.p1.run = down(1024);
                 input.p1.select = down(2048);
-                advance(core.as_mut(), input, &mut self.video, &mut self.sound)
+                advance(
+                    core.as_mut(),
+                    input,
+                    &mut self.video,
+                    &mut self.sound,
+                    &mut self.save,
+                )
             }
         }
     }

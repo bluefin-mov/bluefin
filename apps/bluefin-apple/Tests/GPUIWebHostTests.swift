@@ -216,6 +216,37 @@ import WebKit
         }
     }
 
+    func testGameRoomRelayPolicyInInstalledDocument() async throws {
+        try XCTSkipUnless(GPUIWebSession.isBundled, "Stage the GPUI web release to exercise WebKit")
+        try await withBundledApp(session()) { view in
+            // Read the actual document policy from a local violation. No live dial.
+            let value = try await view.callAsyncJavaScript("""
+                const policy = new Promise(resolve => {
+                    const report = event => {
+                        if (event.effectiveDirective === 'connect-src') resolve(event.originalPolicy)
+                    }
+                    document.addEventListener('securitypolicyviolation', report)
+                    setTimeout(() => {
+                        document.removeEventListener('securitypolicyviolation', report)
+                        resolve('')
+                    }, 2000)
+                })
+                try { await fetch('data:text/plain,blocked') } catch {}
+                return (await policy).split(';').map(item => item.trim())
+                    .find(item => item.startsWith('connect-src ')) || ''
+                """, arguments: [:], in: nil, contentWorld: .page)
+            let rule = try XCTUnwrap(value as? String)
+            let relays = rule.split(separator: " ").map(String.init).filter { $0.contains("iroh.link") }
+            XCTAssertEqual(Set(relays), [
+                "https://use1-1.relay.n0.iroh.link/ping", "wss://use1-1.relay.n0.iroh.link/relay",
+                "https://usw1-1.relay.n0.iroh.link/ping", "wss://usw1-1.relay.n0.iroh.link/relay"
+            ])
+            for wildcard in ["*", "https:", "wss:"] {
+                XCTAssertFalse(rule.split(separator: " ").contains(Substring(wildcard)))
+            }
+        }
+    }
+
     func testBundledRustAppStartsInWebKit() async throws {
         try XCTSkipUnless(GPUIWebSession.isBundled, "Stage the GPUI web release to exercise WebKit")
         try await withBundledApp(session()) { view in

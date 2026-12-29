@@ -104,6 +104,12 @@ enum Hardware {
 }
 pub struct Console {
     hardware: Hardware,
+    save_key: String,
+    last_save: Option<Vec<u8>>,
+    save_age: f64,
+    save_failed: bool,
+    save_blocked: bool,
+    second_pad: u32,
     audio: Option<GameAudio>,
     step: f64,
     elapsed: f64,
@@ -111,6 +117,7 @@ pub struct Console {
     pulses: u32,
     blocked: u32,
     pub stopped: bool,
+    pub scanlines: bool,
     running: bool,
 }
 
@@ -138,12 +145,27 @@ impl Console {
         } else {
             1000. / 50.007
         };
-        Some(Self::from_hardware(Hardware::Nes(Box::new(deck)), step))
+        let key = saves::identity("nes", data);
+        let loaded = saves::load(&key);
+        let blocked = loaded
+            .as_ref()
+            .is_some_and(|bytes| deck.sram().len() != bytes.len());
+        if !blocked && let Some(bytes) = &loaded {
+            deck.set_sram(bytes);
+        }
+        Some(Self::from_hardware(
+            Hardware::Nes(Box::new(deck)),
+            step,
+            key,
+            loaded,
+            blocked,
+        ))
     }
     pub fn handheld(data: Vec<u8>) -> Option<Box<Self>> {
         if !handheld_supported(&data) {
             return None;
         }
+        let key = saves::identity("gb", &data);
         let cart = Cartridge::try_from_bytes(data).ok()?;
         let color = cart.supports_cgb();
         let model = if color {
@@ -152,17 +174,29 @@ impl Console {
             Model::default()
         };
         let mut gb = Box::new(GameBoy::with_cartridge(model, cart, None).ok()?);
+        let loaded = saves::load(&key);
+        let blocked = loaded.as_ref().is_some_and(|bytes| {
+            gb.import_sav(bytes, vibe_emu_core::cartridge::BatteryClock::Emulated)
+                .is_err()
+        });
         let audio = gb.enable_audio(48000);
         Some(Self::from_hardware(
             Hardware::Handheld(gb, audio, color),
             1000. * 70224. / 4194304.,
+            key,
+            loaded,
+            blocked,
         ))
     }
     pub fn cartridge(kind: cartridge::Kind, data: Vec<u8>) -> Option<Box<Self>> {
+        let key = cartridge::save_identity(kind, &data);
         let player = cartridge::Player::new(kind, data)?;
         Some(Self::from_hardware(
             Hardware::Cartridge(Box::new(player)),
             1000. / 60.,
+            key,
+            None,
+            false,
         ))
     }
     pub fn aspect(&self) -> f32 {
@@ -174,9 +208,9 @@ impl Console {
     }
     pub fn engine(&self) -> &'static str {
         match &self.hardware {
-            Hardware::Nes(_) => "TetaNES 1.0.0 · Session only",
-            Hardware::Handheld(..) => "vibe-emu-core 0.1.0 · Session only",
-            Hardware::Cartridge(_) => "jgenesis 0.15.1 · Session only",
+            Hardware::Nes(_) => "TetaNES 1.0.0 · Battery saves on this device",
+            Hardware::Handheld(..) => "vibe-emu-core 0.1.0 · Battery saves on this device",
+            Hardware::Cartridge(_) => "jgenesis 0.15.1 · Battery saves on this device",
         }
     }
     pub fn controls(&self) -> &'static str {
@@ -215,9 +249,21 @@ impl Console {
             ),
         }
     }
-    fn from_hardware(hardware: Hardware, step: f64) -> Box<Self> {
+    fn from_hardware(
+        hardware: Hardware,
+        step: f64,
+        save_key: String,
+        last_save: Option<Vec<u8>>,
+        save_blocked: bool,
+    ) -> Box<Self> {
         Box::new(Self {
             hardware,
+            last_save,
+            save_blocked,
+            save_key,
+            save_age: 0.,
+            save_failed: false,
+            second_pad: 0,
             audio: None,
             step,
             elapsed: step,
@@ -225,8 +271,58 @@ impl Console {
             pulses: 0,
             blocked: 0,
             stopped: false,
+            scanlines: false,
             running: false,
         })
+    }
+    /// Battery RAM is saved separately from the cartridge and machine state.
+    /// A failed write preserves the prior two versions and is retried later.
+    pub fn checkpoint(&mut self) -> bool {
+        self.save_age = 0.;
+        if self.save_blocked {
+            self.save_failed = true;
+            return false;
+        }
+        let data = match &mut self.hardware {
+            Hardware::Nes(deck) => Some(deck.sram().to_vec()),
+            Hardware::Handheld(gb, ..) => gb.export_sav(std::time::SystemTime::UNIX_EPOCH),
+            Hardware::Cartridge(cart) => {
+                self.save_failed = !cart.checkpoint();
+                return !self.save_failed;
+            }
+        };
+        self.save_failed = data
+            .filter(|d| !d.is_empty())
+            .is_some_and(|d| !saves::save(&self.save_key, &d, &mut self.last_save));
+        !self.save_failed
+    }
+    pub fn save_failed(&self) -> bool {
+        self.save_failed
+    }
+    pub fn layout(&self) -> room::Layout {
+        use cartridge::Kind;
+        match &self.hardware {
+            Hardware::Cartridge(c) => match c.kind {
+                Kind::MasterSystem => room::Layout::MasterSystem,
+                Kind::GameGear => room::Layout::GameGear,
+                Kind::Sg1000 => room::Layout::Sg1000,
+                Kind::PcEngine => room::Layout::PcEngine,
+            },
+            _ => room::Layout::Classic,
+        }
+    }
+    pub fn supports_second_pad(&self) -> bool {
+        match &self.hardware {
+            Hardware::Nes(_) => true,
+            Hardware::Cartridge(cart) => cart.supports_second_pad(),
+            Hardware::Handheld(..) => false,
+        }
+    }
+    pub fn second_pad(&mut self, state: u32) {
+        self.second_pad = if self.supports_second_pad() { state } else { 0 };
+        if let Hardware::Cartridge(cart) = &mut self.hardware {
+            cart.second_pad(self.second_pad);
+        }
     }
     pub fn resume(&mut self, pad: u32) {
         self.running = true;
@@ -238,6 +334,8 @@ impl Console {
         }
     }
     pub fn silence(&mut self) {
+        self.checkpoint();
+        self.second_pad(0);
         self.running = false;
         #[cfg(target_os = "tvos")]
         super::tv_console::active(false);
@@ -273,7 +371,14 @@ impl Console {
             self.keyboard &= !bit;
         }
     }
+    pub fn frame_due(&self, delta: f64) -> bool {
+        !self.stopped && self.elapsed + delta >= self.step
+    }
     pub fn tick(&mut self, delta: f64, pad: u32) -> Option<Arc<RenderImage>> {
+        self.save_age += delta.max(0.).min(1000.);
+        if self.save_age >= 10000. {
+            self.checkpoint();
+        }
         self.blocked &= pad;
         self.elapsed += delta;
         if self.elapsed < self.step || self.stopped {
@@ -299,6 +404,10 @@ impl Console {
                     let input = deck.joypad_mut(Player::One);
                     for (bit, button) in BUTTONS {
                         input.set_button(button, held & bit != 0)
+                    }
+                    let input = deck.joypad_mut(Player::Two);
+                    for (bit, button) in BUTTONS {
+                        input.set_button(button, self.second_pad & bit != 0);
                     }
                     if deck.clock_frame().is_err() {
                         self.stopped = true;
@@ -360,7 +469,22 @@ impl Console {
                 image::RgbaImage::from_raw(160, 144, bytes)?
             }
         };
-        Some(image_for(frame))
+        if !self.scanlines {
+            return Some(image_for(frame));
+        }
+        // Fuse the optional shadow rows with GPUI's required RGBA to BGRA swizzle.
+        let mut frame = frame;
+        for (i, row) in frame.rows_mut().enumerate() {
+            for p in row {
+                p.0.swap(0, 2);
+                if i % 2 != 0 {
+                    for c in &mut p.0[..3] {
+                        *c -= *c / 4;
+                    }
+                }
+            }
+        }
+        Some(Arc::new(RenderImage::new([image::Frame::new(frame)])))
     }
 }
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -372,6 +496,56 @@ mod tests {
             };
             deck
         }
+    }
+    #[test]
+    fn battery_ram_restores_without_a_machine_snapshot_or_rom() {
+        let mut rom = input_sample::cartridge();
+        rom[6] |= 2;
+        let mut one = Console::new(&rom).unwrap();
+        let Hardware::Nes(deck) = &mut one.hardware else {
+            panic!()
+        };
+        let size = deck.sram().len();
+        assert!(size > 0);
+        let ram = vec![0x5a; size];
+        deck.set_sram(&ram);
+        let saved = deck.sram().to_vec();
+        let mut two = Console::new(&rom).unwrap();
+        let Hardware::Nes(deck) = &mut two.hardware else {
+            panic!()
+        };
+        deck.set_sram(&saved);
+        assert_eq!(deck.sram(), ram);
+        assert!(two.supports_second_pad());
+        two.second_pad(16 | 4);
+        two.silence();
+        assert_eq!(two.second_pad, 0);
+
+        let mut rom = vec![0; 32768];
+        rom[0x100..0x102].copy_from_slice(&[0x18, 0xfe]);
+        rom[0x147] = 9; // ROM + RAM + battery
+        rom[0x149] = 2; // 8 KiB
+        let mut one = Console::handheld(rom.clone()).unwrap();
+        let Hardware::Handheld(gb, ..) = &mut one.hardware else {
+            panic!()
+        };
+        let initial = gb.export_sav(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(initial.len(), 8192);
+        let ram = vec![0x3c; initial.len()];
+        gb.import_sav(&ram, vibe_emu_core::cartridge::BatteryClock::Emulated)
+            .unwrap();
+        let saved = gb.export_sav(std::time::SystemTime::UNIX_EPOCH).unwrap();
+        let mut two = Console::handheld(rom).unwrap();
+        assert!(!two.supports_second_pad());
+        let Hardware::Handheld(gb, ..) = &mut two.hardware else {
+            panic!()
+        };
+        gb.import_sav(&saved, vibe_emu_core::cartridge::BatteryClock::Emulated)
+            .unwrap();
+        assert_eq!(
+            gb.export_sav(std::time::SystemTime::UNIX_EPOCH).unwrap(),
+            ram
+        );
     }
     #[test]
     fn homebrew_handheld_frames_without_boot_firmware() {

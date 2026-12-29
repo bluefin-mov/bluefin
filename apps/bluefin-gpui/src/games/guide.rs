@@ -3,6 +3,12 @@ use super::*;
 
 impl Games {
     pub(super) fn instructions(&self) -> &'static str {
+        if matches!(self.play, Some(Play::Receive)) {
+            return "Scan with your phone, pick a supported game and confirm Send. Check the system and size here, then choose Add and play. Your phone becomes Player 1. Leave the room to stop receiving.";
+        }
+        if matches!(self.play, Some(Play::Lobby)) {
+            return "Scan with one phone. Tap Join, then pick a game. It runs here. Use Menu on this screen to pause or exit.";
+        }
         if let Some((_, tip)) = self.current_example() {
             return tip;
         }
@@ -15,12 +21,12 @@ impl Games {
             }
             Some(Play::Nes(_)) => {
                 if android_tv() {
-                    return "Pair a game controller in TV settings. Press Select for the console's Select button. Progress lasts for this session.";
+                    return "Use a phone in Menu or pair a controller in TV settings. Press Select for the console's Select button. Games with battery saves can keep progress on this device.";
                 }
                 #[cfg(target_os = "tvos")]
-                return "Connect a Bluetooth controller in Apple TV Settings before playing a cartridge. Use the D-pad or left stick to move, A and B for game actions, Options for Select and Menu for Start. Press Y or the Siri Remote Back button to pause. Progress lasts for this session.";
+                return "Scan a phone invitation or pair a Bluetooth controller. Use the D-pad or left stick to move, A and B for game actions, Options for Select and Menu for Start. Press Y or the Siri Remote Back button to pause. Games with battery saves can keep progress on this device.";
                 #[cfg(not(target_os = "tvos"))]
-                return "Use the D-pad or arrow keys to move. The bottom and right face buttons are A and B. On the keyboard use X and Z. Enter starts and Space selects. Use Y or Escape for Menu. On touch screens hold the labeled buttons. Progress lasts for this session.";
+                return "Use the D-pad or arrow keys to move. The bottom and right face buttons are A and B. On the keyboard use X and Z. Enter starts and Space selects. Use Y or Escape for Menu. On touch screens hold the labeled buttons. Games with battery saves can keep progress on this device.";
             }
             _ => {}
         }
