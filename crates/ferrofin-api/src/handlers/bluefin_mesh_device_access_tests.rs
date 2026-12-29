@@ -1877,7 +1877,7 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
         .approve_browser(request, PublicKey::of(&device).unwrap().id())
         .unwrap();
     let tip = ledger.commit(&approval).unwrap();
-    let mut strict = Service::new(f.db.clone(), "https://accounts.example", address.clone())
+    let strict = Service::new(f.db.clone(), "https://accounts.example", address.clone())
         .await
         .unwrap();
     let at = now();
@@ -1906,16 +1906,17 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
             .write_all(data)
             .unwrap();
     }
-    let receiver = membership::Receiver::from_directory(
-        root.to_path_buf(),
-        target.clone(),
-        strict.authority,
-        strict.generation,
+    let strict = Service::new_signed_receiver(
+        f.db.clone(),
+        address.clone(),
+        ReceiverCustody {
+            directory: root.to_path_buf(),
+            witness: root.join("last-approved"),
+            first_activation: true,
+        },
     )
     .await
-    .unwrap()
     .unwrap();
-    Arc::get_mut(&mut strict).unwrap().receiver = Some(receiver);
     let library = Arc::new(AccessLibraryFixture {
         user: viewer.user.into(),
     });

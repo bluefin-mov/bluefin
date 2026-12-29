@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 const ERROR: &str =
     "Cannot unlock the Bluefin credential vault. Restore its key and saved records together.";
 
-fn key_directory(_root: &Path) -> Result<PathBuf> {
+pub(crate) fn key_directory(_root: &Path) -> Result<PathBuf> {
     #[cfg(test)]
     let dir = _root.join("test-keys");
     #[cfg(all(not(test), target_os = "windows"))]
@@ -42,7 +42,7 @@ fn key_directory(_root: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn read(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn read(path: &Path, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
     let meta = fs::symlink_metadata(path).map_err(|_| ERROR)?;
     if !meta.is_file() || meta.len() > limit as u64 {
         return Err(ERROR.into());
@@ -69,7 +69,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+pub(crate) fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let dir = path.parent().ok_or(ERROR)?;
     let temp = dir.join(format!("staging-{}.tmp", Uuid::new_v4()));
     let mut file = options()
@@ -163,7 +163,8 @@ pub(crate) fn unlock(
                     json["revision"] == rev && json.get("journal").is_some()
                 }
                 Record::Installation => json["deviceSeed"].is_string(),
-                Record::ServerIdentity | Record::Membership(_) | Record::MemberSecret => false,
+                Record::ServerIdentity | Record::Membership(_) | Record::MemberSecret
+                | Record::MembershipAnchor | Record::MembershipDelivery(_) => false,
             };
         crate::desktop_account_vault::erase(&mut json);
         if !valid {

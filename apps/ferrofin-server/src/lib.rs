@@ -656,9 +656,12 @@ async fn serve_once(
     iroh_config: Option<&bluefin_iroh_server::Config>,
     mesh_config: Option<&mesh_connect::Config>,
 ) -> anyhow::Result<bool> {
-    // Evaluate the explicit, dedicated receiver profile before database work
-    // or opening a listener. Never fall back to the compatibility server.
-    let receiver_only = std::env::var_os("BLUEFIN_CONNECT_RECEIVER_DIR").is_some();
+    let membership = mesh_connect::receiver_directory(
+        &config.data_dir,
+        mesh_config,
+        std::env::var_os("BLUEFIN_CONNECT_RECEIVER_DIR").map(Into::into),
+    )?;
+    let receiver_only = membership.is_some();
     if receiver_only {
         anyhow::ensure!(
             mesh_config.is_some_and(|m| m.relay_callout.is_none())
@@ -841,27 +844,34 @@ async fn serve_once(
     let mesh = if let Some(mesh_config) = mesh_config {
         let result = async {
             let bound = mesh_connect::Bound::bind(mesh_config).await?;
-            let account =
-                match ferrofin_api::handlers::bluefin_mesh_accounts::Service::new_for_builtin_keys(
+            use ferrofin_api::handlers::bluefin_mesh_accounts::Service;
+            let activation = if let Some(directory) = membership {
+                Service::new_signed_receiver(db.clone(), bound.address()?, directory).await
+            } else {
+                Service::new_for_builtin_keys(
                     db.clone(),
                     config.published_url.as_deref(),
                     bound.address()?,
                     mesh_config.web_launch_url.as_deref(),
                     mesh_config.native_passkeys.as_ref(),
-                )
-                .await
-                {
-                    Ok(account) => account,
-                    Err(error) => {
-                        bound.close().await;
-                        return Err(anyhow::Error::from(error));
-                    }
-                };
+                ).await
+            };
+            let account = match activation {
+                Ok(account) => account,
+                Err(error) => {
+                    bound.close().await;
+                    return Err(anyhow::Error::from(error));
+                }
+            };
             if account.receiver_only() != receiver_only {
                 bound.close().await;
                 anyhow::bail!("Connect receiver configuration changed during activation");
             }
             let device_links = if receiver_only {
+                if let Err(error) = mesh_connect::remember_adoption(&config.data_dir, mesh_config) {
+                    bound.close().await;
+                    return Err(error);
+                }
                 None
             } else {
                 match bound.device_links(db.clone(), mesh_config).await {

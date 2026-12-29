@@ -130,3 +130,37 @@ fn pinned_library() {
     kani::cover!(!ok && expected == observed && storage);
     kani::cover!(!ok && expected.viewer == observed.viewer && expected.folder != observed.folder);
 }
+
+#[kani::proof]
+fn receiver_activation() {
+    let mesh: bool = kani::any();
+    let compat: bool = kani::any();
+    let pin: bool = kani::any();
+    let adopted: bool = kani::any();
+    let mode = ReceiverMode::select(mesh, compat, pin, adopted);
+    assert!(matches!(mode, Some(ReceiverMode::Signed)) == (mesh && !compat),
+            "signed listener by default");
+    assert!(matches!(mode, Some(ReceiverMode::Compatibility)) == (mesh && compat && !pin && !adopted),
+            "no compatibility after adoption");
+    assert!(matches!(mode, Some(ReceiverMode::Standalone)) == (!mesh && !compat && !pin && !adopted),
+            "no standalone after adoption");
+    kani::cover!(matches!(mode, Some(ReceiverMode::Signed)) && adopted);
+    kani::cover!(mode.is_none() && compat && adopted);
+    kani::cover!(matches!(mode, Some(ReceiverMode::Compatibility)));
+}
+
+#[kani::proof]
+fn receiver_rotation() {
+    let a:i64 = kani::any();
+    let b:i64 = kani::any();
+    let c:i64 = kani::any();
+    let d:i64 = kani::any();
+    let prior:u64 = kani::any();
+    let seq:u64 = kani::any();
+    let ok = narrows_lease((a,b),(c,d),prior,seq);
+    assert!(ok == (a > 0 && a <= c && c < d && d <= b && prior != 0 && prior <= seq),
+            "no extended lease or stale head");
+    kani::cover!(ok && prior == seq);
+    kani::cover!(ok && prior < seq && d < b);
+    kani::cover!(!ok && prior > seq);
+}

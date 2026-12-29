@@ -21,7 +21,7 @@ struct Record {
 }
 
 pub(crate) struct Vault {
-    directory: PathBuf,
+    pub(crate) directory: PathBuf,
     _lease: File,
     revision: u64,
     committed: Option<Vec<u8>>,

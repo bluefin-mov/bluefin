@@ -729,6 +729,43 @@ impl Owner {
     }
     async fn execute(&mut self, command: Command, screen: Option<&ConnectScreen>) -> Result<Value> {
         match command {
+            Command::JoinBrowser { id } => {
+                use mesh_connect::{browser::PqcEndpoint, membership::consent::{BrowserJoin, SERVICE}};
+                if !self.remember || !restricted_browser() || self.profile.mesh_paused
+                    || self.protocols_suspended {
+                    return Err("Open a remembered browser and resume Connect first.".into());
+                }
+                let route = self.profile.peer_routes.iter()
+                    .find(|route| crate::device_link_journal::hex(&route.peer.endpoint_id) == id
+                        && self.profile.peers.contains(&route.peer))
+                    .ok_or("Pair this browser with the approving device first.")?;
+                let address = route.address(SERVICE).map_err(failure)?;
+                let installation = crate::mesh::membership_installation().await?;
+                let identity = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
+                let policy = RelayPolicy::allowlist(relays().await?).map_err(failure)?;
+                ensure_current()?;
+                let endpoint = PqcEndpoint::device_client_with_policy(&identity, policy)
+                    .await.map_err(failure)?;
+                let exchange = async {
+                    let mut channel = endpoint.connect_server(&address).await.map_err(failure)?;
+                    ensure_current()?;
+                    let mut next = self.profile.clone();
+                    let join = BrowserJoin::prepare(&mut next, &installation, &mut channel)
+                        .await.map_err(failure)?;
+                    ensure_current()?;
+                    self.commit(next.clone()).await?;
+                    join.finish(&mut next, &mut channel).await.map_err(failure)?;
+                    ensure_current()?;
+                    if !restricted_browser() {
+                        return Err("This browser profile changed. Reopen the remembered browser.".into());
+                    }
+                    self.commit(next).await
+                };
+                let result = n0_future::time::timeout(Duration::from_secs(120), exchange).await;
+                endpoint.close().await;
+                result.map_err(|_| "Approval timed out. Resume from the same linked device.")??;
+                crate::mesh::library_links::wake();
+            }
             Command::RequestMembership { server, account, head } => {
                 if !self.remember || !restricted_browser() {
                     return Err("Choose Remember this browser before requesting approval.".into());
@@ -928,6 +965,9 @@ impl Owner {
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 enum Command {
     Status,
+    JoinBrowser {
+        id: String,
+    },
     RequestMembership {
         server: String,
         account: [u8; 32],

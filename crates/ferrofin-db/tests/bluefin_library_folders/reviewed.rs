@@ -247,20 +247,16 @@ async fn a_changed_collection_at_the_same_id_needs_a_new_review() {
 async fn an_unreviewed_automatic_share_is_not_grandfathered() {
     let (_temp, url, mut c) = seed().await;
     assert!(!review(&mut c, Review::Check).await.unwrap().prepared);
-    c.close().await.unwrap();
-    let db = Database::connect(&url).await.unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM BluefinRetainedGrants")
-            .fetch_one(db.pool())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM BluefinCurrentSessions")
-            .fetch_one(db.pool())
-            .await
-            .unwrap(),
-        0
-    );
+    assert!(Database::connect(&url).await.is_err());
+    let preserved: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT max(version) FROM _sqlx_migrations),
+        (SELECT count(*) FROM BluefinDeviceAccess),
+        (SELECT count(*) FROM BluefinPasskeyLibraries),
+        (SELECT count(*) FROM sqlite_schema WHERE name='BluefinRetainedGrants')",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(preserved, (71, 2, 1, 0));
+    assert!(!review(&mut c, Review::Check).await.unwrap().prepared);
 }

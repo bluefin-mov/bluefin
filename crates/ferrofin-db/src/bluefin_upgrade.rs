@@ -161,11 +161,42 @@ pub(crate) async fn migrate(db: &mut SqliteConnection, migrations: &Migrator) ->
     )
     .fetch_one(&mut *db)
     .await?;
-    if !meta || marker(db).await?.is_none() {
+    if !meta {
+        migrations.run(db).await?;
+        return Ok(());
+    }
+    let v71: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_sqlx_migrations')",
+    )
+    .fetch_one(&mut *db)
+    .await?
+        && sqlx::query_scalar::<_, i64>("SELECT coalesce(max(version),0) FROM _sqlx_migrations")
+            .fetch_one(&mut *db)
+            .await?
+            == 71;
+    if !v71 && marker(db).await?.is_none() {
         migrations.run(db).await?;
         return Ok(());
     }
     let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
+    if marker(&mut tx).await?.is_none() {
+        // Do not let a lost review turn a routine upgrade into a bulk withdrawal.
+        // Leave the old schema and every credential untouched for owner review.
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM BluefinDeviceAccess a
+             JOIN BluefinMeshSessions s ON s.Id=a.SessionId
+             WHERE a.State='consumed' AND s.Revoked=0 AND s.Expires>?)",
+        )
+        .bind(chrono::Utc::now().timestamp_millis())
+        .fetch_one(&mut *tx)
+        .await?;
+        if live {
+            return Err(changed());
+        }
+        migrations.run(&mut *tx).await?;
+        tx.commit().await?;
+        return Ok(());
+    }
     let (rows, digest) = snapshot(&mut tx).await?;
     if marker(&mut tx).await? != Some(digest) {
         return Err(changed());

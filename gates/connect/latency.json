@@ -1,0 +1,12 @@
+{
+  "schema": "omnidia-forge-local-ci/v1",
+  "name": "bluefin-game-latency",
+  "workdir": ".",
+  "steps": [
+    {"id":"revision","argv":["git","rev-parse","HEAD","HEAD^{tree}"]},
+    {"id":"clean","argv":["bash","-ec","test -z \"$(git status --porcelain)\""]},
+    {"id":"toolchain","argv":["rustc","-vV"]},
+    {"id":"room","env":{"CARGO_TARGET_DIR":"target/ci-connect","CARGO_PROFILE_TEST_DEBUG":"0"},"argv":["bash","-ec","cargo test --locked -p mesh-connect --features native-account,mesh-protocols,update-host --lib -- --ignored --exact native::rooms::tests::game_room_loopback_latency --test-threads=1 --nocapture 2>&1"],"timeout_seconds":2400},
+    {"id":"clean-after","argv":["bash","-ec","test -z \"$(git status --porcelain)\""]}
+  ]
+}

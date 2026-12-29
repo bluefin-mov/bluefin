@@ -10,6 +10,9 @@ pub(crate) struct Config {
     /// Existing owner-only directory; the reused identity store enforces
     /// no symlinks, 0700 parent, 0600 file and one live process lease.
     pub secret_seed_file: PathBuf,
+    /// Legacy issuance is only available before adopting signed membership.
+    #[serde(default)]
+    pub compatibility_only: bool,
     pub bind_address: SocketAddr,
     #[serde(default)]
     pub relay_urls: Vec<String>,
@@ -152,6 +155,112 @@ impl CalloutRuntime {
         self.state.admissions.lock().await.clear();
     }
 }
+fn marked(path: &std::path::Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Select the trust boundary once, before restore, startup HTTP or any
+/// credential issuer. An absent mesh configuration must not undo adoption.
+pub(crate) fn receiver_directory(
+    data: &std::path::Path,
+    mesh: Option<&Config>,
+    provisioned: Option<PathBuf>,
+) -> Result<Option<ferrofin_api::handlers::bluefin_mesh_accounts::ReceiverCustody>> {
+    use bluefin_mesh_connect::resource_grant::ReceiverMode;
+    use ferrofin_api::handlers::bluefin_mesh_accounts::ReceiverCustody;
+    let custody = mesh
+        .map(|m| {
+            m.secret_seed_file
+                .parent()
+                .context("Missing Connect key directory")
+        })
+        .transpose()?;
+    let witness = custody.map(|c| c.join(".bluefin-membership-head"));
+    let adopted = witness.as_deref().map(marked).transpose()?.unwrap_or(false)
+        || marked(&data.join(".bluefin-signed-membership"))?
+        || custody
+            .map(|c| marked(&c.join(".bluefin-signed-membership")))
+            .transpose()?
+            .unwrap_or(false);
+    let default = custody.map(|c| c.join("membership"));
+    let provisioned_here =
+        provisioned.is_some() || default.as_deref().map(marked).transpose()?.unwrap_or(false);
+    match ReceiverMode::select(
+        mesh.is_some(),
+        mesh.is_some_and(|m| m.compatibility_only),
+        provisioned_here,
+        adopted,
+    ) {
+        None if mesh.is_none() => {
+            anyhow::bail!("Signed Connect membership requires the mesh listener")
+        }
+        None => anyhow::bail!("Cannot activate compatibility credentials for a signed receiver"),
+        Some(ReceiverMode::Standalone | ReceiverMode::Compatibility) => return Ok(None),
+        Some(ReceiverMode::Signed) => {}
+    }
+    let directory = provisioned
+        .or(default)
+        .context("Missing Connect membership directory")?;
+    ensure!(
+        directory.is_absolute()
+            && directory.join("current.sha256").is_file()
+            && directory.join("members.json").is_file(),
+        "Provision signed Connect membership before starting this listener"
+    );
+    let witness = witness.context("Missing Connect key directory")?;
+    ensure!(
+        !adopted || witness.is_file(),
+        "Missing independently retained Connect policy head"
+    );
+    Ok(Some(ReceiverCustody {
+        directory,
+        witness,
+        first_activation: !adopted,
+    }))
+}
+
+/// Persist the admission floor in both the data and installation roots.
+/// Neither file contains a secret or acts as a source of positive authority.
+pub(crate) fn remember_adoption(data: &std::path::Path, mesh: &Config) -> Result<()> {
+    use std::io::Write as _;
+    for base in [
+        mesh.secret_seed_file
+            .parent()
+            .context("Missing Connect key directory")?,
+        data,
+    ] {
+        let path = base.join(".bluefin-signed-membership");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                file.write_all(b"v1\n")?;
+                file.sync_all()?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = path.symlink_metadata()?;
+                ensure!(
+                    meta.is_file() && meta.len() == 3 && std::fs::read(path)? == b"v1\n",
+                    "Damaged Connect admission marker"
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+        #[cfg(unix)]
+        File::open(base)?.sync_all()?;
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn from_env() -> Result<Option<Self>> {
         let Some(path) = std::env::var_os("BLUEFIN_MESH_CONNECT_CONFIG") else {
@@ -281,9 +390,13 @@ impl Bound {
         app: axum::Router,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> Result<ferrofin_api::mesh_transport::Receipt> {
-        if state.mesh_accounts().is_some_and(|owner| owner.receiver_only()) {
+        if state
+            .mesh_accounts()
+            .is_some_and(|owner| owner.receiver_only())
+        {
             // No discovery responder, standalone peer, or host control socket.
-            let result = ferrofin_api::mesh_transport::run(self.endpoint.clone(), state, app, stop).await;
+            let result =
+                ferrofin_api::mesh_transport::run(self.endpoint.clone(), state, app, stop).await;
             self.close().await;
             return result.map_err(Into::into);
         }

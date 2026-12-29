@@ -243,6 +243,62 @@ viewer still needs its original parent. Normal expiration, withdrawal,
 account policy and collection removal continue to apply. The migration grants
 no new request, storage, sharing, Remote or machine privileges.
 
+## Keep a known household connected during the schema 71 upgrade
+
+An account passkey signs in its owner. A saved library contains a separate
+sealed recovery record for a device grant. Revoking the grant also removes
+that recovery record. The upgrade can preserve both when the operator
+recognizes the entire current roster and approves its existing media scope.
+
+Use the local tool **before** starting a newer server. Choose a server
+release with the reviewed-share migration. Earlier releases cannot consume
+the review. Keep a consistent backup of the database and instance configuration.
+From the corresponding source tree, set `DB` to the local database path and
+run these commands under the service account.
+
+```sh
+cargo build --locked -p ferrofin-db --example bluefin-share-review
+review="${CARGO_TARGET_DIR:-target}/debug/examples/bluefin-share-review"
+"$review" "$DB" --check
+"$review" "$DB" --rehearse
+```
+
+Check the existing devices and their access in the owner's Connect settings.
+The tool reports counts only. Rehearsal uses temporary disk space for a
+private database copy and opens the migrated copy twice. If all existing
+shares should continue, set `COUNT` to the reviewed active share count.
+A person may have more than one share.
+
+```sh
+"$review" "$DB" --prepare "$COUNT"
+"$review" "$DB" --check
+```
+
+Preparation records a digest of the current devices, grants, identities and
+eligible collections in server metadata. It does not issue invitations,
+modify sign-ins, change the live schema or enable automatic sharing.
+A matching review is consumed once by the updated server at startup. A
+changed roster or a failed validation rolls the transaction back. Recheck
+before trying again. To discard a pending review, run
+`"$review" "$DB" --cancel`. When live consumed shares need review, an absent review stops startup
+before migration. Do not remove identity or grant rows to make startup succeed. A completed revocation cannot be undone by this tool.
+
+The retained list contains only the existing movie, TV and music collections
+explicitly allowed for both accounts. Future collections need new approval.
+Existing private viewers keep their profiles. On first authenticated use,
+a link that previously used the library owner's profile receives an isolated
+viewer. Owner history and personal settings stay with the owner. A dependent
+viewer still needs its original parent. Normal expiration, withdrawal,
+account policy and collection removal continue to apply. The migration grants
+no new request, storage, sharing, Remote or machine privileges.
+
+A retained roster is a frozen compatibility scope. It cannot create a new
+Connect member or serve as a new share. New selections still require exact
+collection grants. Before adopting the signed listener, provision the
+separate account and installation pins for each retained session. Verify
+the viewer mapping and client support on an isolated copy. The application
+does not issue or accept combined Friend privileges.
+
 ## Download storage and permissions
 
 On the website, choose **Connect settings → Storage** or **Settings → Sources →

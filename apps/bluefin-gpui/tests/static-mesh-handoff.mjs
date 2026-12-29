@@ -126,7 +126,7 @@ async function startFixture() {
   writeFileSync(join(root, 'config/network.json'), JSON.stringify({ AutoDiscovery: false, EnableRemoteAccess: true }))
   writeFileSync(join(root, 'mesh.json'), JSON.stringify({
     secret_seed_file: join(root, 'identity/key'), bind_address: '127.0.0.1:' + udp.address().port,
-    relay_urls: [relay], allow_experimental_pqc: true
+    relay_urls: [relay], compatibility_only: true, allow_experimental_pqc: true
   }))
   tcp.close()
   udp.close()
@@ -186,9 +186,27 @@ async function startFixture() {
     .Items.some(item => item.Name === 'Bluefin Relay Fixture'))
   if (bridge) return (await admin('POST','/Bluefin/Connect/Devices',{action:'issue',lifetimeSeconds:300})).code
   await until(() => existsSync(join(root, 'identity/control.sock')))
-  const invite = await admin('POST', '/Bluefin/Accounts/Mesh/Invite', {
-    intent: 'device_connect', includeImages: false, lifetimeSeconds: 300
-  })
+  // A disposable native reviewer verifies exactly one outstanding prompt
+  // for this request. Never use a real operator socket or browser credential.
+  const path = '/Bluefin/Accounts/Mesh/Invite'
+  const body = { intent: 'device_connect', includeImages: false, lifetimeSeconds: 300 }
+  const prompt = await admin('POST', path, body, 428)
+  assert.equal(prompt.code, 'native_approval_required')
+  assert.equal(prompt.action, 'Issue an invitation')
+  const inbox = await owner({action:'pendingApprovals'})
+  assert.equal(inbox.length, 1)
+  const [entry] = inbox
+  assert(entry.id === prompt.id && entry.action === prompt.action && entry.approved === false)
+  const digest = createHash('sha256')
+  for (const part of ['POST', path, '', JSON.stringify(body)]) {
+    const length = Buffer.alloc(8)
+    length.writeBigUInt64BE(BigInt(Buffer.byteLength(part)))
+    digest.update(length).update(part)
+  }
+  assert(entry.requestDigest === digest.digest('hex'), 'Invitation review did not match')
+  assert((await owner({action:'approveRequest',id:prompt.id})).approved === true)
+  const invite = await admin('POST', path, body)
+  assert.deepEqual(await owner({action:'pendingApprovals'}), [])
   assert(invite.code && invite.singleUse && invite.intent === 'device_connect')
   return invite.code
 }
