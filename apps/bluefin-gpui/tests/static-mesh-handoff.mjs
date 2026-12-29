@@ -135,7 +135,7 @@ async function startFixture() {
     BLUEFIN_LOCAL_CONNECT_SOCKET:join(root, 'identity/control.sock'),
     ...(selected ? { BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT:selected } : {}),
     ...(ownerPlayback ? {BLUEFIN_OWNER_PLAYBACK:'1'} : {}),
-    ...(env.BLUEFIN_TEST_STORAGE || automaticStorage || ownerPlayback ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
+    ...(env.BLUEFIN_TEST_STORAGE || automaticStorage || ownerPlayback || friends ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
     PATH: env.PATH, TMPDIR: root, FERROFIN_BIND_ADDR: '127.0.0.1', FERROFIN_PORT: String(port),
     FERROFIN_DATA_DIR: join(root, 'data'), FERROFIN_CONFIG_DIR: join(root, 'config'),
     FERROFIN_CACHE_DIR: join(root, 'cache'), FERROFIN_WEB_DIR: join(root, 'web'),
@@ -768,11 +768,7 @@ async function storageTest(b,c) {
   console.log('Verified pinned owner, grant and withdrawal, encrypted two-block download, restore and deletion')
 }
 
-// In this fixture the server owns the library, the first browser has a
-// direct grant, and the second receives separate library approval.
-async function automaticStorageTest(direct) {
-  stage = 'Private download destination after direct approval'
-  await until(()=>!!db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n)
+function storageFixture() {
   const {account} = db.prepare('SELECT UserId account FROM BluefinMeshSessions LIMIT 1').get()
   writeFileSync(join(root,'data/policy.json'),JSON.stringify({
     account,verifier:'5'.repeat(64),quota:'unlimited'
@@ -781,15 +777,44 @@ async function automaticStorageTest(direct) {
     .filter(d=>d.isDirectory() && /^[0-9a-f]{64}$/.test(d.name))
     .flatMap(d=>readdirSync(join(root,'data',d.name)).filter(f=>f.endsWith('.data'))
       .map(f=>join(root,'data',d.name,f)))
-  const save = page=>page.evaluate(async()=>{
+  const save = (page, quota = 10000000)=>page.evaluate(async quota=>{
     Object.defineProperty(navigator.storage,'estimate',{
-      configurable:true,value:async()=>({quota:10000000,usage:0})
+      configurable:true,value:async()=>({quota,usage:0})
     })
     const sample = new Uint8Array(1048651).fill(90)
     await window.bluefinLocalDownloads.save(new Response(sample,{
       headers:{'content-type':'text/plain','content-length':String(sample.length)}
     }),'encrypted fixture.txt')
-  })
+  }, quota)
+  return {records,save}
+}
+
+async function friendStorageTest(friend, guest) {
+  const {records,save} = storageFixture()
+  stage = 'Friend has room for their own encrypted download'
+  await save(friend)
+  assert.equal(records().length, 0)
+  stage = 'Friend uses sponsored storage when their device is full'
+  await save(friend, 0)
+  assert.equal(records().length, 1)
+  const [record] = records()
+  const bytes = readFileSync(record)
+  assert.equal(bytes.length, 1048651+56)
+  assert(!bytes.includes(Buffer.alloc(256,90)))
+  assert(!readFileSync(record.replace('.data','.index')).includes(Buffer.from('encrypted fixture')))
+  stage = 'Read-only guest cannot use sponsored storage'
+  await save(guest, 0)
+  assert.deepEqual(records(), [record])
+  assert(readFileSync(record).equals(bytes))
+  console.log('Friend kept the first save locally and used encrypted server storage when full. Guest wrote no server data.')
+}
+
+// In this fixture the server owns the library, the first browser has a
+// direct grant, and the second receives separate library approval.
+async function automaticStorageTest(direct) {
+  stage = 'Private download destination after direct approval'
+  await until(()=>!!db.prepare('SELECT count(*) n FROM BluefinPasskeyLibraries').get().n)
+  const {records,save} = storageFixture()
   await save(direct)
   assert.equal(records().length,0)
   await assert.rejects(owner({action:'directResources',enabled:true}),/Library owner command failed/)
@@ -1069,6 +1094,7 @@ try {
   if (friends) {
     await restore(b,'B after reload',1)
     const c = await receive('C',await issue(b,'B'),3,b)
+    await friendStorageTest(b,c)
     const grants = db.prepare("SELECT a.FriendAccess,v.CanRequest,v.CanStore FROM BluefinDeviceAccess a JOIN BluefinSessionViewers v ON a.SessionId=v.SessionId ORDER BY a.FriendAccess DESC").all()
     assert.deepEqual(grants.map(row => Object.values(row)),[[1,1,1],[0,0,0]])
     await a.context().close()

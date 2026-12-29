@@ -103,7 +103,10 @@ BLUEFIN_TEST_FRIENDS=1 BLUEFIN_TEST_SHORT_WEB=1 node tests/static-mesh-handoff.m
 The test compares the browser review with the disposable host’s pending
 request before approval. It checks the account, selected movie, requested byte
 range and permissions across reloads. It uses a different passkey for each
-browser and exercises direct playback after both issuers close.
+browser and exercises direct playback after both issuers close. It also
+changes the browser’s reported free space and checks the server’s encrypted
+files. Only a friend whose device reports insufficient space should write a
+copy to the server in automatic mode. A guest must leave that copy unchanged.
 
 A QR photo is read locally. The camera action uses the system photo
 picker. The site never opens a camera stream. Browsers with Web Bluetooth
