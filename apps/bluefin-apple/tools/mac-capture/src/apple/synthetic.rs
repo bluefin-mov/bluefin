@@ -164,7 +164,7 @@ mod tests {
         assert!(first.keyframe);
         assert!(
             first
-                .annex_b
+                .into_annex_b()
                 .windows(5)
                 .any(|s| s[0..4] == [0, 0, 0, 1] && s[4] & 31 == 7)
         );

@@ -44,6 +44,7 @@ bool bf_native_run_authorized(const BFCall *,const uint8_t *,const uint8_t *,
    Stop revokes immediately. Freeing the encoder also retires its call. */
 BFEncoder *bf_native_stream_encoder(const BFCall *,uint32_t,uint32_t,uint32_t,uint32_t);
 int32_t bf_native_submit(BFEncoder *,void *,int64_t,bool);
+uint64_t bf_native_discarded(const BFEncoder *);
 bool bf_native_drain(BFEncoder *);
 void bf_native_encoder_free(BFEncoder *);
 #endif

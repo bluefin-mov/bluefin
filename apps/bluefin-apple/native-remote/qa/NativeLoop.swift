@@ -287,12 +287,15 @@ struct NativeLoop {
         print("submit_fps=\(Double(samples.count-initial)/elapsed) \(summary(Array(samples.dropFirst(initial))))")
         if local || reflect {
             print("metal_frames=\(sink.outputs) invalid=\(sink.invalid) fps=\(Double(rendered-decodedStart)/elapsed) \(summary(Array(sink.ages.dropFirst(decodedStart))))")
-            guard sink.outputs==samples.count && sink.invalid==0 && sink.ages.allSatisfy({ $0 >= 0 }) else {exit(8)}
+            let discarded = Int(producer.discarded)
+            print("discarded_reference_frames=\(discarded)")
+            guard sink.outputs + discarded == samples.count && sink.invalid==0 && sink.ages.allSatisfy({ $0 >= 0 }) else {exit(8)}
         }
         if testServices {
             probe.verify()
             guard !output.input([1]) && !capture.audio(now(), silence) else {fail("post_stop_services")}
         }
+        if producer.discarded > 0 && !args.contains("exercise-recovery") {fail("encoded_frames_lost")}
         if samples.count <= hz {exit(9)}
     }
 }

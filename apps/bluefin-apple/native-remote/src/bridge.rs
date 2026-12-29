@@ -348,6 +348,30 @@ pub unsafe extern "C" fn bf_native_input(
     unsafe { call.as_ref() }.is_some_and(|c| c.input(unsafe { slice::from_raw_parts(data, n) }))
 }
 
+// Only the ordered encoder callback mutates the reference state. The
+// capture producer can observe it between submissions, including when
+// an already submitted delta is still in flight behind an oversized IDR.
+#[cfg(any(test, target_os = "macos", target_abi = "macabi"))]
+#[derive(Default)]
+struct References {
+    need_idr: AtomicBool,
+    discarded: std::sync::atomic::AtomicU64,
+}
+#[cfg(any(test, target_os = "macos", target_abi = "macabi"))]
+impl References {
+    fn send(&self, oversized: bool, idr: bool) -> bool {
+        if oversized || (!idr && self.need_idr.load(Ordering::Acquire)) {
+            self.need_idr.store(true, Ordering::Release);
+            self.discarded.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if idr {
+            self.need_idr.store(false, Ordering::Release);
+        }
+        true
+    }
+}
+
 #[cfg(any(target_os = "macos", target_abi = "macabi"))]
 mod capture {
     use super::*;
@@ -356,6 +380,7 @@ mod capture {
     pub struct StreamEncoder {
         call: Arc<Call>,
         session: Encoder,
+        references: Arc<References>,
     }
 
     impl Drop for StreamEncoder {
@@ -382,8 +407,18 @@ mod capture {
             return ptr::null_mut();
         }
         let output = call.clone();
+        let references = Arc::new(References::default());
+        let chain = references.clone();
         let session = Encoder::interactive(w, h, hz, rate).and_then(|encoder| {
             encoder.with_delivery(move |result| {
+                if output.ended() {
+                    return false;
+                }
+                if let Ok(unit) = &result
+                    && !chain.send(unit.oversized(), unit.keyframe)
+                {
+                    return true;
+                }
                 if result
                     .and_then(|unit| unit.into_native_packet())
                     .is_ok_and(|packet| output.submit(packet))
@@ -398,6 +433,7 @@ mod capture {
         session.map_or(ptr::null_mut(), |session| {
             Box::into_raw(Box::new(StreamEncoder {
                 call: call.clone(),
+                references,
                 session,
             }))
         })
@@ -435,6 +471,7 @@ mod capture {
         {
             return 0;
         }
+        let force = force || enc.references.need_idr.load(Ordering::Acquire);
         match unsafe { enc.session.try_submit(pixel, pts, force) } {
             Ok(accepted) if !c.ended() => i32::from(accepted),
             _ => {
@@ -442,6 +479,14 @@ mod capture {
                 -1
             }
         }
+    }
+
+    /// # Safety
+    /// The serial producer must own the encoder during this read.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn bf_native_discarded(encoder: *const StreamEncoder) -> u64 {
+        unsafe { encoder.as_ref() }
+            .map_or(0, |enc| enc.references.discarded.load(Ordering::Acquire))
     }
 
     /// # Safety
@@ -471,6 +516,22 @@ mod capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_reference_requires_an_in_budget_idr() {
+        let r = References::default();
+        assert!(r.send(false, true));
+        for key in [false, true] {
+            assert!(!r.send(true, key));
+            assert!(!r.send(false, false));
+            assert!(!r.send(true, true));
+            assert!(r.need_idr.load(Ordering::Acquire));
+            assert!(r.send(false, true));
+            assert!(!r.need_idr.load(Ordering::Acquire));
+            assert!(r.send(false, false));
+        }
+        assert_eq!(r.discarded.load(Ordering::Acquire), 6);
+    }
 
     #[test]
     fn pending_compression_and_unacknowledged_packets_share_the_window() {

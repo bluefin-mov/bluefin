@@ -287,6 +287,7 @@ final class NativeRemoteCapture: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     // On the same serial producer as encode. Stop revokes without flushing.
+    var discarded: UInt64 { encoder.map { bf_native_discarded($0) } ?? 0 }
     func drain() -> Bool {
         guard let encoder else { return false }
         return bf_native_drain(encoder)

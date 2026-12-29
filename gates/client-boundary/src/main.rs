@@ -20,6 +20,25 @@ const LOCAL_MANIFESTS: &[&str] = &[
     "apps/bluefin-android/rust/Cargo.toml",
     "apps/bluefin-universal/Cargo.toml",
 ];
+// Only these two reviewed application libraries may supply native Remote.
+// Check the name and exact non-redirected path together, even on Android.
+const REMOTE_LIBS: &[(&str, &str)] = &[
+    (
+        "bluefin-native-remote",
+        "apps/bluefin-apple/native-remote/Cargo.toml",
+    ),
+    (
+        "bluefin-remote-mac-capture",
+        "apps/bluefin-apple/tools/mac-capture/Cargo.toml",
+    ),
+];
+const REMOTE_SOURCES: &[&str] = &[
+    "apps/bluefin-apple/native-remote/src",
+    "apps/bluefin-apple/native-remote/NativeRemote.h",
+    "apps/bluefin-apple/native-remote/approval",
+    "apps/bluefin-apple/tools/mac-capture/src",
+    "apps/bluefin-gpui/desktop/host/src/protocol.rs",
+];
 const SHARED_SOURCE_ROOTS: &[&str] = &[
     "apps/bluefin-apple/rust/src",
     "apps/bluefin-apple/iroh-modern/src",
@@ -134,7 +153,32 @@ const YOUTUBE_BOUNDARY_REQUIREMENTS: &[&str] = &[
     ".onDisappear { model.stop() }",
 ];
 
+// The GPUI shell and the legacy gateway predate native Remote. Pin all
+// bytes, including navigation, message dispatch and teardown, so no new
+// web bridge or origin can be introduced by reusing a filename.
+const REVIEWED_APPLE_SURFACES: &[(&str, &str)] = &[
+    (
+        "apps/bluefin-apple/Sources/GPUIWebHost.swift",
+        "6064b056b94a2522ce0604d167dffadc8f19760453b21c11d794e0004c573de9",
+    ),
+    (
+        "apps/bluefin-apple/Sources/RemoteView.swift",
+        "510eae3159112c9a2c98abea09efe8d3ab05116563cc9bccc92086ed28d911f4",
+    ),
+];
+
 fn check_apple_web_source(relative: &str, text: &str) -> Result<(), &'static str> {
+    if let Some((_, expected)) = REVIEWED_APPLE_SURFACES
+        .iter()
+        .find(|(path, _)| *path == relative)
+    {
+        use sha2::{Digest, Sha256};
+        return if format!("{:x}", Sha256::digest(text.as_bytes())) == *expected {
+            Ok(())
+        } else {
+            Err("Apple web surface changed and needs review")
+        };
+    }
     if !NATIVE_WEB_MARKERS
         .iter()
         .any(|marker| text.contains(marker))
@@ -243,7 +287,16 @@ fn check_sources(path: &Path) -> Result<usize, Box<dyn Error>> {
     Ok(1)
 }
 
+#[cfg(test)]
 fn check_packages(repo: &Path, metadata: &serde_json::Value) -> Result<usize, Box<dyn Error>> {
+    check_client_packages(repo, metadata, "apple")
+}
+
+fn check_client_packages(
+    repo: &Path,
+    metadata: &serde_json::Value,
+    client: &str,
+) -> Result<usize, Box<dyn Error>> {
     if !metadata["resolve"]["nodes"].is_array() {
         return Err("Cargo must return a resolved dependency graph".into());
     }
@@ -263,6 +316,21 @@ fn check_packages(repo: &Path, metadata: &serde_json::Value) -> Result<usize, Bo
         }
         if name == "iroh" && !package["source"].is_null() {
             return Err("Native clients must select the reviewed local Iroh source".into());
+        }
+        if let Some((_, relative)) = REMOTE_LIBS.iter().find(|(expected, _)| *expected == name) {
+            let path = Path::new(
+                package["manifest_path"]
+                    .as_str()
+                    .ok_or("Manifest missing")?,
+            );
+            if !matches!(client, "apple" | "android")
+                || !package["source"].is_null()
+                || path != repo.join(relative)
+                || path.canonicalize()? != path
+            {
+                return Err("Unreviewed native Remote dependency".into());
+            }
+            continue;
         }
         if package["source"].is_null() {
             let manifest = Path::new(
@@ -321,9 +389,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "Native Cargo graph resolution failed; inspect cargo metadata locally".into(),
             );
         }
-        let packages = check_packages(&repo, &serde_json::from_slice(&output.stdout)?)?;
+        let packages =
+            check_client_packages(&repo, &serde_json::from_slice(&output.stdout)?, client.name)?;
+        let remote = match client.name {
+            "apple" | "android" => REMOTE_SOURCES,
+            _ => &[],
+        };
         let mut sources = 0;
-        for root in SHARED_SOURCE_ROOTS.iter().chain(client.sources) {
+        for root in SHARED_SOURCE_ROOTS
+            .iter()
+            .chain(client.sources)
+            .chain(remote)
+        {
             let path = repo.join(root);
             sources += check_sources(&path).map_err(|error| {
                 format!("Cannot inspect native source {}: {error}", path.display())
@@ -344,6 +421,49 @@ fn main() -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reviewed_surfaces_are_not_filename_exceptions() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap();
+        for (path, _) in REVIEWED_APPLE_SURFACES {
+            let source = fs::read_to_string(root.join(path)).unwrap();
+            assert!(check_apple_web_source(path, &source).is_ok());
+            assert!(check_apple_web_source("Sources/Unrelated.swift", &source).is_err());
+            for suffix in [" ", "\nimport WebKit", "\nwebView.evaluateJavaScript(code)"] {
+                assert!(check_apple_web_source(path, &format!("{source}{suffix}")).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn native_remote_is_local_reviewed_and_scanned() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        for (name, relative) in REMOTE_LIBS {
+            let mut g = json!({"resolve":{"nodes":[]}, "packages":[{
+                "name":name, "source":null, "manifest_path":repo.join(relative)
+            }]});
+            for client in ["apple", "android"] {
+                assert_eq!(check_client_packages(&repo, &g, client).unwrap(), 1);
+            }
+            assert!(check_client_packages(&repo, &g, "universal").is_err());
+            g["packages"][0]["source"] = json!("registry+https://example.invalid");
+            assert!(check_packages(&repo, &g).is_err());
+            g["packages"][0]["source"] = json!(null);
+            g["packages"][0]["manifest_path"] = json!(repo.join("crates/ferrofin-api/Cargo.toml"));
+            assert!(check_packages(&repo, &g).is_err());
+        }
+        for source in REMOTE_SOURCES {
+            assert!(check_sources(&repo.join(source)).unwrap() > 0);
+        }
+    }
 
     #[test]
     fn direct_service_calls_and_renamed_local_dependencies_are_rejected() {
