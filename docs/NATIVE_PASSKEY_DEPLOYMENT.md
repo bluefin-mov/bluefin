@@ -4,9 +4,14 @@ Normal Bluefin Connect creates or reuses Bluefin's own installation key.
 It does not need an Apple/Android platform passkey, RP domain or Associated
 Domains. See [Bluefin identity and Connect](BLUEFIN_IDENTITY_CONNECT.md).
 
-The instructions below apply only to optional legacy WebAuthn distribution
-tooling. They are not prerequisites for normal Connect or for packaging an
-application that uses the built-in Bluefin identity.
+The opt-in [native Apple Remote build](../apps/bluefin-apple/native-remote/README.md#signed-device-qualification)
+also requires the personal web passkey. Follow its signed-pair checks for the
+Remote association. Ordinary Connect device keys and library access alone
+cannot authorize a desktop.
+
+The remaining instructions cover optional WebAuthn distribution tooling.
+They are not prerequisites for normal Connect or for packaging an application
+that uses the built-in Bluefin identity.
 
 ## Prepare the distribution identity
 

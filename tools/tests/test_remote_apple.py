@@ -21,7 +21,7 @@ class RemoteAppleTests(unittest.TestCase):
                     BluefinPasskeyRelyingPartyID='bluefin.mov')
         app = prefix + '.' + bundle
         key = 'application-identifier' if bundle == apple.IOS else 'com.apple.application-identifier'
-        signed = {apple.TEAM: team, key: app, apple.DOMAINS: [apple.SERVICE]}
+        signed = {apple.TEAM: team, key: app, apple.DOMAINS: [apple.SERVICE], apple.GROUP: True}
         now = datetime(2026, 1, 2)
         profile = dict(CreationDate=now - timedelta(days=1), ExpirationDate=now + timedelta(days=1),
                        TeamIdentifier=[team], ApplicationIdentifierPrefix=[prefix],
@@ -49,6 +49,8 @@ class RemoteAppleTests(unittest.TestCase):
                 (('profile', 'ExpirationDate'), datetime(2026, 1, 2)),
                 (('profile', 'CreationDate'), datetime(2026, 1, 3)),
                 (('profile', 'Entitlements', apple.DOMAINS), []),
+                (('profile', 'Entitlements', apple.GROUP), False),
+                (('signed', apple.GROUP), 'true'),
                 (('profile', 'Entitlements', apple.TEAM), 'ABCDE12346'),
                 (('profile', 'Entitlements', 'application-identifier'), 'ABCDE98765.*'),
                 (('signed', 'application-identifier'), 'ABCDE98765.*'),

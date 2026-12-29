@@ -21,6 +21,7 @@ require = config.require
 
 TEAM = 'com.apple.developer.team-identifier'
 DOMAINS = 'com.apple.developer.associated-domains'
+GROUP = 'com.apple.developer.group-session'
 SERVICE = 'webcredentials:bluefin.mov'
 IOS = 'mov.bluefin.app'
 MAC = 'mov.bluefin.app.mac'
@@ -59,6 +60,10 @@ def identity(team, bundle, info, signed, profile, leaf, now):
     require(allowed == '*' or (isinstance(allowed, list) and
             (SERVICE in allowed or '*' in allowed)), 'Profile does not allow Associated Domains')
     require(signed.get(DOMAINS) == [SERVICE], 'Incorrect signed webcredentials domain')
+    # Both Bluefin targets also include SharePlay. Check their declared
+    # capabilities separately from the domain needed for the passkey.
+    require(grants.get(GROUP) is True and signed.get(GROUP) is True,
+            'Group Activities missing from this Bluefin target or its profile')
     return app
 
 

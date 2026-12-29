@@ -5,6 +5,19 @@ use super::ScreenRole;
 // PRODUCTION_NATIVE_GRANT
 
 #[kani::proof]
+fn bounded_capture_credits() {
+    let (pending, sent, window): (usize, usize, usize) = kani::any();
+    let ok = has_frame_credit(pending, sent, window);
+    let used = pending as u128 + sent as u128;
+    assert!(ok == (used < 4 && used < window as u128),
+            "compression and transport must share all picture credits");
+    kani::cover!(ok && pending == 1 && sent == 2);
+    kani::cover!(!ok && pending == 2 && sent == 2 && window > 4);
+    kani::cover!(!ok && pending == 1 && sent == 1 && window == 2);
+    kani::cover!(!ok && pending == usize::MAX && sent == usize::MAX);
+}
+
+#[kani::proof]
 fn bounded_view_only() {
     let mut grant = Grant {
         approved: kani::any(),

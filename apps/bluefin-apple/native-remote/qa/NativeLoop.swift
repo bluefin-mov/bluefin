@@ -139,27 +139,46 @@ struct NativeLoop {
         }
         guard connected.wait(timeout:.now()+(local ? 24:60)) == .success else {capture.stop();output.stop();exit(5)}
         var samples=[Int64]()
+        // In background QA jobs mach_wait_until can be coalesced over several
+        // frames. Count missed source deadlines separately from raw frame skips.
+        // This event source drives only generated pictures, never real capture.
+        let strict = args.contains("strict")
+        let signal = DispatchSemaphore(value: 0)
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .global(qos: .userInteractive))
+        timer.setEventHandler { @Sendable in signal.signal() }
+        if strict {
+            timer.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / hz), leeway: .nanoseconds(0))
+        }
+        timer.resume()
+        defer { timer.cancel() }
         var scale = mach_timebase_info_data_t()
         precondition(mach_timebase_info(&scale) == KERN_SUCCESS)
         let ticks = mach_absolute_time()
         let start=now()
         var n=0
         var skipped=0
+        var missed=0
         var initial=0
         var decodedStart=0
         let warm=2
         while n<(duration+warm)*hz {
             let offset = UInt64(n) * 1_000_000_000 / UInt64(hz)
             let deadline = ticks + offset * UInt64(scale.denom) / UInt64(scale.numer)
-            while mach_absolute_time() < deadline { _ = mach_wait_until(deadline) }
+            while mach_absolute_time() < deadline {
+                if strict { signal.wait() }
+                else { _ = mach_wait_until(deadline) }
+            }
             let pts=now()
-            n=max(n,Int((pts-start)*Int64(hz)/1_000_000))
+            let due = min((duration+warm)*hz, max(n,Int((pts-start)*Int64(hz)/1_000_000)))
+            missed += due - n
+            n = due
+            if n == (duration+warm)*hz {break}
             if pts-start>=Int64(warm)*1_000_000 && initial==0 {
                 initial=samples.count
                 decodedStart=sink.lock.withLock {sink.outputs}
             }
             let status=producer.encode(pixels[n%16],pts:pts)
-            if status<0 {print("failed_frame=\(n)");capture.stop();output.stop();exit(6)}
+            if status<0 {print("accepted=\(samples.count) skipped=\(skipped) missed=\(missed) failed_frame=\(n)");capture.stop();output.stop();exit(6)}
             if status==1 {samples.append(now()-pts)} else {skipped+=1}
             n+=1
         }
@@ -172,6 +191,7 @@ struct NativeLoop {
         capture.stop()
         output.stop()
         guard done.wait(timeout:.now()+8) == .success else {exit(7)}
+        print("strict=\(strict) missed_deadlines=\(missed) planned=\((duration+warm)*hz)")
         print("width=\(w) height=\(h) target_hz=\(hz) duration_s=\(elapsed) warmup_s=\(warm) submitted=\(samples.count) backpressure=\(skipped)")
         print("submit_fps=\(Double(samples.count-initial)/elapsed) \(summary(Array(samples.dropFirst(initial))))")
         if local || reflect {

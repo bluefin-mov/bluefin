@@ -12,7 +12,8 @@ viewing. It cannot control the operating system or host across a restart.
 Use the existing Apple build jobs with `BLUEFIN_NATIVE_REMOTE=1` for both
 the Rust core and its matching app. Provisioned builds also require
 `BLUEFIN_PASSKEY_RP_ID=bluefin.mov`. The iOS and Mac Remote entitlements are
-selected only for these builds. The normal expanded Apple targets produce unsigned candidates. Verify the final signed app, provisioning profile and the
+selected only for these builds. The normal expanded Apple targets produce
+unsigned candidates. Verify the final signed app, provisioning profile and the
 [domain association](../../../docs/NATIVE_PASSKEY_DEPLOYMENT.md) before
 enabling distribution. Never infer domain approval from successful compilation.
 
@@ -28,7 +29,9 @@ for a new assertion when opening a native call.
 Select a confirmed device with a usable route in Remote. On the Mac, choose
 **Share this Mac** and a single system picker selection. On the viewer, choose
 **View screen** for the Mac. Both sides use the existing Connect routes and
-relay policy. Both must have a current route to the installation. Reconnect starts a new attempt with a fresh route check, passkey assertion, decoder and display layer. The host must select sharing again. Stop on
+relay policy. Both must have a current route to the installation. Reconnect starts a new attempt with a fresh route check,
+passkey assertion, decoder and display layer. The host must select sharing
+again. Stop on
 selection change, pause, retirement, backgrounding or closing the view.
 There is no wall-clock session cap. Failure deadlines and frame budgets remain.
 
@@ -58,7 +61,7 @@ python3 -B ../../tools/verify-remote-apple.py "$iphone" "$mac" --prepare "$RUN/a
 
 The verifier checks each signature and leaf against the embedded profile,
 the exact application identifier including its prefix, signing team, dates,
-target, RP and signed entitlement. It generates `apple-app-site-association`
+target, RP and signed entitlements. It generates `apple-app-site-association`
 in a fresh external directory. The JSON contains only public application IDs.
 Use the entire object as the Worker JSON binding `BLUEFIN_REMOTE_WEB_CREDENTIALS`
 in the [site release](../../bluefin-gpui/site/README.md#hosting). Never publish
@@ -83,7 +86,8 @@ The signed display grant precedes the first keyframe. The two-to-four frame
 window counts both hardware work and unacknowledged packets. Up to two
 pictures can be in compression at once. Only raw samples may be skipped.
 The ordered output queue holds completed pictures behind any earlier
-reference and retires the session on a missing or invalid completion. Acknowledgement follows the receiver callback. On iOS this reports
+reference and retires the session on a missing or invalid completion.
+Acknowledgement follows the receiver callback. On iOS this reports
 decoder consumption, which can include discarding an already decoded picture
 when the display layer is busy. It does not prove scan-out.
 
@@ -146,6 +150,13 @@ and reflect modes. It has no dependency on a paid relay.
   one monotonic clock. It excludes physical input and scan-out. The fixture
   shares test keys out of band and does not qualify personal passkey sign-in.
 
+For a generated source on the same Mac, run `lan_fixture local` in a
+fresh private directory followed by `native-loop local 1920 1080 60 60 strict`.
+Omit `strict` to compare the ordinary Mach wait with a strict dispatch timer.
+This changes only the generated source in the test. Check that submitted,
+backpressure and missed deadlines add up to planned frames, including the
+two-second warm-up. Achieved FPS excludes warm-up. A successful exit checks
+ordered delivery of admitted frames. It does not guarantee the target rate.
 
 For a Mac-only capture comparison, create a fresh local fixture for each
 run using `lan_fixture local`. Run `native-window local redraw 30` then

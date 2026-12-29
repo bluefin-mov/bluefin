@@ -135,3 +135,10 @@ negative checks remove the display prerequisite, weaken picture sequencing
 and accept a receipt in either direction. Raw packet parsing, transport,
 asynchronous scheduling, system authorization and rendering need separate
 tests. This harness does not establish operating system behavior.
+
+The capture credit harness imports the production admission function. For
+every pair of hardware and transport counts, including oversized counters,
+it checks that admitting one more picture fits both the adaptive window
+and the wire limit. Negative checks remove hardware accounting and permit
+one extra picture. The harness checks the admission calculation. Separate
+tests cover the serial producer, callback ordering and teardown.

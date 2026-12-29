@@ -8,7 +8,7 @@ use mesh_connect::{
         DeviceIdentity,
         rooms::{
             LinkedScreen, ScreenInbox, ScreenRole,
-            native_avc::{DISPLAY, MAX_IN_FLIGHT, RENDERED, Sample},
+            native_avc::{DISPLAY, MAX_IN_FLIGHT, RENDERED, Sample, has_frame_credit},
         },
     },
 };
@@ -77,7 +77,7 @@ impl Queue {
         let limit = self.min_us.map_or(2, |us| {
             (us.saturating_mul(self.fps as u64).div_ceil(1_000_000) + 1).clamp(2, max)
         });
-        self.submitted.len() + encoding < limit as usize
+        has_frame_credit(encoding, self.submitted.len(), limit as usize)
     }
 }
 

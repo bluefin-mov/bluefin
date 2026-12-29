@@ -15,6 +15,13 @@ pub const DISPLAY: [u8; 2] = [1, 0]; // existing hybrid-signed view-only grant
 pub const RENDERED: [u8; 2] = [5, 11];
 pub const MAX_IN_FLIGHT: u8 = 4;
 
+/// Admission for one new raw picture. Both pending hardware frames and
+/// packets awaiting receipts consume the same bounded transport window.
+pub fn has_frame_credit(pending: usize, sent: usize, window: usize) -> bool {
+    let limit = window.min(usize::from(MAX_IN_FLIGHT));
+    pending < limit && sent < limit - pending
+}
+
 pub struct NativeView(ProtectedScreen);
 
 impl ProtectedScreen {
