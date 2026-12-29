@@ -253,6 +253,14 @@ fn credential_state(username: &str, provider: &str, password_hash: Option<&str>)
     }
     state.finalize().into()
 }
+/// Private installation custody for the signed receiver. The policy directory
+/// and the last accepted digest have independent restore lifetimes.
+pub struct ReceiverCustody {
+    pub directory: std::path::PathBuf,
+    pub witness: std::path::PathBuf,
+    pub first_activation: bool,
+}
+
 /// This is an adapter over the account database, not another identity store.
 pub struct Service {
     receiver: Option<membership::Receiver>,
@@ -364,7 +372,7 @@ impl Service {
     pub async fn new_signed_receiver(
         db: Database,
         address: ServerAddress,
-        directory: std::path::PathBuf,
+        directory: ReceiverCustody,
     ) -> Result<Arc<Self>, ApiError> {
         address.validate().map_err(|_| failed())?;
         if address.service != SERVICE {
@@ -378,7 +386,7 @@ impl Service {
         db: Database,
         address: ServerAddress,
         configuration: configuration::Configuration,
-        directory: Option<std::path::PathBuf>,
+        directory: Option<ReceiverCustody>,
     ) -> Result<Arc<Self>, ApiError> {
         let configuration::Configuration {
             webauthn,
@@ -413,9 +421,15 @@ impl Service {
         let authority = authority.try_into().map_err(|_| failed())?;
         let generation = u64::try_from(row.get::<i64, _>("Generation")).map_err(storage)?;
         let receiver = match directory {
-            Some(dir) => Some(membership::Receiver::from_directory(
-                dir, address.identity(), authority, generation,
-            ).await?),
+            Some(dir) => Some(
+                membership::Receiver::from_directory(
+                    dir,
+                    address.identity(),
+                    authority,
+                    generation,
+                )
+                .await?,
+            ),
             None => None,
         };
         tx.commit().await.map_err(storage)?;

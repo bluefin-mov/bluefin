@@ -90,6 +90,11 @@ async fn actual_binary_receiver_isolates_public_http_and_retires_idle_browser() 
     private_file(&scope.join("members.json"), &policy);
     private_file(&pin, &Sha256::digest(&policy));
     let mut running = Process::start_with_controls(root, &[], false, None, Some(&scope)).await;
+    let witness = root.join("identity/.bluefin-membership-head");
+    assert_eq!(
+        std::fs::read(&witness).unwrap(),
+        Sha256::digest(&policy).to_vec()
+    );
     for base in ["identity", "data"] {
         assert_eq!(
             std::fs::read(root.join(base).join(".bluefin-signed-membership")).unwrap(),
@@ -199,6 +204,14 @@ async fn actual_binary_receiver_isolates_public_http_and_retires_idle_browser() 
             .unwrap()
             .contains("PQ mesh transport stopped")
     );
+    private_file(&pin, &Sha256::digest(&policy));
+    std::fs::remove_file(&witness).unwrap();
+    refused(
+        root,
+        Some(&mesh),
+        "Missing independently retained Connect policy head",
+    )
+    .await;
     std::fs::write(&mesh, legacy).unwrap();
     refused(
         root,

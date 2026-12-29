@@ -56,11 +56,19 @@ pub(super) struct Receiver {
     live: Arc<Lock<Option<(Instant, Arc<Snapshot>)>>>,
 }
 
+// Bounded by the current pinned policy. Only an exact match for a previously
+// verified public history can skip the replay. No grants are cached here.
+struct VerifiedAccount {
+    tip: Checkpoint,
+    history_digest: [u8; 32],
+    account: Arc<Account>,
+}
+
 struct Snapshot {
     server: String,
     authority: [u8; 32],
     generation: u64,
-    tips: HashMap<[u8; 32], Checkpoint>,
+    tips: HashMap<[u8; 32], VerifiedAccount>,
     members: HashMap<Vec<u8>, (Arc<Account>, Vec<Binding>)>,
     start: i64,
     end: i64,
@@ -91,18 +99,73 @@ fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, ApiError> {
     Ok(bytes)
 }
 
+// The existing installation lease serializes writers. A replacement becomes
+// authoritative only after the digest is durable outside the policy backup.
+// A crash between the two stores requires an operator to reconcile the pins.
+fn remember(witness: &Path, prior: Option<&[u8]>, next: &[u8]) -> Result<(), ApiError> {
+    use std::io::Write as _;
+    let parent = witness.parent().ok_or_else(failed)?;
+    let open = |path: &Path| {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path).map_err(storage)
+    };
+    if next.len() != 32 {
+        return Err(failed());
+    }
+    if let Some(previous) = prior {
+        let temporary = parent.join(format!(".membership-{}.pending", Uuid::new_v4()));
+        let mut file = open(&temporary)?;
+        let result = (|| {
+            file.write_all(next).map_err(storage)?;
+            file.sync_all().map_err(storage)?;
+            drop(file);
+            if read_private(witness, 32)? != previous {
+                return Err(failed());
+            }
+            std::fs::rename(&temporary, witness).map_err(storage)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result?;
+    } else {
+        let mut file = open(witness)?;
+        file.write_all(next).map_err(storage)?;
+        file.sync_all().map_err(storage)?;
+    }
+    #[cfg(unix)]
+    std::fs::File::open(parent)
+        .and_then(|d| d.sync_all())
+        .map_err(storage)?;
+    Ok(())
+}
+
 impl Receiver {
     pub(super) async fn from_directory(
-        dir: PathBuf,
+        custody: ReceiverCustody,
         server: String,
         authority: [u8; 32],
         generation: u64,
     ) -> Result<Self, ApiError> {
-        if !dir.is_absolute() {
+        let ReceiverCustody {
+            directory: dir,
+            witness,
+            first_activation,
+        } = custody;
+        if !dir.is_absolute() || !witness.is_absolute() {
             return Err(failed());
         }
         let pin = dir.join("current.sha256");
         let expected = read_private(&pin, 32)?;
+        if !first_activation && read_private(&witness, 32)? != expected {
+            return Err(failed());
+        }
         let policy = tokio::task::spawn_blocking(move || {
             let raw = read_private(&dir.join("members.json"), MAX_RECORD_BYTES)?;
             if digest(&raw).as_slice() != expected {
@@ -121,8 +184,14 @@ impl Receiver {
         if read_private(&pin, 32)? != expected {
             return Err(failed());
         }
+        if first_activation {
+            remember(&witness, None, &expected)?;
+        }
+        if read_private(&witness, 32)? != expected || read_private(&pin, 32)? != expected {
+            return Err(failed());
+        }
         verified.current()?;
-        verified.watch(pin, expected);
+        verified.watch(pin, witness, expected);
         Ok(verified)
     }
 
@@ -139,7 +208,7 @@ impl Receiver {
         })
     }
 
-    fn watch(&self, pin: PathBuf, mut expected: Vec<u8>) {
+    fn watch(&self, pin: PathBuf, witness: PathBuf, mut expected: Vec<u8>) {
         let weak = Arc::downgrade(&self.live);
         tokio::spawn(async move {
             loop {
@@ -149,15 +218,23 @@ impl Receiver {
                     break;
                 };
                 let path = pin.clone();
+                let observed = witness.clone();
                 let started = Instant::now();
                 // Keep asymmetric work off the async runtime and the media
                 // path. Never renew a heartbeat until verification completes.
                 let update = tokio::task::spawn_blocking(move || {
+                    if read_private(&observed, 32)? != expected {
+                        return Err(failed());
+                    }
                     let digest = read_private(&path, 32)?;
                     let snapshot = if digest == expected {
                         old
                     } else {
                         let next = old.successor(&path, &digest)?;
+                        if read_private(&path, 32)? != digest {
+                            return Err(failed());
+                        }
+                        remember(&observed, Some(&expected), &digest)?;
                         if read_private(&path, 32)? != digest {
                             return Err(failed());
                         }
@@ -317,16 +394,19 @@ impl Snapshot {
         let mut tips = HashMap::new();
         let mut sessions = std::collections::HashSet::new();
         for r in policy.accounts {
-            if tips.insert(r.checkpoint.account, r.checkpoint).is_some() || r.bindings.is_empty() {
+            if tips.contains_key(&r.checkpoint.account) || r.bindings.is_empty() {
                 return Err(failed());
             }
-            let prior = match previous {
-                Some(snapshot) => *snapshot
-                    .tips
-                    .get(&r.checkpoint.account)
-                    .ok_or_else(failed)?,
-                None => r.checkpoint,
+            let cached = match previous {
+                Some(snapshot) => Some(
+                    snapshot
+                        .tips
+                        .get(&r.checkpoint.account)
+                        .ok_or_else(failed)?,
+                ),
+                None => None,
             };
+            let prior = cached.map_or(r.checkpoint, |old| old.tip);
             if let Some(old) = previous
                 && !bluefin_mesh_connect::resource_grant::narrows_lease(
                     (old.start, old.end),
@@ -337,10 +417,27 @@ impl Snapshot {
             {
                 return Err(failed());
             }
-            let account = Arc::new(
-                r.history
-                    .verify_extension(prior, r.checkpoint)
-                    .map_err(|_| failed())?,
+            let history_digest = digest(&serde_json::to_vec(&r.history).map_err(|_| failed())?);
+            let account = match cached {
+                Some(old) if old.tip == r.checkpoint => {
+                    if old.history_digest != history_digest {
+                        return Err(failed());
+                    }
+                    Arc::clone(&old.account)
+                }
+                _ => Arc::new(
+                    r.history
+                        .verify_extension(prior, r.checkpoint)
+                        .map_err(|_| failed())?,
+                ),
+            };
+            tips.insert(
+                r.checkpoint.account,
+                VerifiedAccount {
+                    tip: r.checkpoint,
+                    history_digest,
+                    account: Arc::clone(&account),
+                },
             );
             for b in r.bindings {
                 if !id_valid(&b.session)
@@ -701,10 +798,15 @@ mod tests {
             }
         };
         publish(&original);
-        let receiver =
-            Receiver::from_directory(root.path().to_path_buf(), "nas".into(), [71; 32], 7)
-                .await
-                .unwrap();
+        let witness = tempfile::tempdir().unwrap();
+        let custody = |first_activation| ReceiverCustody {
+            directory: root.path().to_path_buf(),
+            witness: witness.path().join("last-approved"),
+            first_activation,
+        };
+        let receiver = Receiver::from_directory(custody(true), "nas".into(), [71; 32], 7)
+            .await
+            .unwrap();
         let allowed = |peer: usize, grant: usize| {
             let (_, session, viewer) = &checks[grant];
             receiver
@@ -726,6 +828,11 @@ mod tests {
                 Some(&*receiver.current().unwrap()),
             )
         };
+        let mut altered = original.clone();
+        let byte = &mut altered["accounts"][0]["history"]["changes"][0]["proof"][0];
+        *byte = json!(byte.as_u64().unwrap() ^ 1);
+        assert!(next(altered).is_err());
+        let initial = receiver.current().unwrap();
         let mut expanded = original.clone();
         expanded["valid_until_ms"] = json!(at + 600001);
         assert!(next(expanded).is_err());
@@ -747,6 +854,10 @@ mod tests {
         .unwrap();
         for i in 1..6 {
             assert!(allowed(i, i));
+        }
+        let live = receiver.current().unwrap();
+        for (id, old) in &initial.tips {
+            assert!(Arc::ptr_eq(&old.account, &live.tips[id].account));
         }
         assert!(next(original.clone()).is_err());
         // A signed successor changes the account tip. A concurrent branch,
@@ -785,7 +896,25 @@ mod tests {
         })
         .await
         .unwrap();
+        // A restored pair of valid old files cannot revive a withdrawn
+        // grant after restart as long as installation custody survives.
+        assert!(
+            Receiver::from_directory(custody(false), "nas".into(), [71; 32], 7)
+                .await
+                .is_err()
+        );
+        assert!(
+            Receiver::from_directory(custody(true), "nas".into(), [71; 32], 7)
+                .await
+                .is_err()
+        );
         publish(&narrowed);
         assert!(receiver.current().is_err());
+        let resumed = Receiver::from_directory(custody(false), "nas".into(), [71; 32], 7)
+            .await
+            .unwrap();
+        let resumed = resumed.current().unwrap();
+        assert_eq!(resumed.members.len(), 2);
+        assert!(!resumed.members.contains_key(&checks[2].0));
     }
 }

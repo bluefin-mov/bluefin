@@ -169,8 +169,9 @@ pub(crate) fn receiver_directory(
     data: &std::path::Path,
     mesh: Option<&Config>,
     provisioned: Option<PathBuf>,
-) -> Result<Option<PathBuf>> {
+) -> Result<Option<ferrofin_api::handlers::bluefin_mesh_accounts::ReceiverCustody>> {
     use bluefin_mesh_connect::resource_grant::ReceiverMode;
+    use ferrofin_api::handlers::bluefin_mesh_accounts::ReceiverCustody;
     let custody = mesh
         .map(|m| {
             m.secret_seed_file
@@ -178,7 +179,9 @@ pub(crate) fn receiver_directory(
                 .context("Missing Connect key directory")
         })
         .transpose()?;
-    let adopted = marked(&data.join(".bluefin-signed-membership"))?
+    let witness = custody.map(|c| c.join(".bluefin-membership-head"));
+    let adopted = witness.as_deref().map(marked).transpose()?.unwrap_or(false)
+        || marked(&data.join(".bluefin-signed-membership"))?
         || custody
             .map(|c| marked(&c.join(".bluefin-signed-membership")))
             .transpose()?
@@ -208,7 +211,16 @@ pub(crate) fn receiver_directory(
             && directory.join("members.json").is_file(),
         "Provision signed Connect membership before starting this listener"
     );
-    Ok(Some(directory))
+    let witness = witness.context("Missing Connect key directory")?;
+    ensure!(
+        !adopted || witness.is_file(),
+        "Missing independently retained Connect policy head"
+    );
+    Ok(Some(ReceiverCustody {
+        directory,
+        witness,
+        first_activation: !adopted,
+    }))
 }
 
 /// Persist the admission floor in both the data and installation roots.

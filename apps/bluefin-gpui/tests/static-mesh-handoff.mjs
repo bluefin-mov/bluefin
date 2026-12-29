@@ -122,8 +122,8 @@ async function startFixture() {
   udp.close()
   async function start(selected) {
   server = spawn(candidate, [], { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], env: {
-    ...(selected ? { BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT:selected,
-      BLUEFIN_LOCAL_CONNECT_SOCKET:join(root, 'identity/control.sock') } : {}),
+    BLUEFIN_LOCAL_CONNECT_SOCKET:join(root, 'identity/control.sock'),
+    ...(selected ? { BLUEFIN_LOCAL_CONNECT_MEDIA_ACCOUNT:selected } : {}),
     ...(ownerPlayback ? {BLUEFIN_OWNER_PLAYBACK:'1'} : {}),
     ...(env.BLUEFIN_TEST_STORAGE || automaticStorage || ownerPlayback ? {BLUEFIN_MANAGED_STORAGE:join(root,'data')} : {}),
     PATH: env.PATH, TMPDIR: root, FERROFIN_BIND_ADDR: '127.0.0.1', FERROFIN_PORT: String(port),
@@ -175,9 +175,27 @@ async function startFixture() {
   await until(async () => (await admin('GET', '/Items?Recursive=true&IncludeItemTypes=Movie&Limit=20'))
     .Items.some(item => item.Name === 'Bluefin Relay Fixture'))
   if (bridge) return (await admin('POST','/Bluefin/Connect/Devices',{action:'issue',lifetimeSeconds:300})).code
-  const invite = await admin('POST', '/Bluefin/Accounts/Mesh/Invite', {
-    intent: 'device_connect', includeImages: false, lifetimeSeconds: 300
-  })
+  // A disposable native reviewer verifies exactly one outstanding prompt
+  // for this request. Never use a real operator socket or browser credential.
+  const path = '/Bluefin/Accounts/Mesh/Invite'
+  const body = { intent: 'device_connect', includeImages: false, lifetimeSeconds: 300 }
+  const prompt = await admin('POST', path, body, 428)
+  assert.equal(prompt.code, 'native_approval_required')
+  assert.equal(prompt.action, 'Issue an invitation')
+  const inbox = await owner({action:'pendingApprovals'})
+  assert.equal(inbox.length, 1)
+  const [entry] = inbox
+  assert(entry.id === prompt.id && entry.action === prompt.action && entry.approved === false)
+  const digest = createHash('sha256')
+  for (const part of ['POST', path, '', JSON.stringify(body)]) {
+    const length = Buffer.alloc(8)
+    length.writeBigUInt64BE(BigInt(Buffer.byteLength(part)))
+    digest.update(length).update(part)
+  }
+  assert(entry.requestDigest === digest.digest('hex'), 'Invitation review did not match')
+  assert((await owner({action:'approveRequest',id:prompt.id})).approved === true)
+  const invite = await admin('POST', path, body)
+  assert.deepEqual(await owner({action:'pendingApprovals'}), [])
   assert(invite.code && invite.singleUse && invite.intent === 'device_connect')
   return invite.code
 }

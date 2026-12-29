@@ -1855,9 +1855,17 @@ async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
             .write_all(data)
             .unwrap();
     }
-    let strict = Service::new_signed_receiver(f.db.clone(), address.clone(), root.to_path_buf())
-        .await
-        .unwrap();
+    let strict = Service::new_signed_receiver(
+        f.db.clone(),
+        address.clone(),
+        ReceiverCustody {
+            directory: root.to_path_buf(),
+            witness: root.join("last-approved"),
+            first_activation: true,
+        },
+    )
+    .await
+    .unwrap();
     let library = Arc::new(AccessLibraryFixture {
         user: viewer.user.into(),
     });

@@ -335,13 +335,26 @@ production unchanged until the client and entitlement migration is tested.
    Remote or a session without its matching local library grant.
 5. Stage the new private `members.json` first, then atomically replace
    the independent digest. The monitor polls every 200 ms and requires
-   confirmation within one second. It replays signed history through the
-   exact old and new heads. The update can remove bindings or accounts.
+   confirmation within one second. It replays changed signed histories
+   through the exact old and new heads. The receiver can reuse a verified
+   account only at the identical checkpoint with the same SHA-256 digest
+   of the entire serialized public history, including signatures. It checks
+   every binding again. The update can remove bindings or accounts.
    It cannot add a binding, change its viewer or folder, extend the lease
    or introduce a competing branch. Removed sessions lose their authority
    even when idle or blocked. Unchanged bindings can continue. An invalid
    replacement, a missing pin or a stale monitor retires the receiver.
-   Require trusted reactivation to add grants or renew the lifetime.
+6. On first activation, the receiver records the verified policy digest in
+   `.bluefin-membership-head` beside the installation seed. It durably
+   updates that file before serving a narrower policy. Keep installation
+   custody separate from policy and database backups. Restoring a formerly
+   valid policy and matching digest must fail against the surviving head.
+   Missing custody after adoption, a partial write or conflicting heads
+   require trusted reconciliation. Stop the listener and verify current
+   account heads and exact grants independently before provisioning a
+   replacement digest in both stores. Follow the same procedure for a
+   broader grant or renewal. Never derive a replacement from the restored
+   files alone. Never delete adoption markers to reactivate a server.
 
 This assumes trusted startup configuration, private directories, a current
 clock at activation and an independent pin. Restoring the external custody
