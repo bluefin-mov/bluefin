@@ -3,6 +3,7 @@
 //! the NAS directly before any attempt to wake its paired authorizing device.
 use super::*;
 use crate::device_link_journal::Profile;
+use crate::library_handoff::Collection;
 use mesh_connect::{
     browser::library_link::{LibraryLinkHost, exchange_in_network as peer_exchange},
     device_link::Peer,
@@ -95,6 +96,7 @@ fn authority(route: LibraryRoute, descriptor: Descriptor, seed: [u8; 32]) -> Res
 async fn original_control(owner: &Authority, operation: &str, body: Value) -> Result<Value> {
     validate_descriptor(&owner.descriptor)?;
     let (method, path) = match operation {
+        "libraries" => ("GET", "/Bluefin/Accounts/Mesh/DeviceAccess/Libraries".to_owned()),
         "approve" => (
             "POST",
             "/Bluefin/Accounts/Mesh/DeviceAccess/Approve".to_owned(),
@@ -141,6 +143,15 @@ async fn original_control(owner: &Authority, operation: &str, body: Value) -> Re
             let head: Value = connection.receive().await.map_err(|_| failure())?;
             let head = crate::mesh_response::decode(&head).map_err(|_| failure())?;
             if head.status != 428 && !(200..300).contains(&head.status) {
+                if operation == "libraries" {
+                    return Err(match head.status {
+                        404 | 405 => "Update the library server to choose what to share.",
+                        _ => "Open Connect with the library owner’s account or a friend grant to share this library.",
+                    }.into());
+                }
+                if matches!(operation, "approve" | "withdraw") && matches!(head.status, 400 | 401 | 403 | 404 | 409) {
+                    return Err("The library declined this change. Check owner access and the selected library, then stop sharing and try again.".into());
+                }
                 return Err(format!(
                     "The original library returned HTTP {}.",
                     head.status
@@ -163,6 +174,8 @@ async fn original_control(owner: &Authority, operation: &str, body: Value) -> Re
             }
             if head.status == 428 {
                 return Err(mesh_connect::approval_request::review_prompt(head.status, &bytes)
+                    .map(|prompt| prompt.split_once(", then").map_or(prompt.clone(), |(text, _)|
+                        format!("{text} within two minutes. Bluefin retries automatically.")))
                     .unwrap_or_else(failure));
             }
             if bytes.is_empty() {
@@ -368,11 +381,22 @@ impl Store {
                 ..Default::default()
             },
         };
-        let value = Self {
+        let mut value = Self {
             revision: record.revision,
             journal,
         };
         value.validate()?;
+        let journal = &mut value.journal;
+        journal.handoffs.separate_browser_pairing()?;
+        for a in &mut journal.approvals {
+            if !a.approved && !journal.handoffs.intents.iter().any(|i| {
+                Some(&i.operation) == a.handoff_operation.as_ref()
+                    && i.peer == Some(a.notice.peer)
+                    && i.consent.as_ref().is_some_and(|c| c.route.route_id == a.notice.route.route_id)
+            }) {
+                a.superseded = true;
+            }
+        }
         Ok(value)
     }
     fn validate(&self) -> Result<()> {
@@ -533,6 +557,9 @@ thread_local! {
     static DISCOVERY: RefCell<Option<futures_util::future::AbortHandle>> = const { RefCell::new(None) };
     static NEXT_PEER: Cell<usize> = const {Cell::new(0)};
     static LAST_PROGRESS:RefCell<String>=RefCell::new(String::new());
+    // Presentation hints from the authenticated account read. The NAS still
+    // authorizes every folder listing, approval, stream and withdrawal.
+    static VIEWERS: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     static ACCOUNT_SUSPENDED:Cell<bool>=const {Cell::new(false)};
     static OFFER_CODE: RefCell<Option<([u8;32],String)>> = const {RefCell::new(None)};
 }
@@ -637,7 +664,11 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
                     match Store::load().await {
                         Err(_) => "Waiting for protected connection storage. Recovery will retry.",
                         Ok(store) => {
-                            if store
+                            if let Err(reason) = &result
+                                && (reason.starts_with("Confirm request ") || reason.starts_with("The library declined"))
+                            {
+                                reason.as_str()
+                            } else if store
                                 .journal
                                 .approvals
                                 .iter()
@@ -669,7 +700,7 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
                                             && !receiver.adopted)
                                 })
                             {
-                                "Library access is saved. Waiting for authorization or the library to reconnect."
+                                "Waiting for the owner to approve this library. Keep both screens open."
                             } else if store.journal.receivers.iter().any(|receiver| {
                                 receiver.adopted && receiver.state == DeviceAccessStatus::Approved
                             }) {
@@ -710,7 +741,15 @@ pub(crate) fn update_profile(profile: Profile, remember: bool, suspended: bool) 
         });
     }
 }
+pub(super) fn viewer_scope(session: &str, friend: bool) {
+    VIEWERS.with(|v| v.borrow_mut().insert(session.to_owned(), friend));
+}
+fn may_offer(session: &str, original: bool) -> bool {
+    VIEWERS.with(|v| v.borrow().get(session).copied().unwrap_or(original))
+}
+
 pub(crate) fn suspend_account() {
+    VIEWERS.with(|v| v.borrow_mut().clear());
     ACCOUNT_SUSPENDED.with(|value| value.set(true));
     account_changed();
 }
@@ -1143,9 +1182,27 @@ async fn tick() -> Result<()> {
             }
             current(stamp)?;
             if !approval.approved {
-                let receipt=original_control(original,"approve",json!({
+                // A retry must keep the same reviewed folder and permissions,
+                // including when the owner has switched the active library.
+                let collection = store.journal.handoffs.intents.iter()
+                    .find(|i| Some(&i.operation) == approval.handoff_operation.as_ref()
+                        && !i.cancelled && i.installation == installation
+                        && i.peer == Some(approval.notice.peer)
+                        && i.consent.as_ref().is_some_and(|c| c.scope == session_id
+                            && c.route.route_id == route.route_id))
+                    .and_then(|i| i.consent.as_ref())
+                    .and_then(|c| c.collection);
+                let Some(choice) = collection else { continue };
+                let body = json!({
                     "registrationId":approval.notice.registration_id,"requestId":hex(&approval.request_id),
-                    "recipientFingerprint":approval.notice.recipient_fingerprint})).await?;
+                    "recipientFingerprint":approval.notice.recipient_fingerprint,
+                    "folderId":choice.folder_id,"friendAccess":choice.friend_access});
+                let receipt = original_control(original, "approve", body).await?;
+                if receipt["folderId"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) != Some(choice.folder_id)
+                    || receipt["friendAccess"].as_bool() != Some(choice.friend_access)
+                {
+                    return Err("The library declined the selected permissions. Stop sharing and review the device.".into());
+                }
                 current(stamp)?;
                 crate::library_handoff::validate_receipt(
                     &receipt,
@@ -1963,12 +2020,63 @@ pub(crate) async fn automatic_sharing(_profile: &Profile, _route: &str, enabled:
     Ok(())
 }
 
+// The server distinguishes original enrollments from approved friends.
+// An incoming read-only grant cannot issue another handoff.
+async fn sharing_owner(route: &str) -> Result<Authority> {
+    let vault = Vault::load().await?;
+    if let Some(saved) = vault.saved.as_ref()
+        && let Phase::Connected { descriptor, logout_id: None } = &saved.state
+    {
+        let original = LibraryRoute::new(descriptor.server.clone(), descriptor.user_id.clone(), "Library".into())
+            .map_err(|_| failure())?;
+        if original.route_id == route {
+            return authority(original, descriptor.clone(), saved.seed);
+        }
+    }
+    collect_authorities(&Store::load().await?).await?.into_iter()
+        .find(|a| a.route.route_id == route && may_offer(&a.descriptor.id, false))
+        .ok_or_else(|| "Open the original owner account to share this library.".into())
+}
+
+pub(crate) async fn share_choices(route: &str) -> Result<crate::connect::ShareChoices> {
+    if crate::web_device_links::restricted_browser() {
+        return Err("Open Connect on a trusted owner device to share a library.".into());
+    }
+    let stamp = consent_epoch();
+    let owner = sharing_owner(route).await?;
+    let reply = n0_future::time::timeout(Duration::from_secs(15),
+        original_control(&owner, "libraries", Value::Null))
+        .await.map_err(|_| "No reply from the library. Check its connection and try again.")??;
+    if consent_epoch() != stamp {
+        return Err("The account changed. Review access again.".into());
+    }
+    let mut choices = vec![];
+    for row in reply["libraries"].as_array().ok_or_else(failure)? {
+        let folder_id = row["folderId"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .filter(|id| !id.is_nil()).ok_or_else(failure)?;
+        let kind = match row["collectionType"].as_str() {
+            Some("movies") => "Movies",
+            Some("tvshows") => "TV",
+            Some("music") => "Music",
+            _ => return Err(failure()),
+        };
+        let name = row["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(kind);
+        let label = if name == kind { name.to_owned() } else { format!("{name} · {kind}") };
+        choices.push((Collection { folder_id, friend_access: false }, label));
+    }
+    if choices.is_empty() {
+        return Err("This account has no movie, TV or music libraries to share.".into());
+    }
+    Ok(crate::connect::ShareChoices { folders: choices, allow_friend: reply["allowFriendAccess"] == true })
+}
+
 pub(crate) async fn change_access(
     profile: &Profile,
     peer: Peer,
     route: &str,
-    grant: bool,
+    collection: Option<Collection>,
 ) -> Result<()> {
+    let grant = collection.is_some();
     if !profile.peers.contains(&peer) || !valid_id(route) || profile.mesh_paused {
         return Err("This device is unavailable.".into());
     }
@@ -1977,12 +2085,8 @@ pub(crate) async fn change_access(
     if permission(&store.journal, peer, route) != Some(grant) {
         return Err("Sharing changed. Review the current access.".into());
     }
-    if grant {
-        let owner = collect_authorities(&store)
-            .await?
-            .into_iter()
-            .find(|a| a.route.route_id == route)
-            .ok_or("This library is no longer available.")?;
+    if let Some(choice) = collection {
+        let owner = sharing_owner(route).await?;
         let installation = DeviceIdentity::from_seed(profile.seed)
             .map_err(|_| failure())?
             .listener_endpoint_id()
@@ -1995,6 +2099,10 @@ pub(crate) async fn change_access(
             vec![(owner.descriptor.id.clone(), owner.route.clone())],
         )?;
         store.journal.handoffs.bind(&op, installation, peer)?;
+        let consent = store.journal.handoffs.intents.iter_mut()
+            .find(|i| i.operation == op && i.peer == Some(peer))
+            .and_then(|i| i.consent.as_mut()).ok_or_else(failure)?;
+        consent.collection = Some(choice);
         if !store
             .journal
             .authorities
@@ -2044,6 +2152,14 @@ pub(crate) async fn stop_sharing(peer: Peer) -> Result<()> {
     store.save().await?;
     account_changed();
     Ok(())
+}
+
+fn access_label(collection: Option<Collection>) -> &'static str {
+    match collection {
+        Some(c) if c.friend_access => "Friend · ",
+        Some(_) => "Read only · ",
+        None => "",
+    }
 }
 
 pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::Device>)> {
@@ -2098,9 +2214,15 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
                 "awaiting approval"
             };
             routes.insert(a.notice.route.route_id.clone());
-            device
-                .outgoing
-                .push(format!("{} ({mode})", a.notice.route.label));
+            let choice = store.journal.handoffs.intents.iter()
+                .find(|i| Some(&i.operation) == a.handoff_operation.as_ref()
+                    && i.peer == Some(a.notice.peer))
+                .and_then(|i| i.consent.as_ref())
+                .filter(|c| c.scope == a.issuer_session_id && c.route.route_id == a.notice.route.route_id)
+                .and_then(|c| c.collection);
+            device.outgoing.push(format!(
+                "{} ({}{mode})", a.notice.route.label, access_label(choice)
+            ));
             device.can_stop |= !a.superseded;
         }
         for intent in &store.journal.handoffs.intents {
@@ -2114,7 +2236,9 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
                         .outgoing
                         .push(format!("{} (already authorized separately)", c.route.label));
                 } else {
-                    device.outgoing.push(format!("{} (offered)", c.route.label));
+                    device.outgoing.push(format!(
+                        "{} ({}waiting for recipient)", c.route.label, access_label(c.collection)
+                    ));
                     device.can_stop = true;
                 }
             }
@@ -2155,6 +2279,14 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
                     continue;
                 };
                 if let Some(grant) = permission(&store.journal, linked, route) {
+                    // Do not offer the recipient's own library back to them.
+                    if grant && (source["canShare"] != true
+                        || store.journal.receivers.iter().any(|r| {
+                            r.peer == linked && r.adopted && !r.removing && r.route.route_id == route
+                        }))
+                    {
+                        continue;
+                    }
                     let key = hex(&Sha256::digest(format!(
                         "bluefin-access/{id}/{route}/{grant}"
                     )));
@@ -2206,7 +2338,7 @@ async fn source_list(store: &Store) -> Result<Value> {
         )
         .map_err(|_| failure())?;
         ids.insert(route.route_id.clone());
-        entries.push(json!({"id":route.route_id,"label":"Original library",
+        entries.push(json!({"id":route.route_id,"label":"Original library","canShare":may_offer(&descriptor.id,true),
             "current":store.journal.selected_route.is_none() || store.journal.selected_route.as_ref()==Some(&route.route_id)}));
     }
     for receiver in &store.journal.receivers {
@@ -2220,6 +2352,7 @@ async fn source_list(store: &Store) -> Result<Value> {
             && ids.insert(receiver.route.route_id.clone())
         {
             entries.push(json!({"id":receiver.route.route_id,"label":format!("{} {}",receiver.route.label,entries.len()+1),
+                "canShare":receiver.session.as_ref().is_some_and(|s|may_offer(&s.id,false)),
                 "current":store.journal.selected_route.as_ref()==Some(&receiver.route.route_id)}));
         }
     }

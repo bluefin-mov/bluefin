@@ -118,12 +118,25 @@ macro_rules! submit_handler {
             RequireAuth(auth): RequireAuth,
             Json(input): Json<SubmitAction>,
         ) -> Result<Json<ActionReceipt>, ApiError> {
-            Ok(Json(
-                service(&state)?
-                    .submit(viewer(&auth)?, $audience, input)
-                    .await
-                    .map_err(error)?,
-            ))
+            let user = auth.user_id();
+            let activity = state.activity.clone();
+            let receipt = service(&state)?
+                .submit_with_notice(viewer(&auth)?, $audience, input, move |title| async move {
+                    // Only the library's administrator can read the activity
+                    // feed. Never include a search, a token or a provider URL.
+                    let entry = ferrofin_traits::activity::ActivityLogCreate {
+                        name: format!("Requested {}", title.replace(['\r', '\n'], " ")),
+                        type_: "BluefinMediaRequested".to_owned(),
+                        user_id: Some(user),
+                        ..Default::default()
+                    };
+                    if activity.create_entry(entry).await.is_err() {
+                        tracing::warn!("Could not record the library request in server activity");
+                    }
+                })
+                .await
+                .map_err(error)?;
+            Ok(Json(receipt))
         }
     };
 }

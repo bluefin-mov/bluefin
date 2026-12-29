@@ -269,7 +269,7 @@ fn details(template: &str, path: &str, body: &[u8]) -> Result<Value, ApiError> {
     }
     if template.contains("/DeviceAccess/") {
         return Ok(
-            json!({"registration":identifier("registrationId"),"folder":identifier("folderId"),"recipient":identifier("recipientFingerprint")}),
+            json!({"registration":identifier("registrationId"),"folder":identifier("folderId"),"friendAccess":value["friendAccess"] == true,"recipient":identifier("recipientFingerprint")}),
         );
     }
     Ok(Value::Null)
@@ -343,6 +343,9 @@ pub(crate) async fn enforce(
             .review_folder(user, &bytes)
             .await?;
         summary["folder"] = folder;
+        if summary["friendAccess"] == true {
+            action = "Share library with requests, playback transcoding, private storage and read-only invitations";
+        }
         bytes = approved_body.into();
         parts.headers.remove(header::CONTENT_LENGTH);
     }

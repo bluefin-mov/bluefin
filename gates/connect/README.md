@@ -48,7 +48,13 @@ witnessing and release artifacts need their own verification.
 ## Mandatory release check
 
 The Linux workflow builds the static package and exercises Chromium and
-WebKit before verifying the archived sources. Install the browser test
+WebKit before verifying the archived sources. In each engine the packaged
+WASM creates public membership requests under a native ledger's current
+head. The disposable reviewer models a previously paired installation by
+saving the first installation ID. It checks the returning journal, refuses
+another browser, reviews the restricted role and exercises replay and
+revocation. The test does not use an operator's real account or perform
+native user verification. Install the browser test
 tools and web Rust toolchain described in the [site guide](../../apps/bluefin-gpui/site/README.md).
 Set `BLUEFIN_WEB_RUSTUP` and `BLUEFIN_WEBKIT_BROWSERS` only if these need
 separate rustup and Playwright directories. The workflow also runs the

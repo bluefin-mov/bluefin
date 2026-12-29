@@ -1642,6 +1642,13 @@ pub async fn request(
     }
     let response: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid peer response.")?;
     #[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
+    if method == "GET" && path == "Users/Me" && response["BluefinViewerCheck"] == 1 {
+        library_links::viewer_scope(
+            &session.descriptor.id,
+            response["BluefinFriendAccess"] == true,
+        );
+    }
+    #[cfg(all(feature = "bundled-connect-policy", not(feature = "tv-web-host")))]
     if method == "GET" && path == "Users/Me" && response["BluefinViewerCheck"] == 1
         && library_return::confirm_viewer(handle).await? {
         // The same passkey may have an established viewer on another link.

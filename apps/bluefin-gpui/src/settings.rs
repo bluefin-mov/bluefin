@@ -1493,8 +1493,11 @@ impl Bluefin {
                 } else if self.library.session.is_none()
                     // Final device delivery is independent of this library's
                     // signed grant. Its owner still verifies the media session.
-                    && !v.issuing
-                    && (!v.pending || v.awaiting_receipt)
+                    // A pending invitation must not strand a previously
+                    // approved account behind the startup screen. Only
+                    // restore an existing journalled library in background.
+                    && ((!visible && self.settings.restore_saved)
+                        || (!v.issuing && (!v.pending || v.awaiting_receipt)))
                     && let Some(id) = v.preferred_library()
                 {
                     let id = id.to_owned();
@@ -1533,7 +1536,10 @@ impl Bluefin {
         // background discovery running in case a library is offered later.
         let settings = &self.settings;
         let view = &settings.pairing.view;
-        let devices_only = !view.peers.is_empty()
+        // The first invitation has no peer until both comparisons
+        // finish. The invitation may still be waiting on another phone
+        // when this browser is unlocked after a reload.
+        let devices_only = (view.pending || view.issuing || !view.peers.is_empty())
             && view.libraries.is_empty()
             && !view.enrolling
             && settings.pairing.error.is_empty();

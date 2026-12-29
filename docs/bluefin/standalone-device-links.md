@@ -4,11 +4,51 @@ Connect opens the installation's own fin and one-use device code. It does not re
 
 The standalone identity and claim journal have a separate storage namespace from library accounts. Remembered devices use a non-extractable AES-GCM key in IndexedDB and an exclusive Web Lock for the lifetime of the stable endpoint. A second tab cannot take over that identity. The user can choose a temporary installation instead. Opening ordinary public catalog pages does not open this journal.
 
-Claim phases retain the exact request and peer identity. A confirmed peer is saved before the final acknowledgement. Interrupted requests remain resumable; an expired request can be explicitly cleared. Issuer codes are retired on page shutdown and are never restored as live codes after reload. Linked identities appear in the device list; each resource still requires its own explicit owner grant, and no library-account or onward-sharing authority is inferred.
+The journal keeps the exact request and peer identity. Bluefin saves the confirmed peer before sending the final acknowledgement. Closing the page stops the live connection. A saved browser profile can resume an unexpired invitation after a reload. Use **Stop sharing** to withdraw it. Temporary profiles lose their links on reload.
+
+Both people can return to Home while a first invitation waits for the other browser. Reopen the same profiles before expiry. An approved library can reconnect in the background during this wait. Each new library still requires explicit owner approval.
 
 The DOM shell delegates invitation parsing, image decoding, QR rendering, key generation and transport to Rust. Camera/photo, image import and manual code entry all enter the same claim path. The separate library-account connection remains available in Connect.
 
 The platform's exclusive-owner mechanism follows the [Web Locks specification](https://w3c.github.io/web-locks/). It uses conditional acquisition and never steals a live lock or substitutes an expiring timer lease for endpoint ownership.
+
+## Share a collection from the browser
+
+If the other screen already appears under **Connect → Linked devices**, use
+that link. Compare the short device label with the recipient before sharing.
+For a new link, both people confirm the matching numbers. **Device linked**
+means that the two installations recognize each other. A 24-hour code sets
+the time limit for accepting that invitation.
+
+1. In the browser signed in to the library owner account, find the intended
+   device and choose **Share**. A recently confirmed device appears first.
+2. Select one movie, TV or music collection. Check the access level and choose
+   **Confirm sharing**. A collection must be eligible under the current
+   library policy. A missing collection or a changed account stops the grant.
+3. On the trusted library host, match the displayed review ID, collection,
+   recipient and permissions. Approve the request within two minutes.
+   Keep both screens open while Connect retries. The recipient can open the
+   library once it appears. A read-only viewer cannot invite another viewer.
+
+| Access | What the recipient can do |
+| --- | --- |
+| Friend | Browse the selected collection, play media with server transcoding when permitted, submit requests through their own configured provider account, save private encrypted copies where managed storage is enabled and invite a read-only viewer of the same collection. |
+| Read only | Browse the selected collection and directly play compatible files. No requests, transcoding, storage writes or further sharing. |
+
+Neither choice gives Remote access, machine control or storage administration.
+A friend’s invitation requires a separate review on the original host.
+Withdrawing the friend’s access also ends that invitation and its active streams.
+A previous browser invitation with an unfinished implicit offer can finish
+linking without making a new grant. Use **Share** to choose the collection.
+
+The request service needs its own mapping for the viewer. It applies the
+configured approval, quota and download rules. Accepted titles appear in the
+server administrator’s activity feed. A search or a replay of the same request
+does not add activity. Downloads that populate the server library follow its
+storage policy. For private encrypted copies the browser first checks for
+space on the recipient’s own device or writable library. A sponsored space
+is a fallback. A personal passkey can restore an existing saved viewer on
+another installation. A separate invitation does not prove common ownership.
 
 ## Native desktop owner
 
@@ -234,8 +274,8 @@ policy. Do not publish the status response, which can contain invitation
 data. The setting cannot grant shell access, arbitrary file writes or an
 unrestricted compute service.
 
-A library owner can authorize several recipients independently. A linked
-guest cannot extend the grant to someone else. Changing the route preserves
+A library owner can authorize several recipients independently. Only a
+reviewed friend grant permits a single further level of read-only viewers. Changing the route preserves
 those restrictions. Removing the original link withdraws its dependent
 grants. An approval issued from a permitted account session records that
 parent. Children expire no later than that session, and revoking the parent

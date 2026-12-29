@@ -386,6 +386,7 @@ async function run() {
       if (!live && process.env.BLUEFIN_UPGRADE_SITE) site = resolve(process.env.BLUEFIN_UPGRADE_SITE)
       await b.goto(origin+'/')
       await unlock(b)
+      assert.equal(await b.locator('#gate').count(), 0, 'First pending link blocked Home while the issuer was closed')
       const restored = await state(b)
       assert(restored.pending && !restored.paired, 'Receiver lost the saved code on restart')
       console.log('Recipient recovered the request at Home without re-entering it')

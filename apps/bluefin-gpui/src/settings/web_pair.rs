@@ -32,6 +32,14 @@ pub(super) struct Browser {
     lookup: Option<Job<String>>,
     last: String,
     failed: bool,
+    share: Option<Share>,
+}
+
+struct Share {
+    key: String,
+    loading: Option<Job<connect::ShareChoices>>,
+    choices: Option<connect::ShareChoices>,
+    error: String,
 }
 impl Browser {
     pub(super) fn close(&mut self) {
@@ -94,7 +102,9 @@ impl Bluefin {
             self.settings.note.clear();
             return;
         }
-        if kind == "refresh" && self.settings.pairing.view.pending {
+        if kind == "refresh"
+            && (self.settings.pairing.view.pending || self.settings.pairing.view.issuing)
+        {
             connect::check_connection();
             self.settings.pairing.action(connect::Action::Status);
             return;
@@ -135,8 +145,21 @@ impl Bluefin {
                 self.settings.auto_connect = true;
                 pairing.action(action);
             }
-            "access" if ready => {
-                let Some(key) = data.as_string() else { return };
+            "cancelShare" => self.settings.web_pair.share = None,
+            "choose" | "access" | "grant" if ready => {
+                let Some(value) = data.as_string() else {
+                    return;
+                };
+                let (key, selection) = if kind == "grant" {
+                    let Ok((key, index, friend)) =
+                        serde_json::from_str::<(String, usize, bool)>(&value)
+                    else {
+                        return;
+                    };
+                    (key, Some((index, friend)))
+                } else {
+                    (value, None)
+                };
                 let Some((device, access)) = pairing.view.devices.iter().find_map(|device| {
                     device
                         .access
@@ -148,10 +171,44 @@ impl Bluefin {
                         "Library access changed. Review the device and try again.".into();
                     return;
                 };
+                let panel = &mut self.settings.web_pair;
+                if kind == "choose" && access.grant {
+                    panel.share = Some(Share {
+                        key,
+                        loading: Some(instance::run(connect::share_choices(access.route.clone()))),
+                        choices: None,
+                        error: String::new(),
+                    });
+                    self.settings.note.clear();
+                    return;
+                }
+                let collection = match selection {
+                    Some((index, friend)) if access.grant => {
+                        let Some(choices) = panel
+                            .share
+                            .as_ref()
+                            .filter(|s| s.key == key)
+                            .and_then(|s| s.choices.as_ref())
+                        else {
+                            return;
+                        };
+                        let Some((mut choice, _)) = choices.folders.get(index).cloned() else {
+                            return;
+                        };
+                        if friend && !choices.allow_friend {
+                            return;
+                        }
+                        choice.friend_access = friend;
+                        Some(choice)
+                    }
+                    None if kind == "access" && !access.grant => None,
+                    _ => return,
+                };
+                panel.share = None;
                 let action = connect::Action::LibraryAccess(
                     device.id.clone(),
                     access.route.clone(),
-                    access.grant,
+                    collection,
                 );
                 self.settings.note.clear();
                 self.settings.auto_connect = true;
@@ -321,13 +378,41 @@ impl Bluefin {
                 panel.offer = None;
             }
         }
+        if panel.share.as_ref().is_some_and(|s| {
+            v.issuing
+                || v.pending
+                || !v
+                    .devices
+                    .iter()
+                    .flat_map(|d| &d.access)
+                    .any(|a| a.grant && a.key == s.key)
+        }) {
+            panel.share = None;
+        }
+        if let Some(share) = &mut panel.share
+            && let Some(job) = &mut share.loading
+        {
+            job.notify_on_completion(cx);
+            if let Some(result) = job.poll() {
+                share.loading = None;
+                match result {
+                    Ok(choices) => share.choices = Some(choices),
+                    Err(error) => share.error = error,
+                }
+            }
+        }
+        let share = panel.share.as_ref().map(|s| json!({
+            "key": s.key, "loading": s.loading.is_some(), "error": s.error,
+            "allowFriend": s.choices.as_ref().is_some_and(|c| c.allow_friend),
+            "folders": s.choices.iter().flat_map(|c| c.folders.iter().map(|(_,label)|label)).collect::<Vec<_>>(),
+        }));
         let message = [&p.error, &self.settings.note, &v.message]
             .into_iter()
             .find(|s| !s.is_empty())
             .map_or("", String::as_str);
         let preview = connect::compare_received(&p.code);
         let packet = json!({
-            "canCancel": v.can_cancel,
+            "share":share, "canCancel": v.can_cancel,
             "pending": v.pending, "resolving":v.resolving, "issuing":v.issuing, "expired":v.expired,
             "preparing":p.preparing, "busy":v.busy || self.settings.job.is_some(),
             "lookup":panel.lookup.is_some(), "inactive":panel.failed,

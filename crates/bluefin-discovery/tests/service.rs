@@ -298,8 +298,23 @@ async fn linked_session_uses_only_a_matching_scoped_adapter_and_never_a_viewer_t
         .action(linked.clone(), client, ticket)
         .await
         .unwrap();
+    let (sent, received) = tokio::sync::oneshot::channel();
     service
-        .submit(linked.clone(), client, input(ticket, &[]))
+        .submit_with_notice(
+            linked.clone(),
+            client,
+            input(ticket, &[]),
+            move |title| async move {
+                sent.send(title).unwrap();
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(received.await.unwrap(), page.results[0].title);
+    service
+        .submit_with_notice(linked.clone(), client, input(ticket, &[]), |_| async {
+            panic!("a replay must not appear as a second request")
+        })
         .await
         .unwrap();
     assert_eq!(f.fake.bodies.lock().await.len(), 1);
