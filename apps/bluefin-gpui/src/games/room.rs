@@ -19,6 +19,7 @@ struct Seat {
     vote: u8,
     score: u8,
     sequence: u8,
+    numbered_frames: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Service {
@@ -249,7 +250,15 @@ impl State {
                 }
                 true
             }
-            [14, a, b, high, low] if self.service == Service::Keypad && i == 0 => {
+            // An empty key mask is also valid on old hosts. Until the
+            // keypad asks for frame numbers, preserve its 257-byte pictures.
+            [4, 0, 0] if self.service == Service::Keypad && i == 0 => {
+                seat.numbered_frames = true;
+                true
+            }
+            [14, a, b, high, low]
+                if self.service == Service::Keypad && i == 0 && seat.numbered_frames =>
+            {
                 if !self.paused && self.published.is_some() {
                     let at = u16::from_be_bytes([*a, *b]);
                     if self.keys == 0 {
@@ -332,7 +341,9 @@ impl State {
         } else if let Some(pixels) = self.screen {
             let mut frame = vec![2];
             frame.extend_from_slice(&pixels);
-            if let Some(id) = self.published {
+            if seat.numbered_frames
+                && let Some(id) = self.published
+            {
                 frame.extend(id.to_be_bytes());
             }
             (frame, 25)
@@ -388,6 +399,7 @@ async fn peer(link: transport::Channel, inner: Shared, i: usize) {
     seat.controller = Controller::default();
     seat.echo = None;
     seat.sequence = 0;
+    seat.numbered_frames = false;
     seat.vote = 0;
     state.wakes[i] = Default::default();
     if let Some(writer) = state.delivery.as_mut() {
@@ -746,7 +758,7 @@ impl Room {
     pub fn inviting(&self) -> bool {
         let state = self.inner.lock().unwrap();
         match state.service {
-            Service::Receive => !state.seats[0].online,
+            Service::Receive | Service::Keypad => !state.seats[0].online,
             Service::Controller(ports) => {
                 state.failure.is_some() || state.seats[..ports.capacity()].iter().any(|s| !s.online)
             }
@@ -914,6 +926,12 @@ pub fn wake_game_guest() {
             wake.notify_one();
         }
     });
+}
+
+#[cfg(all(target_family = "wasm", feature = "static-site"))]
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = keypadTimingVersion)]
+pub fn keypad_timing_version() -> u8 {
+    1
 }
 
 #[cfg(all(target_family = "wasm", feature = "static-site"))]
@@ -1429,6 +1447,24 @@ mod tests {
             0,
             serde_json::json!({"epoch":2,"text":"no"})
         ));
+    }
+    #[test]
+    fn numbered_pictures_require_a_capable_keypad() {
+        let room = fixture(Service::Keypad);
+        assert!(room.inviting());
+        let mut state = room.inner.lock().unwrap();
+        state.screen = Some([123; 256]);
+        state.published = Some(727);
+        state.seats[0].online = true;
+        assert_eq!(state.status(0).0.len(), 257);
+        assert!(!state.accept(0, &[14, 2, 215, 0, 1]));
+        assert!(!state.accept(1, &[4, 0, 0]));
+        assert!(state.accept(0, &[4, 0, 0]));
+        assert_eq!(&state.status(0).0[257..], &727u16.to_be_bytes());
+        assert!(state.accept(0, &[14, 2, 215, 0, 1]));
+        drop(state);
+        assert_eq!(room.timed_keys(), (Some(727), 1));
+        assert!(!room.inviting());
     }
     #[test]
     fn guest_can_only_answer_current_round() {

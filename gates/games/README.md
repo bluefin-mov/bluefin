@@ -139,4 +139,8 @@ npm install --prefix "$RUN/qr" --ignore-scripts --no-audit --no-fund pngjs@7.0.0
 export NODE_PATH="$RUN/qr/node_modules:$NODE_PATH"
 node gates/games/phone_session.mjs "$SITE" 1
 node gates/games/phone_session.mjs "$SITE" 2
+node gates/games/phone_session.mjs "$SITE" 1 --keypad
+BLUEFIN_TEST_WIDE_DISPLAY=1 node gates/games/phone_session.mjs "$SITE" 2 --keypad
 ```
+
+The keypad cases scan two different invitations. A synthetic CHIP-8 program on the execution phone waits for input from an independent controller. The check requires a pixel to change on the returned image. These browser profiles share one machine.
