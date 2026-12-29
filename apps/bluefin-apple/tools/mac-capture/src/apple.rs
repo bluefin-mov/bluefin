@@ -85,6 +85,23 @@ impl Drop for Encoder {
 impl Encoder {
     /// Requires a hardware encoder with real-time mode.
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, Error> {
+        Self::configure(width, height, fps, bitrate_bps, false)
+    }
+
+    /// Prefer Apple's low-delay rate control for interactive displays. Some
+    /// devices expose only the regular hardware session for a given resolution.
+    pub fn interactive(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, Error> {
+        Self::configure(width, height, fps, bitrate_bps, true)
+            .or_else(|_| Self::new(width, height, fps, bitrate_bps))
+    }
+
+    fn configure(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        interactive: bool,
+    ) -> Result<Self, Error> {
         if [width, height, fps, bitrate_bps]
             .iter()
             .any(|&n| n == 0 || n > i32::MAX as u32)
@@ -98,10 +115,18 @@ impl Encoder {
         // SAFETY: CF dictionary entries are static, numeric values live through the
         // property calls, and the callback context stays allocated until invalidation.
         unsafe {
-            let spec = Owned::dictionary(
-                [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder],
-                [kCFBooleanTrue],
-            )?;
+            let hardware = kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder;
+            let spec = if interactive {
+                Owned::dictionary(
+                    [
+                        hardware,
+                        kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                    ],
+                    [kCFBooleanTrue, kCFBooleanTrue],
+                )?
+            } else {
+                Owned::dictionary([hardware], [kCFBooleanTrue])?
+            };
             let force =
                 Owned::dictionary([kVTEncodeFrameOptionKey_ForceKeyFrame], [kCFBooleanTrue])?;
             check(
@@ -151,6 +176,14 @@ impl Encoder {
             ] {
                 check(name, VTSessionSetProperty(session, key, value))?;
             }
+            if interactive {
+                // An optional quality preference. Never relax hardware, timing or ordering.
+                let _ = VTSessionSetProperty(
+                    session,
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    kCFBooleanTrue,
+                );
+            }
             check(
                 "prepare",
                 VTCompressionSessionPrepareToEncodeFrames(session),
@@ -171,7 +204,7 @@ impl Encoder {
     /// # Safety
     /// `pixel_buffer` must be a live CVPixelBufferRef from a complete frame.
     /// Keep it alive for this call and never mutate it while retained by VideoToolbox.
-    unsafe fn encode(
+    pub unsafe fn encode(
         &mut self,
         pixel_buffer: *mut c_void,
         pts_us: i64,

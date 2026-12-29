@@ -1,10 +1,9 @@
 //! Hardware H.264 encoding for an already authorized macOS video source.
 //! No source enumeration, permission prompts, input injection or networking.
-//! The experimental backend is compiled only for tests or a synthetic benchmark.
-#![cfg(any(test, feature = "bench"))]
-#[cfg(target_os = "macos")]
+//! The synthetic frame generator is available only in tests and the benchmark.
+#[cfg(any(target_os = "macos", target_abi = "macabi"))]
 mod apple;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_abi = "macabi"))]
 pub use apple::Encoder;
 #[cfg(all(target_os = "macos", feature = "bench"))]
 pub use apple::synthetic;
@@ -36,13 +35,14 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_abi = "macabi"))]
 mod avc {
     use super::{AccessUnit, Error};
 
     const START: [u8; 4] = [0, 0, 0, 1];
 
     /// Read length-prefixed NAL units without assuming a single slice per frame.
+    #[cfg(any(target_os = "macos", target_abi = "macabi", test))]
     pub(crate) fn unpack(
         pts_us: i64,
         mut bytes: &[u8],
@@ -72,6 +72,8 @@ mod avc {
                     return Err(Error::InvalidSample);
                 }
                 if key && idr.is_none() {
+                    // Put the parameter sets before any prefix SEI or delimiter.
+                    let prefix = annex_b.len();
                     for (set, expected) in [(sps, 7), (pps, 8)] {
                         if set.first().map(|b| b & 0x9f) != Some(expected) {
                             return Err(Error::InvalidSample);
@@ -79,6 +81,7 @@ mod avc {
                         annex_b.extend_from_slice(&START);
                         annex_b.extend_from_slice(set);
                     }
+                    annex_b.rotate_left(prefix);
                 }
                 idr = Some(key);
             }
@@ -141,4 +144,61 @@ mod avc {
             }
         }
     }
+}
+
+impl AccessUnit {
+    /// Transfer the compressed allocation into a native Connect packet. Our
+    /// unpacker normalizes every start code to four bytes. The emulation
+    /// prevention bytes in the intervening EBSP remain untouched.
+    pub fn into_native_packet(self) -> Result<Vec<u8>, Error> {
+        let mut bytes = self.annex_b;
+        if self.pts_us < 0
+            || bytes.len() > 2 * 1024 * 1024 - 10
+            || !bytes.starts_with(&[0, 0, 0, 1])
+        {
+            return Err(Error::InvalidSample);
+        }
+        let mut pos = 0;
+        loop {
+            let begin = pos + 4;
+            let end = bytes[begin..]
+                .windows(4)
+                .position(|s| s == [0, 0, 0, 1])
+                .map_or(bytes.len(), |offset| begin + offset);
+            if end - begin < 2 {
+                return Err(Error::InvalidSample);
+            }
+            bytes[pos..begin].copy_from_slice(&((end - begin) as u32).to_be_bytes());
+            if end == bytes.len() {
+                break;
+            }
+            pos = end;
+        }
+        bytes.resize(bytes.len() + 10, 0);
+        bytes.rotate_right(10);
+        bytes[0] = 11;
+        bytes[1] = self.keyframe as u8;
+        bytes[2..10].copy_from_slice(&self.pts_us.to_be_bytes());
+        Ok(bytes)
+    }
+}
+#[test]
+fn native_packet_keeps_parameters_before_sei_and_slices() {
+    let sample = avc::unpack(
+        41,
+        &[2, 6, 9, 2, 0x65, 1, 2, 0x65, 2],
+        1,
+        &[0x67, 1],
+        &[0x68, 2],
+    )
+    .unwrap();
+    let bytes = sample.into_native_packet().unwrap();
+    assert_eq!(bytes[..10], [11, 1, 0, 0, 0, 0, 0, 0, 0, 41]);
+    assert_eq!(
+        bytes[10..],
+        [
+            0, 0, 0, 2, 0x67, 1, 0, 0, 0, 2, 0x68, 2, 0, 0, 0, 2, 6, 9, 0, 0, 0, 2, 0x65, 1, 0, 0,
+            0, 2, 0x65, 2
+        ]
+    );
 }

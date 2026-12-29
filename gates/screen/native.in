@@ -1,0 +1,52 @@
+// Prove each transition from every valid credit, approval and timestamp state.
+// Packet parsing, OS callbacks and concurrent revocation have separate tests.
+mod native {
+use super::ScreenRole;
+// PRODUCTION_NATIVE_GRANT
+
+#[kani::proof]
+fn bounded_view_only() {
+    let mut grant = Grant {
+        approved: kani::any(),
+        last: if kani::any() { Some(kani::any()) } else { None },
+        outstanding: kani::any(),
+    };
+    kani::assume(grant.outstanding <= 4);
+    kani::assume(grant.last.map_or(grant.outstanding == 0, |p| p >= 0 && grant.approved));
+    let before = grant;
+    let host: bool = kani::any();
+    let role = if host { ScreenRole::Share } else { ScreenRole::View };
+    let (pts, key): (i64, bool) = kani::any();
+    let event = match kani::any::<u8>() {
+        0 => Event::Heartbeat, 1 => Event::Display, 2 => Event::Rendered,
+        _ => Event::Picture(pts, key),
+    };
+    let ok = grant.admit(role, event);
+    let expected = match event {
+        Event::Heartbeat => true,
+        Event::Display => host && !before.approved,
+        Event::Rendered => !host && before.outstanding != 0,
+        Event::Picture(..) => host && before.approved && before.outstanding != 4 && pts >= 0
+            && match before.last { None => key, Some(last) => last < pts },
+    };
+    assert!(expected == ok, "only fresh approved pictures and earned viewer receipts cross");
+    assert!(grant.outstanding <= 4 && (!before.approved || grant.approved));
+    if !ok { assert!(grant == before); }
+    else {
+        let mut desired = before;
+        match event {
+            Event::Heartbeat => {}
+            Event::Display => desired.approved = true,
+            Event::Rendered => desired.outstanding -= 1,
+            Event::Picture(..) => { desired.outstanding += 1; desired.last = Some(pts); }
+        }
+        assert!(grant == desired, "accepted transitions change only their own credits and picture state");
+    }
+    kani::cover!(ok && matches!(event, Event::Display));
+    kani::cover!(ok && matches!(event, Event::Rendered));
+    kani::cover!(ok && matches!(event, Event::Picture(..)) && before.last.is_none());
+    kani::cover!(ok && matches!(event, Event::Picture(..)) && !key);
+    kani::cover!(!ok && host && before.outstanding == 4 && matches!(event, Event::Picture(..)));
+    kani::cover!(!ok && !host && matches!(event, Event::Picture(..)));
+}
+}

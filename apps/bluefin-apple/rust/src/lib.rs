@@ -1,4 +1,6 @@
 //! Bluefin native client core. Upstream attribution and GPL license remain at repository root.
+#[cfg(feature = "native-remote")]
+pub use bluefin_native_remote;
 use reqwest::{blocking::Client, Method};
 use serde_json::{json, Value};
 use std::{

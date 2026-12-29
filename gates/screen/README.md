@@ -123,3 +123,15 @@ grant has to clear picture readiness before input can be accepted. The gate
 also checks the source integration of journal retirement, monitor selection,
 ownership and both deadlines. These source checks do not model JavaScript
 timers, OS permission dialogs, keyboard focus or device behavior.
+
+## Native AVC
+
+The native harness imports the actual transition code and maximum outstanding
+count from the native AVC module. From every valid combination of approval,
+picture timestamp and outstanding count it checks the accepted direction,
+first keyframe, strictly increasing subsequent timestamps, four-frame maximum,
+earned receipts and exact state after acceptance or rejection. The three
+negative checks remove the display prerequisite, weaken picture sequencing
+and accept a receipt in either direction. Raw packet parsing, transport,
+asynchronous scheduling, system authorization and rendering need separate
+tests. This harness does not establish operating system behavior.

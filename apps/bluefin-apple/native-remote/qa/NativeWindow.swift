@@ -1,0 +1,136 @@
+// macOS QA only. The single authorized source is this process's generated
+// test panel. No general window enumeration, display filter, cursor or audio.
+import AppKit
+import QuartzCore
+import ScreenCaptureKit
+import Foundation
+
+@available(macOS 15, *)
+@main
+struct NativeWindow {
+    final class Signals: @unchecked Sendable {
+        private let lock = NSLock()
+        private var states: Set<String> = []
+        func mark(_ name: String) { lock.withLock { _ = states.insert(name) } }
+        func wait(_ name: String) async throws {
+            for _ in 0..<500 {
+                if lock.withLock({ states.contains(name) }) {return}
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            throw CocoaError(.fileReadUnknown)
+        }
+    }
+
+    @MainActor static func main() async {
+        do {try await measure()} catch {
+            let e = error as NSError
+            print("window_test_failed domain=\(e.domain) code=\(e.code)")
+            exit(1)
+        }
+    }
+
+    @MainActor static func measure() async throws {
+        let activity = ProcessInfo.processInfo.beginActivity(options:[.userInitiated, .latencyCritical],
+                                                            reason:"Measure real-time window capture")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.finishLaunching()
+        let panel = NSPanel(contentRect: NSRect(x: -12000, y: -12000, width: 960, height: 540),
+            styleMask: [.borderless,.nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.hasShadow = false
+        panel.backgroundColor = .black
+        panel.contentView?.wantsLayer = true
+        guard let layer = panel.contentView?.layer else {throw CocoaError(.featureUnsupported)}
+        let bar = CALayer()
+        bar.backgroundColor = NSColor.systemCyan.cgColor
+        bar.frame = CGRect(x:0,y:0,width:160,height:540)
+        layer.addSublayer(bar)
+        let motion = CABasicAnimation(keyPath: "position.x")
+        motion.fromValue = 80
+        motion.toValue = 880
+        motion.duration = 0.8
+        motion.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        motion.autoreverses = true
+        motion.repeatCount = .infinity
+        // Compare compositor-driven animation with actual application changes.
+        let updates = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        let render = CommandLine.arguments.contains("redraw")
+        if render {
+            let start = CACurrentMediaTime()
+            updates.schedule(deadline: .now(), repeating: .nanoseconds(1_000_000_000 / 120))
+            updates.setEventHandler {
+                let t = (CACurrentMediaTime() - start).truncatingRemainder(dividingBy: 1.6)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                bar.position.x = 80 + 1000 * min(t, 1.6-t)
+                CATransaction.commit()
+                CATransaction.flush()
+            }
+        } else {
+            bar.add(motion, forKey: "test")
+        }
+        updates.resume()
+        defer { updates.cancel() }
+        panel.orderBack(nil)
+        defer { panel.orderOut(nil); panel.close() }
+        try await Task.sleep(for: .milliseconds(350))
+        let owned = try await SCShareableContent.currentProcess
+        guard let source = owned.windows.first(where: {
+            $0.windowID == CGWindowID(panel.windowNumber)
+                && $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier
+        }) else { print("no_owned_window");throw CocoaError(.featureUnsupported) }
+        let filter = SCContentFilter(desktopIndependentWindow: source)
+        let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        var material = try Data(contentsOf: directory.appendingPathComponent("temporary.bin"))
+        guard material.count == 96 else {throw CocoaError(.fileReadCorruptFile)}
+        defer { material.resetBytes(in: 0..<material.count) }
+        let seed = material.subdata(in: 0..<32), key = material.subdata(in: 64..<96)
+        let target = try Data(contentsOf: directory.appendingPathComponent("viewer.json"))
+        let approved = try JSONEncoder().encode(["https://usw1-1.relay.n0.iroh.link./"])
+        let signal = Signals()
+        let sender = NativeRemoteVideo(bound: { address in
+            try! address.write(to: directory.appendingPathComponent("host.json"), options:.atomic)
+            signal.mark("bound")
+        }, ready: { path, delay in
+            print("host_relayed=\(path) handshake_us=\(delay)")
+            signal.mark("ready")
+        })
+        let sink = Sink(1920,1080)
+        let viewer = NativeRemoteVideo(ready: { path, delay in
+            print("viewer_relayed=\(path) handshake_us=\(delay)")
+        }, present: {pixel,pts in sink.receive(pixel,pts)})
+        let capture = NativeRemoteCapture(call:sender,fps:120)
+        let jobs = DispatchGroup()
+        defer {sender.stop();viewer.stop()}
+        DispatchQueue.global(qos:.userInteractive).async(group: jobs) {
+            _ = sender.run(seed:seed, proofKey:key, route:target, approvedRelays:approved, fps:120)
+        }
+        try await signal.wait("bound")
+        DispatchQueue.global(qos:.userInteractive).async(group: jobs) {
+            _ = viewer.run(seed:seed, proofKey:key, route:target, approvedRelays:approved, fps:0)
+        }
+        try await signal.wait("ready")
+        try await capture.start(selection:filter,width:1920,height:1080,showCursor:false, nativeRefresh:CommandLine.arguments.contains("native"))
+        let seconds = Int(CommandLine.arguments.last!)!
+        try await Task.sleep(for: .seconds(2))
+        let before = sink.lock.withLock {sink.outputs}
+        let started = DispatchTime.now()
+        try await Task.sleep(for: .seconds(seconds))
+        let time = Double(DispatchTime.now().uptimeNanoseconds-started.uptimeNanoseconds)/1e9
+        let after = sink.lock.withLock {sink.outputs}
+        await capture.stop()
+        viewer.stop()
+        await withCheckedContinuation { continuation in
+            jobs.notify(queue:.main) {continuation.resume()}
+        }
+        let totals = capture.totals()
+        print("complete=\(totals.complete) submitted=\(totals.submitted) skipped=\(totals.skipped) screen_max_hz=\(NSScreen.main?.maximumFramesPerSecond ?? 0)")
+        let ages = Array(sink.ages[before..<after])
+        print("source=owned_panel native=\(CommandLine.arguments.contains("native")) redraw=\(render) width=1920 height=1080 target_hz=120 duration_s=\(time) warmup_s=2")
+        print("metal_frames=\(sink.outputs) measured=\(ages.count) invalid=\(sink.invalid) fps=\(Double(ages.count)/time) \(summary(ages))")
+        guard sink.invalid == 0, ages.count > seconds, ages.allSatisfy({$0 >= 0}) else {exit(8)}
+    }
+}

@@ -1,23 +1,21 @@
 # Bluefin Remote macOS H.264 encoder
 
-Experimental hardware path for generated frames. The default build exports no
-encoder or executable. The Rust encoder is compiled only for tests or
-the opt-in synthetic benchmark. The raw pixel-buffer method is private
-even with that feature enabled. This crate is outside the shipping client and
-host dependency graphs. A hardware test covers generated frames only. Production use still requires
-permission handling, codec negotiation and end-to-end validation.
+The native Remote feature consumes this encoder on macOS and Mac Catalyst.
+The standalone benchmark still uses generated images exclusively. A passing
+benchmark covers encoding only. See the [native integration and qualification
+notes](../../native-remote/README.md) for the separate Connect and display path.
 
 This crate has no screen discovery, permission requests, desktop input,
 socket or authentication path. Its benchmark accepts only generated images.
 
-## Interface for future host integration
+## Host interface
 
 1. The host must authenticate the selected peer, obtain the user's explicit
    system selection and honor screen recording permission. Keep keyboard and
    mouse authorization separate. Use a ScreenCaptureKit stream for the
    selected content with video-range NV12 (`420v`) and even pixel dimensions.
 2. On a serial encoding worker create
-   `Encoder::new(width, height, fps, bitrate_bps)?` with four `u32` values.
+   `Encoder::interactive(width, height, fps, bitrate_bps)?` with four `u32` values.
    VideoToolbox must supply a hardware H.264 encoder. The library checks
    the active encoder ID against the system's hardware encoder list and
    enables real-time operation with frame reordering disabled.
@@ -28,11 +26,10 @@ socket or authentication path. Its benchmark accepts only generated images.
    `i64` microsecond timestamp and a `bool`. The call waits for the compressed
    sample. Keep the buffer alive through the call and never write to an
    in-use surface. The encoder does not map the input on the CPU.
-4. Negotiate H.264 Annex B with the viewer. Send each `AccessUnit` as one
-   video frame with its `pts_us`, `keyframe` and `annex_b` bytes. A keyframe
-   contains SPS, PPS and IDR. Request one after a decoder reset, peer change
-   or dropped encoded frame. An existing VP8 stream requires its own codec
-   negotiation. Avoid a growing transmit queue.
+4. Native peers negotiate AVC separately. Convert each complete access unit
+   with `into_native_packet()` for the length-prefixed wire format. A keyframe
+   contains SPS, PPS and IDR. The host skips raw samples before encoding when
+   the viewer has no capacity. It terminates on an unusable encoded reference.
 5. Stop delivery and discard queued frames when consent, selection or peer
    authorization changes. Tear down the session on errors and recreate it
    for a new size or format. Fail closed on incompatible frames.

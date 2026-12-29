@@ -2,6 +2,8 @@
 //! Run only inside the admitted Apple build job, after BuildCore.rs.
 #[path = "LegalResources.rs"]
 mod legal_resources;
+#[path = "PasskeyConfiguration.rs"]
+mod passkey_configuration;
 use std::{
     env,
     error::Error,
@@ -312,6 +314,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "BLUEFIN_LEGAL_FILELIST_DIR={}",
                 legal_tool.lists.display()
             ));
+        if scheme == "Bluefin" && env::var("BLUEFIN_NATIVE_REMOTE").as_deref() == Ok("1") {
+            if passkey_configuration::from_env(true)?.as_deref() != Some("bluefin.mov") {
+                return Err(
+                    "Native Remote requires the matching bluefin.mov passkey identity".into(),
+                );
+            }
+            command.args([
+                "BLUEFIN_REMOTE_DOMAIN=bluefin.mov",
+                "BLUEFIN_IOS_ENTITLEMENTS=BluefinRemote.entitlements",
+                "OTHER_SWIFT_FLAGS=$(inherited) -DBLUEFIN_NATIVE_REMOTE -Xcc -DBLUEFIN_NATIVE_REMOTE=1",
+            ]);
+        }
         if let Some(build) = &build_number {
             command.arg(format!("CURRENT_PROJECT_VERSION={build}"));
         }

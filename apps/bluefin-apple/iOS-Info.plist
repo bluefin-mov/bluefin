@@ -7,6 +7,8 @@
 		<string>https://use1-1.relay.n0.iroh.link./</string>
 		<string>https://usw1-1.relay.n0.iroh.link./</string>
 	</array>
+	<key>BluefinPasskeyRelyingPartyID</key>
+	<string>$(BLUEFIN_REMOTE_DOMAIN)</string>
 	<key>BluefinPublicCatalogOrigin</key>
 	<string>$(BLUEFIN_PUBLIC_CATALOG_ORIGIN)</string>
 	<key>CFBundleDevelopmentRegion</key>

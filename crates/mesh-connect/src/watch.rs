@@ -127,6 +127,21 @@ impl Drop for LinkedScreen {
 pub struct ScreenInbox(PqcEndpoint);
 
 impl ScreenInbox {
+    /// Current installation hints for a previously authorized device directory.
+    /// These hints convey no screen permission.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn peer_route(&self) -> Result<crate::device_link_journal::PeerRoute> {
+        let a = self.0.server_address()?;
+        Ok(crate::device_link_journal::PeerRoute {
+            peer: crate::device_link::Peer {
+                endpoint_id: a.endpoint_id,
+                certificate_sha256: a.server_certificate_sha256,
+            },
+            relay_urls: a.relay_urls,
+            direct_addresses: a.direct_addresses,
+        })
+    }
+
     pub async fn listen(identity: &DeviceIdentity, relays: Vec<String>) -> Result<Self> {
         #[cfg(not(target_arch = "wasm32"))]
         let endpoint = PqcEndpoint::server(identity, ([0, 0, 0, 0], 0).into(), relays, LinkedScreen::SERVICE).await?;
@@ -600,10 +615,21 @@ impl ProtectedScreen {
     }
 
     pub async fn run_screen(
+        self,
+        send: impl FnMut() -> Option<Vec<u8>>,
+        receive: impl FnMut(&[u8]) -> bool,
+        wake: std::sync::Arc<tokio::sync::Notify>,
+    ) {
+        let mut state = MediaGrant::default();
+        self.run_frames(send, receive, wake, move |role, bytes| state.accept(role, bytes)).await
+    }
+
+    async fn run_frames(
         mut self,
         mut send: impl FnMut() -> Option<Vec<u8>>,
         mut receive: impl FnMut(&[u8]) -> bool,
         wake: std::sync::Arc<tokio::sync::Notify>,
+        policy: impl FnMut(ScreenRole, &[u8]) -> bool,
     ) {
         let local = self.1;
         let peer = match local {
@@ -612,9 +638,9 @@ impl ProtectedScreen {
         };
         let revoked = self.2.clone();
         let active = || !revoked.load(std::sync::atomic::Ordering::Acquire);
-        let grant = std::sync::Mutex::new(MediaGrant::default());
+        let grant = std::sync::Mutex::new(policy);
         let accept = |role, frame: &[u8]| {
-            active() && grant.lock().is_ok_and(|mut g| g.accept(role, frame))
+            active() && grant.lock().is_ok_and(|mut g| g(role, frame))
         };
         let (mut rx, mut tx) = tokio::io::split(self.0.stream.io());
         let read = async {
@@ -653,11 +679,15 @@ impl ProtectedScreen {
             }
         };
         futures_util::pin_mut!(read, write);
-        // An approved call cannot remain authorized indefinitely. The next
-        // call requires a fresh channel, identity proof and local choices.
-        let _ = timeout(Duration::from_secs(4 * 60 * 60), select(read, write)).await;
+        // A healthy call lives only while both authenticated directions and
+        // the owner's grant remain active. Keep the per-operation deadlines.
+        let _ = select(read, write).await;
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "native_avc.rs"]
+pub mod native_avc;
 
 enum Schedule {
     Poll,
