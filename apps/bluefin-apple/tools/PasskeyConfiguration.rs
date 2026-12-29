@@ -125,6 +125,13 @@ pub fn configure_remote(
     mac: bool,
 ) -> Result<(), Box<dyn Error>> {
     if let Some((domain, key)) = browser_config()? {
+        if !mac && let Some(value) = env::var_os("BLUEFIN_REMOTE_IOS_BUNDLE") {
+            let bundle = value.into_string().map_err(|_| "Invalid personal bundle")?;
+            if !valid_rp_id(&bundle) || bundle == "mov.bluefin.app.mac" {
+                return Err("Use the exact lowercase personal iOS bundle identifier".into());
+            }
+            command.arg(format!("BLUEFIN_PERSONAL_IOS_BUNDLE={bundle}"));
+        }
         command.arg(format!("BLUEFIN_REMOTE_BROWSER_DOMAIN={domain}"))
             .arg(format!("BLUEFIN_REMOTE_OWNER_KEY={key}"))
             .arg("BLUEFIN_REMOTE_DOMAIN=")

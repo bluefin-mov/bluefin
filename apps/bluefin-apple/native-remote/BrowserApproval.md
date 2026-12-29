@@ -47,6 +47,39 @@ unattended sharing or allow a web login to replace the installation identity.
    Revoke the Connect link to withdraw the peer's access. Stop old sessions
    and replace both pinned builds when changing the owner credential.
 
+## Personal Team with existing development identifiers
+
+For a development pair whose iPhone app uses a private ID, choose the exact
+lowercase reverse-DNS ID already approved on your team. The personal project
+uses it for the app and the companion reference. It appends `.watch` and
+`.widgets` for those targets. All three must match active profiles. The
+Mac ID remains `mov.bluefin.app.mac`. Keep identifiers, temporary build
+settings, signing logs and owner details outside the repository.
+
+Before running the same build steps, set `BLUEFIN_REMOTE_IOS_BUNDLE` in
+the private build environment. Generate the personal project from
+`project-personal.yml`. Keep the domain, owner pin, bundle and team settings
+unchanged when invoking the development verifier from the repository root.
+
+```sh
+python3 tools/verify-remote-apple.py "$IPHONE_APP" "$CATALYST_APP" --local-browser
+```
+
+This separate local check verifies both app signatures against Apple's
+trust anchor and the chosen team and identifiers. It requires an active,
+exact iOS profile and the same leaf signing certificate on both apps.
+When Xcode signs the Mac without a profile, only the exact three sandbox
+and networking entitlements are accepted, as permitted by
+[Apple TN3125](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles).
+A present Mac profile still has to verify. This mode cannot prepare an
+association file, check the production site or authorize distribution.
+The two-profile `--browser` mode and native association checks remain separate.
+
+[Personal Team profiles](https://developer.apple.com/help/account/basics/about-your-developer-account)
+expire after seven days. Rebuilding and reinstalling may be necessary.
+This path does not provide permanent distribution, automatic startup,
+or authorization to control a device without its owner's approval.
+
 ## Trust boundary
 
 The personal profile pins an Ed25519 verification key derived from the

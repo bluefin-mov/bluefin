@@ -271,3 +271,87 @@ class BrowserRemoteAppleTests(unittest.TestCase):
             self.assertEqual(inspect.call_count, 2)
             self.assertTrue(all(not call.kwargs for call in inspect.call_args_list))
             public.assert_called_once_with({'webcredentials': {'apps': apps}})
+
+    def test_private_bundle_is_explicit_and_cannot_enter_release_verification(self):
+        values = self.browser_fixture(apple.IOS)
+        custom = "org.example.phone"
+        with patch.dict(os.environ, {"BLUEFIN_REMOTE_IOS_BUNDLE": custom}, clear=True):
+            values["bundle"] = custom
+            values["info"]["CFBundleIdentifier"] = custom
+            for field in (values["signed"], values["profile"]["Entitlements"]):
+                field["application-identifier"] = "ABCDE98765." + custom
+            self.assertEqual(apple.identity(**values, local=True), "ABCDE98765." + custom)
+            with self.assertRaises(ValueError):
+                apple.identity(**values)
+            with self.assertRaises(ValueError):
+                apple.identity(**dict(values, browser=None), local=True)
+            values["profile"]["Entitlements"]["application-identifier"] = "ABCDE98765.*"
+            with self.assertRaises(ValueError):
+                apple.identity(**values, local=True)
+        for invalid in ["", apple.MAC, "*", "a.b/extra", "a.b\" or true", "a.b\n", "A.example"]:
+            with patch.dict(os.environ, {"BLUEFIN_REMOTE_IOS_BUNDLE": invalid}, clear=True):
+                with self.assertRaises(ValueError):
+                    apple.local_iphone_id()
+
+    def test_unprofiled_mac_has_only_the_fixed_browser_sandbox(self):
+        info = self.browser_fixture(apple.MAC)["info"]
+        entitlements = {k: True for k in ("com.apple.security.app-sandbox",
+            "com.apple.security.network.client", "com.apple.security.network.server")}
+        apple.local_mac(info, entitlements, self.approved)
+        for key in [apple.DOMAINS, apple.GROUP, "keychain-access-groups", "com.apple.security.get-task-allow"]:
+            with self.assertRaises(ValueError):
+                apple.local_mac(info, {**entitlements, key: True}, self.approved)
+        for key in entitlements:
+            with self.assertRaises(ValueError):
+                apple.local_mac(info, {**entitlements, key: 1}, self.approved)
+        for field in ["CFBundleIdentifier", "CFBundleSupportedPlatforms", "BluefinPasskeyRelyingPartyID",
+                      "BluefinRemoteBrowserDomain", "BluefinRemoteOwnerKey"]:
+            with self.assertRaises(ValueError):
+                apple.local_mac({**info, field: "mismatch"}, entitlements, self.approved)
+
+    def test_unprofiled_mac_requires_same_anchored_signature_and_opt_in(self):
+        values = self.browser_fixture(apple.MAC)
+        signed = {k: v for k, v in values["signed"].items() if k.startswith("com.apple.security.")}
+        calls = []
+        def command(*args):
+            calls.append(args)
+            if "--extract-certificates=" in str(args):
+                prefix = next(x.split("=", 1)[1] for x in args if str(x).startswith("--extract-certificates="))
+                Path(prefix + "0").write_bytes(values["leaf"])
+            if "--entitlements" in args:
+                return plistlib.dumps(signed)
+            return b""
+        with tempfile.TemporaryDirectory() as folder, patch.object(apple, "command", side_effect=command), \
+                patch.dict(os.environ, {"BLUEFIN_REMOTE_IOS_BUNDLE": "org.example.phone"}, clear=True):
+            path = Path(folder) / "Example.app"
+            root = path / "Contents"
+            root.mkdir(parents=True)
+            (root / "Info.plist").write_bytes(plistlib.dumps(values["info"]))
+            args = (values["team"], apple.MAC, path, self.approved)
+            with self.assertRaises(ValueError):
+                apple.inspect(*args)
+            with self.assertRaises(ValueError):
+                apple.inspect(*args, local=True, iphone_leaf=b"other")
+            calls.clear()
+            apple.inspect(*args, local=True, iphone_leaf=values["leaf"])
+            self.assertTrue(any("--strict" in c and "--deep" in c for c in calls))
+            self.assertTrue(any("-R" in c and "anchor apple generic" in str(c) for c in calls))
+            (root / "embedded.provisionprofile").symlink_to(root / "absent")
+            with self.assertRaises(ValueError):
+                apple.inspect(*args, local=True, iphone_leaf=values["leaf"])
+
+    def test_local_pair_uses_verified_iphone_certificate_and_never_contacts_a_server(self):
+        domain, key = self.approved
+        team = "ABCDE12345"
+        env = {"BLUEFIN_REMOTE_BROWSER_DOMAIN": domain, "BLUEFIN_REMOTE_OWNER_KEY": key,
+               "BLUEFIN_APPLE_TEAM_ID": team, "BLUEFIN_REMOTE_IOS_BUNDLE": "org.example.phone"}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(sys, "argv", ["verify", "phone.app", "mac.app", "--local-browser"]), \
+                patch.object(apple, "inspect", side_effect=[b"verified", None]) as inspect, \
+                patch.object(apple, "verify_public", side_effect=AssertionError("network")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            apple.main()
+        self.assertEqual(inspect.call_count, 2)
+        self.assertEqual(inspect.call_args_list[0].args, (team, "org.example.phone", Path("phone.app")))
+        self.assertEqual(inspect.call_args_list[1].args, (team, apple.MAC, Path("mac.app")))
+        self.assertEqual(inspect.call_args_list[1].kwargs["iphone_leaf"], b"verified")

@@ -17,3 +17,4 @@ Private/
 BluefinPersonal.xcodeproj/
 /GPUIWeb/dist/
 /GPUIWeb/.staging.*/
+/Watch-Personal-Info.plist

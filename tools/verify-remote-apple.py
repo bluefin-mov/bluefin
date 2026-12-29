@@ -47,8 +47,22 @@ def browser_configuration():
     return domain, owner
 
 
-def identity(team, bundle, info, signed, profile, leaf, now, browser=None):
-    require(re.fullmatch('[A-Z0-9]{10}', team) and bundle in (IOS, MAC), 'Unknown team or bundle')
+def local_iphone_id():
+    value = os.environ.get('BLUEFIN_REMOTE_IOS_BUNDLE', '')
+    config.canonical_rp(value)
+    require(value != MAC, 'Mac and phone identifiers must be distinct')
+    return value
+
+
+def validate_bundle(team, bundle, browser, local):
+    if local:
+        require(browser is not None, 'Personal builds require explicit browser approval')
+    phone = local_iphone_id() if local else IOS
+    require(re.fullmatch('[A-Z0-9]{10}', team) and bundle in (phone, MAC), 'Unknown team or bundle')
+
+
+def identity(team, bundle, info, signed, profile, leaf, now, browser=None, *, local=False):
+    validate_bundle(team, bundle, browser, local)
     require(info.get('CFBundleIdentifier') == bundle, 'Unexpected bundle ID')
     if browser is None:
         require(info.get('BluefinPasskeyRelyingPartyID') == 'bluefin.mov', 'Incorrect RP in signed bundle')
@@ -60,12 +74,12 @@ def identity(team, bundle, info, signed, profile, leaf, now, browser=None):
         require(info.get('BluefinRemoteBrowserDomain') == domain and
                 info.get('BluefinRemoteOwnerKey') == owner, 'Browser identity differs from approved configuration')
         require(info.get('BluefinPasskeyRelyingPartyID') == '', 'Browser app must leave native RP empty')
-    platform = 'iPhoneOS' if bundle == IOS else 'MacOSX'
+    platform = 'MacOSX' if bundle == MAC else 'iPhoneOS'
     require(info.get('CFBundleSupportedPlatforms') == [platform], 'Incorrect target OS')
     require(profile.get('CreationDate') <= now < profile.get('ExpirationDate'), 'Inactive profile')
     require(profile.get('TeamIdentifier') == [team], 'Incorrect provisioning team')
     require(leaf and leaf in profile.get('DeveloperCertificates', []), 'Signing certificate is not provisioned')
-    require(('iOS' if bundle == IOS else 'OSX') in profile['Platform'], 'Incorrect profile platform')
+    require(('OSX' if bundle == MAC else 'iOS') in profile['Platform'], 'Incorrect profile platform')
     grants = profile['Entitlements']
     require(grants.get(TEAM) == signed.get(TEAM) == team, 'Signing team mismatch')
     app = app_id(signed)
@@ -97,24 +111,47 @@ def command(*args):
     return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=90)
 
 
-def inspect(team, bundle, path, browser=None):
-    require(re.fullmatch('[A-Z0-9]{10}', team), 'Set BLUEFIN_APPLE_TEAM_ID to the approved team')
+def inspect(team, bundle, path, browser=None, *, local=False, iphone_leaf=None):
+    validate_bundle(team, bundle, browser, local)
     require(path.is_dir() and not path.is_symlink() and path.suffix == '.app', 'Expected a signed app')
     path = path.resolve()
-    root = path if bundle == IOS else path / 'Contents'
-    profile = root / ('embedded.mobileprovision' if bundle == IOS else 'embedded.provisionprofile')
-    require(profile.is_file() and not profile.is_symlink(), 'Missing embedded provisioning profile')
+    root = path / 'Contents' if bundle == MAC else path
+    profile = root / ('embedded.provisionprofile' if bundle == MAC else 'embedded.mobileprovision')
+    require(not profile.is_symlink(), 'Invalid profile path')
+    unprofiled = local and bundle == MAC and not profile.exists()
+    require(unprofiled or profile.is_file(), 'Missing embedded provisioning profile')
     requirement = f'anchor apple generic and identifier "{bundle}" and certificate leaf[subject.OU] = "{team}"'
-    # Check nested code separately. Only the main executable should match the app identifier.
     command('/usr/bin/codesign', '--verify', '--deep', '--strict', '--all-architectures', path)
     command('/usr/bin/codesign', '--verify', '--all-architectures', '-R', '=' + requirement, path)
-    signed = command('/usr/bin/codesign', '-d', '--entitlements', ':-', path)
+    signed = plistlib.loads(command('/usr/bin/codesign', '-d', '--entitlements', ':-', path))
     with tempfile.TemporaryDirectory() as temp:
         command('/usr/bin/codesign', '-d', '--extract-certificates=' + str(Path(temp) / 'cert'), path)
         leaf = (Path(temp) / 'cert0').read_bytes()
+    info = plistlib.loads((root / 'Info.plist').read_bytes())
+    if local and bundle == MAC:
+        require(leaf and leaf == iphone_leaf, 'Mac must use the same validated development certificate')
+    if unprofiled:
+        local_mac(info, signed, browser)
+        return None
     profile_data = command('/usr/bin/security', 'cms', '-D', '-i', profile)
-    return identity(team, bundle, plistlib.loads((root / 'Info.plist').read_bytes()),
-                    plistlib.loads(signed), plistlib.loads(profile_data), leaf, datetime.utcnow(), browser=browser)
+    verified = identity(team, bundle, info, signed, plistlib.loads(profile_data), leaf,
+                        datetime.utcnow(), browser=browser, local=local)
+    return leaf if local else verified
+
+
+def local_mac(info, signed, browser):
+    # TN3125 permits these sandbox entitlements without a Mac profile. This
+    # exact set has no Keychain groups, debugging or restricted capabilities.
+    # The calling verifier has already checked both signatures and the leaf.
+    domain, owner = browser
+    require(info.get('CFBundleIdentifier') == MAC and info.get('CFBundleSupportedPlatforms') == ['MacOSX'],
+            'Unexpected local Mac app')
+    require(info.get('BluefinRemoteBrowserDomain') == domain and info.get('BluefinRemoteOwnerKey') == owner
+            and info.get('BluefinPasskeyRelyingPartyID') == '', 'Unexpected local Mac browser identity')
+    require(isinstance(signed, dict) and set(signed) == {
+        'com.apple.security.app-sandbox', 'com.apple.security.network.client',
+        'com.apple.security.network.server'} and all(value is True for value in signed.values()),
+        'Unprofiled development Mac supports only the exact Remote sandbox')
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -148,8 +185,16 @@ def main():
     output.add_argument('--check-live', action='store_true')
     output.add_argument('--browser', action='store_true',
                         help='Verify the personal browser pair against operator-approved domain and owner key')
+    output.add_argument('--local-browser', action='store_true',
+                        help='Check a private development pair with the same iOS-provisioned signing leaf')
     args = parser.parse_args()
     team = os.environ.get('BLUEFIN_APPLE_TEAM_ID', '')
+    if args.local_browser:
+        expected = browser_configuration()
+        leaf = inspect(team, local_iphone_id(), args.iphone, browser=expected, local=True)
+        inspect(team, MAC, args.catalyst, browser=expected, local=True, iphone_leaf=leaf)
+        print('Verified the personal development pair only. Owner assertion and hardware acceptance still required.')
+        return
     if args.browser:
         expected = browser_configuration()
         inspect(team, IOS, args.iphone, browser=expected)
