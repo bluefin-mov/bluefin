@@ -93,6 +93,12 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_lookup: Option<ManualLookup>,
     pub seed: [u8; 32],
+    /// Separate from the installation key. This field stays inside the encrypted journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) browser_member: Option<[u8; 32]>,
+    // Routing pins only. The resource owner still verifies the signed history.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) browser_targets: std::collections::BTreeMap<String, [u8; 32]>,
     pub peers: Vec<Peer>,
     pub pending: Option<Pending>,
     pub issue: Option<[u8; 16]>,
@@ -121,6 +127,7 @@ impl Drop for ManualLookup {
 impl Drop for Profile {
     fn drop(&mut self) {
         self.seed.zeroize();
+        self.browser_member.zeroize();
     }
 }
 impl Profile {
@@ -128,6 +135,8 @@ impl Profile {
         Self {
             version: 1,
             seed,
+            browser_member: None,
+            browser_targets: Default::default(),
             peers: Vec::new(),
             pending: None,
             manual_lookup: None,
@@ -141,6 +150,13 @@ impl Profile {
     pub fn validate(&self) -> Result<()> {
         if self.version != 1
             || self.seed == [0; 32]
+            || self.browser_member.is_some_and(|k| k == [0; 32] || k == self.seed)
+            || self.browser_targets.len() > MAX_PEERS
+            || self.browser_member.is_none() && !self.browser_targets.is_empty()
+            || self.browser_targets.iter().any(|(server, account)| {
+                *account == [0; 32] || server.len() != 64
+                    || !server.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
             || self.peers.len() > MAX_PEERS
             || self.issue == Some([0; 16])
             || self.pending.is_some() && self.issue.is_some()

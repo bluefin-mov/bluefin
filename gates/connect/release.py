@@ -1,4 +1,6 @@
 """Verify private, commit-specific Connect evidence before any release job."""
+import base64
+import gzip
 import hashlib
 import json
 import os
@@ -63,6 +65,48 @@ def verify(forge, receipt, commit, key, workflow, github, name):
     return digest
 
 
+def inventory(receipt, digest):
+    # Only interpret the exact statement already verified by the pinned Forge
+    # binary. Reassemble byte chunks by stream before splitting test lines.
+    payload = base64.b64decode(json.loads(receipt.read_bytes())["payload"], validate=True)
+    require(hashlib.sha256(payload).hexdigest() == digest, "Forge statement changed")
+    logs = {}
+    for record in json.loads(payload)["predicate"]["records"]:
+        if record["key"].startswith("ci/log/"):
+            require(record["encoding"] == "gzip+base64", "Unknown log encoding")
+            entry = json.loads(gzip.decompress(base64.b64decode(record["data"], validate=True)))
+            require(entry["attempt"] == 1, "Unexpected retry in test logs")
+            if entry["stream"] == "stdout":
+                logs.setdefault(entry["step"], bytearray()).extend(entry["bytes"])
+    return summarize({k: v.decode() for k, v in logs.items()})
+
+
+def summarize(logs):
+    path = ROOT / "docs/bluefin/connect-test-exclusions.md"
+    reviewed = re.findall(r"^\| `([^`]+)` \| (Replay|Block|Exclude) \| (.+) \|$", path.read_text(), re.M)
+    expected = [(name, reason) for name, _, reason in reviewed]
+    rows = [row for log in logs.values() for row in
+            re.findall(r"^test (\S+) \.\.\. ignored, (.+)$", log, re.M)]
+    ignored = sum(int(n) for log in logs.values() for n in
+                  re.findall(r"^test result: ok\. \d+ passed; 0 failed; (\d+) ignored;", log, re.M))
+    require(len(rows) == ignored == len(set(expected)) and sorted(expected) == sorted(rows)
+            and ignored > 0, "Unreviewed or missing Rust test exclusion")
+    counts = {step: len(re.findall(r"^Rejected fault in ", logs[step + "-proof"], re.M))
+              for step in ("connect", "remote", "screen")}
+    return counts, len(rows), sum(tag == "Block" for _, tag, _ in reviewed)
+
+
+def require_qualification(checklist, blockers):
+    # Both signing and release entry points use this CLI. Source verification
+    # alone cannot clear a device, recovery or infrastructure blocker.
+    section = "## Consolidation and release acceptance"
+    require(checklist.count(section) == 1, "Missing Connect acceptance checklist")
+    rows = checklist.split(section)[1].split("\n## ", 1)[0].splitlines()
+    tasks = [s for s in rows if s.startswith("- ")]
+    require(tasks and all(s.startswith("- [x] ") for s in tasks) and not blockers,
+            "Connect qualification remains open")
+
+
 def check(commit):
     require(re.fullmatch("[0-9a-f]{40}", commit) and command("git", "rev-parse", "HEAD") == commit,
             "Release checkout does not match the requested commit")
@@ -86,15 +130,22 @@ def check(commit):
         current = json.loads(command(forge, "--ephemeral", "ci", "check", "gates/connect/" + definition))
         require(current["definition_sha256"] == workflow, "Workflow differs from protected pin for " + name)
         digests.append(verify(forge, receipt, commit, key, workflow, github, name))
+        if name == "bluefin-connect":
+            counts, ignored, blockers = inventory(receipt, digests[-1])
+            require(counts == dict(connect=27, remote=19, screen=34), "Proof mutation totals changed")
+            print(f"Signed mutation counts {counts}, total {sum(counts.values())}", file=sys.stderr)
+            print(f"Reviewed {ignored} ignored tests, {blockers} open qualification blockers", file=sys.stderr)
     require(command("git", "rev-parse", "HEAD") == commit and not command("git", "status", "--porcelain"),
             "Release checkout changed during verification")
-    return digests
+    return digests, blockers
 
 
 if __name__ == "__main__":
     try:
         require(len(sys.argv) == 2, "Expected the release commit")
-        print("Verified Bluefin Connect release evidence", check(sys.argv[1]))
+        evidence, blockers = check(sys.argv[1])
+        print("Verified Bluefin Connect source evidence", evidence)
+        require_qualification((ROOT / "docs/bluefin/connect-security.md").read_text(), blockers)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         # Never echo the signed logs, command lines or credentials.
         sys.exit("Release refused. " + (str(error) if type(error) is ValueError else type(error).__name__))

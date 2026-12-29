@@ -47,8 +47,8 @@ WKWebView for YouTube's official visible player. This does not admit a web app
 shell or a general provider browser. Rust validates the exact video and fresh
 authenticated server eligibility before this component is created.
 
-The source gate checks two existing application surfaces separately and rejects
-new WebKit or JavaScript-runtime entry points elsewhere. In the named component it requires server admission, the
+The source gate rejects WebKit and JavaScript runtime entry points outside
+the official player. In that component it requires server admission, the
 actual installed bundle identity, the fixed official SDK/embed endpoints,
 visible provider controls, user-initiated playback and lifecycle suspension/
 disposal. Arbitrary URL loads, HTML/script loaders, extra JavaScript engines and
@@ -57,20 +57,13 @@ negative regression tests; it does not suppress existing package or server
 connector checks. See `docs/YOUTUBE-PLAYER.md` for the provider boundary and
 qualification requirements.
 
-## GPUI and Remote
+## Native Remote
 
-Two existing Swift files contain WebKit for other purposes. The gate pins their
-full contents with SHA-256. Adding a new web view, script or origin even in
-one of these files requires another review. Changing the filename also fails.
-Do not update the pins automatically.
-
-* `GPUIWebHost.swift` serves packaged assets, checks local navigation and
-  scopes native messages to the active view. The separate assistant surface
-  checks its URL and current account and denies media capture.
-* `RemoteView.swift` offers a separately confirmed legacy gateway. Its
-  disposable view denies capture and checks the selected main-frame URL
-  and response. The native Connect path never sends grants to this view.
-  Browser passkey approval uses an OS authentication session.
+The native app shell and Remote use the same source checks as every other
+screen. Neither the old host filename nor the current Remote view admits
+a WebKit runtime. Personal Remote passkey approval uses a system
+authentication session. The optional legacy gateway opens externally on
+platforms that support it.
 
 The Apple and Android all-feature graphs include the exact local native
 Remote and Mac capture manifests. The gate checks the package names and

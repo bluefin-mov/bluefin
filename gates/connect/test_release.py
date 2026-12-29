@@ -54,6 +54,24 @@ class ReleaseEvidence(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.check(receipt=partial)
 
+    def test_changed_statement_or_test_inventory(self):
+        with self.assertRaisesRegex(ValueError, "statement changed"):
+            release.inventory(self.receipt, "0" * 64)
+        with self.assertRaisesRegex(ValueError, "Rust test exclusion"):
+            release.summarize({"connect": "test unreviewed ... ignored, new fixture\n"
+                               "test result: ok. 2 passed; 0 failed; 1 ignored;\n"})
+
+    def test_source_evidence_cannot_clear_unfinished_qualification(self):
+        section = "## Consolidation and release acceptance\n"
+        complete = section + "- [x] Acceptance run\n"
+        release.require_qualification(complete, 0)
+        for document, blockers in [
+            ("", 0), (section, 0), (complete + section, 0), (complete, 1),
+            (complete + "- [ ] Physical custody\n", 0), (complete + "- Unknown\n", 0)
+        ]:
+            with self.subTest(document=document, blockers=blockers), self.assertRaises(ValueError):
+                release.require_qualification(document, blockers)
+
     def test_missing_evidence(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.check(receipt=self.receipt.with_name("absent.prov"))

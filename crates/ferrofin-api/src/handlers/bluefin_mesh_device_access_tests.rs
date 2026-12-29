@@ -581,7 +581,15 @@ async fn protected_get(
     session: &str,
     path: &str,
 ) -> (u64, Value) {
-    let mut connection = client.connect_server(address).await.unwrap();
+    let connection = client.connect_server(address).await.unwrap();
+    authorized_get(connection, session, path).await
+}
+
+async fn authorized_get(
+    mut connection: bluefin_mesh_connect::native::PqcConnection,
+    session: &str,
+    path: &str,
+) -> (u64, Value) {
     connection
         .send(&json!({"version":1,"body":{
             "type":"control","session_id":session,"binding":connection.binding(),
@@ -1400,14 +1408,15 @@ async fn mesh_device_access_onward_grant_is_read_only_and_revoked_with_parent() 
         .bind(child_id).fetch_one(f.db.pool()).await.unwrap());
 }
 
-#[tokio::test]
-async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_route() {
-    let mut f = Fixture::new().await;
-    let (server, address) = configure_real_mesh_router(&mut f).await;
-    let owner = media_account(&f, "library_user").await;
-    let device = DeviceIdentity::from_seed([190; 32]).unwrap();
-    let request = registered(&f, &device, 191).await;
-    approved_access(&f, &device, owner, &request, 192).await;
+// The session fixture refuses to mint tokens. Provision only the same
+// internal viewer record the session manager would write after authentication.
+async fn provision_shared_viewer(
+    f: &Fixture,
+    device: &DeviceIdentity,
+    owner: Uuid,
+) -> (String, viewer::Viewer, Value) {
+    let request = registered(f, device, 191).await;
+    approved_access(f, device, owner, &request, 192).await;
     let result = f
         .service
         .handle(
@@ -1418,7 +1427,7 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
         .await
         .unwrap();
     let session = result["body"]["session"]["id"].as_str().unwrap();
-    let peer = paired_peer(&device);
+    let peer = paired_peer(device);
     let profile = json!({"peers":[peer],"library_handoffs":[{
         "peer":peer,"approved":true,"removed":false,"withdrawn":false,
         "notice":{"registrationId":hex(&registration_id(&request))}
@@ -1446,7 +1455,6 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
             .user,
         viewer.user
     );
-    let principal = guid_to_db(viewer.user);
     let stamp = chrono::Utc::now().to_rfc3339();
     for user in [owner, viewer.user] {
         let mint=sqlx::query("INSERT INTO Devices(AccessToken,AppName,AppVersion,DateCreated,DateLastActivity,DateModified,DeviceId,DeviceName,IsActive,UserId)
@@ -1455,6 +1463,18 @@ async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_ro
             .bind(guid_to_db(user)).execute(f.db.writer()).await;
         assert_eq!(mint.is_ok(), user == viewer.user);
     }
+    (session.to_owned(), viewer, profile)
+}
+
+#[tokio::test]
+async fn mesh_shared_viewer_identity_requires_proof_and_preserves_the_library_route() {
+    let mut f = Fixture::new().await;
+    let (server, address) = configure_real_mesh_router(&mut f).await;
+    let owner = media_account(&f, "library_user").await;
+    let device = DeviceIdentity::generate().unwrap();
+    let (active, viewer, profile) = provision_shared_viewer(&f, &device, owner).await;
+    let session = active.as_str();
+    let principal = guid_to_db(viewer.user);
     let key = DeviceIdentity::from_seed([193; 32]).unwrap();
     let public = key.public_key();
     let verifier = digest(&public);
@@ -1770,4 +1790,118 @@ async fn mesh_device_access_exact_collection_survives_restart_and_cannot_expand(
     );
     let replay = f.service.handle(&f.state, &peer, resolve).await.unwrap();
     assert_eq!(replay["body"]["state"], "denied");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mesh_signed_browser_reopens_only_its_approved_viewer() {
+    use bluefin_mesh_connect::{
+        account::{
+            authority::{PublicKey, ledger::Ledger},
+            vault::VaultKey,
+        },
+        device_link_journal::Profile,
+    };
+    let mut f = Fixture::new().await;
+    let (server, address) = configure_real_mesh_router(&mut f).await;
+    let owner = media_account(&f, "library_user").await;
+    let device = DeviceIdentity::generate().unwrap();
+    let (active, viewer, _) = provision_shared_viewer(&f, &device, owner).await;
+    let session = active.as_str();
+    let root = f.directory.path();
+    let fresh = || DeviceIdentity::generate().unwrap();
+    let mut browser = Profile::new(*fresh().export_seed());
+    let (mut ledger, _) =
+        Ledger::create(&root.join("owner"), VaultKey::generate().unwrap(), &fresh()).unwrap();
+    let target = address.identity();
+    let request = browser
+        .request_library_membership(
+            target.clone(),
+            ledger.checkpoint().account,
+            ledger.checkpoint().head,
+            &device,
+        )
+        .unwrap();
+    let member = request.device_id();
+    let approval = ledger
+        .approve_browser(request, PublicKey::of(&device).unwrap().id())
+        .unwrap();
+    let tip = ledger.commit(&approval).unwrap();
+    let mut strict = Service::new(f.db.clone(), "https://accounts.example", address.clone())
+        .await
+        .unwrap();
+    let at = now();
+    let bytes = serde_json::to_vec(&json!({
+        "server":target, "authority":strict.authority,"generation":strict.generation,
+        "valid_from_ms":at, "valid_until_ms":at+180_000,
+        "accounts":[{"checkpoint":tip,"history":ledger.history(3).unwrap(),
+            "bindings":[{"device":member,"session":session,"library":owner,"viewer":viewer.user,"folder":viewer.folder}]}]
+    })).unwrap();
+    for (name, data) in [
+        ("members.json", bytes.as_slice()),
+        ("current.sha256", digest(&bytes).as_slice()),
+    ] {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        use std::io::Write as _;
+        options
+            .write(true)
+            .create_new(true)
+            .open(root.join(name))
+            .unwrap()
+            .write_all(data)
+            .unwrap();
+    }
+    let receiver = membership::Receiver::from_directory(
+        root.to_path_buf(),
+        target.clone(),
+        strict.authority,
+        strict.generation,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    Arc::get_mut(&mut strict).unwrap().receiver = Some(receiver);
+    let library = Arc::new(AccessLibraryFixture {
+        user: viewer.user.into(),
+    });
+    let mut inner = (*f.state).clone();
+    inner.user_views = library.clone();
+    inner.dto = library;
+    let state = AppState::from_inner(inner).with_mesh_accounts(strict);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(async move {
+        crate::mesh_transport::run(server, state.clone(), crate::create_router(state), stopping)
+            .await
+            .unwrap();
+    });
+    let client = PqcEndpoint::client(&device).await.unwrap();
+
+    let journal = serde_json::to_vec(&browser).unwrap();
+    drop(browser);
+    let views = format!("/Users/{owner}/Views");
+    for path in ["/Users/Me", views.as_str()] {
+        let restored: Profile = serde_json::from_slice(&journal).unwrap();
+        restored.validate().unwrap();
+        let mut peer = client.connect_server(&address).await.unwrap();
+        restored
+            .admit_browser_library(&target, &device, &mut peer)
+            .await
+            .unwrap();
+        let (status, body) = authorized_get(peer, session, path).await;
+        assert_eq!(status, 200);
+        if path == "/Users/Me" {
+            assert_ne!(body["Name"], "library_user");
+            assert_eq!(body["Policy"]["IsAdministrator"], false);
+        } else {
+            assert_eq!(body["Items"].as_array().unwrap().len(), 1);
+            assert_eq!(body["Items"][0]["Name"], "Personal movies");
+        }
+    }
+    client.close().await;
+    stop.send(true).unwrap();
+    task.await.unwrap();
 }

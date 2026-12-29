@@ -176,7 +176,9 @@ pub async fn run(
     let mut returns = JoinSet::new();
     if let Some(owner) = state.mesh_accounts().cloned() {
         owner.observe_listener(&endpoint);
-        returns.spawn(owner.library_return_loop(state.clone(), stop.clone()));
+        if !owner.receiver_only() {
+            returns.spawn(owner.library_return_loop(state.clone(), stop.clone()));
+        }
     }
     let mut joined = 0;
     loop {
@@ -195,7 +197,12 @@ pub async fn run(
                     let Ok(mut connection) = pending.authenticate().await else { return; };
                     // Bound each device connection lifetime independently from
                     // individual frame deadlines; a reconnect proves the key again.
-                    let _=tokio::time::timeout(Duration::from_hours(6),serve_connection(&mut connection,state,app)).await;
+                    let Some(owner) = state.mesh_accounts().cloned() else { return; };
+                    tokio::select! {
+                        biased;
+                        () = owner.wait_for_retirement() => {},
+                        _ = tokio::time::timeout(Duration::from_hours(6), serve_connection(&mut connection, state, app)) => {},
+                    }
                     connection.close().await;
                 });
             }
@@ -233,6 +240,7 @@ async fn serve_connection(
         .ok_or_else(denied)?
         .public_key()
         .to_vec();
+    service.authenticate_channel(connection).await?;
     let origin = format!("iroh:{}", connection.remote_endpoint());
     for _ in 0..4096 {
         require_network(&state)?;
@@ -241,6 +249,7 @@ async fn serve_connection(
             .get("body")
             .and_then(|v| v.get("type"))
             .and_then(Value::as_str);
+        service.check_channel(kind)?;
         if kind == Some("lan_path_v1") {
             let request: bluefin_mesh_connect::protocol::Envelope<LanRequest> =
                 serde_json::from_value(request).map_err(|_| malformed())?;
@@ -286,6 +295,9 @@ async fn serve_connection(
                 serde_json::from_value(request).map_err(|_| malformed())?;
             if request.version != 1 || request.body.binding != connection.binding() {
                 return Err(denied());
+            }
+            if service.receiver_only() {
+                service.authorization(&state, &peer, &request.body.session_id, &origin).await?;
             }
             let response = match service
                 .revoke_session(

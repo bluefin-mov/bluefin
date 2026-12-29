@@ -1,7 +1,7 @@
 import Foundation
 
-/// An inspected origin belongs to the account that opened it. Redirects cannot
-/// acquire another server's credentials or retain a retired Bluefin account.
+/// Check the initial external address and account at review and confirmation.
+/// The system browser owns all subsequent navigation and its own sign-in.
 struct AssistantPage: Identifiable, Sendable {
     let id = UUID()
     let url: URL

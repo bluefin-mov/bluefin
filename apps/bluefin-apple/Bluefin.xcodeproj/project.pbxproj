@@ -144,7 +144,7 @@
 		2A568EE612AAEFB3D37F72D2 /* CinemaSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8452491ACBEBE67D113A4DE0 /* CinemaSurface.swift */; };
 		2AC3E3B19781B8E37DD2B857 /* LibraryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DE689159E4853343AA651D0 /* LibraryStore.swift */; };
 		2AD4F47BD14AC2021D53EC71 /* AudioQualityPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F661FDB4528C9FE378372F5 /* AudioQualityPolicy.swift */; };
-		2B2A7528F571708E1875A5CE /* GPUIWebHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 117A838B213E8F1C1573C9DF /* GPUIWebHostTests.swift */; };
+		2B2A7528F571708E1875A5CE /* NativeHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 117A838B213E8F1C1573C9DF /* NativeHostTests.swift */; };
 		2B75E7A37F1DD62277ADFF55 /* LiveTVLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CE79E7C96330E94D091FF74 /* LiveTVLifecycleTests.swift */; };
 		2B9C30F9B3A703EE5453879F /* SpotifyConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05A9247CB13E713B5CDABE8A /* SpotifyConnection.swift */; };
 		2CA8197A6DE60C38AF0AAB36 /* AudioQuality.swift in Sources */ = {isa = PBXBuildFile; fileRef = B28593266A15D0DCF100B3A1 /* AudioQuality.swift */; };
@@ -260,7 +260,7 @@
 		53A7DE4C11E82D3ECF5E7A40 /* UnifiedMusicLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 911CD34F2F74EB604EE981D6 /* UnifiedMusicLibrary.swift */; };
 		53AEE0ABA688742E7BC34533 /* AppleMusic.swift in Sources */ = {isa = PBXBuildFile; fileRef = 019EC51DE56B182CB3526E1D /* AppleMusic.swift */; };
 		53B2FC739E74A99597C3D9C8 /* LibraryNavigationUITestFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22FDEA32F1037F39371BCD7 /* LibraryNavigationUITestFixture.swift */; };
-		547AD7200EC04BF48690F13A /* GPUIWeb in Resources */ = {isa = PBXBuildFile; fileRef = E2CDE8D34C1A766FB802BA94 /* GPUIWeb */; };
+		547AD7200EC04BF48690F13A /* NativeRooms in Resources */ = {isa = PBXBuildFile; fileRef = E2CDE8D34C1A766FB802BA94 /* NativeRooms */; };
 		54D8491F93DFCA09F848CE90 /* PublicLyrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = EB3D86236A016BD820711623 /* PublicLyrics.swift */; };
 		554191D9BB4AA117CF5055A3 /* ProviderHandoffTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D64C602C6429167CD4DF0ACF /* ProviderHandoffTests.swift */; };
 		55B482FA2F257E380D4F0F94 /* MusicBrowse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 799273373E82D96BA3538811 /* MusicBrowse.swift */; };
@@ -316,7 +316,7 @@
 		65194A5156AB6A1086639CD4 /* KaraokeLyricsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4F5B920A78E13647FCE304AF /* KaraokeLyricsView.swift */; };
 		65496F4F14D5FA13C56B15B7 /* GPUITelevision.swift in Sources */ = {isa = PBXBuildFile; fileRef = 630560CA16BF3272EABD8748 /* GPUITelevision.swift */; };
 		660A9EC8F166EDDDC9557136 /* MeshImageControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 678A863EFC337F759772435E /* MeshImageControls.swift */; };
-		668570C117AFE60AB8B136A6 /* GPUIWebHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 117A838B213E8F1C1573C9DF /* GPUIWebHostTests.swift */; };
+		668570C117AFE60AB8B136A6 /* NativeHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 117A838B213E8F1C1573C9DF /* NativeHostTests.swift */; };
 		669334F801F543840AC910D9 /* KaraokePreparationModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1832D15539C2E2EA3C2B1EF /* KaraokePreparationModels.swift */; };
 		67D6CD15054CB775DFCC8E00 /* SportsDiscoveryFollowingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6259ABC015B69E3FBC16A952 /* SportsDiscoveryFollowingTests.swift */; };
 		68595B1D75342E96FA12D765 /* SportsDiscoveryFollowingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6259ABC015B69E3FBC16A952 /* SportsDiscoveryFollowingTests.swift */; };
@@ -335,11 +335,11 @@
 		6BBC7DF8F2C74019B4454786 /* ConnectedLibraryDeviceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACC37443A68EA7F709F6B34E /* ConnectedLibraryDeviceView.swift */; };
 		6C82C22DBB498DC3A1A1FAA2 /* LiveTVLifecycleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CE79E7C96330E94D091FF74 /* LiveTVLifecycleTests.swift */; };
 		6C872CAE3E4268A446B48EBB /* FreeLibrariesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7410663A55743BCFC9220D19 /* FreeLibrariesTests.swift */; };
-		6CEEC111AB2A73FF5BBEBC18 /* GPUIWebHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D265A71AE8BCE700DE3B189 /* GPUIWebHost.swift */; };
+		6CEEC111AB2A73FF5BBEBC18 /* NativeHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D265A71AE8BCE700DE3B189 /* NativeHost.swift */; };
 		6CF660F9938362B5F8A34568 /* AudioSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8510BA858AF05A7716E9F3AB /* AudioSettings.swift */; };
 		6D731259E896A7D6CFEBB816 /* RoomPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA44C81D13F6F4C939BABA09 /* RoomPlayer.swift */; };
 		6D9F7E35990BDA3C3599FA2A /* MeshPairing.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5596FFBD374741BD4AC1E30 /* MeshPairing.swift */; };
-		6DD82FBB793E8448098BBC2A /* GPUIWebHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D265A71AE8BCE700DE3B189 /* GPUIWebHost.swift */; };
+		6DD82FBB793E8448098BBC2A /* NativeHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D265A71AE8BCE700DE3B189 /* NativeHost.swift */; };
 		6DE406BEF60072CF1707F48E /* AuthorizedUse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BDDAA60743495AF5D9F39A5 /* AuthorizedUse.swift */; };
 		6DE9362DB33BCD47DF35076A /* PlaybackController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45454C11F9CB4E0BF62FAEBF /* PlaybackController.swift */; };
 		6E77D276478DD660AB9AE6AE /* BluefinQrCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = 363C51B60AA4A6E4FADD9168 /* BluefinQrCode.swift */; };
@@ -402,7 +402,7 @@
 		7F7550C29AC6A32B5CCEF21B /* UnifiedSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD4BCBF72AAF97F87A0DEA95 /* UnifiedSearchTests.swift */; };
 		7FAE2FCB3478F8FAD198D2E4 /* AudioQuality.swift in Sources */ = {isa = PBXBuildFile; fileRef = B28593266A15D0DCF100B3A1 /* AudioQuality.swift */; };
 		8040D1AC6F892C3936FA5C4B /* LocalTranscriptTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6407DE20E4C7918C8A291B3 /* LocalTranscriptTests.swift */; };
-		80F38BE68D1339A350176234 /* GPUIWeb in Resources */ = {isa = PBXBuildFile; fileRef = E2CDE8D34C1A766FB802BA94 /* GPUIWeb */; };
+		80F38BE68D1339A350176234 /* NativeRooms in Resources */ = {isa = PBXBuildFile; fileRef = E2CDE8D34C1A766FB802BA94 /* NativeRooms */; };
 		80FE81E140F8A435232585A1 /* KaraokeContinuityControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EA9373F7B92D2D2534278D6 /* KaraokeContinuityControls.swift */; };
 		81659B8868361E21922E6110 /* LocalAssistance.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A355A07E26EF8E23A3141F8 /* LocalAssistance.swift */; };
 		82D58CEECF213B0476B3CF9C /* KaraokeMicrophone.swift in Sources */ = {isa = PBXBuildFile; fileRef = B7334128659740C5E2692A24 /* KaraokeMicrophone.swift */; };
@@ -541,7 +541,7 @@
 		AC514DFE8A13F7A3F2A592E7 /* BluefinLibraryHandoffs.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAF364792E9B86421F9BAD93 /* BluefinLibraryHandoffs.swift */; };
 		AC608535D914818A19FC6324 /* MeshConnectionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6226E312B9281C9C1E612A8 /* MeshConnectionsView.swift */; };
 		AD403E6DD0A42ACE9777F90C /* BluefinStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 151BD9B36DBFDD44A247108B /* BluefinStyle.swift */; };
-		AE26D31075860456E4E0AA45 /* GPUIWebHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D265A71AE8BCE700DE3B189 /* GPUIWebHost.swift */; };
+		AE26D31075860456E4E0AA45 /* NativeHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D265A71AE8BCE700DE3B189 /* NativeHost.swift */; };
 		AE27B61125D6A2043B71CA94 /* NativeSharePlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3104C96D3C2DC37ADB453241 /* NativeSharePlay.swift */; };
 		AE28A30B6AC073B82F5E4813 /* BluefinSavedLibraries.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A4C2BFDFBC3CCBABBD7FA11 /* BluefinSavedLibraries.swift */; };
 		AE564236AF23AC4D4B9FD6E6 /* SportsPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA08FC051213BA0AAC530C4F /* SportsPresentationTests.swift */; };
@@ -678,7 +678,7 @@
 		E080614E960B31B86AC4DF7B /* SportsLegacyFollowingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D16CE9380292AE7B54DF1FF /* SportsLegacyFollowingTests.swift */; };
 		E0AD3117873ABF4819A50671 /* CarPlayVideoSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C53CB77C1078300B3B71D7A /* CarPlayVideoSupport.swift */; };
 		E0DF39D1720F5DF931CC6EFC /* GPUIRemoteInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2602C5E8A7DC52E2B70BDD8E /* GPUIRemoteInputTests.swift */; };
-		E124BF5225AD12E1DD8FC2D9 /* GPUIWebHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D265A71AE8BCE700DE3B189 /* GPUIWebHost.swift */; };
+		E124BF5225AD12E1DD8FC2D9 /* NativeHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D265A71AE8BCE700DE3B189 /* NativeHost.swift */; };
 		E15DBFA331CA450312D9DBCB /* NativeLegalText.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0C62959371831E8F25A2161 /* NativeLegalText.swift */; };
 		E1741DB338EFF2799C9CA88A /* SharePlayContractTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C571608A3F14B07D357FF34 /* SharePlayContractTests.swift */; };
 		E1C1EF36C97FFB0D56B84675 /* NativeTitleSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 05B1F9CBDB9782B42D2EC439 /* NativeTitleSelection.swift */; };
@@ -904,7 +904,7 @@
 		0C571608A3F14B07D357FF34 /* SharePlayContractTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharePlayContractTests.swift; sourceTree = "<group>"; };
 		0CCE1271A6DE0258BD662552 /* BluefinTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = BluefinTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		0EB832273C3F7049A4B0DAC8 /* AdaptiveLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveLayoutTests.swift; sourceTree = "<group>"; };
-		117A838B213E8F1C1573C9DF /* GPUIWebHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GPUIWebHostTests.swift; sourceTree = "<group>"; };
+		117A838B213E8F1C1573C9DF /* NativeHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeHostTests.swift; sourceTree = "<group>"; };
 		12E5D3D4B0B83087660E37B5 /* NativeRoomTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeRoomTests.swift; sourceTree = "<group>"; };
 		131A27D264AEBF4B0CA96D39 /* SportsDiscoveryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SportsDiscoveryStore.swift; sourceTree = "<group>"; };
 		151BD9B36DBFDD44A247108B /* BluefinStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluefinStyle.swift; sourceTree = "<group>"; };
@@ -1035,7 +1035,7 @@
 		8AE3D0C35FCD15475A79954A /* BluefinSavedLibrariesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluefinSavedLibrariesTests.swift; sourceTree = "<group>"; };
 		8B9BE6359C39645FC464E057 /* TrailersViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrailersViews.swift; sourceTree = "<group>"; };
 		8C08F6188841BFF3DA99B01D /* LocalAssistanceLanguageServices.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalAssistanceLanguageServices.swift; sourceTree = "<group>"; };
-		8D265A71AE8BCE700DE3B189 /* GPUIWebHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GPUIWebHost.swift; sourceTree = "<group>"; };
+		8D265A71AE8BCE700DE3B189 /* NativeHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeHost.swift; sourceTree = "<group>"; };
 		8F1B580DC31DEE6D30FD30F6 /* PlaybackLicenses */ = {isa = PBXFileReference; lastKnownFileType = folder; path = PlaybackLicenses; sourceTree = SOURCE_ROOT; };
 		8F1E05FA54088CF8DE6C3607 /* AdaptiveNavigation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveNavigation.swift; sourceTree = "<group>"; };
 		8FD1388FD62D2A14AE00CFF1 /* GPUIYouTubeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GPUIYouTubeTests.swift; sourceTree = "<group>"; };
@@ -1117,7 +1117,7 @@
 		DF0280F112CF1BBC0F287DCD /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E0C62959371831E8F25A2161 /* NativeLegalText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeLegalText.swift; sourceTree = "<group>"; };
 		E1AC1189312562D5E0F8BAFC /* PublicLiveTVTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicLiveTVTests.swift; sourceTree = "<group>"; };
-		E2CDE8D34C1A766FB802BA94 /* GPUIWeb */ = {isa = PBXFileReference; lastKnownFileType = folder; path = GPUIWeb; sourceTree = SOURCE_ROOT; };
+		E2CDE8D34C1A766FB802BA94 /* NativeRooms */ = {isa = PBXFileReference; lastKnownFileType = folder; path = NativeRooms; sourceTree = SOURCE_ROOT; };
 		E63091525FC2417A600865C5 /* NativeIntegrations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeIntegrations.swift; sourceTree = "<group>"; };
 		E6407DE20E4C7918C8A291B3 /* LocalTranscriptTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalTranscriptTests.swift; sourceTree = "<group>"; };
 		E6805D50155C3D42CDE7B29B /* LibraryNavigationUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryNavigationUITests.swift; sourceTree = "<group>"; };
@@ -1271,7 +1271,7 @@
 				7410663A55743BCFC9220D19 /* FreeLibrariesTests.swift */,
 				01D936CFDEA9E8C9406EC962 /* FreeLibraryAudioTests.swift */,
 				2602C5E8A7DC52E2B70BDD8E /* GPUIRemoteInputTests.swift */,
-				117A838B213E8F1C1573C9DF /* GPUIWebHostTests.swift */,
+				117A838B213E8F1C1573C9DF /* NativeHostTests.swift */,
 				8FD1388FD62D2A14AE00CFF1 /* GPUIYouTubeTests.swift */,
 				3146AF95498C0DDDF766B8FC /* HomePersonalizationTests.swift */,
 				5C0AC1EF31245B10EB1D21D0 /* KaraokeContinuityTests.swift */,
@@ -1420,7 +1420,7 @@
 				023063AD11FAD9D8C52B5724 /* FreeLibraryResource.swift */,
 				869639AAE99EB38CC8D87735 /* GPUILibrary.swift */,
 				630560CA16BF3272EABD8748 /* GPUITelevision.swift */,
-				8D265A71AE8BCE700DE3B189 /* GPUIWebHost.swift */,
+				8D265A71AE8BCE700DE3B189 /* NativeHost.swift */,
 				49078FC13267164A4F3A4350 /* GPUIYouTube.swift */,
 				056DC1B10B8679BB4BFF9872 /* HomeAssistant.swift */,
 				B49DB857C424585BC6F92237 /* IrohSettings.swift */,
@@ -1537,7 +1537,7 @@
 		DDA6AAC87DCD92DC88E74B94 = {
 			isa = PBXGroup;
 			children = (
-				E2CDE8D34C1A766FB802BA94 /* GPUIWeb */,
+				E2CDE8D34C1A766FB802BA94 /* NativeRooms */,
 				8F1B580DC31DEE6D30FD30F6 /* PlaybackLicenses */,
 				F94BC1C5452C6A74B0966B5E /* Mac */,
 				FEBDE78B6FE928B778A92632 /* Resources */,
@@ -1887,7 +1887,7 @@
 				FB06B81496BE628C42868C34 /* Assets.xcassets in Resources */,
 				CA2B4CCECE3D8374E522FB5A /* BluefinAudioCheck.m4a in Resources */,
 				A8ACDA1FE3D4F69053FCA371 /* BluefinOceanStudy.mp4 in Resources */,
-				547AD7200EC04BF48690F13A /* GPUIWeb in Resources */,
+				547AD7200EC04BF48690F13A /* NativeRooms in Resources */,
 				F7C256084E49A502FDA5B81F /* PlaybackLicenses in Resources */,
 				ECF5BE8CED401BEFFED6AE1B /* PrivacyInfo.xcprivacy in Resources */,
 			);
@@ -1901,7 +1901,7 @@
 				F640F61AF5B5CE908A0A751C /* Assets.xcassets in Resources */,
 				1E986CB3842D854206F59509 /* BluefinAudioCheck.m4a in Resources */,
 				9EB46946AFAC10FC5C659F76 /* BluefinOceanStudy.mp4 in Resources */,
-				80F38BE68D1339A350176234 /* GPUIWeb in Resources */,
+				80F38BE68D1339A350176234 /* NativeRooms in Resources */,
 				75DBCA87A84D52BC0C02A0D0 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -2175,7 +2175,7 @@
 				CF648138BFE572394424602E /* FreeLibraryResource.swift in Sources */,
 				631E9E082FEC18671BE39066 /* GPUILibrary.swift in Sources */,
 				C1A41E2055AB434140B45C1E /* GPUITelevision.swift in Sources */,
-				6CEEC111AB2A73FF5BBEBC18 /* GPUIWebHost.swift in Sources */,
+				6CEEC111AB2A73FF5BBEBC18 /* NativeHost.swift in Sources */,
 				C617DAA5959A89A16FBC8D93 /* GPUIYouTube.swift in Sources */,
 				C6231739C6CA06F75BCD50C9 /* HomeAssistant.swift in Sources */,
 				36F22BB19587DC3F898AD26A /* IrohSettings.swift in Sources */,
@@ -2334,7 +2334,7 @@
 				B87BBE31AFEB6A60E9B982C9 /* FreeLibraryResource.swift in Sources */,
 				91B97E5865478C6ECBBF127F /* GPUILibrary.swift in Sources */,
 				FC1D72C051F627D740F7B90F /* GPUITelevision.swift in Sources */,
-				E124BF5225AD12E1DD8FC2D9 /* GPUIWebHost.swift in Sources */,
+				E124BF5225AD12E1DD8FC2D9 /* NativeHost.swift in Sources */,
 				B1D86B9A245470DEFD130F70 /* GPUIYouTube.swift in Sources */,
 				702DB01A916BBCFCE5D011B1 /* HomeAssistant.swift in Sources */,
 				7B45817160C57283E7345606 /* IrohSettings.swift in Sources */,
@@ -2493,7 +2493,7 @@
 				8C6CAAA85C4330A2D3A3684D /* FreeLibraryResource.swift in Sources */,
 				63CF23D0A04BE154A581664A /* GPUILibrary.swift in Sources */,
 				65496F4F14D5FA13C56B15B7 /* GPUITelevision.swift in Sources */,
-				6DD82FBB793E8448098BBC2A /* GPUIWebHost.swift in Sources */,
+				6DD82FBB793E8448098BBC2A /* NativeHost.swift in Sources */,
 				A223032926BC33B1E548A507 /* GPUIYouTube.swift in Sources */,
 				C74034FB7E23FB1DFEE49248 /* HomeAssistant.swift in Sources */,
 				DDCB363D61718146B31E630D /* IrohSettings.swift in Sources */,
@@ -2634,7 +2634,7 @@
 				6C872CAE3E4268A446B48EBB /* FreeLibrariesTests.swift in Sources */,
 				6EBBCF491EAB483DDBBC1FF8 /* FreeLibraryAudioTests.swift in Sources */,
 				E0DF39D1720F5DF931CC6EFC /* GPUIRemoteInputTests.swift in Sources */,
-				2B2A7528F571708E1875A5CE /* GPUIWebHostTests.swift in Sources */,
+				2B2A7528F571708E1875A5CE /* NativeHostTests.swift in Sources */,
 				7EB2714554A7B899650F9577 /* GPUIYouTubeTests.swift in Sources */,
 				0CFBCA002113355E61E548B1 /* HomePersonalizationTests.swift in Sources */,
 				7A9F75CC2B305E999E12D275 /* KaraokeContinuityTests.swift in Sources */,
@@ -2733,7 +2733,7 @@
 				DE56806F4DB2740AB14826C1 /* FreeLibraryResource.swift in Sources */,
 				DCDD59942C50F15C4B0C01CA /* GPUILibrary.swift in Sources */,
 				D3415295CBC6E672BAF8DC78 /* GPUITelevision.swift in Sources */,
-				AE26D31075860456E4E0AA45 /* GPUIWebHost.swift in Sources */,
+				AE26D31075860456E4E0AA45 /* NativeHost.swift in Sources */,
 				AF6D2CB612C15810B3646BAF /* GPUIYouTube.swift in Sources */,
 				A08DD4D6F9B92C107A6520E1 /* HomeAssistant.swift in Sources */,
 				452A3FCF6B81F530F66D67A3 /* IrohSettings.swift in Sources */,
@@ -2873,7 +2873,7 @@
 				D9B4F4529322DAE980678CFF /* FreeLibrariesTests.swift in Sources */,
 				8A4812C6B416BBA12456D79A /* FreeLibraryAudioTests.swift in Sources */,
 				39EF84ACACD544B55D5EAFE1 /* GPUIRemoteInputTests.swift in Sources */,
-				668570C117AFE60AB8B136A6 /* GPUIWebHostTests.swift in Sources */,
+				668570C117AFE60AB8B136A6 /* NativeHostTests.swift in Sources */,
 				12676A2BBFFB0DE154F6D563 /* GPUIYouTubeTests.swift in Sources */,
 				E77F612A510F3B634A32DF1F /* HomePersonalizationTests.swift in Sources */,
 				8CE0D5B45E99B9629A864CF1 /* KaraokeContinuityTests.swift in Sources */,

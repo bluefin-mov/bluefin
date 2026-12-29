@@ -357,6 +357,15 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The concurrent NAS fixtures verify real legacy password hashes over HTTP.
+# Optimize the PBKDF2 instantiation and its SHA-512 implementation while
+# retaining test assertions, normal work factors and the real request deadlines.
+[profile.test.package.ferrofin-common]
+opt-level = 3
+
+[profile.test.package."sha2:0.11.3"]
+opt-level = 3
+
 # Release-speed binary with full debug info, for samply/perf/heaptrack
 # symbolization (PLAN_OPTIMIZE_HOTSPOTS phase 0). Never shipped: release
 # stays lean; this exists so profiling is one flag, not a Cargo.toml edit.

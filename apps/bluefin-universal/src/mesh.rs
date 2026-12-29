@@ -461,6 +461,17 @@ async fn installation_identity() -> Result<[u8; 32]> {
     Ok(saved.seed)
 }
 
+pub(crate) async fn membership_installation() -> Result<DeviceIdentity> {
+    ensure_page()?;
+    select_connection_storage(true).await?;
+    let seed = installation_identity().await?;
+    ensure_page()?;
+    if !remembered_storage() || !crate::web_device_links::restricted_browser() {
+        return Err(failure());
+    }
+    DeviceIdentity::from_seed(seed).map_err(|_| failure())
+}
+
 pub(crate) async fn select_connection_storage(remember: bool) -> Result<()> {
     if remember != remembered_storage() {
         approval::settle_storage().await?;
@@ -1088,6 +1099,9 @@ enum LanPath {
 }
 
 struct Connected {
+    // Keep a pooled legacy connection from crossing into a signed profile.
+    membership: Option<[u8; 32]>,
+    server_pin: String,
     lan: Cell<LanPath>,
     saved: Saved,
     descriptor: Descriptor,
@@ -1130,11 +1144,14 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
         user: uuid::Uuid::parse_str(&descriptor.user_id)
             .map_err(|_| "Invalid account identity.")?,
     };
+    let server_pin = descriptor.server.identity();
+    let membership = library_links::account_pin(&server_pin);
     // Device discovery and the returning UI may install the same saved
     // session concurrently. Keep its in-flight account read and socket.
     if let Ok(existing) = connected(&token) {
         if !existing.closing.get()
             && !existing.blocked.get()
+            && existing.membership == membership
             && existing.saved.seed == saved.seed
             && existing.descriptor.server == descriptor.server
             && existing.descriptor.user_id == descriptor.user_id
@@ -1153,6 +1170,8 @@ async fn install(saved: Saved, descriptor: Descriptor, generation: u64) -> Resul
         owner
     });
     let connected = Rc::new(Connected {
+        membership,
+        server_pin,
         lan: Cell::new(LanPath::Unknown),
         saved,
         descriptor,
@@ -1334,6 +1353,9 @@ fn reuse_connection(session: &Connected, connection: PqcConnection) {
 }
 fn ensure_transport(session: &Connected) -> std::result::Result<(), RequestFailure> {
     ensure_owner(session).map_err(RequestFailure::Local)?;
+    if session.membership != library_links::account_pin(&session.server_pin) {
+        return Err(RequestFailure::Local("Resume the library with its approved membership.".into()));
+    }
     if session.blocked.get() {
         return Err(RequestFailure::Local(
             "The secure connection needs verification. Resume the saved connection.".into(),
@@ -1353,6 +1375,7 @@ async fn acquire_connection(
         };
         if !saved.connection.is_closed() && now.saturating_sub(saved.completed) < 25_000 {
             if saved.connection.forwarded() || saved.connection.retry_direct() {
+                let binding = saved.connection.binding();
                 saved.connection
                     .upgrade_library_path(
                         &session.endpoint,
@@ -1362,6 +1385,11 @@ async fn acquire_connection(
                     .await
                     .map_err(RequestFailure::Transport)?;
                 ensure_transport(session)?;
+                if binding != saved.connection.binding() {
+                    library_links::admit_browser(&session.server_pin, session.saved.seed, &mut saved.connection)
+                        .await.map_err(RequestFailure::Transport)?;
+                    ensure_transport(session)?;
+                }
             }
             if !saved.connection.is_closed() {
                 return Ok(saved.connection);
@@ -1369,11 +1397,14 @@ async fn acquire_connection(
         }
     }
     let target = &session.descriptor.server;
-    let connection = match library_links::network() {
+    let mut connection = match library_links::network() {
         Some(network) => network.connect(&session.endpoint, target).await,
         None => session.endpoint.connect_server(target).await,
     }
     .map_err(RequestFailure::Transport)?;
+    ensure_transport(session)?;
+    library_links::admit_browser(&session.server_pin, session.saved.seed, &mut connection)
+        .await.map_err(RequestFailure::Transport)?;
     ensure_transport(session)?;
     Ok(connection)
 }
@@ -1795,6 +1826,8 @@ fn wire_mode(headers: &mut Vec<(String, String)>) -> std::result::Result<Respons
 // Signaling has its own bounded channel. No application request is replayed
 // or held up waiting for ICE, and an old server receives no new messages.
 fn try_lan_path(session: &Connected) {
+    // This optional signaling lane does not yet carry the member proof.
+    if session.membership.is_some() { return; }
     let Ok(now) = now_ms() else { return };
     match session.lan.get() {
         LanPath::Running => return,
@@ -2105,6 +2138,8 @@ async fn revoke_identity(
             .connect_server(&descriptor.server)
             .await
             .map_err(|_| failure())?;
+        library_links::admit_browser(&descriptor.server.identity(), saved.seed, &mut connection)
+            .await.map_err(|_| failure())?;
         connection
             .send(
                 &json!({"version":1,"body":{"type":"revoke_session","session_id":descriptor.id,

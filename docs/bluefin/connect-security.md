@@ -74,6 +74,55 @@ checklist below remains open wherever the evidence is narrower.
 
 ## Consolidation and release acceptance
 
+- [x] Share the exact account enrollment and channel transcripts across
+  Rust native and WASM. Keep roots, change signing and recovery native.
+  Save a distinct browser member seed in the encrypted device journal before
+  returning the public request. Require a paired installation match and the
+  browser role in native review. Test restart, signed replay, conflicting
+  checkpoints and device revocation over loopback.
+- [x] Add a provisioned, read-only NAS mesh receiver that intersects independent
+  account checkpoints with exact session, viewer and folder grants. Enforce
+  the installation and device proofs on the channel, then recheck the local
+  snapshot on admission and response reads. See [receiver conditions](#provisioned-nas-receiver).
+- [x] Retire Apple's general-purpose GPUI WebKit host, including its script
+  bridge. Present the native library tabs. Hand confirmed external services
+  to the OS. Keep the client-boundary scanner unchanged and run it in Forge.
+- [x] Reconcile all [41 Rust exclusions](connect-test-exclusions.md)
+  and the proof suites against signed step logs. Seventeen cases passed
+  separate runs, 23 have documented exclusions and one timing case remains
+  blocked under load despite passing a repeat with CPU affinity.
+- [x] Test the packaged Chromium and WebKit clients against a native ledger.
+  Require independent browser stores, key continuity after locking,
+  unrelated installation denial, replay refusal, revocation and no external
+  requests during this operation. The test uses a simulated pairing decision.
+- [x] Exercise a fresh viewer grant with the normal NAS router, an independent
+  pin, a recovered browser journal and a new proof on each connection.
+  The positive test uses a Rust client and a synthetic collection.
+- [x] Rehearse replacement with a disposable encrypted account, a fresh
+  installation and offline recovery. Preserve account identity, retire
+  both old members and reject the old backup at the new checkpoint. A
+  reference rolled back together with its backup cannot detect that rollback.
+- [x] Combine pending network hints before the interface scan. Keep the
+  two-second recovery limit for 64 notifications and require another fresh
+  dial on a subsequent independent notification.
+- [ ] Connect native consent UI and authenticated history exchange to the
+  browser request and receipt. Enforce the same history on ordinary NAS
+  sessions and all non-mesh entry points. Provision and rotate independent
+  checkpoints before requiring them on existing installations.
+- [ ] Remove the remaining personal Remote and portable recovery dependence
+  on provider proofs while retaining independent native verification.
+  Continue to deny guest desktop input. Qualify each client and host at the
+  OS boundary before permitting any shared desktop control.
+- [x] Implement Android StrongBox rotation under the journal lock. Check
+  the logical revision and contents, file and directory sync ordering,
+  version binding, interruption and failed writes with three JVM tests.
+- [ ] Qualify that rotation on a physical Android installation, including
+  Keystore failure and device replacement. Qualify Windows and Linux
+  device protection and installed Apple products.
+  Exercise ledger limits, compaction, policy rotation, active revocation,
+  multi-library clients and physical replacement against retained backups.
+
+
 - [x] Bind direct NAS sessions to the exact consumed login or approved
   signup, issuing authority and generation. Migration 0075 preserves matching
   records. It cannot promote an orphan, a viewer or an internal token. Check
@@ -88,8 +137,8 @@ checklist below remains open wherever the evidence is narrower.
   this restricted profile. Keep temporary and personal profiles separate.
 - [ ] Qualify end-to-end approval on a physical trusted device, automatic
   library return after an actual disconnection, and browser revocation at
-  every issuer. The remembered installation does not yet participate in
-  the signed native account history. Browser storage can be cleared and
+  every issuer. The browser can request signed membership. Native review
+  delivery and automatic use on all services are open. Browser storage can be cleared and
   same-origin scripts can use the key. Site data loss requires linking again.
 
 - [x] Enforce the same NAS admission and streaming checks through migration
@@ -104,7 +153,8 @@ checklist below remains open wherever the evidence is narrower.
 - [x] Use Secure Enclave wrapping when available for Apple Connect Keychain
   records. Exercise synthetic legacy reads, two fresh writes, slot binding,
   limits and tamper rejection on an M4. Type-check the app sources for iOS and tvOS.
-  Request StrongBox on capable Android devices when creating the vault key.
+  Require a dedicated StrongBox alias when the device advertises support.
+  Check the reported security level on Android 12 and later.
 - [x] Run five loopback process tests against the server built from this
   source. Verify a separate native approval for invitations requested over
   HTTP and over a live PQ channel. Test device enrollment with no passkey
@@ -114,6 +164,9 @@ checklist below remains open wherever the evidence is narrower.
 - [x] Require separate signed Linux and Apple Forge evidence for the same
   revision in the release workflows, web signing and Apple package preparation.
   Check producer, workflow, logs and revision. Reject missing or partial records.
+  The release command verifies both source statements before refusing
+  publication if this section or the test inventory still has open blockers.
+  A successful source status cannot substitute for device qualification.
 - [ ] Require one verified account history at every service entry point,
   including legacy NAS logins. Require native approval for every browser
   enrollment. Keep guest desktop input disabled until a separate OS session
@@ -210,6 +263,77 @@ checklist below remains open wherever the evidence is narrower.
 - [ ] Qualify source, binaries, dependencies, licenses and deployed negotiated
   algorithms. Require complete matching proof and performance receipts.
 
+## Provisioned NAS receiver
+
+This profile is for an isolated candidate with existing scoped sessions.
+Deploying it to an ordinary installation would deny clients that lack the
+first-record proof. Keep production unchanged until the migration is tested.
+
+1. A trusted native administrator verifies the person and paired installation,
+   approves the browser request and commits the change. Retain the resulting
+   checkpoint independently. The remembered WASM client requests membership
+   for an exact server identity and account ID using the existing NAS
+   installation and an independent member key. Never derive trust from
+   either browser-supplied ID. Export only the public `Ledger::history` over
+   an authorized channel. The browser never receives the administrator key.
+2. The operator provisions an absolute private `BLUEFIN_CONNECT_RECEIVER_DIR`
+   outside database backup and restore. Its `members.json` is the serialized
+   `Policy` in [the NAS adapter](../../crates/ferrofin-api/src/handlers/bluefin_mesh_membership.rs).
+   Bind the server identity, authority ID, generation, at most 24 hours of
+   validity and one history per pinned account. List every approved device,
+   session ID, library user, viewer and folder. Protect this metadata.
+   Provision `current.sha256` as the 32 raw bytes of the independently
+   approved policy digest. Require private regular files, mode 0600 on Unix,
+   in a directory with no untrusted writers. Never compute trust from a
+   candidate backup, a browser request or the mesh peer.
+3. At startup the receiver replays every change and compares the exact head
+   and sequence. The first incoming record must be a channel-bound
+   `SessionProof`. For a listed browser installation the receiver first
+   supplies the current head and binding inside pinned TLS. The Rust client
+   checks the expected account and exporter before signing and waits for
+   confirmation. A new channel needs a new proof, including on reconnect.
+   A matching membership alone grants nothing. Unapproved installations
+   cannot request a directory of accounts or a membership challenge.
+   The browser skips the optional LAN signaling path in this mode.
+4. Use the exclusive mesh listener. A separate compatibility Iroh listener,
+   desktop host or relay admission callout conflicts with this mode. The
+   server does not start standalone peer service, local control or LAN
+   discovery responders here. After startup, HTTP and HTTPS expose only
+   liveness and readiness probes. The protected router stays on the mesh.
+   Membership does not admit storage, passkey restoration, account enrollment,
+   Remote or a session without its matching local library grant.
+5. Changing or removing the external pin retires the snapshot. The local
+   monitor polls every 200 ms and denies after one second without confirmation.
+   Idle and blocked connections also watch the snapshot. Readiness fails
+   on retirement. Reload requires reactivation. Advance the pin on revocation.
+   A whole-policy rotation interrupts other sessions on this receiver.
+   Per-member incremental updates and independent clock assurance remain open.
+
+The profile requires trusted startup configuration, local file permissions,
+a current clock at activation and a separately maintained pin. Omission of
+the configuration selects the existing migration path. Restoring or removing
+the independent trust state as well as the database is outside this guarantee.
+Ordinary installations still use their current compatibility routes. They
+need migration and a trusted configuration before this restriction can be
+made mandatory. Separate TV transports, personal Remote, the native consent
+UI and installed-browser approval delivery still require qualification.
+
+## Replacing all installations
+
+On a verified native installation, provide `Ledger::restore` a fresh vault
+key and installation, a new ledger path, a trusted checkpoint, public
+signed history, the offline archive and the separate recovery credential.
+The native host must validate the reference head independently, serialize
+replacement with other changes and protect the replacement wrapping key.
+The method checks the history, issues a new root-approved administrator
+and writes a fresh encrypted ledger. It never overwrites the old ledger.
+Reopen the new vault, independently advance the reference head and retire
+old receiver policies before declaring recovery complete. Enrollment alone
+does not restore library, storage or Remote permission. Retain valid grants
+for explicit reauthorization and preserve backups through verification.
+The disconnected old copy still works with a stale pin. Recovery beyond
+the supported history and membership limits needs a separate migration.
+
 ## Migration and operational limits
 
 **Upgrade both ends together.** Direct peer media uses version 2 and linked
@@ -260,7 +384,12 @@ against an independently trusted checkpoint before enabling restored access.
   Keychain items upgrade on write. Hardware-sealed values need the same
   device to open. Keep a separate recovery mechanism before migrating.
   Devices without an enclave retain local Keychain protection. Existing
-  Android vault keys keep their original protection until explicitly rotated.
+  Android journals on StrongBox-capable devices rotate on authenticated
+  read. The v2 envelope uses independent authenticated context. The previous
+  alias is deleted only after the replacement has been reopened, authenticated
+  and synchronized. Older builds cannot open v2. Rehearse migration and
+  independent account recovery before deploying. An unavailable hardware
+  key must stop access without replacing it or creating a software fallback.
 - Current bounds are 1,024 distinct membership entries, 16,384 changes per
   ledger and up to eight named recovery administrators. Secure history
   compaction and policy rotation at those bounds need qualification.
@@ -270,7 +399,7 @@ against an independently trusted checkpoint before enabling restored access.
 | Surface | Enforced or exercised here | Evidence still required |
 | --- | --- | --- |
 | Direct Iroh | Shared builder requires X25519MLKEM768, pinned inner channel and authenticated peer | Capture negotiation on every installed platform and after network changes |
-| Relayed Iroh | Same application channel, allowlisted relay policy, loopback retry tests | Deployed relay and private relay interoperability, metadata and downgrade review |
+| Relayed Iroh | Strict application handshake on configured public relays with disposable endpoints, same-channel network change and late registration | Deployed relay and private relay interoperability, metadata and downgrade review |
 | Account | Signed native history, separate NAS enrollment evidence | Require the same signed history for all protected native, browser and compatibility operations |
 | Device enrollment | Peer-bound approvals, receipts, fresh native decisions on covered NAS mutations | All client entry points, restricted TV roles, ownership changes and lost-device handling |
 | Discovery | Discovery and routes confer no access | Verify hybrid authenticity, no private enumeration, logs, library titles or telemetry |
@@ -280,9 +409,9 @@ against an independently trusted checkpoint before enabling restored access.
 | Remote | Personal proof, exact device pins, signed host grants and separate input gate | Verify every host and adapter, host revocation and restricted guest OS environments |
 | Recovery | Native signed replacement history and bounded trustee model | Hardware replacement, conflicting replicas, rollback and independent checkpoints |
 | Updates | Hybrid manifests and separate signed producer evidence | Verify final binaries, publisher pins, installation, rollback and external storefront boundaries |
-| Credential storage | Encrypted records, optional Apple hardware wrapping, Android key creation policy | Physical biometrics, existing-key rotation, TPM and unattended server restart |
+| Credential storage | Encrypted records, optional Apple hardware wrapping, Android versioned StrongBox rotation | Physical biometrics, installed key rotation, TPM and unattended server restart |
 
-The NAS enrollment view trusts the server database and its clock. It
+Outside the provisioned profile the NAS enrollment view trusts the server database and its clock. It
 checks the account, installation, grant and issuing authority against local
 records. It cannot establish that a whole database snapshot is the latest
 history. A missing binding denies access. Require a fresh approved enrollment
@@ -313,10 +442,16 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
   Keep the signed local evidence private. A GitHub status can point to its
   statement digest.
 - `gates/connect/verify.py` checks the Rust grant, trust, NAS lifetime and
-  receiver predicates with six, five, three and three Kani reachability
-  conditions respectively. The receiver proof assumes an authenticated peer
+  receiver predicates. The original four harnesses have six, five, three
+  and three Kani reachability conditions. The read-only library predicate
+  adds three for 20 total. The receiver proof assumes an authenticated peer
   and a trusted database lookup. SQL, middleware and process tests exercise
-  those assumptions separately. Twenty-three incorrect variants were rejected. The recovery model
+  those assumptions separately. At `3713a1ba2`, the signed Linux logs contain
+  23 rejected variants for Connect, 19 for Remote and 34 for Screen. Their
+  sum is 76. Playback was a separate run. Four additional read-only receiver
+  variants bring the current required breakdown to 27, 19 and 34 (80 total).
+  The release verifier checks each signed step separately. These counts
+  measure specific counterexamples, not percentages of coverage. The recovery model
   explored 5,696 distinct states with two replacement candidates, two of
   three trustees, a serialized head and delayed proofs. The first TLA+ model
   explored 7,056 distinct states across two independently revocable libraries. It checks
@@ -345,8 +480,8 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
   step repeats relay recovery with three threads and the original two-second
   deadline. This is local concurrency evidence only.
 - The Apple game-file adapter now accepts a UIKit view. The unchanged
-  client-boundary scanner still rejects the separate GPUI WebKit host.
-  Whole-client native qualification and deployment remain open.
+  client-boundary scanner now passes the native Apple host. Device testing
+  of playback, native navigation, external handoff and TV remains open.
 
 ## Receiver and custody inventory
 

@@ -143,11 +143,11 @@ impl Process {
     }
 
     async fn start_with_native_profile(root: &Path, relays: &[String], native: bool) -> Self {
-        Self::start_with_controls(root, relays, native, None).await
+        Self::start_with_controls(root, relays, native, None, None).await
     }
 
     async fn start_with_local_owner(root: &Path, media_account: Option<uuid::Uuid>) -> Self {
-        Self::start_with_controls(root, &[], false, media_account).await
+        Self::start_with_controls(root, &[], false, media_account, None).await
     }
 
     async fn start_with_controls(
@@ -155,6 +155,7 @@ impl Process {
         relays: &[String],
         native: bool,
         media_account: Option<uuid::Uuid>,
+        receiver: Option<&Path>,
     ) -> Self {
         let executable = candidate();
         for directory in ["data", "config", "cache", "web", "identity"] {
@@ -215,7 +216,9 @@ impl Process {
             .env("BLUEFIN_MESH_CONNECT_CONFIG", mesh_config)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        {
+        if let Some(policy) = receiver {
+            command.env("BLUEFIN_CONNECT_RECEIVER_DIR", policy);
+        } else {
             let directory = root.join("local-owner");
             std::fs::create_dir_all(&directory).unwrap();
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1893,3 +1896,6 @@ mod standalone_peer;
 
 #[path = "mesh_restore_process/local_owner.rs"]
 mod local_owner;
+
+#[path = "mesh_restore_process/receiver.rs"]
+mod receiver;

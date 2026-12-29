@@ -59,3 +59,14 @@ each source and binary notice closure.
 
 Modification author: GPT-6 Astra Pro, ChatGPT using Marvin.
 No upstream publication or independent review is claimed by this notice.
+
+2026-12-29 Bluefin change to the vendored Iroh 1.7.0 source, src/socket.rs
+
+Coalesce duplicate explicit reachability hints before resetting DNS and
+requesting the relay interface scan. The producer reserves queue space
+before setting a per-socket flag. No await separates publication and send.
+The actor clears the flag before starting its scan. Changes during the
+scan still request another check. This preserves actual monitor events,
+dial cancellation, session keys and the application authorization boundary.
+The loopback regression still requires a stable replacement within two
+seconds after 64 notifications and exercises another change after it.

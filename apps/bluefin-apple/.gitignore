@@ -18,3 +18,7 @@ BluefinPersonal.xcodeproj/
 /GPUIWeb/dist/
 /GPUIWeb/.staging.*/
 /Watch-Personal-Info.plist
+/.native-rooms.*/
+
+/NativeRooms/*
+!/NativeRooms/README.md

@@ -255,6 +255,7 @@ fn credential_state(username: &str, provider: &str, password_hash: Option<&str>)
 }
 /// This is an adapter over the account database, not another identity store.
 pub struct Service {
+    receiver: Option<membership::Receiver>,
     db: Database,
     address: ServerAddress,
     direct_routes: std::sync::OnceLock<DirectRoutes>,
@@ -392,8 +393,10 @@ impl Service {
         let authority: Vec<u8> = row.get("AuthorityId");
         let authority = authority.try_into().map_err(|_| failed())?;
         let generation = u64::try_from(row.get::<i64, _>("Generation")).map_err(storage)?;
+        let receiver = membership::Receiver::configured(address.identity(), authority, generation).await?;
         tx.commit().await.map_err(storage)?;
         Ok(Arc::new(Self {
+            receiver,
             db,
             address,
             direct_routes: std::sync::OnceLock::new(),
@@ -2036,6 +2039,7 @@ impl Service {
         self.account_allowed(state, user).await?;
         let library_user = user;
         let viewer = self.session_viewer(state, session_id, user).await?;
+        self.check_membership(peer, session_id, library_user, viewer)?;
         if !scope.matches_viewer(viewer.map(|v| v.folder.as_u128())) {
             return Err(failed());
         }
@@ -2373,3 +2377,6 @@ pub(crate) mod passkey_library;
 
 #[path = "bluefin_mesh_stream_authorization.rs"]
 mod stream_authorization;
+
+#[path = "bluefin_mesh_membership.rs"]
+mod membership;

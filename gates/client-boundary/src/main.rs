@@ -153,32 +153,7 @@ const YOUTUBE_BOUNDARY_REQUIREMENTS: &[&str] = &[
     ".onDisappear { model.stop() }",
 ];
 
-// The GPUI shell and the legacy gateway predate native Remote. Pin all
-// bytes, including navigation, message dispatch and teardown, so no new
-// web bridge or origin can be introduced by reusing a filename.
-const REVIEWED_APPLE_SURFACES: &[(&str, &str)] = &[
-    (
-        "apps/bluefin-apple/Sources/GPUIWebHost.swift",
-        "6064b056b94a2522ce0604d167dffadc8f19760453b21c11d794e0004c573de9",
-    ),
-    (
-        "apps/bluefin-apple/Sources/RemoteView.swift",
-        "510eae3159112c9a2c98abea09efe8d3ab05116563cc9bccc92086ed28d911f4",
-    ),
-];
-
 fn check_apple_web_source(relative: &str, text: &str) -> Result<(), &'static str> {
-    if let Some((_, expected)) = REVIEWED_APPLE_SURFACES
-        .iter()
-        .find(|(path, _)| *path == relative)
-    {
-        use sha2::{Digest, Sha256};
-        return if format!("{:x}", Sha256::digest(text.as_bytes())) == *expected {
-            Ok(())
-        } else {
-            Err("Apple web surface changed and needs review")
-        };
-    }
     if !NATIVE_WEB_MARKERS
         .iter()
         .any(|marker| text.contains(marker))
@@ -423,17 +398,15 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn reviewed_surfaces_are_not_filename_exceptions() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap();
-        for (path, _) in REVIEWED_APPLE_SURFACES {
-            let source = fs::read_to_string(root.join(path)).unwrap();
-            assert!(check_apple_web_source(path, &source).is_ok());
-            assert!(check_apple_web_source("Sources/Unrelated.swift", &source).is_err());
-            for suffix in [" ", "\nimport WebKit", "\nwebView.evaluateJavaScript(code)"] {
-                assert!(check_apple_web_source(path, &format!("{source}{suffix}")).is_err());
+    fn retired_web_surfaces_cannot_reintroduce_a_browser() {
+        for path in [
+            "apps/bluefin-apple/Sources/NativeHost.swift",
+            "apps/bluefin-apple/Sources/GPUIWebHost.swift",
+            "apps/bluefin-apple/Sources/RemoteView.swift",
+        ] {
+            assert!(check_apple_web_source(path, "import SwiftUI").is_ok());
+            for marker in NATIVE_WEB_MARKERS {
+                assert!(check_apple_web_source(path, marker).is_err());
             }
         }
     }

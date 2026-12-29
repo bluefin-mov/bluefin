@@ -1,8 +1,5 @@
 import SwiftUI
 import Foundation
-#if !os(tvOS)
-import WebKit
-#endif
 #if os(iOS) && !targetEnvironment(macCatalyst)
 import SafariServices
 #endif
@@ -319,7 +316,11 @@ private struct RemoteGatewayView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var address = ""
+    #if os(tvOS)
     @State private var destination: RemoteDestination?
+    #else
+    @Environment(\.openURL) private var openURL
+    #endif
     @State private var issue = ""
     @State private var review: RemoteDestination?
     @State private var pendingReview: UUID?
@@ -330,6 +331,7 @@ private struct RemoteGatewayView: View {
 
     var body: some View {
         VStack {
+            #if os(tvOS)
             if let target = destination {
                 HStack {
                     Text(verbatim: target.authority).lineLimit(1)
@@ -337,59 +339,13 @@ private struct RemoteGatewayView: View {
                     Button("Disconnect") { destination = nil }
                         .accessibilityIdentifier("disconnectRemote")
                 }.padding(.horizontal)
-                #if os(tvOS)
                 TVDesktop(target: target, username: username, password: $password).id(target.id)
-                #else
-                RemoteSurface(target: target) { message in
-                    guard destination?.id == target.id else { return }
-                    issue = message
-                    destination = nil
-                }.id(target.id)
-                #endif
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        Text("Moonlight Web gateway").font(.largeTitle.bold())
-                        Text("Use a dedicated gateway account for your own computer. Respect service terms and capture restrictions.")
-                        #if os(tvOS)
-                        Text("Paste your paired Moonlight Web Desktop link. Enable WebSocket transport and stereo audio on your private gateway.")
-                        #else
-                        Text("Enter your paired Moonlight Web Desktop HTTPS link with /stream.html?hostId=1&appId=2.")
-                        #endif
-                        TextField("Desktop link", text: $address)
-                            .disableAutocorrection(true)
-                            .onChange(of: address) { _ in
-                                issue = ""
-                                #if os(tvOS)
-                                password = ""
-                                #endif
-                            }
-                            #if os(iOS) || os(visionOS)
-                            .textInputAutocapitalization(.never).keyboardType(.URL)
-                            #endif
-                        #if os(tvOS)
-                        TextField("Gateway username", text: $username)
-                        SecureField("Gateway password", text: $password)
-                        #endif
-                        if !issue.isEmpty { Text(issue).foregroundStyle(.secondary) }
-                        Button("Review connection") {
-                            guard let target = RemoteDestination(address) else {
-                                issue = "Use a valid HTTPS desktop link without credentials or extra parameters."
-                                return
-                            }
-                            #if os(tvOS)
-                            guard !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !password.isEmpty else {
-                                issue = "Enter your gateway username and password."
-                                return
-                            }
-                            #endif
-                            pendingReview = target.id
-                            review = target
-                        }.accessibilityIdentifier("reviewRemote")
-                        Button("Back to Remote") { dismiss() }
-                    }.padding().frame(maxWidth: 860)
-                }
+                setup
             }
+            #else
+            setup
+            #endif
         }
         .alert(item: $review) { target in
             let mapping: String
@@ -404,14 +360,21 @@ private struct RemoteGatewayView: View {
                 guard target.mayOpen(address: address, review: pendingReview, active: phase == .active) else { return }
                 pendingReview = nil
                 issue = ""
+                #if os(tvOS)
                 destination = target
+                #else
+                // A reviewed external gateway cannot call the Connect bridge.
+                openURL(target.url) { if !$0 { issue = "Couldn’t open the gateway." } }
+                #endif
             }, secondaryButton: .cancel {
                 if pendingReview == target.id { pendingReview = nil }
             })
         }
         .onChange(of: phase) { value in
             if value != .active {
+                #if os(tvOS)
                 destination = nil
+                #endif
                 pendingReview = nil
                 review = nil
                 #if os(tvOS)
@@ -426,7 +389,9 @@ private struct RemoteGatewayView: View {
         }
         #endif
         .onDisappear {
+            #if os(tvOS)
             destination = nil
+            #endif
             pendingReview = nil
             review = nil
             #if os(tvOS)
@@ -434,81 +399,52 @@ private struct RemoteGatewayView: View {
             #endif
         }
     }
-}
 
-#if !os(tvOS)
-// A disposable WebKit surface, independent of GPUI and all native library bridges.
-#if os(macOS)
-private typealias RemoteRepresentable = NSViewRepresentable
-#else
-private typealias RemoteRepresentable = UIViewRepresentable
-#endif
-private struct RemoteSurface: RemoteRepresentable {
-    let target: RemoteDestination
-    let failed: (String) -> Void
-    func makeCoordinator() -> Delegate { Delegate(target.url, failed) }
-    @MainActor final class Delegate: NSObject, WKNavigationDelegate, WKUIDelegate {
-        let url: URL
-        let fail: (String) -> Void
-        init(_ url: URL, _ fail: @escaping (String) -> Void) { self.url = url; self.fail = fail }
-        func webView(_ view: WKWebView, decidePolicyFor action: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(action.targetFrame?.isMainFrame == true && action.request.url == url ? .allow : .cancel)
+    private var setup: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("Moonlight Web gateway").font(.largeTitle.bold())
+                Text("Use a dedicated gateway account for your own computer. Respect service terms and capture restrictions.")
+                #if os(tvOS)
+                Text("Paste your paired Moonlight Web Desktop link. Enable WebSocket transport and stereo audio on your private gateway.")
+                #else
+                Text("Enter your paired Moonlight HTTPS link with /stream.html?hostId=1&appId=2. Your browser handles sign-in and disconnection. Close the gateway there when finished.")
+                #endif
+                TextField("Desktop link", text: $address)
+                    .disableAutocorrection(true)
+                    .onChange(of: address) { _ in
+                        issue = ""
+                        #if os(tvOS)
+                        password = ""
+                        #endif
+                    }
+                    #if os(iOS) || os(visionOS)
+                    .textInputAutocapitalization(.never).keyboardType(.URL)
+                    #endif
+                #if os(tvOS)
+                TextField("Gateway username", text: $username)
+                SecureField("Gateway password", text: $password)
+                #endif
+                if !issue.isEmpty { Text(issue).foregroundStyle(.secondary) }
+                Button("Review connection") {
+                    guard let target = RemoteDestination(address) else {
+                        issue = "Use a valid HTTPS desktop link without credentials or extra parameters."
+                        return
+                    }
+                    #if os(tvOS)
+                    guard !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !password.isEmpty else {
+                        issue = "Enter your gateway username and password."
+                        return
+                    }
+                    #endif
+                    pendingReview = target.id
+                    review = target
+                }.accessibilityIdentifier("reviewRemote")
+                Button("Back to Remote") { dismiss() }
+            }.padding().frame(maxWidth: 860)
         }
-        func webView(_ view: WKWebView, decidePolicyFor response: WKNavigationResponse,
-                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
-            let status = (response.response as? HTTPURLResponse)?.statusCode ?? 0
-            let allowed = response.isForMainFrame && response.response.url == url &&
-                response.canShowMIMEType && (200..<300).contains(status)
-            decisionHandler(allowed ? .allow : .cancel)
-            if response.isForMainFrame && !allowed { fail("The gateway did not return the requested desktop.") }
-        }
-        func webView(_ view: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            fail("The desktop could not open. Check the gateway address, network and TLS certificate.")
-        }
-        func webView(_ view: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            fail("The desktop could not finish loading. Check the gateway and network.")
-        }
-        func webViewWebContentProcessDidTerminate(_ view: WKWebView) { fail("The desktop closed.") }
-        @available(macOS 12, iOS 15, *)
-        func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-                     initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
-                     decisionHandler: @escaping (WKPermissionDecision) -> Void) { decisionHandler(.deny) }
     }
-    private func make(_ context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        config.allowsAirPlayForMediaPlayback = false
-        config.mediaTypesRequiringUserActionForPlayback = []
-        #if !os(macOS)
-        config.allowsInlineMediaPlayback = true
-        config.allowsPictureInPictureMediaPlayback = false
-        #endif
-        let view = WKWebView(frame: .zero, configuration: config)
-        view.navigationDelegate = context.coordinator
-        view.uiDelegate = context.coordinator
-        view.load(URLRequest(url: target.url, cachePolicy: .reloadIgnoringLocalCacheData))
-        return view
-    }
-    private static func stop(_ view: WKWebView) {
-        view.navigationDelegate = nil
-        view.uiDelegate = nil
-        view.stopLoading()
-        view.pauseAllMediaPlayback()
-        view.loadHTMLString("", baseURL: nil)
-    }
-    #if os(macOS)
-    func makeNSView(context: Context) -> WKWebView { make(context) }
-    func updateNSView(_ view: WKWebView, context: Context) {}
-    static func dismantleNSView(_ view: WKWebView, coordinator: Delegate) { stop(view) }
-    #else
-    func makeUIView(context: Context) -> WKWebView { make(context) }
-    func updateUIView(_ view: WKWebView, context: Context) {}
-    static func dismantleUIView(_ view: WKWebView, coordinator: Delegate) { stop(view) }
-    #endif
 }
-#endif
 
 #if os(tvOS)
 import AVFoundation
@@ -599,7 +535,7 @@ final class RemoteOpus {
     }
 }
 
-// tvOS has no WKWebView. Consume the same gateway's bounded WebSocket
+// The native TV viewer consumes the same gateway's bounded WebSocket
 // packet format directly, submitting compressed frames to AVFoundation.
 private struct TVDesktop: View {
     let target: RemoteDestination

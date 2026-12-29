@@ -170,11 +170,27 @@ fn local_round_trip() {
                 .unwrap()
                 .play_session.clone();
             assert!(view.music_key("escape", w, cx));
+            session
+        })
+        .unwrap();
+    // Collapse completes in the render loop when motion is enabled.
+    // Exercise that transition before dispatching another navigation event.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        if window.update(&mut app, |view, _, _| view.music.docked()).unwrap() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "music collapse did not finish");
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    window
+        .update(&mut app, |view, w, cx| {
             assert!(view.music.docked() && view.player.is_none());
             view.browse(Shelf::Music);
             view.data_pending = false;
             assert!(!view.music_key("right", w, cx));
-            session
         })
         .unwrap();
     app.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))

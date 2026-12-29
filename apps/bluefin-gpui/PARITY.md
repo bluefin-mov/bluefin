@@ -10,7 +10,7 @@ The website unlocks its local profile with a passkey, then loads the [verified p
 
 If a download fails, **Try again** keeps the unlocked profile. If graphics initialization fails, **Lock and reload** starts a fresh document. Reloading an older open tab picks up the new launcher. Keep site data intact to retain local keys and grants.
 
-The [iPhone and iPad host](../bluefin-apple/Sources/GPUIWebHost.swift) bundles the GPUI player in WebKit. Both web launchers now wait for the drawing surface and input bridge. [Apple TV](../bluefin-apple/Sources/GPUITelevision.swift) runs the Rust view through Metal with remote focus and native presentation. Apple devices use [native authentication](../bluefin-apple/Sources/NativePasskey.swift) and device storage. A synced passkey alone cannot reconstruct another device’s local profile or authorize a library.
+The [iPhone and iPad app](../bluefin-apple/Sources/BluefinApp.swift) uses native SwiftUI navigation and playback. The standalone web client runs separately. [Apple TV](../bluefin-apple/Sources/GPUITelevision.swift) runs the Rust view through Metal with remote focus and native presentation. Apple devices use [native authentication](../bluefin-apple/Sources/NativePasskey.swift) and device storage. A synced passkey alone cannot reconstruct another device’s local profile or authorize a library.
 
 ## Screen and feature comparison
 
