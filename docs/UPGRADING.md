@@ -133,7 +133,7 @@ Back up the data directory first, as for any major upgrade.
 - **Very large progressive JPEGs** (over about 89 megapixels with the default
   `image_decode_max_memory_mb` of 512) are served unresized. Raise the setting to resize them.
 - **Resume positions** on songs and on trailer, sample and theme-video extras are cleared by
-  migration 0054. That includes a position a client set through `POST /UserItems/{itemId}/UserData`
+  migration 0067. That includes a position a client set through `POST /UserItems/{itemId}/UserData`
   since 1.4.0, which cannot be told apart from the stale ones.
 
 **After you upgrade**

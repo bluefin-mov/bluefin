@@ -1,4 +1,4 @@
-//! Migration 0054 clears the resume positions Ferrofin builds before gl-46 saved for
+//! Migration 0067 clears the resume positions Ferrofin builds before gl-46 saved for
 //! items Jellyfin never lets resume (`BaseItem.SupportsPositionTicksResume`): a song,
 //! and a video extra of type Sample, ThemeVideo or Trailer. Every other field of those
 //! rows, and the position of every item that resumes, stay as stored.
@@ -68,10 +68,10 @@ async fn unresumable_items_lose_their_stored_position() {
     // `Database` registers the SQL functions earlier migrations call.
     let db = Database::connect_in_memory().await.expect("database");
     let pool = db.pool().clone();
-    through(53)
+    through(66)
         .run(&pool)
         .await
-        .expect("migrations through 0053");
+        .expect("migrations through 0066");
     sqlx::query(
         r#"INSERT INTO "Users" ("Id","AuthenticationProviderId","DisplayCollectionsView",
             "DisplayMissingEpisodes","EnableAutoLogin","EnableLocalPassword",
@@ -85,7 +85,7 @@ async fn unresumable_items_lose_their_stored_position() {
     .execute(&pool)
     .await
     .expect("user");
-    // (id, type, ExtraType, position after 0054). ExtraType: 2 Trailer, 3
+    // (id, type, ExtraType, position after 0067). ExtraType: 2 Trailer, 3
     // BehindTheScenes, 7 Sample, 8 ThemeSong, 9 ThemeVideo.
     let items = [
         ("A1", "Audio.Audio", None, 0),
@@ -114,7 +114,7 @@ async fn unresumable_items_lose_their_stored_position() {
         item_in_progress(&pool, id, &type_, extra_type, keys).await;
     }
 
-    through(54).run(&pool).await.expect("migration 0054");
+    through(67).run(&pool).await.expect("migration 0067");
 
     for (id, type_, _, expected) in items {
         let rows: Vec<(String, i64, i64, i64, i64, Option<String>)> = sqlx::query_as(

@@ -22,11 +22,13 @@ impl Service {
     ) -> Result<Option<Viewer>, ApiError> {
         let row = sqlx::query(
             "SELECT v.SessionId, v.ViewerId, v.CanRequest, v.CanStore, a.FriendAccess,
-                    f.FolderId, x.ViewerId IS NOT NULL AS scoped
+                    coalesce(f.FolderId,g.ScopeId) AS FolderId, x.ViewerId IS NOT NULL AS scoped,
+                    CASE WHEN g.ViewerId IS NULL AND v.ViewerId=a.UserId THEN g.Folders END AS Isolate
              FROM BluefinDeviceAccess a
              LEFT JOIN BluefinSessionViewers v ON v.SessionId=a.SessionId
              LEFT JOIN BluefinEligibleFolders f ON f.UserId=a.UserId AND f.FolderId=a.FolderId
              LEFT JOIN BluefinScopedViewers x ON x.SessionId=a.SessionId
+             LEFT JOIN BluefinRetainedGrants g ON g.SessionId=a.SessionId AND g.Registration=a.Id
              WHERE a.SessionId=? AND a.State='consumed'",
         )
         .bind(session)
@@ -40,7 +42,8 @@ impl Service {
             .get::<Option<String>, _>("FolderId")
             .and_then(|id| Uuid::parse_str(&id).ok())
             .ok_or_else(failed)?;
-        if row.get::<Option<String>, _>("SessionId").is_some() {
+        let isolate = row.get::<Option<String>, _>("Isolate");
+        if isolate.is_none() && row.get::<Option<String>, _>("SessionId").is_some() {
             let user = row
                 .get::<Option<String>, _>("ViewerId")
                 .and_then(|v| Uuid::parse_str(&v).ok())
@@ -73,7 +76,14 @@ impl Service {
             .policy
             .ok_or_else(failed)?;
         policy.enable_all_folders = false;
-        policy.enabled_folders = vec![folder];
+        policy.enabled_folders = match &isolate {
+            None => vec![folder],
+            Some(ids) => ids
+                .split(',')
+                .map(Uuid::parse_str)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| failed())?,
+        };
         policy.blocked_media_folders = None;
         policy.enable_all_channels = false;
         policy.enabled_channels.clear();
@@ -101,6 +111,21 @@ impl Service {
         policy.authentication_provider_id = account.authentication_provider_id;
         policy.password_reset_provider_id = account.password_reset_provider_id;
         state.users.update_policy(user, &policy).await?;
+        if isolate.is_some() {
+            // A v71 link could point at the library user. Only a freshly
+            // authenticated device may finish moving its own binding to an
+            // isolated viewer. Never expose the sponsor during this transition.
+            self.isolate_retained_viewer(session, library, folder, user)
+                .await?;
+            return Ok(Some(Viewer {
+                library,
+                folder,
+                user,
+                requests: row.get("CanRequest"),
+                storage: row.get("CanStore"),
+                friend_access: false,
+            }));
+        }
         let count = sqlx::query(
             "INSERT INTO BluefinSessionViewers (SessionId,ViewerId,CanRequest,CanStore)
              SELECT s.Id,?,a.FriendAccess,a.FriendAccess FROM BluefinCurrentSessions s
@@ -133,6 +158,81 @@ impl Service {
 }
 
 impl Service {
+    async fn isolate_retained_viewer(
+        &self,
+        session: &str,
+        library: Uuid,
+        scope: Uuid,
+        user: Uuid,
+    ) -> Result<(), ApiError> {
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        self.live_tx(&mut tx).await?;
+        let owner = guid_to_db(library);
+        let private = guid_to_db(user);
+        let eligible: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM BluefinCurrentSessions s
+             JOIN BluefinRetainedGrants g ON g.SessionId=s.Id AND g.ScopeId=s.FolderId
+             WHERE s.Id=? AND s.UserId=? AND g.ScopeId=? AND g.ViewerId IS NULL AND s.Shared=1)",
+        )
+        .bind(session)
+        .bind(&owner)
+        .bind(guid_to_db(scope))
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(storage)?;
+        if !eligible || library == user {
+            return Err(failed());
+        }
+        // Update only an existing, verified association for this exact
+        // sealed library. Never infer common ownership across devices.
+        sqlx::query(
+            "UPDATE BluefinPasskeyViewers SET ViewerId=? WHERE LibraryId=? AND ViewerId=?
+            AND Verifier IN (SELECT v.VerifiedKey FROM BluefinSessionViewers v
+              JOIN BluefinPasskeyLibraries b ON b.SessionId=v.SessionId AND b.Verifier=v.VerifiedKey
+              WHERE v.SessionId=? AND v.ViewerId=?)",
+        )
+        .bind(&private)
+        .bind(&owner)
+        .bind(&owner)
+        .bind(session)
+        .bind(&owner)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        sqlx::query(
+            "UPDATE BluefinRetainedGrants SET ViewerId=? WHERE SessionId=? AND ViewerId IS NULL",
+        )
+        .bind(&private)
+        .bind(session)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage)?;
+        // The standard viewer trigger retires the previous internal token.
+        sqlx::query("UPDATE BluefinSessionViewers SET ViewerId=? WHERE SessionId=? AND ViewerId=?")
+            .bind(&private)
+            .bind(session)
+            .bind(&owner)
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
+        let ready: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM BluefinScopedViewers x JOIN BluefinCurrentSessions s
+              ON s.Id=x.SessionId AND s.FolderId=x.FolderId JOIN BluefinSessionViewers v ON v.SessionId=s.Id
+              WHERE x.SessionId=? AND x.ViewerId=? AND s.UserId=? AND (v.VerifiedKey IS NULL OR
+              EXISTS (SELECT 1 FROM BluefinPasskeyViewers p WHERE p.LibraryId=s.UserId
+              AND p.Verifier=v.VerifiedKey AND p.ViewerId=x.ViewerId)))")
+            .bind(session).bind(private).bind(owner).fetch_one(&mut *tx).await.map_err(storage)?;
+        if !ready {
+            return Err(failed());
+        }
+        tx.commit().await.map_err(storage)
+    }
+
     // The storage status command is already signed by the passkey reader over
     // this connection's exporter, session, length and exact command. Call only
     // after verifying that signature and the live device session. A public

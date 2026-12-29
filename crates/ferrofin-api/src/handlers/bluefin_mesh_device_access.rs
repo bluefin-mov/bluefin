@@ -367,9 +367,11 @@ impl Service {
                 .ok_or_else(failed)?;
             let active: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM BluefinCurrentSessions s
-                 JOIN BluefinEligibleFolders f ON f.UserId=s.UserId AND f.FolderId=s.FolderId
                  WHERE s.Id=?1 AND s.DevicePublicKey=?2 AND s.UserId=?3 AND s.Shared=1
-                   AND s.ValidUntil>?4)",
+                   AND s.ValidUntil>?4 AND (EXISTS (SELECT 1 FROM BluefinEligibleFolders f
+                     WHERE f.UserId=s.UserId AND f.FolderId=s.FolderId)
+                   OR EXISTS (SELECT 1 FROM BluefinRetainedGrants g
+                     WHERE g.SessionId=s.Id AND g.ScopeId=s.FolderId)))",
             )
             .bind(&session)
             .bind(device.peer)
