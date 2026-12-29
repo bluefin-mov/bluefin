@@ -278,7 +278,19 @@ struct NativeLoop {
         // A successful submission only admits work to the hardware window.
         // Flush the tail before waiting for transport and rendering to catch up.
         guard producer.drain() else { capture.stop(); output.stop(); fail("encoder_drain") }
-        Thread.sleep(forTimeInterval:0.25)
+        if local || reflect {
+            // Ending the connection on a fixed delay can cut off valid frames in
+            // transit. Count completion after the encoder flush, outside the FPS
+            // interval. A missing picture must still fail the exact count below.
+            let begin = now()
+            let expected = samples.count - Int(producer.discarded)
+            while sink.lock.withLock({ sink.outputs }) < expected && now() - begin < 3_000_000 {
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            print("drain_us=\(now() - begin) expected=\(expected) finished=\(sink.lock.withLock { sink.outputs })")
+        } else {
+            Thread.sleep(forTimeInterval: 0.25)
+        }
         capture.stop()
         output.stop()
         guard done.wait(timeout:.now()+8) == .success else {exit(7)}

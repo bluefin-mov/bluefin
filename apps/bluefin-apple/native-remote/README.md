@@ -44,8 +44,12 @@ and relay policy. A library invitation grants no desktop privileges.
   **View only** to release held inputs. Touch supports tap, two-finger
   secondary tap, dragging and scrolling. Hardware keyboard, mouse and
   trackpad events share the same scoped input protocol. A controller
-  maps the D-pad to arrows, A/B to Space/Escape, X/Y to X/Y, shoulders
-  to Q/E and Menu to Return. Analog passthrough and haptics remain open.
+  maps the D-pad and left stick to arrows, A/B to Space/Escape, X/Y to
+  X/Y, shoulders to Q/E and Menu to Return. Center the stick after
+  attaching a controller or returning to the app. Already held buttons
+  stay suppressed for that controller until released. The D-pad takes
+  precedence on each axis. Controllers and the keyboard share one set
+  of keys. Analog passthrough, separate seats and haptics remain open.
 - **Share system sound** and **Play shared sound** must both be enabled
   for audio. Capture excludes the sharing app and uses no microphone.
   System sound may include audio outside a selected window.
@@ -181,6 +185,9 @@ compile_remote_check() {
         -framework Security -framework SystemConfiguration -framework Network \
         -framework IOKit -liconv -lresolv "$@"
 }
+xcrun swiftc -swift-version 6 -O -DBLUEFIN_NATIVE_REMOTE \
+    ../Sources/NativeRemoteControls.swift qa/NativePadTest.swift -o "$CARGO_TARGET_DIR/pad-test"
+"$CARGO_TARGET_DIR/pad-test"
 compile_remote_check qa/NativeLoop.swift -o "$CARGO_TARGET_DIR/native-loop"
 compile_remote_check -DOWN_WINDOW qa/NativeLoop.swift qa/NativeWindow.swift -o "$CARGO_TARGET_DIR/native-window"
 compile_remote_check ../Sources/NativeRemoteHostInput.swift qa/HostInputTest.swift -o "$CARGO_TARGET_DIR/input-test"
@@ -224,7 +231,22 @@ Omit `strict` to compare the ordinary Mach wait with a strict dispatch timer.
 This changes only the generated source in the test. Check that submitted,
 backpressure and missed deadlines add up to planned frames, including the
 two-second warm-up. Achieved FPS excludes warm-up. A successful exit checks
-ordered delivery of admitted frames. It does not guarantee the target rate.
+ordered delivery of admitted frames. After the encoder flush, local and
+reflect runs allow up to three seconds for the expected number of pictures
+to finish. The throughput interval ends before this wait. Compare
+`drain_us`, `expected`, `finished`, `discarded_reference_frames`, and
+`metal_frames`. For a diagnostic that deliberately stresses recovery, append
+`exercise-recovery` to count discarded pictures separately. An unaccounted
+picture still fails the run. A successful exit does not guarantee the target
+rate, physical presentation or zero drops.
+
+Check the counters in an individual strict native-loop log with
+`python3 -B qa/benchmark/stream.py loop.log --exit-code "$result"`.
+Save the actual producer exit code in `result` immediately after the
+run. Add `--receiver receiver.log` for a matching reflect run. The
+checker reconciles source slots, drained pictures, discarded references,
+path counts and return receipts. The supplied logs do not authenticate
+devices or prove physical performance.
 
 Append `services` after `strict` to send silent PCM packets and simulated
 control edges alongside generated video, for example

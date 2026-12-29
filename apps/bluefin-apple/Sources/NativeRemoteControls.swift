@@ -19,7 +19,7 @@ final class NativeRemoteControls: UIView {
     private var keyboard = Set<UInt8>()
     private var gamepad = Set<UInt8>()
     private var heldKeys = Set<UInt8>()
-    private var suppressed: Set<UInt8>?
+    private var controllers = [GCController: NativeRemotePad]()
     private var button: UInt8?
     private var mouse: UITouch?
     private var pendingMotion: [UInt8]?
@@ -113,7 +113,7 @@ final class NativeRemoteControls: UIView {
         heldKeys.removeAll()
         keyboard.removeAll()
         gamepad.removeAll()
-        suppressed = nil
+        controllers.removeAll()
         button = nil
         mouse = nil
         pendingMotion = nil
@@ -327,31 +327,75 @@ final class NativeRemoteControls: UIView {
         guard flushMotion() else { return }
         flushScroll(final: false)
 
-        // D-pad → arrows, A → Space, B → Escape, X/Y → X/Y,
-        // left/right shoulder → Q/E, Menu → Return.
-        var current = Set<UInt8>()
-        for controller in GCController.controllers() {
-            guard let pad = controller.extendedGamepad else { continue }
-            if pad.dpad.right.isPressed { current.insert(79) }
-            if pad.dpad.left.isPressed { current.insert(80) }
-            if pad.dpad.down.isPressed { current.insert(81) }
-            if pad.dpad.up.isPressed { current.insert(82) }
-            if pad.buttonA.isPressed { current.insert(44) }
-            if pad.buttonB.isPressed { current.insert(41) }
-            if pad.buttonX.isPressed { current.insert(27) }
-            if pad.buttonY.isPressed { current.insert(28) }
-            if pad.leftShoulder.isPressed { current.insert(20) }
-            if pad.rightShoulder.isPressed { current.insert(8) }
-            if pad.buttonMenu.isPressed { current.insert(40) }
+        guard active else { releaseInputs(); return }
+        // Keep focus and attachment history per controller. No press may
+        // leak into a new grant because another controller was already idle.
+        let attached = GCController.controllers()
+        for controller in controllers.keys where !attached.contains(where: { $0 === controller }) {
+            controllers.removeValue(forKey: controller)
         }
-        // Ignore buttons already held when focus returns. Union all controllers
-        // and the keyboard so only the last owner sends a key-up.
-        let ignored = suppressed?.intersection(current) ?? current
-        suppressed = ignored
-        current.subtract(ignored)
+        var current = Set<UInt8>()
+        for controller in attached {
+            guard let pad = controller.extendedGamepad else {
+                controllers.removeValue(forKey: controller)
+                continue
+            }
+            var buttons = Set<UInt8>()
+            if pad.dpad.right.isPressed { buttons.insert(79) }
+            if pad.dpad.left.isPressed { buttons.insert(80) }
+            if pad.dpad.down.isPressed { buttons.insert(81) }
+            if pad.dpad.up.isPressed { buttons.insert(82) }
+            if pad.buttonA.isPressed { buttons.insert(44) }
+            if pad.buttonB.isPressed { buttons.insert(41) }
+            if pad.buttonX.isPressed { buttons.insert(27) }
+            if pad.buttonY.isPressed { buttons.insert(28) }
+            if pad.leftShoulder.isPressed { buttons.insert(20) }
+            if pad.rightShoulder.isPressed { buttons.insert(8) }
+            if pad.buttonMenu.isPressed { buttons.insert(40) }
+            current.formUnion(controllers[controller, default: NativeRemotePad()].sample(
+                buttons: buttons, x: pad.leftThumbstick.xAxis.value, y: pad.leftThumbstick.yAxis.value))
+        }
         guard current != gamepad else { return }
         gamepad = current
         syncKeys()
+    }
+}
+#endif
+
+#if BLUEFIN_NATIVE_REMOTE && (os(iOS) || os(macOS))
+/// Translate a single extended controller into the existing keyboard grant.
+/// GameController reports positive Y upwards. The D-pad wins on its axis.
+/// A newly attached or refocused stick must enter neutral before it can move.
+struct NativeRemotePad {
+    private var suppressed: Set<UInt8>?
+    private var centered = false
+    private var arrows: UInt8 = 0
+
+    mutating func sample(buttons: Set<UInt8>, x: Float, y: Float) -> Set<UInt8> {
+        guard x.isFinite, y.isFinite, abs(x) <= 1, abs(y) <= 1 else {
+            self = Self()
+            return []
+        }
+        let ignored = suppressed?.intersection(buttons) ?? buttons
+        suppressed = ignored
+        var result = buttons.subtracting(ignored)
+        if !centered {
+            centered = abs(x) < 0.30 && abs(y) < 0.30
+            return result
+        }
+        // Match the Android stick thresholds. Never mix a digital direction
+        // and its opposite from the same controller.
+        let old = arrows
+        arrows = 0
+        if !buttons.contains(79) && !buttons.contains(80) {
+            if x >= (old & 1 != 0 ? 0.35 : 0.55) { arrows |= 1; result.insert(79) }
+            if -x >= (old & 2 != 0 ? 0.35 : 0.55) { arrows |= 2; result.insert(80) }
+        }
+        if !buttons.contains(81) && !buttons.contains(82) {
+            if -y >= (old & 4 != 0 ? 0.35 : 0.55) { arrows |= 4; result.insert(81) }
+            if y >= (old & 8 != 0 ? 0.35 : 0.55) { arrows |= 8; result.insert(82) }
+        }
+        return result
     }
 }
 #endif
