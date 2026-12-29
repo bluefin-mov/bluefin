@@ -4,7 +4,9 @@ Connect opens the installation's own fin and one-use device code. It does not re
 
 The standalone identity and claim journal have a separate storage namespace from library accounts. Remembered devices use a non-extractable AES-GCM key in IndexedDB and an exclusive Web Lock for the lifetime of the stable endpoint. A second tab cannot take over that identity. The user can choose a temporary installation instead. Opening ordinary public catalog pages does not open this journal.
 
-Claim phases retain the exact request and peer identity. A confirmed peer is saved before the final acknowledgement. Interrupted requests remain resumable; an expired request can be explicitly cleared. Issuer codes are retired on page shutdown and are never restored as live codes after reload. Linked identities appear in the device list; each resource still requires its own explicit owner grant, and no library-account or onward-sharing authority is inferred.
+The journal keeps the exact request and peer identity. Bluefin saves the confirmed peer before sending the final acknowledgement. Closing the page stops the live connection. A saved browser profile can resume an unexpired invitation after a reload. Use **Stop sharing** to withdraw it. Temporary profiles lose their links on reload.
+
+Both people can return to Home while a first invitation waits for the other browser. Reopen the same profiles before expiry. An approved library can reconnect in the background during this wait. Each new library still requires explicit owner approval.
 
 The DOM shell delegates invitation parsing, image decoding, QR rendering, key generation and transport to Rust. Camera/photo, image import and manual code entry all enter the same claim path. The separate library-account connection remains available in Connect.
 
