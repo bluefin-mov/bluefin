@@ -508,6 +508,87 @@ import CryptoKit
         await server.stop()
     }
 
+    #if os(tvOS) && BLUEFIN_GPUI_TV
+    /// Use the normal Home handle, media plan, HTTP ranges, decoder and presentation.
+    /// The short intro fixture cannot detect a restart followed by eight seconds of play.
+    func testContinueWatchingResumesOnAbsoluteTimeline() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let original = scene.windows.first(where: \.isKeyWindow)
+        let fixture = root.appendingPathComponent("resume.mp4")
+        try await NativePlaybackFixtures.makeVideo(fixture, seconds: 16)
+        let server = try NativePlaybackHTTP(files: .init(video: fixture, audio: files.audio))
+        var account = try XCTUnwrap(session)
+        let store = LibraryStore(loadSession: { nil })
+        let item = MediaItem(Id: "video", Name: "Resume", Type: "Movie", RunTimeTicks: 160_000_000,
+                             UserData: UserData(PlaybackPositionTicks: 51_250_000))
+        try await server.start()
+        account.server = server.origin
+        store.session = account
+        store.home.resume = [item]
+        let library = GPUILibrary(store)
+        let window = UIWindow(windowScene: scene)
+        defer {
+            library.close()
+            window.isHidden = true
+            original?.makeKey()
+        }
+        window.rootViewController = UIHostingController(rootView: LibraryPlayerHost(store: store))
+        window.makeKeyAndVisible()
+        do {
+            let play = try await issuedPlayRequest(library)
+            let target = Double(item.resumeTicks) / 10_000_000
+            let tap = ProcessInfo.processInfo.systemUptime
+            _ = try await library.respond(play)
+            let playback = try XCTUnwrap(store.playback, store.error ?? "No player")
+            let published = ProcessInfo.processInfo.systemUptime
+            XCTAssertEqual(playback.item.Id, item.Id)
+            XCTAssertEqual(playback.playMethod, "DirectPlay")
+            try await waitForPlayback(playback) { playback.started && playback.player.currentItem?.status == .readyToPlay }
+            let start = ProcessInfo.processInfo.systemUptime
+            let initial = playback.lyricPositionSeconds
+            XCTAssertEqual(initial, target, accuracy: 1)
+            var firstFrame: Double?
+            var motion: Double?
+            var stalled = false
+            while ProcessInfo.processInfo.systemUptime - start < 8 {
+                let now = ProcessInfo.processInfo.systemUptime
+                if firstFrame == nil && self.frameReady(in: window.rootViewController) { firstFrame = now }
+                if motion == nil && playback.lyricPositionSeconds > initial + 0.001 { motion = now }
+                if let failure = playback.failure { throw BluefinError.message(failure) }
+                stalled = stalled || playback.recoveringVideo
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            let advanced = playback.lyricPositionSeconds - initial
+            let frameTime = try XCTUnwrap(firstFrame)
+            let motionTime = try XCTUnwrap(motion)
+            let events = playback.player.currentItem?.accessLog()?.events ?? []
+            let stalls = events.reduce(0) { $0 + max(0, $1.numberOfStalls) }
+            let ms = { (time: Double) in Int((time - tap) * 1000) }
+            print("GPUI resume handoffMs=\(ms(published)) startMs=\(ms(start)) frameMs=\(ms(frameTime)) motionMs=\(ms(motionTime)) errorS=\(initial - target) advanceS=\(advanced) elapsedS=\(elapsed) events=\(events.count) stalls=\(stalls)")
+            XCTAssertLessThanOrEqual(start - tap, 10)
+            XCTAssertLessThan(elapsed, 8.5, "Sampler could not observe the eight-second window")
+            XCTAssertGreaterThan(advanced, 6)
+            XCTAssertFalse(stalled)
+            XCTAssertEqual(stalls, 0)
+            XCTAssertTrue(store.playback === playback)
+            let requests = await server.requests()
+            XCTAssertEqual(requests.filter { $0.path.hasPrefix("/Items/video/PlaybackInfo") }.count, 1)
+            XCTAssertTrue(requests.contains { $0.path.hasPrefix("/Videos/video/stream.mp4") && $0.headers["range"] != nil })
+            XCTAssertEqual(requests.filter { $0.path == "/Sessions/Playing" }.count, 1)
+        } catch {
+            store.dismissPlayback()
+            try? await store.drainRoomPlayback()
+            await server.stop()
+            throw error
+        }
+        store.dismissPlayback()
+        do { try await store.drainRoomPlayback() }
+        catch { await server.stop(); throw error }
+        await server.stop()
+    }
+    #endif
+
     func testGPUIPrivateVideoStartup() async throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let original = scene.windows.first(where: \.isKeyWindow)
