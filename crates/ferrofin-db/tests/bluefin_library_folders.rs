@@ -205,3 +205,6 @@ async fn mesh_upgrade_preserves_only_exact_enrollments_and_fences_replaced_issue
         .unwrap();
     assert!(ids().await.unwrap().is_empty());
 }
+
+#[path = "bluefin_library_folders/reviewed.rs"]
+mod reviewed;

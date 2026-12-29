@@ -10,6 +10,10 @@ use thiserror::Error;
 /// map onto a known enum discriminant.
 #[derive(Debug, Error)]
 pub enum DbError {
+    /// An explicit one-time Bluefin library review did not match the live roster.
+    #[error("Bluefin library review requires schema 71 and a complete, unchanged active roster. Review the current grants before upgrading.")]
+    BluefinReview,
+
     /// Two existing accounts would share the same invariant username key.
     #[error(
         "username normalization collision between accounts {first:?} and {second:?}; resolve their names in the original server and retry migration; accounts were not merged"
