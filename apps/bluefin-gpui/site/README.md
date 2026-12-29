@@ -112,6 +112,7 @@ Use `BLUEFIN_TEST_INVITE_RESTORE=1` with the same fixture on Linux to reopen an
 authenticated library while a 24-hour invitation is outstanding. The test
 pauses its disposable server during reload and checks the progress meter,
 retry action, media access, original invitation and unchanged grant count.
+Closing Connect from Home must return to the library and play its movie.
 
 A QR photo is read locally. The camera action uses the system photo
 picker. The site never opens a camera stream. Browsers with Web Bluetooth
@@ -830,29 +831,30 @@ policy and TLS verification are unchanged. Run
 with two isolated WebKit profiles through the deployed module. This
 opt-in test contacts the public site and the approved relays.
 
-After unlocking, open **bluefin Connect** from Home. Either browser can
-tap the fin on **Invite a device**. Set the expiry before creating the
-invitation. It defaults to 30 minutes and accepts 30 seconds through 24
-hours. Each invitation can be claimed once. Use **Share private link**
-on supported devices or copy the link for a trusted recipient. The
-recipient opens Bluefin, unlocks their own profile, reviews the invitation
-and chooses **Connect**. On supported phones choose AirDrop or Quick Share.
-The system controls nearby discovery and recipient approval.
+For a cross-browser check, run `node tests/webkit-relay.mjs /tmp/bluefin-static`.
+A mobile WebKit profile sends a private invitation to Chromium. The test
+requires a saved receipt in each profile and uses the packaged player and
+configured relays. Test the six-character path separately with
+`node tests/standalone-connect.mjs /tmp/bluefin-static --short --type --continuous`.
 
-When libraries are connected, select **Device only** to link without offering
-your libraries. **Share libraries** offers the libraries available when you
-approve. Each host authorizes its own grant. Open Connect to review devices,
-change outgoing shares or remove a link. Independent library permissions
-remain under the control of their issuing library.
+After unlocking, open **Connect** from Home. If the recipient is already in
+**Linked devices**, check the device label with them and choose **Share** on
+that row. There is no need to create another code.
 
-- Choose **Copy** to copy the private single-use invitation. In Bluefin
-  choose **Paste** then **Connect**. The browser shows the six characters
-  from the invitation and submits the private link. Editing the code clears
-  that link. Choose **Copy six characters only** to copy the public locator.
-- Enter the six letters or numbers, or paste the code
-  with or without the dash. Select **Connect**. Only choose **They match**
-  if the comparison matches on both screens. The code is a public locator.
-- **Private link and legacy code**. Use a private link on a single phone.
+For a new link, select **Create a code**. The default lifetime is 30 minutes.
+You can choose between 30 seconds and 24 hours. Keep both browsers open
+during the exchange. The iPhone and Android browser flow is the same.
+
+- **Copy code** and **Share code** send the six characters shown. The other
+  person opens **Connect**, enters the code under **Join with a code** and
+  taps **Connect**. Both people choose **They match** only after comparing
+  both screens. The code locates a device and grants no library access.
+- **Share private link** and **Copy private link** send the complete one-use
+  invitation. Use a private conversation or the system share sheet. Nearby
+  phones can scan the QR with the camera. The recipient reviews the invitation
+  and chooses **Connect**. If pasting a private link, editing the displayed
+  code discards the private invitation.
+- **Saved requests**.
   The browser saves the accepted request in the local profile and retries
   while both devices are reachable. A previously issued long private code
   can still be pasted. **Check connection** wakes the saved request.
@@ -861,23 +863,26 @@ remain under the control of their issuing library.
   Closing Connect keeps a saved request available for automatic retry.
   Once confirmation has started, Bluefin keeps the receipt so both
   devices can recover the same result.
-- **Image**. Use **Save QR** to download the PNG. Select **Open QR image or invitation file**
+- **Image**. Expand **QR image, invitation file and legacy code** and use **Save QR** to download the PNG. Select **Open QR image or invitation file**
   on the other browser, choose the image, then select **Connect**. You can
   also drop or paste an image. The browser reads the image locally.
-- **File**. Expand **Private link and legacy code**, then choose **Save
+- **File**. Expand **QR image, invitation file and legacy code**, then choose **Save
   invitation file**. The recipient opens the text file in Connect and reviews
   the link before connecting. The file expires with the original invitation.
-- **Private invitation**. Use **Copy link** to send the complete private invitation. These and
-  the QR image can authorize a link. Keep them out of logs, reports and
-  public screenshots. Use **Stop sharing** to withdraw an open invitation.
+- **Cancel invitation** retires the unused invitation. Keep QR images and
+  private links out of logs, reports and public screenshots.
 
 A complete invitation can be saved while its issuer is offline. Unlock
 the same profiles before expiry so the devices can exchange receipts.
-After approval each new library session connects directly to its host.
-Linking a device leaves library access unchanged. Choose a linked device,
-select the library and confirm sharing for that recipient. Use **Stop sharing**
-to withdraw that grant. An introduction can help find a route. Only the owner
-can approve another recipient. Remote control requires separate approval.
+An open invitation can stay active while you use your own library.
+
+**Device linked** confirms the two browsers recognize one another.
+[Share a collection](../../../docs/bluefin/standalone-device-links.md#share-a-collection-from-the-browser)
+with that recipient, select **Friend** or **Read only** and choose
+**Confirm sharing**. Approve the matching request on the trusted library
+host. Once the grant arrives the recipient can open the library directly.
+**Stop sharing** on a device withdraws its library access. Neither level
+gives anyone Remote access.
 
 **Use existing passkey** can restore a previously saved library from a reachable
 host. A persistent profile uses a second WebAuthn PRF result to encrypt its

@@ -293,17 +293,17 @@ export function installConnect(action, format) {
       <button id="pair-storage" hidden>Connect settings</button>
     </div>
     <div id="pair-main">
+      <p id="pair-linked-info" role="status" hidden></p>
+      <section id="pair-devices" aria-label="Linked devices" hidden></section>
+      <div id="pair-libraries"></div>
       <div id="pair-success" hidden>
-        <p id="pair-linked-info"></p>
-        <button class="primary" id="pair-done">Done</button>
+        <button id="pair-done">Done</button>
         <button id="pair-install" hidden>Install Bluefin</button>
         <button id="pair-another">Link another device</button>
       </div>
-      <section id="pair-devices" aria-label="Linked devices" hidden></section>
-      <div id="pair-libraries"></div>
       <div id="pair-start">
         <h3>Invite someone</h3>
-        <p class="small">Link the two screens first. Then choose a library and access for that person.</p>
+        <p class="small">Send a code to an iPhone or Android phone. After you both confirm, choose which library to share.</p>
         <input id="pair-scope" type="hidden" value="device">
         <label class="expiry" for="pair-expiry">Expires in
           <span class="choice"><select id="pair-expiry">
@@ -324,7 +324,7 @@ export function installConnect(action, format) {
         <div class="join-label"><label for="pair-entry">Code or invitation link</label><button id="pair-paste">Paste</button></div>
         <div class="edit"><input id="pair-entry" type="text" maxlength="8192" placeholder="XXX-XXX" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="go"><button id="pair-submit" class="primary" disabled>Connect</button></div>
         <input id="pair-image" type="file" accept="image/png,image/jpeg,image/heic,image/heif,image/webp,text/plain,.txt" hidden>
-        <button id="pair-nearby" hidden>Find nearby</button>
+        <button id="pair-nearby" hidden>Find a nearby Bluefin app</button>
         <input id="pair-photo" type="file" accept="image/*" capture="environment" hidden>
         <button id="pair-camera" hidden>Take a QR photo</button>
         <button id="pair-import">${icon('file')}Open QR image or invitation file</button>
@@ -337,25 +337,24 @@ export function installConnect(action, format) {
       </div>
       <div id="pair-share" hidden>
         <p id="pair-time"></p>
-        <button id="pair-system" class="primary" hidden>${icon('share')}Share private link</button>
-        <p id="pair-share-hint" class="small" hidden>Nearby? Use AirDrop or Quick Share in the share sheet, or scan the QR code.</p>
-        <img id="pair-qr" alt="One-time bluefin pairing QR code" draggable="true">
         <div id="pair-short">
           <label for="pair-code">Connection code</label>
-          <div class="edit"><input id="pair-code" readonly spellcheck="false"><button id="pair-copy" aria-label="Copy private invitation for Bluefin">${icon('copy')}Copy</button></div>
-          <p class="small">Keep both screens open. After the numbers match, choose Share next to the linked device.</p>
+          <div class="edit"><input id="pair-code" readonly spellcheck="false"><button id="pair-copy-code">${icon('copy')}Copy code</button></div>
+          <button id="pair-send-code" class="primary" hidden>${icon('share')}Share code</button>
+          <p class="small">On the other phone, open Bluefin Connect and enter this code. Keep both screens open to compare the numbers.</p>
         </div>
+        <p class="small" id="pair-scan">Nearby? Scan with the other phone’s camera.</p>
+        <img id="pair-qr" alt="Private, single-use Bluefin invitation" draggable="true">
         <div class="tools">
-          <a id="pair-save" download="bluefin-connect.png">${icon('save')}Save QR</a>
-          <button id="pair-copy-code">Copy six characters only</button>
+          <button id="pair-system" hidden>${icon('share')}Share private link</button>
+          <button id="pair-copy">${icon('link')}Copy private link</button>
         </div>
-        <div class="tools">
-          <button id="pair-send-code" hidden>Share code</button>
-          <button id="pair-send-qr" hidden>Share QR</button>
-        </div>
-        <details id="pair-advanced"><summary>Private link and legacy code</summary>
+        <details id="pair-advanced"><summary>QR image, invitation file and legacy code</summary>
+          <div class="tools">
+            <a id="pair-save" download="bluefin-connect.png">${icon('save')}Save QR</a>
+            <button id="pair-send-qr" hidden>Share QR</button>
+          </div>
           <a id="pair-save-link" download="bluefin-invitation.txt">Save invitation file</a>
-          <button id="pair-copy-link">${icon('link')}Copy link</button>
           <label for="pair-link">Private invitation link</label><input readonly id="pair-link" spellcheck="false">
         <div id="pair-long-wrap">
           <label for="pair-long">Legacy private code</label>
@@ -418,6 +417,7 @@ export function installConnect(action, format) {
   on('another', () => {
     linked = false
     visible('success',false)
+    visible('linked-info',false)
     visible('start',true)
     visible('receive',true)
     text('message','')
@@ -509,8 +509,7 @@ export function installConnect(action, format) {
   on('reset', () => { clearEntry(); note(); send('reset') })
   on('copy-code', () => copy(get('code')))
   on('long-copy', () => copy(get('long')))
-  on('copy', () => get('copy-link').click())
-  on('copy-link', () => {
+  on('copy', () => {
     if (!navigator.clipboard?.writeText) get('advanced').open = true
     copy(get('link'))
   })
@@ -530,9 +529,15 @@ export function installConnect(action, format) {
       if (!/^[a-z0-9]$/i.test(event.data) || rest.replace('-','').length >= 6) event.preventDefault()
     }
   }
-  codeField().oninput = event => {
+  // Android keyboards can finish a composition without a final input event.
+  // Invalidate the old private payload as soon as the visible text changes.
+  const entryChanged = event => {
     const field = codeField()
-    if (event.isComposing) return
+    if (event.isComposing) {
+      invitation = undefined
+      edit++
+      return
+    }
     const at = field.selectionStart
     const before = field.value.slice(0,at).replace(/[^a-z0-9]/gi,'').length
     const whole = event.data?.length > 1 || event.inputType === 'insertFromPaste' ||
@@ -543,6 +548,10 @@ export function installConnect(action, format) {
       field.setSelectionRange(pos,pos)
     }
   }
+  codeField().oninput = entryChanged
+  codeField().addEventListener('compositionend', event => {
+    if (dialog.open && !get('receive').hidden && !review) entryChanged(event)
+  })
   dialog.addEventListener('keydown', event => {
     event.stopPropagation()
     if (event.key !== 'Enter' || event.isComposing || event.repeat || review) return
@@ -613,7 +622,6 @@ export function showInvitation(locator, link, side, pixels, deadline, manual) {
   get('code').value = groupedCode(locator)
   get('link').value = link
   visible('system', typeof navigator.share === 'function')
-  visible('share-hint', typeof navigator.share === 'function')
   visible('copy-code', !!locator)
   visible('send-code', !!locator && typeof navigator.share === 'function')
   visible('send-qr',false)
@@ -868,12 +876,14 @@ function renderConnect(next) {
     latest?.outgoing.length ? 'See sharing status below. Keep both screens open until approval finishes.' :
     missing ? incoming ? 'Waiting for library approval. Keep Bluefin open on both screens.' :
     'No library shared yet. Ask the sender to choose Share next to this device in Connect. You don’t need another code.' :
-    canShare ? 'Choose Share below to give library access. Done leaves access unchanged.' :
+    canShare ? 'Device linked. Choose Share below, then confirm the library and access level.' :
     'Review your library access below.'
   text('linked-info', instructions)
+  visible('linked-info',success)
+  text('done',canShare && !latest?.outgoing.length && !incoming ? 'Finish without sharing' : 'Done')
   visible('policy',idle && !receiveOnly() && !next.received && !!selected)
   text('audience',sharingNote(next))
-  visible('network',idle && !next.received && !!next.peers)
+  visible('network',idle && !next.received && !!next.peers && !success)
   const route = next.libraryPath === 'peer' ? 'Library connected through a linked device' :
     next.libraryPath === 'library' ? 'Library connected' : ''
   text('network',browserLinks(next.peers)+(missing && !route && !success ? ' · '+instructions : ''))

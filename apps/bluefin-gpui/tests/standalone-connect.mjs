@@ -154,7 +154,9 @@ async function run() {
   await a.locator('#pair-system').tap()
   assert(await a.evaluate(()=>window.linkOnly), 'Share must send the same private link, without a file')
   await a.locator('#pair-send-code').tap()
+  await a.locator('#pair-advanced summary').tap()
   await a.locator('#pair-send-qr').tap()
+  await a.locator('#pair-advanced summary').tap()
   assert(await a.evaluate(()=>window.pngOnly && window.codeOnly), 'Share only the selected invitation format')
   await a.locator('#pair-body').evaluate(e=>{e.scrollTop=0})
   if(process.argv.includes('--duration'))assert.match(await a.locator('#pair-time').textContent(),/2[34] hr/)
@@ -236,9 +238,12 @@ async function run() {
   }
   let buffer
   if (upload) {
+    await a.locator('#pair-advanced summary').tap()
     const download=a.waitForEvent('download',{timeout:5000})
     await a.locator('#pair-save').tap()
     const file=await download
+    await a.locator('#pair-advanced summary').tap()
+    await a.locator('#pair-body').evaluate(e=>{e.scrollTop=0})
     buffer=readFileSync(await file.path())
     await file.delete()
     const parsed=await reader.readBarcodes(new Uint8Array(buffer),{tryHarder:true})

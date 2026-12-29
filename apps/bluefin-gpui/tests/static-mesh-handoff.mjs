@@ -462,7 +462,8 @@ async function issue(page, name) {
   stage = name + ' QR issuance'
   if (!await page.locator('#connect-dialog').isVisible()) await page.touchscreen.tap(307, 29) // Connect in the phone toolbar
   await page.locator('#pair-show').waitFor({timeout:10000})
-  await page.setViewportSize({ width: 1366, height: 850 })
+  // Keep both screens at phone size through the comparison and library review.
+  if (!useShortCode) await page.setViewportSize({ width: 1366, height: 850 })
   assert.equal(await page.locator('#pair-scope').inputValue(),'device')
   assert.equal(await page.locator('#pair-auto').count(),0)
   if (friends) await page.locator('#pair-expiry').selectOption('86400')
@@ -483,6 +484,20 @@ async function issue(page, name) {
   })
   console.log(name, 'decoded the displayed invitation')
   return code
+}
+
+async function playFromHome(viewer) {
+  // In this 390 x 844 fixture the only library title is the Home hero.
+  await viewer.touchscreen.tap(95, 340)
+  await viewer.waitForFunction(() => {
+    const video = document.querySelector('#media')
+    return video && video.videoWidth && !video.paused && video.readyState >= 2
+  }, null, {timeout:20000})
+  const start = await viewer.evaluate(() => document.querySelector('#media').currentTime)
+  await viewer.waitForFunction(t => {
+    const video = document.querySelector('#media')
+    return video && !video.paused && video.currentTime > t + 4 && video.getVideoPlaybackQuality().totalVideoFrames > 1
+  }, start, {timeout:12000})
 }
 
 async function verifyMedia(page, name, play = false, lan = false) {
@@ -919,6 +934,11 @@ try {
     await a.touchscreen.tap(307,29)
     await a.locator('#pair-qr[src]').waitFor()
     assert(original === await a.locator('#pair-link').inputValue(), 'Invitation changed on reload')
+    stage = 'Close Connect and play from the restored Home with the invitation still active'
+    await a.locator('#pair-close').tap()
+    await a.locator('#connect-dialog').waitFor({state:'hidden'})
+    await a.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+    await playFromHome(a)
     checkGrants(1)
     assert.deepEqual(failures,[])
     clearTimeout(timer)
@@ -953,17 +973,7 @@ try {
       controlObserver.observe(document.body, {subtree:true, childList:true, attributes:true,
         attributeFilter:['data-flat','hidden','data-ready']})
     })
-    // In this 390 x 844 fixture the only library title is the Home hero.
-    await viewer.touchscreen.tap(95, 340)
-    await viewer.waitForFunction(() => {
-      const video = document.querySelector('#media')
-      return video && video.videoWidth && !video.paused && video.readyState >= 2
-    }, null, {timeout:20000})
-    const start = await viewer.evaluate(() => document.querySelector('#media').currentTime)
-    await viewer.waitForFunction(t => {
-      const video = document.querySelector('#media')
-      return video && !video.paused && video.currentTime > t + 4 && video.getVideoPlaybackQuality().totalVideoFrames > 1
-    }, start, {timeout:12000})
+    await playFromHome(viewer)
     if (roomEnd) {
       stage = 'Retire and replay a connected movie without replacing the seated Den'
       const room = viewer.locator('#bf-room[data-ready]')

@@ -4,7 +4,7 @@ Connect opens the installation's own fin and one-use device code. It does not re
 
 The standalone identity and claim journal have a separate storage namespace from library accounts. Remembered devices use a non-extractable AES-GCM key in IndexedDB and an exclusive Web Lock for the lifetime of the stable endpoint. A second tab cannot take over that identity. The user can choose a temporary installation instead. Opening ordinary public catalog pages does not open this journal.
 
-The journal keeps the exact request and peer identity. Bluefin saves the confirmed peer before sending the final acknowledgement. Closing the page stops the live connection. A saved browser profile can resume an unexpired invitation after a reload. Use **Stop sharing** to withdraw it. Temporary profiles lose their links on reload.
+The journal keeps the exact request and peer identity. Bluefin saves the confirmed peer before sending the final acknowledgement. Closing the page stops the live connection. A saved browser profile can resume an unexpired invitation after a reload. Use **Cancel invitation** to retire an unused code. Existing links and library grants stay intact. Temporary profiles lose their links on reload.
 
 Both people can return to Home while a first invitation waits for the other browser. Reopen the same profiles before expiry. An approved library can reconnect in the background during this wait. Each new library still requires explicit owner approval.
 

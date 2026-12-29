@@ -262,6 +262,8 @@ pub struct Settings {
     remote_discovery: bool,
     #[cfg(target_family = "wasm")]
     return_to_remote: Option<bool>,
+    #[cfg(all(target_family = "wasm", feature = "static-site"))]
+    connect_from_home: bool,
     pin: Option<plex::Pin>,
     servers: Vec<plex::Server>,
     plex_label: String,
@@ -546,7 +548,10 @@ impl Settings {
         { self.desktop = desktop::Panel::default(); }
         self.reset_editor();
         #[cfg(all(target_family = "wasm", feature = "static-site"))]
-        self.web_pair.close();
+        {
+            self.connect_from_home = false;
+            self.web_pair.close();
+        }
         self.pairing.close();
         #[cfg(target_family = "wasm")]
         { self.return_to_remote = None; }
@@ -2022,6 +2027,10 @@ impl Bluefin {
                 self.selected = 1;
                 self.reset_scroll();
             }
+            #[cfg(all(target_family = "wasm", feature = "static-site"))]
+            Op::Back if model.page == Page::Pair && model.connect_from_home => {
+                self.browse(Shelf::Home);
+            }
             Op::Back if self.shelf == Shelf::Remote => {
                 self.browse(Shelf::More);
                 self.selected = self.order.iter().position(|s| *s == Shelf::Remote).unwrap_or(0);
@@ -2289,8 +2298,14 @@ impl Bluefin {
         if pairing::handoff() {
             return;
         }
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        let from_home = self.shelf == Shelf::Home;
         self.browse(Shelf::Settings);
         self.settings_op(Op::Pair);
+        #[cfg(all(target_family = "wasm", feature = "static-site"))]
+        {
+            self.settings.connect_from_home = from_home && self.settings.page == Page::Pair;
+        }
     }
     pub(super) fn return_to_sources(&mut self) {
         self.browse(Shelf::Settings);
