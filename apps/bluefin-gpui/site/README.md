@@ -108,6 +108,12 @@ changes the browser’s reported free space and checks the server’s encrypted
 files. Only a friend whose device reports insufficient space should write a
 copy to the server in automatic mode. A guest must leave that copy unchanged.
 
+To test an interrupted older **Share libraries** invitation, use the previous
+static build as the argument to the three-browser check and set
+`BLUEFIN_TEST_FRIEND_UPGRADE` to the updated build directory. The test closes
+both browsers after they save the matching device records, verifies the same
+two peers on the new build, then shares the collection without a second code.
+
 Use `BLUEFIN_TEST_INVITE_RESTORE=1` with the same fixture on Linux to reopen an
 authenticated library while a 24-hour invitation is outstanding. The test
 pauses its disposable server during reload and checks the progress meter,

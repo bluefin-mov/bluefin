@@ -48,7 +48,10 @@ const live = env.BLUEFIN_LIVE_RELEASE === '1'
 // The fixture owner always supplies the first full enrollment invitation.
 // For both later links, optionally exercise the in-page short-code flow.
 const useShortCode = env.BLUEFIN_TEST_SHORT_WEB === '1'
-const site = resolve(process.argv[2])
+let site = resolve(process.argv[2])
+const upgrade = env.BLUEFIN_TEST_FRIEND_UPGRADE
+if (upgrade) assert(friends && useShortCode && !bridge && !live,
+  'Use a local legacy build and enable the three-browser short-code test')
 const relay = env.BLUEFIN_TEST_RELAY_URL
 const allowed = ['https://use1-1.relay.n0.iroh.link./', 'https://usw1-1.relay.n0.iroh.link./']
 assert(allowed.includes(relay), 'Choose a test relay from the static site allowlist')
@@ -79,7 +82,7 @@ async function until(check, ms = 30000) {
 }
 
 // Bootstrap only. No HTTP session, password or local server address goes to a browser.
-async function admin(method, path, body, status = 200, retry = false) {
+async function admin(method, path, body, status = 200) {
   const response = await fetch(base + path, {
     method, redirect: 'error', signal: AbortSignal.timeout(20000),
     headers: {
@@ -88,15 +91,6 @@ async function admin(method, path, body, status = 200, retry = false) {
     },
     body: JSON.stringify(body)
   })
-  if (response.status === 428 && !retry && path === '/Bluefin/Accounts/Mesh/Invite') {
-    const {id,code} = await response.json()
-    assert.equal(code,'native_approval_required')
-    const pending = await owner({action:'pendingApprovals'})
-    assert.equal(pending.length,1)
-    assert(pending[0].id === id && pending[0].action === 'Issue an invitation')
-    assert((await owner({action:'approveRequest',id})).approved)
-    return admin(method,path,body,status,true)
-  }
   assert.equal(response.status, status, method + ' ' + path.split('?')[0])
   if (status !== 204) return response.json()
 }
@@ -268,8 +262,9 @@ async function startBrowser() {
 
 async function unlock(page, existing = false) {
   await page.locator(existing ? '#existing' : '#unlock').click()
-  await page.waitForFunction(() => !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
-  if (await page.locator('#gate').count()) await page.locator('#unlock').click()
+  await page.waitForFunction(() => !!document.querySelector('canvas') ||
+    !document.querySelector('#gate') || !document.querySelector('#unlock').disabled)
+  if (await page.locator('#gate #unlock:enabled').count()) await page.locator('#unlock').click()
   await page.locator('canvas').first().waitFor({ state:'attached', timeout: 30000 })
   await loadClient(page)
 }
@@ -291,6 +286,33 @@ async function loadClient(page) {
 
 let firstBrowser
 const authorizedPeers = new Map()
+async function resumeMatchedBrowsers(issuer, recipient) {
+  stage = 'Save both matching device records on the earlier release'
+  const pair = [issuer, recipient]
+  const records = () => Promise.all(pair.map(page => page.evaluate(async () => {
+    const state = JSON.parse(await client.webDeviceLinks('{"operation":"status"}',true))
+    return {peer:state.peers.length === 1 && state.peers[0].id, waiting:!!(state.issuing || state.pending)}
+  })))
+  let before
+  await until(async () => {
+    before = await records()
+    return before.every(r => r.peer)
+  },75000)
+  assert(before.some(r => r.waiting), 'Expected an unfinished legacy invitation')
+  await Promise.all(pair.map(p => p.goto('about:blank')))
+  site = resolve(upgrade)
+  stage = 'Resume existing browsers with the original passkeys and no new invitation'
+  await Promise.all(pair.map(async page => {
+    await page.goto(origin + '/')
+    await unlock(page)
+    await page.locator('#gate').waitFor({state:'detached',timeout:90000})
+  }))
+  await until(async () => (await records()).every((r,i) => r.peer === before[i].peer && !r.waiting),75000)
+  await until(() => issuer.evaluate(async () => (await sources()).length === 1))
+  if (!await issuer.locator('#connect-dialog').isVisible()) await issuer.touchscreen.tap(307,29)
+  console.log('Both original device records resumed without another code.')
+}
+
 async function receive(name, code, count, issuer) {
   stage = name + ' profile unlock'
   const context = await browser.newContext({
@@ -412,6 +434,7 @@ async function receive(name, code, count, issuer) {
     assert.equal((await owner({action:'grantLibrary',endpoint})).autoShareLibrary,false)
     authorizedPeers.set(endpoint.join('.'),endpoint)
   } else if (issuer) {
+    if (upgrade && name === 'B') await resumeMatchedBrowsers(issuer,page)
     stage = name + ' device only, then explicit sharing'
     const list = issuer.locator('#pair-devices')
     const introduced = friends && name === 'C'
@@ -419,7 +442,13 @@ async function receive(name, code, count, issuer) {
     const share = target.getByRole('button',{name:introduced ? /^Share / : 'Share Original library'})
     await share.waitFor({timeout:60000})
     assert.equal(await page.evaluate(async () => (await sources()).length), 0)
-    checkGrants(count-1)
+    if (upgrade && name === 'B') {
+      // An old automatic offer may have registered a pending request.
+      // It must never become a library session without explicit review.
+      assert.equal(db.prepare('SELECT count(*) n FROM BluefinMeshSessions').get().n,1)
+      const rows = db.prepare('SELECT State FROM BluefinDeviceAccess').all()
+      assert(rows.length <= 1 && rows.every(row => row.State === 'pending'))
+    } else checkGrants(count-1)
     await share.tap()
     stage = name + ' library and permission selection'
     const mode = list.getByRole('combobox',{name:'Access'})
@@ -464,8 +493,12 @@ async function issue(page, name) {
   await page.locator('#pair-show').waitFor({timeout:10000})
   // Keep both screens at phone size through the comparison and library review.
   if (!useShortCode) await page.setViewportSize({ width: 1366, height: 850 })
-  assert.equal(await page.locator('#pair-scope').inputValue(),'device')
-  assert.equal(await page.locator('#pair-auto').count(),0)
+  if (upgrade && name === 'A') {
+    await page.locator('#pair-scope').selectOption('libraries')
+  } else {
+    assert.equal(await page.locator('#pair-scope').inputValue(),'device')
+    assert.equal(await page.locator('#pair-auto').count(),0)
+  }
   if (friends) await page.locator('#pair-expiry').selectOption('86400')
   await page.locator('#pair-show').tap()
   await page.locator('#pair-qr[src]').waitFor({timeout:6000})
