@@ -351,6 +351,8 @@ pub(crate) struct Socket {
 
     // - Shutdown Management
     shutdown: ShutdownState,
+    /// True only while an explicit reachability check is queued.
+    network_check_queued: AtomicBool,
 
     // - Networking Info
     /// Our discovered direct addresses.
@@ -995,6 +997,7 @@ impl EndpointInner {
         let sock = Arc::new(Socket {
             remote_actors: remote_map.senders(),
             shutdown: shutdown_state,
+            network_check_queued: AtomicBool::new(false),
             ipv6_reported,
             mapped_addrs: remote_map.mapped_addrs.clone(),
             address_lookup,
@@ -1294,10 +1297,14 @@ impl EndpointInner {
 
     /// Call to notify the system of potential network changes.
     pub(crate) async fn network_change(&self) {
-        self.actor_sender
-            .send(ActorMessage::NetworkChange)
-            .await
-            .ok();
+        // Reserve before publishing. Cancelling this future while the queue
+        // is full must not leave a set flag without a corresponding message.
+        let Ok(slot) = self.actor_sender.reserve().await else {
+            return;
+        };
+        if !self.sock.network_check_queued.swap(true, Ordering::AcqRel) {
+            slot.send(ActorMessage::NetworkChange);
+        }
     }
 
     #[cfg(all(test, with_crypto_provider))]
@@ -1812,6 +1819,9 @@ impl Actor {
     async fn handle_actor_message(&mut self, msg: ActorMessage) {
         match msg {
             ActorMessage::NetworkChange => {
+                // Only fold hints that precede this scan. A change during
+                // the scan must schedule another check on the same socket.
+                self.sock.network_check_queued.swap(false, Ordering::AcqRel);
                 // Modified for Bluefin relay recovery, 2026-11-28.
                 // Explicit reachability/foreground hints must reach relays even
                 // if netwatch finds the same interface addresses and routes.
