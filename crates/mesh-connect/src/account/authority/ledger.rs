@@ -20,6 +20,29 @@ pub struct Checkpoint {
     pub sequence: u64,
 }
 
+/// Public candidate history for a resource owner. Never use a checkpoint
+/// supplied alongside it as a trust anchor. This contains no local credentials.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    root: PublicKey,
+    changes: Vec<Change>,
+}
+impl History {
+    pub fn verify(self, expected: Checkpoint) -> Result<Account> {
+        require(
+            (1..=LIMIT).contains(&expected.sequence)
+                && self.changes.len() as u64 == expected.sequence,
+        )?;
+        let mut account = Account::new(self.root, expected.account)?;
+        for change in self.changes {
+            account.apply(&change)?;
+        }
+        require(account.head() == expected.head)?;
+        Ok(account)
+    }
+}
+
 pub struct Ledger {
     db: Database,
     key: VaultKey,
@@ -98,6 +121,16 @@ impl Ledger {
     /// Send these public records only over an authorized encrypted channel.
     pub fn public_root(&self) -> PublicKey {
         self.account.root.clone()
+    }
+    /// Bound the export before allocating. For larger histories, stream changes.
+    pub fn history(&self, max_changes: u64) -> Result<History> {
+        require(self.sequence <= max_changes)?;
+        Ok(History {
+            root: self.public_root(),
+            changes: (1..=self.sequence)
+                .map(|i| self.change(i))
+                .collect::<Result<_>>()?,
+        })
     }
     pub fn change(&self, sequence: u64) -> Result<Change> {
         require((1..=self.sequence).contains(&sequence))?;
@@ -244,6 +277,15 @@ impl Ledger {
     pub fn approve(&self, action: Action) -> Result<Change> {
         self.account.approve(&self.device, action)
     }
+    /// The native reviewer must locally verify consent and compare the
+    /// installation with its authenticated pairing channel before calling.
+    /// A browser-provided role or unrelated installation cannot select another action.
+    pub fn approve_browser(&self, request: Request, paired_installation: Id) -> Result<Change> {
+        require(
+            request.role() == Role::Browser && request.installation_id() == paired_installation,
+        )?;
+        self.approve(Action::Enroll(Box::new(request)))
+    }
     /// After local verification on an administrator installation.
     pub fn review_operation(
         &self,
@@ -293,6 +335,96 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn remembered_browser_joins_exact_history_and_loses_live_authority_on_revocation() {
+        use crate::{device_link_journal::Profile, native::PqcEndpoint};
+        let key = || DeviceIdentity::generate().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "connect-{}-browser.redb",
+            uuid::Uuid::from_bytes({
+                let mut id = [0; 16];
+                getrandom::fill(&mut id).unwrap();
+                id
+            })
+        ));
+        let (mut owner, _) = Ledger::create(&path, VaultKey::generate().unwrap(), &key()).unwrap();
+        let start = owner.checkpoint();
+        let installation = key();
+        let mut journal = Profile::new(*installation.export_seed());
+        let legacy = journal.encode().unwrap();
+        assert!(!legacy.contains("browser_member"));
+        journal = Profile::decode(&legacy).unwrap();
+        let request = journal.request_browser_membership(start.head).unwrap();
+        let device = request.device_id();
+        let paired = PublicKey::of(&installation).unwrap().id();
+        let mut restored = Profile::decode(&journal.encode().unwrap()).unwrap();
+        let retry = restored.request_browser_membership(start.head).unwrap();
+        assert_eq!(retry.device_id(), device);
+        assert!(owner.approve_browser(request.clone(), [0; 32]).is_err());
+        let mut other = request.clone();
+        other.role = Role::Personal;
+        assert!(owner.approve_browser(other, paired).is_err());
+        let wire = serde_json::to_vec(&request).unwrap();
+        let approved = owner
+            .approve_browser(serde_json::from_slice(&wire).unwrap(), paired)
+            .unwrap();
+        let pin = owner.commit(&approved).unwrap();
+        assert!(owner.approve_browser(retry, paired).is_err());
+        assert!(owner.history(1).is_err());
+        let export = || owner.history(2).unwrap();
+        assert!(export().verify(start).is_err());
+        assert!(
+            export()
+                .verify(Checkpoint {
+                    head: start.head,
+                    ..pin
+                })
+                .is_err()
+        );
+        assert!(
+            export()
+                .verify(Checkpoint {
+                    account: [9; 32],
+                    ..pin
+                })
+                .is_err()
+        );
+        let mut forged = export();
+        forged.changes[1].proof[5] ^= 1;
+        assert!(forged.verify(pin).is_err());
+        let stale = export();
+        let verified = export().verify(pin).unwrap();
+        let server = PqcEndpoint::server(
+            &key(),
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            "bluefin/connect/1",
+        )
+        .await
+        .unwrap();
+        let client = PqcEndpoint::client(&installation).await.unwrap();
+        let address = server.server_address().unwrap();
+        let (c, s) = tokio::join!(client.connect_server(&address), server.accept());
+        let (mut c, mut s) = (c.unwrap(), s.unwrap());
+        let proof = restored.browser_session(pin.account, pin.head, &c).unwrap();
+        let (sent, received) = tokio::join!(c.send(&proof), s.receive::<SessionProof>());
+        sent.unwrap();
+        let proof = received.unwrap();
+        assert!(verified.authenticate(&s, &proof).unwrap().role() == Role::Browser);
+        let revoke = owner.approve(Action::Revoke(device)).unwrap();
+        let next = owner.commit(&revoke).unwrap();
+        assert!(stale.verify(next).is_err());
+        let current = owner.history(3).unwrap().verify(next).unwrap();
+        assert!(current.authenticate(&s, &proof).is_err());
+        let fresh = restored
+            .browser_session(next.account, next.head, &c)
+            .unwrap();
+        assert!(current.authenticate(&s, &fresh).is_err());
+        drop((c, s, owner));
+        tokio::join!(client.close(), server.close());
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn fresh_identity_reopens_only_at_the_verified_head_with_original_installation() {
         let key = VaultKey::generate().unwrap();

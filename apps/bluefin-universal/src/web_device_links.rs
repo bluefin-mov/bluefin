@@ -729,6 +729,15 @@ impl Owner {
     }
     async fn execute(&mut self, command: Command, screen: Option<&ConnectScreen>) -> Result<Value> {
         match command {
+            Command::RequestMembership { head } => {
+                if !self.remember || !restricted_browser() {
+                    return Err("Choose Remember this browser before requesting approval.".into());
+                }
+                let mut next = self.profile.clone();
+                let request = next.request_browser_membership(head).map_err(failure)?;
+                self.commit(next).await?;
+                return Ok(json!({"membershipRequest": request}));
+            }
             Command::Status => {
                 self.reconcile().await?;
             }
@@ -907,6 +916,7 @@ impl Owner {
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
 enum Command {
     Status,
+    RequestMembership { head: [u8; 32] },
     Issue {
         #[serde(default, rename = "deviceOnly")]
         device_only: bool,

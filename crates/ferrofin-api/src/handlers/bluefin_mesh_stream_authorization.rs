@@ -21,6 +21,7 @@ impl Service {
         {
             return Err(failed());
         }
+        self.check_membership(peer, session, admitted.library_user, admitted.viewer)?;
         let viewer = admitted.viewer.map(|v| guid_to_db(v.user));
         let (start, end) = sqlx::query_as::<_, (i64, i64)>(
             r#"SELECT s.ValidFrom, s.ValidUntil FROM BluefinVerifiedSessions s

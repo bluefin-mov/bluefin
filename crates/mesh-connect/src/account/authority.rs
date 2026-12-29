@@ -4,15 +4,16 @@
 //! Persist a verified change with compare-and-swap on the old head before
 //! publication. The owner must supply its own pinned account and current head.
 //! Network replicas are only sources of signed candidate records.
+pub use crate::membership::{PublicKey, Request, Role, SessionProof};
+use crate::membership::{digest, session_message};
 use crate::{
     Error, Result,
-    native::{DeviceIdentity, PqcConnection, identity::verify_hybrid},
+    native::{DeviceIdentity, PqcConnection},
     protocol::ML_DSA_65_PUBLIC_KEY_BYTES,
     resource_grant::Subject,
 };
 use age::secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha384};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
@@ -20,10 +21,9 @@ pub mod ledger;
 pub mod operation;
 
 type Id = [u8; 32];
-const ACCOUNT: &[u8] = b"bluefin/connect/account/v1\0";
+
 const CHANGE: &[u8] = b"bluefin/connect/account/change/v1\0";
-const SESSION: &[u8] = b"bluefin/connect/account/session/v1\0";
-const JOIN: &[u8] = b"bluefin/connect/account/join/v1\0";
+
 const VOTE: &[u8] = b"bluefin/connect/account/recovery-vote/v1\0";
 const MAX_TRUSTEES: usize = 8;
 const MAX_ENTRIES: usize = 1024;
@@ -35,109 +35,6 @@ fn require(valid: bool) -> Result<()> {
         Err(Error::Authentication)
     }
 }
-fn digest(domain: &[u8], fields: &[&[u8]]) -> Id {
-    let mut h = Sha384::new();
-    h.update(domain);
-    for field in fields {
-        h.update((field.len() as u64).to_be_bytes());
-        h.update(field);
-    }
-    let mut id = [0; 32];
-    id.copy_from_slice(&h.finalize()[..32]);
-    id
-}
-
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct PublicKey {
-    ed: Id,
-    pq: Vec<u8>,
-}
-impl PublicKey {
-    pub fn of(key: &DeviceIdentity) -> Result<Self> {
-        Ok(Self {
-            ed: key.listener_endpoint_id()?,
-            pq: key.public_key(),
-        })
-    }
-    pub fn id(&self) -> Id {
-        digest(ACCOUNT, &[&self.ed, &self.pq])
-    }
-    fn distinct(&self, other: &Self) -> bool {
-        self.ed != other.ed && self.pq != other.pq
-    }
-    fn verify(&self, msg: &[u8], proof: &[u8]) -> Result<()> {
-        require(self.pq.len() == ML_DSA_65_PUBLIC_KEY_BYTES && self.ed != [0; 32])?;
-        verify_hybrid(&self.ed, &self.pq, msg, proof)
-    }
-}
-
-/// No platform label, device name or network address can select a role.
-/// Only an offline root can add an administrator. Other roles confer no
-/// resource grants. A TV, browser or server cannot manage this account.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[repr(u8)]
-#[serde(rename_all = "snake_case")]
-pub enum Role {
-    Administrator = 1,
-    Personal = 2,
-    Player = 3,
-    Server = 4,
-    Browser = 5,
-}
-
-/// A request proves possession of both independent keys. The live head is a
-/// one-use challenge. A short routing code never appears in this transcript.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Request {
-    device: PublicKey,
-    installation: PublicKey,
-    role: Role,
-    device_proof: Vec<u8>,
-    installation_proof: Vec<u8>,
-}
-impl Request {
-    fn message(&self, head: Id) -> Vec<u8> {
-        [
-            JOIN,
-            &head,
-            &self.device.id(),
-            &self.installation.id(),
-            &[self.role as u8],
-        ]
-        .concat()
-    }
-    pub fn prepare(
-        head: Id,
-        device: &DeviceIdentity,
-        installation: &DeviceIdentity,
-        role: Role,
-    ) -> Result<Self> {
-        let mut request = Self {
-            device: PublicKey::of(device)?,
-            installation: PublicKey::of(installation)?,
-            role,
-            device_proof: Vec::new(),
-            installation_proof: Vec::new(),
-        };
-        require(request.device.distinct(&request.installation))?;
-        let message = request.message(head);
-        request.device_proof = device.sign_hybrid(&message)?;
-        request.installation_proof = installation.sign_hybrid(&message)?;
-        Ok(request)
-    }
-    pub fn device_id(&self) -> Id {
-        self.device.id()
-    }
-    pub fn installation_id(&self) -> Id {
-        self.installation.id()
-    }
-    pub fn role(&self) -> Role {
-        self.role
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -278,6 +175,14 @@ impl Account {
     }
     pub fn head(&self) -> Id {
         self.head
+    }
+    /// Used only to select the membership to verify on an authenticated
+    /// transport. A matching key is never sufficient for account admission.
+    pub fn active_installation(&self, device: &Id) -> Option<&[u8]> {
+        self.devices
+            .get(device)
+            .filter(|d| !d.revoked)
+            .map(|d| d.installation.pq.as_slice())
     }
     pub fn active_role(&self, device: &Id) -> Option<Role> {
         self.devices
@@ -477,36 +382,6 @@ impl Account {
             connection,
             member: d,
             account: self,
-        })
-    }
-}
-
-fn session_message(account: Id, head: Id, device: Id, binding: Id) -> Vec<u8> {
-    [SESSION, &account, &head, &device, &binding].concat()
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionProof {
-    device: Id,
-    installation_proof: Vec<u8>,
-    device_proof: Vec<u8>,
-}
-impl SessionProof {
-    pub fn create(
-        account: Id,
-        head: Id,
-        device: &DeviceIdentity,
-        installation: &DeviceIdentity,
-        channel: &PqcConnection,
-    ) -> Result<Self> {
-        require(!channel.is_closed())?;
-        let id = PublicKey::of(device)?.id();
-        let message = session_message(account, head, id, channel.binding());
-        Ok(Self {
-            device: id,
-            installation_proof: installation.sign_hybrid(&message)?,
-            device_proof: device.sign_hybrid(&message)?,
         })
     }
 }

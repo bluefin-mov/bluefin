@@ -92,17 +92,9 @@ struct RootView: View {
         let accountContext = store.accountContext
         let chartMarket = scenePhase == .active ? AppleMusicCharts.market(for: musicChartCountry) : nil
         return Group {
-            #if os(iOS)
-            #if BLUEFIN_GPUI_FIRST
-            GPUIHost(primary: true)
-            #else
-            if GPUIWebSession.isBundled {
-                GPUIHost(primary: true)
-            } else {
-                LibraryTabs()
-            }
-            #endif
-            #elseif os(tvOS) && BLUEFIN_GPUI_TV
+            // The authenticated library and Connect actions stay in the native
+            // navigation hierarchy even when room assets have been staged.
+            #if os(tvOS) && BLUEFIN_GPUI_TV
             // Keep the system window for AVKit, pairing and system sheets.
             // There is only one catalog and focus state, owned by GPUI.
             GPUITelevisionRoot()

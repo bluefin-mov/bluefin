@@ -383,7 +383,7 @@ export async function warmPlayer(manifest) {
   return hit.bytes.byteLength ? hit : (await readPlayer(manifest)) ?? null
 }
 
-// Like GPUIWebHost on Apple, wait for the input bridge and drawing surface.
+// Wait for the input bridge and drawing surface.
 // A temporary canvas also exists on a failed graphics adapter request.
 async function windowReady() {
   const ready = () => document.querySelector('body > canvas') && document.querySelector('textarea')

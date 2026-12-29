@@ -58,7 +58,7 @@ targets:
         buildPhase: resources
       - path: Sources
         excludes: ["Integrations/Templates/**"]
-      - path: GPUIWeb
+      - path: NativeRooms
         type: folder
         buildPhase: resources
       - path: Resources
@@ -161,7 +161,7 @@ targets:
         embed: true
     sources:
       - TopShelf/TopShelfSnapshot.swift
-      - path: GPUIWeb/dist
+      - path: NativeRooms
         optional: true
         includes: ["furnishings.bin", "fixtures.bin", "radiance-*.webp", "heritage.bin", "lunar.bin", "moon-print.webp", "parlor-360.webp", "loft-360.webp", "cinema-360.webp", "auditorium-360.webp", "oled-360.webp", "coast.webp", "waterfront.webp", "textiles.webp", "still-life.webp", "seat-*.webp", "upright-*.webp"]
         buildPhase: resources
@@ -270,7 +270,7 @@ targets:
         excludes: ["Info.plist", "Resources/**", "*.entitlements"]
       - path: Mac/Resources
         buildPhase: resources
-      - path: GPUIWeb
+      - path: NativeRooms
         type: folder
         buildPhase: resources
       - path: Resources

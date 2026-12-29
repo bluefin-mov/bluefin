@@ -54,6 +54,13 @@ class ReleaseEvidence(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.check(receipt=partial)
 
+    def test_changed_statement_or_test_inventory(self):
+        with self.assertRaisesRegex(ValueError, "statement changed"):
+            release.inventory(self.receipt, "0" * 64)
+        with self.assertRaisesRegex(ValueError, "Rust test exclusion"):
+            release.summarize({"connect": "test unreviewed ... ignored, new fixture\n"
+                               "test result: ok. 2 passed; 0 failed; 1 ignored;\n"})
+
     def test_missing_evidence(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.check(receipt=self.receipt.with_name("absent.prov"))

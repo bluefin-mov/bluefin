@@ -189,7 +189,7 @@ private final class RoomRenderer: @unchecked Sendable {
         work.async { [self] in
             let available = autoreleasepool { () -> Bool in
                 guard let url = Bundle.main.url(forResource: "furnishings", withExtension: "bin",
-                    subdirectory: "GPUIWeb/dist") ?? Bundle.main.url(forResource: "furnishings", withExtension: "bin"),
+                    subdirectory: "NativeRooms") ?? Bundle.main.url(forResource: "furnishings", withExtension: "bin"),
                     let device = layer.device,
                     CVMetalTextureCacheCreate(nil, nil, device, nil, &cache) == kCVReturnSuccess else { return false }
                 renderer = bluefin_room_create_with_range(Unmanaged.passUnretained(layer).toOpaque(),
@@ -660,7 +660,7 @@ struct RoomSeat: UIViewRepresentable {
             let name = (bounds.width < bounds.height * 0.85 ? "upright-" : "seat-") + String(kind)
             if loaded != name {
                 loaded = name
-                let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "GPUIWeb/dist") ??
+                let url = Bundle.main.url(forResource: name, withExtension: "webp", subdirectory: "NativeRooms") ??
                     Bundle.main.url(forResource: name, withExtension: "webp")
                 photo.image = url.flatMap { UIImage(contentsOfFile: $0.path) }
             }

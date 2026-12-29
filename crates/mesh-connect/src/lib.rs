@@ -25,6 +25,8 @@ mod error;
 pub mod launch;
 #[cfg(any(feature = "native", feature = "browser"))]
 pub mod library_link;
+#[cfg(any(all(feature = "native-account", not(target_arch = "wasm32")), all(feature = "browser", target_arch = "wasm32")))]
+pub mod membership;
 #[cfg(all(
     feature = "mesh-protocols",
     any(not(target_arch = "wasm32"), feature = "browser")
