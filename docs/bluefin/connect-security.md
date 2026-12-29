@@ -74,6 +74,36 @@ checklist below remains open wherever the evidence is narrower.
 
 ## Consolidation and release acceptance
 
+- [x] Share the exact account enrollment and channel transcripts across
+  Rust native and WASM. Keep roots, change signing and recovery native.
+  Save a distinct browser member seed in the encrypted device journal before
+  returning the public request. Require a paired installation match and the
+  browser role in native review. Test restart, signed replay, conflicting
+  checkpoints and device revocation over loopback.
+- [x] Add a provisioned, read-only NAS mesh receiver that intersects independent
+  account checkpoints with exact session, viewer and folder grants. Enforce
+  the installation and device proofs on the channel, then recheck the local
+  snapshot on admission and response reads. See [receiver conditions](#provisioned-nas-receiver).
+- [x] Retire Apple's general-purpose GPUI WebKit host, including its script
+  bridge. Present the native library tabs. Hand confirmed external services
+  to the OS. Keep the client-boundary scanner unchanged and run it in Forge.
+- [x] Reconcile all [41 Rust exclusions](connect-test-exclusions.md)
+  and the proof suites against signed step logs. Ten cases passed separate
+  runs, 24 have documented exclusions and seven are qualification blockers.
+- [ ] Connect native consent UI and authenticated history exchange to the
+  browser request and receipt. Enforce the same history on ordinary NAS
+  sessions and all non-mesh entry points. Provision and rotate independent
+  checkpoints before requiring them on existing installations.
+- [ ] Remove the remaining personal Remote and portable recovery dependence
+  on provider proofs while retaining independent native verification.
+  Continue to deny guest desktop input. Qualify each client and host at the
+  OS boundary before permitting any shared desktop control.
+- [ ] Rotate existing Android keys after a verified read and durable write.
+  Qualify Windows and Linux device protection and installed Apple products.
+  Exercise ledger limits, compaction, policy rotation, active revocation,
+  multi-library clients and physical replacement against retained backups.
+
+
 - [x] Bind direct NAS sessions to the exact consumed login or approved
   signup, issuing authority and generation. Migration 0075 preserves matching
   records. It cannot promote an orphan, a viewer or an internal token. Check
@@ -88,8 +118,8 @@ checklist below remains open wherever the evidence is narrower.
   this restricted profile. Keep temporary and personal profiles separate.
 - [ ] Qualify end-to-end approval on a physical trusted device, automatic
   library return after an actual disconnection, and browser revocation at
-  every issuer. The remembered installation does not yet participate in
-  the signed native account history. Browser storage can be cleared and
+  every issuer. The browser can request signed membership. Native review
+  delivery and automatic use on all services are open. Browser storage can be cleared and
   same-origin scripts can use the key. Site data loss requires linking again.
 
 - [x] Enforce the same NAS admission and streaming checks through migration
@@ -210,6 +240,45 @@ checklist below remains open wherever the evidence is narrower.
 - [ ] Qualify source, binaries, dependencies, licenses and deployed negotiated
   algorithms. Require complete matching proof and performance receipts.
 
+## Provisioned NAS receiver
+
+This profile is for an isolated candidate with existing scoped sessions.
+Deploying it to an ordinary installation would deny clients that lack the
+first-record proof. Keep production unchanged until the migration is tested.
+
+1. A trusted native administrator verifies the person and paired installation,
+   approves the browser request and commits the change. Retain the resulting
+   checkpoint independently. Export only the public `Ledger::history` over
+   an authorized channel. The browser never receives the administrator key.
+2. The operator provisions an absolute private `BLUEFIN_CONNECT_RECEIVER_DIR`
+   outside database backup and restore. Its `members.json` is the serialized
+   `Policy` in [the NAS adapter](../../crates/ferrofin-api/src/handlers/bluefin_mesh_membership.rs).
+   Bind the server identity, authority ID, generation, at most 24 hours of
+   validity and one history per pinned account. List every approved device,
+   session ID, library user, viewer and folder. Protect this metadata.
+   Provision `current.sha256` as the 32 raw bytes of the independently
+   approved policy digest. Require private regular files, mode 0600 on Unix,
+   in a directory with no untrusted writers. Never compute trust from a
+   candidate backup, a browser request or the mesh peer.
+3. At startup the receiver replays every change and compares the exact head
+   and sequence. Each incoming connection must send a `SessionProof` made
+   with `Ledger::prove` or `Profile::browser_session` on that channel before
+   sending a request. There is no fallback on failure. A matching membership
+   alone grants nothing. Direct account access, storage, requests and passkey
+   restoration are outside this read-only profile.
+4. Changing or removing the external pin retires the snapshot. The local
+   monitor polls every 200 ms and denies after one second without confirmation.
+   Reload requires reactivation. The trusted pin must advance on revocation.
+   A whole-policy rotation interrupts other sessions on this receiver.
+   Per-member incremental updates and independent clock assurance remain open.
+
+The profile requires trusted startup configuration, local file permissions,
+a current clock at activation and a separately maintained pin. Omission of
+the configuration selects the existing migration path. Restoring or removing
+the independent trust state as well as the database is outside this guarantee.
+The profile does not cover legacy HTTP, separate TV transports, personal Remote
+or every deployed browser connection. It is not a universal migration.
+
 ## Migration and operational limits
 
 **Upgrade both ends together.** Direct peer media uses version 2 and linked
@@ -313,10 +382,16 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
   Keep the signed local evidence private. A GitHub status can point to its
   statement digest.
 - `gates/connect/verify.py` checks the Rust grant, trust, NAS lifetime and
-  receiver predicates with six, five, three and three Kani reachability
-  conditions respectively. The receiver proof assumes an authenticated peer
+  receiver predicates. The original four harnesses have six, five, three
+  and three Kani reachability conditions. The read-only library predicate
+  adds three for 20 total. The receiver proof assumes an authenticated peer
   and a trusted database lookup. SQL, middleware and process tests exercise
-  those assumptions separately. Twenty-three incorrect variants were rejected. The recovery model
+  those assumptions separately. At `3713a1ba2`, the signed Linux logs contain
+  23 rejected variants for Connect, 19 for Remote and 34 for Screen. Their
+  sum is 76. Playback was a separate run. Four additional read-only receiver
+  variants bring the current required breakdown to 27, 19 and 34 (80 total).
+  The release verifier checks each signed step separately. These counts
+  measure specific counterexamples, not percentages of coverage. The recovery model
   explored 5,696 distinct states with two replacement candidates, two of
   three trustees, a serialized head and delayed proofs. The first TLA+ model
   explored 7,056 distinct states across two independently revocable libraries. It checks
@@ -345,8 +420,8 @@ disabled. Keep endpoint details, account IDs and traces out of public reports.
   step repeats relay recovery with three threads and the original two-second
   deadline. This is local concurrency evidence only.
 - The Apple game-file adapter now accepts a UIKit view. The unchanged
-  client-boundary scanner still rejects the separate GPUI WebKit host.
-  Whole-client native qualification and deployment remain open.
+  client-boundary scanner now passes the native Apple host. Device testing
+  of playback, native navigation, external handoff and TV remains open.
 
 ## Receiver and custody inventory
 

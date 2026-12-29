@@ -18,6 +18,7 @@ TRUST = GRANT.with_name('trust.rs')
 INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'native/manifest.rs',
           GRANT.parent / 'native/updates.rs', GRANT.parent / 'native/review.rs',
           GRANT.parent / 'native/tls.rs', GRANT.parent / 'transport.rs', GRANT.parent / 'watch.rs',
+          GRANT.parent / 'membership.rs', GRANT.parent / 'device_link_journal.rs',
           GRANT.parent / 'account/authority.rs', GRANT.parent / 'account/authority/operation.rs',
           GRANT.parent / 'account/authority/ledger.rs', GRANT.parent / 'account/mesh_connection.rs',
           GRANT.parent / 'library_link.rs', GRANT.parent / 'library_link_runtime.rs',
@@ -26,7 +27,7 @@ INPUTS = (GRANT, TRUST, GRANT.parent / 'native/identity.rs', GRANT.parent / 'nat
           ROOT / 'apps/bluefin-gpui/site/vault.js', ROOT / 'apps/bluefin-gpui/site/boot.js',
           ROOT / 'apps/bluefin-gpui/src/browser.rs', ROOT / 'apps/bluefin-gpui/src/settings.rs',
           ROOT / 'apps/bluefin-universal/src/mesh_library_links.rs',
-          ROOT / 'apps/bluefin-universal/src/mesh.rs',
+          ROOT / 'apps/bluefin-universal/src/mesh.rs', ROOT / 'apps/bluefin-universal/src/web_device_links.rs',
           HERE / 'authority.in', HERE / 'Connect.tla', HERE / 'Connect.cfg', HERE / 'Membership.tla', HERE / 'Membership.cfg',
           HERE / 'verify.py', forge.HERE / 'verify.py', forge.HERE / 'tools.sha256')
 
@@ -54,7 +55,7 @@ def run(out, archive=None):
         shutil.copyfile(HERE / 'authority.in', k / 'lib.rs')
         cmd = [tools['kani-driver'], 'lib.rs', '--solver', 'cadical']
         kani = forge.prove(k, tools['forge'], cmd, [GRANT.name, TRUST.name, 'lib.rs'],
-                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5, receiver_scope=3)),
+                           dict(kind='kani', harnesses=dict(bounded_session=3, exact_service_and_lifetime=6, exact_trust=5, pinned_library=3, receiver_scope=3)),
                            binding, name='bluefin-connect')
         for before, after, reason in [
             ('start_ms <= now_ms', 'true', 'bounded session interval'),
@@ -62,6 +63,10 @@ def run(out, archive=None):
             ('generation == expected', 'true', 'current issuer and unambiguous session'),
             ('shared == folder.is_some()', 'true', 'current issuer and unambiguous session'),
             ('self.0 == folder', 'self.0.is_some() == folder.is_some()', 'exact library viewer'),
+            ('!requests && !storage', '!requests', 'pinned read-only library'),
+            ('self.folder == observed.folder', 'true', 'pinned read-only library'),
+            ('self.viewer == observed.viewer', 'true', 'pinned read-only library'),
+            ('self.library == observed.library', 'true', 'pinned read-only library'),
             ('g.scope == scope', 'true', 'exact action and resource'),
             ('now_ms < g.expires_ms', 'now_ms <= g.expires_ms', 'half-open lifetime'),
             ('|| peer.account == owner.account', '|| true', 'account boundary'),

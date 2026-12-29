@@ -59,6 +59,25 @@ impl SessionScope {
     }
 }
 
+/// Read-only receiver policy. The adapter selects the pin using the
+/// authenticated peer and exact session before calling this predicate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LibraryBinding {
+    pub library: u128,
+    pub viewer: u128,
+    pub folder: u128,
+}
+impl LibraryBinding {
+    pub fn accepts(self, observed: Self, requests: bool, storage: bool) -> bool {
+        !requests && !storage
+            && self.library != 0 && self.viewer != 0 && self.folder != 0
+            && self.library != self.viewer
+            && self.library == observed.library
+            && self.viewer == observed.viewer
+            && self.folder == observed.folder
+    }
+}
+
 /// Account and authenticated endpoint are distinct, both must match exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subject {

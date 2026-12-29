@@ -21,7 +21,7 @@ test-util = []
 [dependencies]
 flate2 = { workspace = true, default-features = true }
 bluefin-catalog = { workspace = true, features = ["http"] }
-bluefin-mesh-connect = { workspace = true, default-features = true, features = ["images", "native", "mesh-protocols", "lan-discovery", "rtc-server"] }
+bluefin-mesh-connect = { workspace = true, default-features = true, features = ["images", "native-account", "mesh-protocols", "lan-discovery", "rtc-server"] }
 base64-022 = { workspace = true, default-features = true }
 # Already locked for the workspace; ES256 MusicKit developer-token signing.
 aws-lc-rs = { workspace = true, default-features = false }

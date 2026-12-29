@@ -112,3 +112,21 @@ fn receiver_scope() {
         kani::cover!(shared && viewer.is_some() && !scope.matches_viewer(viewer));
     }
 }
+
+// The receiver supplies the authenticated session and verified checkpoint.
+// Quantify all UUID bits and the independent request and storage permissions.
+#[kani::proof]
+fn pinned_library() {
+    let binding = || LibraryBinding { library: kani::any(), viewer: kani::any(), folder: kani::any() };
+    let expected = binding();
+    let observed = binding();
+    let requests: bool = kani::any();
+    let storage: bool = kani::any();
+    let ok = expected.accepts(observed, requests, storage);
+    let valid = expected == observed && observed.library != 0 && observed.folder != 0 &&
+        observed.viewer != 0 && observed.viewer != observed.library && !(requests || storage);
+    assert!(ok == valid, "pinned read-only library");
+    kani::cover!(ok);
+    kani::cover!(!ok && expected == observed && storage);
+    kani::cover!(!ok && expected.viewer == observed.viewer && expected.folder != observed.folder);
+}

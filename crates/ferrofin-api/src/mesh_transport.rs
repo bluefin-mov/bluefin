@@ -233,6 +233,7 @@ async fn serve_connection(
         .ok_or_else(denied)?
         .public_key()
         .to_vec();
+    service.authenticate_channel(connection).await?;
     let origin = format!("iroh:{}", connection.remote_endpoint());
     for _ in 0..4096 {
         require_network(&state)?;
@@ -241,6 +242,7 @@ async fn serve_connection(
             .get("body")
             .and_then(|v| v.get("type"))
             .and_then(Value::as_str);
+        service.check_channel(kind)?;
         if kind == Some("lan_path_v1") {
             let request: bluefin_mesh_connect::protocol::Envelope<LanRequest> =
                 serde_json::from_value(request).map_err(|_| malformed())?;

@@ -723,6 +723,31 @@ try {
         return bytes.byteLength > 0 && record.revision
       } finally { db.close() }
     })
+    // Use the packaged Rust API. No signing input comes from browser storage
+    // except the browser's own two keys. No private fields cross this API.
+    const member = () => restricted.evaluate(async () => {
+      const boot = document.querySelector('script[src$="/boot.js"]').src
+      const {webDeviceLinks} = await import(new URL('bluefin_gpui.js', boot))
+      const input = JSON.stringify({operation:'requestMembership',head:Array(32).fill(37)})
+      for (let i=0; i<80; i++) {
+        try {
+          const {membershipRequest:r} = JSON.parse(await webDeviceLinks(input,true))
+          if (r.role !== 'browser' || Object.keys(r).sort().join(',') !==
+              'device,device_proof,installation,installation_proof,role' ||
+              !r.installation_proof.length || !r.device_proof.length ||
+              Object.keys(r.device).sort().join(',') !== 'ed,pq' ||
+              Object.keys(r.installation).sort().join(',') !== 'ed,pq' ||
+              r.device.ed.join() === r.installation.ed.join()) return null
+          return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',
+            new TextEncoder().encode(JSON.stringify([r.device,r.installation])))))
+        } catch (error) {
+          if (!String(error).includes('Another device operation is still finishing')) throw error
+          await new Promise(resolve=>setTimeout(resolve,50))
+        }
+      }
+    })
+    const enrolledKeys = await member()
+    assert.equal(enrolledKeys?.length,32)
     const journalRevision = await journal()
     assert(journalRevision > 0)
     await Promise.all([restricted.waitForEvent('load'), restricted.evaluate(() => dispatchEvent(new Event('bluefin-lock')))])
@@ -731,6 +756,8 @@ try {
     assert.equal(await restricted.evaluate(() => bluefinConnectStorage.namespace),space)
     assert.equal(await restricted.evaluate(() => bluefinPreferences.getItem('bluefin.gpui.test')),'browser-only')
     assert((await journal()) >= journalRevision)
+    await restricted.locator('body > canvas').first().waitFor()
+    assert.deepEqual(await member(),enrolledKeys)
     assert.equal((await owned()).encrypted, lockedState.encrypted)
     await restricted.reload()
     await restricted.evaluate(space => localStorage.setItem('bluefin.restricted.v1.'+space,'{}'),space)
