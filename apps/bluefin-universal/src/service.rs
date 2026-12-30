@@ -394,6 +394,8 @@ impl Backend {
         }
     }
 }
+mod progress;
+
 struct Active {
     output: OutputId,
     plan: Arc<Plan>,
@@ -402,7 +404,7 @@ struct Active {
     attempted_start: bool,
     position: f64,
     queue: Option<QueueRun>,
-    elapsed: u32,
+    progress: progress::Reports,
 }
 async fn close(session: &Session, active: Active) -> Result<()> {
     let stopped = active.backend.stop().await;
@@ -497,7 +499,7 @@ async fn run(
                         if let Err(e) = a.backend.control("pause", if paused { 1.0 } else { 0.0 }) {
                             state.lock().unwrap().message = e;
                         }
-                        a.elapsed = 50;
+                        a.progress.flush();
                     }
                 }
                 Command::Seek(position) => {
@@ -511,7 +513,7 @@ async fn run(
                         {
                             state.lock().unwrap().message = e;
                         }
-                        a.elapsed = 50;
+                        a.progress.flush();
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -806,7 +808,7 @@ async fn run(
                                         attempted_start: false,
                                         position: selection.position,
                                         queue,
-                                        elapsed: 0,
+                                        progress: progress::Reports::default(),
                                     });
                                 } else {
                                     let stopped = backend.stop().await;
@@ -856,7 +858,8 @@ async fn run(
         if let Some(a) = &mut active {
             let sample = a.backend.sample();
             a.position = sample.position + a.plan.offset;
-            a.elapsed += 1;
+            let progress = (playback::ticks(a.position), sample.paused);
+            a.progress.tick();
             {
                 let mut s = state.lock().unwrap();
                 s.position = a.position;
@@ -872,7 +875,7 @@ async fn run(
             if sample.loaded
                 && sample.position > 0.0
                 && !a.started
-                && (!a.attempted_start || a.elapsed >= 50)
+                && (!a.attempted_start || a.progress.retry_due())
             {
                 a.attempted_start = true;
                 match playback::report(&session, &a.plan, "started", a.position, sample.paused)
@@ -880,21 +883,22 @@ async fn run(
                 {
                     Ok(()) => {
                         a.started = true;
-                        a.elapsed = 0;
+                        a.progress.acknowledge(progress);
                         state.lock().unwrap().message = "Playback start acknowledged".into();
                     }
                     Err(e) => {
                         state.lock().unwrap().message = e;
-                        a.elapsed = 0;
+                        a.progress.failed();
                     }
                 }
-            } else if a.started && a.elapsed >= 50 {
-                if let Err(e) =
-                    playback::report(&session, &a.plan, "progress", a.position, sample.paused).await
-                {
-                    state.lock().unwrap().message = e;
+            } else if a.started && a.progress.due(progress) {
+                match playback::report(&session, &a.plan, "progress", a.position, sample.paused).await {
+                    Ok(()) => a.progress.acknowledge(progress),
+                    Err(e) => {
+                        a.progress.failed();
+                        state.lock().unwrap().message = e;
+                    }
                 }
-                a.elapsed = 0;
             }
             if sample.eof || sample.failed {
                 let mut a = active.take().unwrap();
