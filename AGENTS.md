@@ -31,3 +31,9 @@ See the [Connect workflow](gates/connect/README.md).
 ## Public boundary
 
 Keep personal identifiers, machine paths, private endpoints, library contents, credentials and pairing material out of public files, examples, commits and screenshots. Use disposable data. Run the [source privacy check](gates/public-source/README.md) with local markers kept outside the checkout. Inspect packaged files, including decoded WebAssembly and the source download, before publication. Deploy only when authorized and verify the published version.
+
+## Remote interaction and recovery
+
+Keep interaction local and execute work near its inputs. Send bounded changes over reusable authenticated sessions. Keep control traffic separate from bulk data. Use SSH for administration, provisioning and recovery. Measure idle traffic, reconnect behavior and temporary resource release for changes to these paths.
+
+Keep playback time local. Coalesce redundant position reports while preserving session heartbeats, seeks, pause and final state. Check both native and browser delivery.
