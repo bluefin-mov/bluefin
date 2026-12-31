@@ -2725,6 +2725,7 @@ dependencies = [
  "rand 0.10.5",
  "regex",
  "reqwest",
+ "rustix",
  "thiserror 2.0.21",
  "tokio",
  "unicode-normalization",
