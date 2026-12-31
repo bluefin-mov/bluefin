@@ -590,6 +590,11 @@ impl Pass {
         self.room_extent = Some(extent);
     }
 
+    #[cfg(target_family = "wasm")]
+    pub(super) fn pending(&self) -> bool {
+        self.submitted.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+
     pub fn busy(&self) -> bool {
         let pending = self.submitted.load(std::sync::atomic::Ordering::Relaxed);
         // Give the browser compositor a turn between lighting updates. When

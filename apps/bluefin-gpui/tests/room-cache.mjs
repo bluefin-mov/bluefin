@@ -1,5 +1,5 @@
 // Run against a packaged site and a synthetic local clip. No external server.
-// Usage: node tests/room-cache.mjs <site> <clip> [--baseline] [--timing-off | --timing-on [--motion]]
+// Usage: node tests/room-cache.mjs <site> <clip> [--baseline] [--hold-room | --timing-off | --timing-on [--motion]]
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {readFileSync,existsSync} from 'node:fs'
@@ -7,6 +7,7 @@ import {resolve,join,extname} from 'node:path'
 const {chromium} = createRequire(import.meta.url)('playwright')
 const root = resolve(process.argv[2]), file = resolve(process.argv[3])
 const baseline = process.argv.includes('--baseline')
+const holdRoom = process.argv.includes('--hold-room')
 const motion = process.argv.includes('--motion')
 const origin = 'https://bluefin.mov'
 const rules = readFileSync(join(root,'_headers'),'utf8').split('\n')
@@ -60,11 +61,75 @@ async function run() {
     assert.deepEqual(errors, [])
     return
   }
+  // Hold only the first real room completion. All movie decode work, media
+  // controls and subsequent submissions run through the packaged player.
+  if (holdRoom) {
+    await page.evaluate(() => {
+      const begin = GPUCommandEncoder.prototype.beginRenderPass
+      const done = GPUQueue.prototype.onSubmittedWorkDone
+      let armed = true, drawing = false, held = 0
+      GPUCommandEncoder.prototype.beginRenderPass = function(desc) {
+        if (desc.label === 'Room and screen') drawing = true
+        return begin.apply(this, arguments)
+      }
+      GPUQueue.prototype.onSubmittedWorkDone = function() {
+        const completion = done.apply(this, arguments)
+        if (!drawing || !armed || held >= 2) return completion
+        if (!document.querySelector('#bf-room[data-warming]')) {
+          drawing = false
+          return completion
+        }
+        held++
+        armed = false
+        drawing = false
+        return completion.then(() => new Promise(resolve => {
+          window.releaseRoom = () => {
+            delete window.releaseRoom
+            armed = true
+            drawing = false
+            resolve()
+          }
+        }))
+      }
+    })
+  }
+  async function verifyHandoff(first) {
+    if (!holdRoom) return
+    await page.waitForFunction(() => !!window.releaseRoom, null, {timeout:45000})
+    const state = await page.evaluate(async () => {
+      const room = document.querySelector('#bf-room')
+      const video = document.querySelector('video[src^="blob:"]')
+      const at = video.currentTime
+      await new Promise(resolve => setTimeout(resolve, 450))
+      const r = video.getBoundingClientRect()
+      const style = getComputedStyle(video)
+      return {
+        decoderVisible: video.isConnected && !video.paused &&
+          r.width >= innerWidth - 1 && r.height >= innerHeight - 1 &&
+          style.visibility === 'visible' && style.opacity === '1',
+        advanced: video.currentTime - at,
+        ready: room.hasAttribute('data-ready'),
+        waiting: room.hasAttribute('data-warming') && !room.hasAttribute('data-interior'),
+        canvasHidden: getComputedStyle(room.querySelector('canvas')).opacity === '0'
+      }
+    })
+    assert(state.decoderVisible && state.advanced > 0, JSON.stringify(state))
+    assert(state.waiting && state.canvasHidden, JSON.stringify(state))
+    assert.equal(state.ready, !first, 'Keep the active controls until GPU completion')
+    await page.evaluate(() => window.releaseRoom())
+  }
   await page.touchscreen.tap(74,360)
   await page.waitForFunction(()=>[...document.querySelectorAll('video')].some(v=>v.src.startsWith('blob:') && v.videoWidth && v.currentTime>.1))
+  await verifyHandoff(true)
   await page.waitForSelector('#bf-room[data-ready]',{timeout:60000})
   await page.locator('#bf-room [data-key=room-0]').evaluate(button=>button.click())
+  await verifyHandoff(false)
   await page.waitForSelector('#bf-room[data-ready][data-interior="0"]',{timeout:45000})
+  if (holdRoom) {
+    assert.equal(await page.locator('video[data-room-warming],#bf-room[data-warming]').count(), 0)
+    console.log('The decoder advanced during both held room submissions')
+    return
+  }
   console.log('Room driver',await page.locator('#bf-room').evaluate(e=>({room:e.dataset.interior,driver:e.querySelector('canvas').dataset.renderer})))
   await page.waitForSelector('#bf-room[data-ready][data-interior="0"] canvas[data-renderer="webgpu"]',{timeout:1500})
   await page.waitForTimeout(5500)

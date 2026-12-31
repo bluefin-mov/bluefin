@@ -49,6 +49,15 @@ body:has(video[data-native-player=video]) #bf-room [data-key=back-to-room] {
 #bf-room:not([data-ready]) .deck {display:none!important}
 #bf-room[data-loading] {visibility:hidden;pointer-events:none}
 #bf-room[data-ready] canvas {opacity:1}
+#bf-room[data-warming] canvas {opacity:0;transition:none}
+/* Preserve the same decoder and the active transport during a cold switch. */
+video[data-room-warming]:not(:fullscreen):not([data-native-player]) {
+ position:var(--bf-room-anchor,fixed)!important;inset:0!important;display:block!important;
+ width:100%!important;height:100%!important;max-width:none!important;max-height:none!important;
+ opacity:1!important;visibility:visible!important;transform:none!important;filter:none!important;
+ object-fit:contain!important;background:black!important;clip-path:none!important;border-radius:0!important;
+ pointer-events:none!important;z-index:11!important
+}
 #bf-room canvas:active {cursor:grabbing}
 #bf-room:not([data-tv]) [data-tv],#bf-room[data-tv] [data-radio],#bf-room:not([data-tv]) :is([data-key=cc],[data-key=expand]),#bf-room:not([data-ready]) .deck,#bf-room[data-theater] [data-key=spin],#bf-room[data-party] .bar {display:none}
 #bf-room p {position:absolute;left:50%;top:24%;transform:translate(-50%,-50%);padding:10px 15px;max-width:83%;width:max-content;pointer-events:none;border-radius:18px;background:#071828dc;text-align:center}

@@ -1086,7 +1086,10 @@ impl Renderer {
         p.gl.clear_color(0., 0., 0., if ar { 0. } else { 1. });
         p.gl.clear(Gl::COLOR_BUFFER_BIT | Gl::DEPTH_BUFFER_BIT);
     }
-    pub fn flat(&mut self, s: &Scene) {
+    pub fn pending(&self) -> bool {
+        matches!(&self.driver, Driver::Gpu(gpu) if gpu.pending())
+    }
+    pub fn flat(&mut self, s: &Scene) -> bool {
         let c = &s.canvas;
         let (mut w, mut h) = (
             c.client_width().max(1) as f32,
@@ -1201,7 +1204,7 @@ impl Renderer {
                     self.last >= 0. && !s.root.has_attribute("data-display-only"),
                     self.budget.moving,
                     &self.visitors,
-                );
+                )
             }
             Driver::Gl(p) => {
                 p.gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
@@ -1213,6 +1216,7 @@ impl Renderer {
                 {
                     p.pending.push_back(sync);
                 }
+                true
             }
         }
     }

@@ -109,6 +109,15 @@ impl Interior {
         })
     }
 }
+// GPU submission can precede completion by seconds on a cold shader cache.
+// Keep the original video visible during that interval, including room changes.
+#[derive(Clone, Copy, PartialEq)]
+enum RoomFrame {
+    Needed,
+    Submitted,
+    Visible,
+}
+
 struct Scene {
     root: HtmlElement,
     canvas: HtmlCanvasElement,
@@ -129,6 +138,7 @@ struct Scene {
     record: bool,
     art: Option<Arc<RenderImage>>,
     finish: Cell<Option<usize>>,
+    first_frame: Cell<RoomFrame>,
     reduced: bool,
     renderer: RefCell<Option<render::Renderer>>,
     xr: RefCell<Option<xr::Session>>,
@@ -840,7 +850,12 @@ impl Scene {
             ..Default::default()
         });
         self.faded.set(self.lamp.get()[3]);
-        let _ = self.root.set_attribute("data-interior", &id.to_string());
+        self.first_frame.set(RoomFrame::Needed);
+        let _ = self.root.remove_attribute("data-interior");
+        if self.screen && self.song.is_none() && self.presentation.borrow().is_none() {
+            flag(&self.video, "data-room-warming", true);
+            flag(&self.root, "data-warming", true);
+        }
         self.status("");
         self.wake();
     }
@@ -990,8 +1005,17 @@ impl Scene {
             if !renderer.has_interior(self.finish.get()) {
                 return;
             }
+            // Do not fill the queue behind a pipeline still being compiled.
+            // No synchronous wait on the browser thread. The next paint uses
+            // the current decoder time, even when a seek occurred meanwhile.
+            let handoff = self.first_frame.get();
+            if handoff == RoomFrame::Submitted && xr.is_none() && renderer.pending() {
+                self.schedule();
+                return;
+            }
             let changed = self.dirty.replace(false);
-            if xr.is_some()
+            if handoff != RoomFrame::Visible
+                || xr.is_some()
                 || changed
                 || river
                 || (moving && renderer.needs_frame(self))
@@ -1012,7 +1036,21 @@ impl Scene {
                 if let Some(session) = xr.as_ref() {
                     renderer.stereo(&frame, session);
                 } else {
-                    renderer.flat(self);
+                    if !renderer.flat(self) {
+                        self.wake();
+                        return;
+                    }
+                    if handoff == RoomFrame::Needed && renderer.pending() {
+                        self.first_frame.set(RoomFrame::Submitted);
+                        self.schedule();
+                        return;
+                    }
+                    if handoff != RoomFrame::Visible {
+                        self.first_frame.set(RoomFrame::Visible);
+                        flag(&self.video, "data-room-warming", false);
+                        flag(&self.root, "data-warming", false);
+                        let _ = self.root.set_attribute("data-interior", &self.room_id().to_string());
+                    }
                     if !self.root.has_attribute("data-ready") {
                         self.status("");
                         self.entered.set(motion::now());
@@ -1892,6 +1930,7 @@ impl Gallery {
             record,
             art: if record { ui.music.record_art() } else { None },
             finish: Cell::new(None),
+            first_frame: Cell::new(RoomFrame::Needed),
             reduced: motion::reduced(cx),
             renderer: Default::default(),
             xr: Default::default(),
@@ -2176,6 +2215,7 @@ impl Drop for Gallery {
         if s.pull.get().is_some() {
             let _ = s.video.style().remove_property("translate");
         }
+        flag(&s.video, "data-room-warming", false);
         flag(&s.video, "data-room-plane", false);
         flag(&s.video, "data-edge-light", false);
         flag(&s.video, "data-edge-filter", false);
