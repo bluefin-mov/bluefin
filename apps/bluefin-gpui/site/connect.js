@@ -243,6 +243,21 @@ export function manageConnect() { manageOnOpen = true }
 function browserLinks(count) {
   return count+(count === 1 ? ' link' : ' links')+' on this browser'
 }
+function rememberedBrowser() {
+  const profile = globalThis.bluefinConnectStorage
+  return profile?.restricted === true && !profile.temporary && !profile.passkeyProfile
+}
+function approvalStatus(next) {
+  if (!rememberedBrowser() || !next.browserLabel || !next.devices?.some(d=>d.browserRequest)) return ''
+  const peer = next.browserApproval && next.devices.find(d=>d.browserRequest === next.browserApproval)
+  if (peer && !next.error) return next.busy ?
+    'Waiting for approval on '+peer.label+'. Check that the browser fingerprint matches '+next.browserLabel+'. Keep both screens open.' :
+    'Browser approved by '+peer.label+'. Libraries still require separate sharing. Remote and administrator access stay off.'
+  return 'On your trusted computer, choose Review browser for '+next.browserLabel+'. Then request approval below. Share each library separately.'
+}
+function changingLinks(next) {
+  return !!(next?.pending || next?.issuing || next?.busy || next?.preparing || next?.lookup || next?.received)
+}
 function sharingNote(next) {
   if (!next.selectedLibrary) return ''
   return next.devices?.some(d => d.access?.some(a => a.grant)) ?
@@ -255,17 +270,17 @@ function updateNetworkPanel(next) {
   const list = settingsPanel.querySelector('.network-list')
   const peers = next.devices || []
   const links = settingsPanel.querySelector('.network-links')
-  const linking = !!(next.pending || next.issuing)
+  const linking = changingLinks(next)
   settingsPanel.querySelector('.add-device').textContent = next.issuing ? 'Return to invitation' :
     next.pending ? 'Check connection' : 'Link a device'
   links.hidden = !peers.length && !next.selectedLibrary && !next.error && !next.retrying
   links.querySelector('summary').textContent = peers.length ? browserLinks(peers.length) : 'Sharing on this browser'
-  links.querySelector('p').textContent = next.error || next.message?.startsWith('Confirm request ') ? next.message : next.retrying ? 'Reconnecting to your library…' :
+  links.querySelector('p').textContent = next.error || next.message?.startsWith('Confirm request ') ? next.message : approvalStatus(next) || (next.retrying ? 'Reconnecting to your library…' :
     [next.recent ? next.recent+' contacted recently' : peers.length ? 'No recent contact' : '',
-      next.reachable ? next.reachable+' reachable through other devices' : ''].filter(Boolean).join(' · ')
+      next.reachable ? next.reachable+' reachable through other devices' : ''].filter(Boolean).join(' · '))
   links.querySelector('small').textContent = linking ?
     'Finish linking before changing access. Existing links are shown below.' : sharingNote(next)
-  if (linking !== !!(state?.pending || state?.issuing) ||
+  if (linking !== changingLinks(state) ||
       JSON.stringify([peers,next.share]) !== JSON.stringify([state?.devices,state?.share]) || !list.childNodes.length) {
     if (peers.length === 1 && !list.querySelector('article')) links.open = true
     list.replaceChildren(...peers.map(device => deviceRow(device,next.share,linking)))
@@ -761,6 +776,16 @@ function deviceRow(device, share, statusOnly = false) {
   }
   const reset = () => {
     actions.replaceChildren()
+    if (rememberedBrowser() && device.browserRequest) {
+      const request = button('Request browser approval', () => {
+        if (request.disabled || !request.isConnected || !dialog.open || document.hidden ||
+            !rememberedBrowser() || changingLinks(state) ||
+            !state?.devices?.some(d=>d.browserRequest === device.browserRequest)) return
+        request.disabled = true
+        send('joinBrowser',device.browserRequest)
+      })
+      actions.append(request)
+    }
     for (const access of device.access || []) {
       if (access.grant && receiveOnly()) continue
       if (!access.grant && device.access.length === 1 && device.canStop) continue
@@ -892,7 +917,8 @@ function renderConnect(next) {
   const temporary = globalThis.bluefinConnectStorage?.temporary
   const restricted = globalThis.bluefinConnectStorage?.restricted
   visible('passkey',(restricted || temporary || !!recovery) && !pending && !next.received)
-  text('passkey',restricted ? 'Approve this browser on your trusted device. Share each library separately. Anyone using this browser profile can reopen approved libraries.' : temporary ? 'For this tab only. Locking or reloading clears these links. Ask the owner to share a library separately.' : recovery || '')
+  text('passkey',restricted ? (approvalStatus(next) || 'Link a trusted computer to request browser approval. Share each library separately.') +
+    ' Anyone using this browser profile can reopen approved libraries.' : temporary ? 'For this tab only. Locking or reloading clears these links. Ask the owner to share a library separately.' : recovery || '')
   visible('storage',idle && !next.received)
   visible('find',!restricted && !temporary && idle && !next.received && (missing || next.passkey === 'unreachable'))
   visible('success',success)
@@ -900,12 +926,12 @@ function renderConnect(next) {
   visible('start', idle && !next.received && !success)
   visible('recovery',idle && !next.received && typeof globalThis.bluefinSaveProfile === 'function')
   visible('devices', inspectingLinks || (idle && !next.received && !!next.devices?.length))
-  if (!!state?.issuing !== !!next.issuing ||
+  if (changingLinks(state) !== changingLinks(next) ||
       JSON.stringify([state?.devices,state?.share]) !== JSON.stringify([next.devices,next.share])) {
     const title = document.createElement('h3')
     title.textContent = 'Linked devices'
     const devices = latest ? [latest, ...next.devices.filter(d => d !== latest)] : next.devices || []
-    const rows = devices.map(device => deviceRow(device,next.share,!!next.issuing))
+    const rows = devices.map(device => deviceRow(device,next.share,changingLinks(next)))
     if (latest) rows[0].querySelector('strong').append(' · Just linked')
     get('devices').replaceChildren(title,...rows)
     if (next.share && !next.share.loading && state?.share?.loading) {
@@ -934,6 +960,7 @@ function renderConnect(next) {
   visible('long-wrap', !!get('long').value)
   text('progress', next.expired ? 'This request expired.' :
     next.preparing ? 'Creating your code…' : next.lookup ? 'Finding the other screen…' :
+    next.browserApproval && busy ? '' :
     pending && next.phase ? next.phase :
     pending && !hasQR ? 'Saving the link. Keep both screens open, or reopen Connect to resume.' :
     next.verifying ? (next.enrolling ? 'Resuming the saved device request…' : 'Verifying saved library access…') :

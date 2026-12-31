@@ -30,6 +30,9 @@ pub struct Pairing {
     pub preparing: bool,
     #[cfg(target_family = "wasm")]
     pub device_only: Option<bool>,
+    // Feedback for this screen only. A receipt is never a cached permission.
+    #[cfg(target_family = "wasm")]
+    pub browser_approval: Option<String>,
     pub duration: Option<u64>,
     refresh_scheduled: bool,
     refresh: bool,
@@ -155,6 +158,13 @@ impl Pairing {
         }
         #[cfg(target_family = "wasm")]
         if self.job.is_none() {
+            match &action {
+                Action::JoinBrowser { request, .. } => {
+                    self.browser_approval = Some(request.clone());
+                }
+                Action::Status => {}
+                _ => self.browser_approval = None,
+            }
             self.view.busy = !matches!(action, Action::Status);
             self.preparing = matches!(action, Action::Show(_) | Action::ShowDeviceOnly(_));
             let operation = connect::Devices::on_screen(
@@ -185,6 +195,7 @@ impl Pairing {
         #[cfg(target_family = "wasm")]
         {
             self.device_only = None;
+            self.browser_approval = None;
             // A user-approved action queued behind a status read belongs to
             // the profile, not to this screen. A QR still being created must
             // never become a live invitation after its owner navigated away.
@@ -229,8 +240,16 @@ impl Pairing {
                 self.refresh = true;
             } else {
                 match result {
-                    Ok(view) => self.view = view,
-                    Err(err) => self.error = err,
+                    Ok(view) => {
+                        self.browser_approval = self.browser_approval.take().filter(|key| {
+                            view.devices.iter().any(|d| d.browser_request.as_ref() == Some(key))
+                        });
+                        self.view = view;
+                    }
+                    Err(err) => {
+                        self.browser_approval = None;
+                        self.error = err;
+                    }
                 }
             }
             if let Some(next) = self.after_status.take() {

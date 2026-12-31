@@ -584,12 +584,14 @@ mod tests {
             .unwrap();
         let installation = DeviceIdentity::generate().unwrap();
         let mut previous = [0; 32];
+        let mut revoked = None;
         #[derive(Clone, Copy, PartialEq)]
         enum Step {
             Cancel,
             Approve,
             ChangedCheckpoint,
             Retry,
+            AfterRevocation,
         }
         use Step::*;
         for (revision, step) in [
@@ -597,7 +599,30 @@ mod tests {
             (1, Approve),
             (2, ChangedCheckpoint),
             (2, Retry),
+            (3, AfterRevocation),
         ] {
+            if step == AfterRevocation {
+                // Keep the paired route, browser journal and installation,
+                // but withdraw the member at the independently pinned owner.
+                // A retry with a fresh channel and decision cannot revive it.
+                let (mut ledger, anchor) = reopen(&work.0, &admin).unwrap();
+                let request = profile
+                    .request_library_membership(
+                        server.identity(),
+                        tip.account,
+                        anchor.tip.head,
+                        &installation,
+                    )
+                    .unwrap();
+                let member = request.device_id();
+                let approved = ledger.history(2).unwrap().verify_extension(tip, anchor.tip).unwrap();
+                assert!(approved.active_role(&member) == Some(Role::Browser));
+                revoked = Some((member, anchor.tip));
+                let revoke = ledger.approve(Action::Revoke(member)).unwrap();
+                ledger.commit(&revoke).unwrap();
+                publish(&work.0, anchor.server, &ledger).unwrap();
+                assert!(ledger.account().active_role(&member).is_none());
+            }
             let receipt = matches!(step, Approve | Retry);
             devices.update(DeviceAction::ReviewBrowser(paired)).unwrap();
             wait_for(&mut devices, |v| {
@@ -692,7 +717,7 @@ mod tests {
             );
             assert_eq!(
                 load(&work.0).unwrap().tip.sequence,
-                if step == Cancel { 1 } else { 2 }
+                revision + u64::from(step == Approve)
             );
         }
         client.close().await;
@@ -705,10 +730,12 @@ mod tests {
         .await
         .unwrap();
         let (ledger, settled) = reopen(&work.0, &admin).unwrap();
-        ledger
-            .history(2)
+        let (member, approved) = revoked.unwrap();
+        let current = ledger
+            .history(3)
             .unwrap()
-            .verify_extension(tip, settled.tip)
+            .verify_extension(approved, settled.tip)
             .unwrap();
+        assert!(current.active_role(&member).is_none());
     }
 }

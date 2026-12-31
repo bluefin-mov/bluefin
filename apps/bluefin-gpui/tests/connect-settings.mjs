@@ -93,7 +93,9 @@ try {
         access:{default:true,automatic:true,ceiling:10000000000,devices,shares:[]}
       })
     },'1'.repeat(64))
-    ui.installConnect(action=>{
+    window.approvals = []
+    ui.installConnect((action,value)=>{
+      if (action==='joinBrowser') approvals.push(value)
       if (action==='close') ui.closeConnect()
       if (action==='storage') files.storageSettings()
     },()=> '')
@@ -249,6 +251,68 @@ try {
   await page.locator('#request-site').waitFor()
   await capture('request')
   await page.getByRole('button',{name:'Cancel'}).click()
+  // Pairing alone must not request membership. Exercise the same controls
+  // from both the Connect dialog and its Settings sheet, without a provider.
+  await page.evaluate(async () => {
+    Object.defineProperty(navigator,'credentials',{value:undefined})
+    Object.defineProperty(globalThis,'PublicKeyCredential',{value:undefined})
+    const {browserProfile} = await import('/vault.js')
+    window.remembered = (await browserProfile(()=>{})).connect
+    window.peers = [
+      {label:'Bluefin 12345678',incoming:[],outgoing:[],browserRequest:'a'.repeat(64)},
+      {label:'Bluefin 12345678',incoming:[],outgoing:[],browserRequest:'b'.repeat(64)},
+      {label:'Bluefin 00000001',incoming:[],outgoing:[]}
+    ]
+    window.review = (extra={})=>show(false,{peers:3,devices:peers,passkey:'',libraries:[],
+      selectedLibrary:null,libraryPath:null,browserLabel:'Bluefin 87654321 · aabbccddeeff',...extra})
+    window.bluefinConnectStorage = {passkeyProfile:true}
+    review()
+  })
+  const requestApproval = panel=>panel.getByRole('button',{name:'Request browser approval',exact:true})
+  const connect = page.locator('#connect-dialog')
+  assert.equal(await requestApproval(connect).count(),0)
+  await page.evaluate(()=>{ui.closeConnect(); window.bluefinConnectStorage = {temporary:true}; review()})
+  assert.equal(await requestApproval(connect).count(),0)
+  await page.evaluate(()=>{ui.closeConnect(); window.bluefinConnectStorage = remembered; review()})
+  assert.equal(await requestApproval(connect).count(),2)
+  assert.match(await connect.innerText(),/Review browser.*Bluefin 87654321 · aabbccddeeff/)
+  assert(!(await connect.innerText()).includes('b'.repeat(64)))
+  assert.deepEqual(await page.evaluate(()=>approvals),[])
+  await requestApproval(connect).first().evaluate(button=>{window.previousApproval = button})
+  await page.evaluate(()=>{review({pending:true}); review(); previousApproval.click()})
+  assert.deepEqual(await page.evaluate(()=>approvals),[])
+  await requestApproval(connect).nth(1).tap()
+  assert(await requestApproval(connect).nth(1).isDisabled())
+  assert.deepEqual(await page.evaluate(()=>approvals),['b'.repeat(64)])
+  await page.evaluate(()=>review({busy:true,browserApproval:peers[1].browserRequest}))
+  assert.match(await connect.innerText(),/Waiting for approval/)
+  assert.equal(await requestApproval(connect).count(),0)
+  await page.evaluate(()=>review({error:true,message:'Browser approval unconfirmed.'}))
+  assert(!(await connect.innerText()).includes('Browser approved'))
+  await page.locator('#pair-storage').tap()
+  await box.waitFor()
+  if (!await links.evaluate(d=>d.open)) await links.locator('summary').click()
+  assert.equal(await requestApproval(links).count(),2)
+  for (const state of [{pending:true},{issuing:true},{busy:true},{received:true}]) {
+    await page.evaluate(state=>review(state),state)
+    assert.equal(await requestApproval(links).count(),0)
+  }
+  await page.evaluate(()=>review())
+  await requestApproval(links).first().tap()
+  assert.deepEqual(await page.evaluate(()=>approvals),['b'.repeat(64),'a'.repeat(64)])
+  await page.evaluate(()=>review({busy:true,browserApproval:peers[0].browserRequest}))
+  assert.match(await links.innerText(),/Waiting for approval/)
+  await page.evaluate(()=>review({browserApproval:peers[0].browserRequest}))
+  assert.match(await links.innerText(),/Browser approved.*[Ll]ibrar.*Remote/)
+  await tab('Done')
+  await box.waitFor({state:'detached'})
+  assert.match(await connect.innerText(),/Browser approved/)
+  assert.equal(await page.locator('#pair-find, #pair-recovery').filter({visible:true}).count(),0)
+  await page.evaluate(()=>review({devices:peers.slice(1),peers:2,browserApproval:peers[0].browserRequest}))
+  assert(!(await connect.innerText()).includes('Browser approved'))
+  assert.equal(await requestApproval(connect).count(),1)
+  await page.locator('#pair-close').click()
+  console.log('Explicit remembered browser approval, exact peer selection, pending, failure and receipt states passed.')
   assert.deepEqual(errors,[])
   console.log('Connect status, access, permission recovery, offline and read-only states, mobile keyboard, storage and both entry points passed')
 } finally { await browser.close() }

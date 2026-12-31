@@ -200,6 +200,7 @@ struct Owner {
     remote_directory: Option<std::sync::Arc<remote::Directory>>,
     remote_epoch: tokio::sync::watch::Sender<()>,
     profile: Profile,
+    browser_label: Option<String>,
     revision: u64,
     remember: bool,
     host: Option<DeviceLinkHost>,
@@ -233,11 +234,23 @@ impl Owner {
                 (Profile::new(*device.export_seed()), true)
             }
         };
-        DeviceIdentity::from_seed(profile.seed).map_err(failure)?;
+        let identity = DeviceIdentity::from_seed(profile.seed).map_err(failure)?;
+        let browser_label = if remember && remembered_browser() {
+            use crate::device_link_journal::hex;
+            let endpoint = identity.listener_endpoint_id().map_err(failure)?;
+            Some(format!(
+                "Bluefin {} · {}",
+                hex(&endpoint[..4]),
+                hex(&identity.certificate_sha256()[..6]),
+            ))
+        } else {
+            None
+        };
         let mut owner = Self {
             remote_directory: None,
             remote_epoch: tokio::sync::watch::channel(()).0,
             profile,
+            browser_label,
             revision: record.revision,
             remember,
             host: None,
@@ -357,8 +370,29 @@ impl Owner {
         }
         Ok(())
     }
+    fn browser_ready(&self) -> bool {
+        self.remember
+            && self.browser_label.is_some()
+            && remembered_browser()
+            && !self.profile.mesh_paused
+            && !self.protocols_suspended
+            && self.profile.issue.is_none()
+            && self.host.is_none()
+            && self.profile.pending.is_none()
+            && self.profile.manual_lookup.is_none()
+    }
     fn view(&self) -> Result<Value> {
         let mut value = self.profile.public();
+        if self.browser_ready() {
+            value["browserLabel"] = json!(self.browser_label);
+            for (row, peer) in value["peers"].as_array_mut().into_iter().flatten().zip(&self.profile.peers) {
+                if self.profile.peer_routes.iter().any(|route| {
+                    route.peer == *peer && !route.relay_urls.is_empty()
+                }) {
+                    row["browserRequest"] = crate::connect::browser_request_key(peer).into();
+                }
+            }
+        }
         if let Some(pending) = &self.profile.pending {
             if pending.phase != Phase::Preparing {
                 value["pending"]["expiresAtUnixMs"] = pending
@@ -729,34 +763,54 @@ impl Owner {
     }
     async fn execute(&mut self, command: Command, screen: Option<&ConnectScreen>) -> Result<Value> {
         match command {
-            Command::JoinBrowser { id } => {
+            Command::JoinBrowser { id, request } => {
                 use mesh_connect::{browser::PqcEndpoint, membership::consent::{BrowserJoin, SERVICE}};
-                if !self.remember || !restricted_browser() || self.profile.mesh_paused
-                    || self.protocols_suspended {
-                    return Err("Open a remembered browser and resume Connect first.".into());
+                if !self.browser_ready() {
+                    return Err("Open a remembered browser, resume Connect and finish pairing first.".into());
                 }
                 let route = self.profile.peer_routes.iter()
                     .find(|route| crate::device_link_journal::hex(&route.peer.endpoint_id) == id
                         && self.profile.peers.contains(&route.peer))
                     .ok_or("Pair this browser with the approving device first.")?;
+                // The standalone web client sends the full endpoint directly.
+                // GPUI also pins the exact row presented before its queued tap.
+                if request.as_ref().map_or(screen.is_some(), |selected| {
+                    *selected != crate::connect::browser_request_key(&route.peer)
+                }) {
+                    return Err("The linked device changed. Choose it again in Connect.".into());
+                }
+                let check_screen = || {
+                    ensure_current()?;
+                    if !remembered_browser() || screen.is_some_and(|s| s.closed.get()) {
+                        return Err("Reopen Connect in the same remembered browser.".to_owned());
+                    }
+                    Ok(())
+                };
+                check_screen()?;
                 let address = route.address(SERVICE).map_err(failure)?;
+                let policy = RelayPolicy::allowlist(relays().await?).map_err(failure)?;
+                policy.permits(&address).map_err(|_| "The linked computer needs an approved relay route.")?;
                 let installation = crate::mesh::membership_installation().await?;
                 let identity = DeviceIdentity::from_seed(self.profile.seed).map_err(failure)?;
-                let policy = RelayPolicy::allowlist(relays().await?).map_err(failure)?;
-                ensure_current()?;
+                check_screen()?;
                 let endpoint = PqcEndpoint::device_client_with_policy(&identity, policy)
                     .await.map_err(failure)?;
+                let unconfirmed = |_| "Browser approval unconfirmed. Choose Review browser on the same computer and request approval again.".to_owned();
                 let exchange = async {
-                    let mut channel = endpoint.connect_server(&address).await.map_err(failure)?;
-                    ensure_current()?;
+                    check_screen()?;
+                    let mut channel = endpoint.connect_server(&address).await.map_err(unconfirmed)?;
+                    check_screen()?;
                     let mut next = self.profile.clone();
                     let join = BrowserJoin::prepare(&mut next, &installation, &mut channel)
-                        .await.map_err(failure)?;
-                    ensure_current()?;
+                        .await.map_err(unconfirmed)?;
+                    check_screen()?;
                     self.commit(next.clone()).await?;
-                    join.finish(&mut next, &mut channel).await.map_err(failure)?;
+                    check_screen()?;
+                    // Once sent, a native decision can be durable. Finish saving
+                    // its bound receipt even if the user has left this screen.
+                    join.finish(&mut next, &mut channel).await.map_err(unconfirmed)?;
                     ensure_current()?;
-                    if !restricted_browser() {
+                    if !remembered_browser() {
                         return Err("This browser profile changed. Reopen the remembered browser.".into());
                     }
                     self.commit(next).await
@@ -767,7 +821,7 @@ impl Owner {
                 crate::mesh::library_links::wake();
             }
             Command::RequestMembership { server, account, head } => {
-                if !self.remember || !restricted_browser() {
+                if !self.remember || !remembered_browser() {
                     return Err("Choose Remember this browser before requesting approval.".into());
                 }
                 let installation = crate::mesh::membership_installation().await?;
@@ -967,6 +1021,8 @@ enum Command {
     Status,
     JoinBrowser {
         id: String,
+        #[serde(default)]
+        request: Option<String>,
     },
     RequestMembership {
         server: String,
@@ -1114,6 +1170,20 @@ pub(crate) fn restricted_browser() -> bool {
             .is_ok_and(|flag| flag.as_bool() == Some(true)),
         Err(_) => true,
     }
+}
+
+// A missing or malformed profile is restricted for permission checks, but
+// cannot opt the user into persistent browser membership.
+fn remembered_browser() -> bool {
+    let Ok(profile) = js_sys::Reflect::get(&js_sys::global(), &"bluefinConnectStorage".into()) else {
+        return false;
+    };
+    let flag = |name: &str| js_sys::Reflect::get(&profile, &name.into()).ok();
+    flag("restricted").is_some_and(|v| v.as_bool() == Some(true))
+        && flag("deviceKey").is_some_and(|v| v.is_object())
+        && flag("libraryKey").is_some_and(|v| v.is_object())
+        && flag("temporary").is_some_and(|v| v.is_undefined() || v.as_bool() == Some(false))
+        && flag("passkeyProfile").is_some_and(|v| v.is_undefined() || v.as_bool() == Some(false))
 }
 
 pub async fn dispatch(input: &str, remember: bool) -> Result<Value> {

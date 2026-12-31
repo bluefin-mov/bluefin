@@ -123,6 +123,21 @@ impl Bluefin {
         }
         let ready = !pairing.view.issuing && !pairing.view.pending;
         match kind {
+            "joinBrowser" if ready && pairing.code.is_empty() && host::persistent_connect()
+                && !host::accepts_account_invitation() =>
+            {
+                let Some(request) = data.as_string() else {
+                    return;
+                };
+                let Some(device) = pairing.view.devices.iter()
+                    .find(|d| d.browser_request.as_ref() == Some(&request))
+                else {
+                    self.settings.note = "The linked device changed. Choose it again in Connect.".into();
+                    return;
+                };
+                self.settings.note.clear();
+                pairing.action(connect::Action::JoinBrowser { id: device.id.clone(), request });
+            }
             "forget" | "unshare" if ready => {
                 let Some(label) = data.as_string() else {
                     return;
@@ -419,6 +434,7 @@ impl Bluefin {
             "checks":connect::completed_checks(),
             "error": !p.error.is_empty() || !self.settings.note.is_empty(),
             "message":message, "peers":v.peers.len(),
+            "browserLabel":v.browser_label, "browserApproval":p.browser_approval,
             "devices":v.devices, "phase":v.phase, "deviceOnly":p.device_only.unwrap_or(v.automatic.is_none()),
             "libraryPath":self.library.session.as_ref().and_then(|s|mesh::library_path(&s.token)),
             "recent":v.recent, "known":v.known, "reachable":v.reachable, "passkey":mesh::library_return::status(),

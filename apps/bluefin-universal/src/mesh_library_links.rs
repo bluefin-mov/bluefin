@@ -2176,6 +2176,7 @@ pub(crate) async fn panel(state: &Value) -> Result<(Value, Vec<crate::connect::D
         let matches = |p: Peer| hex(&p.endpoint_id) == id;
         let mut device = crate::connect::Device {
             id: id.into(),
+            browser_request: peer["browserRequest"].as_str().map(String::from),
             label: label.into(),
             files: state["resources"]["shared"]
                 .as_array()

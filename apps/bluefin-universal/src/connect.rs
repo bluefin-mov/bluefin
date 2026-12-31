@@ -71,6 +71,38 @@ pub enum Action {
     ClaimDeviceOnly(String),
     #[cfg(target_arch = "wasm32")]
     Forget(String),
+    #[cfg(target_arch = "wasm32")]
+    JoinBrowser { id: String, request: String },
+}
+
+// A short label can collide and the same endpoint can be paired again with
+// a different certificate. Keep the row selection bound to both saved pins.
+// This opaque UI value never authorizes membership.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn browser_request_key(peer: &mesh_connect::device_link::Peer) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"bluefin/connect/browser-selection/v1\0")
+        .chain_update(peer.endpoint_id)
+        .chain_update(peer.certificate_sha256)
+        .finalize();
+    crate::device_link_journal::hex(&digest)
+}
+
+#[test]
+fn browser_request_key_tracks_both_pins_even_with_matching_short_names() {
+    let peer = mesh_connect::device_link::Peer {
+        endpoint_id: [7; 32],
+        certificate_sha256: [9; 32],
+    };
+    let mut other = peer;
+    other.endpoint_id[31] ^= 1;
+    let mut replaced = peer;
+    replaced.certificate_sha256[31] ^= 1;
+    let key = browser_request_key(&peer);
+    assert_eq!(key, browser_request_key(&peer));
+    assert_ne!(key, browser_request_key(&other));
+    assert_ne!(key, browser_request_key(&replaced));
+    assert_ne!(key, crate::device_link_journal::hex(&peer.endpoint_id));
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -91,6 +123,8 @@ pub struct Access {
 pub struct Device {
     #[serde(skip)]
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_request: Option<String>,
     pub label: String,
     pub outgoing: Vec<String>,
     pub incoming: Vec<String>,
@@ -120,6 +154,8 @@ pub struct View {
     pub peers: Vec<String>,
     #[cfg(target_arch = "wasm32")]
     pub devices: Vec<Device>,
+    #[cfg(target_arch = "wasm32")]
+    pub browser_label: Option<String>,
     #[cfg(target_arch = "wasm32")]
     pub phase: String,
     #[cfg(target_arch = "wasm32")]
@@ -408,6 +444,9 @@ impl Devices {
         }
         let command = match action {
             Action::Status => json!({"operation":"status"}),
+            Action::JoinBrowser { id, request } => {
+                json!({"operation":"joinBrowser","id":id,"request":request})
+            }
             Action::Forget(id) => json!({"operation":"forget","id":id}),
             Action::AutomaticSharing(route, enabled) => {
                 json!({"operation":"automaticSharing","route":route,"enabled":enabled})
@@ -463,6 +502,7 @@ impl Devices {
             can_cancel,
             phase: phase.into(),
             enrolling: links["enrolling"] == true,
+            browser_label: state["browserLabel"].as_str().map(String::from),
             devices,
             pending: !state["pending"].is_null(),
             expired: state["pending"]["expiresAtUnixMs"]
