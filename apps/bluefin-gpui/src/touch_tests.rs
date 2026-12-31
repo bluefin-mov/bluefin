@@ -951,6 +951,44 @@ fn measure_large_library_scroll() {
             elapsed[16], elapsed[28]
         );
     }
+
+    // Compare two notification paths on the same headless renderer. Include
+    // layout and paint, excluding the cost of downloading and decoding art.
+    let mut p = library_phone(200, true);
+    p.window.update(&mut p.app, |ui, _, cx| {
+        for (i, row) in ui.library.rows.iter_mut().enumerate() {
+            row.id = uuid::Uuid::from_u128((i + 1) as u128).to_string();
+        }
+        ui.changed(cx);
+    }).unwrap();
+    p.draw();
+    p.draw();
+    let scroll = p.read(|ui| ui.scroll.clone());
+    let extent = scroll.max_offset();
+    let mut times = [vec![], vec![]];
+    for round in 0..10 {
+        for pass in 0..2 {
+            let full = (round + pass) % 2 == 0;
+            p.window.update(&mut p.app, |ui, _, cx| {
+                instance::Library::deliver_test_cover(ui, uuid::Uuid::from_u128(1 + round % 5), cx);
+                if full {
+                    ui.changed(cx);
+                }
+            }).unwrap();
+            let start = std::time::Instant::now();
+            p.draw();
+            times[usize::from(full)].push(start.elapsed().as_micros());
+            assert_eq!(scroll.max_offset(), extent);
+            if !full {
+                assert!(scroll.children_count() < 24);
+            }
+            p.draw(); // warm the measured bounds again before the next trial
+        }
+    }
+    for (label, mut samples) in ["pixels only", "data invalidation"].into_iter().zip(times) {
+        samples.sort_unstable();
+        println!("200 titles, cover arrival, {label}, median {} us", (samples[4] + samples[5]) / 2);
+    }
 }
 
 #[test]
